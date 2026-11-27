@@ -4,10 +4,11 @@
 //! plugin-state.json（enabled/activeVersion）与 config.json 管理。
 //! 完整组件校验在服务端发布时（Go 校验器）；装配（skills/MCP）随 L3。
 //!
-//! 落盘布局（D22 §5.1）：
-//!   {dataDir}/eco/plugins/{plugin_id}/{version}/...   版本目录（多版本共存）
-//!   {dataDir}/eco/plugins/{plugin_id}/plugin-state.json
-//!   {dataDir}/eco/plugins/{plugin_id}/config.json     用户配置（卸载默认保留）
+//! 落盘布局（D22 §5.1；D40 起落当前用户数据目录 u-{uid} 下——换账号互不可见，
+//! 钥匙串账号带 uid 前缀）：
+//!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/{version}/...   版本目录（多版本共存）
+//!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/plugin-state.json
+//!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/config.json     用户配置（卸载默认保留）
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -68,7 +69,11 @@ fn plugin_root(host: &Host, plugin_id: &str) -> Result<PathBuf, String> {
     if !valid_plugin_id(plugin_id) {
         return Err(format!("plugin_id 非法: {plugin_id}"));
     }
-    Ok(host.data_dir().join("eco").join("plugins").join(plugin_id))
+    Ok(host
+        .user_data_dir()?
+        .join("eco")
+        .join("plugins")
+        .join(plugin_id))
 }
 
 fn read_state(root: &PathBuf) -> Value {
@@ -216,7 +221,7 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
         }
     }
     versions.sort();
-    let config = Value::Object(read_plugin_config(&root));
+    let config = Value::Object(read_plugin_config(&root, &host.current_user().0));
     let active_version = state.get("activeVersion").and_then(Value::as_str).unwrap_or("");
     let (discovered, servers) = (!active_version.is_empty())
         .then(|| crate::agent_bridge::read_plugin_mcp_doc(&root.join(active_version)))
@@ -325,16 +330,20 @@ pub fn plugin_set_use_identity(host: Host, plugin_id: String, enabled: bool) -> 
     Ok(())
 }
 
-/// 钥匙串条目（service 固定；account={plugin_id}/{key}——卸载保留=钥匙串
-/// 不删，重装即复用；D22 §5.2 keepConfig 语义）
-fn keyring_entry(plugin_id: &str, key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("com.baobaochat.plugins", &format!("{plugin_id}/{key}"))
-        .map_err(|e| format!("钥匙串不可用: {e}"))
+/// 钥匙串条目（service 固定；account={uid}/{plugin_id}/{key}——uid 前缀按用户隔离
+/// （D40）；卸载保留=钥匙串不删，重装即复用；D22 §5.2 keepConfig 语义）
+fn keyring_entry(uid: &str, plugin_id: &str, key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(
+        "com.baobaochat.plugins",
+        &format!("{uid}/{plugin_id}/{key}"),
+    )
+    .map_err(|e| format!("钥匙串不可用: {e}"))
 }
 
 /// 读插件配置（装配器与 local_state 共用）：config.json 全量 + 空串键查
-/// 钥匙串（secret 真值只在钥匙串，config.json 存空串占位——D22 §6.1/L4）
-pub fn read_plugin_config(root: &std::path::Path) -> serde_json::Map<String, Value> {
+/// 钥匙串（secret 真值只在钥匙串，config.json 存空串占位——D22 §6.1/L4）。
+/// uid=钥匙串账号前缀（D40）
+pub fn read_plugin_config(root: &std::path::Path, uid: &str) -> serde_json::Map<String, Value> {
     let mut cfg = fs::read_to_string(root.join("config.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -350,7 +359,7 @@ pub fn read_plugin_config(root: &std::path::Path) -> serde_json::Map<String, Val
         .map(|(k, _)| k.clone())
         .collect();
     for k in keys {
-        if let Ok(entry) = keyring_entry(&plugin_id, &k) {
+        if let Ok(entry) = keyring_entry(uid, &plugin_id, &k) {
             if let Ok(v) = entry.get_password() {
                 cfg.insert(k, Value::String(v));
             }
@@ -369,6 +378,7 @@ pub fn plugin_write_config(
     secret_keys: Option<Vec<String>>,
 ) -> Result<(), String> {
     let root = plugin_root(&host, &plugin_id)?;
+    let uid = host.current_user().0;
     fs::create_dir_all(&root).map_err(|e| format!("目录创建失败: {e}"))?;
     let secrets = secret_keys.unwrap_or_default();
     let mut merged = fs::read_to_string(root.join("config.json"))
@@ -379,7 +389,7 @@ pub fn plugin_write_config(
     for (k, v) in values {
         if secrets.contains(&k) && !v.is_empty() {
             // secret：真值入钥匙串，config.json 空串占位（真值不落盘）
-            keyring_entry(&plugin_id, &k)?
+            keyring_entry(&uid, &plugin_id, &k)?
                 .set_password(&v)
                 .map_err(|e| format!("钥匙串写入失败（{k}）: {e}"))?;
             obj.insert(k, json!(""));
@@ -424,7 +434,7 @@ fn fm_get<'a>(kvs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// 模板正文——前端 `/` 渲染 $ARGUMENTS/$1..$9）。非 Tauri 宿主返回空。
 #[tauri::command(async)]
 pub fn plugin_commands_list(host: Host) -> Result<Value, String> {
-    let plugins_dir = host.data_dir().join("eco/plugins");
+    let plugins_dir = host.user_data_dir()?.join("eco/plugins");
     let Ok(rd) = fs::read_dir(&plugins_dir) else {
         return Ok(json!([]));
     };
@@ -584,7 +594,10 @@ fn sync_plugin_experts(root: &std::path::Path, plugin_id: &str) {
 
 /// 移除本插件全部专家翻译（卸载/禁用）
 fn remove_plugin_experts(host: &Host, plugin_id: &str) {
-    let experts_dir = host.data_dir().join("eco/experts");
+    // 未登录无用户目录：无物可删
+    let Ok(experts_dir) = host.user_data_dir().map(|d| d.join("eco/experts")) else {
+        return;
+    };
     let prefix = format!("plugin_{plugin_id}_");
     if let Ok(rd) = fs::read_dir(&experts_dir) {
         for e in rd.flatten() {

@@ -6,7 +6,6 @@
 //! 事件回流：agent_bridge 事件泵 → app.emit("agent://event", payload)（setup 装配注入）。
 
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
 
@@ -163,7 +162,7 @@ pub fn agent_attach_stat(paths: Vec<String>) -> Result<Value, String> {
 /// inbox/ 后按普通附件引用。data 为 PNG/JPEG 原始字节（前端 Clipboard 从
 /// clipboardData 拿的 blob 字节）
 #[tauri::command(async)]
-pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
+pub fn agent_paste_image(host: Host, data_base64: String) -> Result<Value, String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.as_bytes())
@@ -179,13 +178,8 @@ pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
         Some(0x52) => "webp",
         _ => return Err("剪贴板内容不是支持的图片格式".into()),
     };
-    // 用户工作空间 inbox（与 RT default_user_workspace 同源解析——BBC_RT_DEFAULT_WORKSPACE 优先）
-    let root = std::env::var("BBC_RT_DEFAULT_WORKSPACE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs_home().join(".baobaochat/workspace"));
-    let inbox = root.join("inbox");
+    // 用户工作空间 inbox：取宿主同源解析（D40 按用户分区——RT 侧拿的是同一路径）
+    let inbox = host.user_workspace()?.join("inbox");
     std::fs::create_dir_all(&inbox).map_err(|e| format!("inbox 目录创建失败：{e}"))?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,12 +188,6 @@ pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
     let path = inbox.join(format!("paste-{ts}.{ext}"));
     std::fs::write(&path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
     Ok(json!({ "path": path.to_string_lossy() }))
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// 在文件管理器中定位文件（附件卡点击/预览定位；复用 opener 插件）
@@ -393,10 +381,29 @@ pub fn agent_runs_list(host: Host, session_id: Option<String>) -> Result<Value, 
     Ok(json!({ "items": result["items"].clone() }))
 }
 
+/// 用户切换（D40 按用户分区）：登录链路**第一步**调用——停上一个用户的 RT、清会话
+/// 缓存、把数据目录切到 u-{uid}，并通知定时任务/附件授权/外部任务表重绑。
+/// 只切换不拉 RT（毫秒级返回）：前端 await 本命令后才落登录态、才发会话类命令，
+/// 保证它们恒落新用户目录。uid 未变时为空操作
+#[tauri::command(async)]
+pub fn auth_switch_user(
+    host: Host,
+    user_id: Option<String>,
+    user_name: Option<String>,
+) -> Result<(), String> {
+    let _ = host.switch_user(
+        user_id.as_deref().unwrap_or(""),
+        user_name.as_deref().unwrap_or(""),
+    );
+    Ok(())
+}
+
 /// 登录/刷新成功后下发 token（D28 批0/Q0-2：宿主持 access 试签 OBO → obo.token
 /// 下发 RT 的 OboCache；obo.renew 由桥真换签）。user_id/user_name（D22/L4）：
 /// 装配器静态替换 ${BBC_USER_ID}/${BBC_USER_NAME} 用——换账号触发装配重推（stdio
-/// env 是 spawn 快照）；did/perms：OBO agent_session_id 归因前缀与 scope（先于 token）
+/// env 是 spawn 快照）；did/perms：OBO agent_session_id 归因前缀与 scope。
+/// 顺序（D40）：**用户切换先于一切**——set_access_token 含一次阻塞换票 HTTP，用户
+/// 若排在其后写入，登录后的首批会话命令会拿到「未登录」
 #[tauri::command(async)]
 pub fn auth_set_token(
     host: Host,
@@ -407,18 +414,17 @@ pub fn auth_set_token(
     did: Option<String>,
     perms: Option<Vec<String>>,
 ) -> Result<(), String> {
+    if let Some(id) = user_id.as_deref() {
+        let _ = host.set_user(id, user_name.as_deref().unwrap_or("")); // 失败仅告警（重登自愈）
+    }
     if let Some(d) = did {
         host.set_device(&d, perms.as_deref().unwrap_or(&[]));
     }
-    let r = host.set_access_token(token, expires_at);
-    if let (Some(id), Some(name)) = (user_id, user_name) {
-        let _ = host.set_user(&id, &name); // 失败仅告警（重登自愈）
-    }
-    r
+    host.set_access_token(token, expires_at)
 }
 
-/// 登出清 token 缓存（D28 批0/Q0-3）：Rust 侧 Shared.token/user 归零——
-/// 此前登出无清理命令，缓存残留至下次登录
+/// 登出清 token 缓存（D28 批0/Q0-3）：Rust 侧 Shared.token 归零 + 切到空用户
+/// （D40：停 RT、清会话缓存、定时任务解绑——此前登出后 RT 带旧票续命、定时任务照跑）
 #[tauri::command(async)]
 pub fn auth_clear_token(host: Host) -> Result<(), String> {
     host.clear_token();

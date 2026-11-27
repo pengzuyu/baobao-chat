@@ -1,10 +1,13 @@
 //! 个人 MCP 接入命令层（D26 §2/§3）：用户自配 MCP server 的存储与装配重推。
 //!
 //! 存储（纯客户端本地，真值不经服务端——与插件 config 同制 D22 §6.1/L4）：
-//!   {dataDir}/eco/mcp/personal.json   server 清单（stdio/HTTP 双形态+enabled/
+//!   {dataDir}/u-{uid}/eco/mcp/personal.json   server 清单（stdio/HTTP 双形态+enabled/
 //!                                     secretKeys；secret 值文件存空串占位）
-//!   钥匙串 service com.baobaochat.mcp  account {server名}/{键名}（secret 真值）
+//!   钥匙串 service com.baobaochat.mcp  account {uid}/{server名}/{键名}（secret 真值）
 //!
+//! 按用户分区（D40）：文件落当前用户数据目录、钥匙串账号带 uid 前缀——另一账号
+//! 配的 server 与密钥对本账号不可见。
+
 //! 写操作后统一走 push_mcp_assembly 全量重推（corp>插件>个人三源合并
 //! mcp.config，D26 §4）；同名冲突由装配层跳过（防劫持口径顺延）。
 //! 测试连接经 REQ mcp.test 由 RT 一次性连接执行（D26 §6——TLS/TOKEN 动态
@@ -20,27 +23,29 @@ use crate::agent_bridge::AgentHost;
 
 type Host<'a> = State<'a, Arc<AgentHost>>;
 
-/// 钥匙串条目（account={server}/{key}——与插件 config 的 service 分离，
-/// 卸载清理互不影响）
-fn keyring_entry(server: &str, key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new("com.baobaochat.mcp", &format!("{server}/{key}"))
+/// 钥匙串条目（account={uid}/{server}/{key}——uid 前缀按用户隔离（D40）；与插件
+/// config 的 service 分离，卸载清理互不影响）
+fn keyring_entry(uid: &str, server: &str, key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new("com.baobaochat.mcp", &format!("{uid}/{server}/{key}"))
         .map_err(|e| format!("钥匙串不可用: {e}"))
 }
 
-fn personal_path(host: &Host) -> std::path::PathBuf {
-    host.data_dir().join("eco/mcp/personal.json")
+/// personal.json 路径（当前用户数据目录下，D40；未登录 Err）
+fn personal_path(host: &Host) -> Result<std::path::PathBuf, String> {
+    Ok(host.user_data_dir()?.join("eco/mcp/personal.json"))
 }
 
 /// 读 personal.json（缺失/损坏降级空表——装配零负担）
-fn read_doc(host: &Host) -> Value {
-    fs::read_to_string(personal_path(host))
+fn read_doc(host: &Host) -> Result<Value, String> {
+    let doc = fs::read_to_string(personal_path(host)?)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({ "servers": [] }))
+        .unwrap_or_else(|| json!({ "servers": [] }));
+    Ok(doc)
 }
 
 fn write_doc(host: &Host, doc: &Value) -> Result<(), String> {
-    let p = personal_path(host);
+    let p = personal_path(host)?;
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("目录创建失败: {e}"))?;
     }
@@ -136,8 +141,8 @@ fn validate_entry(entry: &Value) -> Result<bool, String> {
 /// 单条目 → 可执行定义（keychain secret 值合并回 env/header——空串占位键查
 /// 钥匙串，读失败保留占位符「外部系统收到 401 比伪值诚实」同插件口径）。
 /// 不判断 enabled（调用方决定：装配跳过禁用，测试允许测禁用条目）。
-/// 返回 None=条目缺 name。
-fn entry_to_def(e: &Value) -> Option<(String, Value)> {
+/// 返回 None=条目缺 name。uid=钥匙串账号前缀（D40 按用户隔离）
+fn entry_to_def(uid: &str, e: &Value) -> Option<(String, Value)> {
     let name = e["name"].as_str()?.to_string();
     let secret_keys = str_list(&e["secretKeys"]);
     let mut def = json!({});
@@ -146,7 +151,7 @@ fn entry_to_def(e: &Value) -> Option<(String, Value)> {
             let mut merged = serde_json::Map::new();
             for (k, v) in m {
                 let val = if v.as_str() == Some("") && secret_keys.contains(k) {
-                    keyring_entry(&name, k)
+                    keyring_entry(uid, &name, k)
                         .ok()
                         .and_then(|en| en.get_password().ok())
                         .map(Value::String)
@@ -170,8 +175,9 @@ fn entry_to_def(e: &Value) -> Option<(String, Value)> {
     Some((name, def))
 }
 
-/// 读启用的个人 servers（装配第三源；agent_bridge 调用）
-pub fn read_personal_servers(data_dir: &std::path::Path) -> Vec<(String, Value)> {
+/// 读启用的个人 servers（装配第三源；agent_bridge 调用）。data_dir=当前用户数据目录，
+/// uid=钥匙串账号前缀（D40）
+pub fn read_personal_servers(data_dir: &std::path::Path, uid: &str) -> Vec<(String, Value)> {
     let doc = fs::read_to_string(data_dir.join("eco/mcp/personal.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -181,7 +187,7 @@ pub fn read_personal_servers(data_dir: &std::path::Path) -> Vec<(String, Value)>
         .map(|list| {
             list.iter()
                 .filter(|e| e["enabled"].as_bool().unwrap_or(true))
-                .filter_map(entry_to_def)
+                .filter_map(|e| entry_to_def(uid, e))
                 .collect()
         })
         .unwrap_or_default()
@@ -190,7 +196,7 @@ pub fn read_personal_servers(data_dir: &std::path::Path) -> Vec<(String, Value)>
 /// 清单（secret 值文件本就空串占位——不回显真值；usesIdentity 供 UI 警示）
 #[tauri::command(async)]
 pub fn mcp_personal_list(host: Host) -> Result<Value, String> {
-    Ok(read_doc(&host)["servers"].clone())
+    Ok(read_doc(&host)?["servers"].clone())
 }
 
 /// 新增/更新（name 为身份键——改名=新条目，前端编辑禁改 name）。
@@ -206,8 +212,9 @@ pub fn mcp_personal_upsert(
     let uses_identity = validate_entry(&server)?;
     let name = server["name"].as_str().unwrap_or("").to_string();
     let secret_keys = str_list(&server["secretKeys"]);
+    let uid = host.current_user().0;
 
-    let mut doc = read_doc(&host);
+    let mut doc = read_doc(&host)?;
     let old = doc["servers"]
         .as_array()
         .and_then(|list| {
@@ -221,7 +228,7 @@ pub fn mcp_personal_upsert(
     for k in &secret_keys {
         if let Some(v) = secret_values.get(k) {
             if !v.is_empty() {
-                keyring_entry(&name, k)?
+                keyring_entry(&uid, &name, k)?
                     .set_password(v)
                     .map_err(|e| format!("钥匙串写入失败（{k}）: {e}"))?;
             }
@@ -239,7 +246,7 @@ pub fn mcp_personal_upsert(
         .collect();
     for k in str_list(&old["secretKeys"]) {
         if !secret_keys.contains(&k) || !cur_keys.contains(&k) {
-            if let Ok(en) = keyring_entry(&name, &k) {
+            if let Ok(en) = keyring_entry(&uid, &name, &k) {
                 let _ = en.delete_credential();
             }
         }
@@ -281,7 +288,8 @@ pub fn mcp_personal_upsert(
 /// 删除（文件条目 + 该 server 全部钥匙串条目）
 #[tauri::command(async)]
 pub fn mcp_personal_remove(host: Host, name: String) -> Result<(), String> {
-    let mut doc = read_doc(&host);
+    let mut doc = read_doc(&host)?;
+    let uid = host.current_user().0;
     let arr = doc["servers"].as_array_mut().ok_or("personal.json 损坏")?;
     let old_secrets = arr
         .iter()
@@ -295,7 +303,7 @@ pub fn mcp_personal_remove(host: Host, name: String) -> Result<(), String> {
     }
     write_doc(&host, &doc)?;
     for k in old_secrets {
-        if let Ok(en) = keyring_entry(&name, &k) {
+        if let Ok(en) = keyring_entry(&uid, &name, &k) {
             let _ = en.delete_credential();
         }
     }
@@ -308,7 +316,7 @@ pub fn mcp_personal_remove(host: Host, name: String) -> Result<(), String> {
 /// 启用/禁用（定义不动；禁用=装配剔除，同插件启禁语义）
 #[tauri::command(async)]
 pub fn mcp_personal_set_enabled(host: Host, name: String, enabled: bool) -> Result<(), String> {
-    let mut doc = read_doc(&host);
+    let mut doc = read_doc(&host)?;
     let arr = doc["servers"].as_array_mut().ok_or("personal.json 损坏")?;
     let slot = arr
         .iter_mut()
@@ -328,7 +336,7 @@ pub fn mcp_personal_set_enabled(host: Host, name: String, enabled: bool) -> Resu
 /// 禁用条目也可测（先验证再启用的用法）。
 #[tauri::command(async)]
 pub fn mcp_test_connection(host: Host, name: String) -> Result<Value, String> {
-    let entry = read_doc(&host)["servers"]
+    let entry = read_doc(&host)?["servers"]
         .as_array()
         .and_then(|list| {
             list.iter()
@@ -336,8 +344,8 @@ pub fn mcp_test_connection(host: Host, name: String) -> Result<Value, String> {
                 .cloned()
         })
         .ok_or("server 不存在")?;
-    let (_, def) = entry_to_def(&entry).ok_or("条目缺 name")?;
     let user = host.current_user();
+    let (_, def) = entry_to_def(&user.0, &entry).ok_or("条目缺 name")?;
     let wire =
         crate::agent_bridge::mcp_server_wire(&name, &def, "", &user, &serde_json::Map::new())
             .ok_or("定义非法（缺 command/url）")?;

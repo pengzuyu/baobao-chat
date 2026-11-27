@@ -24,7 +24,12 @@ fn main() {
         }
     });
     let data_dir = std::env::temp_dir().join(format!("bbc-smoke-{}", std::process::id()));
+    // D40：会话类命令须有登录用户（数据目录按 u-{uid} 分区）——冒烟用固定冒烟身份；
+    // 默认工作空间显式指到临时目录（否则落 ~/.baobaochat/u-smoke/）
+    let user_ws = std::env::temp_dir().join(format!("bbc-smoke-userws-{}", std::process::id()));
+    std::env::set_var("BBC_RT_DEFAULT_WORKSPACE", &user_ws);
     let host = AgentHost::new(data_dir, emit);
+    host.switch_user("smoke", "冒烟");
 
     let model = std::env::var("SMOKE_MODEL").ok();
     let sid = host
