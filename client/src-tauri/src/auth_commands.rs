@@ -42,6 +42,33 @@ fn keyring_entry() -> Result<keyring::Entry, String> {
         .map_err(|e| format!("钥匙串不可用: {e}"))
 }
 
+/// 钥匙串后端自检（2026-11-27）：keyring 未开本平台 feature 时是内存 mock——写入随
+/// Entry 析构丢失、不报错，表现为「重启必重登、密钥重启即丢」（此前自 D22 起即如此
+/// 而无人察觉）。启动期用一次「写入→换 Entry 读回→删除」往返探测，mock 或钥匙串
+/// 不可用则打告警；只让缺陷可见，不改变行为。返回是否可用
+pub fn keyring_self_check() -> bool {
+    const PROBE: &str = "self-test";
+    let ok = (|| -> Option<bool> {
+        let entry = keyring::Entry::new("com.baobaochat.auth", PROBE).ok()?;
+        entry.set_password("probe").ok()?;
+        // 必须换一个新 Entry 读：mock 的「持久化」只在原对象内
+        let back = keyring::Entry::new("com.baobaochat.auth", PROBE)
+            .ok()?
+            .get_password()
+            .ok();
+        let _ = entry.delete_credential(); // 只要写入成功就清探测条目，读回失败也不残留
+        Some(back.as_deref() == Some("probe"))
+    })()
+    .unwrap_or(false);
+    if !ok {
+        eprintln!(
+            "[bbc-keyring] 警告：系统钥匙串不可用或为内存 mock（keyring 未启用本平台原生 feature）\
+             ——refresh token 与插件/MCP 密钥不会持久化，重启需重新登录"
+        );
+    }
+    ok
+}
+
 /// 登录/刷新成功后保存 refresh token（与插件/MCP 钥匙串 service 分离，互不影响）
 #[tauri::command(async)]
 pub fn auth_save_login(refresh_token: String) -> Result<(), String> {

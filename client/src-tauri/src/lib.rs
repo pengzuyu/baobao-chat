@@ -132,6 +132,9 @@ pub fn run() {
             std::panic::set_hook(Box::new(|info| {
                 eprintln!("[bbc-panic] {info}");
             }));
+            // 钥匙串后端自检（2026-11-27）：keyring 未开平台 feature 时是内存 mock，密钥
+            // 静默不持久化。后台线程做一次往返探测（钥匙串 IO 不占主线程），mock 则告警
+            std::thread::spawn(auth_commands::keyring_self_check);
             // 窗口尺寸按显示器工作区收口（2026-11-23 Windows 真机：窗口高出屏幕导致
             // 贴底 UI 与贴边弹层落到可视区外，表现为「点了没反应」）
             if let Some(main_win) = app.get_webview_window("main") {

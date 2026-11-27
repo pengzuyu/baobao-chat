@@ -19,7 +19,8 @@
 #                                aarch64-apple-darwin"，Linux 默认 "x86_64-unknown-linux-gnu"
 # 产物：out/release/v<ver>/<platform>/（platform= updater 清单键，如 darwin-x86_64），
 #       随后 scripts/release/gen-manifest.mjs + publish.sh 汇总发布。
-# Linux 前置：libwebkit2gtk-4.1-dev build-essential libssl-dev 等（Tauri v2 官方依赖）。
+# Linux 前置：libwebkit2gtk-4.1-dev build-essential libssl-dev 等（Tauri v2 官方依赖）
+#              + libdbus-1-dev（钥匙串 Secret Service 后端，Cargo.toml 文末 target 段）。
 # =============================================================================
 set -euo pipefail
 
