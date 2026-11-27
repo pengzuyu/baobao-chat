@@ -4,9 +4,12 @@
 //! Tauri 的 asset scope 只能静态配置或经 plugin-dialog open() 自动加入——拖拽/
 //! 粘贴进来的路径前者拿不到授权，且应用重启后 scope 清空（历史气泡图片全挂）。
 //! 方案：壳侧维护一份授权清单（应用数据目录 JSON 落盘：全量文件级路径 +
-//! 会话关联），启动时逐条加入 webview asset scope 恢复；删除会话时按关联
+//! 会话关联），登录时逐条加入 webview asset scope 恢复；删除会话时按关联
 //! 清理。scope 只加文件级条目，不开放目录（webview 可读面=用户发过的图片
 //! 原文件，面最窄）。
+//!
+//! 按用户分区（D40）：清单落当前用户数据目录 u-{uid}/asset_grants.json，随
+//! AgentHost::switch_user 重绑——另一账号发过的图片路径不在本账号清单里。
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -22,28 +25,43 @@ struct Store {
 
 /// 授权清单（进程级；Mutex 保护落盘读写）
 pub struct AssetGrants {
-    path: PathBuf,
+    /// 当前落盘文件（用户数据目录下 asset_grants.json；未登录 None——无落盘目标）
+    path: Mutex<Option<PathBuf>>,
     inner: Mutex<Store>,
+    /// webview asset scope 恢复用的句柄（重绑时重新加入；测试传 None 跳过）
+    app: Option<tauri::AppHandle>,
 }
 
 impl AssetGrants {
-    /// 装配：从应用数据目录恢复并把历史条目重新加入 webview scope
-    /// （文件损坏/缺失按空清单起步；app=None 时跳过 scope 恢复——测试）
-    pub fn load(app_data_dir: PathBuf, app: Option<&tauri::AppHandle>) -> Self {
-        let path = app_data_dir.join("asset_grants.json");
-        let inner: Store = fs::read_to_string(&path)
-            .ok()
+    /// 装配：启动时未登录——清单为空、无落盘目标，待用户登录后 [`Self::rebind`] 载入
+    pub fn new(app: Option<tauri::AppHandle>) -> Self {
+        Self {
+            path: Mutex::new(None),
+            inner: Mutex::new(Store::default()),
+            app,
+        }
+    }
+
+    /// 用户切换重绑（D40；lib.rs 经 host.on_user_switch 登记）：换到新用户数据目录、
+    /// 重载其清单并把历史条目重新加入 webview scope（文件损坏/缺失按空清单起步）；
+    /// None=登出（内存清空、无落盘目标）
+    pub fn rebind(&self, user_data_dir: Option<PathBuf>) {
+        let path = user_data_dir.map(|d| d.join("asset_grants.json"));
+        let inner: Store = path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        let grants = Self {
-            path,
-            inner: Mutex::new(inner),
-        };
-        if let Some(app) = app {
-            let paths = grants.list();
+        let paths: Vec<String> = inner.grants.iter().cloned().collect();
+        {
+            // 锁序恒 path→inner（persist 同序）
+            let mut p = self.path.lock().unwrap_or_else(|e| e.into_inner());
+            *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = inner;
+            *p = path;
+        }
+        if let Some(app) = &self.app {
             allow_scope(app, &paths);
         }
-        grants
     }
 
     /// 会话登记一批图片（agent_input 带图时调用）：全量清单 + 会话关联落盘
@@ -95,13 +113,17 @@ impl AssetGrants {
     }
 
     fn persist(&self) {
+        let path = self.path.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(path) = path.as_ref() else {
+            return; // 未登录：无落盘目标
+        };
         let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let tmp = self.path.with_extension("json.tmp");
+        let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, serde_json::to_string(&*s).unwrap_or_default()).is_ok() {
-            let _ = fs::rename(&tmp, &self.path);
+            let _ = fs::rename(&tmp, path);
         }
     }
 }
@@ -125,19 +147,46 @@ mod tests {
     fn 登记落盘与重载恢复_会话清理() {
         let dir = std::env::temp_dir().join(format!("bbc-asset-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let grants = AssetGrants::load(dir.clone(), None);
+        // 未登录：登记只在内存、不落盘（D40）
+        let grants = AssetGrants::new(None);
+        grants.grant_session("s0", &["/tmp/none.png".into()]);
+        assert!(!dir.join("asset_grants.json").exists());
+        // 登录后重绑到用户目录：登记落盘
+        grants.rebind(Some(dir.clone()));
+        assert!(grants.list().is_empty(), "重绑须丢弃未登录期间的内存清单");
         grants.grant_session("s1", &["/tmp/a.png".into(), "/tmp/b.png".into()]);
         grants.grant_session("s2", &["/tmp/c.png".into()]);
         grants.grant_session("s1", &["/tmp/a.png".into()]); // 幂等
         assert_eq!(grants.list().len(), 3);
-        // 重载恢复
-        let reloaded = AssetGrants::load(dir.clone(), None);
-        assert_eq!(reloaded.list().len(), 3);
+        // 重载恢复（换账号再回来）
+        let other = dir.join("other");
+        grants.rebind(Some(other.clone()));
+        assert!(grants.list().is_empty(), "另一账号的清单不可见");
+        grants.rebind(Some(dir.clone()));
+        assert_eq!(grants.list().len(), 3);
         // 删会话清理其关联
-        let removed = reloaded.revoke_session("s1");
+        let removed = grants.revoke_session("s1");
         assert_eq!(removed.len(), 2);
+        assert_eq!(grants.list().len(), 1);
+        assert!(grants.revoke_session("s1").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 登出解绑后不落盘() {
+        let dir = std::env::temp_dir().join(format!("bbc-asset-logout-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let grants = AssetGrants::new(None);
+        grants.rebind(Some(dir.clone()));
+        grants.grant_session("s1", &["/tmp/a.png".into()]);
+        grants.rebind(None);
+        assert!(grants.list().is_empty());
+        // 登出态再登记：无落盘目标
+        grants.grant_session("s2", &["/tmp/x.png".into()]);
+        // 文件仍是登出前的内容（s1 一条）
+        let reloaded = AssetGrants::new(None);
+        reloaded.rebind(Some(dir.clone()));
         assert_eq!(reloaded.list().len(), 1);
-        assert!(reloaded.revoke_session("s1").is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -146,6 +146,12 @@ impl ExtHub {
         self.tasks.lock().unwrap().get(sid).cloned()
     }
 
+    /// 用户切换清空任务表（D40；lib.rs 经 host.on_user_switch 登记）：外部会话
+    /// 归登录中的用户——其 RT 已随切换停掉，上一用户的任务不得出现在下一用户的 tasks/list
+    pub fn clear_tasks(&self) {
+        self.tasks.lock().unwrap().clear();
+    }
+
     fn check_token(&self, presented: &str) -> bool {
         let tok = self.token.lock().unwrap();
         !tok.is_empty() && presented == tok.as_str()
@@ -217,6 +223,8 @@ impl ExtHub {
 }
 
 const EXTERNAL_TITLE_PREFIX: &str = "外部智能体";
+/// D40：未登录时 message/send 的拒绝文案（CLI/Claude Code 侧原样可见）
+const NOT_LOGGED_IN: &str = "BaobaoChat 未登录：请先在客户端登录后再调用";
 
 /// 装载/生成本机 token（0600 落盘；uuid v4 ×2 拼接≈244bit 熵，零新依赖）
 fn load_or_create_token(data_dir: &Path) -> String {
@@ -590,6 +598,10 @@ fn handle_send(app: &AppHandle, hub: &ExtHub, params: Value) -> Result<Value, (i
         return Err((-32602, "params.message.parts 无文本".into()));
     }
     let host = app.state::<Arc<AgentHost>>();
+    // D40：外部请求以登录中用户的身份与数据目录执行——未登录无可执行的用户作用域
+    if host.current_user().0.is_empty() {
+        return Err((-32603, NOT_LOGGED_IN.into()));
+    }
     // 续聊：taskId 或 metadata.sessionId 指向既有会话
     let reuse = params["message"]["taskId"]
         .as_str()

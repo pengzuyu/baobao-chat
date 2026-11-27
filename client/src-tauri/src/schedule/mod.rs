@@ -1,9 +1,11 @@
 //! 用户 Agent 定时任务（D35）：纯本地调度。
 //!
-//! 任务定义/调度/执行/历史全在 Tauri 壳（`{appData}/agent-runtime/schedules/`）：
-//! - `tasks.json` 任务定义（原子写）
-//! - `runs.jsonl` 运行历史（每任务保留最近 50 条）
-//! - `calendar-<year>.json` 工作日日历缓存（服务端只读同步）
+//! 任务定义/调度/执行/历史全在 Tauri 壳（`{appData}/agent-runtime/`）：
+//! - `schedules/.scheduler-lock` 单实例调度锁、`schedules/calendar-<year>.json`
+//!   工作日日历缓存（服务端只读同步）——机器级，不随用户切换
+//! - `u-{uid}/schedules/tasks.json` 任务定义（原子写）、`u-{uid}/schedules/runs.jsonl`
+//!   运行历史（每任务保留最近 50 条）——用户级（D40 按用户分区）：登录时 Store 重绑到
+//!   该用户目录，未登录不调度；错过的按既有补跑规则处理（一次性 24h 内补跑、周期记 missed）
 //! 到点用现有 `session.start`（unattended=true）+ `user.message` 驱动本地 Runtime；
 //! 权限审批仍走会话内门控弹窗（不超时，2026-11-25 拍板：审批不会发生过期；
 //! 原 `approvalTimeoutSecs` 任务窗口已退役，旧 tasks.json 多余字段读时忽略）。
@@ -17,7 +19,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{Datelike, Local, NaiveDateTime, NaiveTime, TimeZone};
@@ -25,12 +27,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
-use crate::agent_bridge::AgentHost;
+use crate::agent_bridge::{AgentHost, UserScope};
 
 const RUNS_KEEP_PER_TASK: usize = 50;
 const RUNS_KEEP_TOTAL: usize = 5000;
 const ONCE_GRACE_MS: i64 = 24 * 3600 * 1000;
 const MISS_LATE_MS: i64 = 60_000;
+/// D40：登出/切换账号时在途 run 的收尾文案（代替「应用重启」口径）
+const SWITCH_INTERRUPTED: &str = "用户已登出或切换账号，运行中断（可在历史里立即重跑）";
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -164,7 +168,15 @@ pub struct TaskInput {
 // ── 存储 ────────────────────────────────────────────────────────────────────
 
 pub struct Store {
-    dir: PathBuf,
+    /// 机器级目录：调度锁 `.scheduler-lock`（单实例语义须跨用户）与公司日历缓存
+    /// calendar-<year>.json（全员同一份）
+    machine_dir: PathBuf,
+    /// 当前用户的 schedules 目录（D40 按用户分区）：tasks.json/runs.jsonl 所在；
+    /// 未登录 None——内存清单为空、不落盘
+    user_dir: RwLock<Option<PathBuf>>,
+    /// 当前绑定的用户 uid（D40 归属校验）：tick 快照带 owner，触发/写回前复核未变，
+    /// 防「A 的到点任务落进 B 的运行时」
+    owner: RwLock<Option<String>>,
     tasks: Mutex<Vec<Task>>,
     runs: Mutex<Vec<Run>>,
     wake: Mutex<Option<mpsc::Sender<()>>>,
@@ -172,9 +184,36 @@ pub struct Store {
 }
 
 impl Store {
-    /// 打开（目录不存在则创建；坏文件按空处理并保留原文件不动）
+    /// 打开（机器级目录不存在则创建）。启动时未登录——任务/历史待用户登录后
+    /// [`Self::rebind`] 载入；日历缓存立即可用
     pub fn open(dir: PathBuf) -> Result<Arc<Self>, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("schedules 目录创建失败：{e}"))?;
+        Ok(Arc::new(Self {
+            calendar: CalendarStore::new(dir.clone()),
+            machine_dir: dir,
+            user_dir: RwLock::new(None),
+            owner: RwLock::new(None),
+            tasks: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
+            wake: Mutex::new(None),
+        }))
+    }
+
+    /// 调度锁目录（机器级：单实例语义跨用户——两个实例登同一用户也只许一个跑）
+    pub fn lock_dir(&self) -> PathBuf {
+        self.machine_dir.join(".scheduler-lock")
+    }
+
+    /// 当前绑定的用户 uid（未登录 None）
+    pub fn owner(&self) -> Option<String> {
+        self.owner.read().unwrap().clone()
+    }
+
+    /// 读用户目录的任务与运行历史（缺失/坏文件按空处理并保留原文件不动）
+    fn load_from(user_dir: Option<&Path>) -> (Vec<Task>, Vec<Run>) {
+        let Some(dir) = user_dir else {
+            return (Vec::new(), Vec::new());
+        };
         let tasks = match fs::read_to_string(dir.join("tasks.json")) {
             Ok(raw) => serde_json::from_str::<TaskFile>(&raw)
                 .map(|f| f.tasks)
@@ -192,25 +231,46 @@ impl Store {
         if runs.len() > RUNS_KEEP_TOTAL {
             runs = runs.split_off(runs.len() - RUNS_KEEP_TOTAL);
         }
-        Ok(Arc::new(Self {
-            calendar: CalendarStore::new(dir.clone()),
-            dir,
-            tasks: Mutex::new(tasks),
-            runs: Mutex::new(runs),
-            wake: Mutex::new(None),
-        }))
+        (tasks, runs)
+    }
+
+    /// 用户切换重绑（D40；lib.rs 经 AgentHost::on_user_switch 登记）：换到新用户的
+    /// schedules 目录并重载其任务/历史。None=登出：内存清单清空、不落盘（上一个
+    /// 用户的数据已在其目录内）
+    pub fn rebind(&self, user_dir: Option<PathBuf>, owner: Option<String>) {
+        let (tasks, runs) = Self::load_from(user_dir.as_deref());
+        {
+            // 持写锁原子换「目录+归属+清单」：与 persist 的读锁互斥——并发的 persist
+            // 要么整段在换前（旧目录配旧清单），要么整段在换后（新目录配新清单），
+            // 不会把旧用户的清单写进新用户的文件
+            let mut dir = self.user_dir.write().unwrap();
+            *self.owner.write().unwrap() = owner;
+            *self.tasks.lock().unwrap() = tasks;
+            *self.runs.lock().unwrap() = runs;
+            *dir = user_dir;
+        }
+        self.notify();
     }
 
     fn persist_tasks(&self) -> Result<(), String> {
+        // 读锁跨「取清单快照→写文件」全程（与 rebind 的写锁互斥，见 rebind 注释）
+        let dir = self.user_dir.read().unwrap();
+        let Some(dir) = dir.as_ref() else {
+            return Ok(()); // 未登录：内存清单为空，无落盘目标
+        };
         let file = TaskFile {
             version: 1,
             tasks: self.tasks.lock().unwrap().clone(),
         };
         let raw = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-        write_atomic(&self.dir.join("tasks.json"), &raw)
+        write_atomic(&dir.join("tasks.json"), &raw)
     }
 
     fn persist_runs(&self) -> Result<(), String> {
+        let dir = self.user_dir.read().unwrap();
+        let Some(dir) = dir.as_ref() else {
+            return Ok(()); // 未登录：无落盘目标
+        };
         let runs = self.runs.lock().unwrap();
         let mut out = String::new();
         for r in runs.iter() {
@@ -219,7 +279,7 @@ impl Store {
                 out.push('\n');
             }
         }
-        write_atomic(&self.dir.join("runs.jsonl"), &out)
+        write_atomic(&dir.join("runs.jsonl"), &out)
     }
 
     pub fn set_wake(&self, tx: mpsc::Sender<()>) {
@@ -453,6 +513,26 @@ impl Runtime {
         self.engine_running.store(on, Ordering::SeqCst);
     }
 
+    /// 用户切换跟随（D40；lib.rs 经 host.on_user_switch 登记）：清 session→run 映射
+    /// （在途 run 属上一个用户的 RT，已随切换停掉）→ Store 重绑到新用户目录 →
+    /// 有新用户则收尾其遗留 running/waiting_approval 并做补跑扫描（错过的按既有规则：
+    /// 一次性 24h 内补跑、周期任务记 missed）
+    pub fn on_user_switch(&self, scope: &UserScope) {
+        self.sessions.lock().unwrap().clear();
+        let dir = scope.data_dir.clone().map(|d| d.join("schedules"));
+        let owner = (!scope.uid.is_empty()).then(|| scope.uid.clone());
+        self.store.rebind(dir, owner);
+        if !scope.uid.is_empty() {
+            self.store.close_stale_runs(SWITCH_INTERRUPTED);
+            self.startup_scan();
+        }
+    }
+
+    /// 归属复核（D40）：owner 仍是当前绑定用户才允许触发/写回
+    fn still_owned(&self, owner: &str) -> bool {
+        self.store.owner().as_deref() == Some(owner)
+    }
+
     fn emit(&self, kind: &str, payload: Value) {
         let mut body = payload;
         if let Some(obj) = body.as_object_mut() {
@@ -586,7 +666,7 @@ impl Runtime {
                             finished_at: Some(now),
                             status: "missed".into(),
                             session_id: None,
-                            error: Some("应用未运行，已跳过本次".into()),
+                            error: Some("应用未运行或用户未登录，已跳过本次".into()),
                             summary: None,
                         });
                         t.next_run_at = compute_next(&t, &self.store, now);
@@ -602,8 +682,15 @@ impl Runtime {
 
     pub fn tick(&self, host: &AgentHost) {
         let now = now_ms();
+        // D40：快照带归属——遍历期间用户被切换（登出/换账号）即整批作废；未登录不调度
+        let Some(owner) = self.store.owner() else {
+            return;
+        };
         let tasks = self.store.tasks();
         for task in tasks {
+            if !self.still_owned(&owner) {
+                break;
+            }
             if task.status != "active" {
                 continue;
             }
@@ -656,7 +743,7 @@ impl Runtime {
                         });
                         continue;
                     }
-                    self.fire(host, &task, planned);
+                    self.fire(host, &task, planned, &owner);
                 }
                 _ => {
                     if late > MISS_LATE_MS {
@@ -678,7 +765,7 @@ impl Runtime {
                         let _ = self.store.replace_task(t);
                         continue;
                     }
-                    self.fire(host, &task, planned);
+                    self.fire(host, &task, planned, &owner);
                 }
             }
         }
@@ -690,14 +777,24 @@ impl Runtime {
             .store
             .get_task(id)
             .ok_or_else(|| "任务不存在".to_string())?;
-        self.start_run(host, &task, now_ms())
+        let owner = self
+            .store
+            .owner()
+            .ok_or_else(|| "未登录：登录后才能运行定时任务".to_string())?;
+        self.start_run(host, &task, now_ms(), &owner)
     }
 
-    fn fire(&self, host: &AgentHost, task: &Task, planned_at: i64) {
+    fn fire(&self, host: &AgentHost, task: &Task, planned_at: i64, owner: &str) {
+        if !self.still_owned(owner) {
+            return; // D40：到点与触发之间用户被切换，作废
+        }
         // start_run 内部已落 run 记录并 emit（先落库再发消息，避免 RT 事件早到丢状态）
-        let _ = self.start_run(host, task, planned_at);
+        let _ = self.start_run(host, task, planned_at, owner);
 
-        // 推进调度状态
+        // 推进调度状态（起会话期间用户被切换则不写回——清单已是另一份）
+        if !self.still_owned(owner) {
+            return;
+        }
         let mut t = task.clone();
         t.last_run_at = Some(now_ms());
         t.updated_at = now_ms();
@@ -711,8 +808,19 @@ impl Runtime {
         let _ = self.store.replace_task(t);
     }
 
-    /// 起会话并落 run（running 先落库，再发 user.message；失败也留 failed 记录）
-    fn start_run(&self, host: &AgentHost, task: &Task, planned_at: i64) -> Result<Run, String> {
+    /// 起会话并落 run（running 先落库，再发 user.message；失败也留 failed 记录）。
+    /// owner=触发时绑定的用户（D40 归属复核）：快照到触发之间被切换即作废，
+    /// 且不往另一用户的清单里记任何 run
+    fn start_run(
+        &self,
+        host: &AgentHost,
+        task: &Task,
+        planned_at: i64,
+        owner: &str,
+    ) -> Result<Run, String> {
+        if !self.still_owned(owner) {
+            return Err("用户已切换，本次触发取消".into());
+        }
         let title = format!("[定时] {}", task.name);
         let sid = match host.start_session(
             &task.workspace,
@@ -727,6 +835,9 @@ impl Runtime {
         ) {
             Ok(sid) => sid,
             Err(e) => {
+                if !self.still_owned(owner) {
+                    return Err(e); // 归属已变：不往另一用户的清单里记失败
+                }
                 let run = Run {
                     id: new_id("scr"),
                     task_id: task.id.clone(),
@@ -743,6 +854,10 @@ impl Runtime {
                 return Err(e);
             }
         };
+        if !self.still_owned(owner) {
+            // 会话刚起就遇切换：其 RT 已随之停掉，不登记（另一用户清单不该出现这条 run）
+            return Err("用户已切换，本次触发取消".into());
+        }
         let run = Run {
             id: new_id("scr"),
             task_id: task.id.clone(),
@@ -985,7 +1100,8 @@ impl Drop for LockGuard {
 
 /// 启动调度线程；返回 false=另一个实例持有调度锁（本实例不跑，任务仍由另一实例执行）
 pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
-    let Some(lock) = LockGuard::acquire(rt.store.dir.join(".scheduler-lock")) else {
+    // 锁在机器级目录（D40）：单实例语义跨用户，不随 Store 重绑走
+    let Some(lock) = LockGuard::acquire(rt.store.lock_dir()) else {
         return false;
     };
     let (tx, rx) = mpsc::channel::<()>();
@@ -1249,6 +1365,71 @@ mod tests {
         let next = ms_to_local(compute_next(&task, &store, base).unwrap());
         assert_eq!(next.hour(), 9);
         assert_eq!(next.minute(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // ── D40：用户切换重绑（任务/历史按用户分区，锁与日历留机器级）──
+
+    #[test]
+    fn rebind_loads_per_user_and_logout_clears() {
+        let (store, dir) = tmp_store();
+        // 未登录：无归属、无落盘目标——写任务也不落盘
+        assert!(store.owner().is_none());
+        let orphan = task_with(ScheduleType::Cron {
+            expr: "0 9 * * *".into(),
+        });
+        store.tasks.lock().unwrap().push(orphan);
+        store.persist_tasks().unwrap();
+        assert!(!dir.join("tasks.json").exists(), "未登录不得落盘");
+
+        // 登录 7：任务落 u-7/schedules，机器级目录不得出现用户任务
+        let u7 = dir.join("u-7/schedules");
+        store.rebind(Some(u7.clone()), Some("7".into()));
+        assert_eq!(store.owner().as_deref(), Some("7"));
+        assert!(
+            store.tasks().is_empty(),
+            "未登录期间的内存清单不得带给已登录用户"
+        );
+        let mut task = task_with(ScheduleType::Cron {
+            expr: "0 9 * * *".into(),
+        });
+        task.id = "sct-a".into();
+        store.tasks.lock().unwrap().push(task);
+        store.persist_tasks().unwrap();
+        assert!(u7.join("tasks.json").exists());
+        assert!(!dir.join("tasks.json").exists(), "机器级目录不得落用户任务");
+
+        // 换用户 8：载入另一份清单（空），7 的文件原样
+        store.rebind(Some(dir.join("u-8/schedules")), Some("8".into()));
+        assert_eq!(store.owner().as_deref(), Some("8"));
+        assert!(store.tasks().is_empty());
+
+        // 登出：清单清空、不落盘
+        store.rebind(None, None);
+        assert!(store.owner().is_none());
+        assert!(store.tasks().is_empty());
+
+        // 回到 7：其任务原样回来
+        store.rebind(Some(u7.clone()), Some("7".into()));
+        assert_eq!(store.tasks().len(), 1);
+        assert_eq!(store.tasks()[0].id, "sct-a");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_runs_closed_after_rebind() {
+        // 上次登出时在途的 run（已随 RT 停掉）→ 重绑回该用户时收尾为 failed
+        let (store, dir) = tmp_store();
+        let user = dir.join("u-7/schedules");
+        fs::create_dir_all(&user).unwrap();
+        let running = r#"{"id":"scr-1","taskId":"sct-a","plannedAt":0,"status":"running","sessionId":"sess_x"}"#;
+        fs::write(user.join("runs.jsonl"), format!("{running}\n")).unwrap();
+        store.rebind(Some(user.clone()), Some("7".into()));
+        store.close_stale_runs(SWITCH_INTERRUPTED);
+        let runs = store.runs_of("sct-a", 10);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "failed");
+        assert!(runs[0].error.as_deref().unwrap().contains("切换"));
         let _ = fs::remove_dir_all(dir);
     }
 

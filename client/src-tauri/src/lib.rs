@@ -171,7 +171,8 @@ pub fn run() {
                 app.deep_link()
                     .on_open_url(move |event| forward(event.urls()));
             }
-            // Agent 宿主桥：数据目录={appData}/agent-runtime；事件泵→WebView（agent://event）
+            // Agent 宿主桥：机器级数据根={appData}/agent-runtime（接入面端口/令牌、bbrt.log）；
+            // 用户数据按 u-{uid} 分区（D40）；事件泵→WebView（agent://event）
             let handle = app.handle().clone();
             let data_dir = handle
                 .path()
@@ -182,7 +183,8 @@ pub fn run() {
             // （WebView + ExtHub.dispatch 任务状态机）+ 命令层防环查询共用
             let hub = Arc::new(ext_agent::ExtHub::new());
             let hub_emit = hub.clone();
-            // D35 定时任务：本地调度（tasks/runs/calendar）+ 事件旁路（会话状态→run）
+            // D35 定时任务：本地调度（tasks/runs/calendar）+ 事件旁路（会话状态→run）。
+            // 机器级目录只放调度锁与公司日历；任务/历史随用户登录重绑到 u-{uid}/schedules（D40）
             let schedule_store = schedule::Store::open(data_dir.join("schedules"))?;
             let schedule_rt = schedule::Runtime::new(app.handle().clone(), schedule_store);
             let rt_emit = schedule_rt.clone();
@@ -198,15 +200,24 @@ pub fn run() {
             host.attach_ext_hub(hub.clone()); // B3：/mcp/local 本地工具面（schedule_*）
             app.manage(host.clone());
             app.manage(hub.clone());
-            // 附件图片显示授权（2026-11-26）：清单落盘 appData + 启动恢复 webview
-            // asset scope（历史气泡缩略图重启不丢）；handle 已被 emit 闭包 move——
-            // 用 app.handle() 另取
-            let asset_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app_data_dir 不可用: {e}"))?;
-            let asset_grants = asset_grants::AssetGrants::load(asset_dir, Some(app.handle()));
-            app.manage(asset_grants);
+            // 附件图片显示授权（2026-11-26）：清单随用户数据目录走（D40），启动时未登录
+            // 不绑定；登录后重绑并把历史条目恢复进 webview asset scope
+            let asset_grants = Arc::new(asset_grants::AssetGrants::new(Some(app.handle().clone())));
+            app.manage(asset_grants.clone());
+            // D40 用户切换跟随（switch_user 实际切换后逐个回调）：定时任务 Store 重绑 /
+            // 附件授权清单重载 / 外部任务表清空
+            {
+                let rt = schedule_rt.clone();
+                host.on_user_switch(Arc::new(move |scope| rt.on_user_switch(scope)));
+            }
+            {
+                let assets = asset_grants.clone();
+                host.on_user_switch(Arc::new(move |scope| assets.rebind(scope.data_dir.clone())));
+            }
+            {
+                let hub_for_switch = hub.clone();
+                host.on_user_switch(Arc::new(move |_| hub_for_switch.clear_tasks()));
+            }
             // 调度线程：抢到单实例锁才跑（双开时只有首个实例执行任务）
             if !schedule::start(schedule_rt.clone(), host.clone()) {
                 eprintln!("[bbc-schedule] 另一个实例持有调度锁，本实例不跑定时任务");

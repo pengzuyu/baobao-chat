@@ -70,7 +70,7 @@ pub fn agent_start_session(
 #[tauri::command(async)]
 pub fn agent_input(
     host: Host,
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     app: tauri::AppHandle,
     session_id: String,
     text: String,
@@ -199,7 +199,7 @@ pub fn sys_reveal_path(path: String) -> Result<(), String> {
 /// 会话删除时的附件显示授权清理（agent_delete_session 内联调用；命令供测试/兜底）
 #[tauri::command(async)]
 pub fn agent_asset_revoke_session(
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     session_id: String,
 ) -> Result<Value, String> {
     let removed = assets.revoke_session(&session_id);
@@ -252,7 +252,7 @@ pub fn agent_stop(host: Host, session_id: String, reason: String) -> Result<Valu
 #[tauri::command(async)]
 pub fn agent_delete_session(
     host: Host,
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     session_id: String,
 ) -> Result<Value, String> {
     host.delete_session(&session_id)?;
