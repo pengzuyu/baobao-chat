@@ -6,6 +6,7 @@
 //! - `u-{uid}/schedules/tasks.json` 任务定义（原子写）、`u-{uid}/schedules/runs.jsonl`
 //!   运行历史（每任务保留最近 50 条）——用户级（D40 按用户分区）：登录时 Store 重绑到
 //!   该用户目录，未登录不调度；错过的按既有补跑规则处理（一次性 24h 内补跑、周期记 missed）
+//!
 //! 到点用现有 `session.start`（unattended=true）+ `user.message` 驱动本地 Runtime；
 //! 权限审批仍走会话内门控弹窗（不超时，2026-11-25 拍板：审批不会发生过期；
 //! 原 `approvalTimeoutSecs` 任务窗口已退役，旧 tasks.json 多余字段读时忽略）。
