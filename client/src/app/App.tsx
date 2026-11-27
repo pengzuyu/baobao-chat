@@ -8,6 +8,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuthStore } from '../features/auth/store/auth';
+import { WorkspaceSetupGate } from '../features/auth/pages/WorkspaceSetupGate';
 import { ensureDeviceId } from '../shared/deviceId';
 import { OidcConfirmCard } from '../features/auth/components/OidcConfirmCard';
 import { LoginPage } from '../features/auth/pages/LoginPage';
@@ -328,6 +329,17 @@ export function App() {
     return (
       <>
         <LogoutOverlay />
+        <DevPanel />
+      </>
+    );
+  }
+  // 工作空间初始化向导（D40 增量三次收正）：首次登录地址索引缺失 → 全屏选数据
+  // 存储位置（一键默认/自选其它盘），完成前不进任何业务路由
+  const needsSetup = useAuthStore((s) => s.needsSetup);
+  if (needsSetup) {
+    return (
+      <>
+        <WorkspaceSetupGate />
         <DevPanel />
       </>
     );

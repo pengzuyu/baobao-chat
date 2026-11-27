@@ -8,8 +8,9 @@
 //!   bbc status                            # 探活（agent card 无鉴权）
 //!
 //! 发现链：BBC_EXT_AGENT_URL > BBC_EXT_AGENT_PORT > 状态文件
-//! {appData}/agent-runtime/external-agent.json（端口冲突 +1 重试的兜底）；
-//! token：BBC_EXT_AGENT_TOKEN > {appData}/agent-runtime/external-agent-token。
+//! ~/.baobaochat/external-agent.json（三次收正 2026-11-27：总入口固定于
+//! ~/.baobaochat；旧 {appData}/agent-runtime/ 路径兜底读——存量安装未重启场景）；
+//! token：BBC_EXT_AGENT_TOKEN > ~/.baobaochat/external-agent-token > 旧路径。
 //! App 未打开 → 连接失败，口径「BaobaoChat 未运行（接入面随 App 生命周期）」。
 //!
 //! HTTP 为手写回环裸 TCP（与 bbrt-mcp/bbrt-aigw v0.1 口径一致：不引 HTTP 库；
@@ -82,11 +83,10 @@ fn discover(port_override: Option<u16>) -> Result<Endpoint, String> {
         .or_else(|| std::env::var("BBC_EXT_AGENT_PORT").ok().and_then(|p| p.parse().ok()))
         .or_else(|| read_status_port())
         .unwrap_or(DEFAULT_PORT);
-    let dir = app_data_dir()?;
     let token = std::env::var("BBC_EXT_AGENT_TOKEN")
         .ok()
         .filter(|t| !t.is_empty())
-        .or_else(|| std::fs::read_to_string(dir.join("external-agent-token")).ok())
+        .or_else(|| read_first(&["external-agent-token"]))
         .map(|t| t.trim().to_string())
         .unwrap_or_default();
     Ok(Endpoint {
@@ -95,33 +95,52 @@ fn discover(port_override: Option<u16>) -> Result<Endpoint, String> {
     })
 }
 
-/// 平台 appData 目录（tauri identifier；更名史 42c3bd3：com.baobaowork.client
-/// → com.baobaochat.client——新优先、旧兜底，存量安装不搬家）
-fn app_data_dir() -> Result<std::path::PathBuf, String> {
+/// 固定总入口 ~/.baobaochat（三次收正 2026-11-27）+ 旧 appData/agent-runtime
+/// 兜底路径表（存量安装壳未重启时令牌/状态文件还在旧位置）
+fn legacy_app_data_dirs() -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
     #[cfg(target_os = "macos")]
-    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support");
+    {
+        let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("Library/Application Support");
+        out.push(base.join("com.baobaochat.client/agent-runtime"));
+        out.push(base.join("com.baobaowork.client/agent-runtime")); // 更名史 42c3bd3
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = std::path::PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
-        format!("{}/.local/share", std::env::var("HOME").unwrap_or_default())
-    }));
+    {
+        let base = std::path::PathBuf::from(std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| {
+            format!("{}/.local/share", std::env::var("HOME").unwrap_or_default())
+        }));
+        out.push(base.join("com.baobaochat.client/agent-runtime"));
+    }
     #[cfg(windows)]
-    let base = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
-    for id in ["com.baobaochat.client", "com.baobaowork.client"] {
-        let dir = base.join(id).join("agent-runtime");
-        if dir.exists() {
-            return Ok(dir);
+    {
+        let base = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+        out.push(base.join("com.baobaochat.client/agent-runtime"));
+        out.push(base.join("com.baobaowork.client/agent-runtime"));
+    }
+    out
+}
+
+/// 按发现顺序读文件：~/.baobaochat 优先，旧 appData 路径兜底
+fn read_first(names: &[&str]) -> Option<String> {
+    let mut dirs = vec![std::path::PathBuf::from(
+        std::env::var("HOME").unwrap_or_default(),
+    )
+    .join(".baobaochat")];
+    dirs.extend(legacy_app_data_dirs());
+    for dir in dirs {
+        for name in names {
+            if let Ok(txt) = std::fs::read_to_string(dir.join(name)) {
+                return Some(txt);
+            }
         }
     }
-    Err(format!(
-        "未找到 BaobaoChat 数据目录（{}/com.baobaochat.client/agent-runtime）——请先打开 BaobaoChat",
-        base.display()
-    ))
+    None
 }
 
 fn read_status_port() -> Option<u16> {
-    let dir = app_data_dir().ok()?;
-    let txt = std::fs::read_to_string(dir.join("external-agent.json")).ok()?;
+    let txt = read_first(&["external-agent.json"])?;
     serde_json::from_str::<Value>(&txt).ok()?["port"].as_u64().map(|p| p as u16)
 }
 

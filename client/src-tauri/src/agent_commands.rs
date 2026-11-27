@@ -435,15 +435,20 @@ pub fn auth_clear_token(host: Host) -> Result<(), String> {
 // ── 工作空间位置（D40 增量，2026-11-27 二次拍板：账号数据根可整体挪动，
 //    ~/.baobaochat 只留地址索引 accounts/<uid>.json；动机=Windows AppData 全在 C 盘） ──
 
-/// 位置查询（设置页显示当前用户目录/默认位置/是否默认/工作区路径）
+/// 位置查询（设置页 + 登录后 setup 检测双消费）：initialized=索引存在（缺失=
+/// 首次登录待向导）；dataRoot=当前生效的数据根父目录；defaultDataRoot=默认兜底
 #[tauri::command(async)]
 pub fn workspace_location_get(host: Host) -> Result<Value, String> {
     let (uid, _) = host.current_user();
+    let initialized = !uid.is_empty() && crate::workspace_root::is_initialized(&uid);
     Ok(json!({
         "uid": uid,
         "loggedIn": !uid.is_empty(),
+        "initialized": initialized,
         "userDir": host.user_data_dir().ok().map(|p| p.display().to_string()),
-        "defaultUserDir": host.data_dir().join(format!("u-{uid}")).display().to_string(),
+        "dataRoot": crate::workspace_root::resolve_custom_root(&uid)
+            .map(|p| p.display().to_string()),
+        "defaultDataRoot": crate::workspace_root::default_data_root().display().to_string(),
         "isDefault": uid.is_empty() || crate::workspace_root::is_default_location(&uid),
         "agentWorkspace": host.user_workspace().ok().map(|p| p.display().to_string()),
         "workspaceEnvPinned": host.workspace_env_pinned(),
@@ -465,8 +470,10 @@ fn relocate_guard(
     Ok(())
 }
 
-/// 挪动工作空间到新位置：守卫 → 目标校验（空目录/新路径、与现状不嵌套）→
-/// relocate_user_root（杀 RT+搬数据目录+搬工作区+重写索引+跟随者重绑）
+/// 挪动工作空间到新位置（含 setup 初始化：首次登录向导两个选择都走本命令——
+/// 选默认传 defaultDataRoot，relocate 幂等初始化只落索引不报错）：守卫 →
+/// 目标校验（空目录/新路径、与现状不嵌套）→ relocate_user_root（杀 RT+搬数据
+/// 目录（工作区随根整体走）+重写索引+跟随者重绑）
 #[tauri::command(async)]
 pub fn workspace_location_set(
     host: Host,
@@ -484,37 +491,39 @@ pub fn workspace_location_set(
     if target.as_os_str().is_empty() {
         return Err("目标目录不能为空".into());
     }
-    let old_data = host.user_data_dir()?;
-    let old_ws = host.user_workspace()?;
-    if target.exists() {
-        let empty_dir = target.is_dir()
-            && std::fs::read_dir(&target)
-                .map(|mut d| d.next().is_none())
-                .unwrap_or(false);
-        if !empty_dir {
-            return Err("目标目录已存在且非空，请选择空目录或新路径".into());
+    let uninitialized = !crate::workspace_root::is_initialized(&uid);
+    // 未初始化（setup）：目标已含当前兜底位置，跳过同位校验由 relocate 幂等化处理
+    if !uninitialized {
+        let old_data = host.user_data_dir()?;
+        if target.exists() {
+            let empty_dir = target.is_dir()
+                && std::fs::read_dir(&target)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+            if !empty_dir {
+                return Err("目标目录已存在且非空，请选择空目录或新路径".into());
+            }
         }
-    }
-    let _ = std::fs::create_dir_all(&target);
-    let target_c = std::fs::canonicalize(&target).map_err(|e| format!("目标目录不可访问: {e}"))?;
-    // 拒绝与现状互相嵌套/同位（搬进自己内部=数据被吞）；机器级根一并纳管
-    let machine_c =
-        std::fs::canonicalize(host.data_dir()).map_err(|e| format!("机器级数据根不可访问: {e}"))?;
-    for old in [old_data, old_ws] {
-        let old_c = std::fs::canonicalize(&old).unwrap_or(old);
+        let _ = std::fs::create_dir_all(&target);
+        let target_c =
+            std::fs::canonicalize(&target).map_err(|e| format!("目标目录不可访问: {e}"))?;
+        // 拒绝与现状互相嵌套/同位（搬进自己内部=数据被吞）；总入口根一并纳管
+        let entry_c =
+            std::fs::canonicalize(host.data_dir()).map_err(|e| format!("总入口根不可访问: {e}"))?;
+        let old_c = std::fs::canonicalize(&old_data).unwrap_or(old_data);
         if old_c == target_c
             || crate::workspace_root::is_inside(&target_c, &old_c)
             || crate::workspace_root::is_inside(&old_c, &target_c)
         {
-            return Err("目标目录不能与当前数据目录/工作区相同或互相嵌套".into());
+            return Err("目标目录不能与当前数据目录相同或互相嵌套".into());
         }
+        if crate::workspace_root::is_inside(&target_c, &entry_c)
+            || crate::workspace_root::is_inside(&entry_c, &target_c)
+        {
+            return Err("目标目录不能与 ~/.baobaochat 总入口相同或互相嵌套".into());
+        }
+        relocate_guard(&host, &schedule_rt)?;
     }
-    if crate::workspace_root::is_inside(&target_c, &machine_c)
-        || crate::workspace_root::is_inside(&machine_c, &target_c)
-    {
-        return Err("目标目录不能与机器级数据根相同或互相嵌套".into());
-    }
-    relocate_guard(&host, &schedule_rt)?;
     host.relocate_user_root(&target)?;
     Ok(json!({
         "userDir": host.user_data_dir()?.display().to_string(),
@@ -522,8 +531,8 @@ pub fn workspace_location_set(
     }))
 }
 
-/// 回默认位置（数据根回 {appData}/agent-runtime/u-{uid}、工作区回
-/// ~/.baobaochat/u-{uid}/workspace）：搬回 + 清地址索引
+/// 回默认位置（数据根回 ~/.baobaochat/data/u-{uid}）：搬回 + 索引改指默认
+/// （不清索引——清了会被判定为未初始化重新触发 setup 向导）
 #[tauri::command(async)]
 pub fn workspace_location_reset(
     host: Host,
@@ -542,7 +551,7 @@ pub fn workspace_location_reset(
             "agentWorkspace": host.user_workspace()?.display().to_string(),
         }));
     }
-    let target = host.data_dir().clone();
+    let target = crate::workspace_root::default_data_root();
     let target_user = target.join(format!("u-{uid}"));
     if target_user.exists() {
         return Err("默认位置已有同名数据目录（疑似残留），先手工清理再回迁".into());

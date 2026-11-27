@@ -1,23 +1,22 @@
 //! 认证宿主命令（D28 批0/Q0）：稳定设备号生成与持久化；登录态钥匙串托管（Q0-1）。
-//! did 是普通标识非机密 → 存 app 配置目录明文（钥匙串留给 refresh token）。
+//! did 是普通标识非机密 → 存固定总入口 ~/.baobaochat/device-id 明文（三次收正
+//! 2026-11-27：appData 不再存放业务数据；旧 app_config_dir 的 device-id 首读迁移，
+//! did 变更会连坐 refresh token 设备绑定，一次文件搬运换零重登）。
 //! 全部声明 `(async)`（2026-11-23 登录卡死修复）：钥匙串/文件 IO 不占主线程——
 //! 同步命令会在 WebView2 主线程内联执行，Credential Manager RPC 慢时整窗冻结。
 
 use std::fs;
 use tauri::Manager;
 
-fn device_id_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path()
-        .app_config_dir()
-        .map_err(|e| format!("配置目录不可用: {e}"))
-        .map(|d| d.join("device-id"))
+fn device_id_path() -> Result<std::path::PathBuf, String> {
+    Ok(crate::workspace_root::entry_root().join("device-id"))
 }
 
-/// 稳定设备号（Q0-3）：首启生成 uuid v4 落 app 配置目录，此后跨启动复用同一值。
+/// 稳定设备号（Q0-3）：首启生成 uuid v4 落 ~/.baobaochat/device-id，此后跨启动复用同一值。
 /// 三处消费：登录/refresh 的 did 绑定（03 §2.2）、WS 连接认证、OBO agent_session_id 归因前缀。
 #[tauri::command(async)]
 pub fn device_id(app: tauri::AppHandle) -> Result<String, String> {
-    let path = device_id_path(&app)?;
+    let path = device_id_path()?;
     if let Some(v) = fs::read_to_string(&path)
         .ok()
         .map(|s| s.trim().to_string())
@@ -25,7 +24,28 @@ pub fn device_id(app: tauri::AppHandle) -> Result<String, String> {
     {
         return Ok(v);
     }
-    fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("目录创建失败: {e}"))?;
+    // 旧位置迁移（三次收正：appData → ~/.baobaochat）
+    if let Ok(old) = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("配置目录不可用: {e}"))
+        .map(|d| d.join("device-id"))
+    {
+        if let Some(v) = fs::read_to_string(&old)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&path, &v);
+            return Ok(v);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("目录创建失败: {e}"))?;
+    }
     let did = uuid::Uuid::new_v4().to_string();
     fs::write(&path, &did).map_err(|e| format!("写入失败: {e}"))?;
     Ok(did)

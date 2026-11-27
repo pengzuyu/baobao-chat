@@ -18,8 +18,12 @@ import { Button } from '../../../shared/ui/Button';
 interface WorkspaceLocation {
   uid: string;
   loggedIn: boolean;
+  /** 地址索引存在=已初始化（缺失=首次登录走 setup 向导） */
+  initialized: boolean;
   userDir: string | null;
-  defaultUserDir: string;
+  /** 当前生效的数据根父目录（索引指向；未初始化为 null） */
+  dataRoot: string | null;
+  defaultDataRoot: string;
   isDefault: boolean;
   agentWorkspace: string | null;
   workspaceEnvPinned: boolean;
@@ -112,8 +116,11 @@ export function WorkspaceLocationSection() {
           <>
             <Typography.Text style={{ wordBreak: 'break-all' }}>
               当前位置：{info.userDir ?? '—'}
-              {!info.isDefault && (
-                <Typography.Text type="warning">（已自定位置，默认 {info.defaultUserDir}）</Typography.Text>
+              {!info.isDefault && info.dataRoot && (
+                <Typography.Text type="warning">（已自定位置，数据根 {info.dataRoot}）</Typography.Text>
+              )}
+              {info.loggedIn && !info.initialized && (
+                <Typography.Text type="warning">（未初始化——重新登录将进入位置选择向导）</Typography.Text>
               )}
             </Typography.Text>
             <Typography.Text type="secondary" style={{ wordBreak: 'break-all', fontSize: 12 }}>

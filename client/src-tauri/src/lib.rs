@@ -175,21 +175,20 @@ pub fn run() {
                 app.deep_link()
                     .on_open_url(move |event| forward(event.urls()));
             }
-            // Agent 宿主桥：机器级数据根={appData}/agent-runtime（接入面端口/令牌、bbrt.log）；
-            // 用户数据按 u-{uid} 分区（D40）；事件泵→WebView（agent://event）
+            // Agent 宿主桥：固定总入口根=~/.baobaochat（三次收正 2026-11-27：设备号/
+            // 接入面令牌/bbrt.log/调度锁/公司日历/地址索引都在这，默认数据根兜底=data/；
+            // appData 不再存放业务数据）；用户数据按 u-{uid} 分区（D40）；事件泵→WebView
             let handle = app.handle().clone();
-            let data_dir = handle
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app_data_dir 不可用: {e}"))?
-                .join("agent-runtime");
+            let data_dir = workspace_root::entry_root();
+            // 全新装机首启确保入口存在（后续 device-id/接入面令牌/调度锁落盘都依赖）
+            let _ = std::fs::create_dir_all(&data_dir);
             // 外部智能体接入面（D30 批1）：ExtHub 先建——emit 闭包 fan-out
             // （WebView + ExtHub.dispatch 任务状态机）+ 命令层防环查询共用
             let hub = Arc::new(ext_agent::ExtHub::new());
             let hub_emit = hub.clone();
             // D35 定时任务：本地调度（tasks/runs/calendar）+ 事件旁路（会话状态→run）。
-            // 机器级目录只放调度锁与公司日历；任务/历史随用户登录重绑到 u-{uid}/schedules（D40）
-            let schedule_store = schedule::Store::open(data_dir.join("schedules"))?;
+            // 机器级目录只放调度锁与公司日历；任务/历史随用户登录重绑到 <dataRoot>/u-{uid}/schedules（D40）
+            let schedule_store = schedule::Store::open(data_dir.join("scheduler"))?;
             let schedule_rt = schedule::Runtime::new(app.handle().clone(), schedule_store);
             let rt_emit = schedule_rt.clone();
             let emit = Arc::new(move |mut payload: serde_json::Value| {
