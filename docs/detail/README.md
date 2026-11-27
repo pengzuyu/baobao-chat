@@ -52,6 +52,7 @@
 
 | D38 | [统一身份票据与生态MCP验签设计](D38-统一身份票据与生态MCP验签设计.md) | 03/D22/D26/D28/10 | **agent 票 ES256 单票制**（统一单票/内部 HS256 票退役 corp·aigw 逻辑受众 bbc-corp·bbc-aigw 收编）：aud=目的地（生态=MCP 端点 URL 零登记、公开 jwks+本地验签+60s 容差+alg 白名单）·换票装配驱动（没装就没票·四触发点事件驱动·票据代齐进齐出·运行时纯内存查取零网络）·scope 默认用户全量（x-bbc-auth.scope 可收窄）·url 只许打包写死（BBC_SERVER_URL 部署变量与管理员改 url 永久否决·禁 CONFIG）·主令牌回落删除（换票失败不发票 401）·kid 改公钥指纹·stdio 永不需要令牌·旧 `${BBC_USER_TOKEN}` 写法装配器归一·零新表零新 env 零迁移 |
 | D39 | [插件README与市场统计元数据设计](D39-插件README与市场统计元数据设计.md) | D22/D34/D38 | **插件市场说明文档+统计信号补全**：README.md 双位置识别（包根优先→命中清单目录内，只认大写，≤64KB 超限拒，CRLF 归一）·**插件级元数据随最新上传对齐**（与 name/description 同组非版本快照，版本行不存）·仅 detail 口返回（列表不背长文，repo 单查 GetPluginReadme）·装机数=COUNT GROUP BY 当前装机口径（每用户一行天然去重/卸载即减，不做累计计数器）·个人插件前端隐藏装机数·readme 远程图片一律拦截（MarkdownText 加 blockRemoteImages prop 防 beacon，文本链接保留）·updated_at 顺带透出·管理端 v0 只加装机数列 |
+| D40 | [本地数据按用户分区详细设计](D40-本地数据按用户分区详细设计.md) | D19/D22/D23/D28/D30/D35 | **桌面端本地状态按登录用户隔离**：机器级根 `{appData}/agent-runtime/` 下加 `u-{uid}/` 一层（runtime.db/记忆/插件/个人 MCP/定时任务/附件授权）+ 默认工作区 `~/.baobaochat/u-{uid}/workspace`·bbrt 零改动（env BBC_RT_DATA_DIR/BBC_RT_DEFAULT_WORKSPACE 注入）·`switch_user` 唯一切换入口（持 spawn_lock 停旧 RT→清缓存→通知跟随模块重绑·泵代际防旧泵清掉新 RT 句柄·请求归属复核）·未登录拒绝会话命令与外部接入面·定时任务仅登录期间调度·前端登录先等 `auth_switch_user`·登出=遮罩→按序清理→整页重载·用户级偏好键带 uid·**存量零迁移作废**·顺修 keyring 裸依赖=内存 mock（refresh token/密钥从未落盘，按平台开 feature+启动自检） |
 
 ## 模板（D01 §13）
 
