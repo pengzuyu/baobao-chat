@@ -415,31 +415,27 @@ impl AgentHost {
         &self.data_dir
     }
 
-    /// 用户级数据根（D40）= `<dataRoot>/u-{uid}`：runtime.db、记忆、插件/技能/专家、
+    /// 用户级数据根（D40）= `<根工作空间>/u-{uid}`：runtime.db、记忆、插件/技能/专家、
     /// 个人 MCP、定时任务、附件授权等一切用户数据的落盘点——换账号互不可见。
-    /// dataRoot 解析（三次收正）：地址索引命中=自选位置；缺失=未初始化，回落默认
-    /// `~/.baobaochat/data`（首次登录走 setup 向导初始化，headless 期间兜底可用）。
+    /// 根工作空间解析（四次收正）：规范目录地址索引命中=自选位置；缺失=未初始化，
+    /// 回落默认 `~/.baobaochat`（启动向导一次性初始化，headless 期间兜底可用）。
     /// 未登录 Err（登出即 RT 已停，会话类命令无从谈起）
     pub fn user_data_dir(&self) -> Result<PathBuf, String> {
         let (uid, _) = self.current_user();
-        Self::user_dir_full(&uid)
+        Self::user_dir_full(&self.data_dir, &uid)
     }
 
-    /// 用户目录解析单源：自选根（地址索引）> 默认根（~/.baobaochat/data）。
-    /// user_data_dir/user_scope/relocate 共用，保证三处看到同一位置
-    fn user_dir_full(uid: &str) -> Result<PathBuf, String> {
+    /// 用户目录解析单源：根工作空间（规范目录索引）+ uid。user_data_dir/user_scope
+    /// /relocate 共用，保证多处看到同一位置
+    fn user_dir_full(machine_root: &Path, uid: &str) -> Result<PathBuf, String> {
         let name = user_dir_name(uid)?;
-        let data_root = match crate::workspace_root::resolve_custom_root(uid) {
-            Some(root) => root,
-            None => crate::workspace_root::default_data_root(),
-        };
-        Ok(data_root.join(name))
+        Ok(crate::workspace_root::resolve_root(machine_root).join(name))
     }
 
     /// 当前用户作用域（D40；跟随模块重绑的依据）
     pub fn user_scope(&self) -> UserScope {
         let (uid, _) = self.current_user();
-        let data_dir = Self::user_dir_full(&uid).ok();
+        let data_dir = Self::user_dir_full(&self.data_dir, &uid).ok();
         UserScope { uid, data_dir }
     }
 
@@ -477,30 +473,27 @@ impl AgentHost {
             .count()
     }
 
-    /// 挪动当前用户数据根到新位置（设置页「更改位置」；setup 向导初始化；回默认
-    /// 位置=new_root 传默认数据根 `~/.baobaochat/data`，此时索引指向默认而非清除——
-    /// 清除会被判定为未初始化重新触发向导）。
+    /// 挪动**根工作空间**到新位置（四次收正：启动向导初始化 / 设置页整体迁移动 /
+    /// 回默认位置=new_root 传 `~/.baobaochat`，索引指向默认而非清除——清除会被判定
+    /// 为未初始化重新触发向导）。**不分用户**：所有 `u-{uid}` 一起搬（大家一起迁移）。
     ///
-    /// 流程：杀 RT（持 sqlite/日志句柄，Windows 文件锁须先于搬文件）→ 搬数据目录
-    /// （工作区恒在其内，随根整体走，无单独搬移分支）→ 重写地址索引 → 通知跟随者
-    /// 按新作用域重绑（定时任务/附件授权/外部任务表，与 switch_user 同一条 hooks 链）。
+    /// 流程：杀 RT（持 sqlite/日志句柄，Windows 文件锁须先于搬文件）→ 搬旧根下全部
+    /// `u-{uid}` 用户目录到新根 → 写规范目录索引 → 通知跟随者按当前作用域重绑
+    /// （定时任务/附件授权/外部任务表，与 switch_user 同一条 hooks 链；未登录时作用
+    /// 域为空=纯解绑，登录用户启动向导场景天然安全）。
     /// 搬移失败时旧目录保持完整（拷贝阶段不动源），RT 由下条命令在旧位置惰性重拉，
     /// 索引未写=解析仍指旧位置，状态一致。
-    /// 幂等初始化：未初始化（索引缺失）且目标=当前解析位置（即首次登录选「使用默认
+    /// 幂等初始化：未初始化（索引缺失）且目标=当前解析位置（即启动向导选「使用默认
     /// 位置」）→ 跳过搬移只写索引+回调，不报「目标位置与当前相同」。
-    pub fn relocate_user_root(&self, new_root: &Path) -> Result<(), String> {
-        let (uid, _) = self.current_user();
-        if uid.is_empty() {
-            return Err(NOT_LOGGED_IN.into());
-        }
-        let name = user_dir_name(&uid)?;
-        let old_data = Self::user_dir_full(&uid)?;
-        let new_data = new_root.join(&name);
-        let uninitialized = !crate::workspace_root::is_initialized(&uid);
-        if old_data == new_data {
+    pub fn relocate_workspace_root(&self, new_root: &Path) -> Result<(), String> {
+        let old_root = crate::workspace_root::resolve_root(&self.data_dir);
+        let uninitialized = !crate::workspace_root::is_initialized(&self.data_dir);
+        let old_canon = std::fs::canonicalize(&old_root).unwrap_or_else(|_| old_root.clone());
+        let new_canon = std::fs::canonicalize(new_root).unwrap_or_else(|_| new_root.to_path_buf());
+        if old_canon == new_canon {
             if uninitialized {
-                // setup 选了默认位置：目录已在兜底处，仅落索引完成初始化
-                crate::workspace_root::write_account_index(&uid, new_root)?;
+                // 启动向导选了默认位置：目录已在兜底处，仅落索引完成初始化
+                crate::workspace_root::write_root_index(&self.data_dir, new_root)?;
                 let scope = self.user_scope();
                 let hooks = self.user_hooks.lock().unwrap().clone();
                 for hook in hooks {
@@ -513,17 +506,27 @@ impl AgentHost {
         // 杀 RT 先于搬文件
         self.shared.kill_child();
         self.shared.sessions.lock().unwrap().clear();
-        // 搬数据目录（不存在=新账号零数据，直接落索引）
-        if old_data.exists() {
-            if let Some(parent) = new_data.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("目标目录创建失败: {e}"))?;
+        // 搬全部用户目录（u-* 前缀命名空间；非 u-* 的陌生条目留在原地不拖走）
+        if old_root.exists() {
+            std::fs::create_dir_all(new_root).map_err(|e| format!("目标目录创建失败: {e}"))?;
+            let mut moved = 0usize;
+            for entry in std::fs::read_dir(&old_root).map_err(|e| format!("旧根读取失败: {e}"))? {
+                let entry = entry.map_err(|e| format!("旧根遍历失败: {e}"))?;
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with("u-") || !entry.path().is_dir() {
+                    continue;
+                }
+                crate::workspace_root::move_dir(&entry.path(), &new_root.join(&name))?;
+                moved += 1;
             }
-            crate::workspace_root::move_dir(&old_data, &new_data)?;
-        } else if let Some(parent) = new_data.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("目标目录创建失败: {e}"))?;
+            if moved == 0 {
+                let _ = std::fs::remove_dir(new_root); // 空根迁移：清掉刚建的目标目录
+            }
+        } else {
+            std::fs::create_dir_all(new_root).map_err(|e| format!("目标目录创建失败: {e}"))?;
         }
-        crate::workspace_root::write_account_index(&uid, new_root)?;
-        // 通知跟随者按新作用域重绑（同 switch_user 一条链）
+        crate::workspace_root::write_root_index(&self.data_dir, new_root)?;
+        // 通知跟随者按当前作用域重绑（同 switch_user 一条链）
         let scope = self.user_scope();
         let hooks = self.user_hooks.lock().unwrap().clone();
         for hook in hooks {
@@ -2026,7 +2029,7 @@ mod tests {
     fn switch_user_rescopes_data_dir_and_clears_caches() {
         let _guard = WS_OVERRIDE_LOCK.lock().unwrap();
         let dir = tmp_dir("switch");
-        crate::workspace_root::use_default_data_root_for_test(Some(dir.join("data")));
+        crate::workspace_root::use_default_root_for_test(Some(dir.join("ws")));
         let host = host_for(&dir);
         let env_workspace = std::env::var("BBC_RT_DEFAULT_WORKSPACE").is_ok();
         // 未登录：无用户级目录、会话类命令拒绝
@@ -2052,7 +2055,7 @@ mod tests {
         }));
 
         assert!(host.switch_user("7", "张三"));
-        assert_eq!(host.user_data_dir().unwrap(), dir.join("data").join("u-7"));
+        assert_eq!(host.user_data_dir().unwrap(), dir.join("ws").join("u-7"));
         if !env_workspace {
             assert_eq!(user_workspace_suffix(&host), "u-7/workspace");
         }
@@ -2066,7 +2069,7 @@ mod tests {
         );
         assert_eq!(
             seen.lock().unwrap().as_slice(),
-            [("7".to_string(), Some(dir.join("data").join("u-7")))]
+            [("7".to_string(), Some(dir.join("ws").join("u-7")))]
         );
 
         // 同 uid 仅改名：不算切换、不触发跟随者
@@ -2076,7 +2079,7 @@ mod tests {
 
         // 换用户：目录随 uid 变
         assert!(host.switch_user("8", "王五"));
-        assert_eq!(host.user_data_dir().unwrap(), dir.join("data").join("u-8"));
+        assert_eq!(host.user_data_dir().unwrap(), dir.join("ws").join("u-8"));
 
         // 登出：切到空用户，作用域无目录
         assert!(host.switch_user("", ""));
@@ -2085,7 +2088,7 @@ mod tests {
             seen.lock().unwrap().last().unwrap(),
             &("".to_string(), None)
         );
-        crate::workspace_root::use_default_data_root_for_test(None);
+        crate::workspace_root::use_default_root_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2099,69 +2102,75 @@ mod tests {
         parts[parts.len() - 2..].join("/")
     }
 
-    /// 挪动用户数据根全链路（D40 增量 2026-11-27 二次拍板）：默认→自选（数据搬移/
-    /// 索引落盘/跟随者按新作用域回调/工作区解析跟走）→ 自选→默认（搬回/索引清除）。
-    /// accounts 目录用测试覆写，不读写真 HOME；默认布局的工作区分居搬移分支由
-    /// 「默认工作区不存在则跳过」天然覆盖（真 HOME 不预置目录）
+    /// 挪动根工作空间全链路（四次收正 2026-11-27）：默认→自选（**全部用户一起搬**
+    /// /索引落规范目录/跟随者按当前作用域回调/工作区解析跟走）→ 回默认（搬回+索引
+    /// 改指默认）；未初始化同位=幂等只落索引。默认根覆写隔离真 HOME；索引随宿主
+    /// 参数走（machine_root）天然自密
     #[test]
-    fn relocate_user_root_moves_data_and_follows_hooks() {
+    fn relocate_workspace_root_moves_all_users_together() {
         let _guard = WS_OVERRIDE_LOCK.lock().unwrap();
         let dir = tmp_dir("relocate");
-        let accounts = tmp_dir("relocate-accounts");
         let custom = dir.join("custom-root");
-        let default_root = dir.join("data");
-        crate::workspace_root::use_accounts_dir_for_test(Some(accounts.clone()));
-        crate::workspace_root::use_default_data_root_for_test(Some(default_root.clone()));
-        let host = host_for(&dir);
+        let default_root = dir.join("ws");
+        crate::workspace_root::use_default_root_for_test(Some(default_root.clone()));
+        let host = host_for(&dir); // machine_root=dir：索引落 dir/workspace-root.json
         assert!(host.switch_user("7", "张三"));
 
-        // 预置默认位置数据 + 跟随者捕获
-        let old_data = default_root.join("u-7");
-        std::fs::create_dir_all(old_data.join("eco")).unwrap();
-        std::fs::write(old_data.join("runtime.db"), "db").unwrap();
+        // 预置默认根下两个用户的数据 + 跟随者捕获
+        let u7 = default_root.join("u-7");
+        let u8 = default_root.join("u-8");
+        std::fs::create_dir_all(u7.join("eco")).unwrap();
+        std::fs::write(u7.join("runtime.db"), "db-7").unwrap();
+        std::fs::create_dir_all(&u8).unwrap();
+        std::fs::write(u8.join("runtime.db"), "db-8").unwrap();
         let seen: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         host.on_user_switch(Arc::new(move |s| {
             sink.lock().unwrap().push(s.data_dir.clone())
         }));
 
-        // 未初始化 + 同位（setup 选「使用默认位置」）：幂等只落索引，不报错不搬移
-        host.relocate_user_root(&default_root).unwrap();
-        assert!(crate::workspace_root::is_initialized("7"));
-        assert!(old_data.join("runtime.db").exists()); // 位置未动
+        // 未初始化 + 同位（启动向导选「使用默认位置」）：幂等只落索引，不报错不搬移
+        host.relocate_workspace_root(&default_root).unwrap();
+        assert!(crate::workspace_root::is_initialized(&dir));
+        assert!(u7.join("runtime.db").exists()); // 位置未动
 
-        // 默认 → 自选：数据搬移 + 索引写入 + 解析跟走 + hooks 新作用域
-        host.relocate_user_root(&custom).unwrap();
-        let new_data = custom.join("u-7");
+        // 默认 → 自选：全部用户一起搬 + 索引写入 + 解析跟走 + hooks 新作用域
+        host.relocate_workspace_root(&custom).unwrap();
         assert_eq!(
-            std::fs::read_to_string(new_data.join("runtime.db")).unwrap(),
-            "db"
+            std::fs::read_to_string(custom.join("u-7/runtime.db")).unwrap(),
+            "db-7"
         );
-        assert!(!old_data.exists());
-        assert_eq!(host.user_data_dir().unwrap(), new_data);
-        assert!(!crate::workspace_root::is_default_location("7"));
+        assert_eq!(
+            std::fs::read_to_string(custom.join("u-8/runtime.db")).unwrap(),
+            "db-8"
+        );
+        assert!(!u7.exists() && !u8.exists());
+        assert_eq!(host.user_data_dir().unwrap(), custom.join("u-7"));
+        assert!(!crate::workspace_root::is_default_location(&dir));
         if !host.workspace_env_pinned() {
-            assert_eq!(host.user_workspace().unwrap(), new_data.join("workspace"));
+            assert_eq!(
+                host.user_workspace().unwrap(),
+                custom.join("u-7/workspace")
+            );
         }
         assert_eq!(
             *seen.lock().unwrap().last().unwrap(),
-            Some(new_data.clone())
+            Some(custom.join("u-7"))
         );
 
-        // 自选 → 默认：搬回 + 索引改指默认（不清除，清除=重新触发 setup）
-        host.relocate_user_root(&default_root).unwrap();
-        assert!(std::fs::read_to_string(old_data.join("runtime.db")).unwrap() == "db");
-        assert!(!new_data.exists());
-        assert!(crate::workspace_root::is_default_location("7"));
-        assert_eq!(host.user_data_dir().unwrap(), old_data);
+        // 自选 → 默认：一起搬回 + 索引改指默认（不清除，清除=重新触发启动向导）
+        host.relocate_workspace_root(&default_root).unwrap();
+        assert!(std::fs::read_to_string(u7.join("runtime.db")).unwrap() == "db-7");
+        assert!(std::fs::read_to_string(u8.join("runtime.db")).unwrap() == "db-8");
+        assert!(!custom.join("u-7").exists());
+        assert!(crate::workspace_root::is_default_location(&dir));
+        assert_eq!(host.user_data_dir().unwrap(), u7);
         if !host.workspace_env_pinned() {
             assert_eq!(user_workspace_suffix(&host), "u-7/workspace");
         }
 
-        crate::workspace_root::use_accounts_dir_for_test(None); // 还原覆写防泄漏
-        crate::workspace_root::use_default_data_root_for_test(None);
+        crate::workspace_root::use_default_root_for_test(None); // 还原覆写防泄漏
         let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&accounts);
     }
 
     #[test]

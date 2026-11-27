@@ -28,9 +28,6 @@ interface AuthState {
   lockUntil: number;
   /** 启动静默恢复中（D28 批0）：App 壳显示占位防登录页闪跳 */
   restoring: boolean;
-  /** 工作空间未初始化（D40 增量三次收正）：登录后壳检测地址索引缺失 → 全屏
-   *  setup 向导选数据存储位置；完成/浏览器 dev=false */
-  needsSetup: boolean;
   /** 退出登录进行中（D40）：全屏遮罩「正在退出登录…」，清理按序完成后整页重载 */
   loggingOut: boolean;
 
@@ -73,19 +70,10 @@ function scheduleSilentRefresh(getState: () => AuthState): void {
  * 才恒落新用户目录；壳内 auth_set_token 仍会兜底切换，故此处失败不阻断登录
  */
 async function applyLogin(result: LoginResult): Promise<Partial<AuthState>> {
-  let needsSetup = false;
   if (result.accessToken && isTauriHost()) {
     if (result.user?.uid) {
       try {
         await invoke('auth_switch_user', { userId: result.user.uid, userName: result.user.name });
-        // 工作空间初始化检测（D40 增量三次收正）：地址索引缺失=首次登录 → setup 向导。
-        // 检测失败按已初始化放行（浏览器 dev / 壳旧版本无此命令，不卡登录）
-        try {
-          const loc = await invoke<{ initialized?: boolean }>('workspace_location_get');
-          needsSetup = loc.initialized === false;
-        } catch {
-          needsSetup = false;
-        }
       } catch {
         /* 切换失败不阻断登录：壳内 auth_set_token 兜底 */
       }
@@ -112,13 +100,7 @@ async function applyLogin(result: LoginResult): Promise<Partial<AuthState>> {
     loginStatus: 'idle' as LoginStatus,
     error: null,
     lockUntil: 0,
-    needsSetup,
   };
-}
-
-/** setup 向导完成回调（WorkspaceSetupGate 调用）：落索引后解除门禁进主界面 */
-export function finishWorkspaceSetup(): void {
-  useAuthStore.setState({ needsSetup: false });
 }
 
 /** 退出清理总时限（D40）：任一步卡住也到点重载，不把用户困在「登出中」遮罩上 */
@@ -142,7 +124,7 @@ function settleWithin(step: Promise<unknown>, remainMs: () => number): Promise<v
 }
 
 /** Tauri WebView 探测（与 agent bridge/index.ts 同口径的轻量版，避免跨 feature 依赖） */
-function isTauriHost(): boolean {
+export function isTauriHost(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
@@ -156,7 +138,6 @@ export const useAuthStore = create<AuthState>((set) => ({
   lockUntil: 0,
   restoring: false,
   loggingOut: false,
-  needsSetup: false,
 
   login: async (account, password) => {
     set({ loginStatus: 'submitting', error: null });
@@ -221,7 +202,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     // ③ 本地缓存清理（IM 消息/outbox/游标随账号退出抹除，D03 §6.2 隐私面）
     await settleWithin(import('../../im/api/local').then((m) => m.localLogoutCleanup()), remain);
     // ④ 清登录态并重载（loggingOut 保持 true 到页面卸载——遮罩不闪断）
-    set({ token: null, refreshToken: null, expiresAt: null, user: null, loginStatus: 'idle', error: null, lockUntil: 0, needsSetup: false });
+    set({ token: null, refreshToken: null, expiresAt: null, user: null, loginStatus: 'idle', error: null, lockUntil: 0 });
     window.location.reload();
   },
 

@@ -1,83 +1,62 @@
-//! 工作空间位置（D40 增量，2026-11-27 二次拍板+三次收正）：
+//! 根工作空间定位（D40 增量，2026-11-27 四次收终版）：
 //!
-//! **`~/.baobaochat/` 是软件固定总入口（不可挪动）**——设备号、外部接入面令牌/
-//! 端口发现、调度锁、公司日历、bbrt.log、地址索引都在这，以及**未初始化时的默认
-//! 数据根兜底**（`data/`）。appData（`{appData}/com.baobaochat.client/`）不再存放
-//! 任何我们写入的数据（WebView 自身存储归系统管，非业务数据）。
+//! **规范目录归规范，数据归数据**：
+//! - 机器级文件（device-id/接入面令牌/bbrt.log/调度锁/公司日历）全在平台规范目录
+//!   `{appData}/agent-runtime/`（macOS=~/Library/Application Support、Windows=
+//!   %APPDATA%、Linux=~/.local/share）——随应用卸载被规范管理；
+//! - **根工作空间**（全部用户数据的父目录，用户按 `u-{uid}` 隔离）默认落
+//!   `~/.baobaochat/`（用户家目录、可见好找），app 启动最开始由向导**一次性**
+//!   选择位置（setup 只做一次，不分用户），之后可整体迁移动（所有用户一起搬）。
+//!   每个用户**不再单独**设置位置。
 //!
-//! **可挪动的是「某个用户自己的工作空间」（用户数据根）**：`accounts/<uid>.json`
-//! 地址索引 `{"dataRoot": ...}` 决定其位置；**索引缺失=该账号未初始化**（首次登录
-//! 走 setup 向导选位置，一键默认或自选其它盘）。三态语义：
-//! - 索引缺失 → 未初始化（解析回落默认 `~/.baobaochat/data`，headless/外部调用可用）
-//! - 索引指向默认 → 已初始化且处于默认位置
-//! - 索引指向其它 → 已初始化且自选位置
+//! 根位置记录在规范目录的 `workspace-root.json`（机器级配置一份）：缺失=未初始化
+//! （解析回落默认 `~/.baobaochat`，向导触发）；指向默认=默认位置；指向其它=自选。
 //!
 //! ```text
-//! ~/.baobaochat/                           # 固定总入口
-//! ├── device-id / external-agent-token / external-agent.json / bbrt.log
+//! {appData}/agent-runtime/                  ← 规范目录（机器级，卸载随应用管理）
+//! ├── device-id  external-agent-token/.json  bbrt.log
 //! ├── scheduler/{.scheduler-lock/, calendar-<year>.json}
-//! ├── accounts/<uid>.json                  # 地址索引（缺失=未初始化）
-//! └── data/u-{uid}/                        # 默认数据根（未 setup 兜底）
-//!     └── workspace/                       # 工作区恒在数据根内（随根整体搬移）
-//! <dataRoot>/u-{uid}/                      # setup 自选后的数据根（与默认完全同构）
+//! └── workspace-root.json                   ← 根工作空间地址索引（全局一份）
+//!
+//! <根工作空间>/                             ← 默认 ~/.baobaochat/，setup 可自选其它盘
+//! └── u-{uid}/                              ← 用户数据根（uid 隔离，D40 不变）
+//!     ├── runtime.db(-wal/-shm)  agent/memory/  eco/  schedules/  asset_grants.json
+//!     └── workspace/                        ← 该用户任务文件区（恒在数据根内）
 //! ```
-//! 搬移/初始化语义见 [`crate::agent_bridge::AgentHost::relocate_user_root`]；
-//! uid 已过 agent_bridge::user_dir_name 白名单，此处直接拼文件名不再重复净化。
+//! uid 已过 agent_bridge::user_dir_name 白名单，此处直接拼目录名。
 
 use std::path::{Path, PathBuf};
 
-/// 软件固定总入口 `~/.baobaochat/`。HOME 缺失回落当前目录，与
-/// agent_bridge::home_dir / RT 侧 default_user_workspace 同口径
-pub fn entry_root() -> PathBuf {
+/// 默认根工作空间：`~/.baobaochat/`。HOME 缺失回落当前目录（与
+/// agent_bridge::home_dir / RT 侧 default_user_workspace 同口径）
+pub fn default_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = TEST_DEFAULT_ROOT.lock().unwrap().clone() {
+        return d; // 测试覆写：不落真 HOME
+    }
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| ".".into());
     Path::new(&home).join(".baobaochat")
 }
 
-/// 总入口下 accounts 目录（地址索引所在）
-pub fn accounts_dir() -> PathBuf {
-    #[cfg(test)]
-    if let Some(d) = TEST_ACCOUNTS_DIR.lock().unwrap().clone() {
-        return d; // 测试覆写：relocate 全链路测试不读写真 HOME
-    }
-    entry_root().join("accounts")
+#[cfg(test)]
+static TEST_DEFAULT_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// 测试覆写默认根（仅 cfg(test)；与 WS_OVERRIDE_LOCK 串行锁配套防并行互踩）
+#[cfg(test)]
+pub(crate) fn use_default_root_for_test(dir: Option<PathBuf>) {
+    *TEST_DEFAULT_ROOT.lock().unwrap() = dir;
 }
 
-/// 默认数据根父目录（未初始化兜底）：`~/.baobaochat/data`。用户数据根恒为
-/// `<dataRoot>/u-{uid}`，默认与自选完全同构
-pub fn default_data_root() -> PathBuf {
-    #[cfg(test)]
-    if let Some(d) = TEST_DEFAULT_DATA_ROOT.lock().unwrap().clone() {
-        return d; // 测试覆写：不落真 HOME
-    }
-    entry_root().join("data")
+/// 索引文件：规范目录下的 `workspace-root.json`（机器级配置一份，全局不分用户）
+fn index_path(machine_root: &Path) -> PathBuf {
+    machine_root.join("workspace-root.json")
 }
 
-#[cfg(test)]
-static TEST_DEFAULT_DATA_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// 测试覆写默认数据根（仅 cfg(test)；与 accounts 覆写配套——同进程并行测试
-/// 无第二个消费者）
-#[cfg(test)]
-pub(crate) fn use_default_data_root_for_test(dir: Option<PathBuf>) {
-    *TEST_DEFAULT_DATA_ROOT.lock().unwrap() = dir;
-}
-
-#[cfg(test)]
-static TEST_ACCOUNTS_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// 测试覆写 accounts 目录（仅 cfg(test) 可见；桥级 relocate 测试用——
-/// 单实例语义下同进程并行测试无第二个消费者）。传 None 还原
-#[cfg(test)]
-pub(crate) fn use_accounts_dir_for_test(dir: Option<PathBuf>) {
-    *TEST_ACCOUNTS_DIR.lock().unwrap() = dir;
-}
-
-/// 核心解析（base 注入：测试不突变进程级 HOME）
-fn resolve_from(base: &Path, uid: &str) -> Option<PathBuf> {
-    let idx = base.join(format!("{uid}.json"));
-    let raw = std::fs::read_to_string(idx).ok()?;
+/// 核心解析（machine_root 注入：索引随宿主参数走，测试天然自密）
+fn resolve_from(machine_root: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(index_path(machine_root)).ok()?;
     let v = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
     let p = v["dataRoot"].as_str()?.trim().to_string();
     if p.is_empty() {
@@ -86,59 +65,35 @@ fn resolve_from(base: &Path, uid: &str) -> Option<PathBuf> {
     Some(PathBuf::from(p))
 }
 
-/// 自选数据根（索引命中 Some；缺失/损坏/空值=None=未初始化，回落默认位置）
-pub fn resolve_custom_root(uid: &str) -> Option<PathBuf> {
-    resolve_from(&accounts_dir(), uid)
+/// 根工作空间解析：索引命中=自选位置；缺失/损坏=未初始化，回落默认 `~/.baobaochat`
+pub fn resolve_root(machine_root: &Path) -> PathBuf {
+    resolve_from(machine_root).unwrap_or_else(default_root)
 }
 
-fn has_index_at(base: &Path, uid: &str) -> bool {
-    base.join(format!("{uid}.json")).exists()
+/// 根工作空间是否已初始化（索引存在=setup 已完成；缺失=启动待向导）
+pub fn is_initialized(machine_root: &Path) -> bool {
+    index_path(machine_root).exists()
 }
 
-/// 该账号是否已初始化（索引存在=setup 已完成；缺失=首次登录待向导）
-pub fn is_initialized(uid: &str) -> bool {
-    has_index_at(&accounts_dir(), uid)
-}
-
-/// 当前是否处于默认位置：解析出的数据根与默认 dataRoot 同路（初始化时选了默认、
-/// 或回默认后索引指向默认，都算默认）
-pub fn is_default_location(uid: &str) -> bool {
-    match resolve_custom_root(uid) {
-        Some(root) => root == default_data_root(),
-        None => true, // 未初始化=尚在默认兜底
+/// 当前是否处于默认位置（索引指向默认、或未初始化尚在兜底）
+pub fn is_default_location(machine_root: &Path) -> bool {
+    match resolve_from(machine_root) {
+        Some(root) => root == default_root(),
+        None => true,
     }
 }
 
-fn write_index(base: &Path, uid: &str, root: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(base).map_err(|e| format!("accounts 目录创建失败: {e}"))?;
+/// 写地址索引（setup 初始化/整体迁移完成后调用）
+pub fn write_root_index(machine_root: &Path, root: &Path) -> Result<(), String> {
+    if let Some(parent) = index_path(machine_root).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("规范目录创建失败: {e}"))?;
+    }
     let raw = serde_json::json!({ "version": 1, "dataRoot": root.display().to_string() });
     std::fs::write(
-        base.join(format!("{uid}.json")),
+        index_path(machine_root),
         serde_json::to_string_pretty(&raw).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("地址索引写入失败: {e}"))
-}
-
-/// 写地址索引（setup 初始化/搬移完成后调用；清索引不再使用——清了会被判定为
-/// 未初始化重新触发向导，保留函数仅供测试）
-fn write_at(base: &Path, uid: &str, root: &Path) -> Result<(), String> {
-    write_index(base, uid, root)
-}
-
-/// 清除地址索引=回到未初始化态（下次登录重新进 setup 向导；仅供测试与调试，
-/// 业务链路不使用——「回默认位置」应写索引指向默认而非清除）
-#[allow(dead_code)]
-pub(crate) fn clear_account_index_for_test(uid: &str) -> Result<(), String> {
-    match std::fs::remove_file(accounts_dir().join(format!("{uid}.json"))) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("地址索引删除失败: {e}")),
-    }
-}
-
-/// 写地址索引（setup 初始化/搬移完成后调用）
-pub fn write_account_index(uid: &str, root: &Path) -> Result<(), String> {
-    write_at(&accounts_dir(), uid, root)
 }
 
 /// 整目录搬移：同卷 rename（原子、秒级）；跨卷回退递归拷贝+删源。
@@ -178,20 +133,20 @@ mod tests {
 
     #[test]
     fn 索引解析_缺失未初始化_命中与坏文件回退() {
-        let base = std::env::temp_dir().join(format!("bbc-wsroot-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        // 索引缺失 → 未初始化（None=回落默认）
-        assert!(!has_index_at(&base, "7"));
-        assert_eq!(resolve_from(&base, "7"), None);
+        let machine = std::env::temp_dir().join(format!("bbc-wsroot-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&machine);
+        std::fs::create_dir_all(&machine).unwrap();
+        // 索引缺失 → 未初始化（回落默认根）
+        assert!(!is_initialized(&machine));
         // 命中 → 自选根
-        let moved = base.parent().unwrap().join("D盘模拟/baobao-data");
-        write_at(&base, "7", &moved).unwrap();
-        assert!(has_index_at(&base, "7"));
-        assert_eq!(resolve_from(&base, "7"), Some(moved.clone()));
-        // 坏 JSON → None（未初始化兜底，不 panic）
-        std::fs::write(base.join("8.json"), "not-json").unwrap();
-        assert_eq!(resolve_from(&base, "8"), None);
-        let _ = std::fs::remove_dir_all(&base);
+        let moved = machine.parent().unwrap().join("D盘模拟/baobao-data");
+        write_root_index(&machine, &moved).unwrap();
+        assert!(is_initialized(&machine));
+        assert_eq!(resolve_root(&machine), moved);
+        // 坏 JSON → 未初始化兜底，不 panic
+        std::fs::write(index_path(&machine), "not-json").unwrap();
+        assert_eq!(resolve_root(&machine), default_root());
+        let _ = std::fs::remove_dir_all(&machine);
     }
 
     #[test]

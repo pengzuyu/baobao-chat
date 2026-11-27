@@ -7,7 +7,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { useAuthStore } from '../features/auth/store/auth';
+import { invoke } from '@tauri-apps/api/core';
+import { useAuthStore, isTauriHost } from '../features/auth/store/auth';
 import { WorkspaceSetupGate } from '../features/auth/pages/WorkspaceSetupGate';
 import { ensureDeviceId } from '../shared/deviceId';
 import { OidcConfirmCard } from '../features/auth/components/OidcConfirmCard';
@@ -319,6 +320,22 @@ export function App() {
     });
   }, []);
 
+  // 根工作空间初始化向导（D40 增量四次收正）：App 启动最开始检测规范目录地址
+  // 索引缺失（一次性，不分用户）→ 全屏选数据存储位置（一键默认/自选其它盘），
+  // 完成前不渲染任何业务路由。hook 先于一切提前返回（Hooks 规则）
+  const [workspaceNeedsSetup, setWorkspaceNeedsSetup] = useState(false);
+  useEffect(() => {
+    if (!isTauriHost()) return; // 浏览器 dev / mock 无壳命令，不门禁
+    void (async () => {
+      try {
+        const loc = await invoke<{ initialized?: boolean }>('workspace_root_get');
+        if (loc.initialized === false) setWorkspaceNeedsSetup(true);
+      } catch {
+        /* 壳旧版本无此命令：放行 */
+      }
+    })();
+  }, []);
+
   // 退出登录进行中（D40）：整树卸载只留遮罩——内存态交给随后的整页重载清零。
   // 两个门禁的 hook 都先于提前返回调用（Hooks 规则）
   const loggingOut = useAuthStore((s) => s.loggingOut);
@@ -333,13 +350,10 @@ export function App() {
       </>
     );
   }
-  // 工作空间初始化向导（D40 增量三次收正）：首次登录地址索引缺失 → 全屏选数据
-  // 存储位置（一键默认/自选其它盘），完成前不进任何业务路由
-  const needsSetup = useAuthStore((s) => s.needsSetup);
-  if (needsSetup) {
+  if (workspaceNeedsSetup) {
     return (
       <>
-        <WorkspaceSetupGate />
+        <WorkspaceSetupGate onDone={() => setWorkspaceNeedsSetup(false)} />
         <DevPanel />
       </>
     );
