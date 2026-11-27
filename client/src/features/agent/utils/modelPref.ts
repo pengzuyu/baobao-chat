@@ -6,9 +6,11 @@
  *   共用，不另选供应商的人都走它）/ 'p:<供应商ID>:<模型>'=直达引用（公司级或我的 BYOK）
  * - 失效自愈：记住的直达引用在当前账号的供应商清单（公司级+我的）里找不到时（换账号/
  *   供应商被删/模型下架）回退公司默认并改写偏好，不让新建会话带着死引用去撞网关
+ * - 按用户分区（D40）：键名带 uid——直达引用指向账号自己的供应商，各账号各记各的
  */
 
 import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
+import { userScopedKey } from '../../../shared/utils/userStorage';
 import type { AIProvider } from '../../admin/model/types';
 
 export type ThinkLevel = 'low' | 'medium' | 'high';
@@ -33,7 +35,7 @@ export function isModelRef(value: string): boolean {
 
 export function readModelPref(): ModelPref {
   try {
-    const raw = localStorage.getItem(STORE_KEY);
+    const raw = localStorage.getItem(userScopedKey(STORE_KEY));
     if (!raw) return DEFAULT_PREF;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return DEFAULT_PREF;
@@ -49,7 +51,7 @@ export function readModelPref(): ModelPref {
 
 export function writeModelPref(pref: ModelPref): void {
   try {
-    localStorage.setItem(STORE_KEY, JSON.stringify(pref));
+    localStorage.setItem(userScopedKey(STORE_KEY), JSON.stringify(pref));
   } catch {
     /* 持久化失败静默——仅本次会话生效 */
   }
