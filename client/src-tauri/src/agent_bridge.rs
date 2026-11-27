@@ -415,22 +415,36 @@ impl AgentHost {
 
     /// 用户级数据根（D40）= {data_dir}/u-{uid}：runtime.db、记忆、插件/技能/专家、
     /// 个人 MCP、定时任务、附件授权等一切用户数据的落盘点——换账号互不可见。
+    /// D40 增量（2026-11-27 二次拍板）：地址索引命中时落自选位置
+    /// `<dataRoot>/u-{uid}`（~/.baobaochat/accounts/<uid>.json，缺失=默认位置）。
     /// 未登录 Err（登出即 RT 已停，会话类命令无从谈起）
     pub fn user_data_dir(&self) -> Result<PathBuf, String> {
         let (uid, _) = self.current_user();
-        Ok(self.data_dir.join(user_dir_name(&uid)?))
+        Self::user_dir_full(&self.data_dir, &uid)
+    }
+
+    /// 用户目录解析单源：自选根（地址索引）> 机器级根。user_data_dir/user_scope
+    /// /relocate 共用，保证三处看到同一位置
+    fn user_dir_full(machine_root: &Path, uid: &str) -> Result<PathBuf, String> {
+        let name = user_dir_name(uid)?;
+        Ok(match crate::workspace_root::resolve_custom_root(uid) {
+            Some(root) => root.join(name),
+            None => machine_root.join(name),
+        })
     }
 
     /// 当前用户作用域（D40；跟随模块重绑的依据）
     pub fn user_scope(&self) -> UserScope {
         let (uid, _) = self.current_user();
-        let data_dir = user_dir_name(&uid).ok().map(|n| self.data_dir.join(n));
+        let data_dir = Self::user_dir_full(&self.data_dir, &uid).ok();
         UserScope { uid, data_dir }
     }
 
     /// 当前用户的默认工作空间（D40；与 RT 的 default_user_workspace 同源——RT 侧
     /// 经 env BBC_RT_DEFAULT_WORKSPACE 拿到同一路径）：进程 env 已设则原样透传
-    /// （测试/联调逃生口，不分区）；否则 ~/.baobaochat/u-{uid}/workspace
+    /// （测试/联调逃生口，不分区也不随搬移）；否则自选根命中=`<dataRoot>/u-{uid}/
+    /// workspace`（库与任务文件集中一处），缺失=`~/.baobaochat/u-{uid}/workspace`
+    /// （D40 既有拍板：默认工作区避开 AppData）
     pub fn user_workspace(&self) -> Result<PathBuf, String> {
         if let Some(p) = std::env::var("BBC_RT_DEFAULT_WORKSPACE")
             .ok()
@@ -440,10 +454,107 @@ impl AgentHost {
             return Ok(PathBuf::from(p));
         }
         let (uid, _) = self.current_user();
-        Ok(home_dir()
-            .join(".baobaochat")
-            .join(user_dir_name(&uid)?)
-            .join("workspace"))
+        let name = user_dir_name(&uid)?;
+        if let Some(root) = crate::workspace_root::resolve_custom_root(&uid) {
+            return Ok(root.join(name).join("workspace"));
+        }
+        Ok(home_dir().join(".baobaochat").join(name).join("workspace"))
+    }
+
+    /// 工作区是否为进程 env 逃生口钉死（钉死=不可搬移，get/set 命令据此降级）
+    pub fn workspace_env_pinned(&self) -> bool {
+        std::env::var("BBC_RT_DEFAULT_WORKSPACE")
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 运行中会话数（搬移守卫：有在跑会话不许搬库）
+    pub fn running_session_count(&self) -> usize {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.status == "running" || s.status.starts_with("waiting"))
+            .count()
+    }
+
+    /// 挪动当前用户数据根到新位置（D40 增量：设置页「更改位置」；回默认位置=
+    /// new_root 传机器级根，此时清地址索引）。
+    ///
+    /// 流程：杀 RT（持 sqlite/日志句柄，Windows 文件锁须先于搬文件）→ 搬数据
+    /// 目录 → 搬工作区（默认布局它分居 ~/.baobaochat，单独搬；env 逃生口钉死则
+    /// 不动）→ 重写/清除地址索引 → 通知跟随者按新作用域重绑（定时任务/附件授权/
+    /// 外部任务表，与 switch_user 同一条 hooks 链）。
+    /// 搬移失败时旧目录保持完整（拷贝阶段不动源），RT 由下条命令在旧位置惰性重拉，
+    /// 索引未写=解析仍指旧位置，状态一致。
+    pub fn relocate_user_root(&self, new_root: &Path) -> Result<(), String> {
+        let (uid, _) = self.current_user();
+        if uid.is_empty() {
+            return Err(NOT_LOGGED_IN.into());
+        }
+        let name = user_dir_name(&uid)?;
+        let old_data = Self::user_dir_full(&self.data_dir, &uid)?;
+        let is_reset = new_root == self.data_dir.as_path();
+        let new_data = if is_reset {
+            self.data_dir.join(&name)
+        } else {
+            new_root.join(&name)
+        };
+        if old_data == new_data {
+            return Err("目标位置与当前相同".into());
+        }
+        // 旧工作区（索引读取须先于重写）与目标工作区
+        let ws_pinned = self.workspace_env_pinned();
+        let old_ws = self.user_workspace().ok();
+        let new_ws = if is_reset {
+            home_dir().join(".baobaochat").join(&name).join("workspace")
+        } else {
+            new_data.join("workspace")
+        };
+        // 杀 RT 先于搬文件
+        self.shared.kill_child();
+        self.shared.sessions.lock().unwrap().clear();
+        // 搬数据目录（不存在=新账号零数据，直接落索引）
+        if old_data.exists() {
+            if let Some(parent) = new_data.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("目标目录创建失败: {e}"))?;
+            }
+            crate::workspace_root::move_dir(&old_data, &new_data)?;
+        } else if let Some(parent) = new_data.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("目标目录创建失败: {e}"))?;
+        }
+        // 搬工作区：随数据目录整体搬走则免单独搬；分居（默认布局）才单独搬
+        if !ws_pinned {
+            if let Some(old_ws) = &old_ws {
+                let ws_inside_data = old_ws.starts_with(&old_data);
+                let ws_now = if ws_inside_data {
+                    new_data.join("workspace") // 已随数据目录搬到位
+                } else {
+                    old_ws.clone()
+                };
+                if ws_now != new_ws && ws_now.exists() {
+                    if let Some(parent) = new_ws.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("工作区目标目录创建失败: {e}"))?;
+                    }
+                    crate::workspace_root::move_dir(&ws_now, &new_ws)?;
+                }
+            }
+        }
+        if is_reset {
+            crate::workspace_root::clear_account_index(&uid)?;
+        } else {
+            crate::workspace_root::write_account_index(&uid, new_root)?;
+        }
+        // 通知跟随者按新作用域重绑（同 switch_user 一条链）
+        let scope = self.user_scope();
+        let hooks = self.user_hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(&scope);
+        }
+        Ok(())
     }
 
     /// 登记用户切换跟随者（D40；lib.rs setup 装配期调用）：switch_user 每次实际
@@ -2011,6 +2122,56 @@ mod tests {
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
         parts[parts.len() - 2..].join("/")
+    }
+
+    /// 挪动用户数据根全链路（D40 增量 2026-11-27 二次拍板）：默认→自选（数据搬移/
+    /// 索引落盘/跟随者按新作用域回调/工作区解析跟走）→ 自选→默认（搬回/索引清除）。
+    /// accounts 目录用测试覆写，不读写真 HOME；默认布局的工作区分居搬移分支由
+    /// 「默认工作区不存在则跳过」天然覆盖（真 HOME 不预置目录）
+    #[test]
+    fn relocate_user_root_moves_data_and_follows_hooks() {
+        let dir = tmp_dir("relocate");
+        let accounts = tmp_dir("relocate-accounts");
+        let custom = dir.join("custom-root");
+        crate::workspace_root::use_accounts_dir_for_test(Some(accounts.clone()));
+        let host = host_for(&dir);
+        assert!(host.switch_user("7", "张三"));
+
+        // 预置默认位置数据 + 跟随者捕获
+        let old_data = dir.join("u-7");
+        std::fs::create_dir_all(old_data.join("eco")).unwrap();
+        std::fs::write(old_data.join("runtime.db"), "db").unwrap();
+        let seen: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        host.on_user_switch(Arc::new(move |s| {
+            sink.lock().unwrap().push(s.data_dir.clone())
+        }));
+
+        // 默认 → 自选：数据搬移 + 索引写入 + 解析跟走 + hooks 新作用域
+        host.relocate_user_root(&custom).unwrap();
+        let new_data = custom.join("u-7");
+        assert_eq!(std::fs::read_to_string(new_data.join("runtime.db")).unwrap(), "db");
+        assert!(!old_data.exists());
+        assert_eq!(host.user_data_dir().unwrap(), new_data);
+        assert!(!crate::workspace_root::is_default_location("7"));
+        if !host.workspace_env_pinned() {
+            assert_eq!(host.user_workspace().unwrap(), new_data.join("workspace"));
+        }
+        assert_eq!(*seen.lock().unwrap().last().unwrap(), Some(new_data.clone()));
+
+        // 自选 → 默认：搬回 + 索引清除
+        host.relocate_user_root(&dir).unwrap(); // new_root=机器级根=回默认
+        assert!(std::fs::read_to_string(old_data.join("runtime.db")).unwrap() == "db");
+        assert!(!new_data.exists());
+        assert!(crate::workspace_root::is_default_location("7"));
+        assert_eq!(host.user_data_dir().unwrap(), old_data);
+        if !host.workspace_env_pinned() {
+            assert_eq!(user_workspace_suffix(&host), "u-7/workspace");
+        }
+
+        crate::workspace_root::use_accounts_dir_for_test(None); // 还原覆写防泄漏
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&accounts);
     }
 
     #[test]

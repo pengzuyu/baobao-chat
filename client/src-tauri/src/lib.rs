@@ -14,6 +14,7 @@ pub mod ext_agent;
 pub mod mcp_commands;
 pub mod plugin_commands;
 pub mod schedule;
+pub mod workspace_root;
 
 use std::sync::Arc;
 
@@ -259,6 +260,9 @@ pub fn run() {
             agent_commands::memory_delete,
             agent_commands::memory_forget,
             agent_commands::auth_switch_user,
+            agent_commands::workspace_location_get,
+            agent_commands::workspace_location_set,
+            agent_commands::workspace_location_reset,
             agent_commands::auth_set_token,
             agent_commands::auth_clear_token,
             auth_commands::device_id,

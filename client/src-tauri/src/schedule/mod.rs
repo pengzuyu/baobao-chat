@@ -514,6 +514,12 @@ impl Runtime {
         self.engine_running.store(on, Ordering::SeqCst);
     }
 
+    /// 有未收口的 run（D40 增量：搬移工作空间守卫——运行中任务不许搬库，
+    /// 否则进行中状态映射随目录搬移断链）
+    pub fn has_active_runs(&self) -> bool {
+        !self.sessions.lock().unwrap().is_empty()
+    }
+
     /// 用户切换跟随（D40；lib.rs 经 host.on_user_switch 登记）：清 session→run 映射
     /// （在途 run 属上一个用户的 RT，已随切换停掉）→ Store 重绑到新用户目录 →
     /// 有新用户则收尾其遗留 running/waiting_approval 并做补跑扫描（错过的按既有规则：

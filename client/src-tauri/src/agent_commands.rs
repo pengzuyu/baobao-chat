@@ -6,6 +6,7 @@
 //! 事件回流：agent_bridge 事件泵 → app.emit("agent://event", payload)（setup 装配注入）。
 
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::State;
 
@@ -429,4 +430,127 @@ pub fn auth_set_token(
 pub fn auth_clear_token(host: Host) -> Result<(), String> {
     host.clear_token();
     Ok(())
+}
+
+// ── 工作空间位置（D40 增量，2026-11-27 二次拍板：账号数据根可整体挪动，
+//    ~/.baobaochat 只留地址索引 accounts/<uid>.json；动机=Windows AppData 全在 C 盘） ──
+
+/// 位置查询（设置页显示当前用户目录/默认位置/是否默认/工作区路径）
+#[tauri::command(async)]
+pub fn workspace_location_get(host: Host) -> Result<Value, String> {
+    let (uid, _) = host.current_user();
+    Ok(json!({
+        "uid": uid,
+        "loggedIn": !uid.is_empty(),
+        "userDir": host.user_data_dir().ok().map(|p| p.display().to_string()),
+        "defaultUserDir": host.data_dir().join(format!("u-{uid}")).display().to_string(),
+        "isDefault": uid.is_empty() || crate::workspace_root::is_default_location(&uid),
+        "agentWorkspace": host.user_workspace().ok().map(|p| p.display().to_string()),
+        "workspaceEnvPinned": host.workspace_env_pinned(),
+    }))
+}
+
+/// 搬移守卫：有运行中会话或未收口定时 run 时不许搬库（进行中状态映射会随
+/// 目录搬移断链；RT 持 sqlite 句柄由 relocate 内部先杀再搬）
+fn relocate_guard(
+    host: &Host<'_>,
+    schedule_rt: &State<'_, Arc<crate::schedule::Runtime>>,
+) -> Result<(), String> {
+    if host.running_session_count() > 0 {
+        return Err("有运行中的会话，请先停止再迁移工作空间".into());
+    }
+    if schedule_rt.has_active_runs() {
+        return Err("有运行中的定时任务，请等待完成再迁移工作空间".into());
+    }
+    Ok(())
+}
+
+/// 挪动工作空间到新位置：守卫 → 目标校验（空目录/新路径、与现状不嵌套）→
+/// relocate_user_root（杀 RT+搬数据目录+搬工作区+重写索引+跟随者重绑）
+#[tauri::command(async)]
+pub fn workspace_location_set(
+    host: Host,
+    schedule_rt: State<'_, Arc<crate::schedule::Runtime>>,
+    new_root: String,
+) -> Result<Value, String> {
+    let (uid, _) = host.current_user();
+    if uid.is_empty() {
+        return Err("未登录：工作空间位置随登录账号设置".into());
+    }
+    if host.workspace_env_pinned() {
+        return Err("当前由 BBC_RT_DEFAULT_WORKSPACE 环境变量钉死工作区，搬移不可用".into());
+    }
+    let target = PathBuf::from(new_root.trim());
+    if target.as_os_str().is_empty() {
+        return Err("目标目录不能为空".into());
+    }
+    let old_data = host.user_data_dir()?;
+    let old_ws = host.user_workspace()?;
+    if target.exists() {
+        let empty_dir = target.is_dir()
+            && std::fs::read_dir(&target)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+        if !empty_dir {
+            return Err("目标目录已存在且非空，请选择空目录或新路径".into());
+        }
+    }
+    let _ = std::fs::create_dir_all(&target);
+    let target_c = std::fs::canonicalize(&target).map_err(|e| format!("目标目录不可访问: {e}"))?;
+    // 拒绝与现状互相嵌套/同位（搬进自己内部=数据被吞）；机器级根一并纳管
+    let machine_c =
+        std::fs::canonicalize(host.data_dir()).map_err(|e| format!("机器级数据根不可访问: {e}"))?;
+    for old in [old_data, old_ws] {
+        let old_c = std::fs::canonicalize(&old).unwrap_or(old);
+        if old_c == target_c
+            || crate::workspace_root::is_inside(&target_c, &old_c)
+            || crate::workspace_root::is_inside(&old_c, &target_c)
+        {
+            return Err("目标目录不能与当前数据目录/工作区相同或互相嵌套".into());
+        }
+    }
+    if crate::workspace_root::is_inside(&target_c, &machine_c)
+        || crate::workspace_root::is_inside(&machine_c, &target_c)
+    {
+        return Err("目标目录不能与机器级数据根相同或互相嵌套".into());
+    }
+    relocate_guard(&host, &schedule_rt)?;
+    host.relocate_user_root(&target)?;
+    Ok(json!({
+        "userDir": host.user_data_dir()?.display().to_string(),
+        "agentWorkspace": host.user_workspace()?.display().to_string(),
+    }))
+}
+
+/// 回默认位置（数据根回 {appData}/agent-runtime/u-{uid}、工作区回
+/// ~/.baobaochat/u-{uid}/workspace）：搬回 + 清地址索引
+#[tauri::command(async)]
+pub fn workspace_location_reset(
+    host: Host,
+    schedule_rt: State<'_, Arc<crate::schedule::Runtime>>,
+) -> Result<Value, String> {
+    let (uid, _) = host.current_user();
+    if uid.is_empty() {
+        return Err("未登录：工作空间位置随登录账号设置".into());
+    }
+    if host.workspace_env_pinned() {
+        return Err("当前由 BBC_RT_DEFAULT_WORKSPACE 环境变量钉死工作区，搬移不可用".into());
+    }
+    if crate::workspace_root::is_default_location(&uid) {
+        return Ok(json!({
+            "userDir": host.user_data_dir()?.display().to_string(),
+            "agentWorkspace": host.user_workspace()?.display().to_string(),
+        }));
+    }
+    let target = host.data_dir().clone();
+    let target_user = target.join(format!("u-{uid}"));
+    if target_user.exists() {
+        return Err("默认位置已有同名数据目录（疑似残留），先手工清理再回迁".into());
+    }
+    relocate_guard(&host, &schedule_rt)?;
+    host.relocate_user_root(&target)?;
+    Ok(json!({
+        "userDir": host.user_data_dir()?.display().to_string(),
+        "agentWorkspace": host.user_workspace()?.display().to_string(),
+    }))
 }
