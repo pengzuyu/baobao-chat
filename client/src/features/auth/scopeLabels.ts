@@ -8,6 +8,8 @@ export const SCOPE_LABEL: Record<string, string> = {
   profile: '基础资料',
   email: '邮箱地址',
   offline_access: '离线保持登录',
+  org: '组织信息',
+  'directory.read': '通讯录读取',
   'kb:query:use': '知识库检索',
   'kb:doc:contribute': '知识库投稿',
   'im:message:send': '发送消息',

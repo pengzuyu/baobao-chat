@@ -32,6 +32,8 @@ const STD_SCOPES: { key: string; desc: string; locked?: boolean }[] = [
   { key: 'profile', desc: '基础资料——姓名/工号，授权页向用户明示' },
   { key: 'email', desc: '邮箱地址——第三方以邮箱建立账号时勾选（如 phebs）' },
   { key: 'offline_access', desc: '离线保持登录——签发 refresh token，第三方可静默续期' },
+  { key: 'org', desc: '组织信息——claims 携带工号/主部门 ID/名称/路径（部门归属展示与判断，登录快照）' },
+  { key: 'directory.read', desc: '通讯录读取——应用后端持 access token 调组织树/成员/搜索接口（实时）' },
 ];
 const STD_KEYS = STD_SCOPES.map((s) => s.key);
 

@@ -383,7 +383,7 @@ func main() {
 	var oidcMod *oidc.Module
 	if pgPool != nil {
 		var oidcErr error
-		oidcMod, oidcErr = oidc.New(pgPool, authMod.Service(), cfg.OIDCIssuer, agentKey, cfg.BrandName, cfg.DeepLinkScheme, bbcpg.DefaultTenantID)
+		oidcMod, oidcErr = oidc.New(pgPool, authMod.Service(), cfg.OIDCIssuer, agentKey, cfg.BrandName, cfg.DeepLinkScheme, bbcpg.DefaultTenantID, orgRepo)
 		if oidcErr != nil {
 			log.Fatalf("OIDC 模块装配失败: %v", oidcErr)
 		}
@@ -429,6 +429,13 @@ func main() {
 		mux.Handle("POST /api/v1/me/oidc/grants/revoke", authed(oidcMod.HandleMeGrantRevoke()))
 		mux.Handle("GET /api/v1/me/oidc/sessions", authed(oidcMod.HandleMeSessions()))
 		mux.Handle("DELETE /api/v1/me/oidc/sessions/{id}", authed(oidcMod.HandleMeSessionRevoke()))
+
+		// 目录 API（组织生态出口 B 路，2026-11-28 拍板）：生态应用后端持 OIDC access
+		// JWT（directory.read scope）调用——验票在模块内（签名+jti 行核对），不走主 token
+		// 的 authed 链；claims 出口（A 路，org scope）随 userinfo/ID token
+		mux.Handle("GET /api/v1/directory/depts", oidcMod.HandleDirectoryDepts())
+		mux.Handle("GET /api/v1/directory/depts/{id}/users", oidcMod.HandleDirectoryDeptUsers())
+		mux.Handle("GET /api/v1/directory/users/search", oidcMod.HandleDirectoryUserSearch())
 	}
 
 	// 用户面通讯录只读（2026-11-12 用户裁决：通讯录全员可见——找人/看谁在用）：

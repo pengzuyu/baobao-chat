@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -37,12 +38,26 @@ const (
 	lockKeyOIDCClient  int64 = 9153
 )
 
-// 标准保留 scope（openid/profile/email/offline_access 不做用户权限收敛）
-var reservedScopes = map[string]bool{"openid": true, "profile": true, "email": true, "offline_access": true}
+// 保留 scope（不做用户权限点收敛——把关在 client 白名单 IsScopeAllowed + 用户授权）：
+// 标准四项 + 组织生态出口两 scope（2026-11-28 拍板）：
+//
+//	org            claims 出口——userinfo/ID token 携带工号/主部门 ID/名称/名称链
+//	directory.read 目录 API 出口——生态应用后端持 access token 调 /api/v1/directory/*（directory.go）
+var reservedScopes = map[string]bool{
+	"openid": true, "profile": true, "email": true, "offline_access": true,
+	ScopeOrg: true, ScopeDirectoryRead: true,
+}
+
+// 生态出口 scope 字面量（RP 申请串/目录验票/前端词表共用）
+const (
+	ScopeOrg           = "org"            // claims 出口（storage.go fillUserinfo）
+	ScopeDirectoryRead = "directory.read" // 目录 API 出口（directory.go）
+)
 
 type Storage struct {
 	db            *pgxpool.Pool
 	auth          *authservice.Service
+	org           DeptReader // 组织只读面（claims 出口/目录 API 消费；main 注入 orgRepo）
 	signingKey    esSigningKey
 	now           func() time.Time
 	defaultTenant int64
@@ -51,10 +66,11 @@ type Storage struct {
 	sessionTTL    time.Duration
 }
 
-func newStorage(db *pgxpool.Pool, auth *authservice.Service, key *ecdsa.PrivateKey, defaultTenant int64) *Storage {
+func newStorage(db *pgxpool.Pool, auth *authservice.Service, key *ecdsa.PrivateKey, defaultTenant int64, org DeptReader) *Storage {
 	return &Storage{
 		db:            db,
 		auth:          auth,
+		org:           org,
 		signingKey:    esSigningKey{key: key},
 		now:           time.Now,
 		defaultTenant: defaultTenant,
@@ -512,7 +528,26 @@ func (s *Storage) SetUserinfoFromRequest(ctx context.Context, userinfo *oidc.Use
 }
 
 func (s *Storage) SetUserinfoFromToken(ctx context.Context, userinfo *oidc.UserInfo, tokenID, subject, origin string) error {
-	return s.fillUserinfo(ctx, userinfo, subject, nil)
+	// userinfo 端点路径（库验签后只给 tokenID/sub）——scope 以签发行存档为准，
+	// 与 introspection 同源（D28 口径：签发时已收敛，此处只读）
+	scopes, err := s.accessTokenScopes(ctx, tokenID)
+	if err != nil {
+		return err
+	}
+	return s.fillUserinfo(ctx, userinfo, subject, scopes)
+}
+
+// accessTokenScopes 按 tokenID（access JWT jti=oidc_access_token.id）回查签发时 scope 集
+func (s *Storage) accessTokenScopes(ctx context.Context, tokenID string) ([]string, error) {
+	var raw []byte
+	if err := s.db.QueryRow(ctx, `SELECT scopes FROM oidc_access_token WHERE id=$1`, tokenID).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("oidc: access 行不存在: %w", err)
+	}
+	var sc []string
+	if err := json.Unmarshal(raw, &sc); err != nil {
+		return nil, err
+	}
+	return sc, nil
 }
 
 func (s *Storage) fillUserinfo(ctx context.Context, userinfo *oidc.UserInfo, subject string, scopes []string) error {
@@ -531,7 +566,97 @@ func (s *Storage) fillUserinfo(ctx context.Context, userinfo *oidc.UserInfo, sub
 		userinfo.Email = u.Email
 		userinfo.EmailVerified = oidc.Bool(true)
 	}
+	// org scope（组织生态出口 A 路，2026-11-28 拍板）：工号 + 主部门三件。
+	// 口径=登录/续签时刻快照——调岗后下次签发刷新；多部门只出 primary
+	if hasScope(scopes, ScopeOrg) {
+		s.fillOrgClaims(ctx, userinfo, u)
+	}
 	return nil
+}
+
+// fillOrgClaims org scope claims：employee_no + department_id/department_name/
+// department_path（名称链，如「研发中心/平台组」）。未挂部门四件皆不出（组织信息
+// 不臆造）；org 面未装配（内存模式）同样跳过。
+func (s *Storage) fillOrgClaims(ctx context.Context, userinfo *oidc.UserInfo, u *orgapi.User) {
+	if s.org == nil {
+		return
+	}
+	if u.EmployeeNo != "" {
+		userinfo.AppendClaims("employee_no", u.EmployeeNo)
+	}
+	rows, err := s.org.ListUserDepts(ctx, s.defaultTenant, u.ID)
+	if err != nil || len(rows) == 0 {
+		return
+	}
+	primary := rows[0]
+	for _, r := range rows {
+		if r.IsPrimary {
+			primary = r
+			break
+		}
+	}
+	userinfo.AppendClaims("department_id", strconv.FormatInt(primary.DeptID, 10))
+	names, parents := s.deptTreeMaps(ctx)
+	if names[primary.DeptID] != "" {
+		userinfo.AppendClaims("department_name", names[primary.DeptID])
+	}
+	if path := deptNamePath(primary.DeptID, names, parents); path != "" {
+		userinfo.AppendClaims("department_path", path)
+	}
+}
+
+// hasScope scope 集包含判断
+func hasScope(scopes []string, target string) bool {
+	for _, sc := range scopes {
+		if sc == target {
+			return true
+		}
+	}
+	return false
+}
+
+// deptTreeMaps 组织树 → id→名称 与 id→父id 两张映射（部门量小，全量拉取）
+func (s *Storage) deptTreeMaps(ctx context.Context) (names map[int64]string, parents map[int64]int64) {
+	names = map[int64]string{}
+	parents = map[int64]int64{}
+	if s.org == nil {
+		return names, parents
+	}
+	tree, err := s.org.ListTree(ctx, s.defaultTenant)
+	if err != nil {
+		return names, parents
+	}
+	collectDeptNames(tree, names, parents)
+	return names, parents
+}
+
+func collectDeptNames(nodes []orgapi.DeptNode, names map[int64]string, parents map[int64]int64) {
+	for _, n := range nodes {
+		names[n.ID] = n.Name
+		parents[n.ID] = n.ParentID
+		if len(n.Children) > 0 {
+			collectDeptNames(n.Children, names, parents)
+		}
+	}
+}
+
+// deptNamePath 沿父链拼名称链「研发中心/平台组」（id 无名=提前止步，不臆造；
+// seen 防环）
+func deptNamePath(deptID int64, names map[int64]string, parents map[int64]int64) string {
+	var segs []string
+	seen := map[int64]bool{}
+	for id := deptID; id != 0 && !seen[id]; id = parents[id] {
+		name, ok := names[id]
+		if !ok || name == "" {
+			break
+		}
+		seen[id] = true
+		segs = append(segs, name)
+	}
+	for i, j := 0, len(segs)-1; i < j; i, j = i+1, j-1 {
+		segs[i], segs[j] = segs[j], segs[i]
+	}
+	return strings.Join(segs, "/")
 }
 
 func (s *Storage) SetIntrospectionFromToken(ctx context.Context, introspection *oidc.IntrospectionResponse, tokenID, subject, clientID string) error {

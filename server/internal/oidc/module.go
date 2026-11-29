@@ -42,7 +42,8 @@ type Module struct {
 // agentjwt.LoadKey 注入，未配置=开发态临时密钥+警告——agent 票与 OIDC 登录票
 // 同一把密钥，生态应用经 jwks 验 agent 票，双密钥即验签失配，不再各自兜底）。
 // brandName/deepLinkScheme 为 D31 白标参数（空回落 BaobaoChat/bbc）。
-func New(db *pgxpool.Pool, auth *authservice.Service, issuer string, signingKey *ecdsa.PrivateKey, brandName, deepLinkScheme string, defaultTenant int64) (*Module, error) {
+// org 为组织只读面（orgRepo——org claims 出口 + 目录 API 消费；nil=跳过 org 面）。
+func New(db *pgxpool.Pool, auth *authservice.Service, issuer string, signingKey *ecdsa.PrivateKey, brandName, deepLinkScheme string, defaultTenant int64, org DeptReader) (*Module, error) {
 	if brandName == "" {
 		brandName = "BaobaoChat"
 	}
@@ -54,7 +55,7 @@ func New(db *pgxpool.Pool, auth *authservice.Service, issuer string, signingKey 
 	}
 	key := signingKey
 	insecure := strings.HasPrefix(issuer, "http://")
-	stor := newStorage(db, auth, key, defaultTenant)
+	stor := newStorage(db, auth, key, defaultTenant, org)
 
 	cfg := &op.Config{
 		CryptoKey:                deriveCryptoKey(key),
