@@ -17,6 +17,9 @@
  * AccountPicker 下拉=「最近登录」历史账号+组织搜索二段式；记住密码/自动登录双复选框
  * （默认双勾保持旧版重开直达；自动登录全局互斥、登录即重申，勾选联动记住密码），
  * 挂载预填最近账号与记住的口令；首登改密成功同步新口令进本地记忆。
+ * 2026-11-28：口令零回显收口——记住的口令不再回填进密码框（旧版 setFieldValue 明文
+ * 进框，眼睛一点即见原文），改「口令已记住」提示态：框空+placeholder 提示+隐藏眼睛，
+ * 提交时后台取钥匙串明文直发；手输任意字符即回明文输入态。
  */
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -88,22 +91,37 @@ export function LoginPage() {
   const [remembered, setRemembered] = useState<RememberedAccount[]>([]);
   const [rememberPwd, setRememberPwd] = useState(true);
   const [autoLogin, setAutoLogin] = useState(true);
+  // 「口令已记住」提示态（2026-11-28 安全收口：明文不回显进 DOM——旧版把钥匙串明文
+  // setFieldValue 进密码框，antd 眼睛一点即见原文）。hint=该账号有存证且框内为空，
+  // 提交时后台取明文直发；手输任意字符即清 hint 回明文输入态
+  const [pwdHintFor, setPwdHintFor] = useState<string | null>(null);
   const [form] = Form.useForm();
   const passwordRef = useRef<InputRef>(null);
+  // 提示态探测竞态守卫：连续切换账号时旧探测结果作废
+  const acctRef = useRef('');
 
-  /** 选历史账号：填账号文本与勾选态；记住密码则回填口令（无存证焦点进口令框） */
+  const setAccountText = (v: string) => {
+    setAccount(v);
+    // 空=AccountPicker 选中组织用户后的清显示文本，不动「当前有效账号」（竞态守卫依据）
+    if (v.trim() !== '') acctRef.current = v;
+  };
+
+  /** 选历史账号：填账号文本与勾选态；有记住口令置提示态（不回填明文），无则聚焦进口令框 */
   const pickRemembered = async (a: RememberedAccount) => {
-    setAccount(a.account);
+    setAccountText(a.account);
     setPicked({ employee_no: a.account, display_name: a.name || a.account, org_path: '' });
     setRememberPwd(a.rememberPwd);
     setAutoLogin(a.autoLogin);
     setPickError('');
-    const pwd = a.rememberPwd ? await authLoginPasswordGet(a.account).catch(() => null) : null;
-    if (pwd) {
-      form.setFieldValue('password', pwd);
-    } else {
+    if (!a.rememberPwd) {
+      setPwdHintFor(null);
       passwordRef.current?.focus();
+      return;
     }
+    const pwd = await authLoginPasswordGet(a.account).catch(() => null);
+    if (acctRef.current !== a.account) return; // 期间账号已切换，探测作废
+    if (pwd) setPwdHintFor(a.account);
+    else passwordRef.current?.focus();
   };
 
   /** 删除历史账号（本地记忆+钥匙串口令一并清）；删的是当前选中账号则清空表单防误用 */
@@ -112,12 +130,14 @@ export function LoginPage() {
     setRemembered((prev) => prev.filter((x) => x.account !== a.account));
     if ((picked?.employee_no ?? account.trim()) === a.account) {
       setPicked(null);
-      setAccount('');
+      setAccountText('');
+      setPwdHintFor(null);
       form.setFieldValue('password', undefined);
     }
   };
 
-  // 挂载预填（QQ 行为，仅 Tauri 有记忆）：最近账号 + 记住的口令 + 该账号的开关勾选态
+  // 挂载预填（QQ 行为，仅 Tauri 有记忆）：最近账号 + 「口令已记住」提示态 + 开关勾选态。
+  // 明文不进框（安全收口 2026-11-28）：仅探测有无存证置 hint，提交时后台取
   useEffect(() => {
     let alive = true;
     authAccountsList()
@@ -125,20 +145,20 @@ export function LoginPage() {
         if (!alive || list.length === 0) return;
         const last = list[0];
         setRemembered(list);
-        setAccount(last.account);
+        setAccountText(last.account);
         setPicked({ employee_no: last.account, display_name: last.name || last.account, org_path: '' });
         setRememberPwd(last.rememberPwd);
         setAutoLogin(last.autoLogin);
         if (last.rememberPwd) {
           const pwd = await authLoginPasswordGet(last.account).catch(() => null);
-          if (alive && pwd) form.setFieldValue('password', pwd);
+          if (alive && pwd) setPwdHintFor(last.account);
         }
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [form]);
+  }, []);
 
   // 自助注册（M4）：login=登录 / register=注册表单 / registered=成功回执（展示工号）
   const [mode, setMode] = useState<'login' | 'register' | 'registered'>('login');
@@ -379,7 +399,7 @@ export function LoginPage() {
           form={form}
           layout="vertical"
           disabled={locked}
-          onFinish={(values) => {
+          onFinish={async (values) => {
             // 账号口径：选中组织用户用工号；否则直接采信输入文本（自动填充/手输均可登录）
             const acct = (picked?.employee_no ?? account).trim();
             if (!acct) {
@@ -387,15 +407,44 @@ export function LoginPage() {
               return;
             }
             setPickError('');
-            void login(acct, String(values.password ?? ''), { rememberPwd, autoLogin });
+            // QQ 式零回显：框空且有存证（提示态）→ 后台取钥匙串明文直发，全程不进 DOM；
+            // 手输值恒优先（用户改输新口令即走手输路径）
+            let pwd = String(values.password ?? '');
+            if (!pwd && pwdHintFor === acct) {
+              pwd = (await authLoginPasswordGet(acct).catch(() => null)) ?? '';
+            }
+            if (!pwd) {
+              form.setFields([{ name: 'password', errors: ['口令已失效，请重新输入'] }]);
+              setPwdHintFor(null);
+              return;
+            }
+            void login(acct, pwd, { rememberPwd, autoLogin });
           }}
         >
           <Form.Item label="账号">
             <AccountPicker
               account={account}
-              onAccountChange={setAccount}
+              onAccountChange={(v) => {
+                setAccountText(v);
+                // 手改文本（非空）=提示态作废；空串是选中组织用户后的清显示文本，hint 由
+                // onSelect 探测结果决定（探测异步回来后置上，不能在这里误清）
+                if (v.trim() !== '') setPwdHintFor(null);
+              }}
               selected={picked}
-              onSelect={setPicked}
+              onSelect={(u) => {
+                setPicked(u);
+                if (u) {
+                  // 组织搜索选中的账号也可能有历史口令（曾登录并记住）：探测置提示态
+                  acctRef.current = u.employee_no;
+                  void authLoginPasswordGet(u.employee_no)
+                    .then((pwd) => {
+                      if (acctRef.current === u.employee_no && pwd) setPwdHintFor(u.employee_no);
+                    })
+                    .catch(() => undefined);
+                } else {
+                  setPwdHintFor(null);
+                }
+              }}
               remembered={remembered}
               onPickRemembered={(a) => void pickRemembered(a)}
               onRemoveRemembered={removeRemembered}
@@ -403,8 +452,29 @@ export function LoginPage() {
             />
             {pickError ? <Alert type="error" showIcon message={pickError} data-testid="login-pick-error" style={{ marginTop: 8 }} /> : null}
           </Form.Item>
-          <Form.Item name="password" label="口令" rules={[{ required: true, message: '请输入口令' }]}>
-            <Input.Password ref={passwordRef} placeholder="请输入口令" autoComplete="current-password" size="large" />
+          <Form.Item
+            name="password"
+            label="口令"
+            rules={[
+              {
+                // 提示态下框内为空属合法（提交时后台取存证）；required 会误拦，故自校验
+                validator: (_rule, value) => {
+                  const typed = String(value ?? '');
+                  const acct = (picked?.employee_no ?? account).trim();
+                  if (typed || (acct && pwdHintFor === acct)) return Promise.resolve();
+                  return Promise.reject(new Error('请输入口令'));
+                },
+              },
+            ]}
+          >
+            <Input.Password
+              ref={passwordRef}
+              placeholder={pwdHintFor !== null ? '口令已记住，可直接登录' : '请输入口令'}
+              autoComplete="current-password"
+              size="large"
+              iconRender={pwdHintFor !== null ? () => null : undefined}
+              onChange={() => setPwdHintFor(null)} // 手输任意字符=回明文输入态，眼睛恢复
+            />
           </Form.Item>
 
           {/* QQ 式双开关：勾自动登录联动勾住记住密码；取消记住密码连带取消自动登录 */}

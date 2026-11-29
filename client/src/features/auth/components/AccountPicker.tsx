@@ -6,6 +6,9 @@
  *   hover × 删除，按输入文本过滤）在上，「组织内搜索」结果在下（沿用旧检索：防抖
  *   300ms、触底翻页、工号/拼音/名字模糊）；文本为空不发请求只显历史
  * - 键盘：↑↓ 跨两段扁平导航、Enter 选中、Esc 关闭；外点关闭
+ * 检索可发现性（2026-11-28 用户拍板补强）：空文本时下拉顶部恒显「输入姓名/拼音/工号，
+ * 检索组织内账号」引导行（置顶防历史多被滚动裁掉）；选中态聚焦全选——一打字即整体
+ * 替换成检索词直接搜，覆盖「不知道能搜」的用户；placeholder 补姓名拼音。
  * 旧口径存档（2026-11-12 用户裁决）：账号由搜人选择、卡片两行制（工号+名字/组织链路）、
  * 加载失败显式报错+重试——检索/翻页/键盘逻辑全部保留。
  */
@@ -262,7 +265,7 @@ export function AccountPicker({
         size="large"
         value={display}
         disabled={disabled}
-        placeholder="工号 / 邮箱 / 手机号"
+        placeholder="工号 / 邮箱 / 手机号 / 姓名拼音"
         autoComplete="username"
         allowClear={!!selected}
         data-testid="login-user-search"
@@ -288,7 +291,12 @@ export function AccountPicker({
           if (selected) onSelect(null); // 手改文本=放弃已选，回到文本态
           setOpen(true);
         }}
-        onFocus={() => setOpen(true)} // QQ 行为：聚焦即弹历史账号
+        onFocus={(e) => {
+          setOpen(true); // QQ 行为：聚焦即弹历史账号
+          // 选中态（显示「姓名（工号）」）聚焦全选：一打字即整体替换成检索词直接搜人，
+          // 不用先删再打——打字=检索是显性入口，覆盖「不知道能搜」的用户
+          if (selected) (e.target as HTMLInputElement).select();
+        }}
         onKeyDown={onKeyDown}
       />
       {open ? (
@@ -308,6 +316,13 @@ export function AccountPicker({
           }}
         >
           <div style={{ maxHeight: 260, overflowY: 'auto' }} onScroll={onScroll} ref={listRef}>
+            {/* 空文本恒显检索引导（置顶防历史多时被滚动裁掉）：打字=搜组织内账号可发现 */}
+            {!showOrg ? (
+              <div style={{ ...hintStyle, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Search size={12} aria-hidden style={{ flexShrink: 0 }} />
+                输入姓名 / 拼音 / 工号，检索组织内账号
+              </div>
+            ) : null}
             {historyLen > 0 ? <div style={{ ...hintStyle, fontWeight: 500 }}>最近登录</div> : null}
             {renderHistory()}
             {historyLen > 0 && showOrg ? (
@@ -368,9 +383,6 @@ export function AccountPicker({
                 {loadingMore ? <div style={hintStyle}>加载中…</div> : null}
                 {!cursor && items.length > 0 ? <div style={hintStyle}>已到底</div> : null}
               </>
-            ) : null}
-            {flatLen === 0 && !loading && !loadError ? (
-              <div style={hintStyle}>输入工号 / 拼音 / 名字搜索组织内账号</div>
             ) : null}
           </div>
         </div>
