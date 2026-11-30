@@ -1,0 +1,6 @@
+# helm package 时排除——chart 目录里被 .gitignore 忽略的本地文件不进交付包。
+# 2026-11-30 教训：.local-values.yaml（本地 values 覆盖，含各环境凭据）在主工作区出包时
+# 被原样打进 chart tgz（v0.1.9、v0.1.13 首版均夹带）；从干净 worktree 出包才碰巧避开。
+.local-values.yaml
+.local*
+*.local
