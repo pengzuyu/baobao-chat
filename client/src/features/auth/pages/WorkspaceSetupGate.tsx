@@ -9,7 +9,7 @@
 
 import { useEffect, useState } from 'react';
 import { Card, Flex, Space, Typography, message } from 'antd';
-import { Database, FolderOpen, HardDrive } from 'lucide-react';
+import { Database, FolderOpen, HardDrive, RotateCcw } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
@@ -95,6 +95,18 @@ export function WorkspaceSetupGate({ onDone }: { onDone: () => void }) {
             <Button variant="secondary" icon={<FolderOpen size={14} />} disabled={busy} onClick={() => void pick()}>
               选择其它目录…
             </Button>
+            {/* 仅用户自选过目录后才出现：清掉自选回到默认（「已选择」行隐去、确认文案回到「使用默认位置」） */}
+            {picked && (
+              <Button
+                variant="secondary"
+                icon={<RotateCcw size={14} />}
+                disabled={busy}
+                onClick={() => setPicked(null)}
+                data-testid="workspace-setup-reset"
+              >
+                恢复默认
+              </Button>
+            )}
             <Button
               variant="primary"
               icon={<HardDrive size={14} />}
