@@ -5,7 +5,9 @@
 # 单变量 BBC_PUBLIC_URL 决定全局后台地址（v0.1 统一 http，D21 口径）：
 #   前端   VITE_API_BASE = $BBC_PUBLIC_URL/api/v1（临时 .env.production，WS 自动推导）
 #   壳/Rust BBC_RT_GATEWAY 编译期缺省 = ${BBC_PUBLIC_URL}（build.rs 注入两级缺省链）
-#   更新器 endpoints = $BBC_PUBLIC_URL/update/latest.json（--config 覆盖，域名不进库）
+#   更新器 endpoints = $BBC_PUBLIC_URL/update/{{target}}/{{arch}}/latest.json（--config 覆盖，域名不进库；
+#            按平台清单：各平台线上版本独立。服务端路由 /update/<target>/<arch>/latest.json
+#            自服务端 v0.1.11 起提供——旧服务端/旧接入层没有这条路由，更新检查会 404）
 #
 # 用法（各平台对应系统机上执行）：
 #   BBC_PUBLIC_URL=http://bbc.example.internal \
@@ -94,7 +96,7 @@ cat > "$REL_CONF" <<EOF
 {
   "plugins": {
     "updater": {
-      "endpoints": ["$URL/update/latest.json"],
+      "endpoints": ["$URL/update/{{target}}/{{arch}}/latest.json"],
       "dangerousInsecureTransportProtocol": $INSECURE,
       "requireSignedVersion": true
     }

@@ -84,7 +84,7 @@ VITE_API_BASE=$Url/api/v1
 {
   "plugins": {
     "updater": {
-      "endpoints": ["$Url/update/latest.json"],
+      "endpoints": ["$Url/update/{{target}}/{{arch}}/latest.json"],
       "dangerousInsecureTransportProtocol": $Insecure,
       "requireSignedVersion": true
     }
