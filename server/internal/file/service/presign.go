@@ -25,9 +25,9 @@ import (
 
 // D25 拍板⑤：presign part_size 强制 8MB（S3 multipart 非末片 ≥5MiB 硬限，忽略端侧声明）
 const (
-	presignPartSize  int64 = 8 << 20
-	presignBatchMax        = 32        // 首批/续批 ≤32 张（07 §4.1 ④）
-	presignURLTTL          = time.Hour // 1h 时效；到期前 10min 客户端主动续签
+	presignPartSize int64 = 8 << 20
+	presignBatchMax       = 32        // 首批/续批 ≤32 张（07 §4.1 ④）
+	presignURLTTL         = time.Hour // 1h 时效；到期前 10min 客户端主动续签
 )
 
 // presignStore 能力判定（nil-safe：Local 回落恒 false）
@@ -160,7 +160,7 @@ func normalizeVariant(v string) string {
 
 // IssueClientTicket 客户端形态票据：S3=120s 预签名绝对地址（缩略变体惰性生成、
 // 生成失败回退原图键）；Local=token dl 相对路径（variant 进票据条目，Download 分流）
-func (s *Service) IssueClientTicket(ctx context.Context, tenantID, userID int64, fileID int64, variant string) (*fileapi.TicketResult, error) {
+func (s *Service) IssueClientTicket(ctx context.Context, tenantID int64, userID string, fileID int64, variant string) (*fileapi.TicketResult, error) {
 	f, err := s.getLive(ctx, fileID)
 	if err != nil {
 		return nil, err

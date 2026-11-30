@@ -91,7 +91,7 @@ func (t *PostgresTokens) UpdateStatus(ctx context.Context, id int64, status int)
 }
 
 // RevokeForUser 批量吊销（登出/重放处置）：all=true 全设备，否则仅指定设备
-func (t *PostgresTokens) RevokeForUser(ctx context.Context, userID, deviceID int64, all bool) error {
+func (t *PostgresTokens) RevokeForUser(ctx context.Context, userID string, deviceID int64, all bool) error {
 	_, err := t.pool.Exec(ctx,
 		`UPDATE refresh_token SET status=$3 WHERE user_id=$1 AND ($4::boolean OR device_id=$2)`,
 		userID, deviceID, RefreshRevoked, all)
@@ -153,7 +153,7 @@ func (d *PostgresDevices) Upsert(ctx context.Context, dv Device) (Device, error)
 }
 
 // FindByDID 查设备（未命中返回 nil,nil）
-func (d *PostgresDevices) FindByDID(ctx context.Context, userID int64, did string) (*Device, error) {
+func (d *PostgresDevices) FindByDID(ctx context.Context, userID string, did string) (*Device, error) {
 	var (
 		dv   Device
 		last *time.Time

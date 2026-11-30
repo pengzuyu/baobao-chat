@@ -12,14 +12,14 @@ import (
 
 // NotifyPrefMemory 偏好内存仓储
 type NotifyPrefMemory struct {
-	rows map[int64]NotifyPref // userID → 行
+	rows map[string]NotifyPref // userID → 行
 }
 
 // NewNotifyPrefMemory 构造
-func NewNotifyPrefMemory() *NotifyPrefMemory { return &NotifyPrefMemory{rows: map[int64]NotifyPref{}} }
+func NewNotifyPrefMemory() *NotifyPrefMemory { return &NotifyPrefMemory{rows: map[string]NotifyPref{}} }
 
 // GetNotifyPref（无行 nil）
-func (m *NotifyPrefMemory) GetNotifyPref(_ context.Context, tenantID, userID int64) (*NotifyPref, error) {
+func (m *NotifyPrefMemory) GetNotifyPref(_ context.Context, tenantID int64, userID string) (*NotifyPref, error) {
 	if p, ok := m.rows[userID]; ok && p.TenantID == tenantID {
 		cp := p
 		return &cp, nil
@@ -47,7 +47,7 @@ func NewNotifyPrefPostgres(pool *pgxpool.Pool) NotifyPrefRepo {
 }
 
 // GetNotifyPref（无行 nil）
-func (p *NotifyPrefPostgres) GetNotifyPref(ctx context.Context, tenantID, userID int64) (*NotifyPref, error) {
+func (p *NotifyPrefPostgres) GetNotifyPref(ctx context.Context, tenantID int64, userID string) (*NotifyPref, error) {
 	var np NotifyPref
 	err := p.pool.QueryRow(ctx, `
 		SELECT user_id, tenant_id, msg_notify, mention_notify, dnd_range, updated_at

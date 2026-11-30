@@ -26,7 +26,7 @@ func TestAgentToolPolicy(t *testing.T) {
 
 	// upsert：禁 shell_exec → source=table，builtin_tools.shell_exec=false
 	off := false
-	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, 42, adminapi.AgentToolPolicyReq{
+	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, "42", adminapi.AgentToolPolicyReq{
 		Subject: "shell_exec", Allowed: &off,
 	})
 	if err != nil {
@@ -42,7 +42,7 @@ func TestAgentToolPolicy(t *testing.T) {
 
 	// risk_override 合成：{"git_push":"auto"} 进 policy.risk_override
 	on := true
-	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, 42, adminapi.AgentToolPolicyReq{
+	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, "42", adminapi.AgentToolPolicyReq{
 		Subject: "git_push", Allowed: &on, RiskOverride: `{"git_push":"auto"}`,
 	})
 	if err != nil {
@@ -54,7 +54,7 @@ func TestAgentToolPolicy(t *testing.T) {
 	}
 
 	// app 命名空间行进 app_namespace_tools
-	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, 42, adminapi.AgentToolPolicyReq{
+	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, "42", adminapi.AgentToolPolicyReq{
 		Subject: "app:crm:*", Allowed: &on,
 	})
 	if err != nil {
@@ -66,12 +66,12 @@ func TestAgentToolPolicy(t *testing.T) {
 	}
 
 	// subject 非法字符 → 9001
-	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, 42, adminapi.AgentToolPolicyReq{Subject: "bad subject!", Allowed: &on})
+	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, "42", adminapi.AgentToolPolicyReq{Subject: "bad subject!", Allowed: &on})
 	if errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("非法 subject 应 9001: %v", err)
 	}
 	// risk_override 非 JSON → 9001
-	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, 42, adminapi.AgentToolPolicyReq{Subject: "fs_read", Allowed: &on, RiskOverride: "not-json"})
+	snap, err = svc.UpdateAgentToolPolicy(ctx, 1, "42", adminapi.AgentToolPolicyReq{Subject: "fs_read", Allowed: &on, RiskOverride: "not-json"})
 	if errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("非法 risk_override 应 9001: %v", err)
 	}

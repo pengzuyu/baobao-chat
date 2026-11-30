@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/baobaochat/server/internal/org/api"
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // PG 实现占位（阶段二接入 pgx + sqlc）：
@@ -20,7 +21,7 @@ import (
 type Repo interface {
 	orgapi.DeptTreeReaderWriter // 组织树（PAD-04；Memory/Postgres 均实现）
 	CreateUser(ctx context.Context, u orgapi.User) (orgapi.User, error)
-	GetUser(ctx context.Context, id int64) (*orgapi.User, error)
+	GetUser(ctx context.Context, id string) (*orgapi.User, error)
 	GetUserByLogin(ctx context.Context, tenantID int64, username string) (*orgapi.User, error)
 
 	// ── 管理端扩展（D10 阶段一务实版）──
@@ -30,20 +31,20 @@ type Repo interface {
 	// CountUsers 用户总数（仪表盘指标）
 	CountUsers(ctx context.Context, tenantID int64) (int64, error)
 	// SetUserStatus 启用/禁用（orgapi.UserStatus*）；行不存在返回 ErrUserNotFound
-	SetUserStatus(ctx context.Context, id int64, status int) error
+	SetUserStatus(ctx context.Context, id string, status int) error
 	// SetUserSignature 个人签名自助更新（长度校验在 service；行不存在返回 ErrUserNotFound）
-	SetUserSignature(ctx context.Context, id int64, signature string) error
+	SetUserSignature(ctx context.Context, id string, signature string) error
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
-	SetPassword(ctx context.Context, tenantID, userID int64, passwordHash string) error
+	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
 
 	// ── user_dept 最小读写（03 §5；写侧管理面随 PAD-07 交接阶段二——
 	// 本组方法供 ACL dept 展开/resource_acl 判定链接线）──
 	// AttachUser 挂部门（is_primary 首挂自动置真；重复挂=幂等 no-op）
-	AttachUser(ctx context.Context, tenantID, userID, deptID int64, isPrimary bool) error
+	AttachUser(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error
 	// ListUserDepts 用户部门集（含 primary 标记；无挂载=空集）
-	ListUserDepts(ctx context.Context, tenantID, userID int64) ([]orgapi.UserDeptRow, error)
+	ListUserDepts(ctx context.Context, tenantID int64, userID string) ([]orgapi.UserDeptRow, error)
 	// DetachUser 卸挂（卸 primary → 剩余最小 dept_id 接任；D10）
-	DetachUser(ctx context.Context, tenantID, userID, deptID int64) error
+	DetachUser(ctx context.Context, tenantID int64, userID string, deptID int64) error
 	// ListDeptUsers 部门成员集（D10；组织树页面成员区）
 	ListDeptUsers(ctx context.Context, tenantID, deptID int64) ([]orgapi.UserDeptRow, error)
 }
@@ -51,9 +52,8 @@ type Repo interface {
 // Memory 内存实现（阶段一：无 PG 依赖跑通全链路）
 type Memory struct {
 	mu      sync.RWMutex
-	byID    map[int64]*orgapi.User
-	byLogin map[string]int64 // key: tenantID + "|" + username（工号/邮箱/手机号统一登录名）
-	nextID  int64
+	byID    map[string]*orgapi.User
+	byLogin map[string]string // key: tenantID + "|" + username（工号/邮箱/手机号统一登录名）→ 用户 id
 
 	deptMu  sync.RWMutex
 	depts   map[int64]deptRow // dept 主键 → 行（含成员计数占位）
@@ -61,32 +61,31 @@ type Memory struct {
 
 	udMu      sync.RWMutex
 	userDept  map[udKey]bool  // (userID,deptID) → isPrimary 由另一 map 承载
-	udPrimary map[int64]int64 // userID → primary deptID
+	udPrimary map[string]int64 // userID → primary deptID
 }
 
 type udKey struct {
-	UserID int64
+	UserID string
 	DeptID int64
 }
 
 // NewMemory 构造
 func NewMemory() *Memory {
 	return &Memory{
-		depts: map[int64]deptRow{}, byID: map[int64]*orgapi.User{}, byLogin: map[string]int64{}, nextID: 10000,
-		userDept: map[udKey]bool{}, udPrimary: map[int64]int64{}}
+		depts: map[int64]deptRow{}, byID: map[string]*orgapi.User{}, byLogin: map[string]string{},
+		userDept: map[udKey]bool{}, udPrimary: map[string]int64{}}
 }
 
 func loginKey(tenantID int64, username string) string {
 	return strconv.FormatInt(tenantID, 10) + "|" + username
 }
 
-// CreateUser 落库；ID 为 0 时分配（雪花 ID 占位：自增，阶段二换雪花）
+// CreateUser 落库；ID 为空串时分配 UUIDv7（应用侧生成、无锁，2026-11-30 拍板）
 func (m *Memory) CreateUser(_ context.Context, u orgapi.User) (orgapi.User, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if u.ID == 0 {
-		m.nextID++
-		u.ID = m.nextID
+	if u.ID == "" {
+		u.ID = ids.NewUserID()
 	}
 	cp := u
 	m.byID[u.ID] = &cp
@@ -100,7 +99,7 @@ func (m *Memory) CreateUser(_ context.Context, u orgapi.User) (orgapi.User, erro
 }
 
 // GetUser 按 ID 查
-func (m *Memory) GetUser(_ context.Context, id int64) (*orgapi.User, error) {
+func (m *Memory) GetUser(_ context.Context, id string) (*orgapi.User, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if u, ok := m.byID[id]; ok {
@@ -123,11 +122,12 @@ func (m *Memory) GetUserByLogin(_ context.Context, tenantID int64, username stri
 	return nil, orgapi.ErrUserNotFound
 }
 
-// ListUsers 用户列表：keyword 子串匹配（大小写不敏感，对齐 PG ILIKE）+ status 过滤 + id 升序翻页
+// ListUsers 用户列表：keyword 子串匹配（大小写不敏感，对齐 PG ILIKE）+ status 过滤 +
+// id 升序翻页（uuid v7 字典序=时间序，对齐 PG uuid 二进制序口径）
 func (m *Memory) ListUsers(_ context.Context, f orgapi.UserListFilter) ([]orgapi.User, bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	ids := make([]int64, 0, len(m.byID))
+	ids := make([]string, 0, len(m.byID))
 	for id := range m.byID {
 		ids = append(ids, id)
 	}
@@ -141,7 +141,7 @@ func (m *Memory) ListUsers(_ context.Context, f orgapi.UserListFilter) ([]orgapi
 		if f.TenantID != 0 && u.TenantID != f.TenantID {
 			continue
 		}
-		if f.Cursor > 0 && id <= f.Cursor {
+		if f.Cursor != "" && id <= f.Cursor {
 			continue
 		}
 		if f.Status != 0 && u.Status != f.Status {
@@ -176,7 +176,7 @@ func (m *Memory) CountUsers(_ context.Context, tenantID int64) (int64, error) {
 }
 
 // SetUserStatus 状态变更（启用/禁用）
-func (m *Memory) SetUserStatus(_ context.Context, id int64, status int) error {
+func (m *Memory) SetUserStatus(_ context.Context, id string, status int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.byID[id]
@@ -188,7 +188,7 @@ func (m *Memory) SetUserStatus(_ context.Context, id int64, status int) error {
 }
 
 // SetUserSignature 个人签名更新
-func (m *Memory) SetUserSignature(_ context.Context, id int64, signature string) error {
+func (m *Memory) SetUserSignature(_ context.Context, id string, signature string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.byID[id]
@@ -306,7 +306,7 @@ func toNode(d orgapi.Dept) orgapi.DeptNode {
 }
 
 // AttachUser 挂部门（幂等；首挂自动 primary）
-func (m *Memory) AttachUser(_ context.Context, _, userID, deptID int64, isPrimary bool) error {
+func (m *Memory) AttachUser(_ context.Context, _ int64, userID string, deptID int64, isPrimary bool) error {
 	m.udMu.Lock()
 	defer m.udMu.Unlock()
 	m.userDept[udKey{userID, deptID}] = true
@@ -319,7 +319,7 @@ func (m *Memory) AttachUser(_ context.Context, _, userID, deptID int64, isPrimar
 }
 
 // DetachUser 卸挂（D10；primary 卸载 → 剩余最小 dept_id 接任）
-func (m *Memory) DetachUser(_ context.Context, _, userID, deptID int64) error {
+func (m *Memory) DetachUser(_ context.Context, _ int64, userID string, deptID int64) error {
 	m.udMu.Lock()
 	defer m.udMu.Unlock()
 	if _, ok := m.userDept[udKey{userID, deptID}]; !ok {
@@ -358,7 +358,7 @@ func (m *Memory) ListDeptUsers(_ context.Context, _, deptID int64) ([]orgapi.Use
 }
 
 // ListUserDepts 用户部门集
-func (m *Memory) ListUserDepts(_ context.Context, _, userID int64) ([]orgapi.UserDeptRow, error) {
+func (m *Memory) ListUserDepts(_ context.Context, _ int64, userID string) ([]orgapi.UserDeptRow, error) {
 	m.udMu.RLock()
 	defer m.udMu.RUnlock()
 	out := []orgapi.UserDeptRow{}
@@ -374,7 +374,7 @@ func (m *Memory) ListUserDepts(_ context.Context, _, userID int64) ([]orgapi.Use
 }
 
 // SetPassword 改密+清首登标志（D11）
-func (m *Memory) SetPassword(_ context.Context, _, userID int64, passwordHash string) error {
+func (m *Memory) SetPassword(_ context.Context, _ int64, userID string, passwordHash string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u, ok := m.byID[userID]

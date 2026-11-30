@@ -24,7 +24,7 @@ const sendQueueSize = 256
 // Client 一条 WS 连接的服务端表示（hub 只路由信封，写盘由 writeLoop 执行）
 type Client struct {
 	ID       string
-	UserID   int64
+	UserID   string // 用户 uuid（2026-11-30 改型）
 	DeviceID string
 	send     chan []byte
 	closed   chan struct{}
@@ -32,7 +32,7 @@ type Client struct {
 }
 
 // NewClient 构造
-func NewClient(userID int64, deviceID string) *Client {
+func NewClient(userID string, deviceID string) *Client {
 	return &Client{
 		ID:       NewServerID(),
 		UserID:   userID,
@@ -76,12 +76,12 @@ func (c *Client) Closed() <-chan struct{} { return c.closed }
 // Hub 进程内连接注册表与扇出（D02 §6：多实例后换 Redis pub/sub 或 NATS）
 type Hub struct {
 	mu     sync.RWMutex
-	byUser map[int64]map[*Client]struct{} // 多端在线：一人多设备
+	byUser map[string]map[*Client]struct{} // uid → 多端在线：一人多设备
 }
 
 // NewHub 构造
 func NewHub() *Hub {
-	return &Hub{byUser: map[int64]map[*Client]struct{}{}}
+	return &Hub{byUser: map[string]map[*Client]struct{}{}}
 }
 
 // Register 注册连接（同用户多端共存）
@@ -109,7 +109,7 @@ func (h *Hub) Unregister(c *Client) {
 }
 
 // PushToUser 单用户全端推送；返回送达连接数
-func (h *Hub) PushToUser(userID int64, env *Envelope) int {
+func (h *Hub) PushToUser(userID string, env *Envelope) int {
 	h.mu.RLock()
 	set := h.byUser[userID]
 	targets := make([]*Client, 0, len(set))
@@ -128,8 +128,8 @@ func (h *Hub) PushToUser(userID int64, env *Envelope) int {
 }
 
 // PushToUsers 多用户扇出（去重后逐用户全端）；返回送达连接数
-func (h *Hub) PushToUsers(userIDs []int64, env *Envelope) int {
-	seen := make(map[int64]struct{}, len(userIDs))
+func (h *Hub) PushToUsers(userIDs []string, env *Envelope) int {
+	seen := make(map[string]struct{}, len(userIDs))
 	n := 0
 	for _, uid := range userIDs {
 		if _, dup := seen[uid]; dup {
@@ -153,10 +153,10 @@ func (h *Hub) OnlineCount() int {
 }
 
 // OnlineUsers 在线用户 ID（测试/观测）
-func (h *Hub) OnlineUsers() []int64 {
+func (h *Hub) OnlineUsers() []string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	ids := make([]int64, 0, len(h.byUser))
+	ids := make([]string, 0, len(h.byUser))
 	for uid := range h.byUser {
 		ids = append(ids, uid)
 	}
@@ -166,7 +166,7 @@ func (h *Hub) OnlineUsers() []int64 {
 // KickUser 按 uid 断开其全部连接（D10 管理域禁用即踢线；12 篇 §4.6 force.logout 语义）。
 // 关闭仅触发各连接 writeLoop 发送 close 帧后退出，Unregister 仍由 ServeWS defer 完成；
 // 返回被断开的连接数（0=该用户本就无在线连接）。
-func (h *Hub) KickUser(userID int64) int {
+func (h *Hub) KickUser(userID string) int {
 	h.mu.RLock()
 	set := h.byUser[userID]
 	targets := make([]*Client, 0, len(set))

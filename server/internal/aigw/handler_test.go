@@ -130,7 +130,7 @@ func TestLegacyTierAliasesResolveToDefault(t *testing.T) {
 	corp := NewMockProvider(100, "corp")
 	gw.router.SetTier(TierDefault, []Candidate{{Provider: corp, Model: "glm-4.7", Priority: 1}})
 	for _, alias := range []string{AliasDefault, AliasFast, AliasStrong} {
-		c, err := gw.router.ResolveFor(1, 42, alias)
+		c, err := gw.router.ResolveFor(1, testUID42, alias)
 		if err != nil || len(c) != 1 || c[0].Model != "glm-4.7" || c[0].Provider.ID() != 100 {
 			t.Fatalf("%s 应同解默认档候选: %+v %v", alias, c, err)
 		}

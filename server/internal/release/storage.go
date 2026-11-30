@@ -40,8 +40,10 @@ func scanRecord(row pgx.Row) (Record, error) {
 	return r, nil
 }
 
-// Upsert 登记制品（草稿态幂等覆盖；已发布/已撤回行拒绝覆盖=制品不可变）
-func (s *Store) Upsert(ctx context.Context, tenantID int64, r *Record, createdBy int64) (*Record, error) {
+// Upsert 登记制品（草稿态幂等覆盖；已发布/已撤回行拒绝覆盖=制品不可变。
+// createdBy=操作者 uid uuid 串直通——client_release.created_by 已切 uuid，
+// 列 DEFAULT=ids.Nil 哨兵即「系统/无归属」，2026-11-30 改型）
+func (s *Store) Upsert(ctx context.Context, tenantID int64, r *Record, createdBy string) (*Record, error) {
 	const q = `
 INSERT INTO client_release (tenant_id, version, channel, platform, filename, size, sha256,
                             storage_key, signature, notes, status, created_by)

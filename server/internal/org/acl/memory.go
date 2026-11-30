@@ -24,7 +24,7 @@ var _ Repo = (*Memory)(nil)
 
 func key(e Entry) string {
 	return e.ResourceType + "|" + e.ResourceID + "|" +
-		strconv.Itoa(e.GrantType) + "|" + strconv.FormatInt(e.GrantTarget, 10)
+		strconv.Itoa(e.GrantType) + "|" + e.GrantTarget
 }
 
 // Grant 落授权（uk 命中=覆盖 perm/expires，幂等）
@@ -71,16 +71,17 @@ func (m *Memory) ListGrants(_ context.Context, _ int64, f EntryFilter) ([]Entry,
 }
 
 func (m *Memory) EffectiveForUser(_ context.Context, _ int64,
-	resourceType, resourceID string, userID int64, deptIDs, roleIDs []int64) ([]Entry, error) {
+	resourceType, resourceID string, userID string, deptIDs, roleIDs []int64) ([]Entry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	depts := map[int64]bool{}
+	// GrantTarget 现为字符串复用列：dept/role 集（int64）比对侧转十进制串
+	depts := map[string]bool{}
 	for _, d := range deptIDs {
-		depts[d] = true
+		depts[strconv.FormatInt(d, 10)] = true
 	}
-	roles := map[int64]bool{}
+	roles := map[string]bool{}
 	for _, r := range roleIDs {
-		roles[r] = true
+		roles[strconv.FormatInt(r, 10)] = true
 	}
 	now := time.Now()
 	out := []Entry{}

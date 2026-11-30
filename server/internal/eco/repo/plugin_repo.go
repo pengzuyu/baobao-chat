@@ -31,9 +31,9 @@ type Plugin struct {
 	// （InsertPlugin/UpdatePluginMeta 带入）；pluginCols 读列不含——读路径
 	// 恒空，detail 走 GetPluginReadme 单查（列表不背长文）。
 	Readme string
-	/// 0=公共（管理员发布）；>0=个人插件归属（0037/方案 A：draft 仅 owner 可见可装）
-	OwnerUserID int64
-	CreatedBy   int64
+	/// ids.Nil=公共（管理员发布）；否则=个人插件归属（0037/方案 A：draft 仅 owner 可见可装）
+	OwnerUserID string
+	CreatedBy   string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
@@ -50,12 +50,12 @@ type PluginVersion struct {
 	CreatedAt time.Time
 }
 
-// PluginInstall 安装行
+// PluginInstall 安装行（UserID 用户 id=UUIDv7 string）
 type PluginInstall struct {
 	ID          int64
 	TenantID    int64
 	PkgID       int64
-	UserID      int64
+	UserID      string
 	Version     string
 	InstalledAt time.Time
 }
@@ -69,7 +69,7 @@ type PluginRepo interface {
 	// ListPlugins status 空=全量（管理端）；否则精确匹配（catalog 用 published）
 	ListPlugins(ctx context.Context, tenantID int64, status string) ([]Plugin, error)
 	// ListPluginsByOwner 个人插件全集（方案 A：owner 的 draft+published；管理端审计）
-	ListPluginsByOwner(ctx context.Context, tenantID, userID int64) ([]Plugin, error)
+	ListPluginsByOwner(ctx context.Context, tenantID int64, userID string) ([]Plugin, error)
 	UpdatePluginMeta(ctx context.Context, tenantID, id int64, name, description, category string, policy int, readme string) error
 	SetPluginStatus(ctx context.Context, tenantID, id int64, status string) error
 	// DeletePlugin 彻底删除（版本线+安装记录一并清；仅 draft/delisted 可删由
@@ -88,8 +88,8 @@ type PluginRepo interface {
 	GetVersionPackage(ctx context.Context, tenantID, pkgID int64, version string) ([]byte, error)
 
 	UpsertPluginInstall(ctx context.Context, i PluginInstall) error
-	ListPluginInstallsByUser(ctx context.Context, tenantID, userID int64) ([]PluginInstall, error)
-	DeletePluginInstall(ctx context.Context, tenantID, pkgID, userID int64) error
+	ListPluginInstallsByUser(ctx context.Context, tenantID int64, userID string) ([]PluginInstall, error)
+	DeletePluginInstall(ctx context.Context, tenantID, pkgID int64, userID string) error
 	// CountPluginInstalls 装机数聚合（D39：当前装机口径——每用户一行天然去重、
 	// 卸载即减；pkg_id→人数，tenant 内全量一次拉、内存拼装）
 	CountPluginInstalls(ctx context.Context, tenantID int64) (map[int64]int64, error)

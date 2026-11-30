@@ -13,11 +13,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/baobaochat/server/internal/org/api"
+	"github.com/baobaochat/server/internal/platform/ids"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
-
-// lockKeyUsers users 表 ID 分配的 advisory lock 键（全局唯一，见 AllocID）
-const lockKeyUsers int64 = 9101
 
 // Postgres users 表仓储
 type Postgres struct{ pool *pgxpool.Pool }
@@ -43,7 +41,7 @@ func scanUser(row pgx.Row) (*orgapi.User, error) {
 	return &u, nil
 }
 
-// CreateUser 落库；ID 为 0 时表级分配（advisory lock + max+1，雪花占位，13 篇 §1）。
+// CreateUser 落库；ID 为空串时分配 UUIDv7（应用侧生成、无锁，2026-11-30 拍板）。
 // 与内存版一致：登录名索引由 DB 查询承担（employee_no/email/phone 任一可登录，03 篇 §2.1）。
 func (p *Postgres) CreateUser(ctx context.Context, u orgapi.User) (orgapi.User, error) {
 	tx, err := p.pool.Begin(ctx)
@@ -51,10 +49,8 @@ func (p *Postgres) CreateUser(ctx context.Context, u orgapi.User) (orgapi.User, 
 		return orgapi.User{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // 提交后 Rollback 为 no-op
-	if u.ID == 0 {
-		if u.ID, err = bbcpg.AllocID(ctx, tx, lockKeyUsers, "users"); err != nil {
-			return orgapi.User{}, err
-		}
+	if u.ID == "" {
+		u.ID = ids.NewUserID()
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO users (id, tenant_id, type, employee_no, display_name, signature, email, phone, password_hash, status, must_change_password)
@@ -69,7 +65,7 @@ func (p *Postgres) CreateUser(ctx context.Context, u orgapi.User) (orgapi.User, 
 }
 
 // GetUser 按 ID 查
-func (p *Postgres) GetUser(ctx context.Context, id int64) (*orgapi.User, error) {
+func (p *Postgres) GetUser(ctx context.Context, id string) (*orgapi.User, error) {
 	u, err := scanUser(p.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE id=$1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, orgapi.ErrUserNotFound
@@ -95,18 +91,23 @@ func (p *Postgres) GetUserByLogin(ctx context.Context, tenantID int64, username 
 	return u, nil
 }
 
-// listUsersSQL 管理端列表查询（keyword ILIKE 工号/姓名/邮箱 + status + cursor 翻页）
+// listUsersSQL 管理端列表查询（keyword ILIKE 工号/姓名/邮箱 + status + cursor 翻页；
+// cursor uuid 二进制序=时间序，$4 NULL=首页）
 const listUsersSQL = `
 	SELECT ` + userCols + ` FROM users
 	WHERE tenant_id=$1 AND ($2 = '' OR employee_no ILIKE '%'||$2||'%'
 		OR display_name ILIKE '%'||$2||'%' OR COALESCE(email,'') ILIKE '%'||$2||'%')
-	AND ($3 = 0 OR status = $3) AND id > $4
+	AND ($3 = 0 OR status = $3) AND ($4::uuid IS NULL OR id > $4)
 	ORDER BY id ASC LIMIT $5`
 
 // ListUsers 用户列表（D10 阶段一：keyword/status/cursor；RLS app.tenant 兜底双保险）
 func (p *Postgres) ListUsers(ctx context.Context, f orgapi.UserListFilter) ([]orgapi.User, bool, error) {
+	var cursor any // 空串=首页 → NULL
+	if f.Cursor != "" {
+		cursor = f.Cursor
+	}
 	rows, err := p.pool.Query(ctx, listUsersSQL,
-		f.TenantID, f.Keyword, f.Status, f.Cursor, f.LimitOrDefault()+1)
+		f.TenantID, f.Keyword, f.Status, cursor, f.LimitOrDefault()+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -139,7 +140,7 @@ func (p *Postgres) CountUsers(ctx context.Context, tenantID int64) (int64, error
 }
 
 // SetUserStatus 状态变更（启用/禁用；updated_at 一并刷新）
-func (p *Postgres) SetUserStatus(ctx context.Context, id int64, status int) error {
+func (p *Postgres) SetUserStatus(ctx context.Context, id string, status int) error {
 	tag, err := p.pool.Exec(ctx,
 		`UPDATE users SET status=$2, updated_at=now() WHERE id=$1`, id, status)
 	if err != nil {
@@ -152,7 +153,7 @@ func (p *Postgres) SetUserStatus(ctx context.Context, id int64, status int) erro
 }
 
 // SetUserSignature 个人签名更新（长度校验在 service；updated_at 一并刷新）
-func (p *Postgres) SetUserSignature(ctx context.Context, id int64, signature string) error {
+func (p *Postgres) SetUserSignature(ctx context.Context, id string, signature string) error {
 	tag, err := p.pool.Exec(ctx,
 		`UPDATE users SET signature=$2, updated_at=now() WHERE id=$1`, id, signature)
 	if err != nil {
@@ -287,7 +288,7 @@ func (p *Postgres) DeleteDept(ctx context.Context, tenantID, deptID int64) error
 }
 
 // AttachUser 挂部门（UK 幂等；首挂自动 primary）
-func (p *Postgres) AttachUser(ctx context.Context, tenantID, userID, deptID int64, isPrimary bool) error {
+func (p *Postgres) AttachUser(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO user_dept (user_id, dept_id, is_primary)
 		VALUES ($1,$2,$3)
@@ -297,7 +298,7 @@ func (p *Postgres) AttachUser(ctx context.Context, tenantID, userID, deptID int6
 }
 
 // ListUserDepts 用户部门集
-func (p *Postgres) ListUserDepts(ctx context.Context, tenantID, userID int64) ([]orgapi.UserDeptRow, error) {
+func (p *Postgres) ListUserDepts(ctx context.Context, tenantID int64, userID string) ([]orgapi.UserDeptRow, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT user_id, dept_id, is_primary FROM user_dept WHERE user_id=$1 ORDER BY dept_id`, userID)
 	if err != nil {
@@ -316,7 +317,7 @@ func (p *Postgres) ListUserDepts(ctx context.Context, tenantID, userID int64) ([
 }
 
 // DetachUser 卸挂（D10；primary 卸载 → 剩余最小 dept_id 接任，与 Memory 语义一致）
-func (p *Postgres) DetachUser(ctx context.Context, tenantID, userID, deptID int64) error {
+func (p *Postgres) DetachUser(ctx context.Context, tenantID int64, userID string, deptID int64) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -366,7 +367,7 @@ func (p *Postgres) ListDeptUsers(ctx context.Context, tenantID, deptID int64) ([
 }
 
 // SetPassword 改密+清首登标志（D11；0029）
-func (p *Postgres) SetPassword(ctx context.Context, tenantID, userID int64, passwordHash string) error {
+func (p *Postgres) SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE users SET password_hash=$3, must_change_password=FALSE, updated_at=now()
 		WHERE tenant_id=$1 AND id=$2`, tenantID, userID, passwordHash)

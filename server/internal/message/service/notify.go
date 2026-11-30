@@ -32,6 +32,7 @@ import (
 	messagerepo "github.com/baobaochat/server/internal/message/repo"
 	errx "github.com/baobaochat/server/internal/platform/errors"
 	"github.com/baobaochat/server/internal/platform/eventbus"
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // notifyDedupCap 幂等去重容量（与 gateway 同量级）
@@ -60,19 +61,19 @@ func (s *Service) onMsgCreated(ctx context.Context, e messageapi.MsgCreatedEvent
 		return // 系统消息不进通知中心（apply/公告走各自直调路径）
 	}
 	// mention 目标集：显式 uid（∩成员，防越权通知非成员）+ all 命中全员；剔除发送者本人
-	memberSet := map[int64]struct{}{}
+	memberSet := map[string]struct{}{}
 	for _, uid := range e.MemberIDs {
 		memberSet[uid] = struct{}{}
 	}
-	targets := map[int64]struct{}{}
+	targets := map[string]struct{}{}
 	hasAll := false
 	for _, m := range msg.Mentions {
 		if m.All {
 			hasAll = true
 			continue
 		}
-		uid, err := parseUID(m.UID)
-		if err != nil || uid == msg.SenderID {
+		uid := normUID(m.UID)
+		if uid == "" || uid == msg.SenderID {
 			continue
 		}
 		if _, in := memberSet[uid]; in {
@@ -87,7 +88,7 @@ func (s *Service) onMsgCreated(ctx context.Context, e messageapi.MsgCreatedEvent
 		}
 	}
 	// reply 目标：原消息作者（本人自回复不通知）
-	var replyTarget int64
+	var replyTarget string
 	if msg.ReplyToSeq > 0 {
 		if orig, err := s.repo.GetMessageBySeq(ctx, msg.ConvID, msg.ReplyToSeq); err == nil && orig != nil &&
 			orig.SenderID != msg.SenderID {
@@ -96,7 +97,7 @@ func (s *Service) onMsgCreated(ctx context.Context, e messageapi.MsgCreatedEvent
 			}
 		}
 	}
-	if len(targets) == 0 && replyTarget == 0 {
+	if len(targets) == 0 && replyTarget == "" {
 		return
 	}
 	convName := s.convNameOf(ctx, msg.ConvID)
@@ -105,14 +106,14 @@ func (s *Service) onMsgCreated(ctx context.Context, e messageapi.MsgCreatedEvent
 		s.notifyEmit(ctx, uid, messageapi.NotifyKindMention, msg,
 			msg.SenderName+" 在「"+convName+"」中@了你", digest)
 	}
-	if replyTarget > 0 {
+	if replyTarget != "" {
 		s.notifyEmit(ctx, replyTarget, messageapi.NotifyKindReply, msg,
 			msg.SenderName+" 在「"+convName+"」中回复了你", digest)
 	}
 }
 
 // notifyApply ②号事件源：入群申请 → owner/admin 收 kind=apply（审批卡在会话内，PIM-06）
-func (s *Service) notifyApply(ctx context.Context, conv *messagerepo.Conversation, applicantID int64, reason string) {
+func (s *Service) notifyApply(ctx context.Context, conv *messagerepo.Conversation, applicantID string, reason string) {
 	rows, err := s.repo.ListMembersDetailed(ctx, conv.ID)
 	if err != nil {
 		return
@@ -136,7 +137,7 @@ func (s *Service) notifyApply(ctx context.Context, conv *messagerepo.Conversatio
 }
 
 // notifyAnnouncement ③号事件源：公告变更/广播发布 → 在群成员 kind=announcement（操作者除外）
-func (s *Service) notifyAnnouncement(ctx context.Context, conv *messagerepo.Conversation, operatorID int64, text string) {
+func (s *Service) notifyAnnouncement(ctx context.Context, conv *messagerepo.Conversation, operatorID string, text string) {
 	members, err := s.repo.MembersOf(ctx, conv.ID)
 	if err != nil {
 		return
@@ -159,12 +160,12 @@ func (s *Service) notifyAnnouncement(ctx context.Context, conv *messagerepo.Conv
 }
 
 // notifyEmit 消息源通知落行（mention/reply 统一入口）
-func (s *Service) notifyEmit(ctx context.Context, userID int64, kind string, msg messageapi.Message, title, digest string) {
+func (s *Service) notifyEmit(ctx context.Context, userID string, kind string, msg messageapi.Message, title, digest string) {
 	s.notifyEmitRaw(ctx, userID, kind, msg.ConvID, msg.ID, msg.Seq, title, digest)
 }
 
 // notifyEmitRaw 通知生成核心：聚合写入（10s 窗口合并"×N"）→ 发布 notification.new
-func (s *Service) notifyEmitRaw(ctx context.Context, userID int64, kind string, convID, msgID, seq int64, title, digest string) {
+func (s *Service) notifyEmitRaw(ctx context.Context, userID string, kind string, convID, msgID, seq int64, title, digest string) {
 	n := messagerepo.Notification{
 		UserID: userID, Kind: kind, ConvID: convID, MsgID: msgID, Seq: seq,
 		Title: title, Digest: digest, Count: 1, CreatedAt: s.opts.Now(),
@@ -172,7 +173,7 @@ func (s *Service) notifyEmitRaw(ctx context.Context, userID int64, kind string, 
 	row, _, err := s.repo.InsertMergedNotification(ctx, n, s.opts.NotifyMergeWindow)
 	if err != nil {
 		// 通知属尽力而为通道：落库失败不阻断业务（死信告警属 bus 重试层职责）
-		log.Printf("[notify] 通知落库失败 user=%d kind=%s: %v", userID, kind, err)
+		log.Printf("[notify] 通知落库失败 user=%s kind=%s: %v", userID, kind, err)
 		return
 	}
 	push := messageapi.NotificationPushPayload{
@@ -196,7 +197,7 @@ func (s *Service) convNameOf(ctx context.Context, convID int64) string {
 // ── REST（D03 PIM-09 API-IM-14：列表/已读/未读数；越权防护=仓储层恒按 userID 过滤）──
 
 // ListNotifications 通知列表：kind 分组 + unread_only + cursor（id 倒序）
-func (s *Service) ListNotifications(ctx context.Context, userID int64, kind string, unreadOnly bool, cursor int64, limit int) (*messageapi.NotificationListResult, error) {
+func (s *Service) ListNotifications(ctx context.Context, userID string, kind string, unreadOnly bool, cursor int64, limit int) (*messageapi.NotificationListResult, error) {
 	if kind != "" && kind != messageapi.NotifyKindMention && kind != messageapi.NotifyKindReply &&
 		kind != messageapi.NotifyKindApply && kind != messageapi.NotifyKindAgentDone &&
 		kind != messageapi.NotifyKindAnnouncement {
@@ -241,7 +242,7 @@ func (s *Service) ListNotifications(ctx context.Context, userID int64, kind stri
 }
 
 // MarkNotificationsRead 已读：ids（字符串 ID 透出契约）单条/多条；all 全部
-func (s *Service) MarkNotificationsRead(ctx context.Context, userID int64, p messageapi.NotificationReadPayload) error {
+func (s *Service) MarkNotificationsRead(ctx context.Context, userID string, p messageapi.NotificationReadPayload) error {
 	if !p.All && len(p.IDs) == 0 {
 		return errx.New(errx.CodeBadRequest, "ids 与 all 至少其一")
 	}
@@ -261,7 +262,7 @@ func (s *Service) MarkNotificationsRead(ctx context.Context, userID int64, p mes
 }
 
 // UnreadNotificationCount 未读计数（红点数据源）
-func (s *Service) UnreadNotificationCount(ctx context.Context, userID int64) (*messageapi.UnreadCountResult, error) {
+func (s *Service) UnreadNotificationCount(ctx context.Context, userID string) (*messageapi.UnreadCountResult, error) {
 	n, err := s.repo.CountUnreadNotifications(ctx, userID)
 	if err != nil {
 		return nil, errx.From(err)
@@ -272,10 +273,10 @@ func (s *Service) UnreadNotificationCount(ctx context.Context, userID int64) (*m
 // BroadcastNotice 平台公告广播（PAD-15 公告发布；admin 域经闭包注入）：
 // 逐用户落通知（kind=announcement 系统公告分组）+ notification.new 推送；
 // conv/msg 关联为 0（纯平台通知，非会话派生——点击路由到公告详情，端内处理）
-func (s *Service) BroadcastNotice(ctx context.Context, _ int64, title, digest string, userIDs []int64) int {
+func (s *Service) BroadcastNotice(ctx context.Context, _ int64, title, digest string, userIDs []string) int {
 	n := 0
 	for _, uid := range userIDs {
-		if uid <= 0 {
+		if uid == "" || uid == ids.Nil {
 			continue
 		}
 		s.notifyEmitRaw(ctx, uid, messageapi.NotifyKindAnnouncement, 0, 0, 0, title, digest)
@@ -293,13 +294,15 @@ var (
 
 // ReportAgentTask ④号事件源：宿主上报 Agent 任务终态（14 篇 §3.3，OQ-C32）。
 // 幂等键 run_id+status（宿主重试/事件总线重投不重复落卡）→
-//   · done/failed：通知中心落卡（kind=agent_done，10s 聚合窗口内多 run 合并"×N"）
-//     + notification.new 推送；
-//   · cancelled：不落卡（用户主动取消无提醒价值），仅跨端 WS 事件刷新 run 面板；
-//   · 全部终态：发布 TopicAgentTaskDone（gateway 推 agent.task.completed 给该 user
-//     全部在线设备，payload 带 origin_did 由端侧自滤防双响）。
+//
+//	· done/failed：通知中心落卡（kind=agent_done，10s 聚合窗口内多 run 合并"×N"）
+//	  + notification.new 推送；
+//	· cancelled：不落卡（用户主动取消无提醒价值），仅跨端 WS 事件刷新 run 面板；
+//	· 全部终态：发布 TopicAgentTaskDone（gateway 推 agent.task.completed 给该 user
+//	  全部在线设备，payload 带 origin_did 由端侧自滤防双响）。
+//
 // 上报属尽力而为通道：宿主本地重试 3 次后放弃（14 篇 §3.3），服务端失败不回调宿主。
-func (s *Service) ReportAgentTask(ctx context.Context, userID int64, p messageapi.AgentTaskReportPayload) error {
+func (s *Service) ReportAgentTask(ctx context.Context, userID string, p messageapi.AgentTaskReportPayload) error {
 	if p.RunID == "" {
 		return errx.New(errx.CodeBadRequest, "run_id 必填")
 	}
@@ -330,7 +333,7 @@ func (s *Service) ReportAgentTask(ctx context.Context, userID int64, p messageap
 // ── 用户通知偏好（0030 / D12：设置页服务端驱动）──
 
 // GetNotifyPref 偏好读取（无行归一默认：双开+off；tenant 归属校验）
-func (s *Service) GetNotifyPref(ctx context.Context, tenantID, userID int64) (*messageapi.NotifyPrefDTO, error) {
+func (s *Service) GetNotifyPref(ctx context.Context, tenantID int64, userID string) (*messageapi.NotifyPrefDTO, error) {
 	if s.opts.NotifyPrefs == nil {
 		return nil, errx.New(errx.CodeInternal, "通知偏好存储未装配")
 	}
@@ -348,7 +351,7 @@ func (s *Service) GetNotifyPref(ctx context.Context, tenantID, userID int64) (*m
 }
 
 // SetNotifyPref 偏好 upsert（dnd 合法集校验）
-func (s *Service) SetNotifyPref(ctx context.Context, tenantID, userID int64, dto messageapi.NotifyPrefDTO) (*messageapi.NotifyPrefDTO, error) {
+func (s *Service) SetNotifyPref(ctx context.Context, tenantID int64, userID string, dto messageapi.NotifyPrefDTO) (*messageapi.NotifyPrefDTO, error) {
 	if s.opts.NotifyPrefs == nil {
 		return nil, errx.New(errx.CodeInternal, "通知偏好存储未装配")
 	}

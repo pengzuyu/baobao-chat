@@ -14,10 +14,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zitadel/oidc/v3/pkg/op"
 	"golang.org/x/text/language"
@@ -36,6 +36,7 @@ type Module struct {
 	insecure       bool   // issuer 为 http（本地联调）时 cookie 不加 Secure
 	brandName      string // 品牌显示名（D31；等待页文案）
 	deepLinkScheme string // 深链 scheme（D31；与客户端 brand.json 对齐，默认 bbc）
+	issuer         string // OP issuer（web.go withLibIssuer：转交库 handler 前注入请求上下文）
 }
 
 // New 装配 OIDC 模块。signingKey 为单源装载的签名私钥（D38 批2：main 经
@@ -57,13 +58,15 @@ func New(db *pgxpool.Pool, auth *authservice.Service, issuer string, signingKey 
 	insecure := strings.HasPrefix(issuer, "http://")
 	stor := newStorage(db, auth, key, defaultTenant, org)
 
+	// DefaultLogoutRedirectURI=end_session 的默认落点：已登出提示页（web.go）。此前指向
+	// 等待页 /oauth2/wait，不带 id 直接 400
 	cfg := &op.Config{
 		CryptoKey:                deriveCryptoKey(key),
 		CryptoKeyId:              agentjwt.KidFor(&key.PublicKey),
 		CodeMethodS256:           true, // PKCE S256 强制（public client）
 		AuthMethodPost:           true,
 		GrantTypeRefreshToken:    true,
-		DefaultLogoutRedirectURI: "/oauth2/wait",
+		DefaultLogoutRedirectURI: "/oauth2/logged-out",
 		SupportedUILocales:       []language.Tag{language.Chinese, language.English},
 	}
 	opts := []op.Option{
@@ -92,6 +95,7 @@ func New(db *pgxpool.Pool, auth *authservice.Service, issuer string, signingKey 
 		insecure:       insecure,
 		brandName:      brandName,
 		deepLinkScheme: deepLinkScheme,
+		issuer:         issuer,
 	}, nil
 }
 
@@ -103,11 +107,10 @@ func (m *Module) Handler() http.Handler {
 	return sub
 }
 
-func i64toa(v int64) string { return strconv.FormatInt(v, 10) }
-
 // ── oidc_client CRUD 存储（admin 面）─────────────────────────────────────────
 
-func (s *Storage) createClient(r *http.Request, name string, redirectURIs, scopes []string, createdBy int64) (*clientDTO, error) {
+// createClient 建应用（createdBy=操作者 uid uuid 串直通；oidc_client.created_by 已切 uuid）
+func (s *Storage) createClient(r *http.Request, name string, redirectURIs, scopes []string, createdBy string) (*clientDTO, error) {
 	ctx := r.Context()
 	// client_id：bbc- + 8 位随机（一期 public client=PKCE-only，不签 secret——D28 §9-4）
 	suffix := make([]byte, 6)
@@ -162,16 +165,37 @@ func (s *Storage) listClients(r *http.Request) []clientDTO {
 	return out
 }
 
+// setClientStatus 启用/停用。停用=拒新授权 + 即时吊销该应用全部存量凭证（授权记录/refresh/
+// access）——此前只拦新授权，已签发的 refresh token 可以无限续期下去，与「存量靠过期收敛」
+// 的口径不符（2026-11-30 修）。重新启用不恢复任何授权，用户需重新登录。
 func (s *Storage) setClientStatus(r *http.Request, id int64, status string) error {
-	tag, err := s.db.Exec(r.Context(), `UPDATE oidc_client SET status=$2, updated_at=now() WHERE id=$1 AND tenant_id=$3`,
-		id, status, s.defaultTenant)
+	ctx := r.Context()
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("客户端不存在")
+	defer tx.Rollback(ctx)
+	var clientID string
+	err = tx.QueryRow(ctx, `UPDATE oidc_client SET status=$3, updated_at=now() WHERE id=$1 AND tenant_id=$2 RETURNING client_id`,
+		id, s.defaultTenant, status).Scan(&clientID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("客户端不存在")
+		}
+		return err
 	}
-	return nil
+	if status == "disabled" {
+		if _, err := tx.Exec(ctx, `UPDATE oidc_grant SET revoked_at=now() WHERE client_id=$1 AND revoked_at IS NULL`, clientID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE oidc_refresh_token SET status='revoked' WHERE client_id=$1 AND status='active'`, clientID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE oidc_access_token SET revoked=true WHERE client_id=$1 AND NOT revoked`, clientID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // updateClient 编辑（name/redirect_uris/scopes 全量覆盖；client_id 恒定不可改）。

@@ -13,7 +13,7 @@ var (
 	ErrSkillDup      = errors.New("ecorepo: duplicate skill_id")
 )
 
-// Skill eco_skill 行
+// Skill eco_skill 行（CreatedBy 用户 id=UUIDv7 string）
 type Skill struct {
 	ID             int64
 	TenantID       int64
@@ -24,17 +24,17 @@ type Skill struct {
 	Status         string
 	CurrentVersion string
 	Manifest       string // YAML 原文
-	CreatedBy      int64
+	CreatedBy      string
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
 
-// SkillInstall 安装行
+// SkillInstall 安装行（UserID 用户 id=UUIDv7 string）
 type SkillInstall struct {
 	ID          int64
 	TenantID    int64
 	SkillRowID  int64
-	UserID      int64
+	UserID      string
 	Version     string
 	InstalledAt time.Time
 }
@@ -49,6 +49,6 @@ type SkillRepo interface {
 	SetSkillStatus(ctx context.Context, tenantID, id int64, status string) error
 
 	UpsertSkillInstall(ctx context.Context, i SkillInstall) error
-	ListSkillInstallsByUser(ctx context.Context, tenantID, userID int64) ([]SkillInstall, error)
-	DeleteSkillInstall(ctx context.Context, tenantID, skillRowID, userID int64) error
+	ListSkillInstallsByUser(ctx context.Context, tenantID int64, userID string) ([]SkillInstall, error)
+	DeleteSkillInstall(ctx context.Context, tenantID, skillRowID int64, userID string) error
 }

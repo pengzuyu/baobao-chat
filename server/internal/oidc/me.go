@@ -12,9 +12,10 @@ import (
 	"github.com/baobaochat/server/internal/platform/httpx"
 )
 
-func uidFromCtx(r *http.Request) int64 {
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
-	return uid
+// uidFromCtx 登录态用户 uid：sub 即用户 uid（2026-11-30 切 uuid 串），
+// 不再 int64 解析、直通 string。
+func uidFromCtx(r *http.Request) string {
+	return httpx.Claims(r.Context()).Subject
 }
 
 // HandleMeGrants GET /api/v1/me/oidc/grants：已授权应用列表（含已撤销）

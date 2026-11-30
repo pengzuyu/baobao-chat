@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strconv"
 	"time"
 )
 
@@ -198,7 +197,7 @@ func corpTools() []ToolDef {
 				"properties": map[string]any{
 					"keyword": map[string]any{"type": "string", "description": "关键词（必填，≤64 字）"},
 					"conv_id": map[string]any{"type": "integer", "description": "限定会话（可选）"},
-					"from_uid": map[string]any{"type": "integer", "description": "限定发送人（可选）"},
+					"from_uid": map[string]any{"type": "string", "description": "限定发送人 uid（可选；uuid 串，org_search 反查）"},
 					"type":     map[string]any{"type": "string", "description": "限定消息类型（可选，如 text）"},
 					"from_ts":  map[string]any{"type": "integer", "description": "起始时间 ms 含边界（可选）"},
 					"to_ts":    map[string]any{"type": "integer", "description": "截止时间 ms 含边界（可选）"},
@@ -276,14 +275,14 @@ func corpTools() []ToolDef {
 			Scope: "file:read",
 		},
 		{
-			Name:        "presences",
-			Description: "查同事在线状态快照（online/away/busy/offline；隐身对观察者呈现 offline）。uids 可选过滤指定同事。",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"uids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "指定 uid 过滤（空=全量）"},
-				},
+		Name:        "presences",
+		Description: "查同事在线状态快照（online/away/busy/offline；隐身对观察者呈现 offline）。uids 可选过滤指定同事。",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"uids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "指定 uid 过滤（uuid 串，空=全量）"},
 			},
+		},
 			Risk:  "low",
 			Scope: "presence:read",
 		},
@@ -387,7 +386,7 @@ type kbQueryArgs struct {
 }
 
 // invokeKbQuery kb_query 执行：防线三（空间可见性按 uid 过滤）在 kb 域服务内完成
-func (g *Gateway) invokeKbQuery(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeKbQuery(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args kbQueryArgs
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -430,7 +429,7 @@ func okText(res any) (map[string]any, *rpcError) {
 }
 
 // invokeImSend im_send 执行：成员资格/敏感词/频率校验在 message 域服务（防线三）
-func (g *Gateway) invokeImSend(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeImSend(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		ConvID  int64           `json:"conv_id"`
 		MsgType string          `json:"msg_type"`
@@ -486,7 +485,7 @@ func (g *Gateway) invokeImSend(ctx context.Context, tenantID, uid int64, raw jso
 }
 
 // invokeImHistory im_history 执行：低风险只读；成员校验经闭包（message 域 GetConvDetail）
-func (g *Gateway) invokeImHistory(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeImHistory(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		ConvID int64 `json:"conv_id"`
 		Limit  int   `json:"limit"`
@@ -516,7 +515,7 @@ func (g *Gateway) invokeImHistory(ctx context.Context, tenantID, uid int64, raw 
 }
 
 // invokeFileUpload file_upload 执行：b64 解码后交 file 域（去重/限长/票据=防线三）
-func (g *Gateway) invokeFileUpload(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeFileUpload(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Filename    string `json:"filename"`
 		ContentB64  string `json:"content_b64"`
@@ -549,7 +548,7 @@ func (g *Gateway) invokeFileUpload(ctx context.Context, tenantID, uid int64, raw
 }
 
 // invokeMailRead mail_read 执行：防线三（本人邮箱归属）在 mail 域服务
-func (g *Gateway) invokeMailRead(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeMailRead(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		MsgID      int64  `json:"msg_id"`
 		Query      string `json:"query"`
@@ -583,7 +582,7 @@ func (g *Gateway) invokeMailRead(ctx context.Context, tenantID, uid int64, raw j
 
 // invokeMailSend mail_send 执行：检查链（敏感词/外域/限流/配额）在
 // mail 域服务（22 §7 人与 Agent 同权）；高危确认在客户端九步管线
-func (g *Gateway) invokeMailSend(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeMailSend(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		To        []string `json:"to"`
 		Cc        []string `json:"cc"`
@@ -618,7 +617,7 @@ func (g *Gateway) invokeMailSend(ctx context.Context, tenantID, uid int64, raw j
 // ── B1 只读九件 invoke：参数校验 → 闭包透传（防线三在域服务）──
 
 // invokeOrgSearch org_search 执行
-func (g *Gateway) invokeOrgSearch(ctx context.Context, tenantID, _ int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeOrgSearch(ctx context.Context, tenantID int64, _ string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Query string `json:"query"`
 		Limit int    `json:"limit"`
@@ -651,7 +650,7 @@ func (g *Gateway) invokeOrgSearch(ctx context.Context, tenantID, _ int64, raw js
 }
 
 // invokeImConvs im_convs 执行：query 过滤在闭包内（服务端无对应参数）
-func (g *Gateway) invokeImConvs(ctx context.Context, _, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeImConvs(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Query string `json:"query"`
 	}
@@ -673,12 +672,12 @@ func (g *Gateway) invokeImConvs(ctx context.Context, _, uid int64, raw json.RawM
 	return okText(res)
 }
 
-// invokeImSearch im_search 执行：SearchParams 投影透传
-func (g *Gateway) invokeImSearch(ctx context.Context, _, uid int64, raw json.RawMessage) (any, *rpcError) {
+// invokeImSearch im_search 执行：SearchParams 投影透传（from_uid=用户 uid uuid 串）
+func (g *Gateway) invokeImSearch(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Keyword string `json:"keyword"`
 		ConvID  int64  `json:"conv_id"`
-		FromUID int64  `json:"from_uid"`
+		FromUID string `json:"from_uid"`
 		Type    string `json:"type"`
 		FromTS  int64  `json:"from_ts"`
 		ToTS    int64  `json:"to_ts"`
@@ -713,7 +712,7 @@ func (g *Gateway) invokeImSearch(ctx context.Context, _, uid int64, raw json.Raw
 }
 
 // invokeDocRead doc_read 执行：meta+chunks 合并在闭包（kb 域）
-func (g *Gateway) invokeDocRead(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeDocRead(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		DocID int64 `json:"doc_id"`
 	}
@@ -736,7 +735,7 @@ func (g *Gateway) invokeDocRead(ctx context.Context, tenantID, uid int64, raw js
 }
 
 // invokeKbSpaces kb_spaces 执行
-func (g *Gateway) invokeKbSpaces(ctx context.Context, tenantID, uid int64, _ json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeKbSpaces(ctx context.Context, tenantID int64, uid string, _ json.RawMessage) (any, *rpcError) {
 	if g.opts.KbSpaces == nil {
 		return nil, rpcErr(codeUnknownTool, "kb_spaces 未装配（kb 域不可用）")
 	}
@@ -748,7 +747,7 @@ func (g *Gateway) invokeKbSpaces(ctx context.Context, tenantID, uid int64, _ jso
 }
 
 // invokeKbNodes kb_nodes 执行
-func (g *Gateway) invokeKbNodes(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeKbNodes(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		SpaceID  int64 `json:"space_id"`
 		ParentID int64 `json:"parent_id"`
@@ -772,7 +771,7 @@ func (g *Gateway) invokeKbNodes(ctx context.Context, tenantID, uid int64, raw js
 }
 
 // invokeCalendarQuery calendar_query 执行：year 缺省当前年，month 0=全年
-func (g *Gateway) invokeCalendarQuery(ctx context.Context, tenantID int64, _ int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeCalendarQuery(ctx context.Context, tenantID int64, _ string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Year  int `json:"year"`
 		Month int `json:"month"`
@@ -799,7 +798,7 @@ func (g *Gateway) invokeCalendarQuery(ctx context.Context, tenantID int64, _ int
 }
 
 // invokeFileList file_list 执行：convID=0 我的云盘
-func (g *Gateway) invokeFileList(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeFileList(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		ConvID int64 `json:"conv_id"`
 	}
@@ -822,9 +821,10 @@ func (g *Gateway) invokeFileList(ctx context.Context, tenantID, uid int64, raw j
 }
 
 // invokePresences presences 执行：uids 可选过滤；快照→观察者口径条目
-func (g *Gateway) invokePresences(_ context.Context, _ int64, _ int64, raw json.RawMessage) (any, *rpcError) {
+// （uid=用户 uuid 串直通，2026-11-30 改型——不再 int64 解析/数值序）
+func (g *Gateway) invokePresences(_ context.Context, _ int64, _ string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
-		IDs []int64 `json:"uids"`
+		IDs []string `json:"uids"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -838,28 +838,29 @@ func (g *Gateway) invokePresences(_ context.Context, _ int64, _ int64, raw json.
 		return nil, rpcErr(codeUnknownTool, "presences 未装配（gateway 域不可用）")
 	}
 	snap := g.opts.PresenceSnapshot()
-	filter := make(map[int64]bool, len(args.IDs))
+	filter := make(map[string]bool, len(args.IDs))
 	for _, id := range args.IDs {
 		filter[id] = true
 	}
-	// 观察者口径条目（invisible→offline 在 Tracker.Snapshot 内）；uid 数值升序
-	uids := make([]int64, 0, len(snap))
+	// 观察者口径条目（invisible→offline 在 Tracker.Snapshot 内）；uid 字典序升序
+	// （uuid 时间有序，字典序≈时间序，与旧数值升序语义等价）
+	uids := make([]string, 0, len(snap))
 	for uid := range snap {
 		if len(filter) > 0 && !filter[uid] {
 			continue
 		}
 		uids = append(uids, uid)
 	}
-	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+	sort.Strings(uids)
 	items := make([]map[string]string, 0, len(uids))
 	for _, uid := range uids {
-		items = append(items, map[string]string{"uid": strconv.FormatInt(uid, 10), "status": snap[uid]})
+		items = append(items, map[string]string{"uid": uid, "status": snap[uid]})
 	}
 	return okText(map[string]any{"items": items})
 }
 
 // invokeDocWrite doc_write 执行：空间可写校验在 kb 域（getSpaceFor writable=防线三）
-func (g *Gateway) invokeDocWrite(ctx context.Context, tenantID, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeDocWrite(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		SpaceID int64  `json:"space_id"`
 		NodeID  int64  `json:"node_id"`
@@ -900,7 +901,7 @@ func (g *Gateway) invokeDocWrite(ctx context.Context, tenantID, uid int64, raw j
 
 // invokeGroupCreate group_create 执行：type=2 普通群（发起人=owner 域内定）；
 // 广播群/人数上限/重名校验在 message 域
-func (g *Gateway) invokeGroupCreate(ctx context.Context, _, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeGroupCreate(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		Name       string   `json:"name"`
 		MemberUIDs []string `json:"member_uids"`
@@ -927,7 +928,7 @@ func (g *Gateway) invokeGroupCreate(ctx context.Context, _, uid int64, raw json.
 }
 
 // invokeGroupInvite group_invite 执行：invite_policy/上限/已在会话校验在 message 域
-func (g *Gateway) invokeGroupInvite(ctx context.Context, _, uid int64, raw json.RawMessage) (any, *rpcError) {
+func (g *Gateway) invokeGroupInvite(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
 		ConvID int64    `json:"conv_id"`
 		UIDs   []string `json:"uids"`

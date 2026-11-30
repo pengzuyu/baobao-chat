@@ -33,13 +33,10 @@ func hasMentionAll(ms []messageapi.Mention) bool {
 	return false
 }
 
-// parseUID 字符串 uid（ID 透出契约）统一解析
-func parseUID(s string) (int64, error) {
-	id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
-	if err != nil || id <= 0 {
-		return 0, errx.New(errx.CodeBadRequest, "uid 非法")
-	}
-	return id, nil
+// normUID 字符串 uid（uuid 口径，2026-11-30 改型）统一规整：去首尾空白。
+// 有效性由 userExists（NameOf 解析）承担——uuid 形态无「≤0」式快速判错
+func normUID(s string) string {
+	return strings.TrimSpace(s)
 }
 
 // memberRank 角色权重：owner(3) > admin(2) > member(1)；publisher(0) 广播群专用
@@ -79,7 +76,7 @@ func (s *Service) mustActiveGroupConv(ctx context.Context, convID int64) (*messa
 }
 
 // mustGroupOperator 操作者在群且返回其成员行（3019/3002/3001）
-func (s *Service) mustGroupOperator(ctx context.Context, convID, userID int64) (*messagerepo.Conversation, *messagerepo.Member, error) {
+func (s *Service) mustGroupOperator(ctx context.Context, convID int64, userID string) (*messagerepo.Conversation, *messagerepo.Member, error) {
 	conv, err := s.mustActiveGroupConv(ctx, convID)
 	if err != nil {
 		return nil, nil, err
@@ -92,7 +89,7 @@ func (s *Service) mustGroupOperator(ctx context.Context, convID, userID int64) (
 }
 
 // userExists 目标用户有效性（NameOf 注入时解析失败 → 3011 目标不可加入；未注入跳过）
-func (s *Service) userExists(uid int64) bool {
+func (s *Service) userExists(uid string) bool {
 	if s.opts.NameOf == nil {
 		return true
 	}
@@ -102,9 +99,9 @@ func (s *Service) userExists(uid int64) bool {
 // sendSystem 系统消息占位（PIM-12）：跳过成员/禁言校验（操作者可能已离群、会话可能已解散），
 // 其余复用 Send 标准管线——seq 分配/落库/冗余/发布 msg.created 全端扇出。
 // actor 缺省填操作者；join_by_apply 等无操作者语境由调用方显式留空（端内模板忽略）。
-func (s *Service) sendSystem(ctx context.Context, convID, actorID int64, body messageapi.SystemBody) {
+func (s *Service) sendSystem(ctx context.Context, convID int64, actorID string, body messageapi.SystemBody) {
 	if body.Actor == "" {
-		body.Actor = strconv.FormatInt(actorID, 10)
+		body.Actor = actorID
 		body.ActorName = s.nameOf(actorID)
 	}
 	s.sendCore(ctx, convID, actorID, messageapi.SendPayload{
@@ -117,7 +114,7 @@ func (s *Service) sendSystem(ctx context.Context, convID, actorID int64, body me
 
 // sendCore Send 的免校验核心（seq 分配→落库→冗余→已读→msg.created 扇出）。
 // 返回落库消息（失败返回 nil；系统侧调用方需要回链 msg_id）。
-func (s *Service) sendCore(ctx context.Context, convID, senderID int64, p messageapi.SendPayload) *messageapi.Message {
+func (s *Service) sendCore(ctx context.Context, convID int64, senderID string, p messageapi.SendPayload) *messageapi.Message {
 	now := s.opts.Now()
 	lock := s.convLock(convID)
 	lock.Lock()
@@ -168,7 +165,7 @@ func groupSettingDTO(convID int64, gs messagerepo.GroupSetting) *messageapi.Grou
 
 // publishConvUpdated 发布 conv.updated 事件（gateway 订阅后推快照给 MemberIDs）
 func (s *Service) publishConvUpdated(ctx context.Context, conv *messagerepo.Conversation,
-	kind string, operatorID int64, deltas []messageapi.MemberDelta, memberIDs []int64,
+	kind string, operatorID string, deltas []messageapi.MemberDelta, memberIDs []string,
 	setting *messageapi.GroupSettingDTO) {
 	_ = s.bus.Publish(ctx, eventbus.TopicConvUpdated, messageapi.ConvUpdatedEvent{
 		Kind: kind, ConvID: conv.ID, Type: conv.Type, Name: conv.Name, OwnerID: conv.OwnerID,
@@ -181,7 +178,7 @@ func (s *Service) publishConvUpdated(ctx context.Context, conv *messagerepo.Conv
 // "alice-bob" 双拼名不面向用户），群/广播群=会话名（peerUid 空）。对端解析失败回落原 Name。
 // 自聊会话（成员仅自己，2026-11-26）：显示名=自己的显示名、peerUid=自己——前端头像/
 // 在线点/签名等 peerUid 链路零改动复用；「（我）」展示标识由前端叠加。
-func (s *Service) singlePeer(ctx context.Context, conv *messagerepo.Conversation, viewerID int64) (string, string) {
+func (s *Service) singlePeer(ctx context.Context, conv *messagerepo.Conversation, viewerID string) (string, string) {
 	if conv.Type != messageapi.ConvSingle {
 		return conv.Name, ""
 	}
@@ -195,7 +192,7 @@ func (s *Service) singlePeer(ctx context.Context, conv *messagerepo.Conversation
 			if n := s.nameOf(id); n != "" {
 				name = n
 			}
-			return name, strconv.FormatInt(id, 10)
+			return name, id
 		}
 	}
 	// 无「≠自己」的成员 = 自聊
@@ -203,11 +200,11 @@ func (s *Service) singlePeer(ctx context.Context, conv *messagerepo.Conversation
 	if n := s.nameOf(viewerID); n != "" {
 		name = n
 	}
-	return name, strconv.FormatInt(viewerID, 10)
+	return name, viewerID
 }
 
 // buildDetail 会话详情组装（API-IM-03：成员概要全量简版 + group_setting + my）
-func (s *Service) buildDetail(ctx context.Context, conv *messagerepo.Conversation, viewerID int64) (*messageapi.ConvDetailDTO, error) {
+func (s *Service) buildDetail(ctx context.Context, conv *messagerepo.Conversation, viewerID string) (*messageapi.ConvDetailDTO, error) {
 	r, _ := s.repo.GetReceipt(ctx, conv.ID, viewerID)
 	st, _ := s.repo.UserConvState(ctx, viewerID, conv.ID)
 	unread := conv.LatestSeq - r.ReadSeq
@@ -218,7 +215,7 @@ func (s *Service) buildDetail(ctx context.Context, conv *messagerepo.Conversatio
 	dto := &messageapi.ConvDetailDTO{
 		ConversationDTO: messageapi.ConversationDTO{
 			ID: strconv.FormatInt(conv.ID, 10), Type: conv.Type, Name: convName, PeerUID: peerUID,
-			OwnerID:   strconv.FormatInt(conv.OwnerID, 10),
+			OwnerID:   conv.OwnerID,
 			LatestSeq: conv.LatestSeq, LastMsgTS: conv.LastMsgTS, MemberCount: conv.MemberCount,
 			Status: conv.Status,
 			My: messageapi.UserConvStateDTO{
@@ -251,7 +248,7 @@ func (s *Service) buildDetail(ctx context.Context, conv *messagerepo.Conversatio
 // memberDTO 成员行 → DTO（名称实时解析）
 func (s *Service) memberDTO(m messagerepo.Member) messageapi.MemberDTO {
 	dto := messageapi.MemberDTO{
-		UID: strconv.FormatInt(m.UserID, 10), DisplayName: s.nameOf(m.UserID),
+		UID: m.UserID, DisplayName: s.nameOf(m.UserID),
 		Role: m.Role, Status: m.Status,
 	}
 	if !m.MuteUntil.IsZero() {
@@ -267,17 +264,17 @@ func (s *Service) memberDTO(m messagerepo.Member) messageapi.MemberDTO {
 
 // CreateConversation 建会话：单聊去重复用 / 建群校验 / 广播群创建者=publisher。
 // ack 载荷 {conv}（ConvDetailDTO）。
-func (s *Service) CreateConversation(ctx context.Context, userID int64, p messageapi.ConvCreatePayload) (*messageapi.ConvDetailDTO, error) {
+func (s *Service) CreateConversation(ctx context.Context, userID string, p messageapi.ConvCreatePayload) (*messageapi.ConvDetailDTO, error) {
 	if p.Type != messageapi.ConvSingle && p.Type != messageapi.ConvGroup && p.Type != messageapi.ConvBroadcast {
 		return nil, errx.New(errx.CodeBadRequest, "type 应为 1/2/3")
 	}
 	// 成员解析 + 去重（剔除创建者自身；自聊单聊例外见下方校验——剔除后空集即自聊）
-	uids := make([]int64, 0, len(p.MemberIDs))
-	seen := map[int64]bool{userID: true}
+	uids := make([]string, 0, len(p.MemberIDs))
+	seen := map[string]bool{userID: true}
 	for _, raw := range p.MemberIDs {
-		uid, err := parseUID(raw)
-		if err != nil {
-			return nil, err
+		uid := normUID(raw)
+		if uid == "" {
+			return nil, errx.New(errx.CodeBadRequest, "uid 非法")
 		}
 		if seen[uid] {
 			continue
@@ -359,7 +356,7 @@ func (s *Service) CreateConversation(ctx context.Context, userID int64, p messag
 		})
 		for _, uid := range uids {
 			s.sendSystem(ctx, conv.ID, userID, messageapi.SystemBody{
-				Kind: messageapi.SysKindMemberJoined, Target: strconv.FormatInt(uid, 10),
+				Kind: messageapi.SysKindMemberJoined, Target: uid,
 				TargetName: s.nameOf(uid), Group: p.Name,
 			})
 		}
@@ -373,7 +370,7 @@ func (s *Service) CreateConversation(ctx context.Context, userID int64, p messag
 // ── conv.quit（INT-IM-19/04 篇 §4.5.2）──
 
 // QuitConversation 退群：owner 3016 拒绝（引导转让/解散）；系统消息 member.quit。
-func (s *Service) QuitConversation(ctx context.Context, userID, convID int64) error {
+func (s *Service) QuitConversation(ctx context.Context, userID string, convID int64) error {
 	conv, member, err := s.mustGroupOperator(ctx, convID, userID)
 	if err != nil {
 		return err
@@ -399,7 +396,7 @@ func (s *Service) QuitConversation(ctx context.Context, userID, convID int64) er
 // AddMembers 邀请入群：invite_policy 校验（member 无权 → 3015）；批量 ≤100/次；
 // 上限 3010；已在会话 3012；目标不可加入 3011。
 // join_mode=apply 时被邀端确认流（04 篇 §4.5.2）后续阶段接入（登记）。
-func (s *Service) AddMembers(ctx context.Context, userID int64, p messageapi.MemberAddPayload) error {
+func (s *Service) AddMembers(ctx context.Context, userID string, p messageapi.MemberAddPayload) error {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return err
@@ -419,12 +416,12 @@ func (s *Service) AddMembers(ctx context.Context, userID int64, p messageapi.Mem
 		return errx.New(errx.CodeIMApplyInvalid, "该群仅管理员可邀请")
 	}
 	// 目标逐个校验：3011 无效 / 3012 已在会话
-	targets := make([]int64, 0, len(p.UIDs))
-	dedup := map[int64]bool{}
+	targets := make([]string, 0, len(p.UIDs))
+	dedup := map[string]bool{}
 	for _, raw := range p.UIDs {
-		uid, err := parseUID(raw)
-		if err != nil {
-			return err
+		uid := normUID(raw)
+		if uid == "" {
+			return errx.New(errx.CodeBadRequest, "uid 非法")
 		}
 		if dedup[uid] {
 			continue
@@ -450,7 +447,7 @@ func (s *Service) AddMembers(ctx context.Context, userID int64, p messageapi.Mem
 			return errx.From(err)
 		}
 		s.sendSystem(ctx, convID, userID, messageapi.SystemBody{
-			Kind: messageapi.SysKindMemberJoined, Target: strconv.FormatInt(uid, 10),
+			Kind: messageapi.SysKindMemberJoined, Target: uid,
 			TargetName: s.nameOf(uid), Group: conv.Name,
 		})
 		deltas = append(deltas, messageapi.MemberDelta{UID: uid, Role: messageapi.MemberMember, Status: 1})
@@ -464,7 +461,7 @@ func (s *Service) AddMembers(ctx context.Context, userID int64, p messageapi.Mem
 // ── conv.member.remove（INT-IM-17 移出）──
 
 // RemoveMember 移出：owner 可移 admin/member；admin 仅 member 级（矩阵 → 3015）。
-func (s *Service) RemoveMember(ctx context.Context, userID int64, p messageapi.MemberRemovePayload) error {
+func (s *Service) RemoveMember(ctx context.Context, userID string, p messageapi.MemberRemovePayload) error {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return err
@@ -479,9 +476,9 @@ func (s *Service) RemoveMember(ctx context.Context, userID int64, p messageapi.M
 	if operator.Role != messageapi.MemberOwner && operator.Role != messageapi.MemberAdmin {
 		return errx.New(errx.CodeIMApplyInvalid, "无权移出成员")
 	}
-	targetID, err := parseUID(p.UID)
-	if err != nil {
-		return err
+	targetID := normUID(p.UID)
+	if targetID == "" {
+		return errx.New(errx.CodeBadRequest, "uid 非法")
 	}
 	if targetID == userID {
 		return errx.New(errx.CodeBadRequest, "不能移出自己（退群走 conv.quit）")
@@ -499,7 +496,7 @@ func (s *Service) RemoveMember(ctx context.Context, userID int64, p messageapi.M
 		return errx.From(err)
 	}
 	s.sendSystem(ctx, convID, userID, messageapi.SystemBody{
-		Kind: messageapi.SysKindMemberRemoved, Target: p.UID,
+		Kind: messageapi.SysKindMemberRemoved, Target: targetID,
 		TargetName: s.nameOf(targetID), Group: conv.Name,
 	})
 	conv, _ = s.repo.GetConversation(ctx, convID)
@@ -512,7 +509,7 @@ func (s *Service) RemoveMember(ctx context.Context, userID int64, p messageapi.M
 // ── conv.member.role（INT-IM-17/19 角色与转让）──
 
 // SetMemberRole 角色变更（仅 owner）：role=1 转让（owner⇄）/ 2 设管 / 3 取消。
-func (s *Service) SetMemberRole(ctx context.Context, userID int64, p messageapi.MemberRolePayload) error {
+func (s *Service) SetMemberRole(ctx context.Context, userID string, p messageapi.MemberRolePayload) error {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return err
@@ -530,9 +527,9 @@ func (s *Service) SetMemberRole(ctx context.Context, userID int64, p messageapi.
 	if p.Role != messageapi.MemberOwner && p.Role != messageapi.MemberAdmin && p.Role != messageapi.MemberMember {
 		return errx.New(errx.CodeBadRequest, "role 应为 1/2/3")
 	}
-	targetID, err := parseUID(p.UID)
-	if err != nil {
-		return err
+	targetID := normUID(p.UID)
+	if targetID == "" {
+		return errx.New(errx.CodeBadRequest, "uid 非法")
 	}
 	target, _ := s.repo.MemberOf(ctx, convID, targetID)
 	if target == nil || target.Status != 1 {
@@ -586,7 +583,7 @@ func (s *Service) SetMemberRole(ctx context.Context, userID int64, p messageapi.
 
 // UpdateConvSetting 群设置 patch：逐字段权限矩阵（owner/admin；广播群公告=publisher）
 // 与取值校验，落库后按变更面发对应系统消息与 conv.updated（meta/setting/announcement）。
-func (s *Service) UpdateConvSetting(ctx context.Context, userID int64, p messageapi.ConvSettingPayload) error {
+func (s *Service) UpdateConvSetting(ctx context.Context, userID string, p messageapi.ConvSettingPayload) error {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return err
@@ -619,7 +616,7 @@ func (s *Service) UpdateConvSetting(ctx context.Context, userID int64, p message
 		if len([]rune(*p.Name)) > s.opts.MaxGroupName || strings.TrimSpace(*p.Name) == "" {
 			return errx.New(errx.CodeBadRequest, fmt.Sprintf("群名 1..%d 字", s.opts.MaxGroupName))
 		}
-		if err := s.repo.UpdateConversationMeta(ctx, convID, *p.Name, 0); err != nil {
+		if err := s.repo.UpdateConversationMeta(ctx, convID, *p.Name, ""); err != nil {
 			return errx.From(err)
 		}
 		metaChanged = true
@@ -651,9 +648,9 @@ func (s *Service) UpdateConvSetting(ctx context.Context, userID int64, p message
 		if err := requireMgr(); err != nil {
 			return err
 		}
-		targetID, err := parseUID(p.MuteMember.UID)
-		if err != nil {
-			return err
+		targetID := normUID(p.MuteMember.UID)
+		if targetID == "" {
+			return errx.New(errx.CodeBadRequest, "uid 非法")
 		}
 		target, _ := s.repo.MemberOf(ctx, convID, targetID)
 		if target == nil || target.Status != 1 {
@@ -678,7 +675,7 @@ func (s *Service) UpdateConvSetting(ctx context.Context, userID int64, p message
 			kind = messageapi.SysKindMemberMuted
 		}
 		body := messageapi.SystemBody{
-			Kind: kind, Target: p.MuteMember.UID, TargetName: s.nameOf(targetID), Group: conv.Name,
+			Kind: kind, Target: targetID, TargetName: s.nameOf(targetID), Group: conv.Name,
 		}
 		if !until.IsZero() {
 			body.Until = until.UnixMilli()
@@ -785,7 +782,7 @@ func (s *Service) UpdateConvSetting(ctx context.Context, userID int64, p message
 // ── conv.dissolve（INT-IM-19）──
 
 // DissolveConversation 解散：仅 owner（广播群 publisher 创建者视同）；全端只读。
-func (s *Service) DissolveConversation(ctx context.Context, userID, convID int64) error {
+func (s *Service) DissolveConversation(ctx context.Context, userID string, convID int64) error {
 	conv, operator, err := s.mustGroupOperator(ctx, convID, userID)
 	if err != nil {
 		return err
@@ -808,7 +805,7 @@ func (s *Service) DissolveConversation(ctx context.Context, userID, convID int64
 // ApplyJoin 入群申请：join_mode=仅邀请拒（3015）；已在会话 3012；同群同人待审唯一
 // （幂等返回原 apply_id）；申请 7 天未处理过期（status=4，懒判定）。
 // ack 载荷 {apply_id}。
-func (s *Service) ApplyJoin(ctx context.Context, userID int64, p messageapi.ApplyPayload) (*messageapi.ApplyResult, error) {
+func (s *Service) ApplyJoin(ctx context.Context, userID string, p messageapi.ApplyPayload) (*messageapi.ApplyResult, error) {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return nil, err
@@ -841,7 +838,7 @@ func (s *Service) ApplyJoin(ctx context.Context, userID int64, p messageapi.Appl
 			continue
 		}
 		if now.Sub(a.CreatedAt) >= s.opts.ApplyTTL {
-			_ = s.repo.UpdateApplyStatus(ctx, a.ID, messagerepo.ApplyExpired, 0, now)
+			_ = s.repo.UpdateApplyStatus(ctx, a.ID, messagerepo.ApplyExpired, "", now)
 			break
 		}
 		return &messageapi.ApplyResult{ApplyID: strconv.FormatInt(a.ID, 10)}, nil
@@ -866,7 +863,7 @@ func (s *Service) ApplyJoin(ctx context.Context, userID int64, p messageapi.Appl
 
 // HandleApply 审批：仅 owner/admin（3015）；approve 入群（上限 3010）+ member.joined(通过申请)；
 // 拒绝方通知通道（申请人在群外）后续接通知中心（登记）。
-func (s *Service) HandleApply(ctx context.Context, userID int64, p messageapi.ApplyHandlePayload) error {
+func (s *Service) HandleApply(ctx context.Context, userID string, p messageapi.ApplyHandlePayload) error {
 	if p.Action != "approve" && p.Action != "reject" {
 		return errx.New(errx.CodeBadRequest, "action 应为 approve/reject")
 	}
@@ -881,7 +878,7 @@ func (s *Service) HandleApply(ctx context.Context, userID int64, p messageapi.Ap
 	// 懒过期：待审超 7 天 → status=4，拒绝处理（D03 §3.6）
 	now := s.opts.Now()
 	if apply.Status == messagerepo.ApplyPending && now.Sub(apply.CreatedAt) >= s.opts.ApplyTTL {
-		_ = s.repo.UpdateApplyStatus(ctx, applyID, messagerepo.ApplyExpired, 0, now)
+		_ = s.repo.UpdateApplyStatus(ctx, applyID, messagerepo.ApplyExpired, "", now)
 		return errx.New(errx.CodeIMApplyInvalid, "申请已过期")
 	}
 	if apply.Status != messagerepo.ApplyPending {
@@ -917,7 +914,7 @@ func (s *Service) HandleApply(ctx context.Context, userID int64, p messageapi.Ap
 	// 申请通过路径：member.joined 走「通过申请加入」文案（无邀请者，PIM-12）
 	s.sendSystem(ctx, apply.ConvID, apply.UserID, messageapi.SystemBody{
 		Kind: messageapi.SysKindMemberJoined, JoinByApply: true,
-		Target: strconv.FormatInt(apply.UserID, 10), TargetName: s.nameOf(apply.UserID), Group: conv.Name,
+		Target: apply.UserID, TargetName: s.nameOf(apply.UserID), Group: conv.Name,
 	})
 	conv, _ = s.repo.GetConversation(ctx, apply.ConvID)
 	members, _ := s.repo.MembersOf(ctx, apply.ConvID)
@@ -930,7 +927,7 @@ func (s *Service) HandleApply(ctx context.Context, userID int64, p messageapi.Ap
 // ── REST（API-IM-03/05）──
 
 // GetConvDetail 会话详情：非成员拒（3001）；解散会话历史可见（history_visible 只读）
-func (s *Service) GetConvDetail(ctx context.Context, userID, convID int64) (*messageapi.ConvDetailDTO, error) {
+func (s *Service) GetConvDetail(ctx context.Context, userID string, convID int64) (*messageapi.ConvDetailDTO, error) {
 	conv, err := s.repo.GetConversation(ctx, convID)
 	if err != nil {
 		return nil, errx.New(errx.CodeIMConvNotFound, "会话不存在")
@@ -943,7 +940,7 @@ func (s *Service) GetConvDetail(ctx context.Context, userID, convID int64) (*mes
 }
 
 // ListMembers 成员列表（API-IM-05 简版：在群成员；分页/role 过滤后续接入）
-func (s *Service) ListMembers(ctx context.Context, userID, convID int64) ([]messageapi.MemberDTO, error) {
+func (s *Service) ListMembers(ctx context.Context, userID string, convID int64) ([]messageapi.MemberDTO, error) {
 	if _, err := s.GetConvDetail(ctx, userID, convID); err != nil {
 		return nil, err
 	}
@@ -964,7 +961,7 @@ func (s *Service) ListMembers(ctx context.Context, userID, convID int64) ([]mess
 // read_seq≥seq 判已读；无回执行=未读（并集口径）；发送者本人不入名单
 // （自己的消息对自己恒已读，产品语义同企微）。成员即可查（本人或他人
 // 消息的已读分布同权——租户 im.read_receipt 策略联动阶段二接）。
-func (s *Service) ListReceiptPanel(ctx context.Context, userID, convID, seq int64) (*messageapi.ReceiptPanelDTO, error) {
+func (s *Service) ListReceiptPanel(ctx context.Context, userID string, convID, seq int64) (*messageapi.ReceiptPanelDTO, error) {
 	if seq <= 0 {
 		return nil, errx.New(errx.CodeBadRequest, "seq 必填")
 	}
@@ -988,7 +985,7 @@ func (s *Service) ListReceiptPanel(ctx context.Context, userID, convID, seq int6
 	if err != nil {
 		return nil, errx.From(err)
 	}
-	readMap := make(map[int64]bool, len(receipts))
+	readMap := make(map[string]bool, len(receipts))
 	for _, r := range receipts {
 		if r.ReadSeq >= seq {
 			readMap[r.UserID] = true
@@ -999,7 +996,7 @@ func (s *Service) ListReceiptPanel(ctx context.Context, userID, convID, seq int6
 		if mm.Status != 1 || mm.UserID == senderID { // 仅在群成员参与；发送者不入名单
 			continue
 		}
-		row := messageapi.ReceiptMemberDTO{UID: strconv.FormatInt(mm.UserID, 10), DisplayName: s.nameOf(mm.UserID)}
+		row := messageapi.ReceiptMemberDTO{UID: mm.UserID, DisplayName: s.nameOf(mm.UserID)}
 		if readMap[mm.UserID] {
 			dto.ReadCount++
 			dto.Read = append(dto.Read, row)

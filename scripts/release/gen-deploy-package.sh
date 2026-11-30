@@ -242,14 +242,15 @@ docker login registry.example.internal && docker push registry.example.internal/
 # 1. mac 或服务器上生成密钥（输出两行，直接追加进 .env）
 bash gen-oidc-key.sh >> compose/.env
 # 2. 把 .env 里 BBC_OIDC_ISSUER=CHANGE_ME 改成实际访问地址
-#    （与 BBC_PUBLIC_DOMAIN 同值，如 http://<SERVER_IP>；末尾不带斜杠）
+#    （BBC_PUBLIC_DOMAIN 后加 /oauth2，如 http://<SERVER_IP>/oauth2；末尾不带斜杠——
+#     OIDC 端点挂在 /oauth2/ 路径下，issuer 少写这一段则发现文档给出的授权/令牌地址是错的）
 # 3. 只重启 app 容器
 cd compose && docker compose up -d app
 \`\`\`
 
 验证：\`curl http://<BBC_PUBLIC_DOMAIN>/oauth2/.well-known/openid-configuration\` 返回 issuer 等元数据。
 生态应用接入用：授权 \`/oauth2/authorize\`、token \`/oauth2/token\`、公钥 \`/oauth2/keys\`，
-issuer 填 \`http://<BBC_PUBLIC_DOMAIN>\`（须与 .env 的 BBC_OIDC_ISSUER 完全一致）。
+issuer 填 \`http://<BBC_PUBLIC_DOMAIN>/oauth2\`（须与 .env 的 BBC_OIDC_ISSUER 完全一致）。
 
 ## 客户端分发
 - 安装包经 http://<BBC_PUBLIC_DOMAIN>/update/ 分发（latest.json + 各平台包）

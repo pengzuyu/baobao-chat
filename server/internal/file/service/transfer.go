@@ -14,7 +14,7 @@ import (
 )
 
 // ListTransfers 本人传输记录（direction 0=全部；created_at 倒序）
-func (s *Service) ListTransfers(ctx context.Context, tenantID, userID int64, direction int, limit int) ([]fileapi.TransferDTO, error) {
+func (s *Service) ListTransfers(ctx context.Context, tenantID int64, userID string, direction int, limit int) ([]fileapi.TransferDTO, error) {
 	if s.transfers == nil {
 		return []fileapi.TransferDTO{}, nil // 未装配（阶段一形态）——空表不报错
 	}
@@ -52,7 +52,7 @@ func (s *Service) ListTransfers(ctx context.Context, tenantID, userID int64, dir
 }
 
 // recordTransferDone 上传成功（multipart 路径）：up/done 终态行
-func (s *Service) recordTransferDone(ctx context.Context, tenantID, userID, fileID int64, total int64) {
+func (s *Service) recordTransferDone(ctx context.Context, tenantID int64, userID string, fileID int64, total int64) {
 	if s.transfers == nil {
 		return
 	}
@@ -64,7 +64,7 @@ func (s *Service) recordTransferDone(ctx context.Context, tenantID, userID, file
 }
 
 // recordTransferQueued 分片会话建立：up/queued 行（upload_id 关联后续进度）
-func (s *Service) recordTransferQueued(ctx context.Context, tenantID, userID int64, uploadID string, total int64) {
+func (s *Service) recordTransferQueued(ctx context.Context, tenantID int64, userID string, uploadID string, total int64) {
 	if s.transfers == nil {
 		return
 	}
@@ -108,7 +108,7 @@ func (s *Service) recordTransferComplete(ctx context.Context, tenantID int64, up
 }
 
 // recordTransferDownload 票据消费开流：down/transferring 行（done 不可知，登记）
-func (s *Service) recordTransferDownload(ctx context.Context, tenantID, userID, fileID, total int64) {
+func (s *Service) recordTransferDownload(ctx context.Context, tenantID int64, userID string, fileID int64, total int64) {
 	if s.transfers == nil {
 		return
 	}

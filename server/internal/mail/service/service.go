@@ -42,7 +42,7 @@ const (
 type Options struct {
 	DefaultDomain string // 默认内网域（22 §3.3 模式①：corp.company.internal）
 	// UserEmployeeNo 懒开户寻址（org 域闭包；查无此人=无法开户）
-	UserEmployeeNo func(tenantID, userID int64) (string, error)
+	UserEmployeeNo func(tenantID int64, userID string) (string, error)
 	// SensitiveWords 外发敏感词（admin 域热更闭包，04 篇库复用；命中=9034 拦截）
 	SensitiveWords func() []string
 	// HashPwd 应用专用密码 hash（auth 域 PBKDF2 闭包）
@@ -50,10 +50,10 @@ type Options struct {
 	// VerifyPwd 应用专用密码校验（auth 域 VerifyPassword 闭包；路径②预留）
 	VerifyPwd func(storedHash, secret string) bool
 	// PushMail mail.new 直推（gateway 惯例：瞬态推送不经 eventbus）
-	PushMail func(userID int64, payload any)
+	PushMail func(userID string, payload any)
 	// ACLPerm 共享邮箱资源权限（mail.shared，address 为资源键；0=无——
 	// 共享邮箱纯 ACL 驱动 fail-closed，无基线回落；返回 1..4 同 org/acl）
-	ACLPerm func(ctx context.Context, resourceType, resourceID string, userID int64) int
+	ACLPerm func(ctx context.Context, resourceType, resourceID string, userID string) int
 	Now     func() time.Time
 }
 
@@ -63,7 +63,7 @@ type Service struct {
 	opts Options
 
 	rateMu sync.Mutex
-	rate   map[int64][]time.Time // uid → 滑动分钟窗发送时间戳（9031）
+	rate   map[string][]time.Time // uid → 滑动分钟窗发送时间戳（9031）
 }
 
 // New 构造
@@ -77,7 +77,7 @@ func New(r mailrepo.Repo, opts Options) *Service {
 	if opts.HashPwd == nil {
 		return nil // 应用密码路径必需（装配期防呆）
 	}
-	return &Service{repo: r, opts: opts, rate: map[int64][]time.Time{}}
+	return &Service{repo: r, opts: opts, rate: map[string][]time.Time{}}
 }
 
 // ensureDomain seed 默认域（幂等；启动/首次访问）
@@ -87,7 +87,7 @@ func (s *Service) ensureDomain(ctx context.Context, tenantID int64) (mailrepo.Do
 
 // openMailbox 懒开户（"登录即有邮箱"）：无邮箱即建 employee_no@默认域，
 // seed 六系统文件夹。suspended 不重建（9021 由调用方判）。
-func (s *Service) openMailbox(ctx context.Context, tenantID, userID int64) (*mailrepo.Mailbox, error) {
+func (s *Service) openMailbox(ctx context.Context, tenantID int64, userID string) (*mailrepo.Mailbox, error) {
 	if mb, err := s.repo.GetMailboxByOwner(ctx, tenantID, userID); err == nil {
 		return mb, nil
 	}
@@ -111,7 +111,7 @@ func (s *Service) openMailbox(ctx context.Context, tenantID, userID int64) (*mai
 }
 
 // mustActiveMailbox 懒开户 + 活跃校验（9021）
-func (s *Service) mustActiveMailbox(ctx context.Context, tenantID, userID int64) (*mailrepo.Mailbox, error) {
+func (s *Service) mustActiveMailbox(ctx context.Context, tenantID int64, userID string) (*mailrepo.Mailbox, error) {
 	mb, err := s.openMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -144,7 +144,7 @@ type Summary struct {
 }
 
 // Summary 邮箱摘要
-func (s *Service) Summary(ctx context.Context, tenantID, userID int64) (*Summary, error) {
+func (s *Service) Summary(ctx context.Context, tenantID int64, userID string) (*Summary, error) {
 	mb, err := s.openMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -169,7 +169,7 @@ func (s *Service) Summary(ctx context.Context, tenantID, userID int64) (*Summary
 }
 
 // ListMessages GET /mail/messages（folder=inbox 默认；filter: unread/starred/attach）
-func (s *Service) ListMessages(ctx context.Context, tenantID, userID int64,
+func (s *Service) ListMessages(ctx context.Context, tenantID int64, userID string,
 	folder string, cursor int64, limit int, filter string) ([]mailrepo.Message, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
@@ -192,7 +192,7 @@ func (s *Service) ListMessages(ctx context.Context, tenantID, userID int64,
 }
 
 // GetMessage GET /mail/messages/{id}（正文；阶段一 body 恒 cached）
-func (s *Service) GetMessage(ctx context.Context, tenantID, userID, msgID int64) (*mailrepo.Message, error) {
+func (s *Service) GetMessage(ctx context.Context, tenantID int64, userID string, msgID int64) (*mailrepo.Message, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -205,13 +205,13 @@ func (s *Service) GetMessage(ctx context.Context, tenantID, userID, msgID int64)
 }
 
 // MarkRead POST /mail/messages/{id}/read（seen 置位；重复读幂等）
-func (s *Service) MarkRead(ctx context.Context, tenantID, userID, msgID int64) error {
+func (s *Service) MarkRead(ctx context.Context, tenantID int64, userID string, msgID int64) error {
 	return s.updateOwned(ctx, tenantID, userID, msgID,
 		mailrepo.FlagSeen, mailrepo.FlagSeen)
 }
 
 // SetStar POST /mail/messages/{id}/star（star 翻转）
-func (s *Service) SetStar(ctx context.Context, tenantID, userID, msgID int64, on bool) error {
+func (s *Service) SetStar(ctx context.Context, tenantID int64, userID string, msgID int64, on bool) error {
 	var val int16
 	if on {
 		val = mailrepo.FlagFlagged
@@ -220,7 +220,7 @@ func (s *Service) SetStar(ctx context.Context, tenantID, userID, msgID int64, on
 }
 
 // Move POST /mail/messages/{id}/move（folder 计数两侧同步）
-func (s *Service) Move(ctx context.Context, tenantID, userID, msgID int64, folder string) error {
+func (s *Service) Move(ctx context.Context, tenantID int64, userID string, msgID int64, folder string) error {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return err
@@ -236,7 +236,7 @@ func (s *Service) Move(ctx context.Context, tenantID, userID, msgID int64, folde
 	return s.repo.MoveMessage(ctx, tenantID, msgID, folderID)
 }
 
-func (s *Service) updateOwned(ctx context.Context, tenantID, userID, msgID int64, mask, val int16) error {
+func (s *Service) updateOwned(ctx context.Context, tenantID int64, userID string, msgID int64, mask, val int16) error {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return err
@@ -249,7 +249,7 @@ func (s *Service) updateOwned(ctx context.Context, tenantID, userID, msgID int64
 }
 
 // Search GET /mail/search（ILIKE 降级；ACL 前置过滤=本人邮箱，共享邮箱阶段二）
-func (s *Service) Search(ctx context.Context, tenantID, userID int64,
+func (s *Service) Search(ctx context.Context, tenantID int64, userID string,
 	q string, attachOnly bool, limit int) ([]mailrepo.Message, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
@@ -266,7 +266,7 @@ func (s *Service) Search(ctx context.Context, tenantID, userID int64,
 // ---------------------------------------------------------------------------
 
 // GetSettings GET /mail/settings
-func (s *Service) GetSettings(ctx context.Context, tenantID, userID int64) (*mailrepo.Settings, error) {
+func (s *Service) GetSettings(ctx context.Context, tenantID int64, userID string) (*mailrepo.Settings, error) {
 	mb, err := s.openMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -275,7 +275,7 @@ func (s *Service) GetSettings(ctx context.Context, tenantID, userID int64) (*mai
 }
 
 // UpdateSettings PUT /mail/settings（自动转发执行/多身份签名阶段二，先落配置）
-func (s *Service) UpdateSettings(ctx context.Context, tenantID, userID int64, set mailrepo.Settings) error {
+func (s *Service) UpdateSettings(ctx context.Context, tenantID int64, userID string, set mailrepo.Settings) error {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return err
@@ -300,7 +300,7 @@ type AppPasswordPlain struct {
 }
 
 // CreateAppPassword 生成（base62 随机 24 位；仅存 hash）
-func (s *Service) CreateAppPassword(ctx context.Context, tenantID, userID int64, name string) (*AppPasswordPlain, error) {
+func (s *Service) CreateAppPassword(ctx context.Context, tenantID int64, userID string, name string) (*AppPasswordPlain, error) {
 	if strings.TrimSpace(name) == "" {
 		return nil, errx.New(errx.CodeBadRequest, "name 必填")
 	}
@@ -328,7 +328,7 @@ func (s *Service) CreateAppPassword(ctx context.Context, tenantID, userID int64,
 }
 
 // ListAppPasswords GET /mail/app-passwords（有效集）
-func (s *Service) ListAppPasswords(ctx context.Context, tenantID, userID int64) ([]AppPwdView, error) {
+func (s *Service) ListAppPasswords(ctx context.Context, tenantID int64, userID string) ([]AppPwdView, error) {
 	list, err := s.repo.ListAppPasswords(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -341,7 +341,7 @@ func (s *Service) ListAppPasswords(ctx context.Context, tenantID, userID int64) 
 }
 
 // RevokeAppPassword DELETE /mail/app-passwords/{id}（即时生效——路径②在线校验阶段二）
-func (s *Service) RevokeAppPassword(ctx context.Context, tenantID, userID, pwdID int64) error {
+func (s *Service) RevokeAppPassword(ctx context.Context, tenantID int64, userID string, pwdID int64) error {
 	if err := s.repo.RevokeAppPassword(ctx, tenantID, pwdID, userID); err != nil {
 		return errx.New(errx.CodeMailAppPwdInvalid, "应用专用密码不存在或已吊销")
 	}
@@ -355,7 +355,7 @@ func (s *Service) VerifyAppPassword(ctx context.Context, tenantID int64, address
 		return false
 	}
 	mb, err := s.repo.GetMailboxByAddress(ctx, tenantID, address)
-	if err != nil || mb.OwnerUserID == 0 {
+	if err != nil || mb.OwnerUserID == "" {
 		return false
 	}
 	list, err := s.repo.ListAppPasswords(ctx, tenantID, mb.OwnerUserID)
@@ -401,7 +401,7 @@ type SendResp struct {
 
 // SendMessage 发送：检查链（9032→9035→9034→9031→9024→9027）→ 内存栈直投
 // （sent + 各收件 inbox）→ mail.new 推送收件人。
-func (s *Service) SendMessage(ctx context.Context, tenantID, userID int64, req SendReq) (*SendResp, error) {
+func (s *Service) SendMessage(ctx context.Context, tenantID int64, userID string, req SendReq) (*SendResp, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -411,7 +411,7 @@ func (s *Service) SendMessage(ctx context.Context, tenantID, userID int64, req S
 
 // internalSend 发送共核（检查链以发起者本人身份执行；fromAddr 可覆写=
 // 共享邮箱代发，22 §3.4）
-func (s *Service) internalSend(ctx context.Context, tenantID, userID int64, fromAddr string, req SendReq) (*SendResp, error) {
+func (s *Service) internalSend(ctx context.Context, tenantID int64, userID string, fromAddr string, req SendReq) (*SendResp, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -573,7 +573,7 @@ func (s *Service) AdminMailboxes(ctx context.Context, tenantID int64, status int
 }
 
 // AdminOpenMailbox POST /admin/mail/mailboxes（手工开户=懒开户同路径）
-func (s *Service) AdminOpenMailbox(ctx context.Context, tenantID, userID int64) (*mailrepo.Mailbox, error) {
+func (s *Service) AdminOpenMailbox(ctx context.Context, tenantID int64, userID string) (*mailrepo.Mailbox, error) {
 	return s.mustActiveMailbox(ctx, tenantID, userID) // 已有 active 邮箱幂等返回
 }
 
@@ -605,7 +605,7 @@ func (s *Service) folderID(ctx context.Context, mailboxID int64, name string) (i
 }
 
 // allowRate 滑动分钟窗（per user；窗口内计数 > 上限 → false）
-func (s *Service) allowRate(uid int64) bool {
+func (s *Service) allowRate(uid string) bool {
 	now := s.opts.Now()
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
@@ -728,7 +728,7 @@ func (s *Service) AdminCreateSharedMailbox(ctx context.Context, tenantID int64, 
 
 // aclPermOf 资源权限（0=无；ACLPerm 闭包缺省=全员无授权——共享邮箱纯
 // ACL 驱动，无基线回落，fail-closed）
-func (s *Service) aclPermOf(ctx context.Context, address string, userID int64) int {
+func (s *Service) aclPermOf(ctx context.Context, address string, userID string) int {
 	if s.opts.ACLPerm == nil {
 		return 0
 	}
@@ -736,7 +736,7 @@ func (s *Service) aclPermOf(ctx context.Context, address string, userID int64) i
 }
 
 // SharedMailboxes 用户可见共享邮箱（ACL ≥viewer；owner 标记=4）
-func (s *Service) SharedMailboxes(ctx context.Context, tenantID, userID int64) ([]SharedMailboxView, error) {
+func (s *Service) SharedMailboxes(ctx context.Context, tenantID int64, userID string) ([]SharedMailboxView, error) {
 	boxes, err := s.repo.ListMailboxes(ctx, tenantID, 0) // 全状态再自滤 type=2
 	if err != nil {
 		return nil, err
@@ -764,7 +764,7 @@ func (s *Service) SharedMailboxes(ctx context.Context, tenantID, userID int64) (
 }
 
 // sharedMailboxFor 共享邮箱访问校验（≥viewer；5021 语义）
-func (s *Service) sharedMailboxFor(ctx context.Context, tenantID, userID, mailboxID int64, minPerm int) (*mailrepo.Mailbox, error) {
+func (s *Service) sharedMailboxFor(ctx context.Context, tenantID int64, userID string, mailboxID int64, minPerm int) (*mailrepo.Mailbox, error) {
 	mb, err := s.repo.GetMailboxByID(ctx, tenantID, mailboxID)
 	if err != nil || mb.Type != 2 {
 		return nil, errx.New(errx.CodeMailboxDisabled, "共享邮箱不存在")
@@ -776,7 +776,7 @@ func (s *Service) sharedMailboxFor(ctx context.Context, tenantID, userID, mailbo
 }
 
 // ListSharedMessages 共享邮箱列表（viewer+）
-func (s *Service) ListSharedMessages(ctx context.Context, tenantID, userID, mailboxID int64,
+func (s *Service) ListSharedMessages(ctx context.Context, tenantID int64, userID string, mailboxID int64,
 	folder string, cursor int64, limit int, filter string) ([]mailrepo.Message, error) {
 	mb, err := s.sharedMailboxFor(ctx, tenantID, userID, mailboxID, 1)
 	if err != nil {
@@ -801,7 +801,7 @@ func (s *Service) ListSharedMessages(ctx context.Context, tenantID, userID, mail
 // SendAsShared 代发（owner；22 §3.4：From=共享地址，头域代发人标注——
 // 外显"XX 代部门邮箱发送"，渲染在客户端，登记）：检查链同权（§7 人与
 // Agent 不放宽）。
-func (s *Service) SendAsShared(ctx context.Context, tenantID, userID, mailboxID int64, req SendReq) (*SendResp, error) {
+func (s *Service) SendAsShared(ctx context.Context, tenantID int64, userID string, mailboxID int64, req SendReq) (*SendResp, error) {
 	mb, err := s.sharedMailboxFor(ctx, tenantID, userID, mailboxID, 4) // owner
 	if err != nil {
 		return nil, err
@@ -818,7 +818,7 @@ const autoFwdMarker = "bbc-auto-fwd"
 // ── 草稿（D16/22 §3.5：drafts folder 存续写；发送时清理）──
 
 // SaveDraft 存草稿（draftID>0=更新：旧行移 trash 再插新行；返回新草稿 ID）
-func (s *Service) SaveDraft(ctx context.Context, tenantID, userID int64, req SendReq, draftID int64) (int64, error) {
+func (s *Service) SaveDraft(ctx context.Context, tenantID int64, userID string, req SendReq, draftID int64) (int64, error) {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return 0, err
@@ -855,7 +855,7 @@ func (s *Service) SaveDraft(ctx context.Context, tenantID, userID int64, req Sen
 }
 
 // DiscardDraft 发送成功后清理草稿（旧行移 trash；不存在静默——草稿可能已另存新版）
-func (s *Service) DiscardDraft(ctx context.Context, tenantID, userID, draftID int64) error {
+func (s *Service) DiscardDraft(ctx context.Context, tenantID int64, userID string, draftID int64) error {
 	mb, err := s.mustActiveMailbox(ctx, tenantID, userID)
 	if err != nil {
 		return err

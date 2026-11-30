@@ -63,7 +63,7 @@ func (p *Postgres) ListDomains(ctx context.Context, tenantID int64) ([]Domain, e
 	return out, rows.Err()
 }
 
-func (p *Postgres) GetMailboxByOwner(ctx context.Context, tenantID, userID int64) (*Mailbox, error) {
+func (p *Postgres) GetMailboxByOwner(ctx context.Context, tenantID int64, userID string) (*Mailbox, error) {
 	return scanMailbox(p.pool.QueryRow(ctx, mailboxCols+`
 		FROM mailbox WHERE tenant_id=$1 AND owner_user_id=$2`, tenantID, userID))
 }
@@ -92,7 +92,7 @@ func (p *Postgres) CreateMailbox(ctx context.Context, mb Mailbox) (Mailbox, erro
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO mailbox (id, tenant_id, domain_id, address, type, owner_user_id,
 			govern_dept_id, quota_bytes, used_bytes, status, settings, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,0),$8,$9,$10,$11,$12)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,NULLIF($7,0),$8,$9,$10,$11,$12)
 		RETURNING created_at`,
 		mb.ID, mb.TenantID, mb.DomainID, mb.Address, mb.Type, mb.OwnerUserID,
 		mb.GovernDeptID, mb.QuotaBytes, mb.UsedBytes, mb.Status, settings, mb.CreatedAt).
@@ -193,7 +193,7 @@ func (p *Postgres) ListFolders(ctx context.Context, mailboxID int64) ([]Folder, 
 }
 
 const mailboxCols = `SELECT id, tenant_id, domain_id, address, type,
-	COALESCE(owner_user_id,0), COALESCE(govern_dept_id,0), quota_bytes, used_bytes, status,
+	COALESCE(owner_user_id::text,''), COALESCE(govern_dept_id,0), quota_bytes, used_bytes, status,
 	COALESCE(settings,'{}'), created_at, COALESCE(suspended_at, 'epoch')`
 
 func scanMailbox(row pgx.Row) (*Mailbox, error) {
@@ -463,7 +463,7 @@ func (p *Postgres) CreateAppPassword(ctx context.Context, pwd AppPassword) (AppP
 	return pwd, nil
 }
 
-func (p *Postgres) ListAppPasswords(ctx context.Context, tenantID, userID int64) ([]AppPassword, error) {
+func (p *Postgres) ListAppPasswords(ctx context.Context, tenantID int64, userID string) ([]AppPassword, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, tenant_id, user_id, name, created_at,
 			COALESCE(last_used_at,'epoch'), COALESCE(revoked_at,'epoch')
@@ -486,7 +486,7 @@ func (p *Postgres) ListAppPasswords(ctx context.Context, tenantID, userID int64)
 	return out, rows.Err()
 }
 
-func (p *Postgres) RevokeAppPassword(ctx context.Context, tenantID, id, userID int64) error {
+func (p *Postgres) RevokeAppPassword(ctx context.Context, tenantID, id int64, userID string) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE mail_app_password SET revoked_at=now()
 		WHERE tenant_id=$1 AND id=$2 AND user_id=$3 AND revoked_at IS NULL`,

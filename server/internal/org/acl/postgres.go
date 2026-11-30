@@ -6,6 +6,7 @@ package acl
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -113,7 +114,16 @@ func (p *Postgres) ListGrants(ctx context.Context, tenantID int64, f EntryFilter
 // EffectiveForUser 用户视角有效集：user 直授 ∪ dept 集 ∪ role 集 ∪ tenant 公开
 // （过期滤除；dept/role 空集=该层自然不命中）
 func (p *Postgres) EffectiveForUser(ctx context.Context, tenantID int64,
-	resourceType, resourceID string, userID int64, deptIDs, roleIDs []int64) ([]Entry, error) {
+	resourceType, resourceID string, userID string, deptIDs, roleIDs []int64) ([]Entry, error) {
+	// grant_target 为字符串复用列（user=uuid 串/dept、role=十进制串）：int64 集比对侧转串
+	deptStrs := make([]string, len(deptIDs))
+	for i, d := range deptIDs {
+		deptStrs[i] = strconv.FormatInt(d, 10)
+	}
+	roleStrs := make([]string, len(roleIDs))
+	for i, r := range roleIDs {
+		roleStrs[i] = strconv.FormatInt(r, 10)
+	}
 	rows, err := p.pool.Query(ctx, `
 		SELECT `+entryCols+` FROM resource_acl
 		WHERE tenant_id=$1 AND resource_type=$2 AND resource_id=$3
@@ -124,7 +134,7 @@ func (p *Postgres) EffectiveForUser(ctx context.Context, tenantID int64,
 		    OR (grant_type=3 AND grant_target = ANY($6))
 		    OR grant_type=4
 		  )`,
-		tenantID, resourceType, resourceID, userID, deptIDs, roleIDs)
+		tenantID, resourceType, resourceID, userID, deptStrs, roleStrs)
 	if err != nil {
 		return nil, err
 	}

@@ -26,7 +26,7 @@ const (
 	StatusUnpublished = 3
 )
 
-// Expert 专家定义包
+// Expert 专家定义包（OwnerUserID/CreatedBy 用户 id=UUIDv7 string；公司库 owner=ids.Nil）
 type Expert struct {
 	ID          int64
 	TenantID    int64
@@ -35,19 +35,19 @@ type Expert struct {
 	Display     string
 	Summary     string
 	Source      int
-	OwnerUserID int64
+	OwnerUserID string
 	Manifest    string // YAML 原文
 	Status      int
-	CreatedBy   int64
+	CreatedBy   string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
 
 // ListFilter 清单过滤（零值=不过滤）
 type ListFilter struct {
-	Source int   // 1 company 2 personal
-	Status int   // 默认仅 published 由服务层控制
-	Owner  int64 // personal 归属
+	Source int    // 1 company 2 personal
+	Status int    // 默认仅 published 由服务层控制
+	Owner  string // personal 归属（空=不过滤）
 }
 
 // Repo 生态域仓储

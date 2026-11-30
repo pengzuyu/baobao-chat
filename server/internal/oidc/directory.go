@@ -3,6 +3,10 @@
 // 签名（模块同源密钥，生态应用经 jwks 验签）+ exp；②oidc_access_token 行核对
 // （jti 存在/未吊销/未过期/sub 一致）；③directory.read scope 把关（签发时已收敛
 // 的行存档为准）。claims 出口（A 路，org scope）在 storage.go fillUserinfo。
+// 各端点均只下发启用账号（2026-11-30）：停用/离职者不出现在任何目录接口里——此前不过滤
+// 且 DTO 不带状态，通讯录同步会把已停用的人当成在职同步进第三方系统。
+// 2026-11-30 增全员列表 GET /api/v1/directory/users（游标分页，含未挂部门用户）：此前只有
+// 按部门取成员与带关键词搜索两条路，未挂部门的人无法枚举。
 // 无上下文档（client_credentials/定时同步）本期不落码——出现需求时管理侧放开
 // grant + scope 即可，代码零预留。
 package oidc
@@ -12,12 +16,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
+	"github.com/google/uuid"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"github.com/baobaochat/server/internal/org/api"
@@ -34,9 +40,9 @@ type DeptReader interface {
 	ListUsers(ctx context.Context, f orgapi.UserListFilter) ([]orgapi.User, bool, error)
 }
 
-// dirIdentity 目录调用身份（验票成功后；uid=access 行 user_id）
+// dirIdentity 目录调用身份（验票成功后；uid=access 行 user_id，uuid 串直通）
 type dirIdentity struct {
-	uid      int64
+	uid      string
 	clientID string
 }
 
@@ -113,7 +119,7 @@ func (s *Storage) dirTokenRow(ctx context.Context, c *accessJWTClaims) (*dirIden
 	var rawScopes []byte
 	var expiresAt time.Time
 	var revoked bool
-	var uid int64
+	var uid string // oidc_access_token.user_id 已切 uuid，直扫 string
 	var clientID string
 	err := s.db.QueryRow(ctx, `
 		SELECT scopes, expires_at, revoked, user_id, client_id
@@ -131,8 +137,8 @@ func (s *Storage) dirTokenRow(ctx context.Context, c *accessJWTClaims) (*dirIden
 	if s.now().After(expiresAt) {
 		return nil, errx.New(errx.CodeAuthTokenExpired, "access token 已过期")
 	}
-	subUID, _ := strconv.ParseInt(c.Subject, 10, 64)
-	if subUID != uid {
+	// sub 必须是签发行 user_id（两侧同为用户 uid uuid 串，直接比对——不再 int64 解析）
+	if c.Subject != uid {
 		return nil, errx.New(errx.CodeAuthTokenRevoked, "access token 主体不匹配")
 	}
 	var sc []string
@@ -190,7 +196,7 @@ func dirDeptTree(nodes []orgapi.DeptNode, names map[int64]string, parents map[in
 }
 
 // HandleDirectoryDeptUsers GET /api/v1/directory/depts/{id}/users：部门成员
-// （uid/姓名/工号/邮箱 + primary 标记；内部组织成员量小不分页）
+// （uid/姓名/工号/邮箱 + primary 标记；内部组织成员量小不分页；仅启用账号）
 func (m *Module) HandleDirectoryDeptUsers() http.HandlerFunc {
 	return m.dirAuthed(func(w http.ResponseWriter, r *http.Request, _ dirIdentity) {
 		deptID, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
@@ -206,8 +212,9 @@ func (m *Module) HandleDirectoryDeptUsers() http.HandlerFunc {
 		items := make([]dirDeptUser, 0, len(rows))
 		for _, row := range rows {
 			u, err := m.storage.org.GetUser(r.Context(), row.UserID)
-			if err != nil || u == nil {
-				continue // 成员行在而用户行缺（历史残留）——跳过不臆造
+			// 用户行缺（历史残留）或非启用状态（停用/离职）——不下发不臆造
+			if err != nil || u == nil || u.Status != orgapi.UserStatusActive {
+				continue
 			}
 			items = append(items, dirDeptUser{
 				UID:        row.UserID,
@@ -222,7 +229,7 @@ func (m *Module) HandleDirectoryDeptUsers() http.HandlerFunc {
 }
 
 type dirDeptUser struct {
-	UID        int64  `json:"uid,string"`
+	UID        string `json:"uid"` // 用户 uid（uuid 串）纯字符串直出
 	Name       string `json:"name"`
 	EmployeeNo string `json:"employee_no,omitempty"`
 	Email      string `json:"email,omitempty"`
@@ -230,7 +237,7 @@ type dirDeptUser struct {
 }
 
 // HandleDirectoryUserSearch GET /api/v1/directory/users/search?q=：工号/姓名/邮箱
-// 模糊搜（UserListFilter 同口径，limit 20）；带主部门 ID/名称/名称链
+// 模糊搜（UserListFilter 同口径，limit 20）；带主部门 ID/名称/名称链；仅启用账号
 func (m *Module) HandleDirectoryUserSearch() http.HandlerFunc {
 	return m.dirAuthed(func(w http.ResponseWriter, r *http.Request, _ dirIdentity) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
@@ -239,41 +246,103 @@ func (m *Module) HandleDirectoryUserSearch() http.HandlerFunc {
 			return
 		}
 		users, _, err := m.storage.org.ListUsers(r.Context(), orgapi.UserListFilter{
-			TenantID: m.storage.defaultTenant, Keyword: q, Limit: 20,
+			TenantID: m.storage.defaultTenant, Keyword: q, Status: orgapi.UserStatusActive, Limit: 20,
 		})
 		if err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeInternal, "用户检索失败"))
 			return
 		}
-		names, parents := m.storage.deptTreeMaps(r.Context())
-		items := make([]dirUser, 0, len(users))
-		for i := range users {
-			item := dirUser{
-				UID:        users[i].ID,
-				Name:       users[i].DisplayName,
-				EmployeeNo: users[i].EmployeeNo,
-				Email:      users[i].Email,
-			}
-			if rows, err := m.storage.org.ListUserDepts(r.Context(), m.storage.defaultTenant, users[i].ID); err == nil && len(rows) > 0 {
-				primary := rows[0]
-				for _, row := range rows {
-					if row.IsPrimary {
-						primary = row
-						break
-					}
-				}
-				item.DeptID = primary.DeptID
-				item.DeptName = names[primary.DeptID]
-				item.DeptPath = deptNamePath(primary.DeptID, names, parents)
-			}
-			items = append(items, item)
-		}
-		httpx.OK(w, r, map[string]any{"items": items})
+		httpx.OK(w, r, map[string]any{"items": m.dirUsersWithDept(r.Context(), users)})
 	})
 }
 
+// 全员列表每页条数：缺省与上限同为 100（即 UserListFilter.LimitOrDefault 的上限）
+const (
+	dirListPageDefault = 100
+	dirListPageMax     = 100
+)
+
+// HandleDirectoryUserList GET /api/v1/directory/users?cursor=&limit=：全体启用账号，按 uid
+// 升序游标分页。含未挂部门的用户（2026-11-30 补：此前只能按部门取成员或带关键词搜索，
+// 未挂部门的人无法枚举，应用做全量人员同步会漏）。元素结构同 search；还有下一页时
+// next_cursor=本页最后一条的 uid，否则缺省。
+func (m *Module) HandleDirectoryUserList() http.HandlerFunc {
+	return m.dirAuthed(func(w http.ResponseWriter, r *http.Request, _ dirIdentity) {
+		resp, err := m.directoryUserList(r.Context(), r.URL.Query())
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		httpx.OK(w, r, resp)
+	})
+}
+
+// directoryUserList 全员列表主体（鉴权之外；单测直接调用）
+func (m *Module) directoryUserList(ctx context.Context, q url.Values) (map[string]any, error) {
+	cursor, limit := parseDirListParams(q)
+	users, hasMore, err := m.storage.org.ListUsers(ctx, orgapi.UserListFilter{
+		TenantID: m.storage.defaultTenant, Status: orgapi.UserStatusActive, Cursor: cursor, Limit: limit,
+	})
+	if err != nil {
+		return nil, errx.New(errx.CodeInternal, "用户列表读取失败")
+	}
+	items := m.dirUsersWithDept(ctx, users)
+	resp := map[string]any{"items": items}
+	if hasMore && len(items) > 0 {
+		resp["next_cursor"] = items[len(items)-1].UID // uid uuid 串直通
+	}
+	return resp, nil
+}
+
+// parseDirListParams 全员列表的 cursor（上一页末条 uid uuid 串直通，空=首页——
+// 不再 int64 解析；非法串归空=从头，同时防 DB 侧 ::uuid cast 报错）与 limit（缺省/
+// 非法=dirListPageDefault，超过上限截断）
+func parseDirListParams(q url.Values) (cursor string, limit int) {
+	cursor = strings.TrimSpace(q.Get("cursor"))
+	if cursor != "" && uuid.Validate(cursor) != nil {
+		cursor = ""
+	}
+	limit = dirListPageDefault
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 {
+		limit = v
+	}
+	if limit > dirListPageMax {
+		limit = dirListPageMax
+	}
+	return cursor, limit
+}
+
+// dirUsersWithDept 用户行 → 目录 DTO，补主部门三件（dept_id/dept_name/dept_path；未挂部门
+// 或组织树读取失败时不补——不因此让整个列表失败）
+func (m *Module) dirUsersWithDept(ctx context.Context, users []orgapi.User) []dirUser {
+	names, parents := m.storage.deptTreeMaps(ctx)
+	items := make([]dirUser, 0, len(users))
+	for i := range users {
+		item := dirUser{
+			UID:        users[i].ID,
+			Name:       users[i].DisplayName,
+			EmployeeNo: users[i].EmployeeNo,
+			Email:      users[i].Email,
+		}
+		if rows, err := m.storage.org.ListUserDepts(ctx, m.storage.defaultTenant, users[i].ID); err == nil && len(rows) > 0 {
+			primary := rows[0]
+			for _, row := range rows {
+				if row.IsPrimary {
+					primary = row
+					break
+				}
+			}
+			item.DeptID = primary.DeptID
+			item.DeptName = names[primary.DeptID]
+			item.DeptPath = deptNamePath(primary.DeptID, names, parents)
+		}
+		items = append(items, item)
+	}
+	return items
+}
+
 type dirUser struct {
-	UID        int64  `json:"uid,string"`
+	UID        string `json:"uid"` // 用户 uid（uuid 串）纯字符串直出
 	Name       string `json:"name"`
 	EmployeeNo string `json:"employee_no,omitempty"`
 	Email      string `json:"email,omitempty"`

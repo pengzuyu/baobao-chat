@@ -51,7 +51,7 @@ export async function ingestDoc(spaceId: string, payload: IngestPayload): Promis
       id: `mock-doc-${Date.now()}`, space_id: spaceId, node_id: payload.node_id ?? '',
       title: payload.title || 'mock 文档', source_type: payload.file_id ? 'file' : payload.format ?? 'text',
       source_ref: payload.file_id ?? '', ext: payload.file_id ? 'md' : 'txt', size: text.length,
-      status: 'ready', version: 1, created_by: 'u-1001', created_at: Date.now(), updated_at: Date.now(),
+      status: 'ready', version: 1, created_by: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', created_at: Date.now(), updated_at: Date.now(),
     };
   }
   const body: Record<string, unknown> = {};
@@ -134,8 +134,8 @@ export async function fetchJobs(spaceId: string, status?: string): Promise<KbDoc
 
 function mockSpaces(): KbSpace[] {
   return [
-    { id: 'mock-sp-1', space_type: 'personal', name: '我的知识库', owner_id: 'u-1001', quota_bytes: 5 << 30, used_bytes: 128 << 10, doc_count: 2, created_at: Date.now() - 86400_000 },
-    { id: 'mock-sp-2', space_type: 'company', name: '全公司知识库', owner_id: 'u-1001', quota_bytes: 20 << 30, used_bytes: 3 << 20, doc_count: 12, created_at: Date.now() - 3600_000 },
+    { id: 'mock-sp-1', space_type: 'personal', name: '我的知识库', owner_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', quota_bytes: 5 << 30, used_bytes: 128 << 10, doc_count: 2, created_at: Date.now() - 86400_000 },
+    { id: 'mock-sp-2', space_type: 'company', name: '全公司知识库', owner_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', quota_bytes: 20 << 30, used_bytes: 3 << 20, doc_count: 12, created_at: Date.now() - 3600_000 },
   ];
 }
 
@@ -143,12 +143,12 @@ function mockDocs(): KbDoc[] {
   return [
     {
       id: 'mock-doc-1', space_id: 'mock-sp-1', node_id: '', title: '登录安全规范', source_type: 'markdown',
-      source_ref: '', ext: 'md', size: 2048, status: 'ready', version: 1, created_by: 'u-1001',
+      source_ref: '', ext: 'md', size: 2048, status: 'ready', version: 1, created_by: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0',
       created_at: Date.now() - 7200_000, updated_at: Date.now() - 3600_000,
     },
     {
       id: 'mock-doc-2', space_id: 'mock-sp-1', node_id: '', title: 'Q3 复盘要点', source_type: 'text',
-      source_ref: '', ext: 'txt', size: 1024, status: 'processing', version: 1, created_by: 'u-1001',
+      source_ref: '', ext: 'txt', size: 1024, status: 'processing', version: 1, created_by: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0',
       created_at: Date.now() - 600_000, updated_at: Date.now() - 300_000,
     },
   ];
@@ -208,8 +208,8 @@ export async function fetchRankings(board: 'latest' | 'hot' | 'authors', window?
       return {
         board,
         authors: [
-          { rank: 1, user_id: 'u-1002', user_name: '李四', doc_count: 32, total_views: 8921 },
-          { rank: 2, user_id: 'u-1001', user_name: '张三', doc_count: 23, total_views: 1204 },
+          { rank: 1, user_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a1', user_name: '李四', doc_count: 32, total_views: 8921 },
+          { rank: 2, user_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', user_name: '张三', doc_count: 23, total_views: 1204 },
         ],
       };
     }
@@ -217,7 +217,7 @@ export async function fetchRankings(board: 'latest' | 'hot' | 'authors', window?
       board,
       window,
       docs: mockDocs().map((d, i) => ({
-        doc_id: d.id, title: d.title, user_id: 'u-1001', user_name: '张三',
+        doc_id: d.id, title: d.title, user_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', user_name: '张三',
         node_name: i === 0 ? '技术分享' : '', view_count: 42 + i, hot: board === 'hot' ? 42 - i * 10 : 0,
         created_at: d.created_at,
       })),
@@ -235,7 +235,7 @@ export async function ingestFromIm(req: { msg_id: string; text: string; title?: 
     return {
       id: `mock-doc-${Date.now()}`, space_id: 'mock-sp-1', node_id: '', title: req.title || 'IM 消息',
       source_type: 'im', source_ref: req.msg_id, ext: 'txt', size: req.text.length, status: 'ready',
-      version: 1, view_count: 0, space_type: 'personal', created_by: 'u-1001', created_at: Date.now(), updated_at: Date.now(),
+      version: 1, view_count: 0, space_type: 'personal', created_by: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', created_at: Date.now(), updated_at: Date.now(),
     };
   }
   const body: Record<string, unknown> = { msg_id: Number(req.msg_id), text: req.text };

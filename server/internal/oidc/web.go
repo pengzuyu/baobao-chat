@@ -1,6 +1,8 @@
 // web.go：授权等待页 + web 兜底账密登录 + IdP 浏览器会话 + desktop 确认链端点
 // （D28 §5.1-§5.3，批次 Q1/Q2）。服务端 html/template 单页（零前端工程依赖——
 // 「仅桌面端」拍板不冲突口径 §5.2）。
+// 2026-11-30 增：userinfo / end_session 两个前置把关 handler（库默认实现不查令牌吊销、
+// 不动平台浏览器会话）+ 已登出落地页。
 package oidc
 
 import (
@@ -8,12 +10,12 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	errx "github.com/baobaochat/server/internal/platform/errors"
 	"github.com/baobaochat/server/internal/platform/httpx"
+	"github.com/zitadel/oidc/v3/pkg/op"
 )
 
 const sessionCookie = "bbc_oidc_session"
@@ -89,6 +91,32 @@ var pageTpl = template.Must(template.New("wait").Parse(`<!DOCTYPE html>
 </body>
 </html>`))
 
+// loggedOutTpl 已登出落地页（end_session 默认落点；视觉与等待页同系）
+var loggedOutTpl = template.Must(template.New("logged-out").Parse(`<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.BrandName}} · 已退出登录</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         background:#000; color:#fff; font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  .card { width:340px; padding:32px; border:1px solid #333; border-radius:12px; background:#0a0a0a; }
+  h1 { font-size:18px; margin:0 0 12px; }
+  p { color:#888; font-size:13px; line-height:1.7; margin:0 0 10px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>已退出 {{.BrandName}} 登录</h1>
+  <p>这台浏览器上的统一登录状态已清除。再次登录任何接入应用时，都需要重新验证身份。</p>
+  <p>你刚才使用的那个应用自身的登录状态不受影响；如需一并退出，请回到该应用内操作。</p>
+  <p>现在可以关闭此页。</p>
+</div>
+</body>
+</html>`))
+
 type waitPageData struct {
 	ID        string
 	AppName   string // 接入应用名（per-app，非产品品牌）
@@ -99,10 +127,19 @@ type waitPageData struct {
 }
 
 // registerWebRoutes 等待页/兜底登录/desktop 确认端点（挂 /oauth2 子树）。
+// 精确路径先于 sub.Handle("/", provider) 命中——同名端点以此覆盖库的默认 handler。
 func (m *Module) registerWebRoutes(sub *http.ServeMux) {
 	sub.HandleFunc("/wait", m.handleWait)
 	sub.HandleFunc("/wait/status", m.handleWaitStatus)
 	sub.HandleFunc("/web-login", m.handleWebLogin)
+	sub.HandleFunc("/logged-out", m.handleLoggedOut)
+	// userinfo 前置把关（2026-11-30）：库默认 handler 只验签名+exp、不查签发行是否已吊销。
+	// 两者转交库之前都要经 withLibIssuer 补注入 issuer（见其注释）
+	sub.HandleFunc("/userinfo", m.withLibIssuer(m.handleUserinfo))
+	// end_session（RP-initiated logout 最小可用，2026-11-30）：库的 EndSession 只吊销
+	// id_token_hint 所属用户在该 client 下的 refresh token，不动平台浏览器登录态；落点原为
+	// 等待页（不带 id 直接 400）。见 handleEndSession
+	sub.HandleFunc("/end_session", m.withLibIssuer(m.handleEndSession))
 	// desktop 确认链（Q2）：desktop access token 鉴权——服务端由此得知确认的是谁
 	authed := httpx.Auth(m.auth.Verify)
 	sub.Handle("/confirm/info", authed(http.HandlerFunc(m.handleConfirmInfo)))
@@ -127,7 +164,7 @@ func (m *Module) handleWait(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if uid := m.storage.webSessionUser(r.Context(), sessionToken(r)); uid > 0 {
+	if uid := m.storage.webSessionUser(r.Context(), sessionToken(r)); uid != "" {
 		m.approveAndRedirect(w, r, id, uid)
 		return
 	}
@@ -150,7 +187,7 @@ func (m *Module) handleConfirmInfo(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, errx.New(errx.CodeAuthBrowserLoginExpired, "确认请求不存在或已过期"))
 		return
 	}
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
+	uid := httpx.Claims(r.Context()).Subject // sub=用户 uid（uuid 串）直通
 	httpx.OK(w, r, map[string]any{
 		"app_name":         info.AppName,
 		"client_id":        info.ClientID,
@@ -172,7 +209,7 @@ func (m *Module) handleConfirm(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "id 必填"))
 		return
 	}
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
+	uid := httpx.Claims(r.Context()).Subject // sub=用户 uid（uuid 串）直通
 	left, err := m.storage.tryConfirm(r.Context(), req.ID, req.Code, uid)
 	if err != nil {
 		switch {
@@ -236,8 +273,8 @@ func (m *Module) handleWebLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 // approveAndRedirect 认领授权请求并 302 回 op 的 authorize callback（签 code → RP）。
-func (m *Module) approveAndRedirect(w http.ResponseWriter, r *http.Request, id string, uid int64) {
-	if err := m.storage.completeAuthRequest(r.Context(), id, i64toa(uid), []string{"pwd"}); err != nil {
+func (m *Module) approveAndRedirect(w http.ResponseWriter, r *http.Request, id string, uid string) {
+	if err := m.storage.completeAuthRequest(r.Context(), id, uid, []string{"pwd"}); err != nil {
 		http.Error(w, "授权请求不存在或已过期", http.StatusBadRequest)
 		return
 	}
@@ -258,4 +295,63 @@ func clientIP(r *http.Request) string {
 		host = host[:i]
 	}
 	return host
+}
+
+// withLibIssuer 把 issuer 注入请求上下文后再交给被包装的 handler。库的 Userinfo（验 access
+// token）与 EndSession（验 id_token_hint）都从请求上下文取 issuer——provider 的中间件链负责
+// 注入；这两个端点被 sub mux 的自有 handler 接管后不再经过那条链，不补注入则 issuer 为空、
+// **有效令牌也会被判无效**（2026-11-30 端到端实测抓出；单测走不到库内验签故此前未暴露）。
+func (m *Module) withLibIssuer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		next(w, r.WithContext(op.ContextWithIssuer(r.Context(), m.issuer)))
+	}
+}
+
+// handleUserinfo GET/POST /userinfo：access token 活性核对（验签+签发行未吊销）通过后交给
+// 库的 Userinfo；不通过一律 401（与目录 API 的吊销语义对齐——此前撤销授权/改密后的
+// access token 在过期前仍能取到用户信息）
+func (m *Module) handleUserinfo(w http.ResponseWriter, r *http.Request) {
+	raw, err := op.ParseUserinfoRequest(r, m.provider.Decoder())
+	if err != nil || m.storage.accessTokenAlive(r.Context(), raw) != nil {
+		http.Error(w, "access token invalid", http.StatusUnauthorized)
+		return
+	}
+	op.Userinfo(w, r, m.provider)
+}
+
+// handleLoggedOut GET /oauth2/logged-out：已登出提示页（end_session 默认落点）
+func (m *Module) handleLoggedOut(w http.ResponseWriter, r *http.Request) {
+	_ = loggedOutTpl.Execute(w, loggedOutPageData{BrandName: m.brandName})
+}
+
+type loggedOutPageData struct {
+	BrandName string // 产品品牌（D31）
+}
+
+// handleEndSession GET/POST /end_session（RP-initiated logout 最小可用）：
+//
+//  1. 请求至少带 client_id 或 id_token_hint 之一，否则 400——不带任何参数的登出链接意味着
+//     任何页面都能把人登出（登出 CSRF，危害仅限被迫重新登录，但不该白送）；
+//  2. 结束当前浏览器的 web 会话（行作废 + 清 cookie）。清的是「这台浏览器上」的登录态，
+//     与 id_token_hint 指向的用户无关——共享电脑上残留的他人会话一并清掉，只会更安全；
+//  3. 交给库：吊销 id_token_hint 所属用户在该 client 下的 refresh token，302 到已登出页。
+//
+// 未做：post_logout_redirect_uri（登出后回跳应用）需要 client 登记回跳地址，属新功能；
+// 带了该参数会按库行为返回 400。此时第 2 步已生效（登录态已清），属可接受的非原子。
+func (m *Module) handleEndSession(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil || (r.Form.Get("client_id") == "" && r.Form.Get("id_token_hint") == "") {
+		http.Error(w, "缺少 client_id 或 id_token_hint", http.StatusBadRequest)
+		return
+	}
+	m.storage.endWebSession(r.Context(), sessionToken(r))
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/oauth2",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   !m.insecure,
+	})
+	op.EndSession(w, r, m.provider)
 }

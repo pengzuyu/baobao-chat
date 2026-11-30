@@ -78,11 +78,11 @@ type TokenPair struct {
 type AuthService interface {
 	Login(ctx context.Context, req LoginReq) (*TokenPair, error)
 	Refresh(ctx context.Context, req RefreshReq) (*TokenPair, error)
-	Logout(ctx context.Context, userID int64, did string, all bool) error
-	IssueOBO(ctx context.Context, actorUserID int64, req OBOReq) ([]AgentTicket, error)
+	Logout(ctx context.Context, userID string, did string, all bool) error
+	IssueOBO(ctx context.Context, actorUserID string, req OBOReq) ([]AgentTicket, error)
 	Verify(ctx context.Context, token string) (*authjwt.Claims, error) // gateway/httpx 装配用
 	// ChangePassword 改密（D11：旧密码校验→更新 hash→清 must_change）
-	ChangePassword(ctx context.Context, tenantID, userID int64, oldPwd, newPwd string) error
+	ChangePassword(ctx context.Context, tenantID int64, userID string, oldPwd, newPwd string) error
 }
 
 // ChangePwdReq POST /me/password

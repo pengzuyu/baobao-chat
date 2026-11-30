@@ -187,21 +187,21 @@ type RoleDTO struct {
 	CreatedAt   int64    `json:"created_at"` // ms
 }
 
-// GrantDTO 授权行（用户视角）
+// GrantDTO 授权行（用户视角；user_id 已切 uuid 字符串直出）
 type GrantDTO struct {
 	ID        int64  `json:"id,string"`
-	UserID    int64  `json:"user_id,string"`
+	UserID    string `json:"user_id"`
 	RoleID    int64  `json:"role_id,string"`
 	RoleName  string `json:"role_name"`
 	CreatedAt int64  `json:"created_at"` // ms
 }
 
-// NoticeDTO 公告行（PAD-15）
+// NoticeDTO 公告行（PAD-15；created_by 已切 uuid 字符串）
 type NoticeDTO struct {
 	ID        int64  `json:"id,string"`
 	Title     string `json:"title"`
 	Content   string `json:"content"`
-	CreatedBy int64  `json:"created_by,string"`
+	CreatedBy string `json:"created_by"`
 	Reach     int    `json:"reach"`      // 广播落行数（全员触达快照）
 	CreatedAt int64  `json:"created_at"` // ms
 }
@@ -240,9 +240,9 @@ type ImportResult struct {
 	Rows    []ImportRow `json:"rows"`
 }
 
-// AgentUserRow Agent 活跃用户行（PAD-14；aigw 计量按用户聚合）
+// AgentUserRow Agent 活跃用户行（PAD-14；aigw 计量按用户聚合；user_id 已切 uuid）
 type AgentUserRow struct {
-	UserID   int64  `json:"user_id,string"`
+	UserID   string `json:"user_id"`
 	Name     string `json:"name"`
 	Requests int64  `json:"requests"`  // 计量窗内请求数
 	Tokens   int64  `json:"tokens"`    // prompt+completion
@@ -250,13 +250,13 @@ type AgentUserRow struct {
 	LastHour int64  `json:"last_hour"` // 最近开票小时（ms）
 }
 
-// KBSpaceRow KB 治理总览行（PAD-10；全量空间视角——绕过用户可见性）
+// KBSpaceRow KB 治理总览行（PAD-10；全量空间视角——绕过用户可见性；owner_id 已切 uuid）
 type KBSpaceRow struct {
 	ID         int64  `json:"id,string"`
 	Type       string `json:"type"` // personal|dept|company
 	Name       string `json:"name"`
 	Status     string `json:"status"` // active|archived（D8 治理态）
-	OwnerID    int64  `json:"owner_id,string"`
+	OwnerID    string `json:"owner_id"`
 	OwnerName  string `json:"owner_name"`
 	DocCount   int64  `json:"doc_count"`
 	QuotaBytes int64  `json:"quota_bytes"`
@@ -271,63 +271,65 @@ type AdminService interface {
 	// DeleteKBSpace KB 空间删除（级联；personal 7010）
 	DeleteKBSpace(ctx context.Context, tenantID, spaceID int64) error
 	// ── Agent 治理（PAD-14；admin:agent:revoke / platform:agent:killswitch）──
+	// 用户 id 口径（2026-11-30）：operatorID/userID 均为 uuid 字符串直通；
+	// killswitch 查询态传空串 operatorID（旧 int64 0 同语义）
 	ListAgentUsers(ctx context.Context, tenantID int64) ([]AgentUserRow, error)
 	// RevokeAgentAccess 吊销该用户 Agent 通道（OBO/refresh 全失效+踢线）
-	RevokeAgentAccess(ctx context.Context, tenantID, operatorID, userID int64) error
+	RevokeAgentAccess(ctx context.Context, tenantID int64, operatorID, userID string) error
 	// AgentKillswitch 平台总闸（true=紧急停止；生效路径阶段二接 OBO 签发闸门，登记）
-	AgentKillswitch(ctx context.Context, tenantID, operatorID int64, on bool) (bool, error)
+	AgentKillswitch(ctx context.Context, tenantID int64, operatorID string, on bool) (bool, error)
 	// AgentKillOn 总闸状态读（main 装配消费：auth OBO 签发 + aigw 每请求双点）
 	AgentKillOn() bool
 	// ── 批量导入（PAD-06；2026-11-18 收编组织用户页：仅姓名列，工号/邮箱服务端
 	// 按规范生成（SuggestEmpno/工号@邮件域）；deptID>0 建成即挂该组织标主部门；
 	// v0.1 同步 ≤100 行/次，admin_task 异步化阶段二登记）──
-	BatchImportUsers(ctx context.Context, tenantID, operatorID, deptID int64, rows []ImportUserRow) (*ImportResult, error)
+	BatchImportUsers(ctx context.Context, tenantID int64, operatorID string, deptID int64, rows []ImportUserRow) (*ImportResult, error)
 	// ── 单建用户（2026-11-12 通讯录合并页）──
 	// CreateUser 单建（工号空=按姓名全拼自动生成；可选挂部门/授权/审计；初始口令=工号+!BBC）
-	CreateUser(ctx context.Context, tenantID, operatorID int64, req CreateUserReq) (*AdminUser, error)
+	CreateUser(ctx context.Context, tenantID int64, operatorID string, req CreateUserReq) (*AdminUser, error)
 	// SuggestEmpno 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增；前端预填可改）
 	SuggestEmpno(ctx context.Context, tenantID int64, name string) (string, error)
 	// ── 平台公告（PAD-15；admin:notice:publish）──
-	PublishNotice(ctx context.Context, tenantID, operatorID int64, title, content string) (*NoticeDTO, error)
+	PublishNotice(ctx context.Context, tenantID int64, operatorID string, title, content string) (*NoticeDTO, error)
 	ListNotices(ctx context.Context, tenantID int64, cursor int64, limit int) ([]NoticeDTO, bool, error)
 	// ── 角色与授权（PAD-08；admin:role:manage）──
 	ListRoles(ctx context.Context, tenantID int64) ([]RoleDTO, error)
-	CreateRole(ctx context.Context, tenantID, operatorID int64, name, description string, permissions []string) (*RoleDTO, error)
-	UpdateRole(ctx context.Context, tenantID, operatorID, roleID int64, name, description string, permissions []string) error
-	DeleteRole(ctx context.Context, tenantID, operatorID, roleID int64) error
+	CreateRole(ctx context.Context, tenantID int64, operatorID string, name, description string, permissions []string) (*RoleDTO, error)
+	UpdateRole(ctx context.Context, tenantID int64, operatorID string, roleID int64, name, description string, permissions []string) error
+	DeleteRole(ctx context.Context, tenantID int64, operatorID string, roleID int64) error
 	// GrantRole 授予（D10：scope 四档透传——1 本人 2 本部门 3 本部门及以下 4 全租户；
 	// 2/3 须 deptID>0；权限判定引擎按 scope 收敛随 S5 判定链接线）
-	GrantRole(ctx context.Context, tenantID, operatorID, userID, roleID int64, scopeType int, scopeDeptID int64) error
-	RevokeRole(ctx context.Context, tenantID, operatorID, grantID int64) error
-	ListUserGrants(ctx context.Context, tenantID, userID int64) ([]GrantDTO, error)
+	GrantRole(ctx context.Context, tenantID int64, operatorID, userID string, roleID int64, scopeType int, scopeDeptID int64) error
+	RevokeRole(ctx context.Context, tenantID int64, operatorID string, grantID int64) error
+	ListUserGrants(ctx context.Context, tenantID int64, userID string) ([]GrantDTO, error)
 	// IsAdmin 管理员判定 v0.2（有效权限点 admin:*/platform:* / 应急白名单；03 篇 §4）
-	IsAdmin(ctx context.Context, tenantID, userID int64) bool
+	IsAdmin(ctx context.Context, tenantID int64, userID string) bool
 	// HasPerm 权限点判定（per-route 守卫：requirePerm 工厂消费；2001 拒绝前置）
-	HasPerm(ctx context.Context, tenantID, userID int64, code string) bool
+	HasPerm(ctx context.Context, tenantID int64, userID string, code string) bool
 	// MyPermPoints 当前用户权限摘要（GET /me/permissions；perm.changed 后端侧重拉源）
-	MyPermPoints(ctx context.Context, tenantID, userID int64) ([]string, error)
+	MyPermPoints(ctx context.Context, tenantID int64, userID string) ([]string, error)
 	// Dashboard 仪表盘聚合
 	Dashboard(ctx context.Context, tenantID int64) (*Dashboard, error)
-	// ListUsers 用户列表
-	ListUsers(ctx context.Context, tenantID int64, keyword string, status, cursor int64, limit int) (*UserPage, error)
+	// ListUsers 用户列表（cursor=末条用户 id uuid 串，空=首页）
+	ListUsers(ctx context.Context, tenantID int64, keyword string, status int, cursor string, limit int) (*UserPage, error)
 	// SetUserStatus 启用/禁用（禁用=踢线+吊销 refresh+审计；enable 幂等恢复）
-	SetUserStatus(ctx context.Context, tenantID, operatorID, targetUserID int64, status int) (*AdminUser, error)
+	SetUserStatus(ctx context.Context, tenantID int64, operatorID, targetUserID string, status int) (*AdminUser, error)
 	// AgentPolicy agent 工具策略只读快照
 	AgentPolicy(ctx context.Context, tenantID int64) (*AgentPolicySnapshot, error)
 	// UpdateAgentToolPolicy 行级 upsert（D7：快照 source 切 table；热更事件随 Agent 域阶段二）
-	UpdateAgentToolPolicy(ctx context.Context, tenantID, updatedBy int64, req AgentToolPolicyReq) (*AgentPolicySnapshot, error)
+	UpdateAgentToolPolicy(ctx context.Context, tenantID int64, updatedBy string, req AgentToolPolicyReq) (*AgentPolicySnapshot, error)
 	// DeleteAgentToolPolicy 删行回落默认（subject 不存在 9002）
 	DeleteAgentToolPolicy(ctx context.Context, tenantID int64, subject string) (*AgentPolicySnapshot, error)
 	// ListSensitiveWords 敏感词分页
 	ListSensitiveWords(ctx context.Context, tenantID int64, cursor, limit int64) (*WordPage, error)
 	// AddSensitiveWord 新增敏感词（默认 mode=1 拦截；UK 冲突→9001）+审计
-	AddSensitiveWord(ctx context.Context, tenantID, operatorID int64, word, category string) (*SensitiveWord, error)
+	AddSensitiveWord(ctx context.Context, tenantID int64, operatorID string, word, category string) (*SensitiveWord, error)
 	// DeleteSensitiveWord 删除敏感词 + 审计
-	DeleteSensitiveWord(ctx context.Context, tenantID, operatorID, id int64) error
+	DeleteSensitiveWord(ctx context.Context, tenantID int64, operatorID string, id int64) error
 	// UsageSummary 用量汇总（days 缺省 7，上限 30）
 	UsageSummary(ctx context.Context, tenantID int64, days int) (*UsageSummary, error)
 	// ListAudit 审计时间线
 	ListAudit(ctx context.Context, tenantID int64, cursor, limit int64) (*AuditPage, error)
 	// RecordAudit 通用审计落库（跨域管理写操作复用；D35 工作日日历）
-	RecordAudit(ctx context.Context, tenantID, operatorID int64, action, target string, detail map[string]any) error
+	RecordAudit(ctx context.Context, tenantID int64, operatorID string, action, target string, detail map[string]any) error
 }

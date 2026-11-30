@@ -32,17 +32,17 @@ type Options struct {
 	// ScopesOf RBAC 权限聚合（03 篇 §4：user_role ⋈ role.permissions 并集；main 以
 	// admin 域 roleStore 装配注入——auth 不反向依赖 admin 包，D02 §4）。nil 时退回
 	// users 行内 Scopes（内存种子/最小装配）；聚合失败同样退回不阻断登录（登记）。
-	ScopesOf func(ctx context.Context, tenantID, userID int64) ([]string, error)
+	ScopesOf func(ctx context.Context, tenantID int64, userID string) ([]string, error)
 	Now      func() time.Time
 	// AgentKillOn 平台总闸读（D9；main 注入 admin 域 AgentKillOn——nil=闸门未装配，
 	// killswitch on 时 OBO 签发拒 1013；网关侧每请求同闸，双点拦截）
 	AgentKillOn func() bool
 	// UserSetPassword 改密落库（D11；main 注 orgRepo.SetPassword——users 为只读
 	// UserReader 接口，写通道经闭包避免拓宽 New 签名）
-	UserSetPassword func(ctx context.Context, tenantID, userID int64, passwordHash string) error
+	UserSetPassword func(ctx context.Context, tenantID int64, userID string, passwordHash string) error
 	// OnPasswordChanged 改密成功后回调（D28 批3/Q3：oidc 模块挂全吊销——浏览器会话
 	// +全部应用 refresh/access/grant；main 经闭包注入，auth 不反向依赖 oidc）
-	OnPasswordChanged func(ctx context.Context, userID int64)
+	OnPasswordChanged func(ctx context.Context, userID string)
 	// AgentSigner agent 票签发器（D38 批2：ES256 单票制——platform/agentjwt 装配注入，
 	// 与 OIDC 登录票同一把签名密钥；nil=未装配 → IssueOBO 报内部错误）
 	AgentSigner *agentjwt.Issuer
@@ -195,7 +195,7 @@ func (s *Service) issuePair(ctx context.Context, u *orgapi.User, deviceID int64,
 	now := s.opts.Now()
 	scopes := s.effectiveScopes(ctx, u)
 	access, err := s.signer.Sign(authjwt.Claims{
-		Subject:   strconv.FormatInt(u.ID, 10),
+		Subject:   u.ID, // UUIDv7（2026-11-30 用户 id 切 uuid，对外不再裸序号）
 		TenantID:  u.TenantID,
 		Scope:     scopes,
 		DeviceID:  did,
@@ -218,7 +218,7 @@ func (s *Service) issuePair(ctx context.Context, u *orgapi.User, deviceID int64,
 
 // toLoginUser org 用户 → 登录返回体（uid 字符串化；perms=有效权限点口径）
 func toLoginUser(u *orgapi.User, scopes []string) *authapi.LoginUser {
-	return &authapi.LoginUser{UID: strconv.FormatInt(u.ID, 10), Name: u.DisplayName, Perms: scopes, MustChangePwd: u.MustChangePassword, Signature: u.Signature}
+	return &authapi.LoginUser{UID: u.ID, Name: u.DisplayName, Perms: scopes, MustChangePwd: u.MustChangePassword, Signature: u.Signature}
 }
 
 // Refresh 一次性轮换：旧值换新值；旧值再现=疑似被盗 → 全设备下线（03 篇 §2.2）
@@ -262,7 +262,7 @@ func (s *Service) Refresh(ctx context.Context, req authapi.RefreshReq) (*authapi
 	oldID := rt.ID
 	scopes := s.effectiveScopes(ctx, u)
 	access, err := s.signer.Sign(authjwt.Claims{
-		Subject:   strconv.FormatInt(u.ID, 10),
+		Subject:   u.ID, // UUIDv7（2026-11-30 用户 id 切 uuid，对外不再裸序号）
 		TenantID:  u.TenantID,
 		Scope:     scopes,
 		DeviceID:  req.DID,
@@ -285,7 +285,7 @@ func (s *Service) Refresh(ctx context.Context, req authapi.RefreshReq) (*authapi
 }
 
 // Logout 吊销 refresh（all=true 全端下线）
-func (s *Service) Logout(ctx context.Context, userID int64, did string, all bool) error {
+func (s *Service) Logout(ctx context.Context, userID string, did string, all bool) error {
 	if all {
 		return s.tokens.RevokeForUser(ctx, userID, 0, true)
 	}
@@ -300,7 +300,7 @@ func (s *Service) Logout(ctx context.Context, userID int64, did string, all bool
 //（票据代齐进齐出）。aud 格式闸 1015（仅 https:// URL 或保留逻辑名）；target.Scope
 // 缺省 = 用户权限全量（D38 拍板 4），声明时必须为用户权限子集，超出即拒（1006，
 // 不静默降级，03 篇 §6.2 原则 2）。
-func (s *Service) IssueOBO(ctx context.Context, actorUserID int64, req authapi.OBOReq) ([]authapi.AgentTicket, error) {
+func (s *Service) IssueOBO(ctx context.Context, actorUserID string, req authapi.OBOReq) ([]authapi.AgentTicket, error) {
 	if req.AgentSessionID == "" {
 		return nil, errx.New(errx.CodeBadRequest, "agent_session_id 必填")
 	}
@@ -359,7 +359,7 @@ func (s *Service) IssueOBO(ctx context.Context, actorUserID int64, req authapi.O
 			}
 		}
 		tok, err := s.opts.AgentSigner.Sign(agentjwt.Claims{
-			Subject:   strconv.FormatInt(u.ID, 10),
+			Subject:   u.ID, // UUIDv7（2026-11-30 用户 id 切 uuid，对外不再裸序号）
 			TenantID:  u.TenantID,
 			Audience:  []string{t.Audience},
 			Scope:     scope,
@@ -412,7 +412,7 @@ func (s *Service) VerifyOIDCWebLogin(ctx context.Context, tenantID int64, accoun
 }
 
 // UserByID oidc 侧按用户 ID 取用户（userinfo/introspection/private claims 用）
-func (s *Service) UserByID(ctx context.Context, id int64) (*orgapi.User, error) {
+func (s *Service) UserByID(ctx context.Context, id string) (*orgapi.User, error) {
 	return s.users.GetUser(ctx, id)
 }
 
@@ -422,7 +422,7 @@ func (s *Service) EffectiveScopesForUser(ctx context.Context, u *orgapi.User) []
 }
 
 // ChangePassword 改密（D11：旧密码校验 → 新密码规则 → 更新 hash + 清首登标志）
-func (s *Service) ChangePassword(ctx context.Context, tenantID, userID int64, oldPwd, newPwd string) error {
+func (s *Service) ChangePassword(ctx context.Context, tenantID int64, userID string, oldPwd, newPwd string) error {
 	if oldPwd == "" || newPwd == "" {
 		return errx.New(errx.CodeBadRequest, "新旧密码必填")
 	}

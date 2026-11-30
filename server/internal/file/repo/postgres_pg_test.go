@@ -10,6 +10,7 @@ package filerepo
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strconv"
 	"testing"
@@ -33,6 +34,9 @@ func TestPGFileSmoke(t *testing.T) {
 		t.Fatalf("迁移（应含 0008 file 表）: %v", err)
 	}
 	sfx := strconv.FormatInt(time.Now().UnixNano(), 10)
+	// uuid 形态用户 id（0008 后 file.owner_id 为 uuid 列）
+	u1 := "88000000-0000-7000-8000-" + fmt.Sprintf("%012d", time.Now().UnixNano()%1_000_000_000_000)
+	u2 := "88000000-0000-7000-8000-" + fmt.Sprintf("%012d", (time.Now().UnixNano()+1)%1_000_000_000_000)
 	t.Cleanup(func() {
 		_, _ = pool.Exec(ctx, `DELETE FROM file WHERE name LIKE 'pgsmoke-file-%'`)
 	})
@@ -42,7 +46,7 @@ func TestPGFileSmoke(t *testing.T) {
 
 	// ① Insert + Get 全字段回读
 	f, err := r.Insert(ctx, File{
-		TenantID: 1, OwnerID: 10001, Name: "pgsmoke-file-a-" + sfx + ".png", Ext: "png",
+		TenantID: 1, OwnerID: u1, Name: "pgsmoke-file-a-" + sfx + ".png", Ext: "png",
 		Size: 42, ContentType: "image/png", SHA256: "aa" + sfx, Width: 7, Height: 5,
 		Source: SourceUpload, ConvID: 0, ScanStatus: ScanClean, CreatedAt: now,
 	})
@@ -61,7 +65,7 @@ func TestPGFileSmoke(t *testing.T) {
 
 	// ② 同租户同 sha 唯一索引兜底 → ErrDuplicateFileSHA
 	_, err = r.Insert(ctx, File{
-		TenantID: 1, OwnerID: 10002, Name: "pgsmoke-file-dup-" + sfx, Ext: "png",
+		TenantID: 1, OwnerID: u2, Name: "pgsmoke-file-dup-" + sfx, Ext: "png",
 		Size: 42, ContentType: "image/png", SHA256: "aa" + sfx, Source: SourceUpload,
 		ScanStatus: ScanClean, CreatedAt: now,
 	})
@@ -77,7 +81,7 @@ func TestPGFileSmoke(t *testing.T) {
 	}
 
 	// ③ MarkSent + ListByConv
-	if err := r.MarkSent(ctx, f.ID, 9); err != nil {
+	if err := r.MarkSent(ctx, f.ID, 9, 1); err != nil {
 		t.Fatalf("MarkSent: %v", err)
 	}
 	if got, _ := r.Get(ctx, f.ID); got.Source != SourceMessage || got.ConvID != 9 {
@@ -90,21 +94,21 @@ func TestPGFileSmoke(t *testing.T) {
 
 	// ④ ListByUser 排除软删 + 时间倒序
 	f2, err := r.Insert(ctx, File{
-		TenantID: 1, OwnerID: 10001, Name: "pgsmoke-file-b-" + sfx + ".txt", Ext: "txt",
+		TenantID: 1, OwnerID: u1, Name: "pgsmoke-file-b-" + sfx + ".txt", Ext: "txt",
 		Size: 1, ContentType: "text/plain", SHA256: "bb" + sfx, Source: SourceUpload,
 		ScanStatus: ScanClean, CreatedAt: now.Add(time.Second),
 	})
 	if err != nil {
 		t.Fatalf("Insert2: %v", err)
 	}
-	mine, _ := r.ListByUser(ctx, 1, 10001)
+	mine, _ := r.ListByUser(ctx, 1, u1)
 	if len(mine) != 2 || mine[0].ID != f2.ID {
 		t.Fatalf("ListByUser 应 2 行且新者在前: %+v", mine)
 	}
 	if err := r.SoftDelete(ctx, f2.ID, now); err != nil {
 		t.Fatalf("SoftDelete: %v", err)
 	}
-	mine, _ = r.ListByUser(ctx, 1, 10001)
+	mine, _ = r.ListByUser(ctx, 1, u1)
 	if len(mine) != 1 || mine[0].ID != f.ID {
 		t.Fatalf("软删后 ListByUser 应仅 1 行: %+v", mine)
 	}
@@ -113,7 +117,7 @@ func TestPGFileSmoke(t *testing.T) {
 		t.Fatalf("软删行不应参与去重: %+v", hit)
 	}
 	// 软删后 MarkSent → ErrNotFound（未删行限定）
-	if err := r.MarkSent(ctx, f2.ID, 9); err != ErrNotFound {
+	if err := r.MarkSent(ctx, f2.ID, 9, 1); err != ErrNotFound {
 		t.Fatalf("软删行 MarkSent 应 ErrNotFound, got %v", err)
 	}
 }

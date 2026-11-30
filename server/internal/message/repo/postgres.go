@@ -114,8 +114,9 @@ func scanMessage(row pgx.Row) (*messageapi.Message, error) {
 	return &m, nil
 }
 
-// convCols 会话列（last_msg_ts 毫秒化；可空列 COALESCE 兜底）。统一 c. 前缀：join 场景防歧义
-const convCols = `c.id, c.tenant_id, c.type, COALESCE(c.name,''), COALESCE(c.owner_id,0),
+// convCols 会话列（last_msg_ts 毫秒化；可空列 COALESCE 兜底。owner_id uuid 列
+// 空值以空串兜底=无归属）。统一 c. 前缀：join 场景防歧义
+const convCols = `c.id, c.tenant_id, c.type, COALESCE(c.name,''), COALESCE(c.owner_id::text,''),
 	c.latest_seq, c.member_count, c.status, (extract(epoch from COALESCE(c.last_msg_ts, to_timestamp(0)))*1000)::bigint`
 
 func scanConversation(row pgx.Row) (*Conversation, error) {
@@ -147,7 +148,7 @@ func (p *Postgres) CreateConversation(ctx context.Context, c Conversation) (Conv
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO conversation (id, tenant_id, type, name, owner_id, status)
 		VALUES ($1,$2,$3,$4,$5,$6)`,
-		c.ID, c.TenantID, c.Type, c.Name, i64OrNull(c.OwnerID), c.Status); err != nil {
+		c.ID, c.TenantID, c.Type, c.Name, strOrNull(c.OwnerID), c.Status); err != nil {
 		return Conversation{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -326,7 +327,7 @@ func (p *Postgres) UpdateMessage(ctx context.Context, m messageapi.Message) erro
 }
 
 // UserConvState 读用户会话态（无记录返回零值）
-func (p *Postgres) UserConvState(ctx context.Context, userID, convID int64) (UserConvState, error) {
+func (p *Postgres) UserConvState(ctx context.Context, userID string, convID int64) (UserConvState, error) {
 	var s UserConvState
 	err := p.pool.QueryRow(ctx,
 		`SELECT pinned, mute, COALESCE(draft,'') FROM user_conv_state WHERE user_id=$1 AND conv_id=$2`,
@@ -338,7 +339,7 @@ func (p *Postgres) UserConvState(ctx context.Context, userID, convID int64) (Use
 }
 
 // SetUserConvState upsert（全字段覆盖，service 层合并后写）；首写 tenant_id 取自会话行（同 SetReadSeq）
-func (p *Postgres) SetUserConvState(ctx context.Context, userID, convID int64, s UserConvState) error {
+func (p *Postgres) SetUserConvState(ctx context.Context, userID string, convID int64, s UserConvState) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO user_conv_state (user_id, conv_id, tenant_id, pinned, mute, draft)
 		SELECT $2, c.id, c.tenant_id, $3, $4, $5 FROM conversation c WHERE c.id = $1
@@ -349,7 +350,7 @@ func (p *Postgres) SetUserConvState(ctx context.Context, userID, convID int64, s
 }
 
 // CountPinned 用户当前置顶数（OQ-B06 上限校验）
-func (p *Postgres) CountPinned(ctx context.Context, userID int64) (int, error) {
+func (p *Postgres) CountPinned(ctx context.Context, userID string) (int, error) {
 	var n int
 	err := p.pool.QueryRow(ctx,
 		`SELECT count(*) FROM user_conv_state WHERE user_id=$1 AND pinned`, userID).Scan(&n)
@@ -452,7 +453,7 @@ func (p *Postgres) TouchConversation(ctx context.Context, convID, seq, ts int64)
 // ── 成员查询 ──
 
 // MemberOf 查单个成员（不存在返回 nil,nil）
-func (p *Postgres) MemberOf(ctx context.Context, convID, userID int64) (*Member, error) {
+func (p *Postgres) MemberOf(ctx context.Context, convID int64, userID string) (*Member, error) {
 	var (
 		m    Member
 		mute *time.Time
@@ -474,16 +475,16 @@ func (p *Postgres) MemberOf(ctx context.Context, convID, userID int64) (*Member,
 }
 
 // MembersOf 在群成员 ID 列表（status=1，扇出目标）
-func (p *Postgres) MembersOf(ctx context.Context, convID int64) ([]int64, error) {
+func (p *Postgres) MembersOf(ctx context.Context, convID int64) ([]string, error) {
 	rows, err := p.pool.Query(ctx,
 		`SELECT user_id FROM conversation_member WHERE conv_id=$1 AND status=1`, convID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	ids := []int64{}
+	ids := []string{}
 	for rows.Next() {
-		var id int64
+		var id string
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
@@ -493,7 +494,7 @@ func (p *Postgres) MembersOf(ctx context.Context, convID int64) ([]int64, error)
 }
 
 // ListUserConversations 用户会话列表（成员身份 join；last_msg_ts 倒序同内存版，04 篇 D3 §3.1）
-func (p *Postgres) ListUserConversations(ctx context.Context, userID int64) ([]Conversation, error) {
+func (p *Postgres) ListUserConversations(ctx context.Context, userID string) ([]Conversation, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT `+convCols+`
 		FROM conversation c
@@ -517,7 +518,7 @@ func (p *Postgres) ListUserConversations(ctx context.Context, userID int64) ([]C
 // ── 回执 ──
 
 // GetReceipt 回执游标（无记录返回零值，同内存版）
-func (p *Postgres) GetReceipt(ctx context.Context, convID, userID int64) (Receipt, error) {
+func (p *Postgres) GetReceipt(ctx context.Context, convID int64, userID string) (Receipt, error) {
 	var r Receipt
 	err := p.pool.QueryRow(ctx,
 		`SELECT delivered_seq, read_seq FROM message_receipt WHERE conv_id=$1 AND user_id=$2`,
@@ -534,7 +535,7 @@ func (p *Postgres) GetReceipt(ctx context.Context, convID, userID int64) (Receip
 
 // SetReadSeq 已读游标：GREATEST 在 SQL 层保证只进不退（04 篇 §4.2，即便调用方失守也不回退）；
 // 首写 tenant_id 取自会话行（RLS 写入检查需要）
-func (p *Postgres) SetReadSeq(ctx context.Context, convID, userID, readSeq int64) error {
+func (p *Postgres) SetReadSeq(ctx context.Context, convID int64, userID string, readSeq int64) error {
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO message_receipt (tenant_id, conv_id, user_id, read_seq, updated_at)
 		SELECT c.tenant_id, c.id, $2, $3, now() FROM conversation c WHERE c.id = $1
@@ -567,7 +568,7 @@ func (p *Postgres) ListReceipts(ctx context.Context, convID int64) ([]Receipt, e
 // ── 群管理（D03 §3.5/§3.6/§4.1 INT-IM-15~19；表见 migrations/0001/0004）──
 
 // UpdateMemberRole 角色变更（status 非 0 时一并覆盖；行不存在返回 ErrNotFound）
-func (p *Postgres) UpdateMemberRole(ctx context.Context, convID, userID int64, role, status int) error {
+func (p *Postgres) UpdateMemberRole(ctx context.Context, convID int64, userID string, role, status int) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE conversation_member
 		SET role = $3,
@@ -584,7 +585,7 @@ func (p *Postgres) UpdateMemberRole(ctx context.Context, convID, userID int64, r
 }
 
 // markMemberStatus 退群/移出共用：status 仅在「原在群」时迁移（S2 状态机）并递减 member_count
-func (p *Postgres) markMemberStatus(ctx context.Context, convID, userID int64, status int) error {
+func (p *Postgres) markMemberStatus(ctx context.Context, convID int64, userID string, status int) error {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -607,36 +608,36 @@ func (p *Postgres) markMemberStatus(ctx context.Context, convID, userID int64, s
 }
 
 // RemoveMember 移出（status=3）
-func (p *Postgres) RemoveMember(ctx context.Context, convID, userID int64) error {
+func (p *Postgres) RemoveMember(ctx context.Context, convID int64, userID string) error {
 	return p.markMemberStatus(ctx, convID, userID, 3)
 }
 
 // QuitMember 退群（status=2）
-func (p *Postgres) QuitMember(ctx context.Context, convID, userID int64) error {
+func (p *Postgres) QuitMember(ctx context.Context, convID int64, userID string) error {
 	return p.markMemberStatus(ctx, convID, userID, 2)
 }
 
 // MuteMember 单人禁言（零值=解除）
-func (p *Postgres) MuteMember(ctx context.Context, convID, userID int64, until time.Time) error {
+func (p *Postgres) MuteMember(ctx context.Context, convID int64, userID string, until time.Time) error {
 	_, err := p.pool.Exec(ctx,
 		`UPDATE conversation_member SET mute_until=$3 WHERE conv_id=$1 AND user_id=$2`,
 		convID, userID, timeOrNull(until))
 	return err
 }
 
-// UpdateConversationMeta 群名/群主变更（空串/0 = 不变；转让用）
-func (p *Postgres) UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID int64) error {
+// UpdateConversationMeta 群名/群主变更（空串 = 不变；转让用）
+func (p *Postgres) UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID string) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE conversation SET
 			name    = COALESCE(NULLIF($2, ''), name),
-			owner_id = COALESCE(NULLIF($3, 0), owner_id),
+			owner_id = COALESCE(NULLIF($3, ''), owner_id),
 			updated_at = now()
 		WHERE id = $1`, convID, name, ownerID)
 	return err
 }
 
 // FindSingleConv 单聊去重：双方均为在群成员的 active 单聊（INT-IM-15）
-func (p *Postgres) FindSingleConv(ctx context.Context, userA, userB int64) (*Conversation, error) {
+func (p *Postgres) FindSingleConv(ctx context.Context, userA, userB string) (*Conversation, error) {
 	c, err := scanConversation(p.pool.QueryRow(ctx, `
 		SELECT `+convCols+`
 		FROM conversation c
@@ -657,7 +658,7 @@ func (p *Postgres) FindSingleConv(ctx context.Context, userA, userB int64) (*Con
 
 // FindSelfConv 自聊会话复用：活跃成员恰含自己一人的 active 单聊（2026-11-26）。
 // 不用 FindSingleConv(uid, uid) 代替——双 EXISTS 对同 uid 恒真，会误命中任意单聊
-func (p *Postgres) FindSelfConv(ctx context.Context, userID int64) (*Conversation, error) {
+func (p *Postgres) FindSelfConv(ctx context.Context, userID string) (*Conversation, error) {
 	c, err := scanConversation(p.pool.QueryRow(ctx, `
 		SELECT `+convCols+`
 		FROM conversation c
@@ -798,7 +799,7 @@ func (p *Postgres) CreateApply(ctx context.Context, a Apply) (Apply, error) {
 func (p *Postgres) GetApplyByID(ctx context.Context, id int64) (*Apply, error) {
 	var (
 		a         Apply
-		handledBy *int64
+		handledBy *string
 		handledAt *time.Time
 	)
 	err := p.pool.QueryRow(ctx, `
@@ -820,12 +821,12 @@ func (p *Postgres) GetApplyByID(ctx context.Context, id int64) (*Apply, error) {
 	return &a, nil
 }
 
-// UpdateApplyStatus 状态机流转（approve→2/reject→3/过期→4）
-func (p *Postgres) UpdateApplyStatus(ctx context.Context, id int64, status int, handledBy int64, handledAt time.Time) error {
+// UpdateApplyStatus 状态机流转（approve→2/reject→3/过期→4；handledBy 空串=无处理人）
+func (p *Postgres) UpdateApplyStatus(ctx context.Context, id int64, status int, handledBy string, handledAt time.Time) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE conversation_apply
 		SET status=$2, handled_by=$3, handled_at=$4
-		WHERE id=$1`, id, status, i64OrNull(handledBy), timeOrNull(handledAt))
+		WHERE id=$1`, id, status, strOrNull(handledBy), timeOrNull(handledAt))
 	return err
 }
 
@@ -848,7 +849,7 @@ func (p *Postgres) ListAppliesByConv(ctx context.Context, convID int64, status i
 	for rows.Next() {
 		var (
 			a         Apply
-			handledBy *int64
+			handledBy *string
 			handledAt *time.Time
 		)
 		if err := rows.Scan(&a.ID, &a.ConvID, &a.UserID, &a.Reason, &a.Status, &handledBy, &handledAt, &a.CreatedAt); err != nil {
@@ -891,7 +892,7 @@ func (p *Postgres) SearchMessages(ctx context.Context, f SearchFilter) ([]messag
 	WHERE m.status <> 2
 		AND (m.body->>'text' ILIKE '%' || $2 || '%' ESCAPE '\' OR m.body->>'name' ILIKE '%' || $2 || '%' ESCAPE '\')`
 	args := []any{f.UserID, likeEscape(f.Keyword)}
-	if f.FromUID > 0 {
+	if f.FromUID != "" {
 		args = append(args, f.FromUID)
 		q += ` AND m.sender_id = $` + strconv.Itoa(len(args))
 	}
@@ -938,7 +939,7 @@ func (p *Postgres) SearchMessages(ctx context.Context, f SearchFilter) ([]messag
 
 // AddFavorite 收藏（UK(user_id,msg_id) 冲突幂等返回现值 created=false；
 // tenant_id 取自消息所属会话行——RLS 写入检查需要）
-func (p *Postgres) AddFavorite(ctx context.Context, userID, msgID, convID int64) (Favorite, bool, error) {
+func (p *Postgres) AddFavorite(ctx context.Context, userID string, msgID, convID int64) (Favorite, bool, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return Favorite{}, false, err
@@ -977,7 +978,7 @@ func (p *Postgres) AddFavorite(ctx context.Context, userID, msgID, convID int64)
 }
 
 // getFavorite 查收藏行（不存在返回 ErrNotFound）
-func (p *Postgres) getFavorite(ctx context.Context, userID, msgID int64) (*Favorite, error) {
+func (p *Postgres) getFavorite(ctx context.Context, userID string, msgID int64) (*Favorite, error) {
 	var f Favorite
 	err := p.pool.QueryRow(ctx, `
 		SELECT id, user_id, msg_id, conv_id, created_at
@@ -993,7 +994,7 @@ func (p *Postgres) getFavorite(ctx context.Context, userID, msgID int64) (*Favor
 }
 
 // RemoveFavorite 取消收藏（不存在 no-op，幂等）
-func (p *Postgres) RemoveFavorite(ctx context.Context, userID, msgID int64) error {
+func (p *Postgres) RemoveFavorite(ctx context.Context, userID string, msgID int64) error {
 	_, err := p.pool.Exec(ctx,
 		`DELETE FROM message_favorite WHERE user_id=$1 AND msg_id=$2`, userID, msgID)
 	return err
@@ -1001,7 +1002,7 @@ func (p *Postgres) RemoveFavorite(ctx context.Context, userID, msgID int64) erro
 
 // ListFavorites 收藏列表（created_at 倒序 + id 次序稳定；type 过滤经消息行 JOIN；
 // cursor=收藏 id，0=首页）
-func (p *Postgres) ListFavorites(ctx context.Context, userID int64, msgType string, cursor int64, limit int) ([]Favorite, error) {
+func (p *Postgres) ListFavorites(ctx context.Context, userID string, msgType string, cursor int64, limit int) ([]Favorite, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -1037,7 +1038,7 @@ func (p *Postgres) ListFavorites(ctx context.Context, userID int64, msgType stri
 }
 
 // CountFavorites 收藏总数（上限 1000 校验依据）
-func (p *Postgres) CountFavorites(ctx context.Context, userID int64) (int64, error) {
+func (p *Postgres) CountFavorites(ctx context.Context, userID string) (int64, error) {
 	var n int64
 	err := p.pool.QueryRow(ctx,
 		`SELECT count(*) FROM message_favorite WHERE user_id=$1`, userID).Scan(&n)
@@ -1045,7 +1046,7 @@ func (p *Postgres) CountFavorites(ctx context.Context, userID int64) (int64, err
 }
 
 // ExistsFavorite UK(user_id,msg_id) 探测
-func (p *Postgres) ExistsFavorite(ctx context.Context, userID, msgID int64) (bool, error) {
+func (p *Postgres) ExistsFavorite(ctx context.Context, userID string, msgID int64) (bool, error) {
 	var exists bool
 	err := p.pool.QueryRow(ctx,
 		`SELECT EXISTS(SELECT 1 FROM message_favorite WHERE user_id=$1 AND msg_id=$2)`,
@@ -1212,7 +1213,7 @@ func (p *Postgres) ListNotifications(ctx context.Context, f NotificationFilter) 
 }
 
 // MarkNotificationsRead 已读（all/ids 二选一；仅本人行；幂等跳过已读行；返回更新行数）
-func (p *Postgres) MarkNotificationsRead(ctx context.Context, userID int64, ids []int64, all bool, readAt time.Time) (int64, error) {
+func (p *Postgres) MarkNotificationsRead(ctx context.Context, userID string, ids []int64, all bool, readAt time.Time) (int64, error) {
 	var tag pgconn.CommandTag
 	var err error
 	if all {
@@ -1234,7 +1235,7 @@ func (p *Postgres) MarkNotificationsRead(ctx context.Context, userID int64, ids 
 }
 
 // CountUnreadNotifications 未读计数（红点数据源；99+ 封顶在端内）
-func (p *Postgres) CountUnreadNotifications(ctx context.Context, userID int64) (int64, error) {
+func (p *Postgres) CountUnreadNotifications(ctx context.Context, userID string) (int64, error) {
 	var n int64
 	err := p.pool.QueryRow(ctx,
 		`SELECT count(*) FROM user_notification WHERE user_id=$1 AND read_at IS NULL`, userID).

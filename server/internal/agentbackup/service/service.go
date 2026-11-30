@@ -66,15 +66,16 @@ func New(opts Options, r agentbackuprepo.Repo) *Service {
 	return &Service{repo: r, opts: opts, tickets: map[string]ticketEntry{}}
 }
 
-// blobPath 密文路径（DATA_DIR/agent-backup/{tenant}/{user}/{id}.bin）
-func (s *Service) blobPath(tenantID, userID, id int64) string {
+// blobPath 密文路径（DATA_DIR/agent-backup/{tenant}/{user}/{id}.bin；
+// userID=用户 uid uuid 串直通，2026-11-30 改型——不再 int64 化路径段）
+func (s *Service) blobPath(tenantID int64, userID string, id int64) string {
 	return filepath.Join(s.opts.DataDir, "agent-backup",
-		strconv.FormatInt(tenantID, 10), strconv.FormatInt(userID, 10),
+		strconv.FormatInt(tenantID, 10), userID,
 		fmt.Sprintf("%d.bin", id))
 }
 
-// Create 创建备份（幂等命中返回既有行）
-func (s *Service) Create(ctx context.Context, tenantID, userID int64, p agentbackupapi.CreatePayload, idempotencyKey string) (*agentbackupapi.BackupDTO, error) {
+// Create 创建备份（幂等命中返回既有行；userID=用户 uid uuid 串直通）
+func (s *Service) Create(ctx context.Context, tenantID int64, userID string, p agentbackupapi.CreatePayload, idempotencyKey string) (*agentbackupapi.BackupDTO, error) {
 	if p.LocalSessionID == "" || p.EncAlg == "" || p.KeyEnvelope == "" {
 		return nil, errx.New(errx.CodeBadRequest, "local_session_id/enc_alg/key_envelope 必填")
 	}
@@ -125,7 +126,7 @@ func (s *Service) Create(ctx context.Context, tenantID, userID int64, p agentbac
 }
 
 // List 我的备份
-func (s *Service) List(ctx context.Context, tenantID, userID int64) ([]agentbackupapi.BackupDTO, error) {
+func (s *Service) List(ctx context.Context, tenantID int64, userID string) ([]agentbackupapi.BackupDTO, error) {
 	rows, err := s.repo.ListByUser(ctx, tenantID, userID)
 	if err != nil {
 		return nil, errx.From(err)
@@ -138,7 +139,7 @@ func (s *Service) List(ctx context.Context, tenantID, userID int64) ([]agentback
 }
 
 // IssueRestoreTicket 恢复下载凭证（120s 一次性）
-func (s *Service) IssueRestoreTicket(ctx context.Context, tenantID, userID, id int64) (*agentbackupapi.TicketDTO, error) {
+func (s *Service) IssueRestoreTicket(ctx context.Context, tenantID int64, userID string, id int64) (*agentbackupapi.TicketDTO, error) {
 	row, err := s.repo.Get(ctx, id)
 	if err != nil || row.TenantID != tenantID || row.UserID != userID {
 		return nil, errx.New(errx.CodeNotFound, "备份不存在")
@@ -188,7 +189,7 @@ func (s *Service) ReadTicket(_ context.Context, ticket string) (*agentbackupapi.
 }
 
 // Delete 删除备份（索引 + 盘上密文）
-func (s *Service) Delete(ctx context.Context, tenantID, userID, id int64) error {
+func (s *Service) Delete(ctx context.Context, tenantID int64, userID string, id int64) error {
 	row, err := s.repo.Get(ctx, id)
 	if err != nil || row.TenantID != tenantID || row.UserID != userID {
 		return errx.New(errx.CodeNotFound, "备份不存在")

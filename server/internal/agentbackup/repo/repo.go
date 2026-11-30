@@ -14,11 +14,11 @@ var ErrNotFound = errors.New("agentbackuprepo: not found")
 // ErrDuplicateIdem 同 Idempotency-Key 重复创建（service 层转为返回既有行）
 var ErrDuplicateIdem = errors.New("agentbackuprepo: duplicate idempotency key")
 
-// Row agent_session_backup 行
+// Row agent_session_backup 行（UserID=用户 uid，0008 已切 uuid 串直通）
 type Row struct {
 	ID             int64
 	TenantID       int64
-	UserID         int64
+	UserID         string
 	LocalSessionID string
 	Title          string
 	EncAlg         string
@@ -33,11 +33,11 @@ type Repo interface {
 	// Insert 落行（IdempotencyKey 非空且同用户已存在 → ErrDuplicateIdem）
 	Insert(ctx context.Context, r Row) (Row, error)
 	// GetByIdempotency 幂等命中查询（无/空 key 返回 nil）
-	GetByIdempotency(ctx context.Context, userID int64, key string) (*Row, error)
+	GetByIdempotency(ctx context.Context, userID string, key string) (*Row, error)
 	// Get 行详情（越权由 service 层 tenant/user 校验）
 	Get(ctx context.Context, id int64) (*Row, error)
 	// ListByUser 我的备份（created_at 倒序）
-	ListByUser(ctx context.Context, tenantID, userID int64) ([]Row, error)
+	ListByUser(ctx context.Context, tenantID int64, userID string) ([]Row, error)
 	// Delete 删行（不存在返回 ErrNotFound）
 	Delete(ctx context.Context, id int64) error
 }

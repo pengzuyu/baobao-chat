@@ -72,6 +72,7 @@ type fixture struct {
 	org           *orgrepo.Memory
 	tokens        *authrepo.Memory
 	now           func() time.Time
+	aliceID, bobID string // CreateUser 现生成 UUIDv7，断言引用随fixture捕获
 }
 
 func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
@@ -84,7 +85,7 @@ func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = orgMem.CreateUser(context.Background(), orgapi.User{
+	u1, err := orgMem.CreateUser(context.Background(), orgapi.User{
 		TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: "alice",
 		DisplayName: "Alice", Email: "alice@bbc.io", PasswordHash: hash,
 		Status: orgapi.UserStatusActive,
@@ -93,7 +94,7 @@ func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = orgMem.CreateUser(context.Background(), orgapi.User{
+	u2, err := orgMem.CreateUser(context.Background(), orgapi.User{
 		TenantID: 1, EmployeeNo: "bob", DisplayName: "Bob", PasswordHash: hash,
 		Status: orgapi.UserStatusDisabled, Scopes: []string{"im:message:send"},
 	})
@@ -116,7 +117,7 @@ func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
 	agentVerifier.SetClock(now)
 
 	opts := Options{Now: now, AgentSigner: agentSigner,
-		UserSetPassword: func(ctx context.Context, tenantID, userID int64, hash string) error {
+		UserSetPassword: func(ctx context.Context, tenantID int64, userID string, hash string) error {
 			return orgMem.SetPassword(ctx, tenantID, userID, hash)
 		}}
 	if mutate != nil {
@@ -125,7 +126,7 @@ func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
 	opts.fillDefaults()
 	svc := New(opts, orgMem, tokMem, tokMem, tokMem, signer)
 	return &fixture{svc: svc, signer: signer, agentSigner: agentSigner, agentVerifier: agentVerifier,
-		org: orgMem, tokens: tokMem, now: now}
+		org: orgMem, tokens: tokMem, now: now, aliceID: u1.ID, bobID: u2.ID}
 }
 
 func loginReq() authapi.LoginReq {
@@ -146,7 +147,7 @@ func TestLoginSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("access 应可解析: %v", err)
 	}
-	if claims.Subject != "10001" || claims.TenantID != 1 || claims.DeviceID != "did-1" {
+	if claims.Subject != f.aliceID || claims.TenantID != 1 || claims.DeviceID != "did-1" { // uid=UUIDv7，随 fixture 捕获
 		t.Fatalf("claims 不符: %+v", claims)
 	}
 	if len(claims.Scope) != 3 {
@@ -261,7 +262,7 @@ func TestLogout(t *testing.T) {
 	f := newFixture(t, nil)
 	ctx := context.Background()
 	p1, _ := f.svc.Login(ctx, loginReq())
-	if err := f.svc.Logout(ctx, 10001, "did-1", false); err != nil {
+	if err := f.svc.Logout(ctx, f.aliceID, "did-1", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.svc.Refresh(ctx, authapi.RefreshReq{RefreshToken: p1.RefreshToken, DID: "did-1"}); errx.From(err).Code != errx.CodeAuthTokenRevoked {
@@ -274,7 +275,7 @@ func TestIssueOBO(t *testing.T) {
 	f := newFixture(t, nil)
 	ctx := context.Background()
 
-	tickets, err := f.svc.IssueOBO(ctx, 10001, authapi.OBOReq{
+	tickets, err := f.svc.IssueOBO(ctx, f.aliceID, authapi.OBOReq{
 		AgentSessionID: "as-77",
 		Audiences: []authapi.OBOTarget{
 			{Audience: "https://oa.company.internal/mcp", Scope: []string{"im:message:send"}},
@@ -308,7 +309,7 @@ func TestIssueOBO(t *testing.T) {
 	if len(c1.Scope) != 1 || c1.Scope[0] != "im:message:send" {
 		t.Fatalf("OBO scope 应为申请子集: %v", c1.Scope)
 	}
-	if c1.Subject != "10001" {
+	if c1.Subject != f.aliceID {
 		t.Fatalf("sub 必须是用户本人: %s", c1.Subject)
 	}
 	if tickets[0].Audience != "https://oa.company.internal/mcp" || tickets[0].Exp != c1.ExpiresAt {
@@ -340,23 +341,23 @@ func TestIssueOBOFailures(t *testing.T) {
 	}
 	cases := []struct {
 		name     string
-		uid      int64
+		uid      string
 		req      authapi.OBOReq
 		wantCode errx.Code
 	}{
-		{"scope 超集", 10001, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
+		{"scope 超集", f.aliceID, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
 			{Audience: "https://oa.internal/mcp", Scope: []string{"admin:org:manage"}}}}, errx.CodeAuthOBOScopeExceeded},
-		{"缺会话 ID", 10001, authapi.OBOReq{Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeBadRequest},
-		{"缺 audiences", 10001, authapi.OBOReq{AgentSessionID: "a"}, errx.CodeBadRequest},
-		{"audience ftp 拒", 10001, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
+		{"缺会话 ID", f.aliceID, authapi.OBOReq{Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeBadRequest},
+		{"缺 audiences", f.aliceID, authapi.OBOReq{AgentSessionID: "a"}, errx.CodeBadRequest},
+		{"audience ftp 拒", f.aliceID, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
 			{Audience: "ftp://oa.internal/mcp"}}}, errx.CodeAuthAudienceInvalid},
-		{"audience 非保留名字串拒", 10001, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
+		{"audience 非保留名字串拒", f.aliceID, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
 			{Audience: "corp"}}}, errx.CodeAuthAudienceInvalid},
-		{"audience 重复拒", 10001, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
+		{"audience 重复拒", f.aliceID, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{
 			{Audience: agentjwt.AudCorp}, {Audience: agentjwt.AudCorp}}}, errx.CodeAuthAudienceInvalid},
-		{"audience 超上限拒", 10001, authapi.OBOReq{AgentSessionID: "a", Audiences: many}, errx.CodeAuthAudienceInvalid},
-		{"用户不存在", 99999, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeNotFound},
-		{"用户禁用", 10002, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeUserDisabled},
+		{"audience 超上限拒", f.aliceID, authapi.OBOReq{AgentSessionID: "a", Audiences: many}, errx.CodeAuthAudienceInvalid},
+		{"用户不存在", "no-such-user", authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeNotFound},
+		{"用户禁用", f.bobID, authapi.OBOReq{AgentSessionID: "a", Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}, errx.CodeUserDisabled},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -388,12 +389,12 @@ func TestIssueOBOKillswitch(t *testing.T) {
 	ctx := context.Background()
 
 	kill = true
-	if _, err := f.svc.IssueOBO(ctx, 10001, authapi.OBOReq{AgentSessionID: "as-k",
+	if _, err := f.svc.IssueOBO(ctx, f.aliceID, authapi.OBOReq{AgentSessionID: "as-k",
 		Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}); errx.From(err).Code != errx.CodeAuthOBOKillswitch {
 		t.Fatalf("总闸 on 应 1013: %v", err)
 	}
 	kill = false
-	if _, err := f.svc.IssueOBO(ctx, 10001, authapi.OBOReq{AgentSessionID: "as-k",
+	if _, err := f.svc.IssueOBO(ctx, f.aliceID, authapi.OBOReq{AgentSessionID: "as-k",
 		Audiences: []authapi.OBOTarget{{Audience: agentjwt.AudCorp}}}); err != nil {
 		t.Fatalf("总闸 off 应正常签发: %v", err)
 	}
@@ -419,21 +420,21 @@ func TestChangePassword(t *testing.T) {
 	f := newFixture(t, nil)
 	ctx := context.Background()
 
-	// alice 初始密码 right-pass（fixture 种子；uid=10001）
+	// alice 初始密码 right-pass（fixture 种子；uid=UUIDv7 随 fixture 捕获）
 	// 旧密码错 → 1001
-	if err := f.svc.ChangePassword(ctx, 1, 10001, "wrong", "NewPass123"); errx.From(err).Code != errx.CodeAuthPasswordWrong {
+	if err := f.svc.ChangePassword(ctx, 1, f.aliceID, "wrong", "NewPass123"); errx.From(err).Code != errx.CodeAuthPasswordWrong {
 		t.Fatalf("旧密码错应 1001: %v", err)
 	}
 	// 规则：短密码 9001
-	if err := f.svc.ChangePassword(ctx, 1, 10001, "right-pass", "Ab1"); errx.From(err).Code != errx.CodeBadRequest {
+	if err := f.svc.ChangePassword(ctx, 1, f.aliceID, "right-pass", "Ab1"); errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("短密码应 9001: %v", err)
 	}
 	// 规则：与旧相同 9001
-	if err := f.svc.ChangePassword(ctx, 1, 10001, "right-pass", "right-pass"); errx.From(err).Code != errx.CodeBadRequest {
+	if err := f.svc.ChangePassword(ctx, 1, f.aliceID, "right-pass", "right-pass"); errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("同旧密码应 9001: %v", err)
 	}
 	// 成功：改密后新密码可登录、旧密码不可
-	if err := f.svc.ChangePassword(ctx, 1, 10001, "right-pass", "NewPass123"); err != nil {
+	if err := f.svc.ChangePassword(ctx, 1, f.aliceID, "right-pass", "NewPass123"); err != nil {
 		t.Fatalf("改密: %v", err)
 	}
 	if _, err := f.svc.Login(ctx, authapi.LoginReq{TenantID: 1, Username: "alice", Password: "right-pass"}); err == nil {

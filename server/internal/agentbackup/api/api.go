@@ -41,16 +41,17 @@ type BlobResult struct {
 	ConsumedAt  time.Time
 }
 
-// Service 备份域服务接口（REST 壳依赖）
+// Service 备份域服务接口（REST 壳依赖；userID=用户 uid uuid 串直通，
+// 备份行自表 id 仍 int64）
 type Service interface {
 	// Create 创建备份（幂等：同 Idempotency-Key 返回既有行）；密文落盘 + 索引行
-	Create(ctx context.Context, tenantID, userID int64, p CreatePayload, idempotencyKey string) (*BackupDTO, error)
+	Create(ctx context.Context, tenantID int64, userID string, p CreatePayload, idempotencyKey string) (*BackupDTO, error)
 	// List 我的备份（created_at 倒序）
-	List(ctx context.Context, tenantID, userID int64) ([]BackupDTO, error)
+	List(ctx context.Context, tenantID int64, userID string) ([]BackupDTO, error)
 	// IssueRestoreTicket 恢复下载凭证（仅本人备份；120s 一次性）
-	IssueRestoreTicket(ctx context.Context, tenantID, userID, id int64) (*TicketDTO, error)
+	IssueRestoreTicket(ctx context.Context, tenantID int64, userID string, id int64) (*TicketDTO, error)
 	// ReadTicket 消费票据取密文（一次性；过期/未知名 → 9002/9004）
 	ReadTicket(ctx context.Context, ticket string) (*BlobResult, error)
 	// Delete 删除备份（索引行 + 盘上密文）
-	Delete(ctx context.Context, tenantID, userID, id int64) error
+	Delete(ctx context.Context, tenantID int64, userID string, id int64) error
 }

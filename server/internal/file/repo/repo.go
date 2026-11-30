@@ -30,11 +30,11 @@ const (
 	ScanSkipped  = 3
 )
 
-// File 文件行（迁移 0008 file 表）
+// File 文件行（迁移 0008 file 表；OwnerID 用户 id=UUIDv7 string）
 type File struct {
 	ID          int64
 	TenantID    int64
-	OwnerID     int64
+	OwnerID     string
 	Name        string // 显示名（不唯一：同一内容可多名，07 §7.3）
 	Ext         string // 小写无点（"png"）；无扩展名为空串
 	Size        int64
@@ -70,7 +70,7 @@ type Repo interface {
 	// MarkRecalledByMsg 锚点消息撤回联动（OQ-B24：文件保留、recalled 置灰锚点；无匹配=no-op）
 	MarkRecalledByMsg(ctx context.Context, convID int64, msgSeq int64) error
 	// ListByUser 我的文件（未软删，created_at 倒序；v0.1 全量不分页，cursor 阶段二）
-	ListByUser(ctx context.Context, tenantID, userID int64) ([]File, error)
+	ListByUser(ctx context.Context, tenantID int64, userID string) ([]File, error)
 	// ListByConv 会话文件聚合（未软删，created_at 倒序；群文件页签预留）
 	ListByConv(ctx context.Context, tenantID, convID int64) ([]File, error)
 }
@@ -101,11 +101,11 @@ const (
 	TransferExpired      = "expired"
 )
 
-// TransferRecord 传输记录行（迁移 0014）
+// TransferRecord 传输记录行（迁移 0014；UserID 用户 id=UUIDv7 string）
 type TransferRecord struct {
 	ID               int64
 	TenantID         int64
-	UserID           int64
+	UserID           string
 	FileID           int64 // 0=进行中（complete 后回填）
 	UploadID         string
 	Direction        int
@@ -126,5 +126,5 @@ type TransferRepo interface {
 	// UpdateProgress 进度更新（state/bytes；file_id>0 时回填；error_code -1 清空）
 	UpdateProgress(ctx context.Context, id int64, state string, bytes int64, fileID int64, errorCode int) error
 	// ListByUser 本人记录（direction 0=全部；created_at 倒序）
-	ListByUser(ctx context.Context, tenantID, userID int64, direction int, limit int) ([]TransferRecord, error)
+	ListByUser(ctx context.Context, tenantID int64, userID string, direction int, limit int) ([]TransferRecord, error)
 }

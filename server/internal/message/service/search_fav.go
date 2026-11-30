@@ -20,7 +20,7 @@ import (
 // Favorite 收藏（D03 API-IM-10/INT-IM-06）：
 // ① 消息存在（3017）② 会话成员校验（3019/3002/3001，撤回消息亦可收藏）
 // ③ 幂等前置：已收藏直接返回原行（不占新额度）④ 上限校验（≥1000 → 3022）⑤ 落库。
-func (s *Service) Favorite(ctx context.Context, userID, msgID int64) (*messageapi.FavoriteResult, error) {
+func (s *Service) Favorite(ctx context.Context, userID string, msgID int64) (*messageapi.FavoriteResult, error) {
 	msg, err := s.repo.GetMessageByID(ctx, msgID)
 	if err != nil {
 		return nil, errx.New(errx.CodeIMMessageNotFound, "消息不存在")
@@ -54,7 +54,7 @@ func (s *Service) Favorite(ctx context.Context, userID, msgID int64) (*messageap
 }
 
 // Unfavorite 取消收藏（幂等：不存在 no-op，D03 API-IM-10 DELETE）
-func (s *Service) Unfavorite(ctx context.Context, userID, msgID int64) error {
+func (s *Service) Unfavorite(ctx context.Context, userID string, msgID int64) error {
 	if err := s.repo.RemoveFavorite(ctx, userID, msgID); err != nil {
 		return errx.From(err)
 	}
@@ -63,7 +63,7 @@ func (s *Service) Unfavorite(ctx context.Context, userID, msgID int64) error {
 
 // ListFavorites 收藏列表（D03 API-IM-11）：created_at 倒序 + type 过滤 + cursor 翻页；
 // 逐条联表回消息实时快照（撤回 → status=2 端内占位）与会话名。
-func (s *Service) ListFavorites(ctx context.Context, userID int64, msgType string, cursor int64, limit int) (*messageapi.FavoriteListResult, error) {
+func (s *Service) ListFavorites(ctx context.Context, userID string, msgType string, cursor int64, limit int) (*messageapi.FavoriteListResult, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -103,7 +103,7 @@ func (s *Service) ListFavorites(ctx context.Context, userID int64, msgType strin
 
 // SearchMessages 服务端态搜索（D03 API-IM-12）：
 // keyword 校验（非空白/≤64 字 9001）→ repo 过滤器检索 → 补 conv_name/sender_name/高亮区间。
-func (s *Service) SearchMessages(ctx context.Context, userID int64, p messageapi.SearchParams) (*messageapi.SearchResult, error) {
+func (s *Service) SearchMessages(ctx context.Context, userID string, p messageapi.SearchParams) (*messageapi.SearchResult, error) {
 	p.Keyword = strings.TrimSpace(p.Keyword)
 	if p.Keyword == "" {
 		return nil, errx.New(errx.CodeBadRequest, "keyword 必填（非空白）")

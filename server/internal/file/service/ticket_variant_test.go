@@ -19,13 +19,13 @@ import (
 func TestClientTicketThumbLazyFlow(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
-	up, err := svc.Upload(ctx, 1, 7, "照片.png", "image/png", 0, bytes.NewReader(pngBytes(t, 600, 400)))
+	up, err := svc.Upload(ctx, 1, "7", "照片.png", "image/png", 0, bytes.NewReader(pngBytes(t, 600, 400)))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
 	fid := parseID(t, up.ID)
 
-	tk, err := svc.IssueClientTicket(ctx, 1, 7, fid, "240")
+	tk, err := svc.IssueClientTicket(ctx, 1, "7", fid, "240")
 	if err != nil {
 		t.Fatalf("ticket: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestClientTicketThumbLazyFlow(t *testing.T) {
 		t.Fatalf("变体大小应取真实字节: %d vs %d", target.Size, len(data))
 	}
 	// 720 档：原图 600≤720 不放大 → 回退原图 png（不放大契约）
-	tk2, err := svc.IssueClientTicket(ctx, 1, 7, fid, "720")
+	tk2, err := svc.IssueClientTicket(ctx, 1, "7", fid, "720")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,11 +68,11 @@ func TestClientTicketThumbLazyFlow(t *testing.T) {
 func TestClientTicketSmallImageFallback(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
-	up, err := svc.Upload(ctx, 1, 7, "小图.png", "image/png", 0, bytes.NewReader(pngBytes(t, 100, 80)))
+	up, err := svc.Upload(ctx, 1, "7", "小图.png", "image/png", 0, bytes.NewReader(pngBytes(t, 100, 80)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk, err := svc.IssueClientTicket(ctx, 1, 7, parseID(t, up.ID), "240")
+	tk, err := svc.IssueClientTicket(ctx, 1, "7", parseID(t, up.ID), "240")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,11 +91,11 @@ func TestClientTicketSmallImageFallback(t *testing.T) {
 func TestIssueTicketTokenFormPreserved(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
-	up, err := svc.Upload(ctx, 1, 7, "文档.txt", "text/plain", 0, strings.NewReader("hello"))
+	up, err := svc.Upload(ctx, 1, "7", "文档.txt", "text/plain", 0, strings.NewReader("hello"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	tk, err := svc.IssueTicket(ctx, 1, 7, parseID(t, up.ID))
+	tk, err := svc.IssueTicket(ctx, 1, "7", parseID(t, up.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,11 +108,11 @@ func TestIssueTicketTokenFormPreserved(t *testing.T) {
 func TestClientTicketACL(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
-	up, err := svc.Upload(ctx, 1, 7, "私文件.txt", "text/plain", 0, strings.NewReader("x"))
+	up, err := svc.Upload(ctx, 1, "7", "私文件.txt", "text/plain", 0, strings.NewReader("x"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.IssueClientTicket(ctx, 1, 8, parseID(t, up.ID), "origin"); err == nil {
+	if _, err := svc.IssueClientTicket(ctx, 1, "8", parseID(t, up.ID), "origin"); err == nil {
 		t.Fatal("非 owner 应拒绝")
 	}
 }

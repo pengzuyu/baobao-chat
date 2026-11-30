@@ -12,23 +12,23 @@ import (
 // ErrDuplicateClientMsgID UK(conv_id, client_msg_id) 冲突（幂等兜底）
 var ErrDuplicateClientMsgID = errors.New("messagerepo: duplicate client_msg_id")
 
-// Conversation 会话主表冗余字段（04 篇 §5.1）
+// Conversation 会话主表冗余字段（04 篇 §5.1；OwnerID 用户 uuid 字符串，2026-11-30 改型）
 type Conversation struct {
 	ID          int64
 	TenantID    int64
 	Type        int // 1 单聊 2 群聊 3 广播群
 	Name        string
-	OwnerID     int64
+	OwnerID     string
 	LatestSeq   int64
 	MemberCount int
 	Status      int // 1 active 2 dissolved
 	LastMsgTS   int64
 }
 
-// Member 会话成员（04 篇 §5.1）
+// Member 会话成员（04 篇 §5.1；UserID uuid 字符串）
 type Member struct {
 	ConvID    int64
-	UserID    int64
+	UserID    string
 	Role      int // 1 owner 2 admin 3 member 4 publisher
 	Status    int // 1 在群 2 已退 3 被移出
 	MuteUntil time.Time
@@ -38,7 +38,7 @@ type Member struct {
 // Receipt 回执游标（O(成员数) 聚合，04 篇 §5.1 message_receipt）
 type Receipt struct {
 	ConvID       int64
-	UserID       int64
+	UserID       string
 	DeliveredSeq int64
 	ReadSeq      int64
 }
@@ -66,46 +66,46 @@ type Repo interface {
 	ListMessages(ctx context.Context, convID, after, before int64, limit int) ([]messageapi.Message, error)
 	// ListMessagesLatest 最新 N 条（order=-seq 语义：倒序取 N 再升序返回，D03 API-IM-04）
 	ListMessagesLatest(ctx context.Context, convID int64, limit int) ([]messageapi.Message, error)
-	// MemberOf 成员查询（含角色/禁言/状态）
-	MemberOf(ctx context.Context, convID, userID int64) (*Member, error)
-	MembersOf(ctx context.Context, convID int64) ([]int64, error)
+	// MemberOf 成员查询（含角色/禁言/状态；userID uuid 字符串）
+	MemberOf(ctx context.Context, convID int64, userID string) (*Member, error)
+	MembersOf(ctx context.Context, convID int64) ([]string, error)
 	// ListUserConversations 用户的会话列表（按成员身份，含已解散；排序由调用方定）
-	ListUserConversations(ctx context.Context, userID int64) ([]Conversation, error)
+	ListUserConversations(ctx context.Context, userID string) ([]Conversation, error)
 	// LastMessage 会话最后一条消息（摘要生成用；空会话返回 nil,nil）
 	LastMessage(ctx context.Context, convID int64) (*messageapi.Message, error)
 	// TouchConversation 发送后冗余更新（latest_seq/last_msg_ts/member_count，04 篇 §4.1 ⑥）
 	TouchConversation(ctx context.Context, convID int64, seq, ts int64) error
 
-	GetReceipt(ctx context.Context, convID, userID int64) (Receipt, error)
+	GetReceipt(ctx context.Context, convID int64, userID string) (Receipt, error)
 	// ListReceipts 全成员回执行（已读面板 API-IM-06；无行=从未已读，由调用方并成员集补齐）
 	ListReceipts(ctx context.Context, convID int64) ([]Receipt, error)
 	// SetReadSeq 已读游标（调用方保证只进不退）
-	SetReadSeq(ctx context.Context, convID, userID, readSeq int64) error
+	SetReadSeq(ctx context.Context, convID int64, userID string, readSeq int64) error
 
 	// UserConvState 用户会话态（置顶/免打扰/草稿，04 篇 §5.1；游标在 Receipt）
-	UserConvState(ctx context.Context, userID, convID int64) (UserConvState, error)
+	UserConvState(ctx context.Context, userID string, convID int64) (UserConvState, error)
 	// SetUserConvState upsert（按字段覆盖由 service 层合并后全量写）
-	SetUserConvState(ctx context.Context, userID, convID int64, s UserConvState) error
+	SetUserConvState(ctx context.Context, userID string, convID int64, s UserConvState) error
 	// CountPinned 用户当前置顶会话数（置顶上限校验，OQ-B06）
-	CountPinned(ctx context.Context, userID int64) (int, error)
+	CountPinned(ctx context.Context, userID string) (int, error)
 
 	// ── 群管理（D03 §3.5/§3.6/§4.1 INT-IM-15~19；§6.1 表）──
 
 	// UpdateMemberRole 角色变更（转让/设管/取消；status 非 0 时一并覆盖；行不存在返回 ErrNotFound）
-	UpdateMemberRole(ctx context.Context, convID, userID int64, role, status int) error
+	UpdateMemberRole(ctx context.Context, convID int64, userID string, role, status int) error
 	// RemoveMember 移出（status=3；原在群才递减 member_count——S2 状态机）
-	RemoveMember(ctx context.Context, convID, userID int64) error
+	RemoveMember(ctx context.Context, convID int64, userID string) error
 	// QuitMember 退群（status=2）
-	QuitMember(ctx context.Context, convID, userID int64) error
+	QuitMember(ctx context.Context, convID int64, userID string) error
 	// MuteMember 单人禁言（until 零值=解除，≤30 天/次由 service 校验）
-	MuteMember(ctx context.Context, convID, userID int64, until time.Time) error
-	// UpdateConversationMeta 群名/群主变更（转让；name 空串/ownerID 0 表示该字段不变）
-	UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID int64) error
+	MuteMember(ctx context.Context, convID int64, userID string, until time.Time) error
+	// UpdateConversationMeta 群名/群主变更（转让；name/ownerID 空串表示该字段不变）
+	UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID string) error
 	// FindSingleConv 单聊去重：同为活跃成员的单聊复用（INT-IM-15；无匹配返回 nil）
-	FindSingleConv(ctx context.Context, userA, userB int64) (*Conversation, error)
+	FindSingleConv(ctx context.Context, userA, userB string) (*Conversation, error)
 	// FindSelfConv 自聊会话复用（2026-11-26）：活跃成员恰含自己一人的 active 单聊（无匹配返回 nil）。
 	// 不能用 FindSingleConv(uid, uid) 代替——双 EXISTS 对同 uid 恒真，会误命中该用户的任意单聊
-	FindSelfConv(ctx context.Context, userID int64) (*Conversation, error)
+	FindSelfConv(ctx context.Context, userID string) (*Conversation, error)
 	// ListMembersDetailed 成员行明细（含 role/mute_until/status/join_at，全状态；供 API-IM-05）
 	ListMembersDetailed(ctx context.Context, convID int64) ([]Member, error)
 
@@ -118,8 +118,9 @@ type Repo interface {
 	CreateApply(ctx context.Context, a Apply) (Apply, error)
 	// GetApplyByID 查申请（不存在返回 ErrNotFound）
 	GetApplyByID(ctx context.Context, id int64) (*Apply, error)
-	// UpdateApplyStatus 申请状态机流转（approve→2/reject→3/过期→4；合法迁移由 service 保证）
-	UpdateApplyStatus(ctx context.Context, id int64, status int, handledBy int64, handledAt time.Time) error
+	// UpdateApplyStatus 申请状态机流转（approve→2/reject→3/过期→4；合法迁移由 service 保证；
+	// handledBy 空串=无处理人（过期自动流转））
+	UpdateApplyStatus(ctx context.Context, id int64, status int, handledBy string, handledAt time.Time) error
 	// ListAppliesByConv 按状态列申请（status=0 表示全部）
 	ListAppliesByConv(ctx context.Context, convID int64, status int) ([]Apply, error)
 
@@ -142,22 +143,22 @@ type Repo interface {
 // 快照仅存 msg_id+conv_id——详情实时取（撤回消息可收藏，列表渲染占位语义）。
 type FavoriteStore interface {
 	// AddFavorite 收藏（已收藏幂等：created=false 并返回现值）
-	AddFavorite(ctx context.Context, userID, msgID, convID int64) (f Favorite, created bool, err error)
+	AddFavorite(ctx context.Context, userID string, msgID, convID int64) (f Favorite, created bool, err error)
 	// RemoveFavorite 取消收藏（不存在 no-op，幂等）
-	RemoveFavorite(ctx context.Context, userID, msgID int64) error
+	RemoveFavorite(ctx context.Context, userID string, msgID int64) error
 	// ListFavorites 收藏列表（created_at 倒序；msgType 空串=全部，按消息 type 过滤；
 	// cursor=上一页最后一条收藏 id，0=首页；limit≤0 或 >100 取 20）
-	ListFavorites(ctx context.Context, userID int64, msgType string, cursor int64, limit int) ([]Favorite, error)
+	ListFavorites(ctx context.Context, userID string, msgType string, cursor int64, limit int) ([]Favorite, error)
 	// CountFavorites 收藏总数（上限校验依据）
-	CountFavorites(ctx context.Context, userID int64) (int64, error)
+	CountFavorites(ctx context.Context, userID string) (int64, error)
 	// ExistsFavorite UK(user_id,msg_id) 探测（幂等前置：已收藏不占新额度）
-	ExistsFavorite(ctx context.Context, userID, msgID int64) (bool, error)
+	ExistsFavorite(ctx context.Context, userID string, msgID int64) (bool, error)
 }
 
 // Favorite 收藏行（04 篇 §5.1 message_favorite）
 type Favorite struct {
 	ID        int64
-	UserID    int64
+	UserID    string
 	MsgID     int64
 	ConvID    int64
 	CreatedAt time.Time
@@ -169,7 +170,7 @@ type Favorite struct {
 type Notification struct {
 	ID        int64
 	TenantID  int64
-	UserID    int64
+	UserID    string
 	Kind      string // mention|reply|apply|agent_done|announcement
 	ConvID    int64  // 可空（agent_done 预留场景 0）
 	MsgID     int64  // 可空（apply/announcement 关联系统消息，尽力携带）
@@ -183,7 +184,7 @@ type Notification struct {
 
 // NotificationFilter 列表过滤（分组 tab → kind；红点 unread；cursor=id 倒序翻页）
 type NotificationFilter struct {
-	UserID     int64
+	UserID     string
 	Kind       string // 空=全部
 	UnreadOnly bool
 	Cursor     int64 // 上一页最后一条 id；0=首页
@@ -204,16 +205,16 @@ type NotificationStore interface {
 	// ListNotifications 用户通知列表（id 倒序 + cursor 翻页；kind/unread 过滤）
 	ListNotifications(ctx context.Context, f NotificationFilter) ([]Notification, error)
 	// MarkNotificationsRead 已读：all=true 全部，否则按 ids（均限本人行；幂等：已读行跳过）
-	MarkNotificationsRead(ctx context.Context, userID int64, ids []int64, all bool, readAt time.Time) (int64, error)
+	MarkNotificationsRead(ctx context.Context, userID string, ids []int64, all bool, readAt time.Time) (int64, error)
 	// CountUnreadNotifications 未读计数（红点数据源）
-	CountUnreadNotifications(ctx context.Context, userID int64) (int64, error)
+	CountUnreadNotifications(ctx context.Context, userID string) (int64, error)
 }
 
 // SearchFilter 服务端态搜索过滤器（D03 API-IM-12：AND 组合；零值=不限）
 type SearchFilter struct {
-	UserID  int64  // 发起者（可见性过滤：仅在群成员的会话）
+	UserID  string // 发起者（可见性过滤：仅在群成员的会话）
 	Keyword string // 已由 service 校验（非空白、≤64 字）
-	FromUID int64
+	FromUID string // 发送人 uid（uuid 字符串；空=不限）
 	ConvID  int64
 	Type    string
 	FromTS  int64 // ms 含边界
@@ -265,14 +266,14 @@ const (
 	ApplyExpired  = 4 // 7 天未处理自动过期
 )
 
-// Apply 入群申请（04 篇 §5.1 conversation_apply）
+// Apply 入群申请（04 篇 §5.1 conversation_apply；UserID/HandledBy 用户 uuid 字符串）
 type Apply struct {
 	ID        int64
 	ConvID    int64
-	UserID    int64
+	UserID    string
 	Reason    string
 	Status    int // 1 待审 2 通过 3 拒绝 4 过期
-	HandledBy int64
+	HandledBy string
 	HandledAt time.Time
 	CreatedAt time.Time
 }
@@ -302,7 +303,7 @@ type StatsReader interface {
 
 // NotifyPref 用户通知偏好行（无行=全默认：双开+off）
 type NotifyPref struct {
-	UserID        int64
+	UserID        string
 	TenantID      int64
 	MsgNotify     bool
 	MentionNotify bool
@@ -313,7 +314,7 @@ type NotifyPref struct {
 // NotifyPrefRepo 偏好仓储
 type NotifyPrefRepo interface {
 	// GetNotifyPref（无行返回默认零值行，nil=nil 语义由 service 归一）
-	GetNotifyPref(ctx context.Context, tenantID, userID int64) (*NotifyPref, error)
+	GetNotifyPref(ctx context.Context, tenantID int64, userID string) (*NotifyPref, error)
 	// SetNotifyPref upsert（本人行）
 	SetNotifyPref(ctx context.Context, p NotifyPref) error
 }

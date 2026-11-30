@@ -5,7 +5,6 @@ package mailservice
 
 import (
 	"context"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -16,10 +15,24 @@ import (
 	errx "github.com/baobaochat/server/internal/platform/errors"
 )
 
+// 用户 id 已 UUIDv7 字符串化：测试钉固定形似 id（仅字符串比较，不落 PG）
 const (
-	alice = int64(10001)
-	bob   = int64(10002)
+	alice = "01920000-0000-7000-8000-000000000001"
+	bob   = "01920000-0000-7000-8000-000000000002"
+	carol = "01920000-0000-7000-8000-000000000003"
 )
+
+// empSuffix 测试工号后缀（alice→1 bob→2 其余→3，addr/UserEmployeeNo 共用）
+func empSuffix(uid string) string {
+	switch uid {
+	case alice:
+		return "1"
+	case bob:
+		return "2"
+	default:
+		return "3"
+	}
+}
 
 // fakeClock 可控时钟（限流滑窗推进）
 type fakeClock struct {
@@ -41,17 +54,17 @@ func (c *fakeClock) advance(d time.Duration) {
 type pushLog struct {
 	mu sync.Mutex
 	v  []struct {
-		uid int64
+		uid string
 		typ string
 	}
 }
 
-func (p *pushLog) push(uid int64, payload any) {
+func (p *pushLog) push(uid string, payload any) {
 	_ = payload
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.v = append(p.v, struct {
-		uid int64
+		uid string
 		typ string
 	}{uid, "mail.new"})
 }
@@ -61,23 +74,12 @@ func newSvc(t *testing.T) (*Service, *fakeClock, *pushLog) {
 	clk := &fakeClock{now: time.UnixMilli(1760000000000)}
 	push := &pushLog{}
 	svc := New(mailrepo.NewMemory(), Options{
-		DefaultDomain: "corp.company.internal",
-		UserEmployeeNo: func(_, uid int64) (string, error) {
-			return "E10000" + func() string {
-				switch uid {
-				case alice:
-					return "1"
-				case bob:
-					return "2"
-				default:
-					return "3"
-				}
-			}(), nil
-		},
-		HashPwd:   authservice.HashPassword,
-		VerifyPwd: authservice.VerifyPassword,
-		PushMail:  push.push,
-		Now:       clk.Now,
+		DefaultDomain:  "corp.company.internal",
+		UserEmployeeNo: func(_ int64, uid string) (string, error) { return "E10000" + empSuffix(uid), nil },
+		HashPwd:        authservice.HashPassword,
+		VerifyPwd:      authservice.VerifyPassword,
+		PushMail:       push.push,
+		Now:            clk.Now,
 	})
 	if svc == nil {
 		t.Fatal("svc 装配失败")
@@ -94,15 +96,8 @@ func codeOf(t *testing.T, err error) int {
 	return int(errx.From(err).Code)
 }
 
-func addr(u int64) string {
-	suffix := "3" // carol=10003 及其余用户
-	switch u {
-	case alice:
-		suffix = "1"
-	case bob:
-		suffix = "2"
-	}
-	return "E10000" + suffix + "@corp.company.internal"
+func addr(u string) string {
+	return "E10000" + empSuffix(u) + "@corp.company.internal"
 }
 
 // 懒开户：首次 summary 建 employee_no@默认域 + 六文件夹；幂等
@@ -256,19 +251,19 @@ func TestSendQuotaFull(t *testing.T) {
 	}
 	if _, err := repo.CreateMailbox(ctx, mailrepo.Mailbox{
 		TenantID: 1, DomainID: d.ID, Address: "tiny@corp.company.internal",
-		Type: 1, OwnerUserID: 99, QuotaBytes: 100, Status: 1,
+		Type: 1, OwnerUserID: "u99", QuotaBytes: 100, Status: 1,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// 独立 svc 绑同一 repo（懒开户命中 tiny 小配额邮箱），body 超 100B → 9027
 	s := New(repo, Options{
 		DefaultDomain:  "corp.company.internal",
-		UserEmployeeNo: func(_, _ int64) (string, error) { return "tiny", nil },
+		UserEmployeeNo: func(_ int64, _ string) (string, error) { return "tiny", nil },
 		HashPwd:        authservice.HashPassword,
 		Now:            time.Now,
 	})
 	c := codeOf(t, mustErr(t, func() error {
-		_, err := s.SendMessage(ctx, 1, 99, SendReq{
+		_, err := s.SendMessage(ctx, 1, "u99", SendReq{
 			To: []string{"tiny@corp.company.internal"}, Body: strings.Repeat("x", 200)})
 		return err
 	}))
@@ -302,7 +297,7 @@ func TestSendUndelivered(t *testing.T) {
 func TestStarAndMove(t *testing.T) {
 	svc, _, _ := newSvc(t)
 	ctx := context.Background()
-	for _, u := range []int64{alice, bob} {
+	for _, u := range []string{alice, bob} {
 		if _, err := svc.Summary(ctx, 1, u); err != nil {
 			t.Fatal(err)
 		}
@@ -344,7 +339,7 @@ func TestStarAndMove(t *testing.T) {
 func TestSearch(t *testing.T) {
 	svc, _, _ := newSvc(t)
 	ctx := context.Background()
-	for _, u := range []int64{alice, bob} {
+	for _, u := range []string{alice, bob} {
 		if _, err := svc.Summary(ctx, 1, u); err != nil {
 			t.Fatal(err)
 		}
@@ -374,7 +369,6 @@ func TestSearch(t *testing.T) {
 	}
 	// 不越权：alice 搜不到自己未参与的信（第三方 carol → bob；alice 的
 	// sent 副本含"预算"属正常——发件人视角同主题）
-	const carol = int64(10003)
 	if _, err := svc.Summary(ctx, 1, carol); err != nil {
 		t.Fatal(err)
 	}
@@ -509,21 +503,11 @@ func TestSharedMailboxACL(t *testing.T) {
 	clk := &fakeClock{now: time.UnixMilli(1760000000000)}
 	repo := mailrepo.NewMemory()
 	svc := New(repo, Options{
-		DefaultDomain: svcDomain,
-		UserEmployeeNo: func(_, uid int64) (string, error) {
-			return "E10000" + func() string {
-				switch uid {
-				case alice:
-					return "1"
-				case bob:
-					return "2"
-				}
-				return "3"
-			}(), nil
-		},
-		HashPwd: authservice.HashPassword,
-		ACLPerm: func(_ context.Context, _ /*resType*/, resID string, uid int64) int {
-			return perm[[2]string{resID, strconv.FormatInt(uid, 10)}]
+		DefaultDomain:  svcDomain,
+		UserEmployeeNo: func(_ int64, uid string) (string, error) { return "E10000" + empSuffix(uid), nil },
+		HashPwd:        authservice.HashPassword,
+		ACLPerm: func(_ context.Context, _ /*resType*/, resID string, uid string) int {
+			return perm[[2]string{resID, uid}]
 		},
 		Now: clk.Now,
 	})
@@ -549,8 +533,8 @@ func TestSharedMailboxACL(t *testing.T) {
 		t.Fatal("无授权不可见")
 	}
 	// 授权
-	perm[[2]string{shared.Address, "10001"}] = 4 // alice owner
-	perm[[2]string{shared.Address, "10002"}] = 1 // bob viewer
+	perm[[2]string{shared.Address, alice}] = 4 // alice owner
+	perm[[2]string{shared.Address, bob}] = 1   // bob viewer
 	// 可见列表（owner 标记）
 	l, _ := svc.SharedMailboxes(ctx, 1, alice)
 	if len(l) != 1 || !l[0].IsOwner {
@@ -580,7 +564,7 @@ func TestSharedMailboxACL(t *testing.T) {
 		t.Fatal("viewer 代发应拒")
 	}
 	// 无权限者读拒
-	if _, err := svc.ListSharedMessages(ctx, 1, 99999, shared.ID, "inbox", 0, 10, ""); err == nil {
+	if _, err := svc.ListSharedMessages(ctx, 1, "no-such-user", shared.ID, "inbox", 0, 10, ""); err == nil {
 		t.Fatal("无权限读应拒")
 	}
 	// 共享邮箱收信：bob 发往 service@ → 共享 inbox+未读计入视图
@@ -600,7 +584,6 @@ func TestSharedMailboxACL(t *testing.T) {
 
 // TestAutoForward D16：收件人设 auto_forward → 副本投递到转发邮箱；链路封顶一层防环
 func TestAutoForward(t *testing.T) {
-	const carol = int64(10003)
 	repo := mailrepo.NewMemory()
 	svc := New(repo, mailSvcOptions(repo))
 	ctx := context.Background()
@@ -704,21 +687,10 @@ func mustFolderID(t *testing.T, repo mailrepo.Repo, mailboxID int64, name string
 func mailSvcOptions(repo mailrepo.Repo) Options {
 	clk := &fakeClock{now: time.UnixMilli(1760000000000)}
 	return Options{
-		DefaultDomain: "corp.company.internal",
-		UserEmployeeNo: func(_, uid int64) (string, error) {
-			return "E10000" + func() string {
-				switch uid {
-				case alice:
-					return "1"
-				case bob:
-					return "2"
-				default:
-					return "3"
-				}
-			}(), nil
-		},
-		HashPwd:   authservice.HashPassword,
-		VerifyPwd: authservice.VerifyPassword,
-		Now:       clk.Now,
+		DefaultDomain:  "corp.company.internal",
+		UserEmployeeNo: func(_ int64, uid string) (string, error) { return "E10000" + empSuffix(uid), nil },
+		HashPwd:        authservice.HashPassword,
+		VerifyPwd:      authservice.VerifyPassword,
+		Now:            clk.Now,
 	}
 }

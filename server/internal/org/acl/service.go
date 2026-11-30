@@ -38,9 +38,11 @@ type Entry struct {
 	ResourceType string // kb.space | mail.shared | doc.folder | file.share | conv
 	ResourceID   string
 	GrantType    int
-	GrantTarget  int64
-	Perm         int
-	GrantedBy    int64
+	// GrantTarget 授权主体 id（2026-11-30 用户 id 切 uuid 后为语义复用列）：
+	// user=UUIDv7 串 / dept、role=十进制串 / tenant 公开=空串
+	GrantTarget string
+	Perm        int
+	GrantedBy   string
 	ExpiresAt    time.Time // 零值=永久
 	CreatedAt    time.Time
 }
@@ -62,15 +64,15 @@ type Repo interface {
 	// EffectiveForUser 用户视角的有效授权集（user 直授 + 注入的 dept/role
 	// 展开集 + tenant 公开；过期行已滤）——判定链数据源
 	EffectiveForUser(ctx context.Context, tenantID int64, resourceType, resourceID string,
-		userID int64, deptIDs, roleIDs []int64) ([]Entry, error)
+		userID string, deptIDs, roleIDs []int64) ([]Entry, error)
 }
 
 // ResolveOptions 判定链装配（dept/role 展开闭包——main 接 admin/org 查询）
 type ResolveOptions struct {
 	// DeptIDsOf 用户部门集（未注入=dept 层跳过）
-	DeptIDsOf func(tenantID, userID int64) []int64
+	DeptIDsOf func(tenantID int64, userID string) []int64
 	// RoleIDsOf 用户角色集（未注入=role 层跳过）
-	RoleIDsOf func(tenantID, userID int64) []int64
+	RoleIDsOf func(tenantID int64, userID string) []int64
 	Now       func() time.Time
 }
 
@@ -91,7 +93,7 @@ func New(r Repo, opts ResolveOptions) *Service {
 // Resolve 有效权限（03 §4.4"逐层取最大"：user > dept/role > tenant 公开；
 // 过期授权不参与；未授权=PermNone）
 func (s *Service) Resolve(ctx context.Context, tenantID int64,
-	resourceType, resourceID string, userID int64) int {
+	resourceType, resourceID string, userID string) int {
 	var deptIDs, roleIDs []int64
 	if s.opts.DeptIDsOf != nil {
 		deptIDs = s.opts.DeptIDsOf(tenantID, userID)
@@ -116,19 +118,19 @@ func (s *Service) Resolve(ctx context.Context, tenantID int64,
 
 // CanView ≥viewer
 func (s *Service) CanView(ctx context.Context, tenantID int64,
-	resourceType, resourceID string, userID int64) bool {
+	resourceType, resourceID string, userID string) bool {
 	return s.Resolve(ctx, tenantID, resourceType, resourceID, userID) >= PermViewer
 }
 
 // CanEdit ≥editor
 func (s *Service) CanEdit(ctx context.Context, tenantID int64,
-	resourceType, resourceID string, userID int64) bool {
+	resourceType, resourceID string, userID string) bool {
 	return s.Resolve(ctx, tenantID, resourceType, resourceID, userID) >= PermEditor
 }
 
 // IsOwner =owner
 func (s *Service) IsOwner(ctx context.Context, tenantID int64,
-	resourceType, resourceID string, userID int64) bool {
+	resourceType, resourceID string, userID string) bool {
 	return s.Resolve(ctx, tenantID, resourceType, resourceID, userID) == PermOwner
 }
 
@@ -144,7 +146,7 @@ func (s *Service) Grant(ctx context.Context, e Entry) (Entry, error) {
 	if e.GrantType < GrantUser || e.GrantType > GrantTenant {
 		return Entry{}, errInvalid("grant_type 越界")
 	}
-	if e.GrantType != GrantTenant && e.GrantTarget <= 0 {
+	if e.GrantType != GrantTenant && e.GrantTarget == "" {
 		return Entry{}, errInvalid("grant_target 必填")
 	}
 	if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(s.opts.Now()) {

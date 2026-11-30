@@ -242,7 +242,7 @@ func (m *PluginMemory) UpsertPluginInstall(_ context.Context, i PluginInstall) e
 }
 
 // ListPluginsByOwner 个人插件全集
-func (m *PluginMemory) ListPluginsByOwner(_ context.Context, tenantID, userID int64) ([]Plugin, error) {
+func (m *PluginMemory) ListPluginsByOwner(_ context.Context, tenantID int64, userID string) ([]Plugin, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []Plugin{}
@@ -256,7 +256,7 @@ func (m *PluginMemory) ListPluginsByOwner(_ context.Context, tenantID, userID in
 }
 
 // ListPluginInstallsByUser 用户安装集
-func (m *PluginMemory) ListPluginInstallsByUser(_ context.Context, tenantID, userID int64) ([]PluginInstall, error) {
+func (m *PluginMemory) ListPluginInstallsByUser(_ context.Context, tenantID int64, userID string) ([]PluginInstall, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []PluginInstall{}
@@ -270,7 +270,7 @@ func (m *PluginMemory) ListPluginInstallsByUser(_ context.Context, tenantID, use
 }
 
 // DeletePluginInstall 卸载（幂等）
-func (m *PluginMemory) DeletePluginInstall(_ context.Context, tenantID, pkgID, userID int64) error {
+func (m *PluginMemory) DeletePluginInstall(_ context.Context, tenantID, pkgID int64, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, ex := range m.insts {
@@ -323,7 +323,7 @@ const (
 
 const pluginCols = `id, tenant_id, plugin_id, name, COALESCE(description,''), COALESCE(category,''),
 	policy, status, COALESCE(current_version,''), COALESCE(manifest,''),
-	COALESCE(owner_user_id,0), created_by, created_at, updated_at`
+	COALESCE(owner_user_id,'00000000-0000-0000-0000-000000000000'::uuid), created_by, created_at, updated_at`
 
 func scanPlugin(row pgx.Row) (*Plugin, error) {
 	var p Plugin
@@ -397,7 +397,7 @@ func (p *PluginPostgres) ListPlugins(ctx context.Context, tenantID int64, status
 }
 
 // ListPluginsByOwner 个人插件全集（PG）
-func (p *PluginPostgres) ListPluginsByOwner(ctx context.Context, tenantID, userID int64) ([]Plugin, error) {
+func (p *PluginPostgres) ListPluginsByOwner(ctx context.Context, tenantID int64, userID string) ([]Plugin, error) {
 	rows, err := p.pool.Query(ctx, `SELECT `+pluginCols+` FROM eco_plugin
 		WHERE tenant_id=$1 AND owner_user_id=$2 ORDER BY created_at DESC`, tenantID, userID)
 	if err != nil {
@@ -598,7 +598,7 @@ func (p *PluginPostgres) UpsertPluginInstall(ctx context.Context, i PluginInstal
 }
 
 // ListPluginInstallsByUser 用户安装集
-func (p *PluginPostgres) ListPluginInstallsByUser(ctx context.Context, tenantID, userID int64) ([]PluginInstall, error) {
+func (p *PluginPostgres) ListPluginInstallsByUser(ctx context.Context, tenantID int64, userID string) ([]PluginInstall, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, tenant_id, pkg_id, user_id, version, installed_at
 		FROM eco_plugin_install WHERE tenant_id=$1 AND user_id=$2 ORDER BY installed_at DESC`, tenantID, userID)
@@ -618,7 +618,7 @@ func (p *PluginPostgres) ListPluginInstallsByUser(ctx context.Context, tenantID,
 }
 
 // DeletePluginInstall 卸载
-func (p *PluginPostgres) DeletePluginInstall(ctx context.Context, tenantID, pkgID, userID int64) error {
+func (p *PluginPostgres) DeletePluginInstall(ctx context.Context, tenantID, pkgID int64, userID string) error {
 	_, err := p.pool.Exec(ctx, `DELETE FROM eco_plugin_install WHERE tenant_id=$1 AND pkg_id=$2 AND user_id=$3`,
 		tenantID, pkgID, userID)
 	return err

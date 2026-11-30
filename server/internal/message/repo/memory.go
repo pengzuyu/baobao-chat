@@ -11,20 +11,21 @@ import (
 	"github.com/baobaochat/server/internal/message/api"
 )
 
-// Memory 内存实现：阶段一跑通全链路；并发安全（单锁足够，量级见 04 篇 §1.1 基线）
+// Memory 内存实现：阶段一跑通全链路；并发安全（单锁足够，量级见 04 篇 §1.1 基线）。
+// 用户 id 为 uuid 字符串（2026-11-30 改型）；conv/消息/seq 等自表 id 仍 int64。
 type Memory struct {
 	mu          sync.Mutex
 	convs       map[int64]*Conversation
-	members     map[int64][]*Member                // convID → members
-	msgs        map[int64][]*messageapi.Message    // convID → 按 seq 有序
-	dupIndex    map[int64]map[string]int64         // convID → clientMsgID → msgID
-	receipts    map[int64]map[int64]*Receipt       // convID → userID
-	seqs        map[int64]int64                    // convID → 已分配最大 seq（对齐 Redis INCR 语义）
-	states      map[int64]map[int64]*UserConvState // userID → convID → 态
-	settings    map[int64]*GroupSetting            // convID → 群设置（群/广播群才有）
-	applies     map[int64]*Apply                   // applyID → 申请
-	favorites   map[int64]map[int64]*Favorite      // userID → msgID → 收藏行（PIM-08）
-	notif       map[int64][]*Notification          // userID → 通知行（PIM-09，追加序=id 升序）
+	members     map[int64][]*Member                 // convID → members
+	msgs        map[int64][]*messageapi.Message     // convID → 按 seq 有序
+	dupIndex    map[int64]map[string]int64          // convID → clientMsgID → msgID
+	receipts    map[int64]map[string]*Receipt       // convID → userID
+	seqs        map[int64]int64                     // convID → 已分配最大 seq（对齐 Redis INCR 语义）
+	states      map[string]map[int64]*UserConvState // userID → convID → 态
+	settings    map[int64]*GroupSetting             // convID → 群设置（群/广播群才有）
+	applies     map[int64]*Apply                    // applyID → 申请
+	favorites   map[string]map[int64]*Favorite      // userID → msgID → 收藏行（PIM-08）
+	notif       map[string][]*Notification          // userID → 通知行（PIM-09，追加序=id 升序）
 	nextID      int64
 	favNextID   int64 // 收藏行 ID 自增（与 nextID 分段：表级分配语义对齐 PG AllocID）
 	notifNextID int64 // 通知行 ID 自增（同上：表级分配语义对齐 PG advisory lock 9108）
@@ -37,13 +38,13 @@ func NewMemory() *Memory {
 		members:   map[int64][]*Member{},
 		msgs:      map[int64][]*messageapi.Message{},
 		dupIndex:  map[int64]map[string]int64{},
-		receipts:  map[int64]map[int64]*Receipt{},
+		receipts:  map[int64]map[string]*Receipt{},
 		seqs:      map[int64]int64{},
-		states:    map[int64]map[int64]*UserConvState{},
+		states:    map[string]map[int64]*UserConvState{},
 		settings:  map[int64]*GroupSetting{},
 		applies:   map[int64]*Apply{},
-		favorites: map[int64]map[int64]*Favorite{},
-		notif:     map[int64][]*Notification{},
+		favorites: map[string]map[int64]*Favorite{},
+		notif:     map[string][]*Notification{},
 		nextID:    0, // 会话 ID 从 1 起（雪花占位）
 	}
 }
@@ -237,7 +238,7 @@ func (m *Memory) UpdateMessage(_ context.Context, u messageapi.Message) error {
 }
 
 // UserConvState 读用户会话态（无记录返回零值）
-func (m *Memory) UserConvState(_ context.Context, userID, convID int64) (UserConvState, error) {
+func (m *Memory) UserConvState(_ context.Context, userID string, convID int64) (UserConvState, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if byConv, ok := m.states[userID]; ok {
@@ -249,7 +250,7 @@ func (m *Memory) UserConvState(_ context.Context, userID, convID int64) (UserCon
 }
 
 // SetUserConvState upsert
-func (m *Memory) SetUserConvState(_ context.Context, userID, convID int64, s UserConvState) error {
+func (m *Memory) SetUserConvState(_ context.Context, userID string, convID int64, s UserConvState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	byConv, ok := m.states[userID]
@@ -263,7 +264,7 @@ func (m *Memory) SetUserConvState(_ context.Context, userID, convID int64, s Use
 }
 
 // CountPinned 用户当前置顶数（内存版：states 扫描；OQ-B06 上限校验）
-func (m *Memory) CountPinned(_ context.Context, userID int64) (int, error) {
+func (m *Memory) CountPinned(_ context.Context, userID string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := 0
@@ -294,7 +295,7 @@ func (m *Memory) ListMessagesLatest(_ context.Context, convID int64, limit int) 
 }
 
 // MemberOf 查单个成员（不存在返回 nil,nil）
-func (m *Memory) MemberOf(_ context.Context, convID, userID int64) (*Member, error) {
+func (m *Memory) MemberOf(_ context.Context, convID int64, userID string) (*Member, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.members[convID] {
@@ -307,10 +308,10 @@ func (m *Memory) MemberOf(_ context.Context, convID, userID int64) (*Member, err
 }
 
 // MembersOf 在群成员 ID 列表（扇出目标）
-func (m *Memory) MembersOf(_ context.Context, convID int64) ([]int64, error) {
+func (m *Memory) MembersOf(_ context.Context, convID int64) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	ids := []int64{}
+	ids := []string{}
 	for _, e := range m.members[convID] {
 		if e.Status == 1 {
 			ids = append(ids, e.UserID)
@@ -333,7 +334,7 @@ func (m *Memory) TouchConversation(_ context.Context, convID, seq, ts int64) err
 }
 
 // GetReceipt 回执游标（无记录返回零值）
-func (m *Memory) GetReceipt(_ context.Context, convID, userID int64) (Receipt, error) {
+func (m *Memory) GetReceipt(_ context.Context, convID int64, userID string) (Receipt, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if byUser, ok := m.receipts[convID]; ok {
@@ -356,12 +357,12 @@ func (m *Memory) ListReceipts(_ context.Context, convID int64) ([]Receipt, error
 }
 
 // SetReadSeq 更新已读游标
-func (m *Memory) SetReadSeq(_ context.Context, convID, userID, readSeq int64) error {
+func (m *Memory) SetReadSeq(_ context.Context, convID int64, userID string, readSeq int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	byUser, ok := m.receipts[convID]
 	if !ok {
-		byUser = map[int64]*Receipt{}
+		byUser = map[string]*Receipt{}
 		m.receipts[convID] = byUser
 	}
 	r, ok := byUser[userID]
@@ -374,7 +375,7 @@ func (m *Memory) SetReadSeq(_ context.Context, convID, userID, readSeq int64) er
 }
 
 // ListUserConversations 用户会话列表（内存版：全量扫描成员表；PG 版走 user_conv_state 联查）
-func (m *Memory) ListUserConversations(_ context.Context, userID int64) ([]Conversation, error) {
+func (m *Memory) ListUserConversations(_ context.Context, userID string) ([]Conversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []Conversation{}
@@ -412,7 +413,7 @@ func (m *Memory) LastMessage(_ context.Context, convID int64) (*messageapi.Messa
 // ── 群管理（D03 §3.5/§3.6/§4.1 INT-IM-15~19）──
 
 // findMemberLocked 定位成员指针（须持锁）
-func (m *Memory) findMemberLocked(convID, userID int64) *Member {
+func (m *Memory) findMemberLocked(convID int64, userID string) *Member {
 	for _, e := range m.members[convID] {
 		if e.UserID == userID {
 			return e
@@ -422,7 +423,7 @@ func (m *Memory) findMemberLocked(convID, userID int64) *Member {
 }
 
 // UpdateMemberRole 角色变更（status 非 0 时一并覆盖；行不存在返回 ErrNotFound）
-func (m *Memory) UpdateMemberRole(_ context.Context, convID, userID int64, role, status int) error {
+func (m *Memory) UpdateMemberRole(_ context.Context, convID int64, userID string, role, status int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.findMemberLocked(convID, userID)
@@ -437,7 +438,7 @@ func (m *Memory) UpdateMemberRole(_ context.Context, convID, userID int64, role,
 }
 
 // RemoveMember 移出（status=3；原在群才递减 member_count，S2 状态机）
-func (m *Memory) RemoveMember(_ context.Context, convID, userID int64) error {
+func (m *Memory) RemoveMember(_ context.Context, convID int64, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.findMemberLocked(convID, userID)
@@ -453,7 +454,7 @@ func (m *Memory) RemoveMember(_ context.Context, convID, userID int64) error {
 }
 
 // QuitMember 退群（status=2）
-func (m *Memory) QuitMember(_ context.Context, convID, userID int64) error {
+func (m *Memory) QuitMember(_ context.Context, convID int64, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.findMemberLocked(convID, userID)
@@ -469,7 +470,7 @@ func (m *Memory) QuitMember(_ context.Context, convID, userID int64) error {
 }
 
 // MuteMember 单人禁言（零值=解除）
-func (m *Memory) MuteMember(_ context.Context, convID, userID int64, until time.Time) error {
+func (m *Memory) MuteMember(_ context.Context, convID int64, userID string, until time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e := m.findMemberLocked(convID, userID); e != nil {
@@ -478,15 +479,15 @@ func (m *Memory) MuteMember(_ context.Context, convID, userID int64, until time.
 	return nil
 }
 
-// UpdateConversationMeta 群名/群主变更（空串/0 = 不变）
-func (m *Memory) UpdateConversationMeta(_ context.Context, convID int64, name string, ownerID int64) error {
+// UpdateConversationMeta 群名/群主变更（空串 = 不变）
+func (m *Memory) UpdateConversationMeta(_ context.Context, convID int64, name string, ownerID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, ok := m.convs[convID]; ok {
 		if name != "" {
 			c.Name = name
 		}
-		if ownerID != 0 {
+		if ownerID != "" {
 			c.OwnerID = ownerID
 		}
 	}
@@ -494,7 +495,7 @@ func (m *Memory) UpdateConversationMeta(_ context.Context, convID int64, name st
 }
 
 // FindSingleConv 单聊去重：同对成员且双方在群的 active 单聊（INT-IM-15）
-func (m *Memory) FindSingleConv(_ context.Context, userA, userB int64) (*Conversation, error) {
+func (m *Memory) FindSingleConv(_ context.Context, userA, userB string) (*Conversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for convID, c := range m.convs {
@@ -522,7 +523,7 @@ func (m *Memory) FindSingleConv(_ context.Context, userA, userB int64) (*Convers
 }
 
 // FindSelfConv 自聊会话复用：活跃成员恰含自己一人的 active 单聊（2026-11-26）
-func (m *Memory) FindSelfConv(_ context.Context, userID int64) (*Conversation, error) {
+func (m *Memory) FindSelfConv(_ context.Context, userID string) (*Conversation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for convID, c := range m.convs {
@@ -605,8 +606,8 @@ func (m *Memory) GetApplyByID(_ context.Context, id int64) (*Apply, error) {
 	return nil, messageapi.ErrNotFound
 }
 
-// UpdateApplyStatus 状态机流转
-func (m *Memory) UpdateApplyStatus(_ context.Context, id int64, status int, handledBy int64, handledAt time.Time) error {
+// UpdateApplyStatus 状态机流转（handledBy 空串=无处理人）
+func (m *Memory) UpdateApplyStatus(_ context.Context, id int64, status int, handledBy string, handledAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if a, ok := m.applies[id]; ok {
@@ -684,7 +685,7 @@ func (m *Memory) SearchMessages(_ context.Context, f SearchFilter) ([]messageapi
 			if f.ConvID > 0 && msg.ConvID != f.ConvID {
 				continue
 			}
-			if f.FromUID > 0 && msg.SenderID != f.FromUID {
+			if f.FromUID != "" && msg.SenderID != f.FromUID {
 				continue
 			}
 			if f.Type != "" && msg.Type != f.Type {
@@ -735,7 +736,7 @@ func (m *Memory) findMsgByIDLocked(msgID int64) *messageapi.Message {
 }
 
 // AddFavorite 收藏（幂等：已收藏返回现值 created=false）
-func (m *Memory) AddFavorite(_ context.Context, userID, msgID, convID int64) (Favorite, bool, error) {
+func (m *Memory) AddFavorite(_ context.Context, userID string, msgID, convID int64) (Favorite, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	byMsg, ok := m.favorites[userID]
@@ -753,7 +754,7 @@ func (m *Memory) AddFavorite(_ context.Context, userID, msgID, convID int64) (Fa
 }
 
 // RemoveFavorite 取消收藏（不存在 no-op）
-func (m *Memory) RemoveFavorite(_ context.Context, userID, msgID int64) error {
+func (m *Memory) RemoveFavorite(_ context.Context, userID string, msgID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if byMsg, ok := m.favorites[userID]; ok {
@@ -763,7 +764,7 @@ func (m *Memory) RemoveFavorite(_ context.Context, userID, msgID int64) error {
 }
 
 // ListFavorites 收藏列表（created_at 倒序；type 过滤实时回查消息行）
-func (m *Memory) ListFavorites(_ context.Context, userID int64, msgType string, cursor int64, limit int) ([]Favorite, error) {
+func (m *Memory) ListFavorites(_ context.Context, userID string, msgType string, cursor int64, limit int) ([]Favorite, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -803,14 +804,14 @@ paged:
 }
 
 // CountFavorites 收藏总数
-func (m *Memory) CountFavorites(_ context.Context, userID int64) (int64, error) {
+func (m *Memory) CountFavorites(_ context.Context, userID string) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return int64(len(m.favorites[userID])), nil
 }
 
 // ExistsFavorite UK(user_id,msg_id) 探测
-func (m *Memory) ExistsFavorite(_ context.Context, userID, msgID int64) (bool, error) {
+func (m *Memory) ExistsFavorite(_ context.Context, userID string, msgID int64) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, ok := m.favorites[userID][msgID]
@@ -883,7 +884,7 @@ func (m *Memory) ListNotifications(_ context.Context, f NotificationFilter) ([]N
 }
 
 // MarkNotificationsRead 已读（all/ids 二选一；仅本人行；幂等跳过已读行；返回更新行数）
-func (m *Memory) MarkNotificationsRead(_ context.Context, userID int64, ids []int64, all bool, readAt time.Time) (int64, error) {
+func (m *Memory) MarkNotificationsRead(_ context.Context, userID string, ids []int64, all bool, readAt time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	idset := map[int64]struct{}{}
@@ -907,7 +908,7 @@ func (m *Memory) MarkNotificationsRead(_ context.Context, userID int64, ids []in
 }
 
 // CountUnreadNotifications 未读计数（红点数据源；99+ 封顶在端内）
-func (m *Memory) CountUnreadNotifications(_ context.Context, userID int64) (int64, error) {
+func (m *Memory) CountUnreadNotifications(_ context.Context, userID string) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var n int64

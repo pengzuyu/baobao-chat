@@ -44,11 +44,12 @@ type Candidate struct {
 	Priority int    // 小者先
 }
 
-// providerEntry 表驱动供应商登记项（p: 引用解析的元数据面）
+// providerEntry 表驱动供应商登记项（p: 引用解析的元数据面；
+// owner=ai_provider.owner_user_id uuid 串直通，nil=公司级——DB 侧 UK COALESCE 到 ids.Nil 同语义）
 type providerEntry struct {
 	prov   Provider
-	owner  *int64 // nil=公司级（全员可用其下模型）；非 nil=个人 BYOK（仅 owner）
-	tenant *int64 // nil=平台级（任意租户）；否则须与调用方租户一致
+	owner  *string // nil=公司级（全员可用其下模型）；非 nil=个人 BYOK（仅 owner）
+	tenant *int64  // nil=平台级（任意租户）；否则须与调用方租户一致
 	models []ModelDef
 }
 
@@ -123,7 +124,7 @@ func (r *Router) EntryOf(id int64) *providerEntry {
 //	bbc-default（及兼容别名 bbc-fast/bbc-strong）→ 默认档路由（表驱动 active 路由，无则 env/mock 兜底装配）
 //	p:<id>:<model>                            → 直达引用：存在且启用（8053）→ 公司级或本人（8054）→ 清单内（8055）
 //	其余                                      → 8052（bbc- 其它别名，含 embed/rerank——非对话入口）/ 9001（具体模型名绕过路由）
-func (r *Router) ResolveFor(tenant, uid int64, model string) ([]Candidate, error) {
+func (r *Router) ResolveFor(tenant int64, uid string, model string) ([]Candidate, error) {
 	if model == "" {
 		return nil, errx.New(errx.CodeBadRequest, "model 必填")
 	}
@@ -260,10 +261,11 @@ func (q *Quota) UsedOf(subject string) int64 {
 
 // ---- 计量开票（§6.7：请求开票 → 内存聚合 → 小时表 upsert；正文不落库 §7.3）----
 
-// MeterDim 计量维度（UK 对齐 ai_usage_hourly）
+// MeterDim 计量维度（UK 对齐 ai_usage_hourly；User=用户 uid uuid 串——
+// 非用户主体（svc:/dev 令牌）落 ids.Nil 哨兵，与 0008 列改型对齐）
 type MeterDim struct {
 	Tenant   int64
-	User     int64
+	User     string
 	Svc      string // svc:kb；用户调用空
 	Session  string // X-BBC-Agent-Session
 	Scene    string // chat/embed/rerank/expert

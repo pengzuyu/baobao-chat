@@ -532,6 +532,18 @@ configs:
             proxy_set_header X-Forwarded-Proto $$scheme;
           }
 
+          # OIDC Provider（生态应用统一登录；/oauth2/* 子树——授权、等待页/账密登录、令牌、
+          # 公钥、发现文档、userinfo、登出）。与 /api/ 同一后端；漏掉这条会落进下面的
+          # location /（转官网），登录整条链路不可用
+          location /oauth2/ {
+            proxy_pass http://bbc_app;
+            proxy_set_header Host $$host;
+            proxy_set_header X-Real-IP $$remote_addr;
+            proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $$scheme;
+            proxy_read_timeout 60s;
+          }
+
           # 客户端更新清单（D39 动态）+ 制品对象存储直出 + 静态兜底
           location = /update/latest.json {
             proxy_pass http://bbc_app;
@@ -694,6 +706,16 @@ configs:
             proxy_set_header Host $$host;
             proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto https;
+          }
+
+          # OIDC Provider（与 80 块同款；OIDC 是浏览器重定向流程，https 入口必须可达）
+          location /oauth2/ {
+            proxy_pass http://bbc_app;
+            proxy_set_header Host $$host;
+            proxy_set_header X-Real-IP $$remote_addr;
+            proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_read_timeout 60s;
           }
 
           # 官网（静态，D21）

@@ -16,7 +16,7 @@ const (
 // RefreshToken 刷新令牌记录（只存哈希；rotated_from 构成轮换链）
 type RefreshToken struct {
 	ID          int64
-	UserID      int64
+	UserID      string // UUIDv7（2026-11-30 用户 id 切 uuid）
 	DeviceID    int64
 	TokenHash   string // sha256hex
 	ExpiresAt   time.Time
@@ -28,7 +28,7 @@ type RefreshToken struct {
 // Device 在线设备（03 篇 §8 device；UK(user_id, did)）
 type Device struct {
 	ID           int64
-	UserID       int64
+	UserID       string // UUIDv7（2026-11-30 用户 id 切 uuid）
 	DID          string
 	DeviceName   string
 	OS           string
@@ -41,13 +41,13 @@ type RefreshTokenRepo interface {
 	FindByTokenHash(ctx context.Context, hash string) (*RefreshToken, error)
 	UpdateStatus(ctx context.Context, id int64, status int) error
 	// RevokeForUser 吊销：all=true 全设备；否则仅指定 deviceID
-	RevokeForUser(ctx context.Context, userID, deviceID int64, all bool) error
+	RevokeForUser(ctx context.Context, userID string, deviceID int64, all bool) error
 }
 
 // DeviceRepo 设备仓储
 type DeviceRepo interface {
 	Upsert(ctx context.Context, d Device) (Device, error)
-	FindByDID(ctx context.Context, userID int64, did string) (*Device, error)
+	FindByDID(ctx context.Context, userID string, did string) (*Device, error)
 }
 
 // LoginAttemptStore 防爆破计数（阶段一内存；生产 Redis TTL，03 篇 §2.3）

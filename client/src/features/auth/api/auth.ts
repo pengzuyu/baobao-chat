@@ -40,7 +40,7 @@ export async function apiLogin(account: string, password: string, did: string): 
       accessToken: 'mock-access-token',
       refreshToken: 'mock-refresh-token',
       expiresAt: Date.now() + 2 * 60 * 60 * 1000,
-      user: { uid: 'u-1001', name: '宝宝', perms: ['im:*', 'doc:read', 'kb:read'] },
+      user: { uid: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', name: '宝宝', perms: ['im:*', 'doc:read', 'kb:read'] },
     };
   }
   const data = await http.post<{ access_token: string; refresh_token?: string; expires_at: number; user: AuthUser }>(
@@ -73,7 +73,7 @@ export async function apiRefresh(refreshToken: string, did: string): Promise<Log
       accessToken: 'mock-access-token-2',
       refreshToken,
       expiresAt: Date.now() + 2 * 60 * 60 * 1000,
-      user: { uid: 'u-1001', name: '宝宝', perms: ['im:*', 'doc:read', 'kb:read'] },
+      user: { uid: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', name: '宝宝', perms: ['im:*', 'doc:read', 'kb:read'] },
     };
   }
   const data = await http.post<{ access_token: string; refresh_token?: string; expires_at: number; user: AuthUser }>('/auth/refresh', {

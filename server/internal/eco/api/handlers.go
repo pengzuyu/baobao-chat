@@ -44,7 +44,7 @@ func RegisterPublicRoutes(mux *http.ServeMux, svc *ecoservice.Service) {
 		if scope == "" || scope == "mine" {
 			scope = "all"
 		}
-		list, err := svc.List(r.Context(), tenantOf(r), 0, scope)
+		list, err := svc.List(r.Context(), tenantOf(r), "", scope)
 		respond(w, r, list, err)
 	})
 	mux.HandleFunc("GET /api/v1/eco/experts/{id}/download", func(w http.ResponseWriter, r *http.Request) {
@@ -151,9 +151,9 @@ func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
 	httpx.OK(w, r, data)
 }
 
-func actorOf(r *http.Request) int64 {
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
-	return uid
+func actorOf(r *http.Request) string {
+	// sub=用户 id 本体（UUIDv7 string；0008 后不再数字化）
+	return httpx.Claims(r.Context()).Subject
 }
 
 func tenantOf(r *http.Request) int64 { return 1 }

@@ -23,14 +23,14 @@ type Options struct {
 	// NotifyPrefs 用户通知偏好仓储（0030/D12；nil=设置页读写 9004）
 	NotifyPrefs messagerepo.NotifyPrefRepo
 
-	MaxTextRunes   int                   // text 上限（默认 5000，04 篇 §1.2）
-	MaxDraftRunes  int                   // 草稿上限（默认 2000，3020）
-	SensitiveWords []string              // 敏感词（阶段二：租户词库缓存 + 变更热更，04 篇 §7.3）
-	EditWindow     time.Duration         // 编辑窗口（默认 5min，D03 INT-IM-02）
-	RecallWindow   time.Duration         // 撤回窗口（默认 24h，D03 INT-IM-03）
-	MaxMentions    int                   // 单条 @ 上限（默认 50）
-	Now            func() time.Time      // 时钟注入（测试用）
-	NameOf         func(id int64) string // 发送人名称解析（main 注入 org 域；缺省回落 uid 字符串）
+	MaxTextRunes   int                    // text 上限（默认 5000，04 篇 §1.2）
+	MaxDraftRunes  int                    // 草稿上限（默认 2000，3020）
+	SensitiveWords []string               // 敏感词（阶段二：租户词库缓存 + 变更热更，04 篇 §7.3）
+	EditWindow     time.Duration          // 编辑窗口（默认 5min，D03 INT-IM-02）
+	RecallWindow   time.Duration          // 撤回窗口（默认 24h，D03 INT-IM-03）
+	MaxMentions    int                    // 单条 @ 上限（默认 50）
+	Now            func() time.Time       // 时钟注入（测试用）
+	NameOf         func(id string) string // 发送人名称解析（main 注入 org 域；缺省回落 uid 字符串）
 
 	// SensitiveWordSource 敏感词动态源（D10 管理域词库热更）：非 nil 时优先于
 	// SensitiveWords 静态切片——admin 策略页增删词即时生效（3005 拦截），无需重启；
@@ -57,14 +57,14 @@ type Options struct {
 	// msg.send type=file/image 时校验 body.file_id：存在(4005)/未删(4013)/
 	// sender 为 owner 或 source=message(2003)。main 注入 file 域闭包（D02 §4 跨域不引包）；
 	// nil=未装配文件域时跳过校验（text-only 部署可裁剪）
-	FileCheck func(ctx context.Context, senderID int64, fileID int64) error
+	FileCheck func(ctx context.Context, senderID string, fileID int64) error
 	// 发送成功后回填 file.source='message'+conv_id+msg_seq 锚点（尽力而为：失败不影响消息）
 	FileMarkSent func(ctx context.Context, fileID int64, convID int64, msgSeq int64) error
 
 	// ── 表情包消息（0022 sticker）──
 	// msg.send type=sticker 时校验 body.sticker_id 可见性（个人集 owner=sender /
 	// 公共集启用）并核对 file_id 一致；main 注入 sticker 域闭包；nil=跳过（未装配）
-	StickerCheck func(ctx context.Context, senderID, stickerID, fileID int64) error
+	StickerCheck func(ctx context.Context, senderID string, stickerID, fileID int64) error
 }
 
 func (o *Options) fillDefaults() {
@@ -228,13 +228,13 @@ func (s *Service) convLock(convID int64) *sync.Mutex {
 }
 
 // nameOf uid → 展示名（NameOf 未注入时回落字符串 uid）
-func (s *Service) nameOf(id int64) string {
+func (s *Service) nameOf(id string) string {
 	if s.opts.NameOf != nil {
 		if n := s.opts.NameOf(id); n != "" {
 			return n
 		}
 	}
-	return strconv.FormatInt(id, 10)
+	return id
 }
 
 // parseConvID 客户端 conv_id 为字符串（id 泛型 string），入口统一解析
@@ -247,7 +247,7 @@ func parseConvID(s messageapi.ConvID) (int64, error) {
 }
 
 // Send 发送消息（幂等：client_msg_id 命中直接返回原结果，14 篇 §5.3）
-func (s *Service) Send(ctx context.Context, senderID int64, p messageapi.SendPayload) (*messageapi.SendResult, error) {
+func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPayload) (*messageapi.SendResult, error) {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return nil, err
@@ -382,7 +382,7 @@ func (s *Service) Send(ctx context.Context, senderID int64, p messageapi.SendPay
 			digest = "原消息已撤回"
 		}
 		extRaw = mustJSON(messageapi.MsgExt{ReplyDigest: &messageapi.ReplyDigest{
-			SenderID: strconv.FormatInt(orig.SenderID, 10), SenderName: s.nameOf(orig.SenderID),
+			SenderID: orig.SenderID, SenderName: s.nameOf(orig.SenderID),
 			Type: orig.Type, Digest: digest, Seq: orig.Seq,
 		}})
 	}
@@ -435,7 +435,7 @@ func (s *Service) Send(ctx context.Context, senderID int64, p messageapi.SendPay
 }
 
 // MarkRead 已读上报。不变量：read_seq 只进不退，取 max（04 篇 §4.2）。
-func (s *Service) MarkRead(ctx context.Context, userID int64, p messageapi.ReadPayload) (*messageapi.ReadResult, error) {
+func (s *Service) MarkRead(ctx context.Context, userID string, p messageapi.ReadPayload) (*messageapi.ReadResult, error) {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return nil, err
@@ -447,7 +447,7 @@ func (s *Service) MarkRead(ctx context.Context, userID int64, p messageapi.ReadP
 	cur, _ := s.repo.GetReceipt(ctx, convID, userID)
 	// 回退上报：no-op，返回当前生效值
 	if p.ReadSeq <= cur.ReadSeq {
-		return &messageapi.ReadResult{ConvID: string(p.ConvID), UserID: strconv.FormatInt(userID, 10), ReadSeq: cur.ReadSeq}, nil
+		return &messageapi.ReadResult{ConvID: string(p.ConvID), UserID: userID, ReadSeq: cur.ReadSeq}, nil
 	}
 	// 游标越过 latest_seq → 非法（3018）
 	if p.ReadSeq > conv.LatestSeq {
@@ -458,7 +458,7 @@ func (s *Service) MarkRead(ctx context.Context, userID int64, p messageapi.ReadP
 	}
 	// 事件 → gateway 推 msg.receipt 给其他成员（04 篇 §4.2：单聊默认开、群聊租户策略）
 	members, _ := s.repo.MembersOf(ctx, convID)
-	others := make([]int64, 0, len(members))
+	others := make([]string, 0, len(members))
 	for _, m := range members {
 		if m != userID {
 			others = append(others, m)
@@ -467,7 +467,7 @@ func (s *Service) MarkRead(ctx context.Context, userID int64, p messageapi.ReadP
 	_ = s.bus.Publish(ctx, eventbus.TopicMsgReadUpdated, messageapi.MsgReadEvent{
 		ConvID: convID, UserID: userID, ReadSeq: p.ReadSeq, OtherMemberIDs: others,
 	})
-	return &messageapi.ReadResult{ConvID: string(p.ConvID), UserID: strconv.FormatInt(userID, 10), ReadSeq: p.ReadSeq}, nil
+	return &messageapi.ReadResult{ConvID: string(p.ConvID), UserID: userID, ReadSeq: p.ReadSeq}, nil
 }
 
 // ListMessages 历史翻页/补洞（补 SenderName 供渲染）
@@ -505,7 +505,7 @@ func (s *Service) ListMessagesLatest(ctx context.Context, convID int64, limit in
 }
 
 // ListUserConversations 会话列表（API-IM-02）：我的会话 + 我的态（未读=latest-read，只进不退保证非负）
-func (s *Service) ListUserConversations(ctx context.Context, userID int64) ([]messageapi.ConversationDTO, error) {
+func (s *Service) ListUserConversations(ctx context.Context, userID string) ([]messageapi.ConversationDTO, error) {
 	convs, err := s.repo.ListUserConversations(ctx, userID)
 	if err != nil {
 		return nil, errx.From(err)
@@ -521,7 +521,7 @@ func (s *Service) ListUserConversations(ctx context.Context, userID int64) ([]me
 		name, peerUID := s.singlePeer(ctx, &c, userID)
 		dto := messageapi.ConversationDTO{
 			ID: strconv.FormatInt(c.ID, 10), Type: c.Type, Name: name, PeerUID: peerUID,
-			OwnerID:   strconv.FormatInt(c.OwnerID, 10),
+			OwnerID:   c.OwnerID,
 			LatestSeq: c.LatestSeq, LastMsgTS: c.LastMsgTS, MemberCount: c.MemberCount,
 			Status: c.Status,
 			My: messageapi.UserConvStateDTO{

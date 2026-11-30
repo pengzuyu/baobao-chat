@@ -8,17 +8,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // Memory 内存知识库仓（spaces/nodes/docs/chunks 四表 + 空内索引）
 type Memory struct {
-	mu      sync.RWMutex
-	nextID  int64
-	spaces  map[int64]Space
-	nodes   map[int64]Node
-	docs    map[int64]Doc
-	chunks  map[int64]Chunk
-	bySpace map[int64][]int64 // space_id → doc ids（列表序维护省事：遍历时再过滤）
+	mu       sync.RWMutex
+	nextID   int64
+	spaces   map[int64]Space
+	nodes    map[int64]Node
+	docs     map[int64]Doc
+	chunks   map[int64]Chunk
+	bySpace  map[int64][]int64   // space_id → doc ids（列表序维护省事：遍历时再过滤）
 	docViews map[docViewKey]bool // 日去重浏览流水（kb_doc_view 内存同构，D24）
 	settings map[int64]*Settings // kb_settings 内存同构（D24 epoch）
 }
@@ -43,7 +45,7 @@ func (m *Memory) alloc() int64 {
 // ── 空间 ──
 
 // EnsurePersonalSpace 惰性创建（幂等）
-func (m *Memory) EnsurePersonalSpace(_ context.Context, tenantID, userID, quotaBytes int64) (Space, error) {
+func (m *Memory) EnsurePersonalSpace(_ context.Context, tenantID int64, userID string, quotaBytes int64) (Space, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.personalLocked(tenantID, userID); s != nil {
@@ -89,7 +91,7 @@ func (m *Memory) EnsureCompanySpace(_ context.Context, tenantID, quotaBytes int6
 	now := time.Now()
 	s := Space{
 		ID: m.alloc(), TenantID: tenantID, SpaceType: SpaceCompany,
-		Name: "公司知识库", OwnerID: 0,
+		Name: "公司知识库", OwnerID: ids.Nil,
 		QuotaBytes: quotaBytes, UsedBytes: 0, Status: "active", CreatedAt: now,
 	}
 	m.spaces[s.ID] = s
@@ -107,7 +109,7 @@ func (m *Memory) companyLocked(tenantID int64) *Space {
 }
 
 // GetPersonal 同租户同用户 personal 空间
-func (m *Memory) GetPersonal(_ context.Context, tenantID, userID int64) (*Space, error) {
+func (m *Memory) GetPersonal(_ context.Context, tenantID int64, userID string) (*Space, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if s := m.personalLocked(tenantID, userID); s != nil {
@@ -117,7 +119,7 @@ func (m *Memory) GetPersonal(_ context.Context, tenantID, userID int64) (*Space,
 	return nil, nil
 }
 
-func (m *Memory) personalLocked(tenantID, userID int64) *Space {
+func (m *Memory) personalLocked(tenantID int64, userID string) *Space {
 	for _, s := range m.spaces {
 		if s.TenantID == tenantID && s.SpaceType == SpacePersonal && s.OwnerID == userID {
 			sc := s
@@ -548,11 +550,12 @@ func (m *Memory) SetDocSource(_ context.Context, _, docID int64, sourceType, sou
 
 // docViewKey 日去重浏览键（kb_doc_view 三元组主键同构）
 type docViewKey struct {
-	docID, userID int64
-	day           string // YYYY-MM-DD
+	docID  int64
+	userID string
+	day    string // YYYY-MM-DD
 }
 
-func (m *Memory) RecordView(_ context.Context, tenantID, docID, userID int64, day time.Time) (int64, error) {
+func (m *Memory) RecordView(_ context.Context, tenantID, docID int64, userID string, day time.Time) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d, ok := m.docs[docID]
@@ -654,7 +657,7 @@ func (m *Memory) nodeNameLocked(nodeID int64) string {
 func (m *Memory) ListAuthorRanks(_ context.Context, tenantID int64, limit int) ([]AuthorRank, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	agg := map[int64]*AuthorRank{}
+	agg := map[string]*AuthorRank{}
 	for _, d := range m.companyDocsLocked(tenantID) {
 		a, ok := agg[d.CreatedBy]
 		if !ok {
@@ -680,7 +683,7 @@ func (m *Memory) ListAuthorRanks(_ context.Context, tenantID int64, limit int) (
 	return out, nil
 }
 
-func (m *Memory) ListDocsByUser(_ context.Context, tenantID, userID int64, before time.Time, limit int) ([]Doc, error) {
+func (m *Memory) ListDocsByUser(_ context.Context, tenantID int64, userID string, before time.Time, limit int) ([]Doc, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]Doc, 0, 16)
@@ -700,7 +703,7 @@ func (m *Memory) ListDocsByUser(_ context.Context, tenantID, userID int64, befor
 	return out, nil
 }
 
-func (m *Memory) UserStats(_ context.Context, tenantID, userID int64, monthStart, weekStart time.Time) (UserKBStats, error) {
+func (m *Memory) UserStats(_ context.Context, tenantID int64, userID string, monthStart, weekStart time.Time) (UserKBStats, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	var st UserKBStats
@@ -736,7 +739,7 @@ func (m *Memory) UserStats(_ context.Context, tenantID, userID int64, monthStart
 	}
 	if hasCompany {
 		above := 0
-		agg := map[int64]int64{}
+		agg := map[string]int64{}
 		for _, d := range m.companyDocsLocked(tenantID) {
 			agg[d.CreatedBy] += d.ViewCount
 		}

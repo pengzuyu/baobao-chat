@@ -35,7 +35,7 @@ func (s *Service) validateText(text string) error {
 }
 
 // Edit 编辑本人 text 消息（D03 INT-IM-02/API-IM-08）：≤5min、仅 text、留痕 edit_version。
-func (s *Service) Edit(ctx context.Context, userID, msgID int64, text string) (*messageapi.EditResult, error) {
+func (s *Service) Edit(ctx context.Context, userID string, msgID int64, text string) (*messageapi.EditResult, error) {
 	msg, err := s.repo.GetMessageByID(ctx, msgID)
 	if err != nil {
 		return nil, errx.New(errx.CodeIMMessageNotFound, "消息不存在")
@@ -83,7 +83,7 @@ func (s *Service) Edit(ctx context.Context, userID, msgID int64, text string) (*
 
 // Recall 撤回（D03 INT-IM-03/API-IM-07）：本人 ≤24h；撤他人需 im:message:recall_any（
 // 权限点未接入，登记阶段二）；幂等：已撤回直接返回现态并补发占位扇出。
-func (s *Service) Recall(ctx context.Context, userID, msgID int64, reason string) (*messageapi.RecallResult, error) {
+func (s *Service) Recall(ctx context.Context, userID string, msgID int64, reason string) (*messageapi.RecallResult, error) {
 	msg, err := s.repo.GetMessageByID(ctx, msgID)
 	if err != nil {
 		return nil, errx.New(errx.CodeIMMessageNotFound, "消息不存在")
@@ -112,7 +112,7 @@ func (s *Service) Recall(ctx context.Context, userID, msgID int64, reason string
 }
 
 // ReactionSet 表情回应增删（D03 INT-IM-23）：同人同 emoji 幂等；全量快照推送。
-func (s *Service) ReactionSet(ctx context.Context, userID int64, p messageapi.ReactionSetPayload) (*messageapi.ReactionResult, error) {
+func (s *Service) ReactionSet(ctx context.Context, userID string, p messageapi.ReactionSetPayload) (*messageapi.ReactionResult, error) {
 	if p.Action != "add" && p.Action != "remove" {
 		return nil, errx.New(errx.CodeBadRequest, "action 应为 add/remove")
 	}
@@ -143,7 +143,7 @@ func (s *Service) ReactionSet(ctx context.Context, userID int64, p messageapi.Re
 	if ext.Reactions == nil {
 		ext.Reactions = map[string][]string{}
 	}
-	uid := fmt.Sprintf("%d", userID)
+	uid := userID
 	uids := ext.Reactions[p.Emoji]
 	if p.Action == "add" {
 		if !containsStr(uids, uid) {
@@ -175,7 +175,7 @@ func (s *Service) ReactionSet(ctx context.Context, userID int64, p messageapi.Re
 }
 
 // Typing 正在输入（D03 INT-IM-11）：瞬时事件——不落库、错误不重试；TTL 5s 由客户端承担。
-func (s *Service) Typing(ctx context.Context, userID int64, p messageapi.TypingPayload) error {
+func (s *Service) Typing(ctx context.Context, userID string, p messageapi.TypingPayload) error {
 	convID, err := parseConvID(p.ConvID)
 	if err != nil {
 		return err
@@ -184,7 +184,7 @@ func (s *Service) Typing(ctx context.Context, userID int64, p messageapi.TypingP
 		return err
 	}
 	members, _ := s.repo.MembersOf(ctx, convID)
-	others := make([]int64, 0, len(members))
+	others := make([]string, 0, len(members))
 	for _, m := range members {
 		if m != userID {
 			others = append(others, m)
@@ -200,7 +200,7 @@ func (s *Service) Typing(ctx context.Context, userID int64, p messageapi.TypingP
 const maxPinnedConvs = 30
 
 // UpdateConvState 置顶/免打扰/草稿（D03 API-IM-13）：按字段覆盖，多端经 conv.updated(kind=state) 同步。
-func (s *Service) UpdateConvState(ctx context.Context, userID, convID int64, patch messageapi.ConvStatePatch) (*messageapi.ConvStateResult, error) {
+func (s *Service) UpdateConvState(ctx context.Context, userID string, convID int64, patch messageapi.ConvStatePatch) (*messageapi.ConvStateResult, error) {
 	if _, err := s.repo.GetConversation(ctx, convID); err != nil {
 		return nil, errx.New(errx.CodeIMConvNotFound, "会话不存在")
 	}
@@ -246,7 +246,7 @@ func (s *Service) UpdateConvState(ctx context.Context, userID, convID int64, pat
 }
 
 // Forward 转发（D03 API-IM-09）：逐条保真转发 / 合并 ≤30；失败逐条回报不上抛。
-func (s *Service) Forward(ctx context.Context, userID int64, p messageapi.ForwardPayload) (*messageapi.ForwardResult, error) {
+func (s *Service) Forward(ctx context.Context, userID string, p messageapi.ForwardPayload) (*messageapi.ForwardResult, error) {
 	targetConv, err := parseConvID(p.TargetConvID)
 	if err != nil {
 		return nil, err
@@ -291,7 +291,7 @@ func (s *Service) Forward(ctx context.Context, userID int64, p messageapi.Forwar
 				continue
 			}
 			items = append(items, map[string]any{
-				"sender_id":   fmt.Sprintf("%d", src.SenderID),
+				"sender_id":   src.SenderID,
 				"sender_name": s.nameOf(src.SenderID),
 				"type":        src.Type,
 				"digest":      digestOf(*src),
@@ -329,7 +329,7 @@ func (s *Service) Forward(ctx context.Context, userID int64, p messageapi.Forwar
 }
 
 // sendForwardCopy 以生成 cmid 走标准 Send 管线（复用禁言/敏感词/广播群校验）
-func (s *Service) sendForwardCopy(ctx context.Context, userID, targetConv int64, src *messageapi.Message) (*messageapi.SendResult, error) {
+func (s *Service) sendForwardCopy(ctx context.Context, userID string, targetConv int64, src *messageapi.Message) (*messageapi.SendResult, error) {
 	cmid := fmt.Sprintf("fwd-%d-%d", src.ID, s.opts.Now().UnixNano())
 	return s.Send(ctx, userID, messageapi.SendPayload{
 		ConvID:      messageapi.ConvID(fmt.Sprintf("%d", targetConv)),
@@ -338,7 +338,7 @@ func (s *Service) sendForwardCopy(ctx context.Context, userID, targetConv int64,
 }
 
 // visibleMessage 拉取并校验来源可见性（成员身份 + 未撤回——撤回消息正文不可再分发）
-func (s *Service) visibleMessage(ctx context.Context, userID int64, idStr string) (*messageapi.Message, error) {
+func (s *Service) visibleMessage(ctx context.Context, userID string, idStr string) (*messageapi.Message, error) {
 	id, err := parseMsgID(idStr)
 	if err != nil {
 		return nil, err
@@ -366,7 +366,7 @@ func parseMsgID(s string) (int64, error) {
 }
 
 // mustActiveMember 会话存活 + 本人是在群成员（3002/3001/3019）
-func (s *Service) mustActiveMember(ctx context.Context, convID, userID int64) error {
+func (s *Service) mustActiveMember(ctx context.Context, convID int64, userID string) error {
 	conv, err := s.repo.GetConversation(ctx, convID)
 	if err != nil {
 		return errx.New(errx.CodeIMConvNotFound, "会话不存在")

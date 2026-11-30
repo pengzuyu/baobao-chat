@@ -101,7 +101,7 @@ func (m *Memory) MarkRecalledByMsg(_ context.Context, convID int64, msgSeq int64
 }
 
 // ListByUser 我的文件（未软删，created_at 倒序）
-func (m *Memory) ListByUser(ctx context.Context, tenantID, userID int64) ([]File, error) {
+func (m *Memory) ListByUser(ctx context.Context, tenantID int64, userID string) ([]File, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]File, 0, 8)
@@ -228,7 +228,7 @@ func (s *transferStore) UpdateProgress(_ context.Context, id int64, state string
 	return nil
 }
 
-func (s *transferStore) ListByUser(_ context.Context, tenantID, userID int64, direction int, limit int) ([]TransferRecord, error) {
+func (s *transferStore) ListByUser(_ context.Context, tenantID int64, userID string, direction int, limit int) ([]TransferRecord, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []TransferRecord{}

@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
@@ -46,8 +47,8 @@ func signJWT(t *testing.T, key *ecdsa.PrivateKey, claims map[string]any) string 
 type dirFixture struct {
 	st       *Storage
 	orgRepo  orgrepo.Repo
-	aliceUID int64
-	deptID   int64 // 平台组（研发中心子部门）
+	aliceUID string // 用户 uid（uuid 串，2026-11-30 改型）
+	deptID   int64  // 平台组（研发中心子部门）
 }
 
 func newDirFixture(t *testing.T) *dirFixture {
@@ -91,14 +92,14 @@ func newDirFixture(t *testing.T) *dirFixture {
 func TestFillUserinfoOrgClaims(t *testing.T) {
 	f := newDirFixture(t)
 	ui := &oidc.UserInfo{}
-	if err := f.st.fillUserinfo(context.Background(), ui, i64toa(f.aliceUID), []string{"openid", ScopeOrg}); err != nil {
+	if err := f.st.fillUserinfo(context.Background(), ui, f.aliceUID, []string{"openid", ScopeOrg}); err != nil {
 		t.Fatal(err)
 	}
 	if ui.Claims["employee_no"] != "10001" {
 		t.Fatalf("employee_no = %v", ui.Claims["employee_no"])
 	}
-	if ui.Claims["department_id"] != i64toa(f.deptID) {
-		t.Fatalf("department_id = %v（期望 %s）", ui.Claims["department_id"], i64toa(f.deptID))
+	if ui.Claims["department_id"] != strconv.FormatInt(f.deptID, 10) {
+		t.Fatalf("department_id = %v（期望 %s）", ui.Claims["department_id"], strconv.FormatInt(f.deptID, 10))
 	}
 	if ui.Claims["department_name"] != "平台组" {
 		t.Fatalf("department_name = %v", ui.Claims["department_name"])
@@ -112,7 +113,7 @@ func TestFillUserinfoOrgClaims(t *testing.T) {
 func TestFillUserinfoWithoutOrgScope(t *testing.T) {
 	f := newDirFixture(t)
 	ui := &oidc.UserInfo{}
-	if err := f.st.fillUserinfo(context.Background(), ui, i64toa(f.aliceUID), []string{"openid", "profile"}); err != nil {
+	if err := f.st.fillUserinfo(context.Background(), ui, f.aliceUID, []string{"openid", "profile"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range []string{"employee_no", "department_id", "department_name", "department_path"} {
@@ -133,7 +134,7 @@ func TestFillUserinfoNoDept(t *testing.T) {
 		t.Fatal(err)
 	}
 	ui := &oidc.UserInfo{}
-	if err := f.st.fillUserinfo(context.Background(), ui, i64toa(u.ID), []string{ScopeOrg}); err != nil {
+	if err := f.st.fillUserinfo(context.Background(), ui, u.ID, []string{ScopeOrg}); err != nil {
 		t.Fatal(err)
 	}
 	if ui.Claims["employee_no"] != "10002" {

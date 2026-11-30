@@ -32,7 +32,7 @@ func (s *Service) GetUserByLogin(ctx context.Context, tenantID int64, username s
 }
 
 // GetUser 按 ID 查用户
-func (s *Service) GetUser(ctx context.Context, id int64) (*orgapi.User, error) {
+func (s *Service) GetUser(ctx context.Context, id string) (*orgapi.User, error) {
 	return s.repo.GetUser(ctx, id)
 }
 
@@ -49,13 +49,13 @@ func (s *Service) CountUsers(ctx context.Context, tenantID int64) (int64, error)
 }
 
 // SetUserStatus 启用/禁用
-func (s *Service) SetUserStatus(ctx context.Context, id int64, status int) error {
+func (s *Service) SetUserStatus(ctx context.Context, id string, status int) error {
 	return s.repo.SetUserStatus(ctx, id, status)
 }
 
 // SetSignature 个人签名自助更新（2026-11-17 个人签名模块）：
 // trim 后 ≤100 字（rune 口径），空串=清空；返回归一化后的签名值
-func (s *Service) SetSignature(ctx context.Context, uid int64, signature string) (string, error) {
+func (s *Service) SetSignature(ctx context.Context, uid string, signature string) (string, error) {
 	signature = strings.TrimSpace(signature)
 	if len([]rune(signature)) > 100 {
 		return "", errx.New(errx.CodeBadRequest, "签名最长 100 字")
@@ -67,14 +67,14 @@ func (s *Service) SetSignature(ctx context.Context, uid int64, signature string)
 }
 
 // SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成，透传仓储）
-func (s *Service) SetPassword(ctx context.Context, tenantID, userID int64, passwordHash string) error {
+func (s *Service) SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error {
 	return s.repo.SetPassword(ctx, tenantID, userID, passwordHash)
 }
 
 // ── 部门归属读（kb 三层知识检索消费；orgapi.DeptScopeReader 实现）──
 
 // UserDeptIDsOf 用户直接所属部门集 + 主部门 ID（primary=0 表示未挂任何部门）
-func (s *Service) UserDeptIDsOf(ctx context.Context, tenantID, userID int64) (map[int64]bool, int64, error) {
+func (s *Service) UserDeptIDsOf(ctx context.Context, tenantID int64, userID string) (map[int64]bool, int64, error) {
 	rows, err := s.repo.ListUserDepts(ctx, tenantID, userID)
 	if err != nil {
 		return nil, 0, err
@@ -95,7 +95,7 @@ func (s *Service) UserDeptIDsOf(ctx context.Context, tenantID, userID int64) (ma
 
 // UserDeptChainOf 用户可见部门集 = 直接部门 ∪ 各部门祖先链（深度无关：
 // 沿 parent 向上取并集；visited 防环兜底脏数据；未挂部门=空集）
-func (s *Service) UserDeptChainOf(ctx context.Context, tenantID, userID int64) (map[int64]bool, error) {
+func (s *Service) UserDeptChainOf(ctx context.Context, tenantID int64, userID string) (map[int64]bool, error) {
 	direct, _, err := s.UserDeptIDsOf(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -247,8 +247,8 @@ func (s *Service) directory(ctx context.Context, tenantID int64, f DirectoryFilt
 
 	// 用户→部门集 + 主部门（按部门聚合成员，primary 优先；部门集兼做
 	// deptID 过滤与「未分组」判定）
-	memberOf := make(map[int64]map[int64]bool)
-	primaryOf := make(map[int64]int64)
+	memberOf := make(map[string]map[int64]bool)
+	primaryOf := make(map[string]int64)
 	for id := range depts {
 		rows, derr := s.repo.ListDeptUsers(ctx, tenantID, id)
 		if derr != nil {
@@ -307,7 +307,7 @@ func (s *Service) directory(ctx context.Context, tenantID int64, f DirectoryFilt
 			deptID = strconv.FormatInt(d, 10)
 		}
 		page = append(page, DirectoryUser{
-			UID:        strconv.FormatInt(u.ID, 10),
+			UID:        u.ID,
 			EmployeeNo: u.EmployeeNo,
 			Name:       u.DisplayName,
 			OrgPath:    orgPath(primaryOf[u.ID]),

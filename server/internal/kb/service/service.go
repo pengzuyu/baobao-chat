@@ -46,7 +46,7 @@ type FileSource struct {
 }
 
 // FileOpener 文件内容读取注入（main 经 file 域票据通道装配：IssueTicket→Download）
-type FileOpener func(ctx context.Context, tenantID, userID, fileID int64) (FileSource, error)
+type FileOpener func(ctx context.Context, tenantID int64, userID string, fileID int64) (FileSource, error)
 
 // Options 策略参数
 type Options struct {
@@ -65,7 +65,7 @@ type Options struct {
 	EnforceEmbedDims bool
 	// UserInfoOfMany 作者信息批量查询（榜单/概览展示名；org 域闭包注入，跨域不引包；
 	// nil=通道未装配，榜单 UserName 置空——内网降级可接受）
-	UserInfoOfMany func(ctx context.Context, ids []int64) map[int64]UserInfo
+	UserInfoOfMany func(ctx context.Context, uids []string) map[string]UserInfo
 }
 
 // UserInfo 作者展示信息（榜单/概览；部门名 P1 随 org 目录通道补）
@@ -142,7 +142,7 @@ var _ kbapi.KBService = (*Service)(nil)
 
 // ListSpaces 固定返回两维度行：公司知识库（幂等种子，全员可看可投）+ 我的笔记
 // （惰性创建，仅本人）。他人 personal 行不进结果——这两行即用户全部可见宇宙
-func (s *Service) ListSpaces(ctx context.Context, tenantID, userID int64) ([]kbapi.SpaceDTO, error) {
+func (s *Service) ListSpaces(ctx context.Context, tenantID int64, userID string) ([]kbapi.SpaceDTO, error) {
 	company, err := s.repo.EnsureCompanySpace(ctx, tenantID, s.opts.CompanyQuotaBytes)
 	if err != nil {
 		return nil, errx.From(err)
@@ -170,7 +170,7 @@ func (s *Service) ListSpaces(ctx context.Context, tenantID, userID int64) ([]kba
 // ── 目录 ──
 
 // ListNodes 懒加载（子目录 + 目录下文档）
-func (s *Service) ListNodes(ctx context.Context, tenantID, userID, spaceID, parentID int64) (*kbapi.NodeChildren, error) {
+func (s *Service) ListNodes(ctx context.Context, tenantID int64, userID string, spaceID, parentID int64) (*kbapi.NodeChildren, error) {
 	sp, err := s.getSpaceFor(ctx, userID, spaceID, false)
 	if err != nil {
 		return nil, err
@@ -200,7 +200,7 @@ func (s *Service) ListNodes(ctx context.Context, tenantID, userID, spaceID, pare
 }
 
 // CreateNode 新建目录（7014 同名；>10 层 9001）
-func (s *Service) CreateNode(ctx context.Context, tenantID, userID, spaceID, parentID int64, name string) (*kbapi.NodeDTO, error) {
+func (s *Service) CreateNode(ctx context.Context, tenantID int64, userID string, spaceID, parentID int64, name string) (*kbapi.NodeDTO, error) {
 	_, err := s.getSpaceFor(ctx, userID, spaceID, true)
 	if err != nil {
 		return nil, err
@@ -239,7 +239,7 @@ func (s *Service) CreateNode(ctx context.Context, tenantID, userID, spaceID, par
 // ── 摄入（同步版 v0.1）──
 
 // IngestDoc 摄入主链路：来源解析 → 配额预检 → 建行(processing) → 管线 → 终态
-func (s *Service) IngestDoc(ctx context.Context, tenantID, userID, spaceID, nodeID int64, title, format, text string, fileID int64) (*kbapi.DocDTO, error) {
+func (s *Service) IngestDoc(ctx context.Context, tenantID int64, userID string, spaceID, nodeID int64, title, format, text string, fileID int64) (*kbapi.DocDTO, error) {
 	sp, err := s.getSpaceFor(ctx, userID, spaceID, true)
 	if err != nil {
 		return nil, err
@@ -333,7 +333,7 @@ func (s *Service) IngestDoc(ctx context.Context, tenantID, userID, spaceID, node
 }
 
 // ReingestDoc 重摄入（version+1；file 来源重读文件）
-func (s *Service) ReingestDoc(ctx context.Context, tenantID, userID, docID int64) (*kbapi.DocDTO, error) {
+func (s *Service) ReingestDoc(ctx context.Context, tenantID int64, userID string, docID int64) (*kbapi.DocDTO, error) {
 	d, err := s.repo.GetDoc(ctx, docID)
 	if err != nil {
 		return nil, errx.New(errx.CodeNotFound, "文档不存在")
@@ -468,7 +468,7 @@ func (s *Service) embedBatched(ctx context.Context, texts []string) ([][]float32
 }
 
 // openFileSafe 经注入通道读文件（file 域 4005/4013 语义透传）
-func (s *Service) openFileSafe(ctx context.Context, tenantID, userID, fileID int64) (FileSource, error) {
+func (s *Service) openFileSafe(ctx context.Context, tenantID int64, userID string, fileID int64) (FileSource, error) {
 	if s.opts.OpenFile == nil {
 		return FileSource{}, errx.New(errx.CodeInternal, "未装配文件读取通道")
 	}
@@ -487,7 +487,7 @@ func (s *Service) openFileSafe(ctx context.Context, tenantID, userID, fileID int
 // ── 文档/分块 ──
 
 // GetDoc 详情
-func (s *Service) GetDoc(ctx context.Context, tenantID, userID, docID int64) (*kbapi.DocDTO, error) {
+func (s *Service) GetDoc(ctx context.Context, tenantID int64, userID string, docID int64) (*kbapi.DocDTO, error) {
 	d, err := s.repo.GetDoc(ctx, docID)
 	if err != nil {
 		return nil, errx.New(errx.CodeNotFound, "文档不存在")
@@ -502,7 +502,7 @@ func (s *Service) GetDoc(ctx context.Context, tenantID, userID, docID int64) (*k
 }
 
 // ListChunks 分块全量
-func (s *Service) ListChunks(ctx context.Context, tenantID, userID, docID int64) ([]kbapi.ChunkDTO, error) {
+func (s *Service) ListChunks(ctx context.Context, tenantID int64, userID string, docID int64) ([]kbapi.ChunkDTO, error) {
 	if _, err := s.docOfReadable(ctx, tenantID, userID, docID); err != nil {
 		return nil, err
 	}
@@ -520,7 +520,7 @@ func (s *Service) ListChunks(ctx context.Context, tenantID, userID, docID int64)
 }
 
 // GetOutline 大纲（heading_path 去重 + 首块锚点）
-func (s *Service) GetOutline(ctx context.Context, tenantID, userID, docID int64) ([]kbapi.OutlineItem, error) {
+func (s *Service) GetOutline(ctx context.Context, tenantID int64, userID string, docID int64) ([]kbapi.OutlineItem, error) {
 	if _, err := s.docOfReadable(ctx, tenantID, userID, docID); err != nil {
 		return nil, err
 	}
@@ -541,7 +541,7 @@ func (s *Service) GetOutline(ctx context.Context, tenantID, userID, docID int64)
 }
 
 // ChunksAround 上下文展开（seq 前后各 1 块）
-func (s *Service) ChunksAround(ctx context.Context, tenantID, userID, docID int64, seq int) ([]kbapi.ChunkDTO, error) {
+func (s *Service) ChunksAround(ctx context.Context, tenantID int64, userID string, docID int64, seq int) ([]kbapi.ChunkDTO, error) {
 	if _, err := s.docOfReadable(ctx, tenantID, userID, docID); err != nil {
 		return nil, err
 	}
@@ -559,7 +559,7 @@ func (s *Service) ChunksAround(ctx context.Context, tenantID, userID, docID int6
 }
 
 // ListJobs jobs 简版（docs 按 status 列表代；status 空=全量）
-func (s *Service) ListJobs(ctx context.Context, tenantID, userID, spaceID int64, status string) ([]kbapi.DocDTO, error) {
+func (s *Service) ListJobs(ctx context.Context, tenantID int64, userID string, spaceID int64, status string) ([]kbapi.DocDTO, error) {
 	if _, err := s.getSpaceFor(ctx, userID, spaceID, false); err != nil {
 		return nil, err
 	}
@@ -594,7 +594,7 @@ type fused struct {
 
 // Query 混合检索：可见空间集（权限前置过滤，绝不做检索后过滤）→
 // A 路向量余弦（Embedder 嵌入查询词）+ B 路关键词 ILIKE → RRF 融合 → snippet/高亮
-func (s *Service) Query(ctx context.Context, tenantID, userID int64, spaceIDs []string, keyword string, topK int) (*kbapi.QueryResp, error) {
+func (s *Service) Query(ctx context.Context, tenantID int64, userID string, spaceIDs []string, keyword string, topK int) (*kbapi.QueryResp, error) {
 	start := s.opts.Now()
 	keyword = strings.TrimSpace(keyword)
 	if keyword == "" {
@@ -999,7 +999,7 @@ func defaultTitle(content string) string {
 // 回落 OwnerID 兜底——与通道未装配的旧口径一致）
 // canRead 读权限（检索/浏览/详情）——D24 两维度收口：公司知识库全员 / 我的笔记
 // 仅本人；治理停用（archived）全挡。他人 personal 行不进可见宇宙（调用方保证不传入）
-func (s *Service) canRead(sp kbrepo.Space, userID int64) bool {
+func (s *Service) canRead(sp kbrepo.Space, userID string) bool {
 	if sp.Status != "active" {
 		return false // 治理停用（archived）：检索/浏览/详情全挡（D8）
 	}
@@ -1014,12 +1014,12 @@ func (s *Service) canRead(sp kbrepo.Space, userID int64) bool {
 
 // canWrite 写权限（摄入/建目录/重摄入）= canRead 同式：公司全员可投、个人仅本人
 // （D24 拍板：部门人人投稿泛化为公共维度全员投稿；文章编辑/删除仅作者——API 后置）
-func (s *Service) canWrite(sp kbrepo.Space, userID int64) bool {
+func (s *Service) canWrite(sp kbrepo.Space, userID string) bool {
 	return s.canRead(sp, userID)
 }
 
 // getSpaceFor 维度行存在性 + 权限校验（写路径 requireWrite）
-func (s *Service) getSpaceFor(ctx context.Context, userID, spaceID int64, requireWrite bool) (*kbrepo.Space, error) {
+func (s *Service) getSpaceFor(ctx context.Context, userID string, spaceID int64, requireWrite bool) (*kbrepo.Space, error) {
 	sp, err := s.repo.GetSpace(ctx, spaceID)
 	if err != nil {
 		return nil, errx.New(errx.CodeKBSpaceNotFound, "空间不存在")
@@ -1038,7 +1038,7 @@ func (s *Service) getSpaceFor(ctx context.Context, userID, spaceID int64, requir
 }
 
 // docOfReadable 可读文档定位（7002 语义：无权不暴露存在性）
-func (s *Service) docOfReadable(ctx context.Context, tenantID, userID, docID int64) (*kbrepo.Doc, error) {
+func (s *Service) docOfReadable(ctx context.Context, tenantID int64, userID string, docID int64) (*kbrepo.Doc, error) {
 	d, err := s.repo.GetDoc(ctx, docID)
 	if err != nil {
 		return nil, errx.New(errx.CodeNotFound, "文档不存在")
@@ -1054,7 +1054,7 @@ func (s *Service) docOfReadable(ctx context.Context, tenantID, userID, docID int
 func toSpaceDTO(s kbrepo.Space) kbapi.SpaceDTO {
 	return kbapi.SpaceDTO{
 		ID: strconv.FormatInt(s.ID, 10), SpaceType: s.SpaceType, Name: s.Name,
-		OwnerID: strconv.FormatInt(s.OwnerID, 10), DeptID: strconv.FormatInt(s.DeptID, 10),
+		OwnerID: s.OwnerID, DeptID: strconv.FormatInt(s.DeptID, 10),
 		QuotaBytes: s.QuotaBytes,
 		UsedBytes:  s.UsedBytes, CreatedAt: s.CreatedAt.UnixMilli(),
 	}
@@ -1081,7 +1081,7 @@ func toDocDTO(d kbrepo.Doc) kbapi.DocDTO {
 		NodeID: node, Title: d.Title, SourceType: d.SourceType, SourceRef: d.SourceRef,
 		Ext: d.Ext, Size: d.Size, Status: d.Status, ErrorMsg: d.ErrorMsg,
 		Version: d.Version, ViewCount: d.ViewCount,
-		CreatedBy: strconv.FormatInt(d.CreatedBy, 10),
+		CreatedBy: d.CreatedBy,
 		CreatedAt: d.CreatedAt.UnixMilli(), UpdatedAt: d.UpdatedAt.UnixMilli(),
 	}
 }
@@ -1114,7 +1114,7 @@ func msSince(start, end time.Time) int64 {
 // ── 浏览量/榜单/我的（D24 §4.2）──
 
 // RecordDocView 浏览上报：作者本人短路（防自刷榜）；否则日去重后 +1
-func (s *Service) RecordDocView(ctx context.Context, tenantID, userID, docID int64) (*kbapi.ViewResp, error) {
+func (s *Service) RecordDocView(ctx context.Context, tenantID int64, userID string, docID int64) (*kbapi.ViewResp, error) {
 	d, err := s.docOfReadable(ctx, tenantID, userID, docID)
 	if err != nil {
 		return nil, err
@@ -1130,7 +1130,7 @@ func (s *Service) RecordDocView(ctx context.Context, tenantID, userID, docID int
 }
 
 // MySummary 个人概览（首页概览卡）：两维度聚合 + 公司作者排名 + 最近发表
-func (s *Service) MySummary(ctx context.Context, tenantID, userID int64) (*kbapi.MeSummaryDTO, error) {
+func (s *Service) MySummary(ctx context.Context, tenantID int64, userID string) (*kbapi.MeSummaryDTO, error) {
 	now := s.opts.Now()
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	weekStart := now.AddDate(0, 0, -7)
@@ -1150,7 +1150,7 @@ func (s *Service) MySummary(ctx context.Context, tenantID, userID int64) (*kbapi
 }
 
 // MyDocs 我的全部文章（两维度 ready，created_at 降序 cursor 翻页）
-func (s *Service) MyDocs(ctx context.Context, tenantID, userID int64, cursor string, limit int) (*kbapi.MyDocsResp, error) {
+func (s *Service) MyDocs(ctx context.Context, tenantID int64, userID string, cursor string, limit int) (*kbapi.MyDocsResp, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
@@ -1180,7 +1180,7 @@ func (s *Service) MyDocs(ctx context.Context, tenantID, userID int64, cursor str
 }
 
 // Rankings 榜单（D24 拍板 8：仅公共维度文章——个人维度不参与攀比）
-func (s *Service) Rankings(ctx context.Context, tenantID, userID int64, board, window string) (*kbapi.RankingsResp, error) {
+func (s *Service) Rankings(ctx context.Context, tenantID int64, userID string, board, window string) (*kbapi.RankingsResp, error) {
 	resp := &kbapi.RankingsResp{Board: board}
 	switch board {
 	case "latest":
@@ -1191,10 +1191,9 @@ func (s *Service) Rankings(ctx context.Context, tenantID, userID int64, board, w
 		names := s.userNamesOf(ctx, rankDocUserIDs(rows))
 		resp.Docs = make([]kbapi.RankDocDTO, 0, len(rows))
 		for _, r := range rows {
-			uid := strconv.FormatInt(r.Doc.CreatedBy, 10)
 			resp.Docs = append(resp.Docs, kbapi.RankDocDTO{
 				DocID: strconv.FormatInt(r.Doc.ID, 10), Title: r.Doc.Title,
-				UserID: uid, UserName: names[r.Doc.CreatedBy].Name,
+				UserID: r.Doc.CreatedBy, UserName: names[r.Doc.CreatedBy].Name,
 				NodeName: r.NodeName, ViewCount: r.Doc.ViewCount,
 				CreatedAt: r.Doc.CreatedAt.UnixMilli(),
 			})
@@ -1224,7 +1223,7 @@ func (s *Service) Rankings(ctx context.Context, tenantID, userID int64, board, w
 		for _, r := range rows {
 			resp.Docs = append(resp.Docs, kbapi.RankDocDTO{
 				DocID: strconv.FormatInt(r.Doc.ID, 10), Title: r.Doc.Title,
-				UserID: strconv.FormatInt(r.Doc.CreatedBy, 10), UserName: names[r.Doc.CreatedBy].Name,
+				UserID: r.Doc.CreatedBy, UserName: names[r.Doc.CreatedBy].Name,
 				NodeName: r.NodeName, ViewCount: r.Doc.ViewCount, Hot: r.Hot,
 				CreatedAt: r.Doc.CreatedAt.UnixMilli(),
 			})
@@ -1234,15 +1233,15 @@ func (s *Service) Rankings(ctx context.Context, tenantID, userID int64, board, w
 		if err != nil {
 			return nil, errx.From(err)
 		}
-		ids := make([]int64, 0, len(rows))
+		uids := make([]string, 0, len(rows))
 		for _, a := range rows {
-			ids = append(ids, a.UserID)
+			uids = append(uids, a.UserID)
 		}
-		names := s.userNamesOf(ctx, ids)
+		names := s.userNamesOf(ctx, uids)
 		resp.Authors = make([]kbapi.RankAuthorDTO, 0, len(rows))
 		for i, a := range rows {
 			resp.Authors = append(resp.Authors, kbapi.RankAuthorDTO{
-				Rank: i + 1, UserID: strconv.FormatInt(a.UserID, 10),
+				Rank: i + 1, UserID: a.UserID,
 				UserName: names[a.UserID].Name, DocCount: a.DocCount, TotalViews: a.TotalViews,
 			})
 		}
@@ -1253,24 +1252,24 @@ func (s *Service) Rankings(ctx context.Context, tenantID, userID int64, board, w
 }
 
 // rankDocUserIDs 榜单行作者 ID 集
-func rankDocUserIDs(rows []kbrepo.RankDoc) []int64 {
-	ids := make([]int64, 0, len(rows))
+func rankDocUserIDs(rows []kbrepo.RankDoc) []string {
+	uids := make([]string, 0, len(rows))
 	for _, r := range rows {
-		ids = append(ids, r.Doc.CreatedBy)
+		uids = append(uids, r.Doc.CreatedBy)
 	}
-	return ids
+	return uids
 }
 
 // userNamesOf 批量取作者名（通道未装配=空 map，UserName 置空降级）
-func (s *Service) userNamesOf(ctx context.Context, ids []int64) map[int64]UserInfo {
-	if s.opts.UserInfoOfMany == nil || len(ids) == 0 {
-		return map[int64]UserInfo{}
+func (s *Service) userNamesOf(ctx context.Context, uids []string) map[string]UserInfo {
+	if s.opts.UserInfoOfMany == nil || len(uids) == 0 {
+		return map[string]UserInfo{}
 	}
-	return s.opts.UserInfoOfMany(ctx, ids)
+	return s.opts.UserInfoOfMany(ctx, uids)
 }
 
 // spaceTypeMap 维度 id → type（两行小查，我的文章/阅读页维度标识）
-func (s *Service) spaceTypeMap(ctx context.Context, tenantID, userID int64) map[int64]string {
+func (s *Service) spaceTypeMap(ctx context.Context, tenantID int64, userID string) map[int64]string {
 	out := map[int64]string{}
 	if sp, err := s.repo.EnsureCompanySpace(ctx, tenantID, s.opts.CompanyQuotaBytes); err == nil {
 		out[sp.ID] = sp.SpaceType
@@ -1314,7 +1313,7 @@ func (s *Service) GovernDeleteSpace(ctx context.Context, tenantID, spaceID int64
 
 // IngestFromIM IM 消息转存（E6；POST /kb/docs/from-im，D24 拍板：保存默认落
 // 我的笔记——spaceID=0 自动取个人维度行）
-func (s *Service) IngestFromIM(ctx context.Context, tenantID, userID int64, spaceID int64, msgID int64, title, text string) (*kbapi.DocDTO, error) {
+func (s *Service) IngestFromIM(ctx context.Context, tenantID int64, userID string, spaceID int64, msgID int64, title, text string) (*kbapi.DocDTO, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errx.New(errx.CodeBadRequest, "消息文本为空")
 	}
@@ -1332,7 +1331,7 @@ func (s *Service) IngestFromIM(ctx context.Context, tenantID, userID int64, spac
 }
 
 // ingestExternal 外部来源摄入公共段：写入权限校验（getSpaceFor write）+管线复用
-func (s *Service) ingestExternal(ctx context.Context, tenantID, userID, spaceID int64, title, content, sourceType, sourceRef, ext string) (*kbapi.DocDTO, error) {
+func (s *Service) ingestExternal(ctx context.Context, tenantID int64, userID string, spaceID int64, title, content, sourceType, sourceRef, ext string) (*kbapi.DocDTO, error) {
 	if _, err := s.getSpaceFor(ctx, userID, spaceID, true); err != nil {
 		return nil, err
 	}

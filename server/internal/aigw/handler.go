@@ -12,8 +12,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/baobaochat/server/internal/platform/authjwt"
 	errx "github.com/baobaochat/server/internal/platform/errors"
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // Claims 入口身份（JWT 或开发令牌降级形态）
@@ -76,9 +79,14 @@ func uid2Tenant(t int64) int64 {
 	return t
 }
 
-func uidOf(c *Claims) int64 {
-	n, _ := strconv.ParseInt(c.Subject, 10, 64)
-	return n
+// uidOf 计量/归属判定用用户 uid：sub 即用户 uid（uuid 串）直通，不再 int64 解析；
+// 非用户主体（svc: 服务票/dev 开发令牌）回落 ids.Nil 哨兵（旧 int64 0 同语义——
+// ai_usage_hourly.user_id 已切 uuid，非法串直插会炸列约束）
+func uidOf(c *Claims) string {
+	if uuid.Validate(c.Subject) != nil {
+		return ids.Nil
+	}
+	return c.Subject
 }
 
 // writeErr OpenAI 风格错误体 + 本篇 8xxx code（§6.2）

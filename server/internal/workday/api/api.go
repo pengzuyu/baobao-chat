@@ -78,11 +78,11 @@ type Service interface {
 	// Year 全年合并视图（任何登录用户可读；客户端定时任务同步用）
 	Year(ctx context.Context, tenantID int64, year int) (*YearDTO, error)
 	// UpsertDays 批量设置例外（管理端；等于默认规则的条目自动归一为删除）
-	UpsertDays(ctx context.Context, tenantID, operatorID int64, year int, days []DayInput) error
+	UpsertDays(ctx context.Context, tenantID int64, operatorID string, year int, days []DayInput) error
 	// ResetDays 恢复默认（dates 空=整年）
-	ResetDays(ctx context.Context, tenantID, operatorID int64, year int, dates []string) error
+	ResetDays(ctx context.Context, tenantID int64, operatorID string, year int, dates []string) error
 	// Import JSON 导入（dryRun 返回差异预览；merge/replace 两模式）
-	Import(ctx context.Context, tenantID, operatorID int64, req ImportReq) (*ImportResult, error)
+	Import(ctx context.Context, tenantID int64, operatorID string, req ImportReq) (*ImportResult, error)
 	// Export 导出全年合并 JSON
 	Export(ctx context.Context, tenantID int64, year int, region string) (*ExportDTO, error)
 }
