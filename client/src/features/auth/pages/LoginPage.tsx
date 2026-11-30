@@ -20,6 +20,9 @@
  * 2026-11-28：口令零回显收口——记住的口令不再回填进密码框（旧版 setFieldValue 明文
  * 进框，眼睛一点即见原文），改「口令已记住」提示态：框空+placeholder 提示+隐藏眼睛，
  * 提交时后台取钥匙串明文直发；手输任意字符即回明文输入态。
+ * 2026-11-30：切账号清口令收口——选历史账号/选中组织用户/删当前账号/注册回执换账号时
+ * 清口令框（旧账号手输的口令对新账号无效，框空才进得了记住口令提示态）；手输账号变更
+ * 只清「为别的账号输过」的口令，账号为空时录的不清（保密码管理器自动填充）。
  */
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -106,8 +109,29 @@ export function LoginPage() {
     if (v.trim() !== '') acctRef.current = v;
   };
 
+  // 口令归属（2026-11-30）：口令框 onChange 时记下当时的账号，手输账号变更时据此判断
+  // 该不该清口令（见 clearPasswordIfTypedForOther）
+  const pwdAcctRef = useRef<string | null>(null);
+
+  /** 切账号通用收口（2026-11-29）：旧账号已手输的口令对新账号必然无效——清空防残留
+   *  （提示态由各入口按新账号存证重算，此处只管框内明文）。用于离散选择入口（选历史
+   *  账号/选中组织用户/删当前账号/注册回执）——都是用户点击，无条件清 */
+  const clearPasswordInput = () => {
+    pwdAcctRef.current = null;
+    form.setFieldValue('password', undefined);
+  };
+
+  /** 手输账号变更专用：密码管理器自动填充同样走 onAccountChange，且可能先填口令后派发
+   *  账号事件，无条件清会抹掉刚填好的口令——所以只清「为别的账号输过」的口令；账号
+   *  为空时录的口令归属不明（自动填充先口令后账号、用户先输口令后输账号），不清 */
+  const clearPasswordIfTypedForOther = (next: string) => {
+    const prev = pwdAcctRef.current;
+    if (prev && prev !== next) clearPasswordInput();
+  };
+
   /** 选历史账号：填账号文本与勾选态；有记住口令置提示态（不回填明文），无则聚焦进口令框 */
   const pickRemembered = async (a: RememberedAccount) => {
+    clearPasswordInput(); // 换账号=旧账号手输的口令作废；有记住口令则框空才进提示态
     setAccountText(a.account);
     setPicked({ employee_no: a.account, display_name: a.name || a.account, org_path: '' });
     setRememberPwd(a.rememberPwd);
@@ -132,7 +156,7 @@ export function LoginPage() {
       setPicked(null);
       setAccountText('');
       setPwdHintFor(null);
-      form.setFieldValue('password', undefined);
+      clearPasswordInput();
     }
   };
 
@@ -227,6 +251,9 @@ export function LoginPage() {
   /** 回执「去登录」：预填刚注册的账号（直接输口令即可登录） */
   const backToLogin = () => {
     setPicked({ employee_no: registeredEmpno, display_name: regName.trim(), org_path: '' });
+    // 换成新注册账号=切账号：旧口令与旧账号的口令提示态一并作废
+    clearPasswordInput();
+    setPwdHintFor(null);
     setMode('login');
   };
 
@@ -426,14 +453,19 @@ export function LoginPage() {
               account={account}
               onAccountChange={(v) => {
                 setAccountText(v);
-                // 手改文本（非空）=提示态作废；空串是选中组织用户后的清显示文本，hint 由
-                // onSelect 探测结果决定（探测异步回来后置上，不能在这里误清）
-                if (v.trim() !== '') setPwdHintFor(null);
+                // 手改文本（非空）=提示态作废+为别的账号输过的口令作废；空串是选中组织
+                // 用户后的清显示文本，hint 与口令交给 onSelect（探测异步回来后置上，不能
+                // 在这里误清）
+                if (v.trim() !== '') {
+                  setPwdHintFor(null);
+                  clearPasswordIfTypedForOther(v.trim());
+                }
               }}
               selected={picked}
               onSelect={(u) => {
                 setPicked(u);
                 if (u) {
+                  clearPasswordInput(); // 换成组织用户=切账号
                   // 组织搜索选中的账号也可能有历史口令（曾登录并记住）：探测置提示态
                   acctRef.current = u.employee_no;
                   void authLoginPasswordGet(u.employee_no)
@@ -473,7 +505,11 @@ export function LoginPage() {
               autoComplete="current-password"
               size="large"
               iconRender={pwdHintFor !== null ? () => null : undefined}
-              onChange={() => setPwdHintFor(null)} // 手输任意字符=回明文输入态，眼睛恢复
+              onChange={() => {
+                // 手输任意字符=回明文输入态，眼睛恢复；同时记下这段口令对应的账号
+                setPwdHintFor(null);
+                pwdAcctRef.current = (picked?.employee_no ?? account).trim();
+              }}
             />
           </Form.Item>
 
