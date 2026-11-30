@@ -208,12 +208,12 @@ func handleAdminMailboxes(svc *mailservice.Service) http.HandlerFunc {
 func handleAdminOpenMailbox(svc *mailservice.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			UserID int64 `json:"user_id"`
+			UserID string `json:"user_id"`
 		}
 		if !decode(w, r, &body) {
 			return
 		}
-		if body.UserID == 0 {
+		if body.UserID == "" {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "user_id 必填"))
 			return
 		}
@@ -280,9 +280,9 @@ func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
 	httpx.OK(w, r, data)
 }
 
-func actorOf(r *http.Request) int64 {
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
-	return uid
+func actorOf(r *http.Request) string {
+	// 用户 id 已 UUIDv7 字符串化：auth sub 直通，不再 ParseInt
+	return httpx.Claims(r.Context()).Subject
 }
 
 func tenantOf(r *http.Request) int64 {

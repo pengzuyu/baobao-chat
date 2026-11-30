@@ -71,6 +71,7 @@ import (
 	"github.com/baobaochat/server/internal/platform/authjwt"
 	"github.com/baobaochat/server/internal/platform/config"
 	errx "github.com/baobaochat/server/internal/platform/errors"
+	"github.com/baobaochat/server/internal/platform/ids"
 	"github.com/baobaochat/server/internal/platform/eventbus"
 	"github.com/baobaochat/server/internal/platform/httpx"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
@@ -82,6 +83,7 @@ import (
 	workdayrepo "github.com/baobaochat/server/internal/workday/repo"
 	workdayservice "github.com/baobaochat/server/internal/workday/service"
 	"github.com/baobaochat/server/migrations"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -159,7 +161,7 @@ func main() {
 		roleStore = adminrepo.NewMemoryRoles()
 	}
 	seedBuiltinRoles(roleStore)
-	scopesOf := func(ctx context.Context, tenantID, userID int64) ([]string, error) {
+	scopesOf := func(ctx context.Context, tenantID int64, userID string) ([]string, error) {
 		return roleStore.PermissionPointsOf(ctx, tenantID, userID)
 	}
 	orgMod := org.NewModule(orgRepo)
@@ -187,7 +189,7 @@ func main() {
 	var agentKillOn func() bool
 	// oidcRevokeOnPwd 改密→OIDC 全吊销回调（D28 批3/Q3）：oidc 模块装配于后段，
 	// 与 agentKillOn 同款 var 前置+闭包回填
-	var oidcRevokeOnPwd func(ctx context.Context, userID int64)
+	var oidcRevokeOnPwd func(ctx context.Context, userID string)
 	authMod := auth.NewModule(orgMod.API(), signer, cfg, tokenRepo, deviceRepo, attemptRepo,
 		func(o *authservice.Options) {
 			o.ScopesOf = scopesOf
@@ -196,11 +198,11 @@ func main() {
 			// OBO 签发总闸（D9）：killswitch on → 1013 拒签（闭包捕获 var，adminSvc 装配后回填）
 			o.AgentKillOn = func() bool { return agentKillOn != nil && agentKillOn() }
 			// 改密落库（D11：orgRepo 直调——users 只读通道外的写路径经闭包）
-			o.UserSetPassword = func(ctx context.Context, tenantID, userID int64, hash string) error {
+			o.UserSetPassword = func(ctx context.Context, tenantID int64, userID string, hash string) error {
 				return orgRepo.SetPassword(ctx, tenantID, userID, hash)
 			}
 			// 改密→OIDC 面全吊销（Q3：浏览器会话+应用凭证；oidcMod 就绪后回填）
-			o.OnPasswordChanged = func(ctx context.Context, userID int64) {
+			o.OnPasswordChanged = func(ctx context.Context, userID string) {
 				if oidcRevokeOnPwd != nil {
 					oidcRevokeOnPwd(ctx, userID)
 				}
@@ -254,7 +256,7 @@ func main() {
 	fileMod := file.NewModule(fileservice.Options{
 		MaxUploadBytes: fileMaxBytes,
 		TicketTTL:      120 * time.Second,
-		IsConvMember: func(ctx context.Context, userID, convID int64) bool {
+		IsConvMember: func(ctx context.Context, userID string, convID int64) bool {
 			m, err := msgRepo.MemberOf(ctx, convID, userID)
 			return err == nil && m != nil && m.Status == 1
 		},
@@ -307,7 +309,7 @@ func main() {
 	msgMod := message.NewModule(msgRepo, bus, messageservice.Options{
 		NotifyPrefs: notifyPrefs,
 		// 发送人名称解析：闭包经 org 仓查询（跨模块不引 org 包，D02 §4 依赖规则）
-		NameOf: func(id int64) string {
+		NameOf: func(id string) string {
 			if u, err := orgRepo.GetUser(context.Background(), id); err == nil && u != nil {
 				return u.DisplayName
 			}
@@ -317,7 +319,7 @@ func main() {
 		FileCheck:    fileSvc.CheckSendable,
 		FileMarkSent: fileSvc.MarkSent,
 		// 表情包消息校验（0022：msg.send type=sticker 的可见性 + file 一致）
-		StickerCheck: func(ctx context.Context, senderID, stickerID, fileID int64) error {
+		StickerCheck: func(ctx context.Context, senderID string, stickerID, fileID int64) error {
 			got, err := stickerSvc.CheckUsable(ctx, senderID, stickerID)
 			if err != nil {
 				return err
@@ -345,11 +347,7 @@ func main() {
 		if err != nil {
 			return nil, err
 		}
-		uid, perr := strconv.ParseInt(c.Subject, 10, 64)
-		if perr != nil {
-			return nil, perr
-		}
-		if u, uerr := orgRepo.GetUser(ctx, uid); uerr == nil && u.Status != orgapi.UserStatusActive {
+		if u, uerr := orgRepo.GetUser(ctx, c.Subject); uerr == nil && u.Status != orgapi.UserStatusActive { // sub 直通（uuid v7）
 			return nil, errx.New(errx.CodeUserDisabled, "用户已禁用")
 		}
 		return c, nil
@@ -435,6 +433,7 @@ func main() {
 		// 的 authed 链；claims 出口（A 路，org scope）随 userinfo/ID token
 		mux.Handle("GET /api/v1/directory/depts", oidcMod.HandleDirectoryDepts())
 		mux.Handle("GET /api/v1/directory/depts/{id}/users", oidcMod.HandleDirectoryDeptUsers())
+		mux.Handle("GET /api/v1/directory/users", oidcMod.HandleDirectoryUserList())
 		mux.Handle("GET /api/v1/directory/users/search", oidcMod.HandleDirectoryUserSearch())
 	}
 
@@ -582,9 +581,9 @@ func main() {
 		EnforceEmbedDims: kbEnforceDims,
 		// 作者信息批量查询（D24 榜单/概览展示名；org 域闭包——跨域不引包，
 		// 循环 GetUser：每榜 ≤10 人，量级可忽略；部门名 P1 随目录通道补）
-		UserInfoOfMany: func(ctx context.Context, ids []int64) map[int64]kbservice.UserInfo {
-			out := make(map[int64]kbservice.UserInfo, len(ids))
-			for _, id := range ids {
+		UserInfoOfMany: func(ctx context.Context, uids []string) map[string]kbservice.UserInfo {
+			out := make(map[string]kbservice.UserInfo, len(uids))
+			for _, id := range uids {
 				if u, err := orgMod.API().GetUser(ctx, id); err == nil && u != nil {
 					out[id] = kbservice.UserInfo{Name: u.DisplayName}
 				}
@@ -593,7 +592,7 @@ func main() {
 		},
 		// 文件来源摄入：经 file 域票据通道取内容（IssueTicket 校验 owner/成员 →
 		// Download 一次性票据回放流；跨模块不引 file 包，D02 §4 依赖规则）
-		OpenFile: func(ctx context.Context, tenantID, userID, fileID int64) (kbservice.FileSource, error) {
+		OpenFile: func(ctx context.Context, tenantID int64, userID string, fileID int64) (kbservice.FileSource, error) {
 			t, err := fileSvc.IssueTicket(ctx, tenantID, userID, fileID)
 			if err != nil {
 				return kbservice.FileSource{}, err
@@ -648,12 +647,12 @@ func main() {
 			return agentVerifier.Verify(token, agentjwt.AudCorp)
 		},
 		// 跨域闭包（D02 §4：mcpgw 不横向依赖 kb/doc 包；数据过滤在域服务=防线三）
-		KBQuery: func(ctx context.Context, tenantID, uid int64, spaceIDs []string, keyword string, topK int) (any, error) {
+		KBQuery: func(ctx context.Context, tenantID int64, uid string, spaceIDs []string, keyword string, topK int) (any, error) {
 			return kbSvc.Query(ctx, tenantID, uid, spaceIDs, keyword, topK)
 		},
 		// im_send：以发起用户身份走消息主干（成员/敏感词/频率校验在 message 域；
 		// 幂等键 mcp- 前缀与 REST 客户端段隔离）
-		ImSend: func(ctx context.Context, tenantID, uid, convID int64, msgType string, body json.RawMessage) (any, error) {
+		ImSend: func(ctx context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage) (any, error) {
 			res, err := msgMod.API().Send(ctx, uid, messageapi.SendPayload{
 				ConvID:      messageapi.ConvID(strconv.FormatInt(convID, 10)),
 				ClientMsgID: "mcp-" + strconv.FormatInt(time.Now().UnixNano(), 36),
@@ -666,7 +665,7 @@ func main() {
 		},
 		// im_history：agent 上下文自读（D18 §3.5 修订）——成员校验经 GetConvDetail
 		// （3019 拒非成员）；行摘要=「名字: 内容」，agent_card 提炼结论首段
-		ImHistory: func(ctx context.Context, tenantID, uid, convID int64, limit int) ([]string, error) {
+		ImHistory: func(ctx context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error) {
 			if _, err := msgMod.API().GetConvDetail(ctx, uid, convID); err != nil {
 				return nil, err
 			}
@@ -697,12 +696,12 @@ func main() {
 			return lines, nil
 		},
 		// file_upload：b64 已解码为流，直接交 file 域（去重/20MB 上限/软删归域）
-		FileUpload: func(ctx context.Context, tenantID, uid int64, name, contentType string, convID int64, r io.Reader) (any, error) {
+		FileUpload: func(ctx context.Context, tenantID int64, uid string, name, contentType string, convID int64, r io.Reader) (any, error) {
 			return fileSvc.Upload(ctx, tenantID, uid, name, contentType, convID, r)
 		},
 		// 22 §4.7 Agent 邮件工具：read 三态（msg_id 单封/query 检索/folder 列表，
 		// 空透传由 mail 域默认 inbox）；send 检查链在域内=人与 Agent 同权（22 §7）
-		MailRead: func(ctx context.Context, tenantID, uid int64, msgID int64, query, folder string, attachOnly bool, limit int) (any, error) {
+		MailRead: func(ctx context.Context, tenantID int64, uid string, msgID int64, query, folder string, attachOnly bool, limit int) (any, error) {
 			if msgID > 0 {
 				return mailAPI.GetMessage(ctx, tenantID, uid, msgID)
 			}
@@ -711,7 +710,7 @@ func main() {
 			}
 			return mailAPI.ListMessages(ctx, tenantID, uid, folder, 0, limit, "")
 		},
-		MailSend: func(ctx context.Context, tenantID, uid int64, to, cc []string, subject, body, inReplyTo string) (any, error) {
+		MailSend: func(ctx context.Context, tenantID int64, uid string, to, cc []string, subject, body, inReplyTo string) (any, error) {
 			return mailAPI.SendMessage(ctx, tenantID, uid, mailservice.SendReq{
 				To: to, Cc: cc, Subject: subject, Body: body, InReplyTo: inReplyTo,
 			})
@@ -726,7 +725,7 @@ func main() {
 		},
 		// im_convs：会话列表（agent 反查 conv_id 的入口；query 在此过滤——
 		// 服务端无对应参数，单聊对端名经 PeerUID 无名，暂按会话名+摘要包含匹配）
-		ImConvs: func(ctx context.Context, uid int64, query string) (any, error) {
+		ImConvs: func(ctx context.Context, uid string, query string) (any, error) {
 			convs, err := msgMod.API().ListUserConversations(ctx, uid)
 			if err != nil {
 				return nil, err
@@ -746,14 +745,14 @@ func main() {
 			return map[string]any{"items": convs}, nil
 		},
 		// im_search：全局消息检索（仅本人可见会话；直映射 SearchParams）
-		ImSearch: func(ctx context.Context, uid int64, p mcpgw.ImSearchParams) (any, error) {
+		ImSearch: func(ctx context.Context, uid string, p mcpgw.ImSearchParams) (any, error) {
 			return msgMod.API().SearchMessages(ctx, uid, messageapi.SearchParams{
 				Keyword: p.Keyword, FromUID: p.FromUID, ConvID: p.ConvID, Type: p.Type,
 				FromTS: p.FromTS, ToTS: p.ToTS, Cursor: p.Cursor, Limit: p.Limit,
 			})
 		},
 		// doc_read：kb 文档详情+全文分块（kb_query 命中后的全文通道）
-		DocRead: func(ctx context.Context, tenantID, uid, docID int64) (any, error) {
+		DocRead: func(ctx context.Context, tenantID int64, uid string, docID int64) (any, error) {
 			doc, err := kbSvc.GetDoc(ctx, tenantID, uid, docID)
 			if err != nil {
 				return nil, err
@@ -766,26 +765,26 @@ func main() {
 		},
 		// doc_write（B2，D24「API 留给 AI」兑现）：新建文档直入 kb 域 ingest
 		// 管线（空间可写校验 getSpaceFor writable=防线三）
-		DocWrite: func(ctx context.Context, tenantID, uid, spaceID, nodeID int64, title, format, content string) (any, error) {
+		DocWrite: func(ctx context.Context, tenantID int64, uid string, spaceID, nodeID int64, title, format, content string) (any, error) {
 			return kbSvc.IngestDoc(ctx, tenantID, uid, spaceID, nodeID, title, format, content, 0)
 		},
 		// group_create / group_invite（B4）：建群/拉人走 message 域主干
 		//（成员校验/invite_policy/上限在域；type 固定 2 普通群——广播群不开放）
-		GroupCreate: func(ctx context.Context, uid int64, name string, memberIDs []string) (any, error) {
+		GroupCreate: func(ctx context.Context, uid string, name string, memberIDs []string) (any, error) {
 			return msgMod.API().CreateConversation(ctx, uid, messageapi.ConvCreatePayload{
 				Type: 2, Name: name, MemberIDs: memberIDs,
 			})
 		},
-		GroupInvite: func(ctx context.Context, uid, convID int64, uids []string) error {
+		GroupInvite: func(ctx context.Context, uid string, convID int64, uids []string) error {
 			return msgMod.API().AddMembers(ctx, uid, messageapi.MemberAddPayload{
 				ConvID: messageapi.ConvID(strconv.FormatInt(convID, 10)), UIDs: uids,
 			})
 		},
 		// kb_spaces / kb_nodes：知识库结构浏览（可见空间按 uid 过滤在域服务）
-		KbSpaces: func(ctx context.Context, tenantID, uid int64) (any, error) {
+		KbSpaces: func(ctx context.Context, tenantID int64, uid string) (any, error) {
 			return kbSvc.ListSpaces(ctx, tenantID, uid)
 		},
-		KbNodes: func(ctx context.Context, tenantID, uid, spaceID, parentID int64) (any, error) {
+		KbNodes: func(ctx context.Context, tenantID int64, uid string, spaceID, parentID int64) (any, error) {
 			return kbSvc.ListNodes(ctx, tenantID, uid, spaceID, parentID)
 		},
 		// calendar_query：工作日历（month>0 裁单月；workdaySvc 后装配走回填闭包）
@@ -793,18 +792,18 @@ func main() {
 			return calendarQuery(ctx, tenantID, year, month)
 		},
 		// file_list：conv_id=0 我的云盘，>0 会话文件（成员校验在域服务）
-		FileList: func(ctx context.Context, tenantID, uid, convID int64) (any, error) {
+		FileList: func(ctx context.Context, tenantID int64, uid string, convID int64) (any, error) {
 			if convID > 0 {
 				return fileSvc.ListByConv(ctx, tenantID, uid, convID)
 			}
 			return fileSvc.ListMine(ctx, tenantID, uid)
 		},
 		// presences：在线状态快照（观察者口径；gw 先于本网关装配）
-		PresenceSnapshot: func() map[int64]string {
+		PresenceSnapshot: func() map[string]string {
 			return gw.PresenceSnapshot()
 		},
 		Audit: func(_ context.Context, e mcpgw.AuditEntry) {
-			log.Printf("[mcpgw] tool=%s tenant=%d subject=%d obo=%v act=%s ok=%v err=%s %dms",
+			log.Printf("[mcpgw] tool=%s tenant=%d subject=%s obo=%v act=%s ok=%v err=%s %dms",
 				e.Tool, e.TenantID, e.Subject, e.OBO, e.Act, e.OK, e.ErrCode, e.Duration)
 		},
 	})
@@ -853,10 +852,10 @@ func main() {
 		UsersTotal:     orgAdmin.CountUsers,
 		OnlineNow:      func() int64 { return int64(hub.OnlineCount()) },
 		KickUser:       hub.KickUser,
-		RevokeSessions: func(ctx context.Context, userID int64) error { return authAPI.Logout(ctx, userID, "", true) },
+		RevokeSessions: func(ctx context.Context, userID string) error { return authAPI.Logout(ctx, userID, "", true) },
 		ScopesOf:       scopesOf,
 		AdminAccounts:  adminAccounts,
-		NotifyUser: func(tenantID, userID int64, event string, payload map[string]any) {
+		NotifyUser: func(tenantID int64, userID string, event string, payload map[string]any) {
 			hub.PushToUser(userID, gateway.NewPush(event, payload)) // perm.changed 单播（14 篇 §3.2）
 		},
 		UsageRows: usageRows,
@@ -915,9 +914,9 @@ func main() {
 			req, tok, last int64
 			sessions       map[string]bool
 		}
-		m := map[int64]*acc{}
+		m := map[string]*acc{}
 		for dim, row := range aigwMod.Meter.Snapshot() {
-			if dim.Tenant != tenantID || dim.User == 0 || dim.Scene == "embed" {
+			if dim.Tenant != tenantID || dim.User == "" || dim.User == ids.Nil || dim.Scene == "embed" {
 				continue
 			}
 			a := m[dim.User]
@@ -948,7 +947,7 @@ func main() {
 		return orgRepo.CreateUser(ctx, u)
 	}
 	// 部门挂靠（2026-11-12 通讯录单建用户：建成即挂部门标主部门）
-	adminOpts.AttachDeptMember = func(ctx context.Context, tenantID, userID, deptID int64, isPrimary bool) error {
+	adminOpts.AttachDeptMember = func(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error {
 		return orgRepo.AttachUser(ctx, tenantID, userID, deptID, isPrimary)
 	}
 	// 组织存在预检（批量导入目标组织前置校验——user_dept 无外键，不预检会静默挂空；
@@ -977,7 +976,7 @@ func main() {
 			log.Printf("[admin] 公告广播取用户失败: %v", err)
 			return 0
 		}
-		ids := make([]int64, 0, len(users))
+		ids := make([]string, 0, len(users))
 		for _, u := range users {
 			ids = append(ids, u.ID)
 		}
@@ -1005,7 +1004,7 @@ func main() {
 	// 查库口径（有效权限点 = users 行内 ∪ role/user_role 聚合，03 篇 §4）——
 	// 撤权即时生效；缺权限点 2001 CodePermPointDenied（2xxx→403）。
 	// 白名单/裸码 "admin" 视为管理域全集（应急通道，HasPerm 内判定）。
-	adminGuard := func(pass func(ctx context.Context, uid int64) bool, denyMsg string) func(http.HandlerFunc) http.Handler {
+	adminGuard := func(pass func(ctx context.Context, uid string) bool, denyMsg string) func(http.HandlerFunc) http.Handler {
 		return func(h http.HandlerFunc) http.Handler {
 			return httpx.Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				uid, err := uidFrom(r)
@@ -1023,12 +1022,12 @@ func main() {
 	}
 	// requirePerm 单权限点守卫工厂（映射 D10 §1.3 / 12 篇 §6.1）
 	requirePerm := func(code string) func(http.HandlerFunc) http.Handler {
-		return adminGuard(func(ctx context.Context, uid int64) bool {
+		return adminGuard(func(ctx context.Context, uid string) bool {
 			return adminSvc.HasPerm(ctx, httpx.TenantID(ctx), uid, code)
 		}, "缺少权限点 "+code)
 	}
 	// requireAnyAdmin 任一 admin:*/platform:* 权限点（导航入口同款语义，12 篇 §3.2）
-	requireAnyAdmin := adminGuard(func(ctx context.Context, uid int64) bool {
+	requireAnyAdmin := adminGuard(func(ctx context.Context, uid string) bool {
 		return adminSvc.IsAdmin(ctx, httpx.TenantID(ctx), uid)
 	}, "需要管理员权限")
 	// 工作日日历（D35）：用户只读同步（客户端定时任务）+ 管理端维护（12 月日历页）
@@ -1179,7 +1178,7 @@ func main() {
 	// 接 orgRepo.ListUserDepts（user_dept 表）——部门授权（grant_type=2）对部门
 	// 成员实时生效（D4/D5：kb dept 空间经授权管理放行，部门树默认授权随 D10 挂人）
 	// mailACL 共享邮箱资源权限（aclSvc 装配于后段——声明前置+装配后回填）
-	var mailACL = func(ctx context.Context, resourceType, resourceID string, userID int64) int { return 0 }
+	var mailACL = func(ctx context.Context, resourceType, resourceID string, userID string) int { return 0 }
 	var aclRepo orgacl.Repo
 	if pgPool != nil {
 		aclRepo = orgacl.NewPostgres(pgPool)
@@ -1187,7 +1186,7 @@ func main() {
 		aclRepo = orgacl.NewMemory()
 	}
 	aclSvc := orgacl.New(aclRepo, orgacl.ResolveOptions{
-		DeptIDsOf: func(tenantID, userID int64) []int64 {
+		DeptIDsOf: func(tenantID int64, userID string) []int64 {
 			rows, err := orgRepo.ListUserDepts(context.Background(), tenantID, userID)
 			if err != nil {
 				return nil
@@ -1198,7 +1197,7 @@ func main() {
 			}
 			return ids
 		},
-		RoleIDsOf: func(tenantID, userID int64) []int64 {
+		RoleIDsOf: func(tenantID int64, userID string) []int64 {
 			grants, err := roleStore.ListUserRoles(context.Background(), tenantID, userID)
 			if err != nil {
 				return nil
@@ -1211,7 +1210,7 @@ func main() {
 		},
 	})
 	// 共享邮箱 ACL 闭包回填（mail.shared）
-	mailACL = func(ctx context.Context, resourceType, resourceID string, userID int64) int {
+	mailACL = func(ctx context.Context, resourceType, resourceID string, userID string) int {
 		return aclSvc.Resolve(ctx, 1, resourceType, resourceID, userID)
 	}
 	// kb 空间 ACL/授权管理回填已随 D24 两维度收口移除（grants 废弃，隔离随成员制后置）
@@ -1262,7 +1261,7 @@ func main() {
 		// （BBC_MAIL_DOMAIN，默认 bbc.io；原独立 envOr 兜底 corp.company.internal 退役）
 		DefaultDomain: cfg.MailDomain,
 		// 懒开户寻址：employee_no@默认域（22 §4.1 命名策略）
-		UserEmployeeNo: func(tenantID, userID int64) (string, error) {
+		UserEmployeeNo: func(tenantID int64, userID string) (string, error) {
 			u, err := orgMod.API().GetUser(context.Background(), userID)
 			if err != nil {
 				return "", err
@@ -1280,11 +1279,11 @@ func main() {
 		// 应用专用密码（auth 域 PBKDF2 闭包；吊销即时=在线校验）
 		HashPwd:   authservice.HashPassword,
 		VerifyPwd: authservice.VerifyPassword,
-		PushMail: func(userID int64, payload any) {
-			mailPush.PushUsers([]int64{userID}, "mail.new", payload)
+		PushMail: func(userID string, payload any) {
+			mailPush.PushUsers([]string{userID}, "mail.new", payload)
 		},
 		// 共享邮箱 ACL（mail.shared；前置函数变量+装配后回填——kb 同款）
-		ACLPerm: func(ctx context.Context, resourceType, resourceID string, userID int64) int {
+		ACLPerm: func(ctx context.Context, resourceType, resourceID string, userID string) int {
 			return mailACL(ctx, resourceType, resourceID, userID)
 		},
 	}, mailRepoInst)
@@ -1305,8 +1304,7 @@ func main() {
 			UpdaterPubkey:    envOr("BBC_UPDATER_PUBKEY", ""),      // 空=register 跳过验签（仅告警日志）
 		}, releasePresigner, releaseFetcher,
 			func(ctx context.Context, action, target string) {
-				uid, _ := strconv.ParseInt(httpx.Claims(ctx).Subject, 10, 64)
-				_ = adminSvc.RecordAudit(ctx, bbcpg.DefaultTenantID, uid, action, target, nil)
+				_ = adminSvc.RecordAudit(ctx, bbcpg.DefaultTenantID, httpx.Claims(ctx).Subject, action, target, nil) // sub 直通（uuid v7）
 			})
 		releaseMod.RegisterPublicRoutes(mux)
 		releaseMod.RegisterAdminRoutes(mux, requirePerm("admin:release:manage"))
@@ -1638,8 +1636,8 @@ func handleSetupBootstrap(orgs orgrepo.Repo, roles adminrepo.RoleRepo, gate *set
 			httpx.Fail(w, r, err)
 			return
 		}
-		grantAdminRole(ctx, roles, created.ID)
-		httpx.OK(w, r, map[string]any{"uid": strconv.FormatInt(created.ID, 10), "employee_no": req.EmployeeNo})
+		grantAdminRole(ctx, roles, created.ID) // uid=UUIDv7 串
+		httpx.OK(w, r, map[string]any{"uid": created.ID, "employee_no": req.EmployeeNo})
 	}
 }
 
@@ -1656,8 +1654,7 @@ func handleLogout(svc authapi.AuthService) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		uid, _ := strconv.ParseInt(claims.Subject, 10, 64)
-		if err := svc.Logout(r.Context(), uid, req.DID, req.All); err != nil {
+		if err := svc.Logout(r.Context(), claims.Subject, req.DID, req.All); err != nil { // sub 直通（uuid v7）
 			httpx.Fail(w, r, err)
 			return
 		}
@@ -1673,12 +1670,11 @@ func handleOBO(svc authapi.AuthService) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		uid, err := strconv.ParseInt(claims.Subject, 10, 64)
-		if err != nil {
+		if err := uuid.Validate(claims.Subject); err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeAuthTokenRevoked, "sub 非法"))
 			return
 		}
-		tickets, err := svc.IssueOBO(r.Context(), uid, req)
+		tickets, err := svc.IssueOBO(r.Context(), claims.Subject, req)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -1710,12 +1706,11 @@ func envOr(key, def string) string {
 func handleListConvs(svc messageapi.MessageService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		claims := httpx.Claims(r.Context())
-		uid, err := strconv.ParseInt(claims.Subject, 10, 64)
-		if err != nil {
+		if err := uuid.Validate(claims.Subject); err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "身份非法"))
 			return
 		}
-		convs, err := svc.ListUserConversations(r.Context(), uid)
+		convs, err := svc.ListUserConversations(r.Context(), claims.Subject)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -1841,7 +1836,7 @@ type stickerStatusReq struct {
 }
 
 // stickerUID 路由通用：uid + path id 解析
-func stickerUID(r *http.Request, key string) (uid, id int64, err error) {
+func stickerUID(r *http.Request, key string) (uid string, id int64, err error) {
 	uid, err = uidFrom(r)
 	if err != nil {
 		return
@@ -2159,12 +2154,13 @@ func handleSync(svc messageapi.MessageService) http.HandlerFunc {
 	}
 }
 
-// uidFrom 从 auth claims 取 uid（REST 壳统一入口）
-func uidFrom(r *http.Request) (int64, error) {
+// uidFrom 从 auth claims 取 uid（REST 壳统一入口）。
+// 2026-11-30 用户 id 切 UUIDv7：sub 直通字符串（uuid 格式校验防脏值进 uuid 列）
+func uidFrom(r *http.Request) (string, error) {
 	claims := httpx.Claims(r.Context())
-	uid, err := strconv.ParseInt(claims.Subject, 10, 64)
-	if err != nil || uid <= 0 {
-		return 0, errx.New(errx.CodeBadRequest, "身份非法")
+	uid := claims.Subject
+	if err := uuid.Validate(uid); err != nil {
+		return "", errx.New(errx.CodeBadRequest, "身份非法")
 	}
 	return uid, nil
 }
@@ -2252,7 +2248,7 @@ func handleSearchMessages(svc messageapi.MessageService) http.HandlerFunc {
 			return
 		}
 		q := r.URL.Query()
-		fromUID, _ := strconv.ParseInt(q.Get("from_uid"), 10, 64)
+		fromUID := q.Get("from_uid") // 用户 id=uuid 串直通（空=不过滤）
 		convID, _ := strconv.ParseInt(q.Get("conv_id"), 10, 64)
 		fromTS, _ := strconv.ParseInt(q.Get("from_ts"), 10, 64)
 		toTS, _ := strconv.ParseInt(q.Get("to_ts"), 10, 64)
@@ -2763,11 +2759,11 @@ func handleKBJobs(svc kbapi.KBService) http.HandlerFunc {
 	}
 }
 
-// kbActor 知识库请求方（tenant + uid）
-func kbActor(r *http.Request) (int64, int64, error) {
+// kbActor 知识库请求方（tenant + uid；uid=UUIDv7 串）
+func kbActor(r *http.Request) (int64, string, error) {
 	uid, err := uidFrom(r)
 	if err != nil {
-		return 0, 0, err
+		return 0, "", err
 	}
 	return httpx.TenantID(r.Context()), uid, nil
 }
@@ -2930,6 +2926,15 @@ func pathID(r *http.Request, name string) (int64, error) {
 	return id, nil
 }
 
+// pathUID 路径段用户 id（UUIDv7 串，uuid 校验防脏值）
+func pathUID(r *http.Request, name string) (string, error) {
+	id := r.PathValue(name)
+	if err := uuid.Validate(id); err != nil {
+		return "", errx.New(errx.CodeBadRequest, "路径用户 ID 非法")
+	}
+	return id, nil
+}
+
 // runMigrate 独立迁移子命令（upgrade.sh 第 3 步 / helm pre-install Job 引用；
 // 与启动自动迁移同实现 bbcpg.Migrate，幂等可重复执行，完成后退出）。
 func runMigrate() {
@@ -2976,7 +2981,7 @@ func runAdminBootstrap(args []string) {
 	repo := orgrepo.NewPostgres(pool)
 	ctx := context.Background()
 	if u, err := repo.GetUserByLogin(ctx, 1, *empno); err == nil && u != nil {
-		log.Fatalf("admin bootstrap: 工号 %s 已存在（uid=%d）——不重复建户、不重置口令；"+
+		log.Fatalf("admin bootstrap: 工号 %s 已存在（uid=%s）——不重复建户、不重置口令；"+
 			"如需重置请走管理端", *empno, u.ID)
 	}
 	hash, err := authservice.HashPassword(*password)
@@ -2995,13 +3000,13 @@ func runAdminBootstrap(args []string) {
 	roleStore := adminrepo.NewPostgresRoles(pool)
 	seedBuiltinRoles(roleStore)
 	grantAdminRole(ctx, roleStore, created.ID)
-	log.Printf("admin bootstrap: 管理员就绪（uid=%d 工号=%s 租户=1，已授予内置「管理员」角色）。"+
+	log.Printf("admin bootstrap: 管理员就绪（uid=%s 工号=%s 租户=1，已授予内置「管理员」角色）。"+
 		"BBC_ADMIN_ACCOUNTS 白名单仅为应急通道，默认无需配置", created.ID, *empno)
 }
 
 // grantAdminRole 给用户挂内置「管理员」角色（幂等：重复授权静默忽略；失败不阻断
 // bootstrap——降级提示走管理端手动授权或应急白名单）
-func grantAdminRole(ctx context.Context, store adminrepo.RoleRepo, userID int64) {
+func grantAdminRole(ctx context.Context, store adminrepo.RoleRepo, userID string) {
 	roles, err := store.ListRoles(ctx, 1)
 	if err != nil {
 		log.Printf("admin bootstrap: 角色读取失败（%v）——可稍后在管理端授权，或配置 BBC_ADMIN_ACCOUNTS 应急", err)
@@ -3027,7 +3032,7 @@ func grantAdminRole(ctx context.Context, store adminrepo.RoleRepo, userID int64)
 func seedDemo(orgRepo orgrepo.Repo, msgRepo messagerepo.Repo) {
 	ctx := context.Background()
 	if u, err := orgRepo.GetUserByLogin(ctx, 1, "alice"); err == nil && u != nil {
-		log.Printf("demo 数据已存在（alice uid=%d），跳过 seed", u.ID)
+		log.Printf("demo 数据已存在（alice uid=%s），跳过 seed", u.ID)
 		return
 	}
 	hash, err := authservice.HashPassword("demo-pass-123")
@@ -3046,7 +3051,7 @@ func seedDemo(orgRepo orgrepo.Repo, msgRepo messagerepo.Repo) {
 			Signature: "少说多做。",
 			Scopes:    []string{"im:message:send"}},
 	}
-	ids := make([]int64, 0, len(users))
+	ids := make([]string, 0, len(users))
 	for _, u := range users {
 		created, err := orgRepo.CreateUser(ctx, u)
 		if err != nil {
@@ -3086,8 +3091,8 @@ func handleAdminDashboard(svc adminapi.AdminService) http.HandlerFunc {
 func handleAdminUsers(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		status, _ := strconv.ParseInt(q.Get("status"), 10, 64)
-		cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
+		status, _ := strconv.Atoi(q.Get("status"))
+		cursor := q.Get("cursor") // 用户 id cursor=uuid 串直通（空=首页）
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		resp, err := svc.ListUsers(r.Context(), httpx.TenantID(r.Context()),
 			q.Get("keyword"), status, cursor, limit)
@@ -3099,8 +3104,8 @@ func handleAdminUsers(svc adminapi.AdminService) http.HandlerFunc {
 	}
 }
 
-// adminActor 管理写请求的操作人（uid）
-func adminActor(r *http.Request) (int64, error) { return uidFrom(r) }
+// adminActor 管理写请求的操作人（uid=UUIDv7 串）
+func adminActor(r *http.Request) (string, error) { return uidFrom(r) }
 
 // handleAdminUserPatch 用户资料/状态（API-ADM-06 PATCH 务实版：v0.1 仅 status 字段）
 func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
@@ -3110,7 +3115,7 @@ func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		targetID, err := pathID(r, "id")
+		targetID, err := pathUID(r, "id")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -3143,7 +3148,7 @@ func handleAdminUserStatus(svc adminapi.AdminService, status int) http.HandlerFu
 			httpx.Fail(w, r, err)
 			return
 		}
-		targetID, err := pathID(r, "id")
+		targetID, err := pathUID(r, "id")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -3560,7 +3565,7 @@ func handleAdminDeleteRole(svc adminapi.AdminService) http.HandlerFunc {
 
 func handleAdminListGrants(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, err := pathID(r, "id")
+		uid, err := pathUID(r, "id")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -3581,7 +3586,7 @@ func handleAdminGrantRole(svc adminapi.AdminService) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		uid, err := pathID(r, "id")
+		uid, err := pathUID(r, "id")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -3749,7 +3754,7 @@ func handleAdminAgentRevoke(svc adminapi.AdminService) http.HandlerFunc {
 			return
 		}
 		var req struct {
-			UserID int64 `json:"user_id"`
+			UserID string `json:"user_id"` // UUIDv7
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			httpx.Fail(w, r, err)
@@ -3767,7 +3772,7 @@ func handleAdminAgentKillswitch(svc adminapi.AdminService, isWrite bool) http.Ha
 	return func(w http.ResponseWriter, r *http.Request) {
 		tenant := httpx.TenantID(r.Context())
 		if !isWrite {
-			on, err := svc.AgentKillswitch(r.Context(), tenant, 0, false)
+			on, err := svc.AgentKillswitch(r.Context(), tenant, "", false)
 			if err != nil {
 				httpx.Fail(w, r, err)
 				return
@@ -3907,7 +3912,7 @@ func handleACLGrant(svc *orgacl.Service) http.HandlerFunc {
 			ResourceType string     `json:"resource_type"`
 			ResourceID   string     `json:"resource_id"`
 			GrantType    int        `json:"grant_type"`
-			GrantTarget  int64      `json:"grant_target"`
+			GrantTarget  string     `json:"grant_target"` // user=uuid 串/dept、role=十进制串
 			Perm         int        `json:"perm"`
 			ExpiresAt    *time.Time `json:"expires_at"`
 		}
@@ -4197,7 +4202,7 @@ func handleDeptMembers(m orgapi.DeptMembershipReaderWriter, users orgapi.UserRea
 				status = u2.Status
 			}
 			items = append(items, map[string]any{
-				"user_id":     strconv.FormatInt(u.UserID, 10),
+				"user_id":     u.UserID,
 				"name":        name,
 				"employee_no": empno,
 				"email":       email,
@@ -4224,8 +4229,8 @@ func handleDeptAttach(m orgapi.DeptMembershipReaderWriter) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		uid, err := strconv.ParseInt(req.UserID, 10, 64)
-		if err != nil || uid <= 0 {
+		uid := req.UserID
+		if err := uuid.Validate(uid); err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "user_id 非法"))
 			return
 		}
@@ -4244,7 +4249,7 @@ func handleDeptDetach(m orgapi.DeptMembershipReaderWriter) http.HandlerFunc {
 			httpx.Fail(w, r, err)
 			return
 		}
-		uid, err := pathID(r, "uid")
+		uid, err := pathUID(r, "uid")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return

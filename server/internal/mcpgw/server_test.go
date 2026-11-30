@@ -21,6 +21,14 @@ import (
 
 const testSecret = "test-secret-0123456789abcdef0123456789abcdef"
 
+// 测试用用户 uid 占位（2026-11-30 切 uuid：sub 必须是 uuid 串，非法即 -32001）
+const (
+	testUID7  = "00000000-0000-0000-0000-000000000007"
+	testUID9  = "00000000-0000-0000-0000-000000000009"
+	testUID3  = "00000000-0000-0000-0000-000000000003"
+	testUID12 = "00000000-0000-0000-0000-000000000012"
+)
+
 type fixture struct {
 	gw        *Gateway
 	agentSigner *agentjwt.Issuer
@@ -66,23 +74,23 @@ func newFixture(t *testing.T) *fixture {
 		Verify: func(_ context.Context, token string) (*authjwt.Claims, error) {
 			return agentVerifier.Verify(token, agentjwt.AudCorp)
 		},
-		KBQuery: func(_ context.Context, tenantID, uid int64, spaceIDs []string, keyword string, topK int) (any, error) {
+		KBQuery: func(_ context.Context, tenantID int64, uid string, spaceIDs []string, keyword string, topK int) (any, error) {
 			f.kbArgs = append(f.kbArgs, map[string]any{
 				"tenant": tenantID, "uid": uid, "space_ids": spaceIDs, "keyword": keyword, "top_k": topK,
 			})
 			return map[string]any{"items": []map[string]any{{"doc_id": "d1", "title": "架构"}}, "took_ms": 3}, nil
 		},
-		ImSend: func(_ context.Context, tenantID, uid, convID int64, msgType string, body json.RawMessage) (any, error) {
+		ImSend: func(_ context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage) (any, error) {
 			f.imSends = append(f.imSends, map[string]any{
 				"tenant": tenantID, "uid": uid, "conv_id": convID, "msg_type": msgType, "body": string(body),
 			})
 			return map[string]any{"msg_id": 801, "seq": 42}, nil
 		},
-		ImHistory: func(_ context.Context, tenantID, uid, convID int64, limit int) ([]string, error) {
+		ImHistory: func(_ context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error) {
 			f.imHistoryCalls = append(f.imHistoryCalls, map[string]any{"tenant": tenantID, "uid": uid, "conv_id": convID, "limit": limit})
 			return []string{"Alice: 报销流程是什么", "【Agent】(done) 1. 提交入口：OA-报销中心…"}, nil
 		},
-		FileUpload: func(_ context.Context, tenantID, uid int64, name, contentType string, convID int64, r io.Reader) (any, error) {
+		FileUpload: func(_ context.Context, tenantID int64, uid string, name, contentType string, convID int64, r io.Reader) (any, error) {
 			data, _ := io.ReadAll(r)
 			f.upLoads = append(f.upLoads, map[string]any{
 				"tenant": tenantID, "uid": uid, "name": name, "content_type": contentType,
@@ -90,7 +98,7 @@ func newFixture(t *testing.T) *fixture {
 			})
 			return map[string]any{"file_id": "91", "name": name, "size": len(data)}, nil
 		},
-		MailRead: func(_ context.Context, tenantID, uid int64, msgID int64, query, folder string, attachOnly bool, limit int) (any, error) {
+		MailRead: func(_ context.Context, tenantID int64, uid string, msgID int64, query, folder string, attachOnly bool, limit int) (any, error) {
 			f.mailReads = append(f.mailReads, map[string]any{
 				"tenant": tenantID, "uid": uid, "msg_id": msgID, "query": query,
 				"folder": folder, "attach_only": attachOnly, "limit": limit,
@@ -100,7 +108,7 @@ func newFixture(t *testing.T) *fixture {
 			}
 			return map[string]any{"items": []map[string]any{{"id": 31, "subject": "方案定稿", "snippet": "请审阅"}}}, nil
 		},
-		MailSend: func(_ context.Context, tenantID, uid int64, to, cc []string, subject, body, inReplyTo string) (any, error) {
+		MailSend: func(_ context.Context, tenantID int64, uid string, to, cc []string, subject, body, inReplyTo string) (any, error) {
 			f.mailSends = append(f.mailSends, map[string]any{
 				"tenant": tenantID, "uid": uid, "to": to, "cc": cc,
 				"subject": subject, "body": body, "in_reply_to": inReplyTo,
@@ -109,25 +117,25 @@ func newFixture(t *testing.T) *fixture {
 		},
 		OrgSearch: func(_ context.Context, tenantID int64, q string, limit int) (any, error) {
 			f.orgSearches = append(f.orgSearches, map[string]any{"tenant": tenantID, "q": q, "limit": limit})
-			return []map[string]any{{"uid": "12", "display_name": "张三", "employee_no": "E001", "org_path": "/公司/研发部"}}, nil
+			return []map[string]any{{"uid": testUID12, "display_name": "张三", "employee_no": "E001", "org_path": "/公司/研发部"}}, nil
 		},
-		ImConvs: func(_ context.Context, uid int64, query string) (any, error) {
+		ImConvs: func(_ context.Context, uid string, query string) (any, error) {
 			f.imConvsCalls = append(f.imConvsCalls, map[string]any{"uid": uid, "query": query})
-			return map[string]any{"items": []map[string]any{{"id": "5", "type": 1, "name": "张三", "peerUid": "12", "lastMsgDigest": "明天见"}}}, nil
+			return map[string]any{"items": []map[string]any{{"id": "5", "type": 1, "name": "张三", "peerUid": testUID12, "lastMsgDigest": "明天见"}}}, nil
 		},
-		ImSearch: func(_ context.Context, uid int64, p ImSearchParams) (any, error) {
+		ImSearch: func(_ context.Context, uid string, p ImSearchParams) (any, error) {
 			f.imSearchCalls = append(f.imSearchCalls, map[string]any{"uid": uid, "keyword": p.Keyword, "conv_id": p.ConvID, "limit": p.Limit})
 			return map[string]any{"items": []map[string]any{{"msg_id": 77, "conv_id": 5, "snippet": "报销流程…"}}}, nil
 		},
-		DocRead: func(_ context.Context, tenantID, uid, docID int64) (any, error) {
+		DocRead: func(_ context.Context, tenantID int64, uid string, docID int64) (any, error) {
 			f.docReads = append(f.docReads, map[string]any{"tenant": tenantID, "uid": uid, "doc_id": docID})
 			return map[string]any{"doc": map[string]any{"id": "3", "title": "部署手册", "status": "ready"}, "chunks": []map[string]any{{"seq": 1, "content": "第一章…"}}}, nil
 		},
-		KbSpaces: func(_ context.Context, tenantID, uid int64) (any, error) {
+		KbSpaces: func(_ context.Context, tenantID int64, uid string) (any, error) {
 			f.kbSpacesCalls = append(f.kbSpacesCalls, map[string]any{"tenant": tenantID, "uid": uid})
 			return []map[string]any{{"id": "1", "name": "公司知识库", "space_type": "company"}}, nil
 		},
-		KbNodes: func(_ context.Context, tenantID, uid, spaceID, parentID int64) (any, error) {
+		KbNodes: func(_ context.Context, tenantID int64, uid string, spaceID, parentID int64) (any, error) {
 			f.kbNodesCalls = append(f.kbNodesCalls, map[string]any{"tenant": tenantID, "uid": uid, "space_id": spaceID, "parent_id": parentID})
 			return map[string]any{"dirs": []map[string]any{{"id": "2", "name": "运维"}}, "docs": []map[string]any{}}, nil
 		},
@@ -135,26 +143,26 @@ func newFixture(t *testing.T) *fixture {
 			f.calendarCalls = append(f.calendarCalls, map[string]any{"tenant": tenantID, "year": year, "month": month})
 			return map[string]any{"year": year, "days": []map[string]any{{"date": fmt.Sprintf("%04d-01-01", year), "type": "holiday"}}}, nil
 		},
-		FileList: func(_ context.Context, tenantID, uid, convID int64) (any, error) {
+		FileList: func(_ context.Context, tenantID int64, uid string, convID int64) (any, error) {
 			f.fileListCalls = append(f.fileListCalls, map[string]any{"tenant": tenantID, "uid": uid, "conv_id": convID})
 			return []map[string]any{{"id": "91", "name": "报告.pdf", "size": 1024}}, nil
 		},
-		PresenceSnapshot: func() map[int64]string {
+		PresenceSnapshot: func() map[string]string {
 			f.presenceCalls++
-			return map[int64]string{7: "online", 12: "offline", 3: "away"}
+			return map[string]string{testUID7: "online", testUID12: "offline", testUID3: "away"}
 		},
-		DocWrite: func(_ context.Context, tenantID, uid, spaceID, nodeID int64, title, format, content string) (any, error) {
+		DocWrite: func(_ context.Context, tenantID int64, uid string, spaceID, nodeID int64, title, format, content string) (any, error) {
 			f.docWrites = append(f.docWrites, map[string]any{
 				"tenant": tenantID, "uid": uid, "space_id": spaceID, "node_id": nodeID,
 				"title": title, "format": format, "content": content,
 			})
 			return map[string]any{"id": "9", "title": title, "status": "ready"}, nil
 		},
-		GroupCreate: func(_ context.Context, uid int64, name string, memberIDs []string) (any, error) {
+		GroupCreate: func(_ context.Context, uid string, name string, memberIDs []string) (any, error) {
 			f.groupCreates = append(f.groupCreates, map[string]any{"uid": uid, "name": name, "members": memberIDs})
 			return map[string]any{"id": "77", "type": 2, "name": name, "memberCount": len(memberIDs) + 1}, nil
 		},
-		GroupInvite: func(_ context.Context, uid, convID int64, uids []string) error {
+		GroupInvite: func(_ context.Context, uid string, convID int64, uids []string) error {
 			f.groupInvites = append(f.groupInvites, map[string]any{"uid": uid, "conv_id": convID, "uids": uids})
 			return nil
 		},
@@ -214,7 +222,7 @@ func errCode(t *testing.T, v map[string]any) float64 {
 
 func TestInitializeHandshake(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"bbrt","version":"0.1"}}}`, tok)
 	if rec.Code != 200 {
 		t.Fatalf("initialize 状态码 %d", rec.Code)
@@ -238,7 +246,7 @@ func TestInitializeWithoutTokenRejected(t *testing.T) {
 
 func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
 	if len(tools) != 18 {
@@ -274,7 +282,7 @@ func TestTrialGatedKbToolsHidden(t *testing.T) {
 		"kb_query": true, "doc_read": true, "kb_spaces": true, "kb_nodes": true,
 	}
 
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":30,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
 	if len(tools) != 14 {
@@ -295,7 +303,7 @@ func TestTrialGatedKbToolsHidden(t *testing.T) {
 
 func TestCallKbQueryHappyPathBearer(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kb_query","arguments":{"keyword":"架构","top_k":5},"_meta":{"bbcAct":"agent:sess-1"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
@@ -309,12 +317,12 @@ func TestCallKbQueryHappyPathBearer(t *testing.T) {
 		t.Fatalf("text 应含 KB 结果 JSON: %v", content["text"])
 	}
 	// 闭包收到主体上下文（② 传播 → 防线三依据）
-	if len(f.kbArgs) != 1 || f.kbArgs[0]["uid"] != int64(7) || f.kbArgs[0]["top_k"] != 5 {
+	if len(f.kbArgs) != 1 || f.kbArgs[0]["uid"] != testUID7 || f.kbArgs[0]["top_k"] != 5 {
 		t.Fatalf("KBQuery 参数: %v", f.kbArgs)
 	}
 	// 审计（③ 归因，D38 批3：act 权威源=票内 act；请求 _meta.bbcAct 已退役被忽略，
 	// 非 OBO 用户票无 act → 审计 Act 空）
-	if len(f.audits) != 1 || !f.audits[0].OK || f.audits[0].Subject != 7 || f.audits[0].Tool != "kb_query" || f.audits[0].Act != "" {
+	if len(f.audits) != 1 || !f.audits[0].OK || f.audits[0].Subject != testUID7 || f.audits[0].Tool != "kb_query" || f.audits[0].Act != "" {
 		t.Fatalf("审计行: %+v", f.audits)
 	}
 }
@@ -322,14 +330,14 @@ func TestCallKbQueryHappyPathBearer(t *testing.T) {
 func TestCallKbQueryMetaOboFallback(t *testing.T) {
 	// stdio 语义身份随行：无 Authorization 头，OBO 在 params._meta.bbcObo
 	f := newFixture(t)
-	obo := f.mint(t, "9", true, "kb:query:use")
+	obo := f.mint(t, testUID9, true, "kb:query:use")
 	body := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"kb_query","arguments":{"keyword":"x"},"_meta":{"bbcObo":"` + obo + `","bbcAct":"expert:ppt:a1"}}}`
 	rec := post(t, f.gw, body, "")
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
 		t.Fatalf("OBO 带 scope 应放行: %v", res)
 	}
-	if f.kbArgs[0]["uid"] != int64(9) {
+	if f.kbArgs[0]["uid"] != testUID9 {
 		t.Fatalf("主体应取 OBO sub=9: %v", f.kbArgs)
 	}
 	// D38 批3：act=票内 act.sub（sess-1）；meta bbcAct 已退役被忽略；bbcObo meta 主体兜底仍生效
@@ -340,7 +348,7 @@ func TestCallKbQueryMetaOboFallback(t *testing.T) {
 
 func TestCallOboMissingScopeDenied(t *testing.T) {
 	f := newFixture(t)
-	obo := f.mint(t, "9", true, "im:message:send") // 无 kb:query:use
+	obo := f.mint(t, testUID9, true, "im:message:send") // 无 kb:query:use
 	body := `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"kb_query","arguments":{"keyword":"x"},"_meta":{"bbcObo":"` + obo + `"}}}`
 	rec := post(t, f.gw, body, "")
 	if code := errCode(t, decode(t, rec)); code != codeScopeDenied {
@@ -364,7 +372,7 @@ func TestCallNoTokenRejected(t *testing.T) {
 
 func TestCallUnknownTool(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"app_write","arguments":{}}}`, tok)
 	if code := errCode(t, decode(t, rec)); code != codeUnknownTool {
 		t.Fatalf("未知工具应 -32003（app_write 为 09 篇类别占位名，未供给），得到 %v", code)
@@ -373,14 +381,14 @@ func TestCallUnknownTool(t *testing.T) {
 
 func TestCallImSendTextAndCard(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	// text 形态
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"im_send","arguments":{"conv_id":5,"msg_type":"text","text":"部署完成"},"_meta":{"bbcAct":"agent:s1"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
 		t.Fatalf("应成功: %v", res)
 	}
-	if len(f.imSends) != 1 || f.imSends[0]["uid"] != int64(7) || f.imSends[0]["conv_id"] != int64(5) ||
+	if len(f.imSends) != 1 || f.imSends[0]["uid"] != testUID7 || f.imSends[0]["conv_id"] != int64(5) ||
 		f.imSends[0]["msg_type"] != "text" || !strings.Contains(f.imSends[0]["body"].(string), "部署完成") {
 		t.Fatalf("ImSend 参数: %+v", f.imSends)
 	}
@@ -404,7 +412,7 @@ func TestCallImSendTextAndCard(t *testing.T) {
 		}
 	}
 	// OBO 缺 im:message:send → 防线二拒绝（高风险工具 scope 强制）
-	obo := f.mint(t, "9", true, "kb:query:use")
+	obo := f.mint(t, testUID9, true, "kb:query:use")
 	body := `{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"im_send","arguments":{"conv_id":5,"msg_type":"text","text":"x"},"_meta":{"bbcObo":"` + obo + `"}}}`
 	if code := errCode(t, decode(t, post(t, f.gw, body, ""))); code != codeScopeDenied {
 		t.Fatal("OBO 缺 im:message:send 应 -32002")
@@ -413,7 +421,7 @@ func TestCallImSendTextAndCard(t *testing.T) {
 
 func TestCallFileUploadHappyAndValidation(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	b64 := base64.StdEncoding.EncodeToString([]byte("hello-bytes-123"))
 	body := `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"file_upload","arguments":{"filename":"报告.txt","content_b64":"` + b64 + `","content_type":"text/plain","conv_id":5}}}`
 	rec := post(t, f.gw, body, tok)
@@ -436,13 +444,13 @@ func TestCallFileUploadHappyAndValidation(t *testing.T) {
 		}
 	}
 	// OBO 缺 file:upload → 拒绝
-	obo := f.mint(t, "9", true, "im:message:send")
+	obo := f.mint(t, testUID9, true, "im:message:send")
 	b := `{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"file_upload","arguments":{"filename":"a.txt","content_b64":"` + b64 + `"},"_meta":{"bbcObo":"` + obo + `"}}}`
 	if code := errCode(t, decode(t, post(t, f.gw, b, ""))); code != codeScopeDenied {
 		t.Fatal("OBO 缺 file:upload 应 -32002")
 	}
 	// 域业务失败（如超 20MB）→ isError 结果
-	f.gw.opts.FileUpload = func(context.Context, int64, int64, string, string, int64, io.Reader) (any, error) {
+	f.gw.opts.FileUpload = func(context.Context, int64, string, string, string, int64, io.Reader) (any, error) {
 		return nil, context.DeadlineExceeded
 	}
 	rec = post(t, f.gw, body, tok)
@@ -453,7 +461,7 @@ func TestCallFileUploadHappyAndValidation(t *testing.T) {
 
 func TestCallInvalidParams(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	for _, args := range []string{`{}`, `{"keyword":""}`, `{"keyword":"` + strings.Repeat("长", 513) + `"}`, `{"keyword":"x","top_k":21}`} {
 		body := `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"kb_query","arguments":` + args + `}}`
 		if code := errCode(t, decode(t, post(t, f.gw, body, tok))); code != codeInvalidParams {
@@ -465,10 +473,10 @@ func TestCallInvalidParams(t *testing.T) {
 func TestKbBusinessErrorIsToolResultNotRpcError(t *testing.T) {
 	// MCP 语义：业务失败 = isError 结果（模型自行处置），非 JSON-RPC error
 	f := newFixture(t)
-	f.gw.opts.KBQuery = func(context.Context, int64, int64, []string, string, int) (any, error) {
+	f.gw.opts.KBQuery = func(context.Context, int64, string, []string, string, int) (any, error) {
 		return nil, context.DeadlineExceeded
 	}
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"kb_query","arguments":{"keyword":"x"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] != true {
@@ -478,7 +486,7 @@ func TestKbBusinessErrorIsToolResultNotRpcError(t *testing.T) {
 
 func TestUnknownMethod(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}`, tok)
 	if code := errCode(t, decode(t, rec)); code != codeMethodNotFound {
 		t.Fatalf("应 -32601，得到 %v", code)
@@ -487,7 +495,7 @@ func TestUnknownMethod(t *testing.T) {
 
 func TestNotificationAcceptedSilently(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`, tok)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("通知应 202，得到 %d", rec.Code)
@@ -496,7 +504,7 @@ func TestNotificationAcceptedSilently(t *testing.T) {
 
 func TestPing(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":11,"method":"ping"}`, tok)
 	if decode(t, rec)["result"] == nil {
 		t.Fatal("ping 应回空 result")
@@ -516,7 +524,7 @@ func TestGetRejected(t *testing.T) {
 // mail_read/mail_send 供给（22 §4.7）：三态读取/发送链路/参数与 scope 防线
 func TestMailToolsSupply(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	// ① 列表（folder 默认 inbox）
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"mail_read","arguments":{"limit":5}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
@@ -548,14 +556,14 @@ func TestMailToolsSupply(t *testing.T) {
 
 func TestMailSendSupply(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "7", false)
+	tok := f.mint(t, testUID7, false)
 	// 发送成功：主体传播+检查链入域
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"mail_send","arguments":{"to":["E100002@corp.company.internal"],"subject":"评审邀请","body":"请审阅","cc":["E100003@corp.company.internal"]},"_meta":{"bbcAct":"agent:sess-m"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true || !strings.Contains(rec.Body.String(), "delivered") {
 		t.Fatalf("发送应成功: %v", res)
 	}
-	if len(f.mailSends) != 1 || f.mailSends[0]["uid"] != int64(7) || len(f.mailSends[0]["cc"].([]string)) != 1 {
+	if len(f.mailSends) != 1 || f.mailSends[0]["uid"] != testUID7 || len(f.mailSends[0]["cc"].([]string)) != 1 {
 		t.Fatalf("发送链路: %v", f.mailSends)
 	}
 	// D38 批3：act 权威源=票内（非 OBO 用户票无 act → 空；meta bbcAct 忽略）
@@ -569,7 +577,7 @@ func TestMailSendSupply(t *testing.T) {
 	}
 	// OBO 缺 mail scope → 防线二（-32002）
 	f2 := newFixture(t)
-	obo := f2.mint(t, "9", true, "im:message:send") // 无 mail:agent_tool
+	obo := f2.mint(t, testUID9, true, "im:message:send") // 无 mail:agent_tool
 	body := `{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"mail_send","arguments":{"to":["x@corp.company.internal"],"subject":"s","body":"b"},"_meta":{"bbcObo":"` + obo + `"}}}`
 	rec = post(t, f2.gw, body, "")
 	if c := errCode(t, decode(t, rec)); c != -32002 {
@@ -580,7 +588,7 @@ func TestMailSendSupply(t *testing.T) {
 // im_history（D18 §3.5 agent 自读上下文）：默认 limit=50 透传、结果行进 text 通道
 func TestCallImHistory(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"im_history","arguments":{"conv_id":7},"_meta":{"bbcAct":"agent:sess-2"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
@@ -601,7 +609,7 @@ func TestCallImHistory(t *testing.T) {
 // org_search：happy path 透传 tenant/uid，默认 limit=20
 func TestCallOrgSearch(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"org_search","arguments":{"query":"zhangsan"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
@@ -623,7 +631,7 @@ func TestCallOrgSearch(t *testing.T) {
 // im_convs + im_search：人名→conv_id 反查入口 + 全局检索投影
 func TestCallImConvsAndSearch(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"im_convs","arguments":{"query":"张三"}}}`, tok)
 	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
 		t.Fatalf("im_convs 应成功: %v", res)
@@ -643,7 +651,7 @@ func TestCallImConvsAndSearch(t *testing.T) {
 // doc_read/kb_spaces/kb_nodes：KB 全文通道与结构浏览
 func TestCallKbReadTools(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"doc_read","arguments":{"doc_id":3}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if text := res["content"].([]any)[0].(map[string]any)["text"].(string); !strings.Contains(text, "部署手册") || !strings.Contains(text, "chunks") {
@@ -664,7 +672,7 @@ func TestCallKbReadTools(t *testing.T) {
 // calendar_query：默认当前年；file_list：conv_id=0 我的云盘
 func TestCallCalendarAndFileList(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"calendar_query","arguments":{}}}`, tok)
 	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
 		t.Fatalf("calendar_query 应成功: %v", res)
@@ -678,10 +686,10 @@ func TestCallCalendarAndFileList(t *testing.T) {
 	}
 }
 
-// presences：全量快照 uid 升序；uids 过滤
+// presences：全量快照 uid 升序（uuid 串字典序）；uids 过滤
 func TestCallPresences(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"presences","arguments":{}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
@@ -691,12 +699,13 @@ func TestCallPresences(t *testing.T) {
 	if err := json.Unmarshal([]byte(text), &v); err != nil {
 		t.Fatalf("presences 结果非法: %v", err)
 	}
-	if len(v.Items) != 3 || v.Items[0]["uid"] != "3" || v.Items[2]["uid"] != "12" {
+	// 字典序升序：…0003 < …0007 < …0012（uuid 串逐字符比较）
+	if len(v.Items) != 3 || v.Items[0]["uid"] != testUID3 || v.Items[2]["uid"] != testUID12 {
 		t.Fatalf("presences 全量应 3 条 uid 升序: %+v", v.Items)
 	}
-	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"presences","arguments":{"uids":[7]}}}`, tok)
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"presences","arguments":{"uids":["` + testUID7 + `"]}}}`, tok)
 	text = decode(t, rec)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
-	if err := json.Unmarshal([]byte(text), &v); err != nil || len(v.Items) != 1 || v.Items[0]["uid"] != "7" {
+	if err := json.Unmarshal([]byte(text), &v); err != nil || len(v.Items) != 1 || v.Items[0]["uid"] != testUID7 {
 		t.Fatalf("presences uids 过滤应仅 1 条: %+v err=%v", v.Items, err)
 	}
 }
@@ -704,7 +713,7 @@ func TestCallPresences(t *testing.T) {
 // B1 工具 OBO scope 防线二：doc_read 缺 doc:file:view → -32002 不触域
 func TestB1OboMissingScopeDenied(t *testing.T) {
 	f := newFixture(t)
-	obo := f.mint(t, "9", true, "kb:query:use") // 无 doc:file:view
+	obo := f.mint(t, testUID9, true, "kb:query:use") // 无 doc:file:view
 	body := `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"doc_read","arguments":{"doc_id":3},"_meta":{"bbcObo":"` + obo + `"}}}`
 	rec := post(t, f.gw, body, "")
 	if c := errCode(t, decode(t, rec)); c != codeScopeDenied {
@@ -720,7 +729,7 @@ func TestB1OboMissingScopeDenied(t *testing.T) {
 // doc_write：happy 透传 + 校验 + OBO scope
 func TestCallDocWrite(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"doc_write","arguments":{"space_id":1,"title":"部署手册","content":"# 一\n步骤…","format":"markdown"}}}`, tok)
 	res := decode(t, rec)["result"].(map[string]any)
 	if res["isError"] == true {
@@ -741,7 +750,7 @@ func TestCallDocWrite(t *testing.T) {
 	}
 	// OBO 缺 doc:file:edit → -32002 不触域
 	f2 := newFixture(t)
-	obo := f2.mint(t, "9", true, "doc:file:view") // 无 edit
+	obo := f2.mint(t, testUID9, true, "doc:file:view") // 无 edit
 	body := `{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"doc_write","arguments":{"space_id":1,"title":"t","content":"x"},"_meta":{"bbcObo":"` + obo + `"}}}`
 	rec = post(t, f2.gw, body, "")
 	if c := errCode(t, decode(t, rec)); c != codeScopeDenied {
@@ -755,7 +764,7 @@ func TestCallDocWrite(t *testing.T) {
 // im_send 扩 file：body={file_id,name}；缺 file_id → -32602；name 缺省 "file"
 func TestCallImSendFile(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"im_send","arguments":{"conv_id":5,"msg_type":"file","file_id":91,"name":"报告.pdf"}}}`, tok)
 	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
 		t.Fatalf("im_send file 应成功: %v", res)
@@ -791,7 +800,7 @@ func TestCallImSendFile(t *testing.T) {
 
 func TestCallGroupTools(t *testing.T) {
 	f := newFixture(t)
-	tok := f.mint(t, "9", false)
+	tok := f.mint(t, testUID9, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"group_create","arguments":{"name":"项目组","member_uids":["12","15"]}}}`, tok)
 	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
 		t.Fatalf("group_create 应成功: %v", res)
@@ -817,7 +826,7 @@ func TestCallGroupTools(t *testing.T) {
 	}
 	// OBO 缺 im:conv:manage → -32002 不触域
 	f2 := newFixture(t)
-	obo := f2.mint(t, "9", true, "im:message:send")
+	obo := f2.mint(t, testUID9, true, "im:message:send")
 	body := `{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"group_create","arguments":{"name":"x","member_uids":["1"]},"_meta":{"bbcObo":"` + obo + `"}}}`
 	rec = post(t, f2.gw, body, "")
 	if c := errCode(t, decode(t, rec)); c != codeScopeDenied {

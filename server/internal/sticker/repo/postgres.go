@@ -8,6 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // Postgres PG 仓储
@@ -27,7 +29,7 @@ func (p *Postgres) InsertSet(ctx context.Context, s Set) (Set, error) {
 
 func (p *Postgres) GetSet(ctx context.Context, id int64) (*Set, error) {
 	var s Set
-	var owner *int64
+	var owner *string
 	err := p.pool.QueryRow(ctx,
 		`SELECT id, tenant_id, name, cover_file_id, owner_id, status FROM sticker_set WHERE id=$1`, id).
 		Scan(&s.ID, &s.TenantID, &s.Name, &s.CoverFileID, &owner, &s.Status)
@@ -39,6 +41,8 @@ func (p *Postgres) GetSet(ctx context.Context, id int64) (*Set, error) {
 	}
 	if owner != nil {
 		s.OwnerID = *owner
+	} else {
+		s.OwnerID = ids.Nil // owner NULL=公共集（Go 侧 ids.Nil 哨兵同构）
 	}
 	return &s, nil
 }
@@ -53,12 +57,14 @@ func (p *Postgres) ListSets(ctx context.Context, tenantID int64) ([]Set, error) 
 	out := []Set{}
 	for rows.Next() {
 		var s Set
-		var owner *int64
+		var owner *string
 		if err := rows.Scan(&s.ID, &s.TenantID, &s.Name, &s.CoverFileID, &owner, &s.Status); err != nil {
 			return nil, err
 		}
 		if owner != nil {
 			s.OwnerID = *owner
+		} else {
+			s.OwnerID = ids.Nil
 		}
 		out = append(out, s)
 	}
@@ -155,9 +161,9 @@ func (p *Postgres) DeleteItem(ctx context.Context, id int64) error {
 	return nil
 }
 
-// nilIfZero owner_id 0（公共集）→ NULL
-func nilIfZero(v int64) *int64 {
-	if v == 0 {
+// nilIfZero owner_id ids.Nil（公共集哨兵）→ NULL
+func nilIfZero(v string) *string {
+	if v == ids.Nil {
 		return nil
 	}
 	return &v

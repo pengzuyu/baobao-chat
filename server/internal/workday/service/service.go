@@ -31,7 +31,7 @@ type Options struct {
 	// Now 时钟注入（测试）
 	Now func() time.Time
 	// Audit 管理端写操作审计回调（main 装配接 admin 域；nil=跳过）
-	Audit func(ctx context.Context, tenantID, operatorID int64, action, target string, detail map[string]any) error
+	Audit func(ctx context.Context, tenantID int64, operatorID string, action, target string, detail map[string]any) error
 }
 
 func (o *Options) fillDefaults() {
@@ -172,7 +172,7 @@ func (s *Service) Export(ctx context.Context, tenantID int64, year int, region s
 // ── 写 ──────────────────────────────────────────────────────────────────────
 
 // UpsertDays 批量设置例外（等于默认规则且无名称 → 归一为删除）
-func (s *Service) UpsertDays(ctx context.Context, tenantID, operatorID int64, year int, days []workdayapi.DayInput) error {
+func (s *Service) UpsertDays(ctx context.Context, tenantID int64, operatorID string, year int, days []workdayapi.DayInput) error {
 	if err := validateYear(year); err != nil {
 		return err
 	}
@@ -225,7 +225,7 @@ func (s *Service) UpsertDays(ctx context.Context, tenantID, operatorID int64, ye
 }
 
 // ResetDays 恢复默认（dates 空=整年）
-func (s *Service) ResetDays(ctx context.Context, tenantID, operatorID int64, year int, dates []string) error {
+func (s *Service) ResetDays(ctx context.Context, tenantID int64, operatorID string, year int, dates []string) error {
 	if err := validateYear(year); err != nil {
 		return err
 	}
@@ -263,7 +263,7 @@ func (s *Service) ResetDays(ctx context.Context, tenantID, operatorID int64, yea
 }
 
 // Import JSON 导入：dryRun 只算差异；merge 叠加、replace 以默认规则为底重放
-func (s *Service) Import(ctx context.Context, tenantID, operatorID int64, req workdayapi.ImportReq) (*workdayapi.ImportResult, error) {
+func (s *Service) Import(ctx context.Context, tenantID int64, operatorID string, req workdayapi.ImportReq) (*workdayapi.ImportResult, error) {
 	if req.Version != 0 && req.Version != 1 {
 		return nil, errx.New(errx.CodeWorkdayImportInvalid, "不支持的 version")
 	}
@@ -404,7 +404,7 @@ func (s *Service) Import(ctx context.Context, tenantID, operatorID int64, req wo
 	return res, nil
 }
 
-func (s *Service) audit(ctx context.Context, tenantID, operatorID int64, action string, year int, detail map[string]any) {
+func (s *Service) audit(ctx context.Context, tenantID int64, operatorID string, action string, year int, detail map[string]any) {
 	if s.opts.Audit == nil {
 		return
 	}

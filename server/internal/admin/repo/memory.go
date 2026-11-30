@@ -278,7 +278,7 @@ func (s *roleStore) DeleteUserRole(_ context.Context, tenantID, id int64) error 
 	return nil
 }
 
-func (s *roleStore) ListUserRoles(_ context.Context, tenantID int64, userID int64) ([]UserRole, error) {
+func (s *roleStore) ListUserRoles(_ context.Context, tenantID int64, userID string) ([]UserRole, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := []UserRole{}
@@ -304,10 +304,10 @@ func (s *roleStore) GetUserRole(_ context.Context, tenantID, grantID int64) (Use
 	return g, nil
 }
 
-func (s *roleStore) UserIDsOfRole(_ context.Context, tenantID, roleID int64) ([]int64, error) {
+func (s *roleStore) UserIDsOfRole(_ context.Context, tenantID, roleID int64) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := []int64{}
+	out := []string{}
 	for _, g := range s.grants {
 		if g.TenantID == tenantID && g.RoleID == roleID {
 			out = append(out, g.UserID)
@@ -316,7 +316,7 @@ func (s *roleStore) UserIDsOfRole(_ context.Context, tenantID, roleID int64) ([]
 	return out, nil
 }
 
-func (s *roleStore) PermissionPointsOf(_ context.Context, tenantID int64, userID int64) ([]string, error) {
+func (s *roleStore) PermissionPointsOf(_ context.Context, tenantID int64, userID string) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	seen := map[string]struct{}{}

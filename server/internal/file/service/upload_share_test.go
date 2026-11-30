@@ -46,12 +46,12 @@ func TestChunkedUploadFullFlow(t *testing.T) {
 	sha := shaOf(content)
 
 	// check 未命中
-	chk, err := svc.Check(ctx, 1, 7, fileapi.CheckReq{SHA256: sha, Size: int64(len(content)), Name: "大文件.bin"})
+	chk, err := svc.Check(ctx, 1, "7", fileapi.CheckReq{SHA256: sha, Size: int64(len(content)), Name: "大文件.bin"})
 	if err != nil || chk.Dedup {
 		t.Fatalf("check 应未命中: %+v %v", chk, err)
 	}
 	// init
-	init, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{
+	init, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{
 		SHA256: sha, Size: int64(len(content)), Name: "大文件.bin", PartSize: partSize,
 	})
 	if err != nil {
@@ -69,29 +69,29 @@ func TestChunkedUploadFullFlow(t *testing.T) {
 		}
 		return content[start:end]
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 3, bytes.NewReader(part(3))); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 3, bytes.NewReader(part(3))); err != nil {
 		t.Fatalf("part3: %v", err)
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader(part(1))); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader(part(1))); err != nil {
 		t.Fatalf("part1: %v", err)
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader(part(1))); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader(part(1))); err != nil {
 		t.Fatalf("part1 重传（覆盖）: %v", err)
 	}
 	// 位图（断点续传）
-	st, err := svc.UploadStatus(ctx, 1, 7, init.UploadID, 0)
+	st, err := svc.UploadStatus(ctx, 1, "7", init.UploadID, 0)
 	if err != nil || len(st.Received) != 2 || st.Received[0] != 1 || st.Received[1] != 3 {
 		t.Fatalf("位图应 [1,3]: %+v %v", st, err)
 	}
 	// 缺片 complete → 4007
-	if _, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID); codeOf(t, err) != errx.CodeFilePartMissing {
+	if _, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID); codeOf(t, err) != errx.CodeFilePartMissing {
 		t.Fatal("缺片应 4007")
 	}
 	// 补片 + complete
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 2, bytes.NewReader(part(2))); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 2, bytes.NewReader(part(2))); err != nil {
 		t.Fatalf("part2: %v", err)
 	}
-	done, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID)
+	done, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID)
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestChunkedUploadFullFlow(t *testing.T) {
 	}
 	// 内容可下载且字节一致（file_id 取 complete 回执——不假定行号）
 	gotID, _ := strconv.ParseInt(done.FileID, 10, 64)
-	ticket, err := svc.IssueTicket(ctx, 1, 7, gotID)
+	ticket, err := svc.IssueTicket(ctx, 1, "7", gotID)
 	if err != nil {
 		t.Fatalf("ticket: %v", err)
 	}
@@ -115,17 +115,17 @@ func TestChunkedUploadFullFlow(t *testing.T) {
 		t.Fatalf("内容不一致：got %d bytes", len(got))
 	}
 	// complete 幂等（重试回放同结果）
-	again, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID)
+	again, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID)
 	if err != nil || again.FileID != done.FileID {
 		t.Fatalf("complete 幂等: %+v %v", again, err)
 	}
 	// check 命中（秒传）
-	chk2, err := svc.Check(ctx, 1, 7, fileapi.CheckReq{SHA256: sha, Size: int64(len(content)), Name: "另一名.bin"})
+	chk2, err := svc.Check(ctx, 1, "7", fileapi.CheckReq{SHA256: sha, Size: int64(len(content)), Name: "另一名.bin"})
 	if err != nil || !chk2.Dedup || chk2.FileID != done.FileID {
 		t.Fatalf("check 应命中: %+v %v", chk2, err)
 	}
 	// init 秒传命中直接建行返回
-	init2, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{SHA256: sha, Size: 1, Name: "x.bin"})
+	init2, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{SHA256: sha, Size: 1, Name: "x.bin"})
 	if err != nil || !init2.Dedup || init2.FileID != done.FileID {
 		t.Fatalf("init 秒传: %+v %v", init2, err)
 	}
@@ -136,17 +136,17 @@ func TestCompleteSHA256MismatchInvalidates(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
 	content := []byte("actual content")
-	init, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{
+	init, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{
 		SHA256: shaOf([]byte("declared other")), Size: int64(len(content)),
 		Name: "m.bin", PartSize: 1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader(content)); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader(content)); err != nil {
 		t.Fatalf("part: %v", err)
 	}
-	if _, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID); codeOf(t, err) != errx.CodeFileSHA256Mismatch {
+	if _, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID); codeOf(t, err) != errx.CodeFileSHA256Mismatch {
 		t.Fatal("指纹不符应 4006")
 	}
 }
@@ -156,29 +156,29 @@ func TestUploadSessionValidation(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
 	content := []byte("x")
-	init, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{
+	init, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{
 		SHA256: shaOf(content), Size: 1, Name: "a.bin", PartSize: 1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 5, bytes.NewReader(content)); codeOf(t, err) != errx.CodeBadRequest {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 5, bytes.NewReader(content)); codeOf(t, err) != errx.CodeBadRequest {
 		t.Fatal("越界分片号应 4001")
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader(bytes.Repeat([]byte("y"), 2<<20))); codeOf(t, err) != errx.CodeFileSizeLimit {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader(bytes.Repeat([]byte("y"), 2<<20))); codeOf(t, err) != errx.CodeFileSizeLimit {
 		t.Fatal("超片应 4009")
 	}
-	if err := svc.UploadPart(ctx, 1, 8, init.UploadID, 1, bytes.NewReader(content)); codeOf(t, err) != errx.CodeFileUploadExpired {
+	if err := svc.UploadPart(ctx, 1, "8", init.UploadID, 1, bytes.NewReader(content)); codeOf(t, err) != errx.CodeFileUploadExpired {
 		t.Fatal("他人会话应 4008 口径拒绝")
 	}
-	if _, err := svc.UploadStatus(ctx, 1, 7, "nope", 0); codeOf(t, err) != errx.CodeFileUploadExpired {
+	if _, err := svc.UploadStatus(ctx, 1, "7", "nope", 0); codeOf(t, err) != errx.CodeFileUploadExpired {
 		t.Fatal("未知会话应 4008")
 	}
 	// 策略：黑名单/超限/名字非法在 check/init 双入口一致拒绝
-	if _, err := svc.Check(ctx, 1, 7, fileapi.CheckReq{SHA256: shaOf(content), Size: 1, Name: "x.exe"}); codeOf(t, err) != errx.CodeFileTypeForbidden {
+	if _, err := svc.Check(ctx, 1, "7", fileapi.CheckReq{SHA256: shaOf(content), Size: 1, Name: "x.exe"}); codeOf(t, err) != errx.CodeFileTypeForbidden {
 		t.Fatal("黑名单应 4002")
 	}
-	if _, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{SHA256: shaOf(content), Size: 99 << 20, Name: "x.bin"}); codeOf(t, err) != errx.CodeFileSizeLimit {
+	if _, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{SHA256: shaOf(content), Size: 99 << 20, Name: "x.bin"}); codeOf(t, err) != errx.CodeFileSizeLimit {
 		t.Fatal("超限应 4009")
 	}
 }
@@ -188,12 +188,12 @@ func TestTransferRecordMirror(t *testing.T) {
 	ctx := context.Background()
 
 	// ① multipart 上传 → up/done 行（file_name 联查）
-	up, err := svc.Upload(ctx, 1, 7, "直传.txt", "text/plain", 0, strings.NewReader("direct"))
+	up, err := svc.Upload(ctx, 1, "7", "直传.txt", "text/plain", 0, strings.NewReader("direct"))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
 	// ② 票据下载 → down/transferring 行
-	ticket, err := svc.IssueTicket(ctx, 1, 7, mustParseID(t, up.ID))
+	ticket, err := svc.IssueTicket(ctx, 1, "7", mustParseID(t, up.ID))
 	if err != nil {
 		t.Fatalf("ticket: %v", err)
 	}
@@ -202,29 +202,29 @@ func TestTransferRecordMirror(t *testing.T) {
 	}
 	// ③ 分片：init → queued；part → transferring；再来一片 → resuming；complete → done+file_id
 	content := bytes.Repeat([]byte("rec-"), 600000) // 2.4MB → 3 片
-	init, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{
+	init, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{
 		SHA256: shaOf(content), Size: int64(len(content)), Name: "分片.bin", PartSize: 1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader(content[0:1<<20]))
-	svc.UploadPart(ctx, 1, 7, init.UploadID, 2, bytes.NewReader(content[1<<20:2<<20]))
-	done, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID)
+	svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader(content[0:1<<20]))
+	svc.UploadPart(ctx, 1, "7", init.UploadID, 2, bytes.NewReader(content[1<<20:2<<20]))
+	done, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID)
 	_ = done
 	if err != nil { // 缺片 4007 → failed 行（error_code 记 4007）
 		if codeOf(t, err) != errx.CodeFilePartMissing {
 			t.Fatalf("应 4007: %v", err)
 		}
 	}
-	svc.UploadPart(ctx, 1, 7, init.UploadID, 3, bytes.NewReader(content[2<<20:]))
-	done, err = svc.CompleteUpload(ctx, 1, 7, init.UploadID)
+	svc.UploadPart(ctx, 1, "7", init.UploadID, 3, bytes.NewReader(content[2<<20:]))
+	done, err = svc.CompleteUpload(ctx, 1, "7", init.UploadID)
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 
 	// 断言：状态轨迹与过滤
-	all, err := svc.ListTransfers(ctx, 1, 7, 0, 50)
+	all, err := svc.ListTransfers(ctx, 1, "7", 0, 50)
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -255,12 +255,12 @@ func TestTransferRecordMirror(t *testing.T) {
 		t.Fatalf("分片行: %+v", chunked)
 	}
 	// direction 过滤
-	ups, _ := svc.ListTransfers(ctx, 1, 7, 1, 50)
+	ups, _ := svc.ListTransfers(ctx, 1, "7", 1, 50)
 	if len(ups) != 2 {
 		t.Fatalf("direction=1 应 2 行: %d", len(ups))
 	}
 	// 他人不可见
-	other, _ := svc.ListTransfers(ctx, 1, 8, 0, 50)
+	other, _ := svc.ListTransfers(ctx, 1, "8", 0, 50)
 	if len(other) != 0 {
 		t.Fatalf("他人应 0 行: %d", len(other))
 	}
@@ -270,19 +270,19 @@ func TestTransferRecordMirror(t *testing.T) {
 func TestTransferRecordFailedOnMismatch(t *testing.T) {
 	svc := newUploadFixture(t)
 	ctx := context.Background()
-	init, err := svc.InitUpload(ctx, 1, 7, fileapi.UploadInitReq{
+	init, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{
 		SHA256: shaOf([]byte("declared")), Size: 13, Name: "m.bin", PartSize: 1 << 20,
 	})
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	if err := svc.UploadPart(ctx, 1, 7, init.UploadID, 1, bytes.NewReader([]byte("actual bytes!"))); err != nil {
+	if err := svc.UploadPart(ctx, 1, "7", init.UploadID, 1, bytes.NewReader([]byte("actual bytes!"))); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CompleteUpload(ctx, 1, 7, init.UploadID); codeOf(t, err) != errx.CodeFileSHA256Mismatch {
+	if _, err := svc.CompleteUpload(ctx, 1, "7", init.UploadID); codeOf(t, err) != errx.CodeFileSHA256Mismatch {
 		t.Fatal("应 4006")
 	}
-	rows, _ := svc.ListTransfers(ctx, 1, 7, 1, 10)
+	rows, _ := svc.ListTransfers(ctx, 1, "7", 1, 10)
 	if len(rows) != 1 || rows[0].State != "failed" || rows[0].ErrorCode != 4006 {
 		t.Fatalf("failed 行: %+v", rows)
 	}

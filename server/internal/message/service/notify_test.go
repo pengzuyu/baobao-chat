@@ -55,10 +55,10 @@ func seedNotifyFixture(t *testing.T) (*Service, *messagerepo.Memory, *eventbus.I
 		t.Fatal(err)
 	}
 	for _, m := range []messagerepo.Member{
-		{ConvID: c1.ID, UserID: 10001, Role: messageapi.MemberOwner, Status: 1},
-		{ConvID: c1.ID, UserID: 10002, Role: messageapi.MemberMember, Status: 1},
-		{ConvID: c1.ID, UserID: 10003, Role: messageapi.MemberAdmin, Status: 1},
-		{ConvID: c1.ID, UserID: 10004, Role: messageapi.MemberMember, Status: 1},
+		{ConvID: c1.ID, UserID: "10001", Role: messageapi.MemberOwner, Status: 1},
+		{ConvID: c1.ID, UserID: "10002", Role: messageapi.MemberMember, Status: 1},
+		{ConvID: c1.ID, UserID: "10003", Role: messageapi.MemberAdmin, Status: 1},
+		{ConvID: c1.ID, UserID: "10004", Role: messageapi.MemberMember, Status: 1},
 	} {
 		if err := r.AddMember(ctx, m); err != nil {
 			t.Fatal(err)
@@ -72,10 +72,10 @@ func seedNotifyFixture(t *testing.T) (*Service, *messagerepo.Memory, *eventbus.I
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.AddMember(ctx, messagerepo.Member{ConvID: c2.ID, UserID: 10001, Role: messageapi.MemberMember, Status: 1}); err != nil {
+	if err := r.AddMember(ctx, messagerepo.Member{ConvID: c2.ID, UserID: "10001", Role: messageapi.MemberMember, Status: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.AddMember(ctx, messagerepo.Member{ConvID: c2.ID, UserID: 10005, Role: messageapi.MemberPublisher, Status: 1}); err != nil {
+	if err := r.AddMember(ctx, messagerepo.Member{ConvID: c2.ID, UserID: "10005", Role: messageapi.MemberPublisher, Status: 1}); err != nil {
 		t.Fatal(err)
 	}
 	return svc, r, bus, clk
@@ -91,11 +91,11 @@ func mentionPayload(conv int64, cmid, text string, ms ...messageapi.Mention) mes
 }
 
 // listFor 列表查询捷径
-func listFor(t *testing.T, svc *Service, uid int64, kind string, unreadOnly bool) []messageapi.NotificationItem {
+func listFor(t *testing.T, svc *Service, uid string, kind string, unreadOnly bool) []messageapi.NotificationItem {
 	t.Helper()
 	res, err := svc.ListNotifications(context.Background(), uid, kind, unreadOnly, 0, 50)
 	if err != nil {
-		t.Fatalf("list uid=%d kind=%s: %v", uid, kind, err)
+		t.Fatalf("list uid=%s kind=%s: %v", uid, kind, err)
 	}
 	return res.Items
 }
@@ -104,11 +104,11 @@ func listFor(t *testing.T, svc *Service, uid int64, kind string, unreadOnly bool
 func TestNotifyMentionDirect(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "m-1", "请在周五前提交",
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "m-1", "请在周五前提交",
 		messageapi.Mention{UID: "10002"})); err != nil {
 		t.Fatal(err)
 	}
-	items := listFor(t, svc, 10002, "mention", false)
+	items := listFor(t, svc, "10002", "mention", false)
 	if len(items) != 1 {
 		t.Fatalf("bob 应恰 1 条 mention 通知, got %d", len(items))
 	}
@@ -119,10 +119,10 @@ func TestNotifyMentionDirect(t *testing.T) {
 		t.Fatalf("mention 应携带定位依据 conv/seq: %+v", items[0])
 	}
 	// 发送者本人与未提及者无通知
-	if got := listFor(t, svc, 10001, "", false); len(got) != 0 {
+	if got := listFor(t, svc, "10001", "", false); len(got) != 0 {
 		t.Fatalf("发送者不应生成通知, got %d", len(got))
 	}
-	if got := listFor(t, svc, 10003, "", false); len(got) != 0 {
+	if got := listFor(t, svc, "10003", "", false); len(got) != 0 {
 		t.Fatalf("未提及者不应生成通知, got %d", len(got))
 	}
 }
@@ -131,17 +131,17 @@ func TestNotifyMentionDirect(t *testing.T) {
 func TestNotifyMentionAll(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "m-all", "全员周会",
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "m-all", "全员周会",
 		messageapi.Mention{All: true})); err != nil {
 		t.Fatal(err)
 	}
 	// bob/carol/dave 各 1 条；发送者 alice 无
-	for _, uid := range []int64{10002, 10003, 10004} {
+	for _, uid := range []string{"10002", "10003", "10004"} {
 		if got := listFor(t, svc, uid, "mention", false); len(got) != 1 {
-			t.Fatalf("uid=%d @全体应生成 1 条 mention, got %d", uid, len(got))
+			t.Fatalf("uid=%s @全体应生成 1 条 mention, got %d", uid, len(got))
 		}
 	}
-	if got := listFor(t, svc, 10001, "mention", false); len(got) != 0 {
+	if got := listFor(t, svc, "10001", "mention", false); len(got) != 0 {
 		t.Fatalf("发送者不应自通知, got %d", len(got))
 	}
 }
@@ -150,16 +150,16 @@ func TestNotifyMentionAll(t *testing.T) {
 func TestNotifyReplyTargetAuthor(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
-	base, err := svc.Send(ctx, 10002, textPayload(1, "bob-1", "我的疑问是…"))
+	base, err := svc.Send(ctx, "10002", textPayload(1, "bob-1", "我的疑问是…"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := textPayload(1, "alice-r1", "答复如上")
 	p.ReplyToSeq = base.Seq
-	if _, err := svc.Send(ctx, 10001, p); err != nil {
+	if _, err := svc.Send(ctx, "10001", p); err != nil {
 		t.Fatal(err)
 	}
-	items := listFor(t, svc, 10002, "reply", false)
+	items := listFor(t, svc, "10002", "reply", false)
 	if len(items) != 1 {
 		t.Fatalf("bob 应恰 1 条 reply 通知, got %d", len(items))
 	}
@@ -167,23 +167,23 @@ func TestNotifyReplyTargetAuthor(t *testing.T) {
 		t.Fatalf("reply 通知应定位到回复消息 seq, want %d got %d", base.Seq+1, items[0].Seq)
 	}
 	// 引用者本人无 reply 通知；回复不触发 mention
-	if got := listFor(t, svc, 10001, "", false); len(got) != 0 {
+	if got := listFor(t, svc, "10001", "", false); len(got) != 0 {
 		t.Fatalf("回复者不应生成通知, got %d", len(got))
 	}
-	if got := listFor(t, svc, 10002, "mention", false); len(got) != 0 {
+	if got := listFor(t, svc, "10002", "mention", false); len(got) != 0 {
 		t.Fatalf("纯回复不应生成 mention, got %d", len(got))
 	}
 	// 自回复（bob 引用自己消息）不通知
-	self, err := svc.Send(ctx, 10002, textPayload(1, "bob-2", "补充"))
+	self, err := svc.Send(ctx, "10002", textPayload(1, "bob-2", "补充"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p2 := textPayload(1, "bob-3", "自回复")
 	p2.ReplyToSeq = self.Seq
-	if _, err := svc.Send(ctx, 10002, p2); err != nil {
+	if _, err := svc.Send(ctx, "10002", p2); err != nil {
 		t.Fatal(err)
 	}
-	if got := listFor(t, svc, 10002, "reply", false); len(got) != 1 {
+	if got := listFor(t, svc, "10002", "reply", false); len(got) != 1 {
 		t.Fatalf("自回复不应新增通知, got %d", len(got))
 	}
 }
@@ -193,28 +193,28 @@ func TestNotifyApplyToOwnerAdmin(t *testing.T) {
 	svc, r, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
 	// 外部申请者（10006 非成员；10004 是在群成员会被 3012 拒）
-	if err := r.AddMember(ctx, messagerepo.Member{ConvID: 999, UserID: 10006, Status: 1}); err != nil {
+	if err := r.AddMember(ctx, messagerepo.Member{ConvID: 999, UserID: "10006", Status: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ApplyJoin(ctx, 10006, messageapi.ApplyPayload{
+	if _, err := svc.ApplyJoin(ctx, "10006", messageapi.ApplyPayload{
 		ConvID: "1", Reason: "想加入项目组",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, uid := range []int64{10001, 10003} {
+	for _, uid := range []string{"10001", "10003"} {
 		items := listFor(t, svc, uid, "apply", false)
 		if len(items) != 1 {
-			t.Fatalf("uid=%d(owner/admin) 应收 1 条 apply 通知, got %d", uid, len(items))
+			t.Fatalf("uid=%s(owner/admin) 应收 1 条 apply 通知, got %d", uid, len(items))
 		}
 		if items[0].Digest != "想加入项目组" {
 			t.Fatalf("apply 通知 digest 应为申请理由: %+v", items[0])
 		}
 	}
-	if got := listFor(t, svc, 10002, "apply", false); len(got) != 0 {
+	if got := listFor(t, svc, "10002", "apply", false); len(got) != 0 {
 		t.Fatalf("普通成员不应收 apply 通知, got %d", len(got))
 	}
 	// apply.submitted 系统消息本身不进通知中心（kind 不出现在任何分组）
-	if got := listFor(t, svc, 10001, "mention", false); len(got) != 0 {
+	if got := listFor(t, svc, "10001", "mention", false); len(got) != 0 {
 		t.Fatalf("系统消息不应生成 mention, got %d", len(got))
 	}
 }
@@ -224,31 +224,31 @@ func TestNotifyAnnouncementToMembers(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
 	anno := "本周五 18:00 例会改线上"
-	if err := svc.UpdateConvSetting(ctx, 10001, messageapi.ConvSettingPayload{
+	if err := svc.UpdateConvSetting(ctx, "10001", messageapi.ConvSettingPayload{
 		ConvID: "1", Announcement: &anno,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, uid := range []int64{10002, 10003, 10004} {
+	for _, uid := range []string{"10002", "10003", "10004"} {
 		items := listFor(t, svc, uid, "announcement", false)
 		if len(items) != 1 {
-			t.Fatalf("uid=%d 应收 1 条公告通知, got %d", uid, len(items))
+			t.Fatalf("uid=%s 应收 1 条公告通知, got %d", uid, len(items))
 		}
 		if items[0].Digest != anno {
 			t.Fatalf("公告 digest 不符: %+v", items[0])
 		}
 	}
-	if got := listFor(t, svc, 10001, "announcement", false); len(got) != 0 {
+	if got := listFor(t, svc, "10001", "announcement", false); len(got) != 0 {
 		t.Fatalf("操作者不应自通知, got %d", len(got))
 	}
 	// 广播群：publisher 发布 → 成员收「发布了新公告」
 	broad := "全员系统升级通知"
-	if err := svc.UpdateConvSetting(ctx, 10005, messageapi.ConvSettingPayload{
+	if err := svc.UpdateConvSetting(ctx, "10005", messageapi.ConvSettingPayload{
 		ConvID: "2", Announcement: &broad,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	items := listFor(t, svc, 10001, "announcement", false)
+	items := listFor(t, svc, "10001", "announcement", false)
 	if len(items) != 1 || items[0].Title != "「全员大群」发布了新公告" {
 		t.Fatalf("广播群公告通知不符: %+v", items)
 	}
@@ -260,7 +260,7 @@ func TestNotifyMergeWindow(t *testing.T) {
 	ctx := context.Background()
 	sendMention := func(cmid, text string) {
 		t.Helper()
-		if _, err := svc.Send(ctx, 10001, mentionPayload(1, cmid, text,
+		if _, err := svc.Send(ctx, "10001", mentionPayload(1, cmid, text,
 			messageapi.Mention{UID: "10002"})); err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +270,7 @@ func TestNotifyMergeWindow(t *testing.T) {
 	sendMention("w-2", "第二条")
 	clk.Advance(3 * time.Second)
 	sendMention("w-3", "第三条")
-	items := listFor(t, svc, 10002, "mention", false)
+	items := listFor(t, svc, "10002", "mention", false)
 	if len(items) != 1 {
 		t.Fatalf("10s 窗口内 3 条应合并为 1 行, got %d", len(items))
 	}
@@ -283,7 +283,7 @@ func TestNotifyMergeWindow(t *testing.T) {
 	// 时钟推进 11s（窗口外）→ 新行
 	clk.Advance(11 * time.Second)
 	sendMention("w-4", "窗口外")
-	items = listFor(t, svc, 10002, "mention", false)
+	items = listFor(t, svc, "10002", "mention", false)
 	if len(items) != 2 {
 		t.Fatalf("窗口外应开新行（共 2 行）, got %d", len(items))
 	}
@@ -291,24 +291,24 @@ func TestNotifyMergeWindow(t *testing.T) {
 		t.Fatalf("新行应从 count=1 起算: %+v", items[0])
 	}
 	// 跨 kind 不合并：同窗口内 reply 落独立行
-	base, err := svc.Send(ctx, 10002, textPayload(1, "bob-x", "疑问"))
+	base, err := svc.Send(ctx, "10002", textPayload(1, "bob-x", "疑问"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := textPayload(1, "alice-x", "回复")
 	p.ReplyToSeq = base.Seq
-	if _, err := svc.Send(ctx, 10001, p); err != nil {
+	if _, err := svc.Send(ctx, "10001", p); err != nil {
 		t.Fatal(err)
 	}
-	if got := listFor(t, svc, 10002, "reply", false); len(got) != 1 {
+	if got := listFor(t, svc, "10002", "reply", false); len(got) != 1 {
 		t.Fatalf("同窗口不同 kind 不应合并 mention, reply 行数=%d", len(got))
 	}
 	// 已读行不再作为合并目标：读掉后同窗口再触发 → 新行
-	if err := svc.MarkNotificationsRead(ctx, 10002, messageapi.NotificationReadPayload{All: true}); err != nil {
+	if err := svc.MarkNotificationsRead(ctx, "10002", messageapi.NotificationReadPayload{All: true}); err != nil {
 		t.Fatal(err)
 	}
 	sendMention("w-5", "已读后")
-	items = listFor(t, svc, 10002, "mention", false)
+	items = listFor(t, svc, "10002", "mention", false)
 	if len(items) != 3 {
 		t.Fatalf("已读行不应被合并，应开新行（共 3 行 mention）, got %d", len(items))
 	}
@@ -318,47 +318,47 @@ func TestNotifyMergeWindow(t *testing.T) {
 func TestNotifyMarkReadAndCount(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "r-1", "@你", messageapi.Mention{UID: "10002"})); err != nil {
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "r-1", "@你", messageapi.Mention{UID: "10002"})); err != nil {
 		t.Fatal(err)
 	}
-	base, err := svc.Send(ctx, 10002, textPayload(1, "r-2", "底稿"))
+	base, err := svc.Send(ctx, "10002", textPayload(1, "r-2", "底稿"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := textPayload(1, "r-3", "回复")
 	p.ReplyToSeq = base.Seq
-	if _, err := svc.Send(ctx, 10001, p); err != nil {
+	if _, err := svc.Send(ctx, "10001", p); err != nil {
 		t.Fatal(err)
 	}
-	cnt, err := svc.UnreadNotificationCount(ctx, 10002)
+	cnt, err := svc.UnreadNotificationCount(ctx, "10002")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cnt.Count != 2 {
 		t.Fatalf("未读应 2, got %d", cnt.Count)
 	}
-	mentionID := listFor(t, svc, 10002, "mention", false)[0].ID
-	if err := svc.MarkNotificationsRead(ctx, 10002, messageapi.NotificationReadPayload{IDs: []string{mentionID}}); err != nil {
+	mentionID := listFor(t, svc, "10002", "mention", false)[0].ID
+	if err := svc.MarkNotificationsRead(ctx, "10002", messageapi.NotificationReadPayload{IDs: []string{mentionID}}); err != nil {
 		t.Fatal(err)
 	}
-	cnt, _ = svc.UnreadNotificationCount(ctx, 10002)
+	cnt, _ = svc.UnreadNotificationCount(ctx, "10002")
 	if cnt.Count != 1 {
 		t.Fatalf("单条已读后未读应 1, got %d", cnt.Count)
 	}
 	// unread_only 过滤
-	if got := listFor(t, svc, 10002, "", true); len(got) != 1 || got[0].Kind != "reply" {
+	if got := listFor(t, svc, "10002", "", true); len(got) != 1 || got[0].Kind != "reply" {
 		t.Fatalf("unread_only 应只剩 reply: %+v", got)
 	}
 	// 全部已读 → 清零
-	if err := svc.MarkNotificationsRead(ctx, 10002, messageapi.NotificationReadPayload{All: true}); err != nil {
+	if err := svc.MarkNotificationsRead(ctx, "10002", messageapi.NotificationReadPayload{All: true}); err != nil {
 		t.Fatal(err)
 	}
-	cnt, _ = svc.UnreadNotificationCount(ctx, 10002)
+	cnt, _ = svc.UnreadNotificationCount(ctx, "10002")
 	if cnt.Count != 0 {
 		t.Fatalf("全部已读后应清零, got %d", cnt.Count)
 	}
 	// 入参校验：空 ids 且非 all → 9001
-	if err := svc.MarkNotificationsRead(ctx, 10002, messageapi.NotificationReadPayload{}); err == nil {
+	if err := svc.MarkNotificationsRead(ctx, "10002", messageapi.NotificationReadPayload{}); err == nil {
 		t.Fatal("空 ids 且非 all 应报错")
 	}
 }
@@ -367,28 +367,28 @@ func TestNotifyMarkReadAndCount(t *testing.T) {
 func TestNotifyIsolationBetweenUsers(t *testing.T) {
 	svc, _, _, _ := seedNotifyFixture(t)
 	ctx := context.Background()
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "iso-1", "只给 bob", messageapi.Mention{UID: "10002"})); err != nil {
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "iso-1", "只给 bob", messageapi.Mention{UID: "10002"})); err != nil {
 		t.Fatal(err)
 	}
 	// carol 列表/计数为空
-	if got := listFor(t, svc, 10003, "", false); len(got) != 0 {
+	if got := listFor(t, svc, "10003", "", false); len(got) != 0 {
 		t.Fatalf("他人通知不可见, got %d", len(got))
 	}
-	cnt, _ := svc.UnreadNotificationCount(ctx, 10003)
+	cnt, _ := svc.UnreadNotificationCount(ctx, "10003")
 	if cnt.Count != 0 {
 		t.Fatalf("他人未读计数应为 0, got %d", cnt.Count)
 	}
 	// carol 拿 bob 的通知 ID 标已读：不影响 bob 行（仓储恒按 userID 过滤）
-	bobItem := listFor(t, svc, 10002, "mention", false)[0]
-	if err := svc.MarkNotificationsRead(ctx, 10003, messageapi.NotificationReadPayload{IDs: []string{bobItem.ID}}); err != nil {
+	bobItem := listFor(t, svc, "10002", "mention", false)[0]
+	if err := svc.MarkNotificationsRead(ctx, "10003", messageapi.NotificationReadPayload{IDs: []string{bobItem.ID}}); err != nil {
 		t.Fatal(err)
 	}
-	cnt, _ = svc.UnreadNotificationCount(ctx, 10002)
+	cnt, _ = svc.UnreadNotificationCount(ctx, "10002")
 	if cnt.Count != 1 {
 		t.Fatalf("越权已读不应生效, bob 未读应 1, got %d", cnt.Count)
 	}
 	// kind 白名单校验
-	if _, err := svc.ListNotifications(ctx, 10002, "bogus", false, 0, 20); err == nil {
+	if _, err := svc.ListNotifications(ctx, "10002", "bogus", false, 0, 20); err == nil {
 		t.Fatal("非法 kind 应报错")
 	}
 }
@@ -407,11 +407,11 @@ func TestNotifyPublishesNotificationNew(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "p-1", "第一条",
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "p-1", "第一条",
 		messageapi.Mention{UID: "10002"})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Send(ctx, 10001, mentionPayload(1, "p-2", "第二条",
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "p-2", "第二条",
 		messageapi.Mention{UID: "10002"})); err != nil {
 		t.Fatal(err)
 	}
@@ -434,13 +434,13 @@ func TestNotifyListPaging(t *testing.T) {
 	ctx := context.Background()
 	// 依次跨窗口生成 3 行（间隔 11s 保证不合并）
 	for i := 1; i <= 3; i++ {
-		if _, err := svc.Send(ctx, 10001, mentionPayload(1, "pg-"+strconv.Itoa(i), "第"+strconv.Itoa(i)+"条",
+		if _, err := svc.Send(ctx, "10001", mentionPayload(1, "pg-"+strconv.Itoa(i), "第"+strconv.Itoa(i)+"条",
 			messageapi.Mention{UID: "10002"})); err != nil {
 			t.Fatal(err)
 		}
 		clk.Advance(11 * time.Second)
 	}
-	page1, err := svc.ListNotifications(ctx, 10002, "mention", false, 0, 2)
+	page1, err := svc.ListNotifications(ctx, "10002", "mention", false, 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestNotifyListPaging(t *testing.T) {
 		t.Fatalf("首页应 2 条且 hasMore: %+v", page1)
 	}
 	cur, _ := strconv.ParseInt(page1.NextCursor, 10, 64)
-	page2, err := svc.ListNotifications(ctx, 10002, "mention", false, cur, 2)
+	page2, err := svc.ListNotifications(ctx, "10002", "mention", false, cur, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,30 +479,30 @@ func TestReportAgentTask(t *testing.T) {
 	})
 
 	// done：落卡 + 发事件
-	if err := svc.ReportAgentTask(ctx, 10001, messageapi.AgentTaskReportPayload{
+	if err := svc.ReportAgentTask(ctx, "10001", messageapi.AgentTaskReportPayload{
 		RunID: "r-1", Kind: "probe", Status: "done", SessionID: "s-1",
 		Title: "修复登录超时", Summary: "改了 auth.go 重试逻辑", ChangedFilesCount: 2, OriginDID: "did-A",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	items := listFor(t, svc, 10001, "agent_done", false)
+	items := listFor(t, svc, "10001", "agent_done", false)
 	if len(items) != 1 || items[0].Title != "任务「修复登录超时」已完成" ||
 		items[0].Digest != "改了 auth.go 重试逻辑" {
 		t.Fatalf("done 应落 kind=agent_done 卡: %+v", items)
 	}
 	mu.Lock()
-	if len(tasks) != 1 || tasks[0].Task.RunID != "r-1" || tasks[0].UserID != 10001 || tasks[0].Task.OriginDID != "did-A" {
+	if len(tasks) != 1 || tasks[0].Task.RunID != "r-1" || tasks[0].UserID != "10001" || tasks[0].Task.OriginDID != "did-A" {
 		t.Fatalf("应发布 1 条 agent.task.completed: %+v", tasks)
 	}
 	mu.Unlock()
 
 	// 幂等：同 run_id+status 重报 → 不新增行、不再发事件（宿主重试安全）
-	if err := svc.ReportAgentTask(ctx, 10001, messageapi.AgentTaskReportPayload{
+	if err := svc.ReportAgentTask(ctx, "10001", messageapi.AgentTaskReportPayload{
 		RunID: "r-1", Kind: "probe", Status: "done", SessionID: "s-1", Title: "修复登录超时",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(listFor(t, svc, 10001, "agent_done", false)); got != 1 {
+	if got := len(listFor(t, svc, "10001", "agent_done", false)); got != 1 {
 		t.Fatalf("重报不应新增落卡, got %d", got)
 	}
 	mu.Lock()
@@ -512,14 +512,14 @@ func TestReportAgentTask(t *testing.T) {
 	mu.Unlock()
 
 	// 同 run 不同终态（重试竞态后到 cancelled）→ 允许各自一次
-	if err := svc.ReportAgentTask(ctx, 10001, messageapi.AgentTaskReportPayload{
+	if err := svc.ReportAgentTask(ctx, "10001", messageapi.AgentTaskReportPayload{
 		RunID: "r-1", Kind: "probe", Status: "cancelled", SessionID: "s-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	// cancelled：只发事件、不落卡
-	if got := len(listFor(t, svc, 10001, "agent_done", false)); got != 1 {
+	if got := len(listFor(t, svc, "10001", "agent_done", false)); got != 1 {
 		t.Fatalf("cancelled 不应落卡, got %d", got)
 	}
 	mu.Lock()
@@ -529,12 +529,12 @@ func TestReportAgentTask(t *testing.T) {
 	mu.Unlock()
 
 	// 10s 窗口内第二个 run done → 聚合 count=2（"×N"渲染依据）
-	if err := svc.ReportAgentTask(ctx, 10001, messageapi.AgentTaskReportPayload{
+	if err := svc.ReportAgentTask(ctx, "10001", messageapi.AgentTaskReportPayload{
 		RunID: "r-2", Kind: "expert", Status: "failed", SessionID: "s-2", Title: "代码评审",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	items = listFor(t, svc, 10001, "agent_done", false)
+	items = listFor(t, svc, "10001", "agent_done", false)
 	if len(items) != 1 || items[0].Count != 2 {
 		t.Fatalf("窗口内多 run 应合并 count=2: %+v", items)
 	}
@@ -542,11 +542,11 @@ func TestReportAgentTask(t *testing.T) {
 
 	// 枚举校验
 	for _, bad := range []messageapi.AgentTaskReportPayload{
-		{Kind: "probe", Status: "done"},                   // 缺 run_id
+		{Kind: "probe", Status: "done"},                      // 缺 run_id
 		{RunID: "r-9", Kind: "bogus", Status: "done"},        // 非法 kind
 		{RunID: "r-9", Kind: "probe", Status: "interrupted"}, // 非法 status（终态三枚举外）
 	} {
-		if err := svc.ReportAgentTask(ctx, 10001, bad); err == nil {
+		if err := svc.ReportAgentTask(ctx, "10001", bad); err == nil {
 			t.Fatalf("非法上报应报错: %+v", bad)
 		}
 	}
@@ -558,23 +558,23 @@ func TestNotifyPref(t *testing.T) {
 	ctx := context.Background()
 
 	// 无行 → 默认
-	p, err := svc.GetNotifyPref(ctx, 1, 10001)
+	p, err := svc.GetNotifyPref(ctx, 1, "10001")
 	if err != nil || !p.MsgNotify || !p.MentionNotify || p.DndRange != "off" {
 		t.Fatalf("默认偏好不符: %v %+v", err, p)
 	}
 	// upsert 关消息通知+夜间免打扰
-	p2, err := svc.SetNotifyPref(ctx, 1, 10001, messageapi.NotifyPrefDTO{
+	p2, err := svc.SetNotifyPref(ctx, 1, "10001", messageapi.NotifyPrefDTO{
 		MsgNotify: false, MentionNotify: true, DndRange: "work-night",
 	})
 	if err != nil || p2.MsgNotify || !p2.MentionNotify || p2.DndRange != "work-night" {
 		t.Fatalf("upsert 回读不符: %v %+v", err, p2)
 	}
-	p3, _ := svc.GetNotifyPref(ctx, 1, 10001)
+	p3, _ := svc.GetNotifyPref(ctx, 1, "10001")
 	if p3.MsgNotify || p3.DndRange != "work-night" {
 		t.Fatalf("持久化不符: %+v", p3)
 	}
 	// dnd 非法 → 9001
-	if _, err := svc.SetNotifyPref(ctx, 1, 10001, messageapi.NotifyPrefDTO{DndRange: "bad"}); errx.From(err).Code != errx.CodeBadRequest {
+	if _, err := svc.SetNotifyPref(ctx, 1, "10001", messageapi.NotifyPrefDTO{DndRange: "bad"}); errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("非法 dnd 应 9001: %v", err)
 	}
 }

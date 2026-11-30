@@ -113,7 +113,7 @@ export interface AgentToolPolicyRow {
 export async function updateAgentToolPolicy(req: { subject: string; allowed: boolean; risk_override?: string; config?: string }): Promise<AgentPolicySnapshot> {
   if (USE_MOCK) {
     await delay(200);
-    return { version: 1, updated_at: new Date().toISOString(), source: 'table', policy: {}, rows: [{ subject: req.subject, allowed: req.allowed, risk_override: req.risk_override ?? '{}', config: req.config ?? '{}', updated_by: 'u-1', updated_at: new Date().toISOString() }] };
+    return { version: 1, updated_at: new Date().toISOString(), source: 'table', policy: {}, rows: [{ subject: req.subject, allowed: req.allowed, risk_override: req.risk_override ?? '{}', config: req.config ?? '{}', updated_by: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', updated_at: new Date().toISOString() }] };
   }
   return http.put<AgentPolicySnapshot>('/admin/policies/agent/tools', req);
 }
@@ -429,7 +429,8 @@ export async function fetchAgentUsers(): Promise<AgentUserRow[]> {
 
 export async function revokeAgentAccess(userId: string): Promise<void> {
   if (USE_MOCK) return;
-  await http.post('/admin/agent/revoke', { user_id: Number(userId) });
+  // 用户 id=UUIDv7 字符串（2026-11-30 切型），直传不再 Number 化
+  await http.post('/admin/agent/revoke', { user_id: userId });
 }
 
 export async function agentKillswitch(on?: boolean): Promise<boolean> {
@@ -509,8 +510,8 @@ export async function deleteKBSpace(id: string): Promise<void> {
 export async function fetchKBSpaces(): Promise<KBSpaceRow[]> {
   if (USE_MOCK) {
     return [
-      { id: '1', type: 'company', name: '公司知识库', owner_id: '10001', owner_name: 'Alice', doc_count: 12, quota_bytes: 10 << 30, used_bytes: 387 << 20 },
-      { id: '2', type: 'personal', name: 'Alice 的空间', owner_id: '10001', owner_name: 'Alice', doc_count: 3, quota_bytes: 1 << 30, used_bytes: 21 << 20 },
+      { id: '1', type: 'company', name: '公司知识库', owner_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', owner_name: 'Alice', doc_count: 12, quota_bytes: 10 << 30, used_bytes: 387 << 20 },
+      { id: '2', type: 'personal', name: 'Alice 的空间', owner_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', owner_name: 'Alice', doc_count: 3, quota_bytes: 1 << 30, used_bytes: 21 << 20 },
     ];
   }
   const data = await http.get<{ items: KBSpaceRow[] }>('/admin/kb/spaces');
@@ -654,8 +655,8 @@ export async function fetchDeptMembers(deptId: string): Promise<DeptMemberRow[]>
   if (USE_MOCK) {
     await delay(150);
     return [
-      { user_id: '10001', name: 'Alice（mock）', is_primary: true },
-      { user_id: '10002', name: 'Bob（mock）', is_primary: false },
+      { user_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0', name: 'Alice（mock）', is_primary: true },
+      { user_id: '0194dc6a-7f11-7cc2-9a33-4ba1d67e21a1', name: 'Bob（mock）', is_primary: false },
     ];
   }
   const data = await http.get<{ items: DeptMemberRow[] }>(`/admin/org/depts/${encodeURIComponent(deptId)}/members`);

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/baobaochat/server/internal/platform/ids"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
 
@@ -35,8 +36,9 @@ func TestPGAdminSmoke(t *testing.T) {
 	r := NewPostgres(pool)
 	ur := r.(UsageReader) // PG 实现附带 ai_usage_hourly 聚合（UsageReader 可选接口）
 
-	// 数据隔离：每轮专用的 operator/词，结束清理（词 UK 带纳秒后缀防历史行干扰）
-	op := int64(910000000) + time.Now().UnixNano()%1_000_000
+	// 数据隔离：每轮专用的 operator/词，结束清理（词 UK 带纳秒后缀防历史行干扰；
+	// operator_id 0008 已切 uuid → 每轮新 uuid 天然隔离）
+	op := ids.NewUserID()
 	word := "测试词-" + time.Now().Format("150405.000000000")
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM sensitive_word WHERE created_by=$1`, op)
@@ -45,7 +47,7 @@ func TestPGAdminSmoke(t *testing.T) {
 
 	// ── ① 审计：追加 + 倒序分页 ──
 	a1, err := r.InsertAudit(ctx, AuditAction{
-		TenantID: 1, OperatorID: op, Action: "user.disable", Target: "user:10002",
+		TenantID: 1, OperatorID: op, Action: "user.disable", Target: "user:" + ids.Nil,
 		Detail: []byte(`{"kicked_conns":1}`),
 	})
 	if err != nil {
@@ -157,7 +159,7 @@ func TestPGRolePermPoints(t *testing.T) {
 	}
 	roles := NewPostgresRoles(pool)
 
-	uid := int64(920000000) + time.Now().UnixNano()%1_000_000
+	uid := ids.NewUserID() // user_role.user_id 已切 uuid
 	r1, err := roles.InsertRole(ctx, Role{TenantID: 1,
 		Name:        "pg-test-hr-" + time.Now().Format("150405.000000000"),
 		Permissions: []string{"admin:user:manage", "im:message:send"}})

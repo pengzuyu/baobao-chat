@@ -40,8 +40,8 @@ func errEmbed(_ context.Context, _ []string) ([][]float32, error) {
 
 const (
 	tenantID = int64(1)
-	alice    = int64(1001)
-	bob      = int64(1002)
+	alice    = "1001" // 用户 id=UUIDv7 string 形态（内存轨任意串即可）
+	bob      = "1002"
 )
 
 func newTestService(t *testing.T, o Options) *Service {
@@ -50,7 +50,7 @@ func newTestService(t *testing.T, o Options) *Service {
 }
 
 // personalOf 取用户个人维度行 ID（D24 两维度：ListSpaces=[company, personal]）
-func personalOf(t *testing.T, svc *Service, uid int64) string {
+func personalOf(t *testing.T, svc *Service, uid string) string {
 	t.Helper()
 	spaces, err := svc.ListSpaces(context.Background(), tenantID, uid)
 	if err != nil {
@@ -373,7 +373,7 @@ func TestQuotaExceeded(t *testing.T) {
 func TestFileIngest(t *testing.T) {
 	svc := newTestService(t, Options{
 		Embedder: fakeTopical(map[string]int{"令牌": 0}),
-		OpenFile: func(_ context.Context, _, _, fileID int64) (FileSource, error) {
+		OpenFile: func(_ context.Context, _ int64, _ string, fileID int64) (FileSource, error) {
 			if fileID == 404 {
 				return FileSource{}, errx.New(errx.CodeFileNotFound, "文件不存在")
 			}
@@ -552,7 +552,6 @@ func TestKBGovernance(t *testing.T) {
 	}
 }
 
-
 // TestViewCountAndSummary D24：浏览量日去重（一人一天一篇计 1）+作者本人不计+概览联动
 func TestViewCountAndSummary(t *testing.T) {
 	svc := newTestService(t, Options{Embedder: fakeTopical(nil)})
@@ -576,7 +575,7 @@ func TestViewCountAndSummary(t *testing.T) {
 		t.Fatalf("同日重复浏览不涨: %+v", v)
 	}
 	// 第三人：2
-	if v, _ = svc.RecordDocView(ctx, tenantID, 1003, did); v.ViewCount != 2 {
+	if v, _ = svc.RecordDocView(ctx, tenantID, "1003", did); v.ViewCount != 2 {
 		t.Fatalf("第三人应 2: %+v", v)
 	}
 	// 概览联动：alice 总浏览 2/公司作者榜第 1；bob 无公司文章未上榜
@@ -604,7 +603,7 @@ func TestRankingsCompanyOnly(t *testing.T) {
 	}
 	// 制造浏览：A ×2（bob 两次同人同日=1 + 1003=1）
 	_, _ = svc.RecordDocView(ctx, tenantID, bob, mustInt(t, a.ID))
-	_, _ = svc.RecordDocView(ctx, tenantID, 1003, mustInt(t, a.ID))
+	_, _ = svc.RecordDocView(ctx, tenantID, "1003", mustInt(t, a.ID))
 
 	// latest：B 在前（created_at 降序），仅 2 条（P 不进榜）
 	lat, err := svc.Rankings(ctx, tenantID, alice, "latest", "")

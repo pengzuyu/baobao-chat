@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/baobaochat/server/internal/platform/ids"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
 
@@ -22,7 +23,7 @@ var _ Repo = (*Postgres)(nil)
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 
 const cols = `id, tenant_id, expert_id, version, display, COALESCE(summary,''),
-	source, COALESCE(owner_user_id,0), manifest, status, created_by, created_at, updated_at`
+	source, COALESCE(owner_user_id,'` + ids.Nil + `'::uuid), manifest, status, created_by, created_at, updated_at`
 
 func scan(row pgx.Row) (*Expert, error) {
 	var e Expert
@@ -50,7 +51,7 @@ func (p *Postgres) Create(ctx context.Context, e Expert) (Expert, error) {
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO eco_expert (id, tenant_id, expert_id, version, display, summary,
 			source, owner_user_id, manifest, status, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,0),$9,$10,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'`+ids.Nil+`'::uuid),$9,$10,$11)
 		RETURNING created_at, updated_at`,
 		e.ID, e.TenantID, e.ExpertID, e.Version, e.Display, e.Summary,
 		e.Source, e.OwnerUserID, e.Manifest, e.Status, e.CreatedBy).
@@ -81,7 +82,7 @@ func (p *Postgres) List(ctx context.Context, tenantID int64, f ListFilter) ([]Ex
 	rows, err := p.pool.Query(ctx, `
 		SELECT `+cols+` FROM eco_expert
 		WHERE tenant_id=$1 AND ($2=0 OR source=$2) AND ($3=0 OR status=$3)
-		  AND ($4=0 OR owner_user_id=$4)
+		  AND ($4='' OR owner_user_id=$4::uuid)
 		ORDER BY id`, tenantID, f.Source, f.Status, f.Owner)
 	if err != nil {
 		return nil, err

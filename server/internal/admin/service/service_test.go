@@ -18,23 +18,23 @@ import (
 	errx "github.com/baobaochat/server/internal/platform/errors"
 )
 
-// effectCounter 写副作用记录（断言禁用即踢线/吊销语义）
+// effectCounter 写副作用记录（断言禁用即踢线/吊销语义；uid 均 uuid 串）
 type effectCounter struct {
-	aliceID, bobID int64
-	notified       map[int64]string // perm.changed 单播记录（NotifyUser 闭包写入）
-	kicked         []int64
-	revoked        []int64
+	aliceID, bobID string
+	notified       map[string]string // perm.changed 单播记录（NotifyUser 闭包写入）
+	kicked         []string
+	revoked        []string
 }
 
-func (c *effectCounter) kick(uid int64) int { c.kicked = append(c.kicked, uid); return 1 }
+func (c *effectCounter) kick(uid string) int { c.kicked = append(c.kicked, uid); return 1 }
 
-func (c *effectCounter) notify(_ int64, uid int64, event string, _ map[string]any) {
+func (c *effectCounter) notify(_ int64, uid string, event string, _ map[string]any) {
 	if c.notified == nil {
-		c.notified = map[int64]string{}
+		c.notified = map[string]string{}
 	}
 	c.notified[uid] = event
 }
-func (c *effectCounter) revoke(_ context.Context, uid int64) error {
+func (c *effectCounter) revoke(_ context.Context, uid string) error {
 	c.revoked = append(c.revoked, uid)
 	return nil
 }
@@ -61,7 +61,7 @@ func newFixture(adminAccounts []string) (*Service, *orgrepo.Memory, adminrepo.Re
 		CreateUser: func(ctx context.Context, u orgapi.User) (orgapi.User, error) {
 			return orgRepo.CreateUser(ctx, u)
 		},
-		AttachDeptMember: func(ctx context.Context, tenantID, userID, deptID int64, isPrimary bool) error {
+		AttachDeptMember: func(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error {
 			return orgRepo.AttachUser(ctx, tenantID, userID, deptID, isPrimary)
 		},
 		// 批量导入目标组织预检（与 main 装配同口径：ListTree 全量树走查）
@@ -119,7 +119,7 @@ func TestIsAdmin(t *testing.T) {
 	if !svc2.IsAdmin(ctx, 1, fx2.bobID) {
 		t.Fatal("empno 白名单命中应为管理员")
 	}
-	if svc2.IsAdmin(ctx, 1, fx2.aliceID+999) {
+	if svc2.IsAdmin(ctx, 1, "00000000-0000-0000-0000-00000000000f") {
 		t.Fatal("不存在用户不应判管理员")
 	}
 }
@@ -191,7 +191,7 @@ func TestListUsersFilterAndPaging(t *testing.T) {
 	svc, _, _, fx := newFixture(nil)
 	ctx := context.Background()
 	// keyword 命中（工号/姓名/邮箱）
-	page, err := svc.ListUsers(ctx, 1, "bo", 0, 0, 20)
+	page, err := svc.ListUsers(ctx, 1, "bo", 0, "", 20)
 	if err != nil || len(page.Items) != 1 || page.Items[0].EmployeeNo != "bob" {
 		t.Fatalf("keyword=bo 应仅 bob: %v %+v", err, page.Items)
 	}
@@ -199,17 +199,16 @@ func TestListUsersFilterAndPaging(t *testing.T) {
 	if _, err := svc.SetUserStatus(ctx, 1, fx.aliceID, fx.bobID, orgapi.UserStatusDisabled); err != nil {
 		t.Fatal(err)
 	}
-	page, _ = svc.ListUsers(ctx, 1, "", orgapi.UserStatusDisabled, 0, 20)
+	page, _ = svc.ListUsers(ctx, 1, "", orgapi.UserStatusDisabled, "", 20)
 	if len(page.Items) != 1 || page.Items[0].EmployeeNo != "bob" {
 		t.Fatalf("status=2 应仅 bob: %+v", page.Items)
 	}
-	// limit=1 翻页：两页取全（id 升序 cursor）
-	p1, _ := svc.ListUsers(ctx, 1, "", 0, 0, 1)
+	// limit=1 翻页：两页取全（id 升序 cursor；uuid 串直通）
+	p1, _ := svc.ListUsers(ctx, 1, "", 0, "", 1)
 	if !p1.HasMore || len(p1.Items) != 1 {
 		t.Fatalf("首页应 1 条 + has_more: %+v", p1)
 	}
-	cursor, _ := strconv.ParseInt(p1.NextCursor, 10, 64)
-	p2, err := svc.ListUsers(ctx, 1, "", 0, cursor, 1)
+	p2, err := svc.ListUsers(ctx, 1, "", 0, p1.NextCursor, 1)
 	if err != nil || len(p2.Items) != 1 || p2.HasMore {
 		t.Fatalf("次页应 1 条到底: %v %+v", err, p2)
 	}
@@ -296,8 +295,7 @@ func TestAgentPolicySnapshot(t *testing.T) {
 func TestRoleEditorCRUDAndGrants(t *testing.T) {
 	svc, _, _, fx := newFixture([]string{"alice"})
 	ctx := context.Background()
-	aliceID := int64(10001)
-	_ = fx // 授权目标用夹具真实用户（GrantRole 存在性校验，RBAC 阶段二）
+	aliceID := fx.aliceID // operator（uuid 串；授权目标用夹具真实用户，GrantRole 存在性校验）
 
 	// 创建（权限点格式校验）
 	bad, err := svc.CreateRole(ctx, 1, aliceID, "开发", "", []string{"非法点"})
@@ -379,13 +377,13 @@ func TestPublishNotice(t *testing.T) {
 	})
 	svc = withBC
 	// 校验
-	if _, err := svc.PublishNotice(ctx, 1, 10001, "", "正文"); err == nil {
+	if _, err := svc.PublishNotice(ctx, 1, "10001", "", "正文"); err == nil {
 		t.Fatal("空标题应拒")
 	}
-	if _, err := svc.PublishNotice(ctx, 1, 10001, strings.Repeat("长", 101), "正文"); err == nil {
+	if _, err := svc.PublishNotice(ctx, 1, "10001", strings.Repeat("长", 101), "正文"); err == nil {
 		t.Fatal("超长标题应拒")
 	}
-	n, err := svc.PublishNotice(ctx, 1, 10001, "停机维护公告", "今晚 22:00-24:00 停机\n影响：全部服务")
+	n, err := svc.PublishNotice(ctx, 1, "10001", "停机维护公告", "今晚 22:00-24:00 停机\n影响：全部服务")
 	if err != nil || n.ID == 0 {
 		t.Fatalf("publish: %v", err)
 	}
@@ -406,7 +404,7 @@ func TestBatchImportUsers(t *testing.T) {
 	ctx := context.Background()
 	// 2026-11-18 起：仅姓名列——工号拼音自动生成（批内同名自动 zhangsan→zhangsan02）、
 	// 邮箱=工号@fixture 域 corp.io、可选统一挂组织
-	res, err := svc.BatchImportUsers(ctx, 1, 10001, 0, []adminapi.ImportUserRow{
+	res, err := svc.BatchImportUsers(ctx, 1, "10001", 0, []adminapi.ImportUserRow{
 		{Name: "张三"},                                // OK → zhangsan
 		{Name: "张三"},                                // 批内同名 → zhangsan02 自动递增
 		{Name: "  "},                                  // 空姓名（trim 后非法）
@@ -444,7 +442,7 @@ func TestBatchImportUsers(t *testing.T) {
 	if derr != nil || dept == nil {
 		t.Fatalf("建部门: %v %+v", derr, dept)
 	}
-	dres, ierr := svc.BatchImportUsers(ctx, 1, 10001, dept.ID, []adminapi.ImportUserRow{{Name: "王五"}})
+	dres, ierr := svc.BatchImportUsers(ctx, 1, "10001", dept.ID, []adminapi.ImportUserRow{{Name: "王五"}})
 	if ierr != nil || dres.Created != 1 {
 		t.Fatalf("挂组织导入: %v %+v", ierr, dres)
 	}
@@ -452,7 +450,7 @@ func TestBatchImportUsers(t *testing.T) {
 	if merr != nil || len(members) != 1 || !members[0].IsPrimary {
 		t.Fatalf("挂靠应标主部门: %v %+v", merr, members)
 	}
-	if _, err := svc.BatchImportUsers(ctx, 1, 10001, 99999, []adminapi.ImportUserRow{{Name: "赵六"}}); err == nil {
+	if _, err := svc.BatchImportUsers(ctx, 1, "10001", 99999, []adminapi.ImportUserRow{{Name: "赵六"}}); err == nil {
 		t.Fatal("假 deptID 应整批拒")
 	} else if u, _ := orgRepo.GetUserByLogin(ctx, 1, "zhaoliu"); u != nil {
 		t.Fatal("整批拒不应落任何用户")
@@ -462,7 +460,7 @@ func TestBatchImportUsers(t *testing.T) {
 	for i := range big {
 		big[i] = adminapi.ImportUserRow{Name: fmt.Sprintf("名%d", i)}
 	}
-	if _, err := svc.BatchImportUsers(ctx, 1, 10001, 0, big); err == nil {
+	if _, err := svc.BatchImportUsers(ctx, 1, "10001", 0, big); err == nil {
 		t.Fatal("超 100 行应拒")
 	}
 }
@@ -478,25 +476,25 @@ func TestAgentGovernance(t *testing.T) {
 	}
 	// revoke：吊销+踢线副作用（fixture effectCounter 计数）
 	_ = fx
-	if err := svc2.RevokeAgentAccess(ctx, 1, 10001, 10002); err != nil {
+	if err := svc2.RevokeAgentAccess(ctx, 1, "10001", "10002"); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
-	// killswitch：查询态不改；写态切换+审计
-	on, err := svc2.AgentKillswitch(ctx, 1, 0, true)
+	// killswitch：查询态（空串 operator）不改；写态切换+审计
+	on, err := svc2.AgentKillswitch(ctx, 1, "", true)
 	if err != nil || on {
 		t.Fatalf("查询态不应翻转: %v %v", on, err)
 	}
-	on, err = svc2.AgentKillswitch(ctx, 1, 10001, true)
+	on, err = svc2.AgentKillswitch(ctx, 1, "10001", true)
 	if err != nil || !on || !svc2.AgentKillOn() {
 		t.Fatalf("写态应开启: %v", on)
 	}
-	on, _ = svc2.AgentKillswitch(ctx, 1, 10001, false)
+	on, _ = svc2.AgentKillswitch(ctx, 1, "10001", false)
 	if on {
 		t.Fatal("应可关闭")
 	}
 	// 非法 uid 拒绝
-	if err := svc2.RevokeAgentAccess(ctx, 1, 10001, 0); err == nil {
-		t.Fatal("uid=0 应拒")
+	if err := svc2.RevokeAgentAccess(ctx, 1, "10001", ""); err == nil {
+		t.Fatal("空 uid 应拒")
 	}
 }
 
@@ -557,13 +555,13 @@ func TestRBACPermAggregation(t *testing.T) {
 	}
 
 	// ListUsers 行内角色引用（2026-11-18 角色列）：bob 带「HR 专员」，无角色行兜空切片非 null
-	page, err := svc.ListUsers(ctx, 1, "", 0, 0, 50)
+	page, err := svc.ListUsers(ctx, 1, "", 0, "", 50)
 	if err != nil {
 		t.Fatalf("list users: %v", err)
 	}
 	var bobRoles []string
 	for _, u := range page.Items {
-		if u.ID == strconv.FormatInt(fx.bobID, 10) {
+		if u.ID == fx.bobID {
 			bobRoles = make([]string, 0, len(u.Roles))
 			for _, r := range u.Roles {
 				bobRoles = append(bobRoles, r.RoleName)
@@ -617,11 +615,11 @@ func TestGrantRoleScope(t *testing.T) {
 	role, _ := roles.InsertRole(context.Background(), adminrepo.Role{TenantID: 1, Name: "scope-role", IsBuiltin: false})
 
 	// 2 档缺部门 → 9001
-	if err := svc.GrantRole(ctx, 1, 1, uid.ID, role.ID, 2, 0); errx.From(err).Code != errx.CodeBadRequest {
+	if err := svc.GrantRole(ctx, 1, "", uid.ID, role.ID, 2, 0); errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("2 档缺部门应 9001: %v", err)
 	}
 	// 3 档带部门 → 行 scope 落库
-	if err := svc.GrantRole(ctx, 1, 1, uid.ID, role.ID, 3, 77); err != nil {
+	if err := svc.GrantRole(ctx, 1, "", uid.ID, role.ID, 3, 77); err != nil {
 		t.Fatalf("3 档授权: %v", err)
 	}
 	grants, _ := roles.ListUserRoles(ctx, 1, uid.ID)
@@ -630,7 +628,7 @@ func TestGrantRoleScope(t *testing.T) {
 	}
 	// 缺省 → 4 全租户
 	uid2, _ := orgRepo.CreateUser(context.Background(), orgapi.User{TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: "u-scope2", DisplayName: "S2"})
-	if err := svc.GrantRole(ctx, 1, 1, uid2.ID, role.ID, 0, 0); err != nil {
+	if err := svc.GrantRole(ctx, 1, "", uid2.ID, role.ID, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	g2, _ := roles.ListUserRoles(ctx, 1, uid2.ID)
@@ -696,31 +694,30 @@ func TestCreateUser(t *testing.T) {
 	if err != nil || len(roleList) == 0 {
 		t.Fatalf("fixture 应内置角色: %v", err)
 	}
-	u, err := svc.CreateUser(ctx, 1, 1, adminapi.CreateUserReq{DisplayName: "王五", DeptID: dept.ID, RoleID: roleList[0].ID})
+	u, err := svc.CreateUser(ctx, 1, "", adminapi.CreateUserReq{DisplayName: "王五", DeptID: dept.ID, RoleID: roleList[0].ID})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if u.EmployeeNo != "wangwu" || u.Status != orgapi.UserStatusActive {
 		t.Fatalf("工号应自动 wangwu: %+v", u)
 	}
-	uid, _ := strconv.ParseInt(u.ID, 10, 64)
-	full, err := orgRepo.GetUser(ctx, uid)
+	full, err := orgRepo.GetUser(ctx, u.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !full.MustChangePassword || full.PasswordHash != "pbkdf2$test$wangwu!BBC" {
 		t.Fatalf("初始口令应 工号+!BBC 且首登强制改密: %+v", full)
 	}
-	depts, err := orgRepo.ListUserDepts(ctx, 1, uid)
+	depts, err := orgRepo.ListUserDepts(ctx, 1, u.ID)
 	if err != nil || len(depts) != 1 || depts[0].DeptID != dept.ID || !depts[0].IsPrimary {
 		t.Fatalf("应挂技术部并标主部门: %+v err=%v", depts, err)
 	}
-	grants, err := svc.ListUserGrants(ctx, 1, uid)
+	grants, err := svc.ListUserGrants(ctx, 1, u.ID)
 	if err != nil || len(grants) != 1 || grants[0].RoleID != roleList[0].ID {
 		t.Fatalf("应授予内置角色: %+v err=%v", grants, err)
 	}
 	// 显式工号撞号
-	if _, err := svc.CreateUser(ctx, 1, 1, adminapi.CreateUserReq{EmployeeNo: "wangwu", DisplayName: "王五2"}); err == nil {
+	if _, err := svc.CreateUser(ctx, 1, "", adminapi.CreateUserReq{EmployeeNo: "wangwu", DisplayName: "王五2"}); err == nil {
 		t.Fatal("撞号应拒绝")
 	}
 }

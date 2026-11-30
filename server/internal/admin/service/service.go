@@ -38,21 +38,21 @@ type Options struct {
 
 	// ── 写路径副作用闭包 ──
 	// KickUser 禁用即踢线：hub 按 uid 断开全部 WS 连接；返回断开连接数（审计留痕）
-	KickUser func(userID int64) int
+	KickUser func(userID string) int
 	// RevokeSessions 吊销该用户全部 refresh token（禁用后阻止静默续期；auth 域 Logout(all)）
-	RevokeSessions func(ctx context.Context, userID int64) error
+	RevokeSessions func(ctx context.Context, userID string) error
 
 	// ── 管理员判定（RBAC 阶段二起主口径=权限点）──
 	// ScopesOf RBAC 权限聚合闭包（main 注入 roleStore.PermissionPointsOf；nil=退回
 	// users 行内 Scopes）。IsAdmin/PermPointsOf/守卫判定统一经此口径。
-	ScopesOf func(ctx context.Context, tenantID, userID int64) ([]string, error)
+	ScopesOf func(ctx context.Context, tenantID int64, userID string) ([]string, error)
 	// AdminAccounts empno 白名单（BBC_ADMIN_ACCOUNTS，逗号分隔）：应急通道——
 	// 角色链路装配异常/冷启动救砖用；日常管理员走「管理员」内置角色授权（bootstrap 自动挂）。
 	AdminAccounts []string
 
 	// NotifyUser 用户级 WS 单播闭包（main 注入 gateway hub；nil=不推送——单测/降级）。
 	// 授权/收回/角色权限变更后发 perm.changed，端侧重拉权限摘要即时收窄导航（03 篇 §4）。
-	NotifyUser func(tenantID, userID int64, event string, payload map[string]any)
+	NotifyUser func(tenantID int64, userID string, event string, payload map[string]any)
 
 	// BroadcastNotice 公告广播闭包（PAD-15；main 注入=message 域 BroadcastNotice
 	// + org 活跃用户清单；nil=仅存档不广播——联调形态）
@@ -63,7 +63,7 @@ type Options struct {
 	// CreateUser 建用户闭包（PAD-06；main 注入 orgRepo.CreateUser——admin 域不引 org repo）
 	CreateUser func(ctx context.Context, u orgapi.User) (orgapi.User, error)
 	// AttachDeptMember 挂部门闭包（2026-11-12 通讯录单建用户；main 注入 orgRepo.AttachUser）
-	AttachDeptMember func(ctx context.Context, tenantID, userID, deptID int64, isPrimary bool) error
+	AttachDeptMember func(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error
 	// DeptExists 组织存在预检闭包（2026-11-18 批量导入前置校验；main 注入 ListTree 走查；
 	// nil=跳过预检——测试形态）
 	DeptExists func(ctx context.Context, tenantID, deptID int64) (bool, error)
@@ -156,7 +156,7 @@ func (s *Service) isWhitelisted(u *orgapi.User) bool {
 
 // HasPerm 权限点判定（守卫与页面显隐同源）：有效权限点集合精确含 code；
 // 持 "admin"（内存种子裸码）或命中应急白名单视为管理域全集命中。
-func (s *Service) HasPerm(ctx context.Context, tenantID, userID int64, code string) bool {
+func (s *Service) HasPerm(ctx context.Context, tenantID int64, userID string, code string) bool {
 	u, err := s.same.GetUser(ctx, userID)
 	if err != nil || u == nil || u.TenantID != tenantID {
 		return false
@@ -174,7 +174,7 @@ func (s *Service) HasPerm(ctx context.Context, tenantID, userID int64, code stri
 
 // IsAdmin 口径 v0.2（03 篇 §4）：有效权限点（行内 ∪ 角色聚合）含任一
 // "admin"/"admin:*"/"platform:*"，或 empno 命中 BBC_ADMIN_ACCOUNTS 应急白名单。
-func (s *Service) IsAdmin(ctx context.Context, tenantID, userID int64) bool {
+func (s *Service) IsAdmin(ctx context.Context, tenantID int64, userID string) bool {
 	u, err := s.same.GetUser(ctx, userID)
 	if err != nil || u == nil {
 		return false
@@ -191,7 +191,7 @@ func (s *Service) IsAdmin(ctx context.Context, tenantID, userID int64) bool {
 }
 
 // MyPermPoints 当前用户权限摘要（GET /me/permissions；有效权限点口径）
-func (s *Service) MyPermPoints(ctx context.Context, tenantID, userID int64) ([]string, error) {
+func (s *Service) MyPermPoints(ctx context.Context, tenantID int64, userID string) ([]string, error) {
 	u, err := s.same.GetUser(ctx, userID)
 	if err != nil || u == nil {
 		return nil, errx.New(errx.CodeNotFound, "用户不存在")
@@ -266,10 +266,10 @@ func (s *Service) Dashboard(ctx context.Context, tenantID int64) (*adminapi.Dash
 
 // ── 用户管理 ──
 
-// ListUsers 用户列表（org 域透传）
-func (s *Service) ListUsers(ctx context.Context, tenantID int64, keyword string, status, cursor int64, limit int) (*adminapi.UserPage, error) {
+// ListUsers 用户列表（org 域透传；cursor=末条用户 id uuid 串，空=首页）
+func (s *Service) ListUsers(ctx context.Context, tenantID int64, keyword string, status int, cursor string, limit int) (*adminapi.UserPage, error) {
 	users, hasMore, err := s.users.ListUsers(ctx, orgapi.UserListFilter{
-		TenantID: tenantID, Keyword: strings.TrimSpace(keyword), Status: int(status),
+		TenantID: tenantID, Keyword: strings.TrimSpace(keyword), Status: status,
 		Cursor: cursor, Limit: limit,
 	})
 	if err != nil {
@@ -281,9 +281,7 @@ func (s *Service) ListUsers(ctx context.Context, tenantID int64, keyword string,
 		au.Scopes = s.effectiveScopesOf(ctx, &u) // RBAC 聚合口径（管理端不再恒空）
 		au.Roles = s.rolesOfUser(ctx, tenantID, u.ID) // 角色列展示（2026-11-18）
 		page.Items = append(page.Items, au)
-		if page.NextCursor == "" || u.ID > 0 {
-			page.NextCursor = strconv.FormatInt(u.ID, 10)
-		}
+		page.NextCursor = u.ID // uuid 串直通（时间有序，翻页语义不变）
 	}
 	if !hasMore {
 		page.NextCursor = ""
@@ -293,7 +291,7 @@ func (s *Service) ListUsers(ctx context.Context, tenantID int64, keyword string,
 
 // SetUserStatus 启用/禁用：状态落库 →（禁用）踢线+吊销 refresh → 审计。
 // 幂等：重复置同态直接返回现值（不重复审计，不产生副作用）。
-func (s *Service) SetUserStatus(ctx context.Context, tenantID, operatorID, targetUserID int64, status int) (*adminapi.AdminUser, error) {
+func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID, targetUserID string, status int) (*adminapi.AdminUser, error) {
 	if status != orgapi.UserStatusActive && status != orgapi.UserStatusDisabled {
 		return nil, errx.New(errx.CodeBadRequest, "status 仅支持 1(启用)/2(禁用)")
 	}
@@ -327,7 +325,7 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID, operatorID, targe
 		detail["kicked_conns"] = kicked
 	}
 	if !already { // 幂等：仅真实变更记审计
-		_ = s.audit(ctx, tenantID, operatorID, action, "user:"+strconv.FormatInt(targetUserID, 10), detail)
+		_ = s.audit(ctx, tenantID, operatorID, action, "user:"+targetUserID, detail)
 	}
 
 	after := *u
@@ -390,7 +388,7 @@ func (s *Service) AgentPolicy(ctx context.Context, tenantID int64) (*adminapi.Ag
 		dtoRows = append(dtoRows, adminapi.AgentToolPolicyRow{
 			Subject: r.Subject, Allowed: r.Allowed,
 			RiskOverride: r.RiskOverride, Config: r.Config,
-			UpdatedBy: strconv.FormatInt(r.UpdatedBy, 10),
+			UpdatedBy: r.UpdatedBy,
 			UpdatedAt: r.UpdatedAt.UTC().Format(time.RFC3339),
 		})
 		if strings.HasPrefix(r.Subject, "app:") {
@@ -418,7 +416,7 @@ func (s *Service) AgentPolicy(ctx context.Context, tenantID int64) (*adminapi.Ag
 }
 
 // UpdateAgentToolPolicy 行级 upsert（D7；subject 白名单字符校验防注入形态）
-func (s *Service) UpdateAgentToolPolicy(ctx context.Context, tenantID, updatedBy int64, req adminapi.AgentToolPolicyReq) (*adminapi.AgentPolicySnapshot, error) {
+func (s *Service) UpdateAgentToolPolicy(ctx context.Context, tenantID int64, updatedBy string, req adminapi.AgentToolPolicyReq) (*adminapi.AgentPolicySnapshot, error) {
 	if s.toolPolicies == nil {
 		return nil, errx.New(errx.CodeInternal, "工具策略存储未装配")
 	}
@@ -513,7 +511,7 @@ func (s *Service) ListSensitiveWords(ctx context.Context, tenantID int64, cursor
 }
 
 // AddSensitiveWord 新增（mode=1 拦截；写后 message 域即时生效——repo 缓存已失效）+ 审计
-func (s *Service) AddSensitiveWord(ctx context.Context, tenantID, operatorID int64, word, category string) (*adminapi.SensitiveWord, error) {
+func (s *Service) AddSensitiveWord(ctx context.Context, tenantID int64, operatorID string, word, category string) (*adminapi.SensitiveWord, error) {
 	word = strings.TrimSpace(word)
 	if word == "" {
 		return nil, errx.New(errx.CodeBadRequest, "敏感词不能为空")
@@ -541,7 +539,7 @@ func (s *Service) AddSensitiveWord(ctx context.Context, tenantID, operatorID int
 }
 
 // DeleteSensitiveWord 删除 + 审计
-func (s *Service) DeleteSensitiveWord(ctx context.Context, tenantID, operatorID, id int64) error {
+func (s *Service) DeleteSensitiveWord(ctx context.Context, tenantID int64, operatorID string, id int64) error {
 	if err := s.store.DeleteSensitiveWord(ctx, tenantID, id); err != nil {
 		if err == adminrepo.ErrWordNotFound {
 			return errx.New(errx.CodeNotFound, "敏感词不存在")
@@ -626,9 +624,9 @@ func (s *Service) ListAudit(ctx context.Context, tenantID int64, cursor, limit i
 	page := &adminapi.AuditPage{Items: make([]adminapi.AuditItem, 0, len(actions)), HasMore: hasMore}
 	for _, a := range actions {
 		item := adminapi.AuditItem{
-			ID: strconv.FormatInt(a.ID, 10), OperatorID: strconv.FormatInt(a.OperatorID, 10),
+			ID: strconv.FormatInt(a.ID, 10), OperatorID: a.OperatorID,
 			Action: a.Action, Target: a.Target, CreatedAt: a.CreatedAt.UTC().Format(time.RFC3339),
-			OperatorName: strconv.FormatInt(a.OperatorID, 10),
+			OperatorName: a.OperatorID, // 名称解析失败回退 uid 串
 		}
 		if u, err := s.same.GetUser(ctx, a.OperatorID); err == nil && u != nil {
 			item.OperatorName = u.DisplayName
@@ -649,7 +647,7 @@ func (s *Service) ListAudit(ctx context.Context, tenantID int64, cursor, limit i
 }
 
 // audit 追加审计行（best-effort：审计失败不阻断业务操作，错误由调用方记日志）
-func (s *Service) audit(ctx context.Context, tenantID, operatorID int64, action, target string, detail map[string]any) error {
+func (s *Service) audit(ctx context.Context, tenantID int64, operatorID string, action, target string, detail map[string]any) error {
 	raw, _ := json.Marshal(detail)
 	_, err := s.store.InsertAudit(ctx, adminrepo.AuditAction{
 		TenantID: tenantID, OperatorID: operatorID, Action: action, Target: target,
@@ -659,7 +657,7 @@ func (s *Service) audit(ctx context.Context, tenantID, operatorID int64, action,
 }
 
 // RecordAudit 通用审计落库（跨域管理写操作复用；D35 工作日日历等模块经 main 注入）
-func (s *Service) RecordAudit(ctx context.Context, tenantID, operatorID int64, action, target string, detail map[string]any) error {
+func (s *Service) RecordAudit(ctx context.Context, tenantID int64, operatorID string, action, target string, detail map[string]any) error {
 	return s.audit(ctx, tenantID, operatorID, action, target, detail)
 }
 
@@ -708,10 +706,10 @@ func sortByKeyDesc(m map[string]*adminapi.UsageByDim) []adminapi.UsageByDim {
 	return out
 }
 
-// toAdminUser org 用户 → 管理端行（ID 字符串化）
+// toAdminUser org 用户 → 管理端行（ID uuid 串直通）
 func toAdminUser(u orgapi.User) adminapi.AdminUser {
 	return adminapi.AdminUser{
-		ID: strconv.FormatInt(u.ID, 10), EmployeeNo: u.EmployeeNo,
+		ID: u.ID, EmployeeNo: u.EmployeeNo,
 		DisplayName: u.DisplayName, Email: u.Email, Status: u.Status, Scopes: nonNilScopes(u.Scopes),
 	}
 }
@@ -726,7 +724,7 @@ func nonNilScopes(s []string) []string {
 
 // rolesOfUser 用户角色引用聚合（ListUsers 行内角色列）；roles 未装配/查询失败/无角色
 // 退空切片——AdminUser.Roles 无 omitempty，null 会炸前端 roles.filter（scopes 白屏同口径）。
-func (s *Service) rolesOfUser(ctx context.Context, tenantID, userID int64) []adminapi.UserRoleRef {
+func (s *Service) rolesOfUser(ctx context.Context, tenantID int64, userID string) []adminapi.UserRoleRef {
 	if s.roles == nil {
 		return []adminapi.UserRoleRef{}
 	}
@@ -785,7 +783,7 @@ func (s *Service) validateRole(name string, permissions []string) error {
 	return nil
 }
 
-func (s *Service) CreateRole(ctx context.Context, tenantID, operatorID int64, name, description string, permissions []string) (*adminapi.RoleDTO, error) {
+func (s *Service) CreateRole(ctx context.Context, tenantID int64, operatorID string, name, description string, permissions []string) (*adminapi.RoleDTO, error) {
 	if s.roles == nil {
 		return nil, s.internal("角色管理未装配")
 	}
@@ -809,7 +807,7 @@ func (s *Service) CreateRole(ctx context.Context, tenantID, operatorID int64, na
 	}, nil
 }
 
-func (s *Service) UpdateRole(ctx context.Context, tenantID, operatorID, roleID int64, name, description string, permissions []string) error {
+func (s *Service) UpdateRole(ctx context.Context, tenantID int64, operatorID string, roleID int64, name, description string, permissions []string) error {
 	if s.roles == nil {
 		return s.internal("角色管理未装配")
 	}
@@ -832,14 +830,14 @@ func (s *Service) UpdateRole(ctx context.Context, tenantID, operatorID, roleID i
 }
 
 // notifyPermChanged 向单用户推 perm.changed（NotifyUser 未装配=静默跳过）
-func (s *Service) notifyPermChanged(tenantID, userID int64) {
+func (s *Service) notifyPermChanged(tenantID int64, userID string) {
 	if s.opts.NotifyUser == nil {
 		return
 	}
 	s.opts.NotifyUser(tenantID, userID, "perm.changed", map[string]any{"user_id": userID})
 }
 
-func (s *Service) DeleteRole(ctx context.Context, tenantID, operatorID, roleID int64) error {
+func (s *Service) DeleteRole(ctx context.Context, tenantID int64, operatorID string, roleID int64) error {
 	if s.roles == nil {
 		return s.internal("角色管理未装配")
 	}
@@ -855,7 +853,7 @@ func (s *Service) DeleteRole(ctx context.Context, tenantID, operatorID, roleID i
 	return s.audit(ctx, tenantID, operatorID, "role.delete", "", map[string]any{"role_id": roleID})
 }
 
-func (s *Service) GrantRole(ctx context.Context, tenantID, operatorID, userID, roleID int64, scopeType int, scopeDeptID int64) error {
+func (s *Service) GrantRole(ctx context.Context, tenantID int64, operatorID, userID string, roleID int64, scopeType int, scopeDeptID int64) error {
 	if s.roles == nil {
 		return s.internal("角色管理未装配")
 	}
@@ -901,7 +899,7 @@ func (s *Service) GrantRole(ctx context.Context, tenantID, operatorID, userID, r
 	return s.audit(ctx, tenantID, operatorID, "role.grant", "", map[string]any{"user_id": userID, "role_id": roleID, "scope_type": scopeType, "scope_dept_id": scopeDeptID})
 }
 
-func (s *Service) RevokeRole(ctx context.Context, tenantID, operatorID, grantID int64) error {
+func (s *Service) RevokeRole(ctx context.Context, tenantID int64, operatorID string, grantID int64) error {
 	if s.roles == nil {
 		return s.internal("角色管理未装配")
 	}
@@ -916,7 +914,7 @@ func (s *Service) RevokeRole(ctx context.Context, tenantID, operatorID, grantID 
 	return s.audit(ctx, tenantID, operatorID, "role.revoke", "", map[string]any{"grant_id": grantID, "user_id": g.UserID})
 }
 
-func (s *Service) ListUserGrants(ctx context.Context, tenantID, userID int64) ([]adminapi.GrantDTO, error) {
+func (s *Service) ListUserGrants(ctx context.Context, tenantID int64, userID string) ([]adminapi.GrantDTO, error) {
 	if s.roles == nil {
 		return []adminapi.GrantDTO{}, nil
 	}
@@ -936,7 +934,7 @@ func (s *Service) ListUserGrants(ctx context.Context, tenantID, userID int64) ([
 
 /* ── 平台公告（PAD-15；发布=存档+全员通知广播 kind=announcement） ── */
 
-func (s *Service) PublishNotice(ctx context.Context, tenantID, operatorID int64, title, content string) (*adminapi.NoticeDTO, error) {
+func (s *Service) PublishNotice(ctx context.Context, tenantID int64, operatorID string, title, content string) (*adminapi.NoticeDTO, error) {
 	if s.notices == nil {
 		return nil, s.internal("公告未装配")
 	}
@@ -1003,7 +1001,7 @@ func firstLine(s string, max int) string {
 
 const maxImportRows = 100
 
-func (s *Service) BatchImportUsers(ctx context.Context, tenantID, operatorID, deptID int64, rows []adminapi.ImportUserRow) (*adminapi.ImportResult, error) {
+func (s *Service) BatchImportUsers(ctx context.Context, tenantID int64, operatorID string, deptID int64, rows []adminapi.ImportUserRow) (*adminapi.ImportResult, error) {
 	if len(rows) == 0 {
 		return nil, errx.New(errx.CodeBadRequest, "导入行为空")
 	}
@@ -1115,7 +1113,7 @@ func (s *Service) SuggestEmpno(ctx context.Context, tenantID int64, name string)
 
 // CreateUser 单建（工号空=自动建议；可选挂部门标主部门+授角色 scope=4；审计）。
 // 部分失败语义（用户已建但挂靠/授权失败）：报错明示，用户已落库不回滚——低频管理操作可接受，登记。
-func (s *Service) CreateUser(ctx context.Context, tenantID, operatorID int64, req adminapi.CreateUserReq) (*adminapi.AdminUser, error) {
+func (s *Service) CreateUser(ctx context.Context, tenantID int64, operatorID string, req adminapi.CreateUserReq) (*adminapi.AdminUser, error) {
 	name := strings.TrimSpace(req.DisplayName)
 	if name == "" || len([]rune(name)) > 50 {
 		return nil, errx.New(errx.CodeBadRequest, "姓名非法（非空 ≤50 字）")
@@ -1166,7 +1164,7 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, operatorID int64, re
 			return nil, errx.New(errx.CodeBadRequest, "用户已建但授权失败："+gerr.Error())
 		}
 	}
-	_ = s.audit(ctx, tenantID, operatorID, "user.create", "user:"+strconv.FormatInt(created.ID, 10),
+	_ = s.audit(ctx, tenantID, operatorID, "user.create", "user:"+created.ID,
 		map[string]any{"employee_no": empno, "dept_id": req.DeptID, "role_id": req.RoleID})
 	au := toAdminUser(created)
 	return &au, nil
@@ -1174,9 +1172,9 @@ func (s *Service) CreateUser(ctx context.Context, tenantID, operatorID int64, re
 
 /* ── Agent 治理（PAD-14；v0.1：计量聚合视图+令牌吊销+总闸内存态） ── */
 
-// AgentUsageRow 计量闭包输入（main 从 aigw Meter Snapshot 聚合）
+// AgentUsageRow 计量闭包输入（main 从 aigw Meter Snapshot 聚合；UserID=uuid 串）
 type AgentUsageRow struct {
-	UserID   int64
+	UserID   string
 	Requests int64
 	Tokens   int64
 	Sessions int
@@ -1202,8 +1200,8 @@ func (s *Service) ListAgentUsers(ctx context.Context, tenantID int64) ([]adminap
 	return out, nil
 }
 
-func (s *Service) RevokeAgentAccess(ctx context.Context, tenantID, operatorID, userID int64) error {
-	if userID <= 0 {
+func (s *Service) RevokeAgentAccess(ctx context.Context, tenantID int64, operatorID, userID string) error {
+	if userID == "" {
 		return errx.New(errx.CodeBadRequest, "user_id 非法")
 	}
 	// 通道一：吊销全部会话令牌（refresh+OBO——auth 域 Logout all）
@@ -1222,14 +1220,14 @@ func (s *Service) RevokeAgentAccess(ctx context.Context, tenantID, operatorID, u
 	})
 }
 
-func (s *Service) AgentKillswitch(_ context.Context, tenantID, operatorID int64, on bool) (bool, error) {
+func (s *Service) AgentKillswitch(_ context.Context, tenantID int64, operatorID string, on bool) (bool, error) {
 	s.agentKillMu.Lock()
 	prev := s.agentKill
-	if operatorID > 0 { // operatorID=0 查询态（不审计不改）
+	if operatorID != "" { // operatorID 空串=查询态（不审计不改）
 		s.agentKill = on
 	}
 	s.agentKillMu.Unlock()
-	if operatorID > 0 && prev != on {
+	if operatorID != "" && prev != on {
 		_ = s.audit(context.Background(), tenantID, operatorID, "agent.killswitch", "", map[string]any{"on": on})
 	}
 	return s.agentKill, nil
@@ -1244,11 +1242,13 @@ func (s *Service) AgentKillOn() bool {
 
 /* ── KB 治理总览（PAD-10；v0.1 只读——空间停用/删除随 D07 敏感治理阶段二登记） ── */
 
-// KBSpaceClosure 闭包输入（main 从 kb repo 全量组装；D02 §4 admin 不引 kb 包）
+// KBSpaceClosure 闭包输入（main 从 kb repo 全量组装；D02 §4 admin 不引 kb 包；
+// OwnerID=kb_space.owner_id uuid 串）
 type KBSpaceClosure struct {
-	ID, OwnerID, DocCount, Quota, Used int64
-	Type, Name                         string
-	Status    string
+	ID, DocCount, Quota, Used int64
+	OwnerID                   string
+	Type, Name                string
+	Status                    string
 }
 
 func (s *Service) ListKBSpaces(_ context.Context, _ int64) ([]adminapi.KBSpaceRow, error) {

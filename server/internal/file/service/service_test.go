@@ -52,8 +52,8 @@ func newSvc(t *testing.T, mut func(*Options)) (*Service, *nowSeq, string) {
 		MaxUploadBytes: 1 << 20, // 1MB（超限路径用小上限）
 		TicketTTL:      120 * time.Second,
 		Now:            clock.now,
-		IsConvMember: func(ctx context.Context, uid, convID int64) bool {
-			return convID == 1 && uid == 10002 // bob 是会话 1 成员
+		IsConvMember: func(ctx context.Context, uid string, convID int64) bool {
+			return convID == 1 && uid == "10002" // bob 是会话 1 成员
 		},
 	}
 	if mut != nil {
@@ -100,7 +100,7 @@ func TestUploadMetadataAndImageDims(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
 
-	res, err := svc.Upload(ctx, 1, 10001, "头像.PNG", "image/png", 0, bytes.NewReader(pngBytes(t, 7, 5)))
+	res, err := svc.Upload(ctx, 1, "10001", "头像.PNG", "image/png", 0, bytes.NewReader(pngBytes(t, 7, 5)))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestUploadMetadataAndImageDims(t *testing.T) {
 	}
 
 	// 非图片：宽高恒 0；octet-stream 缺省经嗅探兜底
-	res2, err := svc.Upload(ctx, 1, 10001, "笔记.txt", "", 0, strings.NewReader("hello 宝宝"))
+	res2, err := svc.Upload(ctx, 1, "10001", "笔记.txt", "", 0, strings.NewReader("hello 宝宝"))
 	if err != nil {
 		t.Fatalf("upload txt: %v", err)
 	}
@@ -135,7 +135,7 @@ func TestUploadBlacklist(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
 	for _, name := range []string{"危险.exe", "run.SH", "deploy.sh"} {
-		_, err := svc.Upload(ctx, 1, 10001, name, "application/octet-stream", 0, strings.NewReader("x"))
+		_, err := svc.Upload(ctx, 1, "10001", name, "application/octet-stream", 0, strings.NewReader("x"))
 		if code := codeOf(t, err); code != errx.CodeFileTypeForbidden {
 			t.Fatalf("%s 应拒 4002, got %d", name, code)
 		}
@@ -147,7 +147,7 @@ func TestUploadTooLarge(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
 	big := bytes.Repeat([]byte("a"), (1<<20)+1) // 上限 1MB
-	_, err := svc.Upload(ctx, 1, 10001, "big.bin", "application/octet-stream", 0, bytes.NewReader(big))
+	_, err := svc.Upload(ctx, 1, "10001", "big.bin", "application/octet-stream", 0, bytes.NewReader(big))
 	if code := codeOf(t, err); code != errx.CodeFileSizeLimit {
 		t.Fatalf("超限应拒 4009, got %d", code)
 	}
@@ -159,11 +159,11 @@ func TestUploadDedupReuse(t *testing.T) {
 	ctx := context.Background()
 	img := pngBytes(t, 4, 4)
 
-	r1, err := svc.Upload(ctx, 1, 10001, "首传.png", "image/png", 0, bytes.NewReader(img))
+	r1, err := svc.Upload(ctx, 1, "10001", "首传.png", "image/png", 0, bytes.NewReader(img))
 	if err != nil {
 		t.Fatalf("首传: %v", err)
 	}
-	r2, err := svc.Upload(ctx, 1, 10002, "重传.png", "image/png", 0, bytes.NewReader(img))
+	r2, err := svc.Upload(ctx, 1, "10002", "重传.png", "image/png", 0, bytes.NewReader(img))
 	if err != nil {
 		t.Fatalf("重传: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestUploadDedupReuse(t *testing.T) {
 		t.Fatalf("去重命中应 dedup=true 且返回原行元数据: %+v", r2)
 	}
 	// 跨租户绝不去重（07 篇隔离红线）
-	r3, err := svc.Upload(ctx, 2, 10001, "跨租户.png", "image/png", 0, bytes.NewReader(img))
+	r3, err := svc.Upload(ctx, 2, "10001", "跨租户.png", "image/png", 0, bytes.NewReader(img))
 	if err != nil {
 		t.Fatalf("跨租户上传: %v", err)
 	}
@@ -182,10 +182,10 @@ func TestUploadDedupReuse(t *testing.T) {
 		t.Fatalf("跨租户不应去重: %+v", r3)
 	}
 	// 软删后重传：不复用软删行（新 id）
-	if err := svc.SoftDelete(ctx, 1, 10001, mustI64(t, r1.ID)); err != nil {
+	if err := svc.SoftDelete(ctx, 1, "10001", mustI64(t, r1.ID)); err != nil {
 		t.Fatalf("软删: %v", err)
 	}
-	r4, err := svc.Upload(ctx, 1, 10001, "复活.png", "image/png", 0, bytes.NewReader(img))
+	r4, err := svc.Upload(ctx, 1, "10001", "复活.png", "image/png", 0, bytes.NewReader(img))
 	if err != nil {
 		t.Fatalf("软删后重传: %v", err)
 	}
@@ -199,18 +199,18 @@ func TestTicketOneTimeAndPermissions(t *testing.T) {
 	svc, clock, _ := newSvc(t, nil)
 	ctx := context.Background()
 	// conv_id=1 随上传携带 → 会话成员 bob 具备资源级访问权（03 篇三层模型）
-	res, err := svc.Upload(ctx, 1, 10001, "共享.png", "image/png", 1, bytes.NewReader(pngBytes(t, 3, 3)))
+	res, err := svc.Upload(ctx, 1, "10001", "共享.png", "image/png", 1, bytes.NewReader(pngBytes(t, 3, 3)))
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
 	fid := mustI64(t, res.ID)
 
 	// 非成员非 owner → 2003
-	if _, err := svc.IssueTicket(ctx, 1, 99999, fid); codeOf(t, err) != errx.CodePermACLDenied {
+	if _, err := svc.IssueTicket(ctx, 1, "99999", fid); codeOf(t, err) != errx.CodePermACLDenied {
 		t.Fatalf("无关用户应拒 2003, got %v", err)
 	}
 	// 会话成员（bob∈conv1）可取票据并下载
-	tk, err := svc.IssueTicket(ctx, 1, 10002, fid)
+	tk, err := svc.IssueTicket(ctx, 1, "10002", fid)
 	if err != nil {
 		t.Fatalf("成员取票据: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestTicketOneTimeAndPermissions(t *testing.T) {
 		t.Fatalf("票据复用应拒 4014, got %v", err)
 	}
 	// 过期：拨时钟越 TTL → 4014
-	tk2, err := svc.IssueTicket(ctx, 1, 10001, fid)
+	tk2, err := svc.IssueTicket(ctx, 1, "10001", fid)
 	if err != nil {
 		t.Fatalf("owner 取票据: %v", err)
 	}
@@ -245,24 +245,24 @@ func TestTicketOneTimeAndPermissions(t *testing.T) {
 func TestSoftDeleteAndListMine(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
-	r1, err := svc.Upload(ctx, 1, 10001, "a.png", "image/png", 0, bytes.NewReader(pngBytes(t, 2, 2)))
+	r1, err := svc.Upload(ctx, 1, "10001", "a.png", "image/png", 0, bytes.NewReader(pngBytes(t, 2, 2)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r2, err := svc.Upload(ctx, 1, 10001, "b.txt", "text/plain", 0, strings.NewReader("x"))
+	r2, err := svc.Upload(ctx, 1, "10001", "b.txt", "text/plain", 0, strings.NewReader("x"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r2.Ext != "txt" || r2.Size != 1 {
 		t.Fatalf("txt 元数据不符: %+v", r2)
 	}
-	r3, err := svc.Upload(ctx, 1, 10002, "别人的.txt", "text/plain", 0, strings.NewReader("y"))
+	r3, err := svc.Upload(ctx, 1, "10002", "别人的.txt", "text/plain", 0, strings.NewReader("y"))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// 我的文件：仅本人 + 未软删，时间倒序（r2 后传在前）
-	items, err := svc.ListMine(ctx, 1, 10001)
+	items, err := svc.ListMine(ctx, 1, "10001")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,25 +270,25 @@ func TestSoftDeleteAndListMine(t *testing.T) {
 		t.Fatalf("ListMine 不符: %+v", items)
 	}
 	// 非 owner 删 → 2003
-	if err := svc.SoftDelete(ctx, 1, 10002, mustI64(t, r1.ID)); codeOf(t, err) != errx.CodePermACLDenied {
+	if err := svc.SoftDelete(ctx, 1, "10002", mustI64(t, r1.ID)); codeOf(t, err) != errx.CodePermACLDenied {
 		t.Fatalf("非 owner 删除应拒 2003, got %v", err)
 	}
 	// owner 软删后：票据 4013、ListMine 排除
-	if err := svc.SoftDelete(ctx, 1, 10001, mustI64(t, r1.ID)); err != nil {
+	if err := svc.SoftDelete(ctx, 1, "10001", mustI64(t, r1.ID)); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.SoftDelete(ctx, 1, 10001, mustI64(t, r1.ID)); err != nil {
+	if err := svc.SoftDelete(ctx, 1, "10001", mustI64(t, r1.ID)); err != nil {
 		t.Fatalf("重复软删应幂等: %v", err)
 	}
-	if _, err := svc.IssueTicket(ctx, 1, 10001, mustI64(t, r1.ID)); codeOf(t, err) != errx.CodeFileDeleted {
+	if _, err := svc.IssueTicket(ctx, 1, "10001", mustI64(t, r1.ID)); codeOf(t, err) != errx.CodeFileDeleted {
 		t.Fatalf("软删后取票据应拒 4013, got %v", err)
 	}
-	items, _ = svc.ListMine(ctx, 1, 10001)
+	items, _ = svc.ListMine(ctx, 1, "10001")
 	if len(items) != 1 || items[0].Name != "b.txt" {
 		t.Fatalf("软删后 ListMine 不符: %+v", items)
 	}
 	// 他人视角不受影响
-	if _, err := svc.ListMine(ctx, 1, 10002); err != nil {
+	if _, err := svc.ListMine(ctx, 1, "10002"); err != nil {
 		t.Fatal(err)
 	}
 	_ = r3
@@ -298,39 +298,39 @@ func TestSoftDeleteAndListMine(t *testing.T) {
 func TestCheckSendableAndMarkSent(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
-	res, err := svc.Upload(ctx, 1, 10001, "mine.txt", "text/plain", 0, strings.NewReader("z"))
+	res, err := svc.Upload(ctx, 1, "10001", "mine.txt", "text/plain", 0, strings.NewReader("z"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	fid := mustI64(t, res.ID)
 
-	if err := svc.CheckSendable(ctx, 10001, fid); err != nil {
+	if err := svc.CheckSendable(ctx, "10001", fid); err != nil {
 		t.Fatalf("owner 应可发送: %v", err)
 	}
 	// 非 owner 且 source=upload → 2003
-	if err := svc.CheckSendable(ctx, 10002, fid); codeOf(t, err) != errx.CodePermACLDenied {
+	if err := svc.CheckSendable(ctx, "10002", fid); codeOf(t, err) != errx.CodePermACLDenied {
 		t.Fatalf("非 owner 未随消息发送应拒 2003, got %v", err)
 	}
 	// 不存在 → 4005
-	if err := svc.CheckSendable(ctx, 10001, 999999); codeOf(t, err) != errx.CodeFileNotFound {
+	if err := svc.CheckSendable(ctx, "10001", 999999); codeOf(t, err) != errx.CodeFileNotFound {
 		t.Fatalf("不存在应拒 4005, got %v", err)
 	}
 	// MarkSent 后 source=message：非 owner 亦可发（转发复用路径）
 	if err := svc.MarkSent(ctx, fid, 1, 5); err != nil {
 		t.Fatalf("MarkSent: %v", err)
 	}
-	if err := svc.CheckSendable(ctx, 10002, fid); err != nil {
+	if err := svc.CheckSendable(ctx, "10002", fid); err != nil {
 		t.Fatalf("source=message 应允许转发复用: %v", err)
 	}
 	// 软删后 → 4013
-	if err := svc.SoftDelete(ctx, 1, 10001, fid); err != nil {
+	if err := svc.SoftDelete(ctx, 1, "10001", fid); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CheckSendable(ctx, 10001, fid); codeOf(t, err) != errx.CodeFileDeleted {
+	if err := svc.CheckSendable(ctx, "10001", fid); codeOf(t, err) != errx.CodeFileDeleted {
 		t.Fatalf("软删后发送应拒 4013, got %v", err)
 	}
 	// 会话聚合（群文件页签预留路径）
-	r2, err := svc.Upload(ctx, 1, 10001, "c.txt", "text/plain", 0, strings.NewReader("c"))
+	r2, err := svc.Upload(ctx, 1, "10001", "c.txt", "text/plain", 0, strings.NewReader("c"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestCheckSendableAndMarkSent(t *testing.T) {
 func TestMsgRecalledAnchor(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
-	res, err := svc.Upload(ctx, 1, 10001, "r.txt", "text/plain", 0, strings.NewReader("r"))
+	res, err := svc.Upload(ctx, 1, "10001", "r.txt", "text/plain", 0, strings.NewReader("r"))
 	if err != nil {
 		t.Fatal(err)
 	}

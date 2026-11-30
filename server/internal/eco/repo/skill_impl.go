@@ -145,7 +145,7 @@ func (m *SkillMemory) UpsertSkillInstall(_ context.Context, i SkillInstall) erro
 }
 
 // ListSkillInstallsByUser 用户安装集
-func (m *SkillMemory) ListSkillInstallsByUser(_ context.Context, tenantID, userID int64) ([]SkillInstall, error) {
+func (m *SkillMemory) ListSkillInstallsByUser(_ context.Context, tenantID int64, userID string) ([]SkillInstall, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []SkillInstall{}
@@ -159,7 +159,7 @@ func (m *SkillMemory) ListSkillInstallsByUser(_ context.Context, tenantID, userI
 }
 
 // DeleteSkillInstall 卸载（幂等）
-func (m *SkillMemory) DeleteSkillInstall(_ context.Context, tenantID, skillRowID, userID int64) error {
+func (m *SkillMemory) DeleteSkillInstall(_ context.Context, tenantID, skillRowID int64, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, ex := range m.insts {
@@ -314,7 +314,7 @@ func (p *SkillPostgres) UpsertSkillInstall(ctx context.Context, i SkillInstall) 
 }
 
 // ListSkillInstallsByUser 用户安装集
-func (p *SkillPostgres) ListSkillInstallsByUser(ctx context.Context, tenantID, userID int64) ([]SkillInstall, error) {
+func (p *SkillPostgres) ListSkillInstallsByUser(ctx context.Context, tenantID int64, userID string) ([]SkillInstall, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT id, tenant_id, skill_row_id, user_id, version, installed_at
 		FROM eco_skill_install WHERE tenant_id=$1 AND user_id=$2 ORDER BY installed_at DESC`, tenantID, userID)
@@ -334,7 +334,7 @@ func (p *SkillPostgres) ListSkillInstallsByUser(ctx context.Context, tenantID, u
 }
 
 // DeleteSkillInstall 卸载
-func (p *SkillPostgres) DeleteSkillInstall(ctx context.Context, tenantID, skillRowID, userID int64) error {
+func (p *SkillPostgres) DeleteSkillInstall(ctx context.Context, tenantID, skillRowID int64, userID string) error {
 	_, err := p.pool.Exec(ctx, `DELETE FROM eco_skill_install WHERE tenant_id=$1 AND skill_row_id=$2 AND user_id=$3`,
 		tenantID, skillRowID, userID)
 	return err

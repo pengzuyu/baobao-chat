@@ -39,7 +39,7 @@ func (m *Module) HandleClientsCreate() http.HandlerFunc {
 		if len(scopes) == 0 {
 			scopes = []string{"openid", "profile"}
 		}
-		uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
+		uid := httpx.Claims(r.Context()).Subject // 操作者 uid（uuid 串）直通
 		created, err := m.storage.createClient(r, req.Name, req.RedirectURIs, scopes, uid)
 		if err != nil {
 			httpx.Fail(w, r, err)

@@ -33,7 +33,7 @@ type Gateway struct {
 type UserPusher struct{ Hub *Hub }
 
 // PushUsers 按用户扇出推送（多端 did 过滤在客户端做）
-func (p UserPusher) PushUsers(userIDs []int64, typ string, payload any) int {
+func (p UserPusher) PushUsers(userIDs []string, typ string, payload any) int {
 	return p.Hub.PushToUsers(userIDs, NewPush(typ, payload))
 }
 
@@ -71,7 +71,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 			}
 			g.hub.PushToUsers(e.OtherMemberIDs, NewPush("msg.receipt", messageapi.MsgReceiptPayload{
 				ConvID:  strconv.FormatInt(e.ConvID, 10),
-				UserID:  strconv.FormatInt(e.UserID, 10),
+				UserID:  e.UserID,
 				ReadSeq: e.ReadSeq,
 			}))
 			return nil
@@ -87,7 +87,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 			}
 			g.hub.PushToUsers(e.MemberIDs, NewPush("msg.recall", messageapi.MsgRecallPayload{
 				MsgID: strconv.FormatInt(e.Message.ID, 10), ConvID: strconv.FormatInt(e.Message.ConvID, 10),
-				Seq: e.Message.Seq, OperatorID: strconv.FormatInt(e.OperatorID, 10), TS: e.Message.TS,
+				Seq: e.Message.Seq, OperatorID: e.OperatorID, TS: e.Message.TS,
 			}))
 			return nil
 		})
@@ -131,7 +131,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 			return nil
 		}
 		g.hub.PushToUsers(e.OtherMemberIDs, NewPush("msg.typing", messageapi.TypingPushPayload{
-			ConvID: strconv.FormatInt(e.ConvID, 10), UserID: strconv.FormatInt(e.UserID, 10),
+			ConvID: strconv.FormatInt(e.ConvID, 10), UserID: e.UserID,
 		}))
 		return nil // 瞬时事件不入 dedup（无副作用，重复推送由客户端 TTL 合并）
 	})
@@ -144,7 +144,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 				log.Printf("[gateway] notification.new payload 类型异常: %T", evt.Payload)
 				return nil
 			}
-			g.hub.PushToUsers([]int64{e.UserID}, NewPush("notification.new", e.Push))
+			g.hub.PushToUsers([]string{e.UserID}, NewPush("notification.new", e.Push))
 			return nil
 		})
 	})
@@ -158,7 +158,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 				log.Printf("[gateway] agent.task.completed payload 类型异常: %T", evt.Payload)
 				return nil
 			}
-			g.hub.PushToUsers([]int64{e.UserID}, NewPush("agent.task.completed", e.Task))
+			g.hub.PushToUsers([]string{e.UserID}, NewPush("agent.task.completed", e.Task))
 			return nil
 		})
 	})
@@ -170,7 +170,7 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 		switch e := evt.Payload.(type) {
 		case messageapi.ConvStateEvent:
 			return g.dedup.Once(evt.ID, func() error {
-				g.hub.PushToUsers([]int64{e.UserID}, NewPush("conv.updated", map[string]any{
+				g.hub.PushToUsers([]string{e.UserID}, NewPush("conv.updated", map[string]any{
 					"conv_id": strconv.FormatInt(e.ConvID, 10),
 					"kind":    "state",
 					"state":   e.State,
@@ -183,16 +183,16 @@ func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify Toke
 				push := messageapi.ConvUpdatedPushPayload{
 					ConvID:     strconv.FormatInt(e.ConvID, 10),
 					Kind:       e.Kind,
-					OperatorID: strconv.FormatInt(e.OperatorID, 10),
+					OperatorID: e.OperatorID,
 					Conv: messageapi.ConvSnapshotDTO{
 						ID: strconv.FormatInt(e.ConvID, 10), Type: e.Type, Name: e.Name,
-						OwnerID: strconv.FormatInt(e.OwnerID, 10), LatestSeq: e.LatestSeq,
+						OwnerID: e.OwnerID, LatestSeq: e.LatestSeq,
 						MemberCount: e.MemberCount, Status: e.Status, GroupSetting: e.Setting,
 					},
 				}
 				for _, d := range e.MembersDelta {
 					push.MembersDelta = append(push.MembersDelta, messageapi.MemberDeltaDTO{
-						UID: strconv.FormatInt(d.UID, 10), Role: d.Role, Status: d.Status,
+						UID: d.UID, Role: d.Role, Status: d.Status,
 						MuteUntil: d.MuteUntil,
 					})
 				}
@@ -217,11 +217,8 @@ func (g *Gateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 		rejectAuth(w, r, err)
 		return
 	}
-	uid, err := strconv.ParseInt(claims.Subject, 10, 64)
-	if err != nil {
-		rejectAuth(w, r, err)
-		return
-	}
+	// sub 即用户 uuid 字符串（2026-11-30 改型：int64 ParseInt 退役，直通使用）
+	uid := claims.Subject
 
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
@@ -294,7 +291,7 @@ func (g *Gateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleEnvelope 信封路由（纯函数化便于单测）：请求→成对 ack
-func (g *Gateway) handleEnvelope(ctx context.Context, uid int64, env *Envelope) *Envelope {
+func (g *Gateway) handleEnvelope(ctx context.Context, uid string, env *Envelope) *Envelope {
 	switch env.Type {
 	case "ping":
 		// 应用层心跳（14 篇 §2.1：30s 一次）
@@ -518,9 +515,9 @@ func rejectAuth(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 // broadcastPresence presence.changed 广播（在线用户全体；v0.1 单租户口径，登记于 presence 包注释）
-func (g *Gateway) broadcastPresence(uid int64) {
+func (g *Gateway) broadcastPresence(uid string) {
 	env := NewPush("presence.changed", map[string]any{
-		"uid":            strconv.FormatInt(uid, 10),
+		"uid":            uid,
 		"status":         g.presence.Get(uid),
 		"last_active_ts": time.Now().UnixMilli(),
 	})

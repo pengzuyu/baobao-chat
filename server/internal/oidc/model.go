@@ -24,7 +24,7 @@ type authRequest struct {
 	Audience           []string           `json:"audience,omitempty"`
 	CodeChallenge      string             `json:"code_challenge,omitempty"`
 	CodeChallengeMethod string            `json:"code_challenge_method,omitempty"`
-	UserID             string             `json:"user_id,omitempty"` // 认领后回填（字符串化 uid）
+	UserID             string             `json:"user_id,omitempty"` // 认领后回填（用户 uid uuid 串，2026-11-30 改型）
 	Completed          bool               `json:"done"`              // 接口方法 Done() 的持久化载体
 	AMR                []string           `json:"amr,omitempty"`
 	AuthTime           time.Time          `json:"auth_time"`

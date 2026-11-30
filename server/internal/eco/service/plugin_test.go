@@ -247,7 +247,8 @@ func TestValidatePluginPackage_DisplayName(t *testing.T) {
 }
 
 // D38 §5：x-bbc-auth → 受众收集 + usesIdentity；URL 受众=目的地（确认页语料）
-func TestValidatePluginPackage_XBbcAuth(t *testing.T) {	pkg := map[string]string{
+func TestValidatePluginPackage_XBbcAuth(t *testing.T) {
+	pkg := map[string]string{
 		".bbc-plugin/plugin.json": `{"name":"oa-helper","version":"0.1.0","description":"OA",
 			"mcpServers":{"oa":{"url":"https://oa.company.internal/mcp","x-bbc-auth":{"type":"obo","scope":["oa:read"]}},
 			"ro":{"url":"https://hr.company.internal/mcp","x-bbc-auth":{"type":"obo"}}}}`,
@@ -353,7 +354,7 @@ func TestPluginLifecycle(t *testing.T) {
 	pkg := zipOf(t, fullPlugin(".bbc-plugin"))
 
 	// 上传（draft）→ 发布
-	dto, err := svc.UploadPlugin(ctx, 1, 9, pkg, "首版", PluginPolicyRecommend)
+	dto, err := svc.UploadPlugin(ctx, 1, "9", pkg, "首版", PluginPolicyRecommend)
 	if err != nil {
 		t.Fatalf("上传失败: %v", err)
 	}
@@ -365,7 +366,7 @@ func TestPluginLifecycle(t *testing.T) {
 	}
 
 	// catalog：命中 + 组件徽章
-	list, err := svc.PluginCatalog(ctx, 1, 7, "", "", "")
+	list, err := svc.PluginCatalog(ctx, 1, "7", "", "", "")
 	if err != nil || len(list) != 1 {
 		t.Fatalf("catalog 应 1 条: %v %d", err, len(list))
 	}
@@ -374,21 +375,21 @@ func TestPluginLifecycle(t *testing.T) {
 	}
 
 	// 检索过滤：q / component
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "发版", "", ""); len(l) != 0 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "发版", "", ""); len(l) != 0 {
 		t.Fatal("q=发版 不应命中 deploy-helper")
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "deploy", "", ""); len(l) != 1 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "deploy", "", ""); len(l) != 1 {
 		t.Fatal("q=deploy 应命中")
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", "agent"); len(l) != 1 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "agent"); len(l) != 1 {
 		t.Fatal("component=agent 应命中（含 agents）")
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", "command"); len(l) != 1 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "command"); len(l) != 1 {
 		t.Fatal("component=command 应命中")
 	}
 
 	// 详情（含版本线）
-	e, vers, err := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e, vers, err := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if err != nil || e == nil || len(vers) != 1 {
 		t.Fatalf("详情错: %v", err)
 	}
@@ -397,24 +398,24 @@ func TestPluginLifecycle(t *testing.T) {
 	}
 
 	// 安装 → mine
-	ins, err := svc.InstallPlugin(ctx, 1, 7, "deploy-helper", "")
+	ins, err := svc.InstallPlugin(ctx, 1, "7", "deploy-helper", "")
 	if err != nil {
 		t.Fatalf("安装失败: %v", err)
 	}
 	if ins.Version != "1.2.0" || !strings.Contains(ins.DownloadURL, "download?version=1.2.0") {
 		t.Fatalf("安装响应错: %+v", ins)
 	}
-	mine, _ := svc.MyPlugins(ctx, 1, 7)
+	mine, _ := svc.MyPlugins(ctx, 1, "7")
 	if len(mine) != 1 || !mine[0].Installed || mine[0].HasUpdate {
 		t.Fatalf("mine 错: %+v", mine)
 	}
 	// 他人不受影响
-	if l, _ := svc.PluginCatalog(ctx, 1, 8, "", "", ""); l[0].Installed {
+	if l, _ := svc.PluginCatalog(ctx, 1, "8", "", "", ""); l[0].Installed {
 		t.Fatal("用户 8 不应有安装态")
 	}
 
 	// 下载闭环：包体一致
-	got, ver, err := svc.DownloadPlugin(ctx, 1, 7, "deploy-helper", "")
+	got, ver, err := svc.DownloadPlugin(ctx, 1, "7", "deploy-helper", "")
 	if err != nil || ver != "1.2.0" || !bytes.Equal(got, pkg) {
 		t.Fatalf("下载闭环错: %v", err)
 	}
@@ -425,22 +426,22 @@ func TestPluginLifecycle(t *testing.T) {
 	files[".bbc-plugin/plugin.json"] = strings.Replace(
 		files[".bbc-plugin/plugin.json"], "1.2.0", "1.3.0", 1)
 	pkg2 = zipOf(t, files)
-	if _, err := svc.UploadPlugin(ctx, 1, 9, pkg2, "新版", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", pkg2, "新版", 0); err != nil {
 		t.Fatalf("二版上传失败: %v", err)
 	}
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.3.0"); err != nil {
 		t.Fatalf("二版发布失败: %v", err)
 	}
-	mine2, _ := svc.MyPlugins(ctx, 1, 7)
+	mine2, _ := svc.MyPlugins(ctx, 1, "7")
 	if !mine2[0].HasUpdate || mine2[0].Version != "1.2.0" {
 		t.Fatalf("hasUpdate 应为 true: %+v", mine2[0])
 	}
 
 	// 卸载
-	if err := svc.UninstallPlugin(ctx, 1, 7, "deploy-helper"); err != nil {
+	if err := svc.UninstallPlugin(ctx, 1, "7", "deploy-helper"); err != nil {
 		t.Fatalf("卸载失败: %v", err)
 	}
-	if mine3, _ := svc.MyPlugins(ctx, 1, 7); len(mine3) != 0 {
+	if mine3, _ := svc.MyPlugins(ctx, 1, "7"); len(mine3) != 0 {
 		t.Fatal("卸载后 mine 应空")
 	}
 }
@@ -462,7 +463,7 @@ func TestPluginDisplayName(t *testing.T) {
 	}
 
 	// 首传带中文显示名：DTO name=显示名、plugin_id=标识
-	dto, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.2.0", "代码仓检索"), "", 0)
+	dto, err := svc.UploadPlugin(ctx, 1, "9", withDN("1.2.0", "代码仓检索"), "", 0)
 	if err != nil {
 		t.Fatalf("上传失败: %v", err)
 	}
@@ -474,30 +475,30 @@ func TestPluginDisplayName(t *testing.T) {
 	}
 
 	// 新版未声明显示名：保留旧值（空不覆盖），id 不变
-	if _, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.3.0", ""), "", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", withDN("1.3.0", ""), "", 0); err != nil {
 		t.Fatalf("二版上传失败: %v", err)
 	}
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.3.0"); err != nil {
 		t.Fatalf("二版发布失败: %v", err)
 	}
-	e, _, err := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e, _, err := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if err != nil || e == nil || e.Name != "代码仓检索" {
 		t.Fatalf("未声明应保留旧显示名: %v %+v", err, e)
 	}
 
 	// 新版重新声明：覆盖
-	if _, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.4.0", "发布助手"), "", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", withDN("1.4.0", "发布助手"), "", 0); err != nil {
 		t.Fatalf("三版上传失败: %v", err)
 	}
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.4.0"); err != nil {
 		t.Fatalf("三版发布失败: %v", err)
 	}
-	if e, _, err = svc.PluginDetail(ctx, 1, 7, "deploy-helper"); err != nil || e.Name != "发布助手" {
+	if e, _, err = svc.PluginDetail(ctx, 1, "7", "deploy-helper"); err != nil || e.Name != "发布助手" {
 		t.Fatalf("再声明应覆盖: %v name=%q", err, e.Name)
 	}
 
 	// catalog 检索：显示名可被 q 命中
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "发布助手", "", ""); len(l) != 1 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "发布助手", "", ""); len(l) != 1 {
 		t.Fatalf("按显示名检索应命中: %d", len(l))
 	}
 }
@@ -505,19 +506,19 @@ func TestPluginDisplayName(t *testing.T) {
 func TestPluginForceCannotUninstall(t *testing.T) {
 	svc := newPluginSvc(t)
 	ctx := context.Background()
-	if _, err := svc.UploadPlugin(ctx, 1, 9, zipOf(t, fullPlugin(".bbc-plugin")), "", PluginPolicyForce); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, fullPlugin(".bbc-plugin")), "", PluginPolicyForce); err != nil {
 		t.Fatal(err)
 	}
 	_ = svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0")
-	if _, err := svc.InstallPlugin(ctx, 1, 7, "deploy-helper", ""); err != nil {
+	if _, err := svc.InstallPlugin(ctx, 1, "7", "deploy-helper", ""); err != nil {
 		t.Fatal(err)
 	}
-	err := svc.UninstallPlugin(ctx, 1, 7, "deploy-helper")
+	err := svc.UninstallPlugin(ctx, 1, "7", "deploy-helper")
 	if err == nil || !strings.Contains(err.Error(), "force") {
 		t.Fatalf("force 应拒卸: %v", err)
 	}
 	// force 置顶
-	svc.UploadPlugin(ctx, 1, 9, func() []byte {
+	svc.UploadPlugin(ctx, 1, "9", func() []byte {
 		m := map[string]string{
 			".bbc-plugin/plugin.json": `{"name":"aaa-optional","version":"1.0.0","description":"x","bbc":{"category":"devops"}}`,
 			"skills/x/SKILL.md":       "s",
@@ -525,7 +526,7 @@ func TestPluginForceCannotUninstall(t *testing.T) {
 		return zipOf(t, m)
 	}(), "", PluginPolicyOptional)
 	_ = svc.PublishPluginVersion(ctx, 1, "aaa-optional", "1.0.0")
-	l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", "")
+	l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "")
 	if len(l) != 2 || l[0].PluginID != "deploy-helper" {
 		t.Fatalf("force 应置顶: %+v", l)
 	}
@@ -535,10 +536,10 @@ func TestPluginDelistAndDupVersion(t *testing.T) {
 	svc := newPluginSvc(t)
 	ctx := context.Background()
 	pkg := zipOf(t, fullPlugin(".bbc-plugin"))
-	svc.UploadPlugin(ctx, 1, 9, pkg, "", 0)
+	svc.UploadPlugin(ctx, 1, "9", pkg, "", 0)
 	_ = svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0")
 	// 同版本重传拒
-	if _, err := svc.UploadPlugin(ctx, 1, 9, pkg, "", 0); err == nil || !strings.Contains(err.Error(), "版本已存在") {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", pkg, "", 0); err == nil || !strings.Contains(err.Error(), "版本已存在") {
 		t.Fatalf("同版重传应拒: %v", err)
 	}
 	// 下架 → catalog 不可见；下架后追加版本放行（2026-11-26 拍板：先重新上架
@@ -546,28 +547,28 @@ func TestPluginDelistAndDupVersion(t *testing.T) {
 	if err := svc.DelistPlugin(ctx, 1, "deploy-helper"); err != nil {
 		t.Fatal(err)
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l) != 0 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l) != 0 {
 		t.Fatal("下架后 catalog 应空")
 	}
 	files := fullPlugin(".bbc-plugin")
 	files[".bbc-plugin/plugin.json"] = strings.Replace(files[".bbc-plugin/plugin.json"], "1.2.0", "1.4.0", 1)
-	if _, err := svc.UploadPlugin(ctx, 1, 9, zipOf(t, files), "", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, files), "", 0); err != nil {
 		t.Fatalf("下架后追加版本应放行: %v", err)
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l) != 0 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l) != 0 {
 		t.Fatal("delisted 追加版本不改状态，catalog 仍应空")
 	}
 	// 重新上架（恢复原 current 1.2.0）→ 可见；再发布新版本 1.4.0 切 current
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0"); err != nil {
 		t.Fatalf("重新上架失败: %v", err)
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l) != 1 || l[0].CurrentVersion != "1.2.0" {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l) != 1 || l[0].CurrentVersion != "1.2.0" {
 		t.Fatalf("重新上架后应见 v1.2.0: %v", l)
 	}
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.4.0"); err != nil {
 		t.Fatalf("发布新版本失败: %v", err)
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l) != 1 || l[0].CurrentVersion != "1.4.0" {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l) != 1 || l[0].CurrentVersion != "1.4.0" {
 		t.Fatalf("新版本应切 current: %v", l)
 	}
 
@@ -581,18 +582,18 @@ func TestPluginDelistAndDupVersion(t *testing.T) {
 	if err := svc.DeletePlugin(ctx, 1, "deploy-helper"); err != nil {
 		t.Fatalf("delisted 删除应成功: %v", err)
 	}
-	if l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l) != 0 {
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l) != 0 {
 		t.Fatal("删除后 catalog 应空")
 	}
 	if all, _ := svc.ListPluginsAdmin(ctx, 1); len(all) != 0 {
 		t.Fatalf("删除后管理面列表应空: %d", len(all))
 	}
-	if _, _, err := svc.PluginDetail(ctx, 1, 7, "deploy-helper"); err == nil {
+	if _, _, err := svc.PluginDetail(ctx, 1, "7", "deploy-helper"); err == nil {
 		t.Fatal("删除后详情应 404")
 	}
 
 	// draft 也可删（误传包的清场路径）
-	if _, err := svc.UploadPlugin(ctx, 1, 9, pkg, "", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", pkg, "", 0); err != nil {
 		t.Fatalf("删除后重传应建新插件: %v", err)
 	}
 	if err := svc.DeletePlugin(ctx, 1, "deploy-helper"); err != nil {
@@ -628,46 +629,46 @@ func TestPluginPersonalSandbox(t *testing.T) {
 	svc := newPluginSvc(t)
 	ctx := context.Background()
 	// alice(7) 个人上传（draft）
-	if _, err := svc.UploadPluginPrivate(ctx, 1, 7, zipOf(t, fullPlugin(".bbc-plugin")), "我的自用"); err != nil {
+	if _, err := svc.UploadPluginPrivate(ctx, 1, "7", zipOf(t, fullPlugin(".bbc-plugin")), "我的自用"); err != nil {
 		t.Fatalf("个人上传失败: %v", err)
 	}
 	// owner(7) 可见可装（draft 即自用沙盒）；他人(8) 不可见不可装
-	l7, _ := svc.PluginCatalog(ctx, 1, 7, "", "", "")
-	if len(l7) != 1 || l7[0].OwnerUserID != 7 {
+	l7, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "")
+	if len(l7) != 1 || l7[0].OwnerUserID != "7" {
 		t.Fatalf("owner 应见个人插件: %+v", l7)
 	}
-	l8, _ := svc.PluginCatalog(ctx, 1, 8, "", "", "")
+	l8, _ := svc.PluginCatalog(ctx, 1, "8", "", "", "")
 	if len(l8) != 0 {
 		t.Fatal("他人不应见 draft 个人插件")
 	}
-	if _, err := svc.InstallPlugin(ctx, 1, 8, "deploy-helper", ""); err == nil {
+	if _, err := svc.InstallPlugin(ctx, 1, "8", "deploy-helper", ""); err == nil {
 		t.Fatal("他人装个人插件应拒")
 	}
-	if _, err := svc.InstallPlugin(ctx, 1, 7, "deploy-helper", ""); err != nil {
+	if _, err := svc.InstallPlugin(ctx, 1, "7", "deploy-helper", ""); err != nil {
 		t.Fatalf("owner 装 draft 应过: %v", err)
 	}
-	if _, _, err := svc.PluginDetail(ctx, 1, 8, "deploy-helper"); err == nil {
+	if _, _, err := svc.PluginDetail(ctx, 1, "8", "deploy-helper"); err == nil {
 		t.Fatal("他人详情应 404")
 	}
 	// 他人(8) 同名上传 → 拒（plugin_id 占用）
-	if _, err := svc.UploadPluginPrivate(ctx, 1, 8, zipOf(t, fullPlugin(".bbc-plugin")), ""); err == nil {
+	if _, err := svc.UploadPluginPrivate(ctx, 1, "8", zipOf(t, fullPlugin(".bbc-plugin")), ""); err == nil {
 		t.Fatal("他人覆盖个人插件应拒")
 	}
 	// owner 追加版本 ✓；管理员 publish → 进公共（8 也可见）
 	files := fullPlugin(".bbc-plugin")
 	files[".bbc-plugin/plugin.json"] = strings.Replace(files[".bbc-plugin/plugin.json"], "1.2.0", "1.3.0", 1)
-	if _, err := svc.UploadPluginPrivate(ctx, 1, 7, zipOf(t, files), "v2"); err != nil {
+	if _, err := svc.UploadPluginPrivate(ctx, 1, "7", zipOf(t, files), "v2"); err != nil {
 		t.Fatalf("owner 追加版本应过: %v", err)
 	}
 	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0"); err != nil {
 		t.Fatalf("审核发布失败: %v", err)
 	}
-	l8b, _ := svc.PluginCatalog(ctx, 1, 8, "", "", "")
+	l8b, _ := svc.PluginCatalog(ctx, 1, "8", "", "", "")
 	if len(l8b) != 1 {
 		t.Fatalf("审核后他人应见: %+v", l8b)
 	}
 	// owner 视角不重复（两源去重）
-	if l7b, _ := svc.PluginCatalog(ctx, 1, 7, "", "", ""); len(l7b) != 1 {
+	if l7b, _ := svc.PluginCatalog(ctx, 1, "7", "", "", ""); len(l7b) != 1 {
 		t.Fatalf("owner 两源去重失败: %d", len(l7b))
 	}
 }
@@ -681,17 +682,17 @@ func TestPluginReadmeAndInstalls(t *testing.T) {
 	// 带 README 上传 → 发布
 	files := fullPlugin(".bbc-plugin")
 	files["README.md"] = "# 说明 v1\n首版文档\n"
-	if _, err := svc.UploadPlugin(ctx, 1, 9, zipOf(t, files), "", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, files), "", 0); err != nil {
 		t.Fatal(err)
 	}
 	_ = svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0")
 
 	// detail 带 readme；catalog 列表不带（决策 4：列表不背长文）
-	e, _, err := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e, _, err := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if err != nil || e.Readme != "# 说明 v1\n首版文档\n" {
 		t.Fatalf("detail readme 错: %v %q", err, e.Readme)
 	}
-	l, _ := svc.PluginCatalog(ctx, 1, 7, "", "", "")
+	l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "")
 	if l[0].Readme != "" {
 		t.Fatalf("catalog 列表不应带 readme: %q", l[0].Readme)
 	}
@@ -700,24 +701,24 @@ func TestPluginReadmeAndInstalls(t *testing.T) {
 	}
 
 	// 装机数：装→1、他装→2、重装（同人不涨）→2、卸→1
-	_, _ = svc.InstallPlugin(ctx, 1, 7, "deploy-helper", "")
-	_, _ = svc.InstallPlugin(ctx, 1, 8, "deploy-helper", "")
-	e2, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	_, _ = svc.InstallPlugin(ctx, 1, "7", "deploy-helper", "")
+	_, _ = svc.InstallPlugin(ctx, 1, "8", "deploy-helper", "")
+	e2, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e2.Installs != 2 {
 		t.Fatalf("双人安装应为 2: %d", e2.Installs)
 	}
-	_, _ = svc.InstallPlugin(ctx, 1, 7, "deploy-helper", "")
-	e3, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	_, _ = svc.InstallPlugin(ctx, 1, "7", "deploy-helper", "")
+	e3, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e3.Installs != 2 {
 		t.Fatalf("同人重装不应涨: %d", e3.Installs)
 	}
-	_ = svc.UninstallPlugin(ctx, 1, 8, "deploy-helper")
-	e4, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	_ = svc.UninstallPlugin(ctx, 1, "8", "deploy-helper")
+	e4, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e4.Installs != 1 {
 		t.Fatalf("卸载即减应为 1: %d", e4.Installs)
 	}
 	// mine 同样带装机数
-	mine, _ := svc.MyPlugins(ctx, 1, 7)
+	mine, _ := svc.MyPlugins(ctx, 1, "7")
 	if len(mine) != 1 || mine[0].Installs != 1 {
 		t.Fatalf("mine 装机数错: %+v", mine)
 	}
@@ -728,7 +729,7 @@ func TestPluginReadmeAndInstalls(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	e5, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e5, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e5.Readme == "" || e5.Description != "新描述" {
 		t.Fatalf("管理面更新不应清 readme: %q %q", e5.Readme, e5.Description)
 	}
@@ -737,10 +738,10 @@ func TestPluginReadmeAndInstalls(t *testing.T) {
 	files2 := fullPlugin(".bbc-plugin")
 	files2[".bbc-plugin/plugin.json"] = strings.Replace(
 		files2[".bbc-plugin/plugin.json"], "1.2.0", "1.3.0", 1)
-	if _, err := svc.UploadPlugin(ctx, 1, 9, zipOf(t, files2), "v2", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, files2), "v2", 0); err != nil {
 		t.Fatal(err)
 	}
-	e6, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e6, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e6.Readme != "# 说明 v1\n首版文档\n" {
 		t.Fatalf("无 README 版本追加应保留旧说明: %q", e6.Readme)
 	}
@@ -750,10 +751,10 @@ func TestPluginReadmeAndInstalls(t *testing.T) {
 	files3[".bbc-plugin/plugin.json"] = strings.Replace(
 		files3[".bbc-plugin/plugin.json"], "1.2.0", "1.4.0", 1)
 	files3["README.md"] = "# 说明 v2\n"
-	if _, err := svc.UploadPlugin(ctx, 1, 9, zipOf(t, files3), "v3", 0); err != nil {
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, files3), "v3", 0); err != nil {
 		t.Fatal(err)
 	}
-	e7, _, _ := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	e7, _, _ := svc.PluginDetail(ctx, 1, "7", "deploy-helper")
 	if e7.Readme != "# 说明 v2\n" {
 		t.Fatalf("新 README 应对齐: %q", e7.Readme)
 	}

@@ -60,8 +60,8 @@ type testServer struct {
 	msgRepo *messagerepo.Memory
 	msgSvc  messageapi.MessageService
 	auth    authapi.AuthService
-	aliceID int64
-	bobID   int64
+	aliceID string
+	bobID   string
 }
 
 func newServer(t *testing.T) *testServer {
@@ -97,14 +97,14 @@ func newServer(t *testing.T) *testServer {
 	_ = msgRepo.AddMember(ctx, messagerepo.Member{ConvID: conv.ID, UserID: bob.ID})
 
 	msgSvc := messageservice.New(messageservice.Options{
-		NameOf: func(id int64) string {
+		NameOf: func(id string) string {
 			if id == alice.ID {
 				return "Alice"
 			}
 			if id == bob.ID {
 				return "Bob"
 			}
-			return fmt.Sprintf("%d", id)
+			return id
 		},
 	}, msgRepo, bus)
 
@@ -130,7 +130,7 @@ type wsClient struct {
 	nc  net.Conn
 	br  *bufio.Reader
 	srv *testServer
-	uid int64
+	uid string
 	did string
 	// inbox：awaitAck 期间到达的推送帧暂存（进程内总线同步分发——事件先于 ack 到达，
 	// 若按帧丢弃会吞掉 member.joined 等扇出），until 先消费 inbox 再读 socket
@@ -164,7 +164,7 @@ func (s *testServer) dial(t *testing.T, empno string) *wsClient {
 		t.Fatalf("handshake %s: resp=%v err=%v", empno, resp, err)
 	}
 	_ = resp.Body.Close()
-	var uid int64
+	var uid string
 	if empno == "alice" {
 		uid = s.aliceID
 	} else {
@@ -318,7 +318,7 @@ func TestE2EIMFullFlow(t *testing.T) {
 		t.Fatalf("reaction code=%d payload=%s", rxAck.Code, rxAck.Payload)
 	}
 	bob.until("msg.reaction.new", func(p json.RawMessage) bool {
-		return bytes.Contains(p, []byte(`"reactions":{"👍":["`)) && bytes.Contains(p, []byte(fmt.Sprintf(`"%d"`, s.aliceID)))
+		return bytes.Contains(p, []byte(`"reactions":{"👍":["`)) && bytes.Contains(p, []byte(`"`+s.aliceID+`"`))
 	}, 3*time.Second)
 
 	// 编辑：bob 编辑需要是自己消息——bob 发一条再编辑
@@ -339,7 +339,7 @@ func TestE2EIMFullFlow(t *testing.T) {
 		t.Fatalf("typing code=%d", got)
 	}
 	alice.until("msg.typing", func(p json.RawMessage) bool {
-		return bytes.Contains(p, []byte(fmt.Sprintf(`"user_id":"%d"`, s.bobID)))
+		return bytes.Contains(p, []byte(`"user_id":"`+s.bobID+`"`))
 	}, 3*time.Second)
 
 	// S4 引用回复：reply_digest 服务端冗余
@@ -358,7 +358,7 @@ func TestE2EIMFullFlow(t *testing.T) {
 
 	// S5 群管理：bob 建群（拉 alice）→角色→公告→禁言→退群
 	gSendID := alice.send("conv.create", map[string]any{
-		"type": 2, "name": "e2e 群", "member_ids": []string{fmt.Sprintf("%d", s.bobID)},
+		"type": 2, "name": "e2e 群", "member_ids": []string{s.bobID},
 	})
 	gAck := alice.awaitAck(gSendID)
 	var gData struct {
@@ -413,7 +413,7 @@ func TestE2EGroupGovernanceDeep(t *testing.T) {
 
 	// bob 设为管理员（owner 操作）→ bob 收 member.role.changed 系统消息
 	roleID := alice.send("conv.member.role", map[string]any{
-		"conv_id": groupID, "uid": fmt.Sprintf("%d", s.bobID), "role": 2,
+		"conv_id": groupID, "uid": s.bobID, "role": 2,
 	})
 	if ack := alice.awaitAck(roleID); ack.Code != 0 {
 		t.Fatalf("set admin code=%d payload=%s", ack.Code, ack.Payload)
@@ -425,7 +425,7 @@ func TestE2EGroupGovernanceDeep(t *testing.T) {
 	// alice 禁言 bob 10 分钟 → bob 发消息 → 3006
 	until10 := time.Now().Add(10 * time.Minute).UnixMilli()
 	muteID := alice.send("conv.setting", map[string]any{
-		"conv_id": groupID, "mute_member": map[string]any{"uid": fmt.Sprintf("%d", s.bobID), "until": until10},
+		"conv_id": groupID, "mute_member": map[string]any{"uid": s.bobID, "until": until10},
 	})
 	if ack := alice.awaitAck(muteID); ack.Code != 0 {
 		t.Fatalf("mute code=%d payload=%s", ack.Code, ack.Payload)
@@ -443,7 +443,7 @@ func TestE2EGroupGovernanceDeep(t *testing.T) {
 
 	// 解除禁言 → bob 可发
 	muteOffID := alice.send("conv.setting", map[string]any{
-		"conv_id": groupID, "mute_member": map[string]any{"uid": fmt.Sprintf("%d", s.bobID), "until": 0},
+		"conv_id": groupID, "mute_member": map[string]any{"uid": s.bobID, "until": 0},
 	})
 	if ack := alice.awaitAck(muteOffID); ack.Code != 0 {
 		t.Fatalf("unmute code=%d", ack.Code)
@@ -496,7 +496,7 @@ func TestE2EGroupGovernanceDeep(t *testing.T) {
 		"conv_id": groupID, "client_msg_id": "e2e-at", "type": "text",
 		"body": map[string]string{"text": fmt.Sprintf("@Alice 看这个")},
 		"mentions": []map[string]any{
-			{"uid": fmt.Sprintf("%d", s.aliceID), "range": []int{0, 6}},
+			{"uid": s.aliceID, "range": []int{0, 6}},
 		},
 	})
 	if ack := bob.awaitAck(atMsgID); ack.Code != 0 {
@@ -524,7 +524,7 @@ func TestE2EGroupGovernanceDeep(t *testing.T) {
 func createGroupAck(t *testing.T, w *wsClient, s *testServer) string {
 	t.Helper()
 	id := w.send("conv.create", map[string]any{
-		"type": 2, "name": "gov 群", "member_ids": []string{fmt.Sprintf("%d", s.bobID)},
+		"type": 2, "name": "gov 群", "member_ids": []string{s.bobID},
 	})
 	ack := w.awaitAck(id)
 	if ack.Code != 0 {
@@ -548,7 +548,7 @@ func TestE2EPresence(t *testing.T) {
 	bob := s.dial(t, "bob")
 	// alice 应收到 bob online
 	alice.until("presence.changed", func(p json.RawMessage) bool {
-		return bytes.Contains(p, []byte(fmt.Sprintf(`"uid":"%d"`, s.bobID))) &&
+		return bytes.Contains(p, []byte(`"uid":"`+s.bobID+`"`)) &&
 			bytes.Contains(p, []byte(`"status":"online"`))
 	}, 3*time.Second)
 	// bob 自报 dnd → alice 收 dnd
@@ -557,7 +557,7 @@ func TestE2EPresence(t *testing.T) {
 		t.Fatalf("pres.set code=%d payload=%s", ack.Code, ack.Payload)
 	}
 	alice.until("presence.changed", func(p json.RawMessage) bool {
-		return bytes.Contains(p, []byte(fmt.Sprintf(`"uid":"%d"`, s.bobID))) &&
+		return bytes.Contains(p, []byte(`"uid":"`+s.bobID+`"`)) &&
 			bytes.Contains(p, []byte(`"status":"dnd"`))
 	}, 3*time.Second)
 	// 快照端点：dnd 期间含 alice online + bob dnd
@@ -585,22 +585,22 @@ func TestE2EPresence(t *testing.T) {
 		}
 		return out
 	}
-	if got := snap()[fmt.Sprintf("%d", s.bobID)]; got != "dnd" {
+	if got := snap()[s.bobID]; got != "dnd" {
 		t.Fatalf("快照 bob=%q want dnd", got)
 	}
-	if got := snap()[fmt.Sprintf("%d", s.aliceID)]; got != "online" {
+	if got := snap()[s.aliceID]; got != "online" {
 		t.Fatalf("快照 alice=%q want online", got)
 	}
 	// bob 断开 → offline
 	_ = bob.nc.Close()
 	alice.until("presence.changed", func(p json.RawMessage) bool {
-		return bytes.Contains(p, []byte(fmt.Sprintf(`"uid":"%d"`, s.bobID))) &&
+		return bytes.Contains(p, []byte(`"uid":"`+s.bobID+`"`)) &&
 			bytes.Contains(p, []byte(`"status":"offline"`))
 	}, 5*time.Second)
 	// 断线后快照出清 bob（alice.until 已保证服务端处理完 ConnDown，轮询兜底）
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if _, ok := snap()[fmt.Sprintf("%d", s.bobID)]; !ok {
+		if _, ok := snap()[s.bobID]; !ok {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -622,14 +622,14 @@ func (s *testServer) withRest(t *testing.T) {
 	fileStore := filestore.NewLocal(t.TempDir()) // 测试数据目录随 t 清理
 	fileSvc := file.NewModule(fileservice.Options{
 		MaxUploadBytes: 1 << 20, TicketTTL: 2 * time.Second, // 短票据便于测过期
-		IsConvMember: func(ctx context.Context, userID, convID int64) bool {
+		IsConvMember: func(ctx context.Context, userID string, convID int64) bool {
 			m, _ := s.msgRepo.MemberOf(ctx, convID, userID)
 			return m != nil && m.Status == 1
 		},
 	}, fileRepo, filerepo.NewMemoryTransfers(), fileStore).API()
 
 	mux := s.srv.Config.Handler.(*http.ServeMux)
-	uidOf := func(r *http.Request) int64 { return s.aliceID }
+	uidOf := func(r *http.Request) string { return s.aliceID }
 	mux.HandleFunc("POST /api/v1/files/upload", func(w http.ResponseWriter, r *http.Request) {
 		// 极简 multipart：file part 直读（小载荷测试免临时文件转存）
 		mr, err := r.MultipartReader()
@@ -800,7 +800,7 @@ func TestE2ESearchAndFavorites(t *testing.T) {
 	}
 
 	// 搜索：命中两条 + 高亮区间 + 无关不回；bob 视角同样命中（成员可见）
-	search := func(uid int64, kw string) *struct {
+	search := func(uid string, kw string) *struct {
 		Items []struct {
 			Msg struct {
 				Body struct {

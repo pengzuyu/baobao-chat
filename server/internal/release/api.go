@@ -117,7 +117,7 @@ func (m *Module) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[release] register %s/%s 校验通过（%d 字节）", in.Version, in.Platform, len(data))
 	}
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
+	uid := httpx.Claims(r.Context()).Subject // 登记操作者 uid（uuid 串）直通，不再 int64 解析
 	rec, err := m.store.Upsert(r.Context(), bbcpg.DefaultTenantID, &Record{
 		Version:    in.Version,
 		Channel:    in.Channel,
@@ -285,7 +285,5 @@ func (m *Module) audit(r *http.Request, action, target string) {
 	if m.auditFn == nil {
 		return
 	}
-	uid, _ := strconv.ParseInt(httpx.Claims(r.Context()).Subject, 10, 64)
-	_ = uid
 	m.auditFn(r.Context(), action, target)
 }

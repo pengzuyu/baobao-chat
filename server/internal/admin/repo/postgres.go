@@ -434,7 +434,7 @@ func (p *PostgresRoles) DeleteUserRole(ctx context.Context, tenantID, id int64) 
 	return nil
 }
 
-func (p *PostgresRoles) ListUserRoles(ctx context.Context, tenantID int64, userID int64) ([]UserRole, error) {
+func (p *PostgresRoles) ListUserRoles(ctx context.Context, tenantID int64, userID string) ([]UserRole, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT ur.id, ur.tenant_id, ur.user_id, ur.role_id, COALESCE(r.name,''),
 			COALESCE(ur.scope_type,4), COALESCE(ur.scope_dept_id,0), ur.created_at
@@ -469,17 +469,17 @@ func (p *PostgresRoles) GetUserRole(ctx context.Context, tenantID, grantID int64
 	return g, nil
 }
 
-// UserIDsOfRole 角色全部持有者（角色权限点变更时推送 perm.changed 用）
-func (p *PostgresRoles) UserIDsOfRole(ctx context.Context, tenantID, roleID int64) ([]int64, error) {
+// UserIDsOfRole 角色全部持有者（角色权限点变更时推送 perm.changed 用；0008 user_id 已切 uuid）
+func (p *PostgresRoles) UserIDsOfRole(ctx context.Context, tenantID, roleID int64) ([]string, error) {
 	rows, err := p.pool.Query(ctx,
 		`SELECT user_id FROM user_role WHERE tenant_id=$1 AND role_id=$2`, tenantID, roleID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []int64{}
+	out := []string{}
 	for rows.Next() {
-		var uid int64
+		var uid string
 		if err := rows.Scan(&uid); err != nil {
 			return nil, err
 		}
@@ -490,7 +490,7 @@ func (p *PostgresRoles) UserIDsOfRole(ctx context.Context, tenantID, roleID int6
 
 // PermissionPointsOf 用户有效权限点（user_role ⋈ role.permissions 去重并集；
 // 03 篇 §4 登录 perms 拼装与守卫判定共用）
-func (p *PostgresRoles) PermissionPointsOf(ctx context.Context, tenantID int64, userID int64) ([]string, error) {
+func (p *PostgresRoles) PermissionPointsOf(ctx context.Context, tenantID int64, userID string) ([]string, error) {
 	rows, err := p.pool.Query(ctx, `
 		SELECT DISTINCT je.perm FROM user_role ur
 		JOIN role r ON r.id = ur.role_id AND r.tenant_id = ur.tenant_id,

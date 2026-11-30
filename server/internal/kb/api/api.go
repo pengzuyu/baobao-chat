@@ -107,47 +107,47 @@ type QueryResp struct {
 type KBService interface {
 	// ListSpaces 固定两维度行（D24）：公司知识库（幂等种子）+ 我的笔记（惰性创建，
 	// 仅本人）。他人 personal 行不进结果——两维度即全部可见宇宙
-	ListSpaces(ctx context.Context, tenantID, userID int64) ([]SpaceDTO, error)
+	ListSpaces(ctx context.Context, tenantID int64, userID string) ([]SpaceDTO, error)
 	// ListNodes 目录懒加载（子目录 + 目录下文档）
-	ListNodes(ctx context.Context, tenantID, userID, spaceID, parentID int64) (*NodeChildren, error)
+	ListNodes(ctx context.Context, tenantID int64, userID string, spaceID, parentID int64) (*NodeChildren, error)
 	// CreateNode 新建目录（同父同名 7014；>10 层 9001）
-	CreateNode(ctx context.Context, tenantID, userID, spaceID, parentID int64, name string) (*NodeDTO, error)
+	CreateNode(ctx context.Context, tenantID int64, userID string, spaceID, parentID int64, name string) (*NodeDTO, error)
 	// IngestDoc 摄入（同步版 v0.1）：text 粘贴 / file_id 引用 D06 文件 →
 	// 清洗分段（≤800 字/块）→ 嵌入（注入 EmbedFn）→ 落 kb_chunk → ready；
 	// 失败 → failed+error_msg（返回 200 + 终态文档，重试走 ReingestDoc，登记）
-	IngestDoc(ctx context.Context, tenantID, userID, spaceID, nodeID int64, title, format, text string, fileID int64) (*DocDTO, error)
+	IngestDoc(ctx context.Context, tenantID int64, userID string, spaceID, nodeID int64, title, format, text string, fileID int64) (*DocDTO, error)
 	// ReingestDoc 重摄入（version+1；file 来源重读文件，源失效 → failed）
-	ReingestDoc(ctx context.Context, tenantID, userID, docID int64) (*DocDTO, error)
+	ReingestDoc(ctx context.Context, tenantID int64, userID string, docID int64) (*DocDTO, error)
 	// GetDoc 文档详情（含状态/版本/错误）
-	GetDoc(ctx context.Context, tenantID, userID, docID int64) (*DocDTO, error)
+	GetDoc(ctx context.Context, tenantID int64, userID string, docID int64) (*DocDTO, error)
 	// ListChunks 分块原文（seq 升序全量）
-	ListChunks(ctx context.Context, tenantID, userID, docID int64) ([]ChunkDTO, error)
+	ListChunks(ctx context.Context, tenantID int64, userID string, docID int64) ([]ChunkDTO, error)
 	// GetOutline 大纲（heading_path 去重 + 锚点 seq）
-	GetOutline(ctx context.Context, tenantID, userID, docID int64) ([]OutlineItem, error)
+	GetOutline(ctx context.Context, tenantID int64, userID string, docID int64) ([]OutlineItem, error)
 	// ChunksAround 上下文展开（seq 前后各 1 块，INT-KB-14）
-	ChunksAround(ctx context.Context, tenantID, userID, docID int64, seq int) ([]ChunkDTO, error)
+	ChunksAround(ctx context.Context, tenantID int64, userID string, docID int64, seq int) ([]ChunkDTO, error)
 	// ListJobs jobs 简版（docs 按 status 列表代，API-KB-15 降级形态）
-	ListJobs(ctx context.Context, tenantID, userID, spaceID int64, status string) ([]DocDTO, error)
+	ListJobs(ctx context.Context, tenantID int64, userID string, spaceID int64, status string) ([]DocDTO, error)
 	// ── 治理写操作（D8；权限守卫在 admin:kb:govern 路由层）──
 	GovernSetSpaceStatus(ctx context.Context, tenantID, spaceID int64, archived bool) error
 	GovernDeleteSpace(ctx context.Context, tenantID, spaceID int64) error
 	// Query 检索：权限前置过滤（可见空间集注入两路 WHERE）→ 向量余弦 + 关键词 ILIKE
 	// → RRF 融合（k=60）→ 高亮区间
-	Query(ctx context.Context, tenantID, userID int64, spaceIDs []string, keyword string, topK int) (*QueryResp, error)
+	Query(ctx context.Context, tenantID int64, userID string, spaceIDs []string, keyword string, topK int) (*QueryResp, error)
 
 	// ── 浏览量/榜单/我的（D24 §4.2）──
 	// RecordDocView 浏览上报：作者本人短路返回现值；否则日去重（一人一天一篇计 1）
 	// 后 view_count+1
-	RecordDocView(ctx context.Context, tenantID, userID, docID int64) (*ViewResp, error)
+	RecordDocView(ctx context.Context, tenantID int64, userID string, docID int64) (*ViewResp, error)
 	// MySummary 个人概览：文章数/本月新增/总浏览/7 日新增/公司作者排名（0=未上榜）/最近发表
-	MySummary(ctx context.Context, tenantID, userID int64) (*MeSummaryDTO, error)
+	MySummary(ctx context.Context, tenantID int64, userID string) (*MeSummaryDTO, error)
 	// MyDocs 我的全部文章（两维度 ready，created_at 降序；cursor=上一页末条 created_at ms）
-	MyDocs(ctx context.Context, tenantID, userID int64, cursor string, limit int) (*MyDocsResp, error)
+	MyDocs(ctx context.Context, tenantID int64, userID string, cursor string, limit int) (*MyDocsResp, error)
 	// Rankings 榜单（board=latest|hot|authors，window=7d|30d|all 仅 hot；仅公共维度）
-	Rankings(ctx context.Context, tenantID, userID int64, board, window string) (*RankingsResp, error)
+	Rankings(ctx context.Context, tenantID int64, userID string, board, window string) (*RankingsResp, error)
 
 	// IngestFromIM IM 消息转存（N6：spaceID=0 默认落我的笔记；title 缺省「IM 消息 {id}」）
-	IngestFromIM(ctx context.Context, tenantID, userID, spaceID, msgID int64, title, text string) (*DocDTO, error)
+	IngestFromIM(ctx context.Context, tenantID int64, userID string, spaceID, msgID int64, title, text string) (*DocDTO, error)
 
 	// ── epoch 重建（D24 §5.3；管理端 admin:kb:govern 路由层守卫）──
 	// GetEmbeddingSettings 嵌入配置现状（epoch/模型/维度/重建进度）
@@ -197,7 +197,7 @@ type RankDocDTO struct {
 	DeptName  string `json:"dept_name,omitempty"`
 	NodeName  string `json:"node_name"` // 专栏名（空=维度根）
 	ViewCount int64  `json:"view_count"`
-	Hot       int64  `json:"hot"` // 窗口内浏览量（latest 榜恒 0；all=总浏览同 view_count）
+	Hot       int64  `json:"hot"`        // 窗口内浏览量（latest 榜恒 0；all=总浏览同 view_count）
 	CreatedAt int64  `json:"created_at"` // ms
 }
 

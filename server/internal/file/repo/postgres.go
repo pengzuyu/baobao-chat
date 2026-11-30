@@ -157,7 +157,7 @@ func (p *Postgres) MarkRecalledByMsg(ctx context.Context, convID int64, msgSeq i
 }
 
 // ListByUser 我的文件（未软删，created_at 倒序；v0.1 全量 Top500 兜底，cursor 阶段二）
-func (p *Postgres) ListByUser(ctx context.Context, tenantID, userID int64) ([]File, error) {
+func (p *Postgres) ListByUser(ctx context.Context, tenantID int64, userID string) ([]File, error) {
 	return p.list(ctx, `SELECT `+fileCols+` FROM file
 		WHERE tenant_id = $1 AND owner_id = $2 AND deleted_at IS NULL
 		ORDER BY created_at DESC, id DESC LIMIT 500`, tenantID, userID)
@@ -274,7 +274,7 @@ func (p *PostgresTransfers) UpdateProgress(ctx context.Context, id int64, state 
 	return nil
 }
 
-func (p *PostgresTransfers) ListByUser(ctx context.Context, tenantID, userID int64, direction int, limit int) ([]TransferRecord, error) {
+func (p *PostgresTransfers) ListByUser(ctx context.Context, tenantID int64, userID string, direction int, limit int) ([]TransferRecord, error) {
 	if limit <= 0 {
 		limit = 50
 	}

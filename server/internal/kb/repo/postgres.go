@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/baobaochat/server/internal/platform/ids"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
 
@@ -64,7 +65,7 @@ func (p *Postgres) VectorMode() (ok bool, version string) {
 // ── 空间 ──
 
 // EnsurePersonalSpace 惰性创建（幂等；并发创建由 uq_kb_space_personal 兜底 → 复用既有行）
-func (p *Postgres) EnsurePersonalSpace(ctx context.Context, tenantID, userID, quotaBytes int64) (Space, error) {
+func (p *Postgres) EnsurePersonalSpace(ctx context.Context, tenantID int64, userID string, quotaBytes int64) (Space, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
 		return Space{}, err
@@ -130,7 +131,7 @@ func (p *Postgres) CreateSpace(ctx context.Context, s Space) (Space, error) {
 }
 
 // EnsureCompanySpace 公司知识库维度行幂等种子（D24 两维度：uq_kb_space_company
-// 部分唯一索引并发兜底；owner_id=0 系统行——canWrite 对 company 不看 owner）
+// 部分唯一索引并发兜底；owner_id=ids.Nil 系统行——canWrite 对 company 不看 owner）
 func (p *Postgres) EnsureCompanySpace(ctx context.Context, tenantID, quotaBytes int64) (Space, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
@@ -149,7 +150,7 @@ func (p *Postgres) EnsureCompanySpace(ctx context.Context, tenantID, quotaBytes 
 	var s Space
 	err = tx.QueryRow(ctx, `
 		INSERT INTO kb_space (id, tenant_id, space_type, name, owner_id, dept_id, quota_bytes, used_bytes, settings, status, created_at)
-		VALUES ($1,$2,'company',$3,0,NULL,$4,0,'{}'::jsonb,'active',now())
+		VALUES ($1,$2,'company',$3,'`+ids.Nil+`',NULL,$4,0,'{}'::jsonb,'active',now())
 		ON CONFLICT DO NOTHING
 		RETURNING `+spaceCols,
 		id, tenantID, "公司知识库", quotaBytes).Scan(
@@ -183,7 +184,7 @@ func (p *Postgres) companyIn(ctx context.Context, tx pgx.Tx, tenantID int64) (*S
 }
 
 // GetPersonal 同租户同用户 personal 空间；无命中 nil,nil
-func (p *Postgres) GetPersonal(ctx context.Context, tenantID, userID int64) (*Space, error) {
+func (p *Postgres) GetPersonal(ctx context.Context, tenantID int64, userID string) (*Space, error) {
 	s, err := scanSpace(p.pool.QueryRow(ctx, `
 		SELECT `+spaceCols+` FROM kb_space
 		WHERE tenant_id=$1 AND space_type='personal' AND owner_id=$2`, tenantID, userID))
@@ -196,7 +197,7 @@ func (p *Postgres) GetPersonal(ctx context.Context, tenantID, userID int64) (*Sp
 	return s, nil
 }
 
-func (p *Postgres) personalIn(ctx context.Context, tx pgx.Tx, tenantID, userID int64) (*Space, error) {
+func (p *Postgres) personalIn(ctx context.Context, tx pgx.Tx, tenantID int64, userID string) (*Space, error) {
 	s, err := scanSpace(tx.QueryRow(ctx, `
 		SELECT `+spaceCols+` FROM kb_space
 		WHERE tenant_id=$1 AND space_type='personal' AND owner_id=$2`, tenantID, userID))
@@ -813,7 +814,7 @@ func (p *Postgres) SetDocSource(ctx context.Context, tenantID, docID int64, sour
 // ── 浏览量/榜单/我的（D24 §4.2）──
 
 // RecordView 日去重浏览：新插入流水行才 +1（CTE 单语句原子；冲突=幂等返回现值）
-func (p *Postgres) RecordView(ctx context.Context, tenantID, docID, userID int64, day time.Time) (int64, error) {
+func (p *Postgres) RecordView(ctx context.Context, tenantID, docID int64, userID string, day time.Time) (int64, error) {
 	var n int64
 	err := p.pool.QueryRow(ctx, `
 		WITH ins AS (
@@ -962,7 +963,7 @@ func (p *Postgres) ListAuthorRanks(ctx context.Context, tenantID int64, limit in
 }
 
 // ListDocsByUser 用户全部文章（两维度 ready，created_at 降序；before 翻页锚）
-func (p *Postgres) ListDocsByUser(ctx context.Context, tenantID, userID int64, before time.Time, limit int) ([]Doc, error) {
+func (p *Postgres) ListDocsByUser(ctx context.Context, tenantID int64, userID string, before time.Time, limit int) ([]Doc, error) {
 	q := `SELECT ` + docCols + ` FROM kb_doc
 		WHERE tenant_id=$1 AND created_by=$2 AND status='ready'`
 	args := []any{tenantID, userID}
@@ -976,7 +977,7 @@ func (p *Postgres) ListDocsByUser(ctx context.Context, tenantID, userID int64, b
 }
 
 // UserStats 个人概览聚合（D24 me/summary 四数 + 作者排名）
-func (p *Postgres) UserStats(ctx context.Context, tenantID, userID int64, monthStart, weekStart time.Time) (UserKBStats, error) {
+func (p *Postgres) UserStats(ctx context.Context, tenantID int64, userID string, monthStart, weekStart time.Time) (UserKBStats, error) {
 	var st UserKBStats
 	err := p.pool.QueryRow(ctx, `
 		SELECT count(*),

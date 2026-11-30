@@ -285,13 +285,16 @@ bash gen-oidc-key.sh    # 取输出里的 BBC_OIDC_SIGNING_KEY=<base64> 值
 helm -n baobao-chat upgrade bbc chart/$CHART_NAME.tgz \\
   --reuse-values \\
   --set secrets.oidcSigningKey='<base64 串>' \\
-  --set config.oidcIssuer='http://$NODE_IP:30808'
+  --set config.oidcIssuer='http://$NODE_IP:30808/oauth2'
 # 3. 等 app 滚动完成
 kubectl -n baobao-chat rollout status deploy/bbc-app
 \`\`\`
 
 验证：\`curl http://$NODE_IP:30808/oauth2/.well-known/openid-configuration\` 的 issuer 应为
-\`http://$NODE_IP:30808\`（须与 config.oidcIssuer 完全一致）。
+\`http://$NODE_IP:30808/oauth2\`（须与 config.oidcIssuer 完全一致，末尾不带斜杠）。
+> OIDC 端点挂在 \`/oauth2/\` 路径下，issuer 必须带 \`/oauth2\` 后缀——少写的话发现文档给出的
+> 授权/令牌地址会缺这一段路径，生态应用登录走不通。接入层（bbc-web）须把 \`/oauth2/\` 转发给 app
+>（接入层镜像 ≥ 修复版本已含该规则；旧镜像升级后需重新 set image）。
 
 ## 升级（后续版本）
 

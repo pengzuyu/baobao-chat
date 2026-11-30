@@ -56,10 +56,11 @@ func TestPGMailSmoke(t *testing.T) {
 		t.Fatalf("seed 应幂等: %v %d/%d", err, d1.ID, d2.ID)
 	}
 
-	// ② 开户（seed 六文件夹）+ 寻址
+	// ② 开户（seed 六文件夹）+ 寻址（用户 id uuid 形态）
+	const smokeUser = "11111111-1111-7111-8111-111111111111"
 	mb, err := r.CreateMailbox(ctx, Mailbox{
 		TenantID: 1, DomainID: d1.ID, Address: "pgsmoke-a@" + d1.Domain,
-		Type: 1, OwnerUserID: 991, QuotaBytes: 1 << 30, Status: 1,
+		Type: 1, OwnerUserID: smokeUser, QuotaBytes: 1 << 30, Status: 1,
 	})
 	if err != nil || mb.ID == 0 {
 		t.Fatalf("CreateMailbox: %v %+v", err, mb)
@@ -118,12 +119,12 @@ func TestPGMailSmoke(t *testing.T) {
 
 	// ⑤ 应用密码
 	pwd, err := r.CreateAppPassword(ctx, AppPassword{
-		TenantID: 1, UserID: 991, Name: "pgsmoke-pwd-" + sfx, Hash: "h-" + sfx,
+		TenantID: 1, UserID: smokeUser, Name: "pgsmoke-pwd-" + sfx, Hash: "h-" + sfx,
 	})
 	if err != nil || pwd.ID == 0 {
 		t.Fatalf("CreateAppPassword: %v", err)
 	}
-	lst, _ := r.ListAppPasswords(ctx, 1, 991)
+	lst, _ := r.ListAppPasswords(ctx, 1, smokeUser)
 	found := false
 	for _, p := range lst {
 		if p.ID == pwd.ID {
@@ -133,10 +134,10 @@ func TestPGMailSmoke(t *testing.T) {
 	if !found {
 		t.Fatal("应用密码列表缺失")
 	}
-	if err := r.RevokeAppPassword(ctx, 1, pwd.ID, 991); err != nil {
+	if err := r.RevokeAppPassword(ctx, 1, pwd.ID, smokeUser); err != nil {
 		t.Fatalf("Revoke: %v", err)
 	}
-	if err := r.RevokeAppPassword(ctx, 1, pwd.ID, 991); err != ErrNotFound {
+	if err := r.RevokeAppPassword(ctx, 1, pwd.ID, smokeUser); err != ErrNotFound {
 		t.Fatalf("重复吊销应 ErrNotFound: %v", err)
 	}
 

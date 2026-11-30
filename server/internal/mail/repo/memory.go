@@ -66,7 +66,7 @@ func (m *Memory) ListDomains(_ context.Context, tenantID int64) ([]Domain, error
 	return out, nil
 }
 
-func (m *Memory) GetMailboxByOwner(_ context.Context, tenantID, userID int64) (*Mailbox, error) {
+func (m *Memory) GetMailboxByOwner(_ context.Context, tenantID int64, userID string) (*Mailbox, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, mb := range m.mailboxes {
@@ -345,7 +345,7 @@ func (m *Memory) CreateAppPassword(_ context.Context, p AppPassword) (AppPasswor
 	return p, nil
 }
 
-func (m *Memory) ListAppPasswords(_ context.Context, tenantID, userID int64) ([]AppPassword, error) {
+func (m *Memory) ListAppPasswords(_ context.Context, tenantID int64, userID string) ([]AppPassword, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []AppPassword{}
@@ -358,7 +358,7 @@ func (m *Memory) ListAppPasswords(_ context.Context, tenantID, userID int64) ([]
 	return out, nil
 }
 
-func (m *Memory) RevokeAppPassword(_ context.Context, tenantID, id, userID int64) error {
+func (m *Memory) RevokeAppPassword(_ context.Context, tenantID, id int64, userID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.appPwd[id]

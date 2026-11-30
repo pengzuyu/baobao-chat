@@ -47,7 +47,7 @@ type SkillSvcReq struct {
 }
 
 // PublishSkill 发布技能包（draft→published；admin:skill:publish 路由守卫）
-func (s *Service) PublishSkill(ctx context.Context, tenantID, userID int64, req SkillSvcReq) (*SkillDTO, error) {
+func (s *Service) PublishSkill(ctx context.Context, tenantID int64, userID string, req SkillSvcReq) (*SkillDTO, error) {
 	skillID := strings.TrimSpace(req.SkillID)
 	name := strings.TrimSpace(req.Name)
 	if skillID == "" || len(skillID) > 64 || !validAppID(skillID) {
@@ -89,7 +89,7 @@ func (s *Service) PublishSkill(ctx context.Context, tenantID, userID int64, req 
 }
 
 // UpdateSkill 更新（manifest 覆盖+版本 bump；回滚=旧 manifest 重发，随 E3）
-func (s *Service) UpdateSkill(ctx context.Context, tenantID, userID, id int64, req SkillSvcReq) (*SkillDTO, error) {
+func (s *Service) UpdateSkill(ctx context.Context, tenantID int64, userID string, id int64, req SkillSvcReq) (*SkillDTO, error) {
 	if err := s.skills.UpdateSkill(ctx, tenantID, id, req.Name, req.Description, req.Manifest, req.Version, req.Policy); err != nil {
 		return nil, errx.From(err)
 	}
@@ -123,7 +123,7 @@ func (s *Service) DelistSkill(ctx context.Context, tenantID, id int64) error {
 }
 
 // SkillCatalog 用户 catalog（published 全集+安装态；manifest 随未装/升级下发）
-func (s *Service) SkillCatalog(ctx context.Context, tenantID, userID int64) ([]SkillCatalogEntry, error) {
+func (s *Service) SkillCatalog(ctx context.Context, tenantID int64, userID string) ([]SkillCatalogEntry, error) {
 	pub, err := s.skills.ListPublishedSkills(ctx, tenantID)
 	if err != nil {
 		return nil, errx.From(err)
@@ -154,7 +154,7 @@ func (s *Service) SkillCatalog(ctx context.Context, tenantID, userID int64) ([]S
 }
 
 // InstallSkill 安装/升级（版本锚定当前发布版）
-func (s *Service) InstallSkill(ctx context.Context, tenantID, userID, id int64) (*SkillDTO, error) {
+func (s *Service) InstallSkill(ctx context.Context, tenantID int64, userID string, id int64) (*SkillDTO, error) {
 	sk, err := s.skills.GetSkill(ctx, tenantID, id)
 	if err != nil || sk.Status != "published" {
 		return nil, errx.New(errx.CodeNotFound, "技能不存在或未发布")
@@ -169,7 +169,7 @@ func (s *Service) InstallSkill(ctx context.Context, tenantID, userID, id int64) 
 }
 
 // UninstallSkill 卸载（force 档拒——10 篇：强制技能不可自卸；recommend/optional 可卸）
-func (s *Service) UninstallSkill(ctx context.Context, tenantID, userID, id int64) error {
+func (s *Service) UninstallSkill(ctx context.Context, tenantID int64, userID string, id int64) error {
 	sk, err := s.skills.GetSkill(ctx, tenantID, id)
 	if err != nil {
 		return errx.New(errx.CodeNotFound, "技能不存在")
@@ -184,7 +184,7 @@ func (s *Service) UninstallSkill(ctx context.Context, tenantID, userID, id int64
 }
 
 // MySkills 我的安装集
-func (s *Service) MySkills(ctx context.Context, tenantID, userID int64) ([]SkillCatalogEntry, error) {
+func (s *Service) MySkills(ctx context.Context, tenantID int64, userID string) ([]SkillCatalogEntry, error) {
 	insts, err := s.skills.ListSkillInstallsByUser(ctx, tenantID, userID)
 	if err != nil {
 		return nil, errx.From(err)

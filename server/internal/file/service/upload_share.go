@@ -31,7 +31,7 @@ const (
 // uploadSession 分片会话（内存态；重启即失——staging 由 ResetStaging 启动回收）
 type uploadSession struct {
 	tenantID    int64
-	ownerID     int64
+	ownerID     string
 	name        string
 	ext         string
 	size        int64
@@ -62,7 +62,7 @@ func (s *Service) uploadPolicy(name string, size int64) (string, error) {
 }
 
 // Check 秒传预检：策略校验 + 同租户同 sha 命中（未软删行）
-func (s *Service) Check(ctx context.Context, tenantID, _ int64, req fileapi.CheckReq) (*fileapi.CheckResult, error) {
+func (s *Service) Check(ctx context.Context, tenantID int64, _ string, req fileapi.CheckReq) (*fileapi.CheckResult, error) {
 	if req.SHA256 == "" || len(req.SHA256) != 64 {
 		return nil, errx.New(errx.CodeBadRequest, "sha256 非法（64 位 hex）")
 	}
@@ -78,7 +78,7 @@ func (s *Service) Check(ctx context.Context, tenantID, _ int64, req fileapi.Chec
 }
 
 // InitUpload 建会话；声明 sha 已命中 → 秒传建行直接返回（07 §4.1 ③→④ 融合）
-func (s *Service) InitUpload(ctx context.Context, tenantID, ownerID int64, req fileapi.UploadInitReq) (*fileapi.UploadInitResult, error) {
+func (s *Service) InitUpload(ctx context.Context, tenantID int64, ownerID string, req fileapi.UploadInitReq) (*fileapi.UploadInitResult, error) {
 	if req.SHA256 == "" || len(req.SHA256) != 64 {
 		return nil, errx.New(errx.CodeBadRequest, "sha256 非法（64 位 hex）")
 	}
@@ -141,7 +141,7 @@ func (s *Service) InitUpload(ctx context.Context, tenantID, ownerID int64, req f
 }
 
 // getSession 取有效会话（过期 4008；非本人/跨租户不暴露——按 4008 口径拒绝）
-func (s *Service) getSession(uploadID string, tenantID, userID int64) (*uploadSession, error) {
+func (s *Service) getSession(uploadID string, tenantID int64, userID string) (*uploadSession, error) {
 	s.mu.Lock()
 	sess, ok := s.uploads[uploadID]
 	s.mu.Unlock()
@@ -153,7 +153,7 @@ func (s *Service) getSession(uploadID string, tenantID, userID int64) (*uploadSe
 }
 
 // UploadStatus 断点续传位图（presign=ListParts 真值；fromPart>0 附预签名续批，D25）
-func (s *Service) UploadStatus(ctx context.Context, tenantID, userID int64, uploadID string, fromPart int) (*fileapi.UploadStatus, error) {
+func (s *Service) UploadStatus(ctx context.Context, tenantID int64, userID string, uploadID string, fromPart int) (*fileapi.UploadStatus, error) {
 	sess, err := s.getSession(uploadID, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -169,7 +169,7 @@ func (s *Service) UploadStatus(ctx context.Context, tenantID, userID int64, uplo
 }
 
 // UploadPart 写分片（relay 形态；覆盖写=坏块重传；超限 4009。presign 会话拒——直传不经服务端）
-func (s *Service) UploadPart(ctx context.Context, tenantID, userID int64, uploadID string, no int, r io.Reader) error {
+func (s *Service) UploadPart(ctx context.Context, tenantID int64, userID string, uploadID string, no int, r io.Reader) error {
 	sess, err := s.getSession(uploadID, tenantID, userID)
 	if err != nil {
 		return err
@@ -195,7 +195,7 @@ func (s *Service) UploadPart(ctx context.Context, tenantID, userID int64, upload
 }
 
 // CompleteUpload 合并 → 整体 sha 校验（4006 作废清 staging）→ 落位去重建行
-func (s *Service) CompleteUpload(ctx context.Context, tenantID, userID int64, uploadID string) (*fileapi.CompleteResult, error) {
+func (s *Service) CompleteUpload(ctx context.Context, tenantID int64, userID string, uploadID string) (*fileapi.CompleteResult, error) {
 	sess, err := s.getSession(uploadID, tenantID, userID)
 	if err != nil {
 		return nil, err
@@ -263,7 +263,7 @@ func (s *Service) CompleteUpload(ctx context.Context, tenantID, userID int64, up
 }
 
 // persistUploaded Upload/Complete 共用的元数据入库段（嗅探/宽高/去重/插入）
-func (s *Service) persistUploaded(ctx context.Context, tenantID, ownerID int64,
+func (s *Service) persistUploaded(ctx context.Context, tenantID int64, ownerID string,
 	name, ext string, size int64, sha, contentType string, convID int64) (*fileapi.UploadResult, error) {
 	contentType = strings.TrimSpace(contentType)
 	if contentType == "" || contentType == "application/octet-stream" {

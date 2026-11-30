@@ -35,7 +35,7 @@ type ModelDef struct {
 	Label string `json:"label,omitempty"` // 展示名（缺省同 id）
 }
 
-// ProviderInput 创建/更新入参（管理端 ownerID=0→公司级；个人通道 ownerID=uid）
+// ProviderInput 创建/更新入参（管理端 owner 空=公司级；个人通道 owner=uid uuid 串）
 type ProviderInput struct {
 	Name    string     `json:"name"`
 	Kind    string     `json:"kind"` // v0.1 开放 openai_compatible/mock（GLM/Qwen/DeepSeek/vLLM 全走前者）
@@ -45,14 +45,14 @@ type ProviderInput struct {
 	Status  int        `json:"status,omitempty"` // 更新用：1 enabled 2 disabled（0=不改）
 }
 
-// ProviderDTO 出参（密钥只回掩码；ownerID 空=公司级）
+// ProviderDTO 出参（密钥只回掩码；OwnerID 空=公司级；owner=uuid 串直通）
 type ProviderDTO struct {
 	ID      int64      `json:"id"`
 	Name    string     `json:"name"`
 	Kind    string     `json:"kind"`
 	BaseURL string     `json:"baseUrl"`
 	KeyMask string     `json:"keyMask"` // ****last4（无 key=空）
-	OwnerID *int64     `json:"ownerId,omitempty"`
+	OwnerID *string    `json:"ownerId,omitempty"`
 	Models  []ModelDef `json:"models"`
 	Status  int        `json:"status"`
 }
@@ -142,8 +142,10 @@ func (reg *Registry) encryptKey(plain string) (string, error) {
 	return ref, nil
 }
 
-// CreateProvider 创建（ownerID=0→公司级；>0→个人 BYOK，≤MaxPersonalProviders 个/人）后热装配
-func (reg *Registry) CreateProvider(ctx context.Context, in ProviderInput, tenantID, ownerID int64) (*ProviderDTO, error) {
+// CreateProvider 创建（ownerID 空串→公司级；非空（uid uuid 串）→个人 BYOK，
+// ≤MaxPersonalProviders 个/人。owner_user_id 已切 uuid：DB 侧唯一索引 COALESCE
+// NULL→ids.Nil，Go 侧 nil=公司级与之一一对应，无 0 哨兵残留）后热装配
+func (reg *Registry) CreateProvider(ctx context.Context, in ProviderInput, tenantID int64, ownerID string) (*ProviderDTO, error) {
 	if err := validateInput(&in, false); err != nil {
 		return nil, err
 	}
@@ -151,8 +153,8 @@ func (reg *Registry) CreateProvider(ctx context.Context, in ProviderInput, tenan
 	if err != nil {
 		return nil, err
 	}
-	var owner *int64
-	if ownerID > 0 {
+	var owner *string
+	if ownerID != "" {
 		var n int
 		if err := reg.pool.QueryRow(ctx,
 			`SELECT count(*) FROM ai_provider WHERE tenant_id=$1 AND owner_user_id=$2`, tenantID, ownerID).Scan(&n); err != nil {
@@ -270,9 +272,9 @@ func (reg *Registry) GetProvider(ctx context.Context, id int64) (*ProviderDTO, e
 	return rec.dto(), nil
 }
 
-// ListProviders 列表：ownerScope="corp"=公司级（管理端，含停用）；"mine"=个人（owner=uid）；
+// ListProviders 列表：ownerScope="corp"=公司级（管理端，含停用）；"mine"=个人（owner=uid uuid 串）；
 // "shared"=公司级启用中（用户设置页下拉）
-func (reg *Registry) ListProviders(ctx context.Context, ownerScope string, uid int64) ([]ProviderDTO, error) {
+func (reg *Registry) ListProviders(ctx context.Context, ownerScope string, uid string) ([]ProviderDTO, error) {
 	q, args := `SELECT id, tenant_id, owner_user_id, name, kind, endpoints, api_key_ref, models, status
 		FROM ai_provider WHERE tenant_id=$1`, []any{reg.tenantID}
 	switch ownerScope {
@@ -312,7 +314,7 @@ func (reg *Registry) ListProviders(ctx context.Context, ownerScope string, uid i
 type providerRec struct {
 	id       int64
 	tenant   *int64
-	owner    *int64
+	owner    *string // ai_provider.owner_user_id 已切 uuid，直扫 string（NULL=公司级）
 	name     string
 	kind     string
 	baseURL  string
@@ -497,7 +499,7 @@ func (reg *Registry) GetRoutes(ctx context.Context) ([]RouteRuleDTO, error) {
 // version+1 active；D24 N3a 放开 embed/rerank 档——管理员经此配 bbc-embed/bbc-rerank
 // 上游）。候选校验：供应商存在且启用、公司级（个人 BYOK 不进路由表）、model 在清单。
 // 2026-11-26 单档化：对话只认 default 档，fast/strong 不再受理（旧包管理页提交会被拒）。
-func (reg *Registry) PutRoutes(ctx context.Context, rules []RouteRuleDTO, tenantID, uid int64) error {
+func (reg *Registry) PutRoutes(ctx context.Context, rules []RouteRuleDTO, tenantID int64, uid string) error {
 	for _, rr := range rules {
 		switch rr.Tier {
 		case TierDefault, TierEmbed, TierRerank:

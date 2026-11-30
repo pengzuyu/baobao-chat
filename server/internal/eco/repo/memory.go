@@ -75,7 +75,7 @@ func (m *Memory) List(_ context.Context, _ int64, f ListFilter) ([]Expert, error
 		if f.Status != 0 && e.Status != f.Status {
 			continue
 		}
-		if f.Owner != 0 && e.OwnerUserID != f.Owner {
+		if f.Owner != "" && e.OwnerUserID != f.Owner {
 			continue
 		}
 		out = append(out, *e)

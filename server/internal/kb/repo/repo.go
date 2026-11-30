@@ -43,21 +43,21 @@ const (
 	DocFailed     = "failed"
 )
 
-// Space 空间行（kb_space）
+// Space 空间行（kb_space；OwnerID 用户 id=UUIDv7 string，company 种子行=ids.Nil）
 type Space struct {
 	ID         int64
 	TenantID   int64
 	SpaceType  string // personal|dept|company
 	Name       string
-	OwnerID    int64
-	DeptID     int64 // 部门挂靠（阶段二）
+	OwnerID    string
+	DeptID     int64 // 部门挂靠（阶段二；部门列保持 int64）
 	QuotaBytes int64
 	UsedBytes  int64
 	Status     string
 	CreatedAt  time.Time
 }
 
-// Node 目录行（kb_node；v0.1 仅 dir）
+// Node 目录行（kb_node；v0.1 仅 dir；部门列 parent_id 保持 int64）
 type Node struct {
 	ID        int64
 	TenantID  int64
@@ -68,7 +68,7 @@ type Node struct {
 	Path      string
 	Sort      int
 	Status    string
-	CreatedBy int64
+	CreatedBy string
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -89,7 +89,7 @@ type Doc struct {
 	Version    int
 	Content    string
 	ViewCount  int64 // 浏览量冗余总计（kb_doc_view 日去重流水驱动，D24）
-	CreatedBy  int64
+	CreatedBy  string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
 }
@@ -103,7 +103,7 @@ type RankDoc struct {
 
 // AuthorRank 作者榜行（D24：公共维度文章聚合）
 type AuthorRank struct {
-	UserID     int64
+	UserID     string
 	DocCount   int64
 	TotalViews int64
 }
@@ -166,12 +166,12 @@ type Repo interface {
 	// ── 空间 ──
 	// EnsurePersonalSpace 个人空间惰性创建（幂等：已存在直接返回；并发创建由
 	// uq_kb_space_personal 兜底 → 复用既有行）。quota 为默认配额（仅首次创建生效）
-	EnsurePersonalSpace(ctx context.Context, tenantID, userID, quotaBytes int64) (Space, error)
+	EnsurePersonalSpace(ctx context.Context, tenantID int64, userID string, quotaBytes int64) (Space, error)
 	// EnsureCompanySpace 公司知识库维度行幂等种子（D24：全租户唯一，uq_kb_space_company
-	// 兜底并发；quota 仅首次生效；owner_id=0 系统行）
+	// 兜底并发；quota 仅首次生效；owner_id=ids.Nil 系统行）
 	EnsureCompanySpace(ctx context.Context, tenantID, quotaBytes int64) (Space, error)
 	// GetPersonal 同租户同用户 personal 空间；无命中返回 nil, nil
-	GetPersonal(ctx context.Context, tenantID, userID int64) (*Space, error)
+	GetPersonal(ctx context.Context, tenantID int64, userID string) (*Space, error)
 	GetSpace(ctx context.Context, id int64) (*Space, error)
 	ListSpaces(ctx context.Context, tenantID int64) ([]Space, error)
 	// SetSpaceStatus 治理停用/启用（status: active|archived；D8）
@@ -219,7 +219,7 @@ type Repo interface {
 	// ── 浏览量/榜单/我的（D24 §4.2）──
 	// RecordView 日去重浏览：INSERT kb_doc_view(doc,user,day) ON CONFLICT DO NOTHING；
 	// 新插入才 view_count+1，返回最新计数（作者本人计不计由 service 短路——repo 不管）
-	RecordView(ctx context.Context, tenantID, docID, userID int64, day time.Time) (int64, error)
+	RecordView(ctx context.Context, tenantID, docID int64, userID string, day time.Time) (int64, error)
 	// ListCompanyDocsLatest 公共维度最新文章（ready，created_at 降序 LIMIT）
 	ListCompanyDocsLatest(ctx context.Context, tenantID int64, limit int) ([]RankDoc, error)
 	// ListCompanyDocsHot 公共维度最热文章：since 非零=窗口内 kb_doc_view 聚合降序；
@@ -228,9 +228,9 @@ type Repo interface {
 	// ListAuthorRanks 作者榜（公共维度 ready 文章按作者总浏览降序 LIMIT）
 	ListAuthorRanks(ctx context.Context, tenantID int64, limit int) ([]AuthorRank, error)
 	// ListDocsByUser 用户全部文章（两维度 ready，created_at 降序；before 非零=翻页锚）
-	ListDocsByUser(ctx context.Context, tenantID, userID int64, before time.Time, limit int) ([]Doc, error)
+	ListDocsByUser(ctx context.Context, tenantID int64, userID string, before time.Time, limit int) ([]Doc, error)
 	// UserStats 个人概览聚合（monthStart/weekStart 为统计窗起点，零值=该项 0）
-	UserStats(ctx context.Context, tenantID, userID int64, monthStart, weekStart time.Time) (UserKBStats, error)
+	UserStats(ctx context.Context, tenantID int64, userID string, monthStart, weekStart time.Time) (UserKBStats, error)
 
 	// ── epoch 重建（D24 §5.3）──
 	// GetSettings 单行读取（缺行=DefaultSettings）

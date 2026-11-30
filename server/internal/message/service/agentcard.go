@@ -16,7 +16,7 @@ import (
 
 // UpdateAgentCard 内嵌 Agent 卡阶段更新（仅发起者本人 + type=agent_card 可写；
 // body 为不透明 JSON 透传——kind/stages 结构约定见 D18 §4.1，服务端不解析内容）。
-func (s *Service) UpdateAgentCard(ctx context.Context, userID, msgID int64, body json.RawMessage) error {
+func (s *Service) UpdateAgentCard(ctx context.Context, userID string, msgID int64, body json.RawMessage) error {
 	if len(body) == 0 || !json.Valid(body) {
 		return errx.New(errx.CodeBadRequest, "卡片体非法 JSON")
 	}

@@ -10,8 +10,8 @@ import (
 
 func newPoolRouter() *Router {
 	r := NewRouter(NewMockProvider(1, "mock-echo"), nil)
-	owner42 := int64(42)
-	owner7 := int64(7)
+	owner42 := testUID42 // owner=用户 uid uuid 串（2026-11-30 改型）
+	owner7 := testUID7a
 	tenant1 := int64(1)
 	mock := NewMockProvider(100, "corp-glm")
 	mine := NewMockProvider(101, "mine-deepseek")
@@ -24,15 +24,21 @@ func newPoolRouter() *Router {
 	return r
 }
 
+// 测试用 uid 占位（uuid 形态；0008 用户 id 切 uuid 后 owner/sub 均为串）
+const (
+	testUID42 = "00000000-0000-0000-0000-000000000042"
+	testUID7a = "00000000-0000-0000-0000-000000000007"
+)
+
 func TestResolveForRefHappyPath(t *testing.T) {
 	r := newPoolRouter()
 	// 公司级：任意员工可用其下模型
-	c, err := r.ResolveFor(1, 42, "p:100:glm-4.7")
+	c, err := r.ResolveFor(1, testUID42, "p:100:glm-4.7")
 	if err != nil || len(c) != 1 || c[0].Model != "glm-4.7" || c[0].Provider.ID() != 100 {
 		t.Fatalf("公司级引用应命中: %+v %v", c, err)
 	}
 	// 个人 BYOK：owner 本人
-	c, err = r.ResolveFor(1, 42, "p:101:deepseek-chat")
+	c, err = r.ResolveFor(1, testUID42, "p:101:deepseek-chat")
 	if err != nil || c[0].Provider.ID() != 101 {
 		t.Fatalf("本人 BYOK 引用应命中: %+v %v", c, err)
 	}
@@ -42,19 +48,19 @@ func TestResolveForRefGuards(t *testing.T) {
 	r := newPoolRouter()
 	cases := []struct {
 		model string
-		uid   int64
+		uid   string
 		code  errx.Code
 	}{
-		{"p:999:glm-4.7", 42, errx.CodeAIGWProviderNotFound},   // 不存在
-		{"p:102:qwen-max", 42, errx.CodeAIGWProviderForbidden}, // 他人 BYOK
-		{"p:100:glm-5", 42, errx.CodeAIGWModelNotAllowed},      // 不在清单
-		{"p:abc:glm-4.7", 42, errx.CodeBadRequest},             // 非数字 id
-		{"p:100:", 42, errx.CodeBadRequest},                    // 空模型
-		{"glm-4.7", 42, errx.CodeBadRequest},                   // 裸具体模型名=绕过路由
-		{"bbc-vision", 42, errx.CodeAIGWRouteNotDefined},       // 未知别名
-		{"bbc-embed", 42, errx.CodeAIGWRouteNotDefined},        // 能力档别名不在对话白名单
-		{"bbc-rerank", 42, errx.CodeAIGWRouteNotDefined},       // 同上
-		{"", 42, errx.CodeBadRequest},                          // 空 model
+		{"p:999:glm-4.7", testUID42, errx.CodeAIGWProviderNotFound},   // 不存在
+		{"p:102:qwen-max", testUID42, errx.CodeAIGWProviderForbidden}, // 他人 BYOK
+		{"p:100:glm-5", testUID42, errx.CodeAIGWModelNotAllowed},      // 不在清单
+		{"p:abc:glm-4.7", testUID42, errx.CodeBadRequest},             // 非数字 id
+		{"p:100:", testUID42, errx.CodeBadRequest},                    // 空模型
+		{"glm-4.7", testUID42, errx.CodeBadRequest},                   // 裸具体模型名=绕过路由
+		{"bbc-vision", testUID42, errx.CodeAIGWRouteNotDefined},       // 未知别名
+		{"bbc-embed", testUID42, errx.CodeAIGWRouteNotDefined},        // 能力档别名不在对话白名单
+		{"bbc-rerank", testUID42, errx.CodeAIGWRouteNotDefined},       // 同上
+		{"", testUID42, errx.CodeBadRequest},                          // 空 model
 	}
 	for _, tc := range cases {
 		_, err := r.ResolveFor(1, tc.uid, tc.model)
@@ -70,7 +76,7 @@ func TestResolveForRefGuards(t *testing.T) {
 func TestResolveForTenantIsolation(t *testing.T) {
 	r := newPoolRouter()
 	// 租户 2 引用租户 1 的公司级供应商 → 视同不存在（8053，防探测）
-	if _, err := r.ResolveFor(2, 42, "p:100:glm-4.7"); errx.From(err).Code != errx.CodeAIGWProviderNotFound {
+	if _, err := r.ResolveFor(2, testUID42, "p:100:glm-4.7"); errx.From(err).Code != errx.CodeAIGWProviderNotFound {
 		t.Fatalf("跨租户引用应 8053: %v", err)
 	}
 }
@@ -78,12 +84,12 @@ func TestResolveForTenantIsolation(t *testing.T) {
 func TestResolveForTierFallback(t *testing.T) {
 	// 无表数据：默认档别名回落 env/mock 兜底装配（E2E 兼容）
 	r := NewRouter(NewMockProvider(1, "mock-echo"), nil)
-	if c, err := r.ResolveFor(1, 42, AliasDefault); err != nil || len(c) == 0 {
+	if c, err := r.ResolveFor(1, testUID42, AliasDefault); err != nil || len(c) == 0 {
 		t.Fatalf("默认档别名应回落兜底: %+v %v", c, err)
 	}
 	// 表驱动 SetTier 后替换生效
 	r.SetTier(TierDefault, []Candidate{{Provider: NewMockProvider(100, "corp"), Model: "glm-4.7", Priority: 1}})
-	c, err := r.ResolveFor(1, 42, AliasDefault)
+	c, err := r.ResolveFor(1, testUID42, AliasDefault)
 	if err != nil || c[0].Model != "glm-4.7" || c[0].Provider.ID() != 100 {
 		t.Fatalf("表驱动候选应生效: %+v %v", c, err)
 	}
@@ -104,7 +110,7 @@ func TestEnvDefaultModelCompatKeys(t *testing.T) {
 	for i, tc := range cases {
 		up := &OpenAICompatProvider{IDOf: 2, NameOf: "up", Cfg: OpenAICompatConfig{BaseURL: "https://x", Models: tc.models}}
 		r := NewRouter(NewMockProvider(1, "mock-echo"), up)
-		c, err := r.ResolveFor(1, 42, AliasDefault)
+		c, err := r.ResolveFor(1, testUID42, AliasDefault)
 		if err != nil || len(c) == 0 {
 			t.Fatalf("case %d 应有兜底候选: %+v %v", i, c, err)
 		}
@@ -127,13 +133,13 @@ func TestPutRoutesRejectsLegacyTier(t *testing.T) {
 	reg := &Registry{}
 	ok := RouteCandidateDTO{ProviderID: 100, Model: "glm-4.7", Priority: 1}
 	for _, legacy := range []string{"fast", "strong"} {
-		err := reg.PutRoutes(context.Background(), []RouteRuleDTO{{Tier: legacy, Candidates: []RouteCandidateDTO{ok}}}, 1, 1)
+		err := reg.PutRoutes(context.Background(), []RouteRuleDTO{{Tier: legacy, Candidates: []RouteCandidateDTO{ok}}}, 1, testUID42)
 		if err == nil || errx.From(err).Code != errx.CodeBadRequest {
 			t.Fatalf("tier=%s 应 400: %v", legacy, err)
 		}
 	}
 	// default 档缺主选 → 400
-	if err := reg.PutRoutes(context.Background(), []RouteRuleDTO{{Tier: TierDefault}}, 1, 1); errx.From(err).Code != errx.CodeBadRequest {
+	if err := reg.PutRoutes(context.Background(), []RouteRuleDTO{{Tier: TierDefault}}, 1, testUID42); errx.From(err).Code != errx.CodeBadRequest {
 		t.Fatalf("default 档缺主选应 400: %v", err)
 	}
 }

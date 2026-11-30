@@ -2,7 +2,6 @@ package authrepo
 
 import (
 	"context"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -80,7 +79,7 @@ func (m *Memory) UpdateStatus(_ context.Context, id int64, status int) error {
 }
 
 // RevokeForUser 批量吊销（登出/重放处置）
-func (m *Memory) RevokeForUser(_ context.Context, userID, deviceID int64, all bool) error {
+func (m *Memory) RevokeForUser(_ context.Context, userID string, deviceID int64, all bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, t := range m.tokens {
@@ -114,7 +113,7 @@ func (m *Memory) Upsert(_ context.Context, d Device) (Device, error) {
 }
 
 // FindByDID 查设备
-func (m *Memory) FindByDID(_ context.Context, userID int64, did string) (*Device, error) {
+func (m *Memory) FindByDID(_ context.Context, userID string, did string) (*Device, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if id, ok := m.byDID[didKey(userID, did)]; ok {
@@ -161,6 +160,6 @@ func (m *Memory) Reset(_ context.Context, key string) {
 	delete(m.attempts, key)
 }
 
-func didKey(userID int64, did string) string {
-	return strconv.FormatInt(userID, 10) + "|" + did
+func didKey(userID string, did string) string {
+	return userID + "|" + did
 }

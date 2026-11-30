@@ -2,7 +2,7 @@
 # BaobaoChat 接入层（K8s；2026-11-23）
 #
 # 唯一对外入口：Service NodePort 30808 → 本 Deployment（web 镜像）
-#   分流：/api /ws /v1 /mcp → bbc-app（helm chart 的 app Service，ClusterIP）
+#   分流：/api /ws /v1 /mcp /oauth2 → bbc-app（helm chart 的 app Service，ClusterIP）
 #         /oss → bbc-rustfs（NodePort 30900 仅客户端预签名直连用，不经本层亦可）
 #         /update/ → 更新源 PVC； / → 镜像内置官网
 # 部署前提：helm chart 已装且 app.service.type=ClusterIP（否者 8080/30808 端口冲突）。

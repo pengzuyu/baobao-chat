@@ -22,6 +22,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/google/uuid"
 
 	authservice "github.com/baobaochat/server/internal/auth/service"
 	"github.com/baobaochat/server/internal/org/api"
@@ -107,6 +108,15 @@ func mustJSON(v any) []byte {
 
 var errNotFound = errors.New("not found")
 
+// validUID sub/用户 id 校验（2026-11-30 用户 id 切 uuid）：sub 必须是用户 uid
+// （uuid 串），不再做 int64 解析——非法即拒，杜绝把任意串当用户身份落库。
+func validUID(sub string) error {
+	if err := uuid.Validate(sub); err != nil {
+		return fmt.Errorf("oidc: 用户 uid 非法: %w", err)
+	}
+	return nil
+}
+
 // ── AuthStorage：授权请求生命周期 ────────────────────────────────────────────
 
 func (s *Storage) CreateAuthRequest(ctx context.Context, req *oidc.AuthRequest, userID string) (op.AuthRequest, error) {
@@ -172,16 +182,32 @@ func (s *Storage) AuthRequestByID(ctx context.Context, id string) (op.AuthReques
 	return s.loadAuthRequest(ctx, id)
 }
 
+// codeTTL 授权码有效期（OIDC Core 3.1.3.7：授权码应当短命，建议上限 10 分钟）。此前只靠
+// 「换取一次后删行」保护，签发后一直不来换的授权码永久有效（2026-11-30 补时效）。
+const codeTTL = 10 * time.Minute
+
 func (s *Storage) AuthRequestByCode(ctx context.Context, code string) (op.AuthRequest, error) {
 	var id string
-	err := s.db.QueryRow(ctx, `SELECT id FROM oidc_auth_request WHERE code_hash=$1`, sha256hex(code)).Scan(&id)
+	var approvedAt *time.Time
+	err := s.db.QueryRow(ctx, `SELECT id, approved_at FROM oidc_auth_request WHERE code_hash=$1`, sha256hex(code)).
+		Scan(&id, &approvedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, errors.New("code invalid or expired")
 		}
 		return nil, err
 	}
+	if !withinCodeTTL(approvedAt, s.now()) {
+		return nil, errors.New("code expired")
+	}
 	return s.loadAuthRequest(ctx, id)
+}
+
+// withinCodeTTL 授权码是否仍在有效期内。起点取 approved_at（认领授权请求的时刻）：code 在
+// 其后的回调里签发，两者只隔一次浏览器跳转，以 approved_at 计只会略偏保守（稍早过期）。
+// approved_at 为空（有 code_hash 却未认领，不应出现）按过期处理。
+func withinCodeTTL(approvedAt *time.Time, now time.Time) bool {
+	return approvedAt != nil && now.Sub(*approvedAt) <= codeTTL
 }
 
 func (s *Storage) SaveAuthCode(ctx context.Context, id string, code string) error {
@@ -201,10 +227,12 @@ func (s *Storage) completeAuthRequest(ctx context.Context, id, userID string, am
 	if err != nil {
 		return err
 	}
-	uid, _ := strconv.ParseInt(userID, 10, 64)
+	if err := validUID(userID); err != nil { // sub 必须是用户 uid（uuid 串）
+		return err
+	}
 	// scope 收敛 + 禁用拦截（Q3 补：SSO 会话直达路径此前不查用户状态——被禁用户
 	// 持存活浏览器会话仍可授权新应用）
-	if u, err := s.auth.UserByID(ctx, uid); err == nil {
+	if u, err := s.auth.UserByID(ctx, userID); err == nil {
 		if u.Status != orgapi.UserStatusActive {
 			return errors.New("用户已禁用")
 		}
@@ -215,7 +243,7 @@ func (s *Storage) completeAuthRequest(ctx context.Context, id, userID string, am
 	ar.AMR = amr
 	ar.AuthTime = s.now()
 	_, err = s.db.Exec(ctx, `UPDATE oidc_auth_request SET user_id=$2, snapshot=$3, status='approved', auth_time=$4, approved_at=now() WHERE id=$1`,
-		id, uid, mustJSON(ar), ar.AuthTime)
+		id, userID, mustJSON(ar), ar.AuthTime)
 	if err != nil {
 		return err
 	}
@@ -297,7 +325,9 @@ func tokenRequestInfo(request op.TokenRequest) (clientID, subject string) {
 }
 
 func (s *Storage) insertAccessToken(ctx context.Context, clientID, subject string, request op.TokenRequest, refreshID int64) (string, time.Time, error) {
-	uid, _ := strconv.ParseInt(subject, 10, 64)
+	if err := validUID(subject); err != nil { // sub 必须是用户 uid（uuid 串）
+		return "", time.Time{}, err
+	}
 	scopes := request.GetScopes()
 	amr := []string{}
 	var authTime time.Time
@@ -307,7 +337,7 @@ func (s *Storage) insertAccessToken(ctx context.Context, clientID, subject strin
 		amr, authTime = r.AMR, r.AuthTime
 	}
 	// 权限收敛（同 completeAuthRequest 口径——防 refresh 流绕过）
-	if u, err := s.auth.UserByID(ctx, uid); err == nil {
+	if u, err := s.auth.UserByID(ctx, subject); err == nil {
 		scopes = s.intersectScopes(ctx, scopes, u)
 	}
 	id := randID()
@@ -315,7 +345,7 @@ func (s *Storage) insertAccessToken(ctx context.Context, clientID, subject strin
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO oidc_access_token (id, tenant_id, user_id, client_id, scopes, audience, amr, auth_time, refresh_id, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		id, s.defaultTenant, uid, clientID, mustJSON(scopes), mustJSON(request.GetAudience()), mustJSON(amr), authTime, nullIfZero(refreshID), exp)
+		id, s.defaultTenant, subject, clientID, mustJSON(scopes), mustJSON(request.GetAudience()), mustJSON(amr), authTime, nullIfZero(refreshID), exp)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("oidc: 存 access: %w", err)
 	}
@@ -323,7 +353,9 @@ func (s *Storage) insertAccessToken(ctx context.Context, clientID, subject strin
 }
 
 func (s *Storage) insertRefreshToken(ctx context.Context, clientID, subject string, request op.TokenRequest, rotatedFrom int64) (string, int64, error) {
-	uid, _ := strconv.ParseInt(subject, 10, 64)
+	if err := validUID(subject); err != nil { // sub 必须是用户 uid（uuid 串）
+		return "", 0, err
+	}
 	value := randToken()
 	amr := []string{}
 	var authTime time.Time
@@ -348,7 +380,7 @@ func (s *Storage) insertRefreshToken(ctx context.Context, clientID, subject stri
 	_, err = tx.Exec(ctx, `
 		INSERT INTO oidc_refresh_token (id, tenant_id, user_id, client_id, token_hash, claims, rotated_from, status, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8)`,
-		id, s.defaultTenant, uid, clientID, sha256hex(value), mustJSON(claims), nullIfZero(rotatedFrom), s.now().Add(s.refreshTTL))
+		id, s.defaultTenant, subject, clientID, sha256hex(value), mustJSON(claims), nullIfZero(rotatedFrom), s.now().Add(s.refreshTTL))
 	if err != nil {
 		return "", 0, fmt.Errorf("oidc: 存 refresh: %w", err)
 	}
@@ -359,9 +391,11 @@ func (s *Storage) insertRefreshToken(ctx context.Context, clientID, subject stri
 }
 
 func (s *Storage) upsertGrant(ctx context.Context, clientID, subject string, scopes []string) {
-	uid, _ := strconv.ParseInt(subject, 10, 64)
+	if err := validUID(subject); err != nil { // sub 必须是用户 uid（uuid 串）；grant 记录失败仅告警路径（调用方 best-effort）
+		return
+	}
 	tag, err := s.db.Exec(ctx, `UPDATE oidc_grant SET scopes=$3, last_used_at=now(), revoked_at=NULL WHERE user_id=$1 AND client_id=$2`,
-		uid, clientID, mustJSON(scopes))
+		subject, clientID, mustJSON(scopes))
 	if err == nil && tag.RowsAffected() > 0 {
 		return
 	}
@@ -375,7 +409,7 @@ func (s *Storage) upsertGrant(ctx context.Context, clientID, subject string, sco
 		return
 	}
 	tx.Exec(ctx, `INSERT INTO oidc_grant (id, tenant_id, user_id, client_id, scopes) VALUES ($1,$2,$3,$4,$5)`,
-		id, s.defaultTenant, uid, clientID, mustJSON(scopes))
+		id, s.defaultTenant, subject, clientID, mustJSON(scopes))
 	tx.Commit(ctx)
 }
 
@@ -409,12 +443,16 @@ func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken s
 	if err := json.Unmarshal(claims, &c); err != nil {
 		return nil, err
 	}
+	// 应用状态把关（2026-11-30）：停用的应用不再续期——兜住停用改造前已签发的存量
+	// refresh token（此后的停用已在 setClientStatus 里即时吊销）
+	if cl, err := s.clientRow(ctx, s.defaultTenant, c.ClientID); err != nil || cl.Status != "active" {
+		return nil, errors.New("client 不可用")
+	}
 	return &refreshReq{subject: c.Subject, audience: c.Audience, scopes: c.Scopes, amr: c.AMR, authTime: c.AuthTime, clientID: c.ClientID}, nil
 }
 
 func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID string) error {
-	uid, _ := strconv.ParseInt(userID, 10, 64)
-	_, err := s.db.Exec(ctx, `UPDATE oidc_refresh_token SET status='revoked' WHERE user_id=$1 AND client_id=$2`, uid, clientID)
+	_, err := s.db.Exec(ctx, `UPDATE oidc_refresh_token SET status='revoked' WHERE user_id=$1 AND client_id=$2`, userID, clientID)
 	return err
 }
 
@@ -434,13 +472,13 @@ func (s *Storage) RevokeToken(ctx context.Context, tokenOrTokenID string, userID
 }
 
 func (s *Storage) GetRefreshTokenInfo(ctx context.Context, clientID string, token string) (string, string, error) {
-	var userID int64
+	var userID string // oidc_refresh_token.user_id 已切 uuid，直扫 string
 	var id int64
 	err := s.db.QueryRow(ctx, `SELECT user_id, id FROM oidc_refresh_token WHERE token_hash=$1`, sha256hex(token)).Scan(&userID, &id)
 	if err != nil {
 		return "", "", op.ErrInvalidRefreshToken
 	}
-	return strconv.FormatInt(userID, 10), strconv.FormatInt(id, 10), nil
+	return userID, strconv.FormatInt(id, 10), nil
 }
 
 // ── AuthStorage：签名密钥（静态 ES256，手工轮换=换 env）──────────────────────
@@ -550,12 +588,38 @@ func (s *Storage) accessTokenScopes(ctx context.Context, tokenID string) ([]stri
 	return sc, nil
 }
 
-func (s *Storage) fillUserinfo(ctx context.Context, userinfo *oidc.UserInfo, subject string, scopes []string) error {
-	uid, err := strconv.ParseInt(subject, 10, 64)
+// accessTokenAlive access JWT 活性核对（userinfo 前置把关；目录 API 的 dirTokenRow 是同口径
+// 的带 scope 版本）：验签+时效 → 签发行核对（jti 存在/未吊销/未过期/sub 一致）。库的
+// userinfo 只验签名与 exp、不查签发行——撤销授权/改密后的 access token 在过期前仍能取到
+// 用户信息（目录 API 则会拒），2026-11-30 补齐。
+func (s *Storage) accessTokenAlive(ctx context.Context, raw string) error {
+	c, err := s.verifyAccessJWT(raw)
 	if err != nil {
 		return err
 	}
-	u, err := s.auth.UserByID(ctx, uid)
+	var expiresAt time.Time
+	var revoked bool
+	var uid string // oidc_access_token.user_id 已切 uuid，直扫 string
+	err = s.db.QueryRow(ctx, `SELECT expires_at, revoked, user_id FROM oidc_access_token WHERE id=$1`, c.JWTID).
+		Scan(&expiresAt, &revoked, &uid)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("access token 无效（已吊销或不存在）")
+		}
+		return err
+	}
+	// sub 必须是签发行 user_id（两侧同为 uuid 串，直接比对——不再 int64 解析）
+	if revoked || s.now().After(expiresAt) || c.Subject != uid {
+		return errors.New("access token 已失效")
+	}
+	return nil
+}
+
+func (s *Storage) fillUserinfo(ctx context.Context, userinfo *oidc.UserInfo, subject string, scopes []string) error {
+	if err := validUID(subject); err != nil { // sub 必须是用户 uid（uuid 串）
+		return err
+	}
+	u, err := s.auth.UserByID(ctx, subject)
 	if err != nil {
 		return err
 	}
@@ -663,7 +727,7 @@ func (s *Storage) SetIntrospectionFromToken(ctx context.Context, introspection *
 	var scopes []byte
 	var expiresAt time.Time
 	var revoked bool
-	var uid int64
+	var uid string // oidc_access_token.user_id 已切 uuid，直扫 string
 	err := s.db.QueryRow(ctx, `SELECT scopes, expires_at, revoked, user_id FROM oidc_access_token WHERE id=$1`, tokenID).
 		Scan(&scopes, &expiresAt, &revoked, &uid)
 	if err != nil {
@@ -683,8 +747,7 @@ func (s *Storage) SetIntrospectionFromToken(ctx context.Context, introspection *
 }
 
 func (s *Storage) GetPrivateClaimsFromScopes(ctx context.Context, userID, clientID string, scopes []string) (map[string]any, error) {
-	uid, _ := strconv.ParseInt(userID, 10, 64)
-	if u, err := s.auth.UserByID(ctx, uid); err == nil {
+	if u, err := s.auth.UserByID(ctx, userID); err == nil { // userID=用户 uid（uuid 串）直通
 		return map[string]any{"tenant": u.TenantID}, nil
 	}
 	return nil, nil
@@ -733,7 +796,7 @@ func (s *Storage) confirmInfo(ctx context.Context, reqID string) (*confirmInfo, 
 
 // grantCovered 用户对该应用的既有授权是否覆盖所申请 scope（标准保留 scope 恒覆盖）；
 // 命中则 desktop 确认卡降级轻量形态（免 6 位码，D28 §5.1）。
-func (s *Storage) grantCovered(ctx context.Context, userID int64, clientID string, scopes []string) bool {
+func (s *Storage) grantCovered(ctx context.Context, userID string, clientID string, scopes []string) bool {
 	var granted []byte
 	var revoked *time.Time
 	err := s.db.QueryRow(ctx, `SELECT scopes, revoked_at FROM oidc_grant WHERE user_id=$1 AND client_id=$2`, userID, clientID).
@@ -773,7 +836,7 @@ func (s *Storage) waitStatus(ctx context.Context, reqID string) string {
 
 // tryConfirm desktop 确认卡提交：6 位码核对（错 3 次作废）→ 认领（amr=desktop-confirm）。
 // 错误口径：1010 请求过期/不存在 · 1012 码不匹配（含作废）。
-func (s *Storage) tryConfirm(ctx context.Context, reqID, code6 string, userID int64) (attemptsLeft int, err error) {
+func (s *Storage) tryConfirm(ctx context.Context, reqID, code6 string, userID string) (attemptsLeft int, err error) {
 	info, err := s.confirmInfo(ctx, reqID)
 	if err != nil {
 		return 0, errExpiredReq
@@ -787,7 +850,7 @@ func (s *Storage) tryConfirm(ctx context.Context, reqID, code6 string, userID in
 	}
 	// grant 覆盖 → 轻量形态：点头像即走，免 6 位码（D28 §5.1；首次授权/新增 scope 才核对）
 	if s.grantCovered(ctx, userID, info.ClientID, info.Scopes) {
-		return 0, s.completeAuthRequest(ctx, reqID, strconv.FormatInt(userID, 10), []string{"desktop-confirm"})
+		return 0, s.completeAuthRequest(ctx, reqID, userID, []string{"desktop-confirm"})
 	}
 	if info.Code6 != code6 {
 		var attempts int
@@ -800,7 +863,7 @@ func (s *Storage) tryConfirm(ctx context.Context, reqID, code6 string, userID in
 		s.db.Exec(ctx, `UPDATE oidc_auth_request SET confirm_attempts=$2 WHERE id=$1`, reqID, attempts)
 		return 3 - attempts, errCodeMismatch
 	}
-	return 0, s.completeAuthRequest(ctx, reqID, strconv.FormatInt(userID, 10), []string{"desktop-confirm"})
+	return 0, s.completeAuthRequest(ctx, reqID, userID, []string{"desktop-confirm"})
 }
 
 var (
@@ -811,7 +874,7 @@ var (
 
 // ── web 会话（§5.3，SSO 免密载体）───────────────────────────────────────────
 
-func (s *Storage) createWebSession(ctx context.Context, userID int64, ua, ip string) (string, error) {
+func (s *Storage) createWebSession(ctx context.Context, userID string, ua, ip string) (string, error) {
 	value := randToken()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -832,26 +895,35 @@ func (s *Storage) createWebSession(ctx context.Context, userID int64, ua, ip str
 	return value, tx.Commit(ctx)
 }
 
-// webSessionUser 有效则返回用户 ID 并滑动续期；无效返回 0。
-func (s *Storage) webSessionUser(ctx context.Context, token string) int64 {
+// webSessionUser 有效则返回用户 ID（uuid 串）并滑动续期；无效返回空串。
+func (s *Storage) webSessionUser(ctx context.Context, token string) string {
 	if token == "" {
-		return 0
+		return ""
 	}
-	var uid int64
+	var uid string // oidc_web_session.user_id 已切 uuid，直扫 string
 	var exp time.Time
 	var status string
 	err := s.db.QueryRow(ctx, `SELECT user_id, sliding_expires_at, status FROM oidc_web_session WHERE token_hash=$1`, sha256hex(token)).
 		Scan(&uid, &exp, &status)
 	if err != nil || status != "active" || s.now().After(exp) {
-		return 0
+		return ""
 	}
 	s.db.Exec(ctx, `UPDATE oidc_web_session SET sliding_expires_at=$2, last_used_at=now() WHERE user_id=$1 AND status='active' AND token_hash=$3`,
 		uid, s.now().Add(s.sessionTTL), sha256hex(token))
 	return uid
 }
 
-func (s *Storage) revokeWebSessions(ctx context.Context, userID int64) {
+func (s *Storage) revokeWebSessions(ctx context.Context, userID string) {
 	s.db.Exec(ctx, `UPDATE oidc_web_session SET status='revoked', revoked_at=now() WHERE user_id=$1 AND status='active'`, userID)
+}
+
+// endWebSession 结束当前浏览器持有的 web 会话（end_session 用：按 cookie 值反查行作废；
+// token 为空或已失效时无命中，静默）
+func (s *Storage) endWebSession(ctx context.Context, token string) {
+	if token == "" {
+		return
+	}
+	s.db.Exec(ctx, `UPDATE oidc_web_session SET status='revoked', revoked_at=now() WHERE token_hash=$1 AND status='active'`, sha256hex(token))
 }
 
 // ── 用户面授权管理（D28 批次 Q3：「已授权应用」+ 浏览器会话远端下线）──────────
@@ -865,7 +937,7 @@ type grantDTO struct {
 	Revoked     bool     `json:"revoked"`
 }
 
-func (s *Storage) listGrants(ctx context.Context, userID int64) []grantDTO {
+func (s *Storage) listGrants(ctx context.Context, userID string) []grantDTO {
 	rows, err := s.db.Query(ctx, `
 		SELECT g.client_id, COALESCE(c.name,''), g.scopes, g.granted_at, g.last_used_at, g.revoked_at
 		FROM oidc_grant g LEFT JOIN oidc_client c ON c.tenant_id=g.tenant_id AND c.client_id=g.client_id
@@ -894,7 +966,7 @@ func (s *Storage) listGrants(ctx context.Context, userID int64) []grantDTO {
 
 // revokeGrant 撤销用户对应用的授权：grant 置 revoked + 该应用 refresh/access 全灭
 // （已签 access ≤15min 自然过期兜底；introspection 立即 inactive）。
-func (s *Storage) revokeGrant(ctx context.Context, userID int64, clientID string) error {
+func (s *Storage) revokeGrant(ctx context.Context, userID string, clientID string) error {
 	tag, err := s.db.Exec(ctx, `UPDATE oidc_grant SET revoked_at=now() WHERE user_id=$1 AND client_id=$2 AND revoked_at IS NULL`,
 		userID, clientID)
 	if err != nil {
@@ -918,7 +990,7 @@ type sessionDTO struct {
 	ExpiresAt   string `json:"expires_at"`
 }
 
-func (s *Storage) listSessions(ctx context.Context, userID int64) []sessionDTO {
+func (s *Storage) listSessions(ctx context.Context, userID string) []sessionDTO {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, did, user_agent, ip, last_used_at, created_at, sliding_expires_at
 		FROM oidc_web_session WHERE user_id=$1 AND status='active' ORDER BY last_used_at DESC`, userID)
@@ -941,7 +1013,7 @@ func (s *Storage) listSessions(ctx context.Context, userID int64) []sessionDTO {
 	return out
 }
 
-func (s *Storage) revokeSession(ctx context.Context, userID, sessionID int64) error {
+func (s *Storage) revokeSession(ctx context.Context, userID string, sessionID int64) error {
 	tag, err := s.db.Exec(ctx, `UPDATE oidc_web_session SET status='revoked', revoked_at=now() WHERE id=$1 AND user_id=$2 AND status='active'`,
 		sessionID, userID)
 	if err != nil {
@@ -954,8 +1026,9 @@ func (s *Storage) revokeSession(ctx context.Context, userID, sessionID int64) er
 }
 
 // RevokeAllForUser 改密/禁用全吊销（v0.2 拍板 7：改密即全端 OIDC 凭证失效）：
-// 浏览器会话 + 全部应用 refresh/access。
-func (m *Module) RevokeAllForUser(ctx context.Context, userID int64) {
+// 浏览器会话 + 全部应用 refresh/access。userID=用户 uid（uuid 串）直通——
+// 即 authservice Options.OnPasswordChanged 的挂点实现（签名随 2026-11-30 改型同步）。
+func (m *Module) RevokeAllForUser(ctx context.Context, userID string) {
 	m.storage.revokeWebSessions(ctx, userID)
 	m.storage.db.Exec(ctx, `UPDATE oidc_refresh_token SET status='revoked' WHERE user_id=$1 AND status='active'`, userID)
 	m.storage.db.Exec(ctx, `UPDATE oidc_access_token SET revoked=true WHERE user_id=$1`, userID)

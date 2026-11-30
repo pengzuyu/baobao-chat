@@ -10,7 +10,7 @@ import (
 )
 
 // Sync 增量拉取：逐会话校验成员 → after=cursor 取增量（超出 limit 标 gap 由端侧翻页补洞）
-func (s *Service) Sync(ctx context.Context, userID int64, cursors map[string]int64, limit int) (*messageapi.SyncResult, error) {
+func (s *Service) Sync(ctx context.Context, userID string, cursors map[string]int64, limit int) (*messageapi.SyncResult, error) {
 	if len(cursors) > 100 {
 		return nil, errx.New(errx.CodeBadRequest, "cursors 超上限（≤100 会话/次，14 篇 §9-3）")
 	}

@@ -9,6 +9,7 @@ import (
 
 	ecorepo "github.com/baobaochat/server/internal/eco/repo"
 	errx "github.com/baobaochat/server/internal/platform/errors"
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 // PluginPolicy 三档（同 skill；10 篇 §4.5）
@@ -36,9 +37,9 @@ type PluginDTO struct {
 	Installs int `json:"installs"`
 	// UpdatedAt 最近更新（列已有纯透出，市场「最近更新」）
 	UpdatedAt int64 `json:"updated_at"`
-	// >0=个人插件归属（方案 A：仅 owner 与管理员可见；0=公共）
-	OwnerUserID int64 `json:"owner_user_id,omitempty"`
-	CreatedAt   int64 `json:"created_at"`
+	// 非 ids.Nil=个人插件归属（方案 A：仅 owner 与管理员可见；ids.Nil=公共，透出省略）
+	OwnerUserID string `json:"owner_user_id,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
 }
 
 // PluginCatalogEntry 用户 catalog 条目（含安装态）
@@ -73,21 +74,21 @@ func (s *Service) plugins() (ecorepo.PluginRepo, error) {
 	return s.pluginsRepo, nil
 }
 
-// UploadPlugin 管理面：上传 zip → 校验 → 公共插件入库（owner=0）+ 版本行
+// UploadPlugin 管理面：上传 zip → 校验 → 公共插件入库（owner=ids.Nil）+ 版本行
 // （已存在则追加版本；name/description/category 以清单快照为准覆盖元数据）
-func (s *Service) UploadPlugin(ctx context.Context, tenantID, userID int64, pkg []byte, notes string, policy int) (*PluginDTO, error) {
-	return s.uploadPluginAs(ctx, tenantID, userID, pkg, notes, policy, 0)
+func (s *Service) UploadPlugin(ctx context.Context, tenantID int64, userID string, pkg []byte, notes string, policy int) (*PluginDTO, error) {
+	return s.uploadPluginAs(ctx, tenantID, userID, pkg, notes, policy, ids.Nil)
 }
 
 // UploadPluginPrivate 个人上传（方案 A，2026-11-13 拍板）：zip → 校验 →
 // 个人插件入库（owner=userID，policy 恒 optional）——**draft 即仅本人可见可装**
 // （自用沙盒）；管理员 publish 审核后进公共市场。归属校验：
 // 同名插件已存在时仅 owner 本人可追加版本（他人插件不可覆盖）
-func (s *Service) UploadPluginPrivate(ctx context.Context, tenantID, userID int64, pkg []byte, notes string) (*PluginDTO, error) {
+func (s *Service) UploadPluginPrivate(ctx context.Context, tenantID int64, userID string, pkg []byte, notes string) (*PluginDTO, error) {
 	return s.uploadPluginAs(ctx, tenantID, userID, pkg, notes, PluginPolicyOptional, userID)
 }
 
-func (s *Service) uploadPluginAs(ctx context.Context, tenantID, userID int64, pkg []byte, notes string, policy int, owner int64) (*PluginDTO, error) {
+func (s *Service) uploadPluginAs(ctx context.Context, tenantID int64, userID string, pkg []byte, notes string, policy int, owner string) (*PluginDTO, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
@@ -125,7 +126,7 @@ func (s *Service) uploadPluginAs(ctx context.Context, tenantID, userID int64, pk
 			return nil, errx.From(cerr)
 		}
 		existing = &created
-	} else if owner != 0 && existing.OwnerUserID != owner {
+	} else if owner != ids.Nil && existing.OwnerUserID != owner {
 		return nil, errx.New(errx.CodePermACLDenied, "plugin_id 已被占用（个人插件不可覆盖他人）")
 	} else {
 		// 元数据随最新上传对齐（清单+README 为准）。delisted 也可追加版本
@@ -275,7 +276,7 @@ func (s *Service) ListPluginVersionsAdmin(ctx context.Context, tenantID int64, p
 //
 //	q：name/description/plugin_id 模糊（不分大小写）；category：精确；
 //	component：tool|skill|command|agent（manifest 组件统计 >0 过滤）。
-func (s *Service) PluginCatalog(ctx context.Context, tenantID, userID int64, q, category, component string) ([]PluginCatalogEntry, error) {
+func (s *Service) PluginCatalog(ctx context.Context, tenantID int64, userID string, q, category, component string) ([]PluginCatalogEntry, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
@@ -346,7 +347,7 @@ func (s *Service) PluginCatalog(ctx context.Context, tenantID, userID int64, q, 
 }
 
 // PluginDetail 用户详情（清单/组件/权限声明/版本线/安装态/readme/装机数）
-func (s *Service) PluginDetail(ctx context.Context, tenantID, userID int64, pluginID string) (*PluginCatalogEntry, []PluginVersionDTO, error) {
+func (s *Service) PluginDetail(ctx context.Context, tenantID int64, userID string, pluginID string) (*PluginCatalogEntry, []PluginVersionDTO, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, nil, err
@@ -384,7 +385,7 @@ func (s *Service) PluginDetail(ctx context.Context, tenantID, userID int64, plug
 }
 
 // InstallPlugin 安装/升级（version 缺省=当前发布版；个人插件仅 owner 可装）
-func (s *Service) InstallPlugin(ctx context.Context, tenantID, userID int64, pluginID, version string) (*PluginInstallResp, error) {
+func (s *Service) InstallPlugin(ctx context.Context, tenantID int64, userID string, pluginID, version string) (*PluginInstallResp, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
@@ -418,7 +419,7 @@ func (s *Service) InstallPlugin(ctx context.Context, tenantID, userID int64, plu
 }
 
 // DownloadPlugin 包体（published only；客户端落盘前须复跑校验器——D22 §5.2）
-func (s *Service) DownloadPlugin(ctx context.Context, tenantID, userID int64, pluginID, version string) ([]byte, string, error) {
+func (s *Service) DownloadPlugin(ctx context.Context, tenantID int64, userID string, pluginID, version string) ([]byte, string, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, "", err
@@ -444,7 +445,7 @@ func (s *Service) DownloadPlugin(ctx context.Context, tenantID, userID int64, pl
 }
 
 // UninstallPlugin 卸载（force 拒——同 skill 口径）
-func (s *Service) UninstallPlugin(ctx context.Context, tenantID, userID int64, pluginID string) error {
+func (s *Service) UninstallPlugin(ctx context.Context, tenantID int64, userID string, pluginID string) error {
 	repo, err := s.plugins()
 	if err != nil {
 		return err
@@ -460,7 +461,7 @@ func (s *Service) UninstallPlugin(ctx context.Context, tenantID, userID int64, p
 }
 
 // MyPlugins 我的安装集
-func (s *Service) MyPlugins(ctx context.Context, tenantID, userID int64) ([]PluginCatalogEntry, error) {
+func (s *Service) MyPlugins(ctx context.Context, tenantID int64, userID string) ([]PluginCatalogEntry, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
@@ -510,8 +511,11 @@ func toPluginDTO(p ecorepo.Plugin) PluginDTO {
 	dto := PluginDTO{
 		ID: i64s(p.ID), PluginID: p.PluginID, Name: p.Name, Description: p.Description,
 		Category: p.Category, Policy: p.Policy, Status: p.Status,
-		CurrentVersion: p.CurrentVersion, OwnerUserID: p.OwnerUserID,
-		CreatedAt: p.CreatedAt.UnixMilli(), UpdatedAt: p.UpdatedAt.UnixMilli(),
+		CurrentVersion: p.CurrentVersion,
+		CreatedAt:      p.CreatedAt.UnixMilli(), UpdatedAt: p.UpdatedAt.UnixMilli(),
+	}
+	if p.OwnerUserID != ids.Nil { // 公共插件（ids.Nil）透出省略——与旧 owner=0 omitempty 同形
+		dto.OwnerUserID = p.OwnerUserID
 	}
 	if p.Manifest != "" {
 		var m PluginManifest
@@ -522,10 +526,10 @@ func toPluginDTO(p ecorepo.Plugin) PluginDTO {
 	return dto
 }
 
-// visibleTo 方案 A 可见性：公共插件仅 published；个人插件（owner>0）对
+// visibleTo 方案 A 可见性：公共插件仅 published；个人插件（owner≠ids.Nil）对
 // 本人恒可见（draft 自用沙盒 + published 已进公共市场）
-func visibleTo(p *ecorepo.Plugin, userID int64) bool {
-	if p.OwnerUserID == 0 {
+func visibleTo(p *ecorepo.Plugin, userID string) bool {
+	if p.OwnerUserID == ids.Nil {
 		return p.Status == "published"
 	}
 	return p.OwnerUserID == userID

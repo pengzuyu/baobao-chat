@@ -17,6 +17,7 @@ package kbrepo_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -55,7 +56,8 @@ func TestPGKBSmoke(t *testing.T) {
 	t.Logf("kb_chunk.embedding 列类型: %s", colType)
 
 	const tenant = int64(1)
-	user1 := int64(880000000) + time.Now().UnixNano()%1_000_000 // 每轮唯一，personal 幂等不受历史干扰
+	// 每轮唯一 uuid 形态用户 id（0008 后 owner_id 为 uuid 列；personal 幂等不受历史干扰）
+	user1 := "88000000-0000-7000-8000-" + fmt.Sprintf("%012d", time.Now().UnixNano()%1_000_000_000_000)
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM kb_chunk WHERE space_id IN (SELECT id FROM kb_space WHERE owner_id=$1)`, user1)
 		_, _ = pool.Exec(context.Background(), `DELETE FROM kb_doc WHERE space_id IN (SELECT id FROM kb_space WHERE owner_id=$1)`, user1)

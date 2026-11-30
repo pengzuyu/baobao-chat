@@ -18,7 +18,7 @@ var (
 const (
 	FlagSeen    int16 = 1 << 0 // seen
 	FlagFlagged int16 = 1 << 1 // 星标
-	FlagDraft  int16 = 1 << 2 // 草稿（D16：drafts folder 行标记）
+	FlagDraft   int16 = 1 << 2 // 草稿（D16：drafts folder 行标记）
 )
 
 // 系统文件夹（开户即 seed；22 §5 mail_folder_meta.type）
@@ -55,8 +55,8 @@ type Mailbox struct {
 	TenantID     int64     `json:"tenant_id"`
 	DomainID     int64     `json:"domain_id"`
 	Address      string    `json:"address"`
-	Type         int       `json:"type"` // 1 personal 2 shared
-	OwnerUserID  int64     `json:"owner_user_id,string,omitempty"`
+	Type         int       `json:"type"`                            // 1 personal 2 shared
+	OwnerUserID  string    `json:"owner_user_id,omitempty"`         // 用户 id（uuid 串；空=无归属 shared）
 	GovernDeptID int64     `json:"govern_dept_id,string,omitempty"` // shared 治理部门
 	QuotaBytes   int64     `json:"quota_bytes"`
 	UsedBytes    int64     `json:"used_bytes"`
@@ -102,7 +102,7 @@ type Message struct {
 type AppPassword struct {
 	ID         int64     `json:"id,string"`
 	TenantID   int64     `json:"tenant_id"`
-	UserID     int64     `json:"user_id,string"`
+	UserID     string    `json:"user_id"`
 	Name       string    `json:"name"`
 	Hash       string    `json:"-"` // 绝不下发
 	CreatedAt  time.Time `json:"created_at"`
@@ -126,7 +126,7 @@ type Repo interface {
 	ListDomains(ctx context.Context, tenantID int64) ([]Domain, error)
 
 	// 邮箱
-	GetMailboxByOwner(ctx context.Context, tenantID, userID int64) (*Mailbox, error)
+	GetMailboxByOwner(ctx context.Context, tenantID int64, userID string) (*Mailbox, error)
 	// GetMailboxByAddress 投递寻址（含停用态——service 判 9021）
 	GetMailboxByAddress(ctx context.Context, tenantID int64, address string) (*Mailbox, error)
 	// GetMailboxByID 主键查（共享邮箱访问校验）
@@ -157,6 +157,6 @@ type Repo interface {
 
 	// 应用专用密码
 	CreateAppPassword(ctx context.Context, p AppPassword) (AppPassword, error)
-	ListAppPasswords(ctx context.Context, tenantID, userID int64) ([]AppPassword, error)
-	RevokeAppPassword(ctx context.Context, tenantID, id, userID int64) error
+	ListAppPasswords(ctx context.Context, tenantID int64, userID string) ([]AppPassword, error)
+	RevokeAppPassword(ctx context.Context, tenantID, id int64, userID string) error
 }

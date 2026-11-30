@@ -13,10 +13,12 @@ import (
 
 	ecorepo "github.com/baobaochat/server/internal/eco/repo"
 	errx "github.com/baobaochat/server/internal/platform/errors"
+	"github.com/baobaochat/server/internal/platform/ids"
 )
 
 var (
-	reExpertID = regexp.MustCompile(`^(corp|dept)\.[a-z0-9-]+$|^usr\.\d+\.[a-z0-9-]+$`)
+	// usr.{uid}. 前缀：uid=UUIDv7（0008 后唯一形态）；遗留纯数字形态保留兼容
+	reExpertID = regexp.MustCompile(`^(corp|dept)\.[a-z0-9-]+$|^usr\.(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.[a-z0-9-]+$`)
 	reLineKey  = regexp.MustCompile(`(?m)^(id|type|display|persona):`)
 )
 
@@ -41,7 +43,7 @@ type PublishReq struct {
 // Publish 发布/更新：基础键校验 → 个人前缀归属校验 → upsert（同
 // expert_id 覆盖 manifest，版本随包）。个人库 expert_id 必须 usr.{本人uid}.
 // 前缀（防越权发布他人命名空间，D14 §2）。
-func (s *Service) Publish(ctx context.Context, tenantID, userID int64, req PublishReq) (*ecorepo.Expert, error) {
+func (s *Service) Publish(ctx context.Context, tenantID int64, userID string, req PublishReq) (*ecorepo.Expert, error) {
 	expertID, version, display, summary, err := basicValidate(req.Manifest)
 	if err != nil {
 		return nil, err
@@ -51,7 +53,7 @@ func (s *Service) Publish(ctx context.Context, tenantID, userID int64, req Publi
 		source = ecorepo.SourceCompany
 	} else {
 		// 个人命名空间强制：usr.{uid}. 前缀
-		if !strings.HasPrefix(expertID, "usr."+itoa(userID)+".") {
+		if !strings.HasPrefix(expertID, "usr."+userID+".") {
 			return nil, errx.New(errx.CodeBadRequest, "个人专家 expert_id 须 usr.{你的uid}. 前缀")
 		}
 	}
@@ -78,7 +80,7 @@ func (s *Service) Publish(ctx context.Context, tenantID, userID int64, req Publi
 }
 
 // List 清单（scope=company|mine|all——published only；不含 manifest 正文）
-func (s *Service) List(ctx context.Context, tenantID, userID int64, scope string) ([]ecorepo.Expert, error) {
+func (s *Service) List(ctx context.Context, tenantID int64, userID string, scope string) ([]ecorepo.Expert, error) {
 	f := ecorepo.ListFilter{Status: ecorepo.StatusPublished}
 	switch scope {
 	case "company":
@@ -110,7 +112,7 @@ func (s *Service) Download(ctx context.Context, tenantID, id int64) (*ecorepo.Ex
 }
 
 // Unpublish 下架（作者本人/公司库）
-func (s *Service) Unpublish(ctx context.Context, tenantID, userID, id int64) error {
+func (s *Service) Unpublish(ctx context.Context, tenantID int64, userID string, id int64) error {
 	e, err := s.repo.Get(ctx, tenantID, id)
 	if err != nil {
 		return errx.New(errx.CodeNotFound, "专家不存在")
@@ -122,7 +124,7 @@ func (s *Service) Unpublish(ctx context.Context, tenantID, userID, id int64) err
 }
 
 // Delete 删除（本人）
-func (s *Service) Delete(ctx context.Context, tenantID, userID, id int64) error {
+func (s *Service) Delete(ctx context.Context, tenantID int64, userID string, id int64) error {
 	e, err := s.repo.Get(ctx, tenantID, id)
 	if err != nil {
 		return errx.New(errx.CodeNotFound, "专家不存在")
@@ -171,25 +173,11 @@ func lineValue(manifest, key string) string {
 	return ""
 }
 
-func ownerOf(source int, uid int64) int64 {
+func ownerOf(source int, uid string) string {
 	if source == ecorepo.SourcePersonal {
 		return uid
 	}
-	return 0
-}
-
-func itoa(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [20]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
+	return ids.Nil // 公司库无个人归属（0 哨兵 → ids.Nil）
 }
 
 // personaSummary 人设摘要：persona: | 块标量取块内首个非空行（清单展示口径）

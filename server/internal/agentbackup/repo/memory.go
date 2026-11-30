@@ -41,7 +41,7 @@ func (m *Memory) Insert(_ context.Context, r Row) (Row, error) {
 }
 
 // GetByIdempotency 幂等命中查询
-func (m *Memory) GetByIdempotency(_ context.Context, userID int64, key string) (*Row, error) {
+func (m *Memory) GetByIdempotency(_ context.Context, userID string, key string) (*Row, error) {
 	if key == "" {
 		return nil, nil
 	}
@@ -68,7 +68,7 @@ func (m *Memory) Get(_ context.Context, id int64) (*Row, error) {
 }
 
 // ListByUser 我的备份（created_at 倒序）
-func (m *Memory) ListByUser(_ context.Context, tenantID, userID int64) ([]Row, error) {
+func (m *Memory) ListByUser(_ context.Context, tenantID int64, userID string) ([]Row, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []Row{}

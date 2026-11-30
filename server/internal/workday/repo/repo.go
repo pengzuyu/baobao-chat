@@ -7,14 +7,16 @@ import (
 	"time"
 )
 
-// Override 例外行（day_type: 1=工作日(含调休) 2=周末 3=节假日）
+// Override 例外行（day_type: 1=工作日(含调休) 2=周末 3=节假日；
+// UpdatedBy=workday_calendar.updated_by，0008 已切 uuid——0 哨兵随之改 ids.Nil，
+// 列 DEFAULT 即该值，Go 侧判空用 == ids.Nil）
 type Override struct {
 	TenantID  int64
 	Day       time.Time
 	DayType   int16
 	Name      string
 	Source    string
-	UpdatedBy int64
+	UpdatedBy string
 	UpdatedAt time.Time
 }
 

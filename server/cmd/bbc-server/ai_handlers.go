@@ -48,7 +48,7 @@ func handleAIProviderCreate(reg *aigw.Registry, personal bool) http.HandlerFunc 
 			httpx.Fail(w, r, err)
 			return
 		}
-		owner := int64(0) // 管理端=公司级
+		owner := "" // 管理端=公司级（空串→DB 侧 NULL/UK COALESCE uuid.Nil）
 		if personal {
 			owner = uid
 		}
@@ -257,7 +257,7 @@ func handleMeSettingsPatch(pool *pgxpool.Pool) http.HandlerFunc {
 // ── 小工具 ──
 
 // requireOwnedProvider 个人通道归属校验：仅 owner 本人可改/删/探活自己的 provider
-func requireOwnedProvider(r *http.Request, reg *aigw.Registry, uid, id int64) error {
+func requireOwnedProvider(r *http.Request, reg *aigw.Registry, uid string, id int64) error {
 	p, err := reg.GetProvider(r.Context(), id)
 	if err != nil {
 		return err

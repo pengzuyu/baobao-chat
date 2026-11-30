@@ -10,13 +10,16 @@ import (
 	workdayrepo "github.com/baobaochat/server/internal/workday/repo"
 )
 
+// testOpUID 测试用操作者 uid 占位（0008 用户 id 切 uuid 串）
+const testOpUID = "00000000-0000-0000-0000-000000000100"
+
 func newSvc(t *testing.T) (*Service, *workdayrepo.Memory, *[]string) {
 	t.Helper()
 	repo := workdayrepo.NewMemory()
 	audits := []string{}
 	svc := New(Options{
 		Now: func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) },
-		Audit: func(_ context.Context, _, _ int64, action, _ string, _ map[string]any) error {
+		Audit: func(_ context.Context, _ int64, _ string, action string, _ string, _ map[string]any) error {
 			audits = append(audits, action)
 			return nil
 		},
@@ -62,7 +65,7 @@ func TestUpsertAndNormalize(t *testing.T) {
 	svc, _, audits := newSvc(t)
 	ctx := context.Background()
 
-	err := svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{
+	err := svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{
 		{Date: "2026-01-01", Type: "holiday", Name: "元旦"},
 		{Date: "2026-01-03", Type: "workday", Name: "调休上班"},
 	})
@@ -82,7 +85,7 @@ func TestUpsertAndNormalize(t *testing.T) {
 	}
 
 	// 把 01-01 改回“工作日且无名称”= 默认 → 归一删除
-	if err := svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{
+	if err := svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{
 		{Date: "2026-01-01", Type: "workday", Name: ""},
 	}); err != nil {
 		t.Fatal(err)
@@ -112,19 +115,19 @@ func TestUpsertValidation(t *testing.T) {
 		{"跨年", workdayapi.DayInput{Date: "2027-01-01", Type: "holiday"}, errx.CodeWorkdayParamInvalid},
 	}
 	for _, c := range cases {
-		if err := svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{c.in}); err == nil {
+		if err := svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{c.in}); err == nil {
 			t.Fatalf("%s: 应报错", c.name)
 		} else if got := errx.From(err).Code; got != c.code {
 			t.Fatalf("%s: code=%d want=%d", c.name, got, c.code)
 		}
 	}
 	// 重复日期
-	if err := svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{
+	if err := svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{
 		{Date: "2026-01-01", Type: "holiday"}, {Date: "2026-01-01", Type: "holiday"},
 	}); err == nil {
 		t.Fatal("重复日期应报错")
 	}
-	if err := svc.UpsertDays(ctx, 1, 100, 1999, []workdayapi.DayInput{{Date: "1999-01-01", Type: "holiday"}}); err == nil {
+	if err := svc.UpsertDays(ctx, 1, testOpUID, 1999, []workdayapi.DayInput{{Date: "1999-01-01", Type: "holiday"}}); err == nil {
 		t.Fatal("年份越界应报错")
 	}
 }
@@ -133,11 +136,11 @@ func TestUpsertValidation(t *testing.T) {
 func TestReset(t *testing.T) {
 	svc, _, _ := newSvc(t)
 	ctx := context.Background()
-	_ = svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{
+	_ = svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{
 		{Date: "2026-05-01", Type: "holiday", Name: "劳动节"},
 		{Date: "2026-10-01", Type: "holiday", Name: "国庆节"},
 	})
-	if err := svc.ResetDays(ctx, 1, 100, 2026, []string{"2026-05-01"}); err != nil {
+	if err := svc.ResetDays(ctx, 1, testOpUID, 2026, []string{"2026-05-01"}); err != nil {
 		t.Fatal(err)
 	}
 	y, _ := svc.Year(ctx, 1, 2026)
@@ -149,7 +152,7 @@ func TestReset(t *testing.T) {
 			t.Fatalf("10-01 不应被重置: %+v", d)
 		}
 	}
-	if err := svc.ResetDays(ctx, 1, 100, 2026, nil); err != nil {
+	if err := svc.ResetDays(ctx, 1, testOpUID, 2026, nil); err != nil {
 		t.Fatal(err)
 	}
 	y, _ = svc.Year(ctx, 1, 2026)
@@ -164,12 +167,12 @@ func TestReset(t *testing.T) {
 func TestImport(t *testing.T) {
 	svc, _, audits := newSvc(t)
 	ctx := context.Background()
-	_ = svc.UpsertDays(ctx, 1, 100, 2026, []workdayapi.DayInput{
+	_ = svc.UpsertDays(ctx, 1, testOpUID, 2026, []workdayapi.DayInput{
 		{Date: "2026-10-01", Type: "holiday", Name: "国庆节"},
 	})
 
 	// dryRun：新增 1 天（05-01），不动库
-	res, err := svc.Import(ctx, 1, 100, workdayapi.ImportReq{
+	res, err := svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{
 		Version: 1, Year: 2026, DryRun: true,
 		Days: []workdayapi.DayInput{{Date: "2026-05-01", Type: "holiday", Name: "劳动节"}},
 	})
@@ -187,7 +190,7 @@ func TestImport(t *testing.T) {
 	}
 
 	// merge apply
-	res, err = svc.Import(ctx, 1, 100, workdayapi.ImportReq{
+	res, err = svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{
 		Version: 1, Year: 2026, Mode: "merge",
 		Days: []workdayapi.DayInput{{Date: "2026-05-01", Type: "holiday", Name: "劳动节"}},
 	})
@@ -209,7 +212,7 @@ func TestImport(t *testing.T) {
 	}
 
 	// replace 空列表 → 全部例外清除（含此前手工的 10-01）
-	res, err = svc.Import(ctx, 1, 100, workdayapi.ImportReq{Version: 1, Year: 2026, Mode: "replace"})
+	res, err = svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{Version: 1, Year: 2026, Mode: "replace"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,15 +234,15 @@ func TestImport(t *testing.T) {
 func TestImportValidation(t *testing.T) {
 	svc, _, _ := newSvc(t)
 	ctx := context.Background()
-	_, err := svc.Import(ctx, 1, 100, workdayapi.ImportReq{
+	_, err := svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{
 		Version: 1, Year: 2026, Days: []workdayapi.DayInput{{Date: "2027-01-01", Type: "holiday"}},
 	})
 	mustCode(t, err, errx.CodeWorkdayYearMismatch)
 
-	_, err = svc.Import(ctx, 1, 100, workdayapi.ImportReq{Version: 9, Year: 2026})
+	_, err = svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{Version: 9, Year: 2026})
 	mustCode(t, err, errx.CodeWorkdayImportInvalid)
 
-	_, err = svc.Import(ctx, 1, 100, workdayapi.ImportReq{Version: 1, Year: 2026, Mode: "overwrite"})
+	_, err = svc.Import(ctx, 1, testOpUID, workdayapi.ImportReq{Version: 1, Year: 2026, Mode: "overwrite"})
 	mustCode(t, err, errx.CodeWorkdayImportInvalid)
 }
 

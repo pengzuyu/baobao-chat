@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/baobaochat/server/internal/platform/authjwt"
 )
 
@@ -126,7 +128,7 @@ func (g *Gateway) handleCall(r *http.Request, claims *authjwt.Claims, params jso
 	if claims.IsOBO() && tool.Scope != "" && !hasScope(claims.Scope, tool.Scope) {
 		return nil, rpcErr(codeScopeDenied, "OBO 令牌缺少 scope: "+tool.Scope)
 	}
-	uid, _ := strconv.ParseInt(claims.Subject, 10, 64)
+	uid := claims.Subject // sub=用户 uid（uuid 串）直通，不再 int64 解析
 	tenant := claims.TenantID
 	if tenant <= 0 {
 		tenant = 1
@@ -211,7 +213,9 @@ func (g *Gateway) claims(r *http.Request, params json.RawMessage) (*authjwt.Clai
 	if err != nil {
 		return nil, rpcErr(codeUnauthorized, "令牌验签失败: "+err.Error())
 	}
-	if _, perr := strconv.ParseInt(c.Subject, 10, 64); perr != nil {
+	// sub 必须是用户 uid（2026-11-30 切 uuid）：改 uuid 校验，不再 int64 解析——
+	// 非法形态（空/非 uuid 串）一律拒之门外
+	if uuid.Validate(c.Subject) != nil {
 		return nil, rpcErr(codeUnauthorized, "sub 非用户 uid: "+c.Subject)
 	}
 	return c, nil
@@ -221,11 +225,11 @@ func (g *Gateway) claims(r *http.Request, params json.RawMessage) (*authjwt.Clai
 func (g *Gateway) audit(ctx context.Context, claims *authjwt.Claims, params json.RawMessage, act string, err *rpcError, bizFail bool, d time.Duration) {
 	entry := AuditEntry{
 		TenantID: claims.TenantID,
+		Subject:  claims.Subject, // sub=用户 uid（uuid 串）直通
 		OBO:      claims.IsOBO(),
 		Act:      act,
 		Duration: d.Milliseconds(),
 	}
-	entry.Subject, _ = strconv.ParseInt(claims.Subject, 10, 64)
 	var p struct {
 		Name string `json:"name"`
 	}
@@ -245,7 +249,7 @@ func (g *Gateway) audit(ctx context.Context, claims *authjwt.Claims, params json
 		g.opts.Audit(ctx, entry)
 		return
 	}
-	log.Printf("[mcpgw] tool=%s tenant=%d subject=%d obo=%v act=%s ok=%v err=%s %dms",
+	log.Printf("[mcpgw] tool=%s tenant=%d subject=%s obo=%v act=%s ok=%v err=%s %dms",
 		entry.Tool, entry.TenantID, entry.Subject, entry.OBO, entry.Act, entry.OK, entry.ErrCode, entry.Duration)
 }
 

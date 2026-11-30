@@ -75,7 +75,7 @@ func (p *Postgres) Insert(ctx context.Context, r Row) (Row, error) {
 }
 
 // GetByIdempotency 幂等命中查询
-func (p *Postgres) GetByIdempotency(ctx context.Context, userID int64, key string) (*Row, error) {
+func (p *Postgres) GetByIdempotency(ctx context.Context, userID string, key string) (*Row, error) {
 	if key == "" {
 		return nil, nil
 	}
@@ -90,7 +90,7 @@ func (p *Postgres) Get(ctx context.Context, id int64) (*Row, error) {
 }
 
 // ListByUser 我的备份（created_at 倒序，id 降序兜底稳定）
-func (p *Postgres) ListByUser(ctx context.Context, tenantID, userID int64) ([]Row, error) {
+func (p *Postgres) ListByUser(ctx context.Context, tenantID int64, userID string) ([]Row, error) {
 	rows, err := p.pool.Query(ctx,
 		`SELECT `+cols+` FROM agent_session_backup
 		WHERE tenant_id=$1 AND user_id=$2 ORDER BY created_at DESC, id DESC`, tenantID, userID)

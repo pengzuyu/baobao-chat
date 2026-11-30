@@ -1258,9 +1258,10 @@ impl AgentHost {
     }
 }
 
-/// 用户目录名（D40）：`u-{uid}`。uid 即服务端 users.id（bigint 主键、全局唯一，
-/// 实际恒为十进制数字串）；仍做白名单校验防异常值进路径——分隔符/控制字符/盘符
-/// 冒号等一律拒（调用方按未登录处理，不落盘）。空 uid=未登录
+/// 用户目录名（D40）：`u-{uid}`。uid 即服务端 users.id（2026-11-30 起为 UUIDv7
+/// 字符串，36 字符带连字符；旧版为十进制序号串，存量安装老目录属 D40 零迁移语义
+/// 不再读取）；仍做白名单校验防异常值进路径——分隔符/控制字符/盘符冒号等一律拒
+/// （调用方按未登录处理，不落盘）。空 uid=未登录
 fn user_dir_name(uid: &str) -> Result<String, String> {
     if uid.is_empty() {
         return Err(NOT_LOGGED_IN.into());
@@ -2026,8 +2027,13 @@ mod tests {
 
     #[test]
     fn user_dir_name_accepts_uid_rejects_path_chars() {
-        assert_eq!(user_dir_name("7").unwrap(), "u-7");
+        assert_eq!(user_dir_name("7").unwrap(), "u-7"); // 旧版序号串（存量目录名兼容校验口径）
         assert_eq!(user_dir_name("a-b_C9").unwrap(), "u-a-b_C9");
+        // UUIDv7（2026-11-30 用户 id 切型）：36 字符带连字符须通过
+        assert_eq!(
+            user_dir_name("0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0").unwrap(),
+            "u-0194dc6a-7f11-7cc2-9a33-4ba1d67e21a0"
+        );
         assert!(user_dir_name("").unwrap_err().contains("未登录"));
         for bad in ["../x", "a/b", "a\\b", "C:d", "a b", "名字", "\u{1}"] {
             assert!(user_dir_name(bad).is_err(), "应拒: {bad:?}");

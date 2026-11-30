@@ -30,8 +30,8 @@ func newTestGateway(t *testing.T) (*Gateway, *Hub, *messagerepo.Memory) {
 	if _, err := r.CreateConversation(ctx, messagerepo.Conversation{TenantID: 1, Type: messageapi.ConvSingle}); err != nil {
 		t.Fatal(err)
 	}
-	_ = r.AddMember(ctx, messagerepo.Member{ConvID: 1, UserID: 10001, Role: messageapi.MemberMember})
-	_ = r.AddMember(ctx, messagerepo.Member{ConvID: 1, UserID: 10002, Role: messageapi.MemberMember})
+	_ = r.AddMember(ctx, messagerepo.Member{ConvID: 1, UserID: "10001", Role: messageapi.MemberMember})
+	_ = r.AddMember(ctx, messagerepo.Member{ConvID: 1, UserID: "10002", Role: messageapi.MemberMember})
 	return g, hub, r
 }
 
@@ -47,7 +47,7 @@ func mustDecode(t *testing.T, raw string) *Envelope {
 func TestRoutePingPong(t *testing.T) {
 	g, _, _ := newTestGateway(t)
 	req := mustDecode(t, `{"v":1,"id":"c-1","type":"ping"}`)
-	reply := g.handleEnvelope(context.Background(), 10001, req)
+	reply := g.handleEnvelope(context.Background(), "10001", req)
 	if reply == nil || reply.Type != "pong" || reply.Ack != "c-1" {
 		t.Fatalf("pong 不符: %+v", reply)
 	}
@@ -57,15 +57,15 @@ func TestRouteMsgSendFanout(t *testing.T) {
 	g, hub, _ := newTestGateway(t)
 	ctx := context.Background()
 	// conv1: alice(10001)/bob(10002)；bob 两端在线
-	bobDev1 := NewClient(10002, "d1")
-	bobDev2 := NewClient(10002, "d2")
-	alice := NewClient(10001, "d3")
+	bobDev1 := NewClient("10002", "d1")
+	bobDev2 := NewClient("10002", "d2")
+	alice := NewClient("10001", "d3")
 	hub.Register(bobDev1)
 	hub.Register(bobDev2)
 	hub.Register(alice)
 
 	req := mustDecode(t, `{"v":1,"id":"c-10","type":"msg.send","payload":{"conv_id":1,"client_msg_id":"x-1","type":"text","body":{"text":"hi"}}}`)
-	reply := g.handleEnvelope(ctx, 10001, req)
+	reply := g.handleEnvelope(ctx, "10001", req)
 	if reply == nil || reply.Ack != "c-10" || reply.Type != "msg.send.ack" || reply.Code != 0 {
 		t.Fatalf("ack 不符: %+v", reply)
 	}
@@ -114,10 +114,10 @@ func TestRouteErrors(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			req := mustDecode(t, c.raw)
-			var uid int64 = 99999
+			var uid string = "99999"
 			if c.name == "非法游标" {
 				// conv1 无成员 99999 → 先补充成员使 read 校验走到游标判断
-				uid = 10001
+				uid = "10001"
 			}
 			reply := g.handleEnvelope(ctx, uid, req)
 			if reply == nil || reply.Code != c.wantCode {
@@ -140,12 +140,12 @@ func TestRouteMsgRead(t *testing.T) {
 	// alice 发 3 条
 	for i := 1; i <= 3; i++ {
 		req := mustDecode(t, `{"v":1,"id":"c-s`+string(rune('0'+i))+`","type":"msg.send","payload":{"conv_id":1,"client_msg_id":"r`+string(rune('0'+i))+`","type":"text","body":{"text":"x"}}}`)
-		if reply := g.handleEnvelope(ctx, 10001, req); reply == nil || reply.Code != 0 {
+		if reply := g.handleEnvelope(ctx, "10001", req); reply == nil || reply.Code != 0 {
 			t.Fatalf("发送失败: %+v", reply)
 		}
 	}
 	// bob 上报已读到 2
-	reply := g.handleEnvelope(ctx, 10002, mustDecode(t, `{"v":1,"id":"c-r1","type":"msg.read","payload":{"conv_id":1,"read_seq":2}}`))
+	reply := g.handleEnvelope(ctx, "10002", mustDecode(t, `{"v":1,"id":"c-r1","type":"msg.read","payload":{"conv_id":1,"read_seq":2}}`))
 	if reply == nil || reply.Code != 0 {
 		t.Fatalf("msg.read ack 失败: %+v", reply)
 	}
@@ -154,7 +154,7 @@ func TestRouteMsgRead(t *testing.T) {
 		t.Fatalf("read 结果不符: %s", reply.Payload)
 	}
 	// 回退 → 生效值仍 2
-	reply2 := g.handleEnvelope(ctx, 10002, mustDecode(t, `{"v":1,"id":"c-r2","type":"msg.read","payload":{"conv_id":1,"read_seq":1}}`))
+	reply2 := g.handleEnvelope(ctx, "10002", mustDecode(t, `{"v":1,"id":"c-r2","type":"msg.read","payload":{"conv_id":1,"read_seq":1}}`))
 	var res2 messageapi.ReadResult
 	_ = json.Unmarshal(reply2.Payload, &res2)
 	if res2.ReadSeq != 2 {
@@ -167,13 +167,13 @@ func TestRouteMsgRead(t *testing.T) {
 func TestRouteConvLifecycle(t *testing.T) {
 	g, hub, _ := newTestGateway(t)
 	ctx := context.Background()
-	alice := NewClient(10001, "a")
-	bob := NewClient(10002, "b")
+	alice := NewClient("10001", "a")
+	bob := NewClient("10002", "b")
 	hub.Register(alice)
 	hub.Register(bob)
 
 	// 建群（拉 bob）：ack 载荷 {conv}
-	reply := g.handleEnvelope(ctx, 10001, mustDecode(t,
+	reply := g.handleEnvelope(ctx, "10001", mustDecode(t,
 		`{"v":1,"id":"c-g1","type":"conv.create","payload":{"type":2,"name":"网关群","member_ids":["10002"]}}`))
 	if reply == nil || reply.Code != 0 {
 		t.Fatalf("conv.create ack 失败: %+v", reply)
@@ -229,7 +229,7 @@ func TestRouteConvLifecycle(t *testing.T) {
 
 	// alice 设公告 → 双端 conv.updated(kind=announcement)
 	setting := `{"v":1,"id":"c-s1","type":"conv.setting","payload":{"conv_id":` + created.ID + `,"announcement":"全员注意"}}`
-	if r := g.handleEnvelope(ctx, 10001, mustDecode(t, setting)); r == nil || r.Code != 0 {
+	if r := g.handleEnvelope(ctx, "10001", mustDecode(t, setting)); r == nil || r.Code != 0 {
 		t.Fatalf("conv.setting ack 失败: %+v", r)
 	}
 	found := false
@@ -245,7 +245,7 @@ func TestRouteConvLifecycle(t *testing.T) {
 
 	// bob 退群 → ack {}；alice 收 conv.updated(kind=member) 且 members_delta 含 status=2
 	quit := `{"v":1,"id":"c-q1","type":"conv.quit","payload":{"conv_id":` + created.ID + `}}`
-	r := g.handleEnvelope(ctx, 10002, mustDecode(t, quit))
+	r := g.handleEnvelope(ctx, "10002", mustDecode(t, quit))
 	if r == nil || r.Code != 0 || string(r.Payload) != "{}" {
 		t.Fatalf("conv.quit ack 应为 {}: %+v %s", r, r.Payload)
 	}
@@ -263,7 +263,7 @@ func TestRouteConvLifecycle(t *testing.T) {
 	}
 
 	// 群主退群 → 3016
-	r2 := g.handleEnvelope(ctx, 10001, mustDecode(t,
+	r2 := g.handleEnvelope(ctx, "10001", mustDecode(t,
 		`{"v":1,"id":"c-q2","type":"conv.quit","payload":{"conv_id":`+created.ID+`}}`))
 	if r2 == nil || r2.Code != int(errx.CodeIMOwnerCannotQuit) {
 		t.Fatalf("群主退群应 3016: %+v", r2)

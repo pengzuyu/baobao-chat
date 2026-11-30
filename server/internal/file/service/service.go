@@ -30,11 +30,11 @@ import (
 
 // Options 策略参数（Now 时钟注入供测试）
 type Options struct {
-	DataDir        string                                            // 本地磁盘根目录（BBC_DATA_DIR）
-	MaxUploadBytes int64                                             // 单文件上限（默认 20MB，4009）
-	TicketTTL      time.Duration                                     // 下载票据有效期（默认 120s，4014）
-	Now            func() time.Time                                  // 时钟注入（票据过期可测）
-	IsConvMember   func(ctx context.Context, uid, convID int64) bool // 会话成员判定（main 注入 msgRepo.MemberOf；nil 时仅 owner 可取票据）
+	DataDir        string                                                   // 本地磁盘根目录（BBC_DATA_DIR）
+	MaxUploadBytes int64                                                    // 单文件上限（默认 20MB，4009）
+	TicketTTL      time.Duration                                            // 下载票据有效期（默认 120s，4014）
+	Now            func() time.Time                                         // 时钟注入（票据过期可测）
+	IsConvMember   func(ctx context.Context, uid string, convID int64) bool // 会话成员判定（main 注入 msgRepo.MemberOf；nil 时仅 owner 可取票据）
 }
 
 func (o *Options) fillDefaults() {
@@ -66,7 +66,7 @@ type Service struct {
 // ticketEntry 票据条目（绑定用户与文件，07 §4.3 ①）
 type ticketEntry struct {
 	fileID  int64
-	userID  int64
+	userID  string
 	variant string // origin/240/720（D25 缩略变体；origin=原图）
 	expires time.Time
 }
@@ -89,7 +89,7 @@ func New(opts Options, r filerepo.Repo, transfers filerepo.TransferRepo, store f
 var _ fileapi.FileService = (*Service)(nil)
 
 // Upload 上传落盘 + 元数据入库（去重命中复用原行返回原 id）
-func (s *Service) Upload(ctx context.Context, tenantID, ownerID int64, name, contentType string, convID int64, r io.Reader) (*fileapi.UploadResult, error) {
+func (s *Service) Upload(ctx context.Context, tenantID int64, ownerID string, name, contentType string, convID int64, r io.Reader) (*fileapi.UploadResult, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 255 {
 		return nil, errx.New(errx.CodeBadRequest, "文件名非法（非空 ≤255）")
@@ -159,7 +159,7 @@ func (s *Service) Upload(ctx context.Context, tenantID, ownerID int64, name, con
 }
 
 // IssueTicket 取下载票据（owner 或 conv 成员；一次性短时效）
-func (s *Service) IssueTicket(ctx context.Context, tenantID, userID int64, fileID int64) (*fileapi.TicketResult, error) {
+func (s *Service) IssueTicket(ctx context.Context, tenantID int64, userID string, fileID int64) (*fileapi.TicketResult, error) {
 	f, err := s.getLive(ctx, fileID)
 	if err != nil {
 		return nil, err
@@ -175,7 +175,7 @@ func (s *Service) IssueTicket(ctx context.Context, tenantID, userID int64, fileI
 }
 
 // issueTicketFor 票据签发·token 形态（IssueTicket/IssueClientTicket-Local 共用；绑定用户一次性）
-func (s *Service) issueTicketFor(f *filerepo.File, userID int64, variant string) (*fileapi.TicketResult, error) {
+func (s *Service) issueTicketFor(f *filerepo.File, userID string, variant string) (*fileapi.TicketResult, error) {
 	// 一次性票据：32 字节随机 hex；过期条目顺带清理（无定时器，惰性回收）
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
@@ -238,7 +238,7 @@ func (s *Service) Download(ctx context.Context, token string) (*fileapi.Download
 }
 
 // ListMine 我的文件（软删排除，created_at 倒序）
-func (s *Service) ListMine(ctx context.Context, tenantID, userID int64) ([]fileapi.FileDTO, error) {
+func (s *Service) ListMine(ctx context.Context, tenantID int64, userID string) ([]fileapi.FileDTO, error) {
 	files, err := s.repo.ListByUser(ctx, tenantID, userID)
 	if err != nil {
 		return nil, errx.From(err)
@@ -251,7 +251,7 @@ func (s *Service) ListMine(ctx context.Context, tenantID, userID int64) ([]filea
 }
 
 // ListByConv 会话文件聚合（群文件页签；非成员拒 2003）
-func (s *Service) ListByConv(ctx context.Context, tenantID, userID, convID int64) ([]fileapi.FileDTO, error) {
+func (s *Service) ListByConv(ctx context.Context, tenantID int64, userID string, convID int64) ([]fileapi.FileDTO, error) {
 	if s.opts.IsConvMember == nil || !s.opts.IsConvMember(ctx, userID, convID) {
 		return nil, errx.New(errx.CodePermACLDenied, "非会话成员")
 	}
@@ -267,7 +267,7 @@ func (s *Service) ListByConv(ctx context.Context, tenantID, userID, convID int64
 }
 
 // SoftDelete owner 软删（4013 语义：此后取票据/下载均拒）
-func (s *Service) SoftDelete(ctx context.Context, tenantID, userID int64, fileID int64) error {
+func (s *Service) SoftDelete(ctx context.Context, tenantID int64, userID string, fileID int64) error {
 	f, err := s.repo.Get(ctx, fileID)
 	if err != nil {
 		return errx.New(errx.CodeFileNotFound, "文件不存在")
@@ -285,7 +285,7 @@ func (s *Service) SoftDelete(ctx context.Context, tenantID, userID int64, fileID
 }
 
 // CheckSendable msg.send type=file/image 校验（message 域注入调用）
-func (s *Service) CheckSendable(ctx context.Context, senderID int64, fileID int64) error {
+func (s *Service) CheckSendable(ctx context.Context, senderID string, fileID int64) error {
 	f, err := s.getLive(ctx, fileID)
 	if err != nil {
 		return err
@@ -320,7 +320,7 @@ func (s *Service) getLive(ctx context.Context, fileID int64) (*filerepo.File, er
 }
 
 // canAccess 资源级判定（03 篇三层模型：owner 或 来源会话成员）
-func (s *Service) canAccess(ctx context.Context, f *filerepo.File, userID int64) bool {
+func (s *Service) canAccess(ctx context.Context, f *filerepo.File, userID string) bool {
 	if f.OwnerID == userID {
 		return true
 	}

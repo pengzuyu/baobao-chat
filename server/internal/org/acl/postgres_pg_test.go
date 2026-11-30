@@ -38,8 +38,8 @@ func TestPGACLSmoke(t *testing.T) {
 
 	r := NewPostgres(pool)
 	svc := New(r, ResolveOptions{
-		RoleIDsOf: func(_, uid int64) []int64 {
-			if uid == 61003 {
+		RoleIDsOf: func(_ int64, uid string) []int64 {
+			if uid == "61003" {
 				return []int64{617}
 			}
 			return nil
@@ -49,13 +49,13 @@ func TestPGACLSmoke(t *testing.T) {
 	// 授权三条：user owner / role editor / tenant viewer
 	if _, err := svc.Grant(ctx, Entry{
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resID,
-		GrantType: GrantUser, GrantTarget: 61001, Perm: PermOwner,
+		GrantType: GrantUser, GrantTarget: "61001", Perm: PermOwner,
 	}); err != nil {
 		t.Fatalf("user 授权: %v", err)
 	}
 	if _, err := svc.Grant(ctx, Entry{
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resID,
-		GrantType: GrantRole, GrantTarget: 617, Perm: PermEditor,
+		GrantType: GrantRole, GrantTarget: "617", Perm: PermEditor,
 	}); err != nil {
 		t.Fatalf("role 授权: %v", err)
 	}
@@ -68,19 +68,19 @@ func TestPGACLSmoke(t *testing.T) {
 	// 幂等覆盖
 	if _, err := svc.Grant(ctx, Entry{
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resID,
-		GrantType: GrantUser, GrantTarget: 61001, Perm: PermCommenter,
+		GrantType: GrantUser, GrantTarget: "61001", Perm: PermCommenter,
 	}); err != nil {
 		t.Fatalf("覆盖授权: %v", err)
 	}
 
 	// 判定：owner 降档后 commenter / role editor / 公开 viewer
-	if p := svc.Resolve(ctx, 1, "kb.space", resID, 61001); p != PermCommenter {
+	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61001"); p != PermCommenter {
 		t.Fatalf("覆盖后应 commenter：%d", p)
 	}
-	if p := svc.Resolve(ctx, 1, "kb.space", resID, 61003); p != PermEditor {
+	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61003"); p != PermEditor {
 		t.Fatalf("role 授权应 editor：%d", p)
 	}
-	if p := svc.Resolve(ctx, 1, "kb.space", resID, 61999); p != PermViewer {
+	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61999"); p != PermViewer {
 		t.Fatalf("公开应 viewer：%d", p)
 	}
 
@@ -88,11 +88,11 @@ func TestPGACLSmoke(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 	if _, err := svc.Grant(ctx, Entry{
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resID,
-		GrantType: GrantUser, GrantTarget: 61005, Perm: PermEditor, ExpiresAt: future,
+		GrantType: GrantUser, GrantTarget: "61005", Perm: PermEditor, ExpiresAt: future,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if p := svc.Resolve(ctx, 1, "kb.space", resID, 61005); p != PermEditor {
+	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61005"); p != PermEditor {
 		t.Fatalf("未过期应 editor：%d", p)
 	}
 	// 直接置过期再判：61005 过期后回落 tenant 公开 viewer（取最大语义）
@@ -101,7 +101,7 @@ func TestPGACLSmoke(t *testing.T) {
 		 WHERE grant_type=1 AND grant_target=$1 AND resource_id=$2`, 61005, resID); err != nil {
 		t.Fatal(err)
 	}
-	if p := svc.Resolve(ctx, 1, "kb.space", resID, 61005); p != PermViewer {
+	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61005"); p != PermViewer {
 		t.Fatalf("过期应回落公开 viewer：%d", p)
 	}
 	// 无公开资源上过期=none（干净路径）
@@ -111,19 +111,19 @@ func TestPGACLSmoke(t *testing.T) {
 	})
 	if _, err := svc.Grant(ctx, Entry{
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resOnly,
-		GrantType: GrantUser, GrantTarget: 61006, Perm: PermEditor,
+		GrantType: GrantUser, GrantTarget: "61006", Perm: PermEditor,
 		ExpiresAt: time.Now().Add(-time.Minute),
 	}); err == nil {
 		t.Fatal("过去时间应被 Grant 拒绝（护栏）")
 	}
 	if _, err := r.Grant(ctx, Entry{ // 直写仓储绕护栏构造过期行
 		TenantID: 1, ResourceType: "kb.space", ResourceID: resOnly,
-		GrantType: GrantUser, GrantTarget: 61006, Perm: PermEditor,
+		GrantType: GrantUser, GrantTarget: "61006", Perm: PermEditor,
 		ExpiresAt: time.Now().Add(-time.Minute),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if p := svc.Resolve(ctx, 1, "kb.space", resOnly, 61006); p != PermNone {
+	if p := svc.Resolve(ctx, 1, "kb.space", resOnly, "61006"); p != PermNone {
 		t.Fatalf("无公开资源过期应 none：%d", p)
 	}
 

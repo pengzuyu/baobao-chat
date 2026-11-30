@@ -75,8 +75,8 @@ func TestPGSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateUser2: %v", err)
 	}
-	if u1.ID == 0 || u2.ID == u1.ID {
-		t.Fatalf("用户 ID 分配异常: %d %d", u1.ID, u2.ID)
+	if u1.ID == "" || u2.ID == u1.ID { // uid=UUIDv7 空串即未分配
+		t.Fatalf("用户 ID 分配异常: %q %q", u1.ID, u2.ID)
 	}
 	if got, err := orgR.GetUser(ctx, u1.ID); err != nil || got.DisplayName != "SmokeA" {
 		t.Fatalf("GetUser: %v %+v", err, got)
@@ -84,7 +84,7 @@ func TestPGSmoke(t *testing.T) {
 	if got, err := orgR.GetUserByLogin(ctx, 1, "pgsmoke-a-"+sfx+"@bbc.io"); err != nil || got.ID != u1.ID { // 邮箱登录名
 		t.Fatalf("GetUserByLogin(email): %v %+v", err, got)
 	}
-	if _, err := orgR.GetUser(ctx, -1); err != orgapi.ErrUserNotFound {
+	if _, err := orgR.GetUser(ctx, "11111111-1111-7111-8111-111111111111"); err != orgapi.ErrUserNotFound {
 		t.Fatalf("GetUser(不存在) 应返回 ErrUserNotFound，得到 %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestPGSmoke(t *testing.T) {
 	if conv.Status != messageapi.ConvActive {
 		t.Fatalf("新会话状态应为 active，得到 %d", conv.Status)
 	}
-	for _, uid := range []int64{u1.ID, u2.ID} {
+	for _, uid := range []string{u1.ID, u2.ID} {
 		if err := mr.AddMember(ctx, Member{ConvID: conv.ID, UserID: uid}); err != nil {
 			t.Fatalf("AddMember: %v", err)
 		}

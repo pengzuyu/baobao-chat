@@ -50,13 +50,14 @@ type Mention struct {
 	Range [2]int `json:"range,omitempty"` // 文本区间 [start,end)
 }
 
-// Message 消息（REST DTO；`,string` 标签把 int64 序列化为字符串）
+// Message 消息（REST DTO；消息自表 id/conv_id/seq 仍 int64，`,string` 标签序列化为字符串；
+// sender_id 已切 UUIDv7 字符串直出，2026-11-30 用户 id 改型）
 type Message struct {
 	ID          int64           `json:"msgId,string"`
 	ConvID      int64           `json:"convId,string"`
 	Seq         int64           `json:"seq"`         // 会话内单调，全序依据
 	ClientMsgID string          `json:"clientMsgId"` // 幂等键（14 篇 §5.3）
-	SenderID    int64           `json:"senderId,string"`
+	SenderID    string          `json:"senderId"`
 	SenderName  string          `json:"senderName"` // 冗余发送人名称（main 注入 NameOf 解析）
 	Type        string          `json:"type"`       // text/image/file/... (04 篇 §1.2)
 	Body        json.RawMessage `json:"body,omitempty"`
@@ -153,7 +154,7 @@ type MsgNewPayload struct {
 func (m Message) ToMsgNew() MsgNewPayload {
 	return MsgNewPayload{
 		MsgID: strconv.FormatInt(m.ID, 10), ConvID: strconv.FormatInt(m.ConvID, 10),
-		Seq: m.Seq, ClientMsgID: m.ClientMsgID, SenderID: strconv.FormatInt(m.SenderID, 10),
+		Seq: m.Seq, ClientMsgID: m.ClientMsgID, SenderID: m.SenderID,
 		SenderName: m.SenderName, Type: m.Type, Body: m.Body, Mentions: m.Mentions,
 		ReplyToSeq: m.ReplyToSeq, Ext: m.Ext, Status: m.Status, TS: m.TS,
 	}
@@ -161,16 +162,16 @@ func (m Message) ToMsgNew() MsgNewPayload {
 
 // MsgCreatedEvent topic=msg.created 事件负载（gateway 订阅后扇出 msg.new）
 type MsgCreatedEvent struct {
-	Message   Message `json:"message"`
-	MemberIDs []int64 `json:"member_ids"`
+	Message   Message  `json:"message"`
+	MemberIDs []string `json:"member_ids"`
 }
 
 // MsgReadEvent topic=msg.read.updated 事件负载（gateway 推 msg.receipt 给 OtherMemberIDs）
 type MsgReadEvent struct {
-	ConvID         int64   `json:"conv_id"`
-	UserID         int64   `json:"user_id"`
-	ReadSeq        int64   `json:"read_seq"`
-	OtherMemberIDs []int64 `json:"other_member_ids"` // 除阅读者外的成员（接收回执方）
+	ConvID         int64    `json:"conv_id"`
+	UserID         string   `json:"user_id"`
+	ReadSeq        int64    `json:"read_seq"`
+	OtherMemberIDs []string `json:"other_member_ids"` // 除阅读者外的成员（接收回执方）
 }
 
 // MsgReceiptPayload msg.receipt 推送载荷（snake，对齐客户端 D03 §5.3）
@@ -206,94 +207,95 @@ type ConversationDTO struct {
 	My            UserConvStateDTO `json:"my"`
 }
 
-// MessageService 消息服务接口（gateway 依赖本接口，D02 §4）
+// MessageService 消息服务接口（gateway 依赖本接口，D02 §4）。
+// 用户 id 一律 string（UUIDv7，2026-11-30 改型）；conv_id/消息 id/seq 仍 int64。
 type MessageService interface {
 	// Send 发送：校验→分配 seq→落库→发布 msg.created（04 篇 §4.1 时序）
-	Send(ctx context.Context, senderID int64, p SendPayload) (*SendResult, error)
+	Send(ctx context.Context, senderID string, p SendPayload) (*SendResult, error)
 	// MarkRead 已读上报：read_seq 只进不退（04 篇 §4.2）
-	MarkRead(ctx context.Context, userID int64, p ReadPayload) (*ReadResult, error)
+	MarkRead(ctx context.Context, userID string, p ReadPayload) (*ReadResult, error)
 	// Edit 编辑本人 text 消息（≤5min 窗口，D03 INT-IM-02/API-IM-08）→ msg.updated
-	Edit(ctx context.Context, userID int64, msgID int64, text string) (*EditResult, error)
+	Edit(ctx context.Context, userID string, msgID int64, text string) (*EditResult, error)
 	// Recall 撤回（本人 ≤24h，D03 INT-IM-03/API-IM-07）→ msg.recall 全端
-	Recall(ctx context.Context, userID int64, msgID int64, reason string) (*RecallResult, error)
+	Recall(ctx context.Context, userID string, msgID int64, reason string) (*RecallResult, error)
 	// ReactionSet 表情回应增删（幂等，D03 INT-IM-23）→ msg.reaction.new 全量快照
-	ReactionSet(ctx context.Context, userID int64, p ReactionSetPayload) (*ReactionResult, error)
+	ReactionSet(ctx context.Context, userID string, p ReactionSetPayload) (*ReactionResult, error)
 	// Typing 正在输入（瞬时：不落库不重试，D03 INT-IM-11）→ 推其他成员
-	Typing(ctx context.Context, userID int64, p TypingPayload) error
+	Typing(ctx context.Context, userID string, p TypingPayload) error
 	// UpdateConvState 置顶/免打扰/草稿（API-IM-13）→ conv.updated(kind=state) 推本人多端
-	UpdateConvState(ctx context.Context, userID int64, convID int64, p ConvStatePatch) (*ConvStateResult, error)
+	UpdateConvState(ctx context.Context, userID string, convID int64, p ConvStatePatch) (*ConvStateResult, error)
 	// Forward 转发（逐条/合并 ≤30，D03 API-IM-09）
-	Forward(ctx context.Context, userID int64, p ForwardPayload) (*ForwardResult, error)
+	Forward(ctx context.Context, userID string, p ForwardPayload) (*ForwardResult, error)
 	// ListMessages 历史翻页/补洞（after<seq<before 升序，14 篇 §4.2）
 	ListMessages(ctx context.Context, convID, after, before int64, limit int) ([]Message, error)
 	// ListMessagesLatest 最新 N 条（order=-seq 首屏拉取，D03 API-IM-04）
 	ListMessagesLatest(ctx context.Context, convID int64, limit int) ([]Message, error)
 	// ListUserConversations 会话列表（API-IM-02：按成员身份聚合 + 我的态）
-	ListUserConversations(ctx context.Context, userID int64) ([]ConversationDTO, error)
+	ListUserConversations(ctx context.Context, userID string) ([]ConversationDTO, error)
 	// Sync 增量同步（API-IM-01：cursors convId→seq，登录/重连补投）
-	Sync(ctx context.Context, userID int64, cursors map[string]int64, limit int) (*SyncResult, error)
+	Sync(ctx context.Context, userID string, cursors map[string]int64, limit int) (*SyncResult, error)
 
 	// ── 群管理（D03 §3.5/§3.6/§4.1 INT-IM-15~19；§5.2 conv.* 事件全集）──
 
 	// CreateConversation 建会话（单聊去重复用/建群校验/广播群 publisher）→ 系统消息+conv.updated(meta)
-	CreateConversation(ctx context.Context, userID int64, p ConvCreatePayload) (*ConvDetailDTO, error)
+	CreateConversation(ctx context.Context, userID string, p ConvCreatePayload) (*ConvDetailDTO, error)
 	// QuitConversation 退群（owner 3016 拒绝）→ member.quit 系统消息 + conv.updated(member)
-	QuitConversation(ctx context.Context, userID, convID int64) error
+	QuitConversation(ctx context.Context, userID string, convID int64) error
 	// AddMembers 邀请入群（invite_policy/上限 3010/已在会话 3012）→ member.joined
-	AddMembers(ctx context.Context, userID int64, p MemberAddPayload) error
+	AddMembers(ctx context.Context, userID string, p MemberAddPayload) error
 	// RemoveMember 移出（矩阵校验：admin 仅 member 级）→ member.removed
-	RemoveMember(ctx context.Context, userID int64, p MemberRemovePayload) error
+	RemoveMember(ctx context.Context, userID string, p MemberRemovePayload) error
 	// SetMemberRole 角色（转让 owner/设管 admin/取消 member，仅 owner 可操作）→ member.role.changed/owner.transferred
-	SetMemberRole(ctx context.Context, userID int64, p MemberRolePayload) error
+	SetMemberRole(ctx context.Context, userID string, p MemberRolePayload) error
 	// UpdateConvSetting 群设置 patch（name/announcement/mute_all/mute_member/策略）→ 对应系统消息+conv.updated
-	UpdateConvSetting(ctx context.Context, userID int64, p ConvSettingPayload) error
+	UpdateConvSetting(ctx context.Context, userID string, p ConvSettingPayload) error
 	// DissolveConversation 解散（仅 owner）→ conv.dissolved + conv.updated(status)
-	DissolveConversation(ctx context.Context, userID, convID int64) error
+	DissolveConversation(ctx context.Context, userID string, convID int64) error
 	// ApplyJoin 入群申请（7 天过期；同群同人待审唯一幂等）→ apply.submitted 审批卡
-	ApplyJoin(ctx context.Context, userID int64, p ApplyPayload) (*ApplyResult, error)
+	ApplyJoin(ctx context.Context, userID string, p ApplyPayload) (*ApplyResult, error)
 	// HandleApply 审批（approve 入群/reject；仅 owner/admin）→ member.joined(通过申请)
-	HandleApply(ctx context.Context, userID int64, p ApplyHandlePayload) error
+	HandleApply(ctx context.Context, userID string, p ApplyHandlePayload) error
 	// GetConvDetail 会话详情（API-IM-03：conversation+group_setting+my+成员概要）
-	GetConvDetail(ctx context.Context, userID int64, convID int64) (*ConvDetailDTO, error)
+	GetConvDetail(ctx context.Context, userID string, convID int64) (*ConvDetailDTO, error)
 	// ListMembers 成员列表（API-IM-05 简版：在群成员含 role/mute_until）
-	ListMembers(ctx context.Context, userID int64, convID int64) ([]MemberDTO, error)
+	ListMembers(ctx context.Context, userID string, convID int64) ([]MemberDTO, error)
 	// ListReceiptPanel 已读回执面板（API-IM-06：seq 的已读/未读成员分组；
 	// read_seq≥seq 判已读；租户 im.read_receipt 策略联动阶段二接——当前成员即可查）
-	ListReceiptPanel(ctx context.Context, userID int64, convID int64, seq int64) (*ReceiptPanelDTO, error)
+	ListReceiptPanel(ctx context.Context, userID string, convID int64, seq int64) (*ReceiptPanelDTO, error)
 
 	// ── 搜索与收藏（D03 §3.7 PIM-07 / §3.8 PIM-08）──
 
 	// Favorite 收藏（API-IM-10：幂等 UK(user_id,msg_id)；上限 1000→3022；撤回消息可收藏）
-	Favorite(ctx context.Context, userID int64, msgID int64) (*FavoriteResult, error)
+	Favorite(ctx context.Context, userID string, msgID int64) (*FavoriteResult, error)
 	// Unfavorite 取消收藏（幂等：不存在 no-op）
-	Unfavorite(ctx context.Context, userID int64, msgID int64) error
+	Unfavorite(ctx context.Context, userID string, msgID int64) error
 	// ListFavorites 收藏列表（API-IM-11：created_at 倒序 + type 过滤 + cursor 翻页）
-	ListFavorites(ctx context.Context, userID int64, msgType string, cursor int64, limit int) (*FavoriteListResult, error)
+	ListFavorites(ctx context.Context, userID string, msgType string, cursor int64, limit int) (*FavoriteListResult, error)
 	// SearchMessages 服务端态搜索（API-IM-12：keyword+过滤器 AND；仅本人可见会话）
-	SearchMessages(ctx context.Context, userID int64, p SearchParams) (*SearchResult, error)
+	SearchMessages(ctx context.Context, userID string, p SearchParams) (*SearchResult, error)
 
 	// ── 通知中心（D03 §3.9 PIM-09；API-IM-14 列表/已读/未读数）──
 
 	// ListNotifications 通知列表（分组 kind 过滤 + unread_only + cursor 翻页；仅本人）
-	ListNotifications(ctx context.Context, userID int64, kind string, unreadOnly bool, cursor int64, limit int) (*NotificationListResult, error)
+	ListNotifications(ctx context.Context, userID string, kind string, unreadOnly bool, cursor int64, limit int) (*NotificationListResult, error)
 	// MarkNotificationsRead 已读（ids 单条/多条；all 全部；仅本人行，幂等）
-	MarkNotificationsRead(ctx context.Context, userID int64, p NotificationReadPayload) error
+	MarkNotificationsRead(ctx context.Context, userID string, p NotificationReadPayload) error
 	// UnreadNotificationCount 未读计数（红点数据源；端内 99+ 封顶）
-	UnreadNotificationCount(ctx context.Context, userID int64) (*UnreadCountResult, error)
+	UnreadNotificationCount(ctx context.Context, userID string) (*UnreadCountResult, error)
 	// ── 通知偏好（0030/D12）──
-	GetNotifyPref(ctx context.Context, tenantID, userID int64) (*NotifyPrefDTO, error)
-	SetNotifyPref(ctx context.Context, tenantID, userID int64, p NotifyPrefDTO) (*NotifyPrefDTO, error)
+	GetNotifyPref(ctx context.Context, tenantID int64, userID string) (*NotifyPrefDTO, error)
+	SetNotifyPref(ctx context.Context, tenantID int64, userID string, p NotifyPrefDTO) (*NotifyPrefDTO, error)
 	// ReportAgentTask Agent 任务终态上报（宿主→notify 域，OQ-C32 事件源④）：
 	// 幂等（run_id+status）→ 通知中心落卡（kind=agent_done）+ 发布 agent.task.completed
-	ReportAgentTask(ctx context.Context, userID int64, p AgentTaskReportPayload) error
+	ReportAgentTask(ctx context.Context, userID string, p AgentTaskReportPayload) error
 
 	// ── 内嵌 Agent 卡（D18 §4.2：发起者 PATCH 卡片 body，msg.updated 扇出） ──
 	// UpdateAgentCard 阶段更新（仅发起者本人 + type=agent_card 可写；body 不透明透传）
-	UpdateAgentCard(ctx context.Context, userID, msgID int64, body json.RawMessage) error
+	UpdateAgentCard(ctx context.Context, userID string, msgID int64, body json.RawMessage) error
 
 	// BroadcastNotice 平台公告广播（PAD-15；admin 域经 main 闭包调用——
 	// kind=announcement 系统公告分组，通知中心全员可见；返回成功落行数）
-	BroadcastNotice(ctx context.Context, tenantID int64, title, digest string, userIDs []int64) int
+	BroadcastNotice(ctx context.Context, tenantID int64, title, digest string, userIDs []string) int
 }
 
 // ── 收藏（D03 §3.8 PIM-08；API-IM-10/11）──
@@ -333,7 +335,7 @@ type FavoriteListResult struct {
 // SearchParams GET /messages/search 入参（过滤器 AND 组合；零值=不限）
 type SearchParams struct {
 	Keyword string // 必填：非空白、≤64 字（9001）
-	FromUID int64
+	FromUID string // 发送人 uid（uuid 字符串；空=不限）
 	ConvID  int64
 	Type    string
 	FromTS  int64 // ms 含边界
@@ -468,9 +470,9 @@ type ForwardResult struct {
 
 // MsgRecalledEvent topic=msg.recalled（推 msg.recall 给全成员）
 type MsgRecalledEvent struct {
-	Message    Message `json:"message"`
-	OperatorID int64   `json:"operator_id"`
-	MemberIDs  []int64 `json:"member_ids"`
+	Message    Message  `json:"message"`
+	OperatorID string   `json:"operator_id"`
+	MemberIDs  []string `json:"member_ids"`
 }
 
 // MsgRecallPayload msg.recall 推送（D03 §5.3）
@@ -484,8 +486,8 @@ type MsgRecallPayload struct {
 
 // MsgEditedEvent topic=msg.edited（推 msg.updated 给全成员原地更新）
 type MsgEditedEvent struct {
-	Message   Message `json:"message"`
-	MemberIDs []int64 `json:"member_ids"`
+	Message   Message  `json:"message"`
+	MemberIDs []string `json:"member_ids"`
 }
 
 // MsgUpdatedPayload msg.updated 推送（D03 §5.3）
@@ -504,7 +506,7 @@ type MsgReactionEvent struct {
 	ConvID    int64               `json:"conv_id"`
 	Seq       int64               `json:"seq"`
 	Reactions map[string][]string `json:"reactions"`
-	MemberIDs []int64             `json:"member_ids"`
+	MemberIDs []string            `json:"member_ids"`
 }
 
 // MsgReactionNewPayload msg.reaction.new 推送（D03 §5.3）
@@ -517,9 +519,9 @@ type MsgReactionNewPayload struct {
 
 // TypingEvent topic=msg.typing（gateway 转推给 OtherMemberIDs）
 type TypingEvent struct {
-	ConvID         int64   `json:"conv_id"`
-	UserID         int64   `json:"user_id"`
-	OtherMemberIDs []int64 `json:"other_member_ids"`
+	ConvID         int64    `json:"conv_id"`
+	UserID         string   `json:"user_id"`
+	OtherMemberIDs []string `json:"other_member_ids"`
 }
 
 // TypingPushPayload msg.typing 推送（瞬时；客户端 TTL 5s 自过期）
@@ -531,7 +533,7 @@ type TypingPushPayload struct {
 // ConvStateEvent topic=conv.updated(kind=state)：仅推本人多端（D03 §10-1）
 type ConvStateEvent struct {
 	ConvID  int64           `json:"conv_id"`
-	UserID  int64           `json:"user_id"`
+	UserID  string          `json:"user_id"`
 	State   ConvStatePatch  `json:"state"`
 	Applied ConvStateResult `json:"applied"`
 }
@@ -690,12 +692,13 @@ type ApplyResult struct {
 }
 
 // MemberDelta conv.updated(kind=member/setting) 成员增量（S2 状态机快照；
-// mute_until 恒输出：0=未禁言/解除——单人禁言走 kind=setting 携带，端内按 uid==self 判输入框态）
+// uid 字符串口径 2026-11-30 改型；mute_until 恒输出：0=未禁言/解除——
+// 单人禁言走 kind=setting 携带，端内按 uid==self 判输入框态）
 type MemberDelta struct {
-	UID       int64 `json:"uid"`
-	Role      int   `json:"role"`
-	Status    int   `json:"status"`
-	MuteUntil int64 `json:"mute_until"`
+	UID       string `json:"uid"`
+	Role      int    `json:"role"`
+	Status    int    `json:"status"`
+	MuteUntil int64  `json:"mute_until"`
 }
 
 // ConvUpdatedEvent topic=conv.updated：kind=meta/member/setting/status/announcement
@@ -705,14 +708,14 @@ type ConvUpdatedEvent struct {
 	ConvID       int64            `json:"conv_id"`
 	Type         int              `json:"type"`
 	Name         string           `json:"name"`
-	OwnerID      int64            `json:"owner_id"`
+	OwnerID      string           `json:"owner_id"`
 	LatestSeq    int64            `json:"latest_seq"`
 	MemberCount  int              `json:"member_count"`
 	Status       int              `json:"status"`
 	Setting      *GroupSettingDTO `json:"setting,omitempty"` // kind=setting/announcement 携带
-	OperatorID   int64            `json:"operator_id"`
+	OperatorID   string           `json:"operator_id"`
 	MembersDelta []MemberDelta    `json:"members_delta,omitempty"` // kind=member
-	MemberIDs    []int64          `json:"member_ids"`              // 扇出目标（快照时点含离群者本人）
+	MemberIDs    []string         `json:"member_ids"`              // 扇出目标（快照时点含离群者本人）
 }
 
 // MemberDeltaDTO conv.updated 推送 members_delta 项（uid 字符串透出；mute_until ms，0=解除）
@@ -802,7 +805,7 @@ type NotificationPushPayload struct {
 
 // NotificationEvent topic=notification.new 事件负载（通知生成器 → gateway 推给该 user）
 type NotificationEvent struct {
-	UserID int64
+	UserID string
 	Push   NotificationPushPayload
 }
 
@@ -827,7 +830,7 @@ type AgentTaskReportPayload struct {
 // AgentTaskEvent topic=agent.task.completed 事件负载（notify → gateway 推给该 user 全部在线设备；
 // 同 run 终态唯一，端侧按 run_id 幂等去重）
 type AgentTaskEvent struct {
-	UserID int64
+	UserID string
 	Task   AgentTaskReportPayload
 }
 

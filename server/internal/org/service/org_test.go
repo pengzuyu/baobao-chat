@@ -39,19 +39,19 @@ func TestUserDeptChainOf(t *testing.T) {
 	}
 
 	// 用户 10001：深层部门（主）+ 兄弟部门（次）——并集语义
-	if err := r.AttachUser(ctx, 1, 10001, inf.ID, true); err != nil {
+	if err := r.AttachUser(ctx, 1, "10001", inf.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.AttachUser(ctx, 1, 10001, mkt.ID, false); err != nil {
+	if err := r.AttachUser(ctx, 1, "10001", mkt.ID, false); err != nil {
 		t.Fatal(err)
 	}
 
-	ids, primary, err := svc.UserDeptIDsOf(ctx, 1, 10001)
+	ids, primary, err := svc.UserDeptIDsOf(ctx, 1, "10001")
 	if err != nil || !ids[inf.ID] || !ids[mkt.ID] || primary != inf.ID {
 		t.Fatalf("直接部门集/主部门: ids=%v primary=%d err=%v", ids, primary, err)
 	}
 
-	chain, err := svc.UserDeptChainOf(ctx, 1, 10001)
+	chain, err := svc.UserDeptChainOf(ctx, 1, "10001")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestUserDeptChainOf(t *testing.T) {
 	}
 
 	// 未挂部门用户：空集（kb 侧回落 OwnerID 兜底）
-	chain2, err := svc.UserDeptChainOf(ctx, 1, 99999)
+	chain2, err := svc.UserDeptChainOf(ctx, 1, "99999")
 	if err != nil || len(chain2) != 0 {
 		t.Fatalf("未挂用户应空集: %v %v", chain2, err)
 	}

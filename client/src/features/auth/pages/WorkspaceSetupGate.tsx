@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Card, Flex, Space, Typography, App } from 'antd';
+import { Card, Flex, Space, Typography, message } from 'antd';
 import { Database, FolderOpen, HardDrive } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
@@ -21,7 +21,6 @@ interface WorkspaceRootInfo {
 }
 
 export function WorkspaceSetupGate({ onDone }: { onDone: () => void }) {
-  const { message } = App.useApp();
   const [info, setInfo] = useState<WorkspaceRootInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
@@ -37,17 +36,23 @@ export function WorkspaceSetupGate({ onDone }: { onDone: () => void }) {
     })();
   }, []);
 
+  // 轻提示用 antd 静态 message（与设置页同款卡、main.tsx 全局兜底同口径）。勿用
+  // App.useApp()：全仓没有挂 antd <App> Provider，本页又在路由树之外单独渲染，
+  // useApp() 取到的是空对象——2026-11-30 Windows 真机「点使用所选目录无任何响应」
+  // 的根因（成功/失败两路提示都抛 TypeError：onDone 被跳过、报错被吞）。解禁与提示
+  // 解耦：提示出任何问题都不得拦住门禁解除；失败路径只留壳侧原文，不再叠二次异常
   const complete = async (root: string) => {
     setBusy(true);
     try {
       await invoke('workspace_root_set', { newRoot: root });
-      void message.success('工作空间已就绪');
-      onDone();
     } catch (e) {
-      void message.error(String(e));
+      message.error(String(e));
+      return;
     } finally {
       setBusy(false);
     }
+    void message.success('工作空间已就绪');
+    onDone();
   };
 
   const pick = async () => {

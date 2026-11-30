@@ -68,27 +68,27 @@ type UploadInitReq struct {
 // UploadPartURL 分片预签名（D25 presign 模式；首批 ≤32 张、1h 时效、批间经 status 续签）
 type UploadPartURL struct {
 	No        int    `json:"no"`
-	URL       string `json:"url"`               // 绝对地址（对外端点；PUT 原始字节、免 Authorization）
-	Method    string `json:"method"`            // 恒 PUT
-	ExpiresAt int64  `json:"expires_at"`        // ms（到期前 10min 客户端主动续签）
+	URL       string `json:"url"`        // 绝对地址（对外端点；PUT 原始字节、免 Authorization）
+	Method    string `json:"method"`     // 恒 PUT
+	ExpiresAt int64  `json:"expires_at"` // ms（到期前 10min 客户端主动续签）
 }
 
 // UploadInitResult 会话建立响应（秒传命中直接返回 file_id 跳过分片）
 type UploadInitResult struct {
-	UploadID  string           `json:"upload_id,omitempty"`
-	PartSize  int64            `json:"part_size,omitempty"`
-	PartTotal int              `json:"part_total,omitempty"`
-	Mode      string           `json:"mode,omitempty"`      // presign=客户端 PUT 直传（D25）；缺省/relay=PATCH 中转
-	Parts     []UploadPartURL  `json:"parts,omitempty"`     // presign 首批（≤32）
-	FileID    string           `json:"file_id,omitempty"`   // 秒传命中（dedup=true）才有
-	Dedup     bool             `json:"dedup"`
+	UploadID  string          `json:"upload_id,omitempty"`
+	PartSize  int64           `json:"part_size,omitempty"`
+	PartTotal int             `json:"part_total,omitempty"`
+	Mode      string          `json:"mode,omitempty"`    // presign=客户端 PUT 直传（D25）；缺省/relay=PATCH 中转
+	Parts     []UploadPartURL `json:"parts,omitempty"`   // presign 首批（≤32）
+	FileID    string          `json:"file_id,omitempty"` // 秒传命中（dedup=true）才有
+	Dedup     bool            `json:"dedup"`
 }
 
 // UploadStatus GET /files/uploads/{id}?from_part=N（断点续传位图 + 预签名续批）
 type UploadStatus struct {
 	UploadID string          `json:"upload_id"`
-	Received []int           `json:"received"`           // 已收分片号（客户端跳过续传）
-	Parts    []UploadPartURL `json:"parts,omitempty"`    // ?from_part= 时返回从该号起的续批（≤32）
+	Received []int           `json:"received"`        // 已收分片号（客户端跳过续传）
+	Parts    []UploadPartURL `json:"parts,omitempty"` // ?from_part= 时返回从该号起的续批（≤32）
 }
 
 // UploadPartResult PATCH /files/uploads/{id}/{no} 响应
@@ -121,22 +121,22 @@ type FileDTO struct {
 // FileService 文件域服务接口（main REST 壳与 message 域校验依赖）
 type FileService interface {
 	// Upload 上传：扩展名黑名单(4002)/大小上限(4009)/sha 去重复用；图片解析宽高入元数据
-	Upload(ctx context.Context, tenantID, ownerID int64, name, contentType string, convID int64, r io.Reader) (*UploadResult, error)
+	Upload(ctx context.Context, tenantID int64, ownerID string, name, contentType string, convID int64, r io.Reader) (*UploadResult, error)
 	// IssueTicket 取下载票据·内部 token 形态（kb 摄取等服务端消费方配 Download 回放流）
-	IssueTicket(ctx context.Context, tenantID, userID int64, fileID int64) (*TicketResult, error)
+	IssueTicket(ctx context.Context, tenantID int64, userID string, fileID int64) (*TicketResult, error)
 	// IssueClientTicket 取下载票据·客户端形态（D25）：S3=预签名 GET 120s 绝对地址（variant
 	// ∈ origin/240/720，缩略惰性生成）；Local=token dl 相对路径（与 IssueTicket 同源）
-	IssueClientTicket(ctx context.Context, tenantID, userID int64, fileID int64, variant string) (*TicketResult, error)
+	IssueClientTicket(ctx context.Context, tenantID int64, userID string, fileID int64, variant string) (*TicketResult, error)
 	// Download 票据校验 → 打开内容流（票据一次性：二次消费 4014）
 	Download(ctx context.Context, token string) (*DownloadTarget, io.ReadCloser, error)
 	// ListMine 我的文件（软删排除）
-	ListMine(ctx context.Context, tenantID, userID int64) ([]FileDTO, error)
+	ListMine(ctx context.Context, tenantID int64, userID string) ([]FileDTO, error)
 	// ListByConv 会话文件聚合（群文件页签；会话成员可见，D03 §3.6）
-	ListByConv(ctx context.Context, tenantID, userID, convID int64) ([]FileDTO, error)
+	ListByConv(ctx context.Context, tenantID int64, userID string, convID int64) ([]FileDTO, error)
 	// SoftDelete owner 软删
-	SoftDelete(ctx context.Context, tenantID, userID int64, fileID int64) error
+	SoftDelete(ctx context.Context, tenantID int64, userID string, fileID int64) error
 	// CheckSendable msg.send type=file/image 校验：存在(4005)/未删(4013)/sender 为 owner 或 source=message(2003)
-	CheckSendable(ctx context.Context, senderID int64, fileID int64) error
+	CheckSendable(ctx context.Context, senderID string, fileID int64) error
 	// MarkSent 随消息发送回填 source/conv_id/msg_seq（msg_seq=群文件锚点，OQ-B24）
 	MarkSent(ctx context.Context, fileID int64, convID int64, msgSeq int64) error
 	// OnMsgRecalled 锚点消息撤回联动（OQ-B24：文件保留、recalled 置灰；尽力而为）
@@ -144,19 +144,19 @@ type FileService interface {
 
 	// ── 分片上传会话（07 §4.1：relay=本地盘 PATCH 中转 / presign=S3 预签名直传 D25） ──
 	// Check 秒传预检（策略再校验：大小/黑名单不因预检豁免）
-	Check(ctx context.Context, tenantID, ownerID int64, req CheckReq) (*CheckResult, error)
+	Check(ctx context.Context, tenantID int64, ownerID string, req CheckReq) (*CheckResult, error)
 	// InitUpload 建会话（7 天有效）；声明 sha 已存在 → 直接秒传建行；
 	// presign 模式响应 mode/parts（首批 ≤32 张 1h 预签名，part_size 强制 8MB）
-	InitUpload(ctx context.Context, tenantID, ownerID int64, req UploadInitReq) (*UploadInitResult, error)
+	InitUpload(ctx context.Context, tenantID int64, ownerID string, req UploadInitReq) (*UploadInitResult, error)
 	// UploadStatus 断点续传位图（会话过期 4008）；fromPart>0 时附预签名续批
-	UploadStatus(ctx context.Context, tenantID, userID int64, uploadID string, fromPart int) (*UploadStatus, error)
+	UploadStatus(ctx context.Context, tenantID int64, userID string, uploadID string, fromPart int) (*UploadStatus, error)
 	// UploadPart 写分片（no 范围校验；超 part_size 4009；覆盖写支持坏块重传）
-	UploadPart(ctx context.Context, tenantID, userID int64, uploadID string, no int, r io.Reader) error
+	UploadPart(ctx context.Context, tenantID int64, userID string, uploadID string, no int, r io.Reader) error
 	// CompleteUpload 合并+整体 sha 校验（不一致 4006 作废）→ 落位去重建行
-	CompleteUpload(ctx context.Context, tenantID, userID int64, uploadID string) (*CompleteResult, error)
+	CompleteUpload(ctx context.Context, tenantID int64, userID string, uploadID string) (*CompleteResult, error)
 
 	// ListTransfers 本人传输记录（07 §5 跨端镜像；direction 0=全部）
-	ListTransfers(ctx context.Context, tenantID, userID int64, direction int, limit int) ([]TransferDTO, error)
+	ListTransfers(ctx context.Context, tenantID int64, userID string, direction int, limit int) ([]TransferDTO, error)
 }
 
 // TransferDTO 传输记录项（GET /files/transfers）
