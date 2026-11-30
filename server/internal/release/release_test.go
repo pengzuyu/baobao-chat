@@ -310,7 +310,7 @@ func TestHandleReleaseDownload(t *testing.T) {
 
 	// 正常 302：/update/releases/<key> → <base>/bbc-releases/releases/<key>（尾斜杠已收敛）
 	w := httptest.NewRecorder()
-	m.HandleReleaseDownload(w, pathValueReq("v0.1.3/darwin-aarch64/BaobaoChat.app.tar.gz"))
+	m.HandleReleaseDownload(w, downloadReq("v0.1.3/darwin-aarch64/BaobaoChat.app.tar.gz"))
 	if w.Code != http.StatusFound {
 		t.Fatalf("302 expected, got %d", w.Code)
 	}
@@ -322,7 +322,7 @@ func TestHandleReleaseDownload(t *testing.T) {
 	// 防御：穿越/空键 → 404
 	for _, bad := range []string{"", "../secret", "a/../../x", `a\b`} {
 		w = httptest.NewRecorder()
-		m.HandleReleaseDownload(w, pathValueReq(bad))
+		m.HandleReleaseDownload(w, downloadReq(bad))
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("key=%q: 404 expected, got %d", bad, w.Code)
 		}
@@ -331,16 +331,63 @@ func TestHandleReleaseDownload(t *testing.T) {
 	// 未配置 ObjectPublicBase → 404
 	empty := &Module{}
 	w = httptest.NewRecorder()
-	empty.HandleReleaseDownload(w, pathValueReq("v0.1.3/x.tar.gz"))
+	empty.HandleReleaseDownload(w, downloadReq("v0.1.3/x.tar.gz"))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unconfigured: 404 expected, got %d", w.Code)
 	}
 }
 
-func pathValueReq(key string) *http.Request {
-	r := httptest.NewRequest(http.MethodGet, "/update/releases/"+key, nil)
-	r.SetPathValue("key", key)
-	return r
+// downloadReq 下载请求（键经真实 URL 路径携带，handler 自路径截取）
+func downloadReq(key string) *http.Request {
+	return httptest.NewRequest(http.MethodGet, "/update/releases/"+key, nil)
+}
+
+// TestRegisterPublicRoutes 公开更新面在真实 ServeMux 上的注册与裁决（2026-11-30 事故回归：
+// 通配 /update/releases/{key...} 与 /update/{target}/{arch}/latest.json 在
+// /update/releases/<arch>/latest.json 上重叠且互不包含，注册期即 panic，0.1.12 服务端
+// 启动即崩；此前测试全部直调 handler，从未经过 mux，go test 全绿掩盖了它）。
+func TestRegisterPublicRoutes(t *testing.T) {
+	m := &Module{opts: Options{ObjectPublicBase: "http://rustfs.internal:30900/"}}
+	mux := http.NewServeMux()
+	m.RegisterPublicRoutes(mux) // 与上线同一注册序列：模式冲突在此 panic
+
+	// 裁决：各路径命中哪条模式（只取分发结果，不执行 handler）
+	route := map[string]string{
+		"/update/latest.json":                                          "GET /update/latest.json",
+		"/update/release-info.json":                                    "GET /update/release-info.json",
+		"/update/darwin/aarch64/latest.json":                           "GET /update/{target}/{arch}/latest.json",
+		"/update/windows/x86_64/latest.json":                           "GET /update/{target}/{arch}/latest.json",
+		"/update/releases/arch/latest.json":                            "GET /update/{target}/{arch}/latest.json", // 相交路径归清单模式
+		"/update/releases/":                                            "GET /update/",
+		"/update/releases/v0.1.3/darwin-aarch64/BaobaoChat.app.tar.gz": "GET /update/",
+		"/update/other/x":                                              "GET /update/", // 子树其余路径进兜底（404）
+	}
+	for path, want := range route {
+		if _, got := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil)); got != want {
+			t.Errorf("%s 命中 %q，期望 %q", path, got, want)
+		}
+	}
+
+	serve := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		return w
+	}
+	// 下载兜底经 mux 仍 302，键原样透传
+	w := serve("/update/releases/v0.1.3/darwin-aarch64/BaobaoChat.app.tar.gz")
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "http://rustfs.internal:30900/bbc-releases/releases/v0.1.3/darwin-aarch64/BaobaoChat.app.tar.gz" {
+		t.Fatalf("经 mux 下载兜底：code=%d location=%q", w.Code, w.Header().Get("Location"))
+	}
+	// 相交路径走清单 handler：未知平台 404，不会被当成下载键 302 到对象存储
+	if w := serve("/update/releases/arch/latest.json"); w.Code != http.StatusNotFound {
+		t.Fatalf("相交路径应 404，得 %d location=%q", w.Code, w.Header().Get("Location"))
+	}
+	// 空键/子树其余路径 → 404
+	for _, p := range []string{"/update/releases/", "/update/other/x"} {
+		if w := serve(p); w.Code != http.StatusNotFound {
+			t.Fatalf("%s 应 404，得 %d", p, w.Code)
+		}
+	}
 }
 
 // TestVerifyMinisign 构造真 ed25519 密钥对走 tauri 签名全链：

@@ -26,11 +26,14 @@ type Fetcher interface {
 // 到本服务，/update/releases/ 由 nginx 直出对象存储；无接入层形态全部进本服务）。
 // latest.json=旧客户端固定地址（全平台单版本）；/update/<target>/<arch>/latest.json=
 // 新客户端地址模板落点（按平台清单，各平台线上版本独立）。
+// 制品下载兜底注册为 /update/ 子树前缀而非通配 /update/releases/{key...}：通配与按平台
+// 清单在 /update/releases/<arch>/latest.json 上重叠且互不包含，ServeMux 注册期即 panic
+// （0.1.12 服务端启动即崩的根因）；前缀是清单模式的超集可裁决，相交路径归清单模式。
 func (m *Module) RegisterPublicRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /update/latest.json", m.HandleLatestManifest)
 	mux.HandleFunc("GET /update/release-info.json", m.HandleReleaseInfo)
 	mux.HandleFunc("GET /update/{target}/{arch}/latest.json", m.HandlePlatformManifest)
-	mux.HandleFunc("GET /update/releases/{key...}", m.HandleReleaseDownload)
+	mux.HandleFunc("GET /update/", m.HandleReleaseDownload)
 }
 
 // RegisterAdminRoutes 管理面（guard=权限守卫中间件，需 admin:release:manage）

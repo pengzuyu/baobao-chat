@@ -54,7 +54,7 @@ func (m *Module) baseURL(scheme, host string) string {
 
 // fileURL 制品下载地址（nginx 直出：/update/releases/<storage_key>）
 func fileURL(base, storageKey string) string {
-	return base + "/update/releases/" + storageKey
+	return base + releaseDownloadPrefix + storageKey
 }
 
 // groupByVersion 记录按版本分组（输入已按 published_at DESC）

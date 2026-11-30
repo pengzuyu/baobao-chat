@@ -13,6 +13,9 @@ import (
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
 
+// releaseDownloadPrefix 制品下载路径前缀：清单 fileURL 下发与下载兜底识别共用（单源）
+const releaseDownloadPrefix = "/update/releases/"
+
 // channelOf 解析 ?channel=（缺省 stable；非法值回落 stable）
 func channelOf(r *http.Request) string {
 	switch r.URL.Query().Get("channel") {
@@ -95,15 +98,16 @@ func schemeOf(r *http.Request) string {
 	}
 	return "http"
 }
-// HandleReleaseDownload GET /update/releases/{key...} —— 制品下载 302 兜底。
+// HandleReleaseDownload GET /update/releases/<storage_key> —— 制品下载 302 兜底。
+// 注册为 /update/ 子树前缀模式（见 RegisterPublicRoutes），键自路径截取，非下载前缀 404。
 // 接入层 nginx 部署形态：该路径由 nginx 直出对象存储，本路由不会被命中；
 // 无接入层部署（bbc-app NodePort 直连，现网形态）：本服务 302 到对象存储匿名
 // 直链（bbc-releases 桶只读公开，D39）。映射与清单 fileURL 一一对应：
 //   /update/releases/<storage_key> → <ObjectPublicBase>/bbc-releases/releases/<storage_key>
 func (m *Module) HandleReleaseDownload(w http.ResponseWriter, r *http.Request) {
-	key := r.PathValue("key")
-	if key == "" || strings.Contains(key, "..") || strings.ContainsAny(key, `\`+"\x00") {
-		http.NotFound(w, r) // 防御：空键/路径穿越（ServeMux 已清理路径，此处兜底直调）
+	key, ok := strings.CutPrefix(r.URL.Path, releaseDownloadPrefix)
+	if !ok || key == "" || strings.Contains(key, "..") || strings.ContainsAny(key, `\`+"\x00") {
+		http.NotFound(w, r) // 防御：非下载前缀/空键/路径穿越（ServeMux 已清理路径，此处兜底直调）
 		return
 	}
 	base := strings.TrimSuffix(m.opts.ObjectPublicBase, "/")
