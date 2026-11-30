@@ -131,8 +131,18 @@ impl ChatClient for AigwClient {
                     return Err(match failure {
                         AttemptFailure::Connect => AigwError::Unavailable,
                         AttemptFailure::Status { http, gw } => AigwError::HttpStatus {
-                            // 网关错误体 code（8xxx）优先，否则 HTTP 状态码
-                            code: gw.map(|g| g.code).unwrap_or(http),
+                            // 网关错误体 code（8xxx）优先，否则 HTTP 状态码；原文随 detail
+                            // 透传到 8011 文案（用户卡片可见上游原话，如智谱「无效的令牌」）
+                            code: gw.as_ref().map(|g| g.code).unwrap_or(http),
+                            detail: gw
+                                .map(|g| {
+                                    if g.message.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("（{}）", g.message)
+                                    }
+                                })
+                                .unwrap_or_default(),
                         },
                         AttemptFailure::Fatal(e) => e,
                     });

@@ -362,7 +362,11 @@ fn mock_500_exhausts_retries_then_gateway_code() {
     let client = fast_client(&gw.base_url);
     let err = expect_chat_err(client.chat(&sample_request()), "5xx 耗尽");
     match err {
-        AigwError::HttpStatus { code } => assert_eq!(code, 8051, "应取网关错误体 code"),
+        // detail=网关错误体原文透传（2026-11-30 起随 8011 文案可见）
+        AigwError::HttpStatus { code, detail } => {
+            assert_eq!(code, 8051, "应取网关错误体 code");
+            assert_eq!(detail, "（供应商不可用）");
+        }
         other => panic!("期望 HttpStatus，得到 {other:?}"),
     }
     assert_eq!(gw.connection_count(), 4, "首发 1 次 + 重试 3 次");
@@ -384,7 +388,10 @@ fn mock_400_not_retried_single_attempt() {
     let client = fast_client(&gw.base_url);
     let err = expect_chat_err(client.chat(&sample_request()), "400 不可重试");
     match err {
-        AigwError::HttpStatus { code } => assert_eq!(code, 9001),
+        AigwError::HttpStatus { code, detail } => {
+            assert_eq!(code, 9001);
+            assert_eq!(detail, "（参数非法）");
+        }
         other => panic!("期望 HttpStatus，得到 {other:?}"),
     }
     assert_eq!(gw.connection_count(), 1, "4xx 不可重试");
@@ -431,6 +438,31 @@ fn mock_mid_stream_close_returns_stream_interrupted() {
         matches!(error, Some(AigwError::StreamInterrupted)),
         "得到 {error:?}"
     );
+}
+
+/// 场景 7b：网关流中错误帧（200 SSE 中夹 `{"error":{code,message}}`）→ 报
+/// HttpStatus 透传 code+原文。2026-11-30 前该帧被静默吞掉，上游流中失败表现为
+/// 「零正文正常收口」用户无感知。
+#[test]
+fn mock_mid_stream_error_frame_surfaces_code_and_message() {
+    let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
+        write_all(
+            &mut stream,
+            &sse_response(
+                "data: {\"error\":{\"code\":8051,\"message\":\"供应商不可用（流中失败）\"}}\n\ndata: [DONE]\n\n",
+            ),
+        );
+    }));
+    let client = fast_client(&gw.base_url);
+    let (events, error) = collect_events(expect_stream(client.chat(&sample_request()), "错误帧"));
+    assert!(events.is_empty(), "错误帧不应产出正文事件");
+    match error {
+        Some(AigwError::HttpStatus { code, detail }) => {
+            assert_eq!(code, 8051);
+            assert_eq!(detail, "（供应商不可用（流中失败））");
+        }
+        other => panic!("期望 HttpStatus，得到 {other:?}"),
+    }
 }
 
 /// 场景 8：set_base_url 切换目标网关。

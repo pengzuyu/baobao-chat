@@ -43,6 +43,20 @@ struct ChatChunkDto {
     completion_tokens: Option<usize>,
     #[serde(default)]
     cached_tokens: Option<usize>,
+    /// 网关流中错误帧（docs/19 §6.2 流中失败形态 `{"error":{"code":8051,"message":…}}`）。
+    /// 2026-11-30 起识别并报错——此前无此字段被静默吞掉，上游流中失败表现为
+    /// 「零正文正常收口」，用户侧无任何提示
+    #[serde(default)]
+    error: Option<ErrorFrameDto>,
+}
+
+/// 网关错误帧载荷（容错：code 缺省 8051、message 可空）
+#[derive(Debug, Deserialize)]
+struct ErrorFrameDto {
+    #[serde(default)]
+    code: Option<u16>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,7 +188,18 @@ impl<R: Read> SseEventIterator<R> {
             prompt_tokens,
             completion_tokens,
             cached_tokens,
+            error,
         } = chunk;
+        // 网关流中错误帧：透传 code+原文报错（调用方按流中断 8011 收口），不再静默吞
+        if let Some(err_frame) = error {
+            return Err(AigwError::HttpStatus {
+                code: err_frame.code.unwrap_or(8051),
+                detail: match err_frame.message {
+                    Some(m) if !m.is_empty() => format!("（{m}）"),
+                    _ => String::new(),
+                },
+            });
+        }
         // D36：上游实际模型名（每个 chunk 都带；空串忽略）
         if let Some(m) = model {
             if !m.is_empty() {

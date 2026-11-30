@@ -22,8 +22,10 @@ pub enum AigwError {
     #[error("AI 网关不可达（连接失败或响应超时）")]
     Unavailable,
     /// 非 2xx 响应；code = 网关错误体 code（8xxx）优先，否则 HTTP 状态码。
-    #[error("AI 网关返回错误响应，code={code}")]
-    HttpStatus { code: u16 },
+    /// detail = 网关/上游错误原文（2026-11-30 起透传——此前只显裸 code，用户见不到
+    /// 「无效的令牌」等原话，8011 卡片无从排查；无原文时空串）
+    #[error("AI 网关返回错误响应，code={code}{detail}")]
+    HttpStatus { code: u16, detail: String },
     /// HTTP / SSE / chunked 协议层违规。
     #[error("AI 网关协议错误：{0}")]
     Protocol(String),
