@@ -12,6 +12,7 @@ import { Languages, Monitor, Moon, Palette, Sun } from 'lucide-react';
 import { useThemeStore, type ThemeMode } from '../../../shared/store/theme';
 import { useI18nStore } from '../../../shared/i18n';
 import { AccentSwatches } from '../../../shared/ui/AccentSwatches';
+import { WorkspaceLocationSection } from '../components/WorkspaceLocationSection';
 
 const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: ReactNode }> = [
   { value: 'light', label: '浅色', icon: <Sun size={14} /> },
@@ -71,6 +72,9 @@ export function GeneralSettingsPage() {
           <Typography.Text type="secondary">切换即时生效（界面文案 + antd 组件内置文案）；英文覆盖范围渐入，未覆盖处回退中文</Typography.Text>
         </Flex>
       </Card>
+
+      {/* 工作空间存储位置（D40 增量 2026-11-27 二次拍板）：账号数据根可整体挪动 */}
+      <WorkspaceLocationSection />
     </Space>
   );
 }

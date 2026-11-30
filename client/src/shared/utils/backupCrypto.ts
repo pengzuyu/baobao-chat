@@ -9,6 +9,8 @@
  * - 恢复码 6×4 字符（base32 去混淆字母表，~120bit 熵），仅设置时展示一次
  */
 
+import { userScopedKey } from './userStorage';
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -166,7 +168,8 @@ export async function decryptJson<T>(dek: DekMaterial, sealed: Uint8Array): Prom
   return JSON.parse(dec.decode(await gcmOpen(key, sealed))) as T;
 }
 
-/** 本机受信缓存（DEK+envelope；清缓存/换机后走恢复码） */
+/** 本机受信缓存（DEK+envelope；清缓存/换机后走恢复码）。键名带 uid（D40）：备份密钥
+ * 属账号，同机换账号互不可见 */
 const LOCAL_CACHE_KEY = 'bbc.agent-backup.keys';
 
 export interface LocalBackupKeys {
@@ -176,7 +179,7 @@ export interface LocalBackupKeys {
 
 export function saveLocalBackupKeys(keys: LocalBackupKeys): void {
   try {
-    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(keys));
+    localStorage.setItem(userScopedKey(LOCAL_CACHE_KEY), JSON.stringify(keys));
   } catch {
     // 隐私模式：静默（下次走恢复码）
   }
@@ -184,7 +187,7 @@ export function saveLocalBackupKeys(keys: LocalBackupKeys): void {
 
 export function loadLocalBackupKeys(): LocalBackupKeys | null {
   try {
-    const raw = localStorage.getItem(LOCAL_CACHE_KEY);
+    const raw = localStorage.getItem(userScopedKey(LOCAL_CACHE_KEY));
     return raw ? (JSON.parse(raw) as LocalBackupKeys) : null;
   } catch {
     return null;
@@ -193,7 +196,7 @@ export function loadLocalBackupKeys(): LocalBackupKeys | null {
 
 export function clearLocalBackupKeys(): void {
   try {
-    localStorage.removeItem(LOCAL_CACHE_KEY);
+    localStorage.removeItem(userScopedKey(LOCAL_CACHE_KEY));
   } catch {
     // ignore
   }

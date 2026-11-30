@@ -8,7 +8,8 @@
 //!   bbc status                            # 探活（agent card 无鉴权）
 //!
 //! 发现链：BBC_EXT_AGENT_URL > BBC_EXT_AGENT_PORT > 状态文件
-//! {appData}/agent-runtime/external-agent.json（端口冲突 +1 重试的兜底）；
+//! {appData}/agent-runtime/external-agent.json（四次收正 2026-11-27：机器级文件
+//! 回归平台规范目录随卸载管理）；
 //! token：BBC_EXT_AGENT_TOKEN > {appData}/agent-runtime/external-agent-token。
 //! App 未打开 → 连接失败，口径「BaobaoChat 未运行（接入面随 App 生命周期）」。
 //!

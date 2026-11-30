@@ -7,7 +7,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { useAuthStore } from '../features/auth/store/auth';
+import { invoke } from '@tauri-apps/api/core';
+import { useAuthStore, isTauriHost } from '../features/auth/store/auth';
+import { WorkspaceSetupGate } from '../features/auth/pages/WorkspaceSetupGate';
 import { ensureDeviceId } from '../shared/deviceId';
 import { OidcConfirmCard } from '../features/auth/components/OidcConfirmCard';
 import { LoginPage } from '../features/auth/pages/LoginPage';
@@ -64,7 +66,7 @@ import { AuthorizedAppsPage } from '../features/settings/pages/AuthorizedAppsPag
 import { AboutPage } from '../features/settings/pages/AboutPage';
 import { sendSystemNotification } from '../features/agent/bridge/notify';
 import { startUpdaterAutoCheck } from '../features/settings/updater';
-import { message as antdMessage } from 'antd';
+import { Flex, Spin, Typography, message as antdMessage, theme } from 'antd';
 import { DevPanel } from '../shared/ui/DevPanel';
 import { toggleDevPanel } from '../shared/log/devlog';
 
@@ -72,6 +74,21 @@ import { toggleDevPanel } from '../shared/log/devlog';
 const WS_BASE: string = resolveWsBase();
 /** mock 模式（无后端纯演示）：显式 VITE_USE_MOCK=1 才启用桩数据，默认连真实后端（D18 翻转） */
 const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK === '1';
+
+/**
+ * 「登出中」全屏遮罩（D40）：logout 置 loggingOut 后立即上屏，壳在遮罩下按序清理
+ * （服务端吊销 → 停 RT/切空用户 → 弃钥匙串凭据 → 清本地缓存），完成后整页重载。
+ * 配色取 antd token（随 D27 主题联动）
+ */
+function LogoutOverlay() {
+  const { token } = theme.useToken();
+  return (
+    <Flex vertical align="center" justify="center" gap={12} style={{ height: '100vh', background: token.colorBgLayout }}>
+      <Spin size="large" />
+      <Typography.Text type="secondary">正在退出登录…</Typography.Text>
+    </Flex>
+  );
+}
 
 /** 认证门卫：无凭据强制跳 /auth（D01 §4.2） */
 function RequireAuth({ children }: { children: ReactNode }) {
@@ -307,9 +324,44 @@ export function App() {
     });
   }, []);
 
+  // 根工作空间初始化向导（D40 增量四次收正）：App 启动最开始检测规范目录地址
+  // 索引缺失（一次性，不分用户）→ 全屏选数据存储位置（一键默认/自选其它盘），
+  // 完成前不渲染任何业务路由。hook 先于一切提前返回（Hooks 规则）
+  const [workspaceNeedsSetup, setWorkspaceNeedsSetup] = useState(false);
+  useEffect(() => {
+    if (!isTauriHost()) return; // 浏览器 dev / mock 无壳命令，不门禁
+    void (async () => {
+      try {
+        const loc = await invoke<{ initialized?: boolean }>('workspace_root_get');
+        if (loc.initialized === false) setWorkspaceNeedsSetup(true);
+      } catch {
+        /* 壳旧版本无此命令：放行 */
+      }
+    })();
+  }, []);
+
+  // 退出登录进行中（D40）：整树卸载只留遮罩——内存态交给随后的整页重载清零。
+  // 两个门禁的 hook 都先于提前返回调用（Hooks 规则）
+  const loggingOut = useAuthStore((s) => s.loggingOut);
   // 启动静默恢复门（D28 批0）：钥匙串 refresh 换新 access 期间显示占位——
   // 防 RequireAuth 先跳登录页再跳主界的闪跳；非 Tauri/mock 恒 false 不触发
   const restoring = useAuthStore((s) => s.restoring);
+  if (loggingOut) {
+    return (
+      <>
+        <LogoutOverlay />
+        <DevPanel />
+      </>
+    );
+  }
+  if (workspaceNeedsSetup) {
+    return (
+      <>
+        <WorkspaceSetupGate onDone={() => setWorkspaceNeedsSetup(false)} />
+        <DevPanel />
+      </>
+    );
+  }
   if (restoring) {
     return (
       <>

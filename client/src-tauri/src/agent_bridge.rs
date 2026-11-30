@@ -14,6 +14,12 @@
 //! session.pause/resume 用户通道已随 2026-11-11「停止=中断当前轮」口径移除
 //! （session.interrupt 取代，收口 idle）；agent_set_mode 原缺口（仅宿主本地
 //! 记录）已由 session.set_mode 协议消息补齐（中途切档即时生效）。
+//!
+//! 本地数据按用户分区（D40，2026-11-27）：机器级根 data_dir 只留外部接入面端口/
+//! 令牌与 bbrt.log；一切用户数据（runtime.db/记忆/插件/个人 MCP/定时任务/附件授权）
+//! 落 data_dir/u-{uid}，经 env BBC_RT_DATA_DIR / BBC_RT_DEFAULT_WORKSPACE 注入 RT
+//! （RT 零改动）。uid 随 auth_set_token 进来，换用户走 switch_user（持 spawn_lock
+//! 停旧 RT → 清缓存 → 通知跟随模块重绑）；未登录时会话类命令一律拒绝。
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -28,6 +34,10 @@ use serde_json::{json, Value};
 
 const REQ_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// D40 未登录统一拒绝文案（会话/装配类命令）
+const NOT_LOGGED_IN: &str = "未登录：登录后才能使用 Agent 运行时";
+/// D40 请求在途期间用户被切换的作废文案
+const USER_SWITCHED: &str = "用户已切换，本次请求作废（请重试）";
 
 /// UNT 事件回执（已键名转 snake + risk 归一），宿主粘合层注入 app.emit
 pub type EventSink = Arc<dyn Fn(Value) + Send + Sync>;
@@ -89,6 +99,9 @@ struct ProcState {
     /// REQ id → 回执投递通道
     pending: HashMap<String, mpsc::Sender<Value>>,
     ready: bool,
+    /// 进程代际（D40）：每次拉起/杀停自增——泵线程据此辨认自己服务的是哪一代 RT。
+    /// 换用户时新旧进程交接密集，旧泵迟到的 EOF 回调若不设防会清掉新 RT 的句柄
+    gen: u64,
 }
 
 /// 宿主与读线程共享态（读线程持有 Arc，与 AgentHost 同寿）
@@ -102,8 +115,9 @@ struct Shared {
     did: Mutex<String>,
     obo_scopes: Mutex<Vec<String>>,
     gateway: String,
-    /// 当前登录用户（工号/姓名）——插件装配器静态替换 ${BBC_USER_ID}/${BBC_USER_NAME}
-    /// 用（D22 §6.1/L4；换账号=set_user 后重推装配，stdio env 是 spawn 快照）
+    /// 当前登录用户（uid, 姓名）——插件装配器静态替换 ${BBC_USER_ID}/${BBC_USER_NAME}
+    /// 用（D22 §6.1/L4；换账号=switch_user 后重推装配，stdio env 是 spawn 快照）。
+    /// uid 同时是本地数据分区键（D40）：空串=未登录，用户级数据目录不可得
     user: Mutex<(String, String)>,
     /// 初始化互斥（2026-11-23 命令并发化修复）：命令声明 (async) 后不再被主线程
     /// 天然串行——auth_set_token 与 session_list 可同时 ensure_running，原 TOCTOU
@@ -129,12 +143,19 @@ impl Shared {
         }
     }
 
-    fn mark_ready(&self) {
-        self.proc.lock().unwrap().ready = true;
+    fn mark_ready(&self, gen: u64) {
+        let mut p = self.proc.lock().unwrap();
+        if p.gen != gen {
+            return; // 旧代泵迟到事件：句柄已属新 RT
+        }
+        p.ready = true;
     }
 
-    fn mark_down(&self) {
+    fn mark_down(&self, gen: u64) {
         let mut p = self.proc.lock().unwrap();
+        if p.gen != gen {
+            return; // 本泵服务的进程已被杀停替换（换用户/紧急停止）：当前句柄属新 RT，不动
+        }
         p.child = None;
         p.stdin = None;
         p.ready = false;
@@ -142,6 +163,33 @@ impl Shared {
             // 通道 drop 即让等待方收到 Disconnected
             drop(tx);
         }
+    }
+
+    /// 泵线程逐行自检：false=本泵服务的那一代 RT 已被杀停替换，应立即退出
+    /// （不再喂缓存/不再 emit——旧用户的尾部事件不得写进新用户的界面）
+    fn is_current_gen(&self, gen: u64) -> bool {
+        self.proc.lock().unwrap().gen == gen
+    }
+
+    /// 杀停当前 RT 并清空在途 REQ（D40 自 ensure_running 残留清理块抽出：换用户/
+    /// 紧急停止/握手失败残留同走此路）。调用方须持有 spawn_lock；代际自增——旧泵
+    /// 此后读到的一切都不再属于当前代。返回是否确有进程被杀
+    fn kill_child(&self) -> bool {
+        let mut p = self.proc.lock().unwrap();
+        p.gen += 1;
+        p.ready = false;
+        let killed = if let Some(mut c) = p.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+            true
+        } else {
+            false
+        };
+        p.stdin = None;
+        for (_, tx) in p.pending.drain() {
+            drop(tx);
+        }
+        killed
     }
 
     /// RT 侧 obo.renew 应答（D38 拍板 9/6：票据代整代全量重签；失败**不发票不回落**——
@@ -285,10 +333,24 @@ impl Shared {
     }
 }
 
+/// 用户作用域（D40）：switch_user 实际切换后通知跟随模块的重绑依据
+#[derive(Clone, Debug)]
+pub struct UserScope {
+    /// 当前用户 uid（未登录空串）
+    pub uid: String,
+    /// 用户级数据目录（未登录 None）
+    pub data_dir: Option<PathBuf>,
+}
+
+type UserSwitchHook = Arc<dyn Fn(&UserScope) + Send + Sync>;
+
 /// bbrt 宿主
 pub struct AgentHost {
     shared: Arc<Shared>,
     bin: PathBuf,
+    /// 固定总入口根（~/.baobaochat，2026-11-27 三次收正）：外部接入面端口/令牌、
+    /// bbrt.log、调度锁、公司日历、地址索引与默认数据根兜底（data/）所在；
+    /// appData 不再存放任何业务数据。用户数据一律走 [`AgentHost::user_data_dir`]（D40）
     data_dir: PathBuf,
     gateway: String,
     static_token: Option<String>,
@@ -298,6 +360,8 @@ pub struct AgentHost {
     /// B3：本地工具面 hub（attach_ext_hub 注入；push_mcp_assembly 时轮换
     /// local token 并供给 /mcp/local——schedule_* 壳本地工具）
     ext_hub: Mutex<Option<std::sync::Arc<crate::ext_agent::ExtHub>>>,
+    /// D40 用户切换跟随者（on_user_switch 登记的回调，switch_user 实际切换后逐个通知）
+    user_hooks: Mutex<Vec<UserSwitchHook>>,
 }
 
 impl AgentHost {
@@ -315,12 +379,14 @@ impl AgentHost {
         let static_token = std::env::var("BBC_RT_TOKEN").ok().filter(|t| !t.is_empty());
         Self {
             ext_hub: Mutex::new(None),
+            user_hooks: Mutex::new(Vec::new()),
             shared: Arc::new(Shared {
                 proc: Mutex::new(ProcState {
                     child: None,
                     stdin: None,
                     pending: HashMap::new(),
                     ready: false,
+                    gen: 0,
                 }),
                 sessions: Mutex::new(Vec::new()),
                 token: Mutex::new(None),
@@ -342,8 +408,160 @@ impl AgentHost {
         }
     }
 
+    /// 固定总入口根（~/.baobaochat，2026-11-27 三次收正）：设备号/外部接入面端口与
+    /// 令牌/bbrt.log/调度锁/公司日历/地址索引所在；`data/` 子目录是未初始化时的
+    /// 默认数据根父目录。用户数据一律走 [`Self::user_data_dir`]（D40）
     pub fn data_dir(&self) -> &PathBuf {
         &self.data_dir
+    }
+
+    /// 用户级数据根（D40）= `<根工作空间>/u-{uid}`：runtime.db、记忆、插件/技能/专家、
+    /// 个人 MCP、定时任务、附件授权等一切用户数据的落盘点——换账号互不可见。
+    /// 根工作空间解析（四次收正）：规范目录地址索引命中=自选位置；缺失=未初始化，
+    /// 回落默认 `~/.baobaochat`（启动向导一次性初始化，headless 期间兜底可用）。
+    /// 未登录 Err（登出即 RT 已停，会话类命令无从谈起）
+    pub fn user_data_dir(&self) -> Result<PathBuf, String> {
+        let (uid, _) = self.current_user();
+        Self::user_dir_full(&self.data_dir, &uid)
+    }
+
+    /// 用户目录解析单源：根工作空间（规范目录索引）+ uid。user_data_dir/user_scope
+    /// /relocate 共用，保证多处看到同一位置
+    fn user_dir_full(machine_root: &Path, uid: &str) -> Result<PathBuf, String> {
+        let name = user_dir_name(uid)?;
+        Ok(crate::workspace_root::resolve_root(machine_root).join(name))
+    }
+
+    /// 当前用户作用域（D40；跟随模块重绑的依据）
+    pub fn user_scope(&self) -> UserScope {
+        let (uid, _) = self.current_user();
+        let data_dir = Self::user_dir_full(&self.data_dir, &uid).ok();
+        UserScope { uid, data_dir }
+    }
+
+    /// 当前用户的默认工作空间（与 RT 的 default_user_workspace 同源——RT 侧经
+    /// env BBC_RT_DEFAULT_WORKSPACE 拿到同一路径）：进程 env 已设则原样透传
+    /// （测试/联调逃生口，不分区也不随搬移）；否则恒=`<用户数据根>/workspace`
+    /// （三次收正：不再分居 ~/.baobaochat，工作区随数据根整体搬移）
+    pub fn user_workspace(&self) -> Result<PathBuf, String> {
+        if let Some(p) = std::env::var("BBC_RT_DEFAULT_WORKSPACE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(PathBuf::from(p));
+        }
+        Ok(self.user_data_dir()?.join("workspace"))
+    }
+
+    /// 工作区是否为进程 env 逃生口钉死（钉死=不可搬移，get/set 命令据此降级）
+    pub fn workspace_env_pinned(&self) -> bool {
+        std::env::var("BBC_RT_DEFAULT_WORKSPACE")
+            .ok()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 运行中会话数（搬移守卫：有在跑会话不许搬库）
+    pub fn running_session_count(&self) -> usize {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.status == "running" || s.status.starts_with("waiting"))
+            .count()
+    }
+
+    /// 挪动**根工作空间**到新位置（四次收正：启动向导初始化 / 设置页整体迁移动 /
+    /// 回默认位置=new_root 传 `~/.baobaochat`，索引指向默认而非清除——清除会被判定
+    /// 为未初始化重新触发向导）。**不分用户**：所有 `u-{uid}` 一起搬（大家一起迁移）。
+    ///
+    /// 流程：杀 RT（持 sqlite/日志句柄，Windows 文件锁须先于搬文件）→ 搬旧根下全部
+    /// `u-{uid}` 用户目录到新根 → 写规范目录索引 → 通知跟随者按当前作用域重绑
+    /// （定时任务/附件授权/外部任务表，与 switch_user 同一条 hooks 链；未登录时作用
+    /// 域为空=纯解绑，登录用户启动向导场景天然安全）。
+    /// 搬移失败时旧目录保持完整（拷贝阶段不动源），RT 由下条命令在旧位置惰性重拉，
+    /// 索引未写=解析仍指旧位置，状态一致。
+    /// 幂等初始化：未初始化（索引缺失）且目标=当前解析位置（即启动向导选「使用默认
+    /// 位置」）→ 跳过搬移只写索引+回调，不报「目标位置与当前相同」。
+    pub fn relocate_workspace_root(&self, new_root: &Path) -> Result<(), String> {
+        let old_root = crate::workspace_root::resolve_root(&self.data_dir);
+        let uninitialized = !crate::workspace_root::is_initialized(&self.data_dir);
+        let old_canon = std::fs::canonicalize(&old_root).unwrap_or_else(|_| old_root.clone());
+        let new_canon = std::fs::canonicalize(new_root).unwrap_or_else(|_| new_root.to_path_buf());
+        if old_canon == new_canon {
+            if uninitialized {
+                // 启动向导选了默认位置：目录已在兜底处，仅落索引完成初始化
+                crate::workspace_root::write_root_index(&self.data_dir, new_root)?;
+                let scope = self.user_scope();
+                let hooks = self.user_hooks.lock().unwrap().clone();
+                for hook in hooks {
+                    hook(&scope);
+                }
+                return Ok(());
+            }
+            return Err("目标位置与当前相同".into());
+        }
+        // 杀 RT 先于搬文件
+        self.shared.kill_child();
+        self.shared.sessions.lock().unwrap().clear();
+        // 搬全部用户目录（u-* 前缀命名空间；非 u-* 的陌生条目留在原地不拖走）
+        if old_root.exists() {
+            std::fs::create_dir_all(new_root).map_err(|e| format!("目标目录创建失败: {e}"))?;
+            let mut moved = 0usize;
+            for entry in std::fs::read_dir(&old_root).map_err(|e| format!("旧根读取失败: {e}"))? {
+                let entry = entry.map_err(|e| format!("旧根遍历失败: {e}"))?;
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with("u-") || !entry.path().is_dir() {
+                    continue;
+                }
+                crate::workspace_root::move_dir(&entry.path(), &new_root.join(&name))?;
+                moved += 1;
+            }
+            if moved == 0 {
+                let _ = std::fs::remove_dir(new_root); // 空根迁移：清掉刚建的目标目录
+            }
+        } else {
+            std::fs::create_dir_all(new_root).map_err(|e| format!("目标目录创建失败: {e}"))?;
+        }
+        crate::workspace_root::write_root_index(&self.data_dir, new_root)?;
+        // 通知跟随者按当前作用域重绑（同 switch_user 一条链）
+        let scope = self.user_scope();
+        let hooks = self.user_hooks.lock().unwrap().clone();
+        for hook in hooks {
+            hook(&scope);
+        }
+        Ok(())
+    }
+
+    /// 登记用户切换跟随者（D40；lib.rs setup 装配期调用）：switch_user 每次实际
+    /// 切换后按新作用域回调——定时任务 Store 重绑、附件授权清单重载、外部任务表清空
+    pub fn on_user_switch(&self, hook: UserSwitchHook) {
+        self.user_hooks.lock().unwrap().push(hook);
+    }
+
+    /// 请求归属令牌（D40）：进入命令时的 uid；写 RT 前复核未变——排队等 RT 期间
+    /// 用户被切换则作废，旧用户的请求不得落进新用户的 RT
+    fn request_scope(&self) -> Result<String, String> {
+        let (uid, _) = self.current_user();
+        if uid.is_empty() {
+            Err(NOT_LOGGED_IN.into())
+        } else {
+            Ok(uid)
+        }
+    }
+
+    fn scope_valid(&self, scope: &str) -> bool {
+        self.current_user().0 == scope
+    }
+
+    fn check_scope(&self, scope: &str) -> Result<(), String> {
+        if self.scope_valid(scope) {
+            Ok(())
+        } else {
+            Err(USER_SWITCHED.into())
+        }
     }
 
     /// D35：日历同步用——当前 access token（未登录 None）
@@ -454,29 +672,67 @@ impl AgentHost {
         *self.shared.obo_scopes.lock().unwrap() = perms.to_vec();
     }
 
-    /// 登出清缓存（D28 批0/Q0-3）：token 与用户归零。RT 侧已持有的 token 靠
-    /// ≤15min 自然过期（协议无 obo.token 空值语义，不新增）；此后 obo.renew
-    /// 因无缓存不答——RT needs_renew 空缓存不请求，理论不达
+    /// 登出清缓存（D28 批0/Q0-3）：token 归零 + 切到空用户。
+    /// D40 起登出即停 RT（持 spawn_lock 杀停——上一个用户的票/会话句柄随之作废，
+    /// 不再靠 ≤15min 自然过期）、清会话缓存、通知定时任务解绑等
     pub fn clear_token(&self) {
         *self.shared.token.lock().unwrap() = None;
-        *self.shared.user.lock().unwrap() = (String::new(), String::new());
+        self.switch_user("", "");
     }
 
     /// 登录用户信息（D22/L4）：装配器替换 ${BBC_USER_ID}/${BBC_USER_NAME} 用；
     /// 更新后重推装配（换账号 → stdio env 随新 spawn 生效；HTTP 的 TOKEN 是
     /// RT 动态替换不受影响）。失败仅告警（装配重推自愈）
     pub fn set_user(&self, user_id: &str, user_name: &str) -> Result<(), String> {
-        {
-            let mut u = self.shared.user.lock().unwrap();
-            if u.0 == user_id && u.1 == user_name {
-                return Ok(()); // 未变不重推
-            }
-            *u = (user_id.to_string(), user_name.to_string());
+        let (old_id, old_name) = self.current_user();
+        let switched = self.switch_user(user_id, user_name);
+        if !switched && old_id == user_id && old_name == user_name {
+            return Ok(()); // 未变不重推
         }
         if let Err(e) = self.push_mcp_assembly() {
             eprintln!("[bbc-bridge] 用户变更装配重推失败（降级）: {e}");
         }
         Ok(())
+    }
+
+    /// 用户切换唯一入口（D40 按用户分区）。返回是否发生了切换：
+    /// - uid 未变（含仅姓名变化）：false，只同步姓名，无切换语义
+    /// - uid 变化：持 `spawn_lock` 杀停旧 RT → 清会话缓存与受众集合 → 写入新用户，
+    ///   锁外通知跟随模块按新作用域重绑（定时任务/附件授权/外部任务表）
+    ///
+    /// 不拉起新 RT——登录链路只等这一步（毫秒级），RT 由后续首个命令惰性拉起。
+    /// **须先于一切会话类命令**：前端登录时 await `auth_switch_user` 返回后才落
+    /// 登录态，保证随后的命令恒落新用户目录。空 uid=登出（作用域 data_dir=None）
+    pub fn switch_user(&self, user_id: &str, user_name: &str) -> bool {
+        {
+            let mut u = self.shared.user.lock().unwrap();
+            if u.0 == user_id {
+                u.1 = user_name.to_string();
+                return false;
+            }
+        }
+        let guard = self.shared.spawn_lock.lock().unwrap();
+        let switched = {
+            let mut u = self.shared.user.lock().unwrap();
+            if u.0 == user_id {
+                false // 排队等锁期间别的线程已切到同一用户
+            } else {
+                self.shared.kill_child();
+                self.shared.sessions.lock().unwrap().clear();
+                self.shared.audiences.lock().unwrap().clear();
+                *u = (user_id.to_string(), user_name.to_string());
+                true
+            }
+        };
+        drop(guard);
+        if switched {
+            let scope = self.user_scope();
+            let hooks = self.user_hooks.lock().unwrap().clone();
+            for hook in hooks {
+                hook(&scope);
+            }
+        }
+        switched
     }
 
     /// 当前登录用户（工号/姓名；未登录空串）
@@ -504,22 +760,14 @@ impl AgentHost {
                 return Ok(());
             }
         }
-        {
-            // 上次握手失败的残留进程：先清（bbrt 等首条 initialize 有 10s 窗口，超时自杀）
-            let mut p = self.shared.proc.lock().unwrap();
-            if let Some(mut c) = p.child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-            p.stdin = None;
-            p.ready = false;
-            for (_, tx) in p.pending.drain() {
-                drop(tx);
-            }
-        }
-        let ready_rx = self.spawn_child()?;
+        // D40：数据目录在锁内取值——排队等锁期间用户可能已被 switch_user 换掉，
+        // 锁外取值会把旧用户的目录配给新用户。未登录在此拒绝
+        let user_dir = self.user_data_dir()?;
+        // 上次握手失败的残留进程：先清（bbrt 等首条 initialize 有 10s 窗口，超时自杀）
+        self.shared.kill_child();
+        let ready_rx = self.spawn_child(&user_dir)?;
         // initialize 必须是首条（协议硬约束）；dataDir 字段与 env 双通道（RT 当前只认 env）
-        let init = json!({ "protocolVersion": 1, "capabilities": ["session", "tools", "memory", "reports"], "dataDir": self.data_dir.display().to_string() });
+        let init = json!({ "protocolVersion": 1, "capabilities": ["session", "tools", "memory", "reports"], "dataDir": user_dir.display().to_string() });
         self.request_inner("initialize", init)?;
         // 静态 token 兜底（dev-token 联调；正式 token 经 auth_set_token → obo.token）
         if let Some(t) = &self.static_token {
@@ -552,9 +800,11 @@ impl AgentHost {
         self.push_mcp_assembly_inner()
     }
 
-    /// 全量装配 → mcp.config（NTF）+ tools.reload{plugin}（skills 多根重扫）
+    /// 全量装配 → mcp.config（NTF）+ tools.reload{plugin}（skills 多根重扫）。
+    /// 插件/个人两源读当前用户目录（D40）——另一账号装的对本账号不可见
     fn push_mcp_assembly_inner(&self) -> Result<(), String> {
         let user = self.current_user();
+        let user_dir = self.user_data_dir()?;
         // B3：本地工具面——每次装配轮换 token（旧 runtime 已死，新 runtime 独占）
         let mut local = None;
         if let Some(hub) = self.ext_hub.lock().unwrap().as_ref() {
@@ -568,7 +818,7 @@ impl AgentHost {
                 local = Some((hub.bound_port(), token));
             }
         }
-        let servers = assemble_mcp_servers(&self.data_dir, &self.gateway, &user, local);
+        let servers = assemble_mcp_servers(&user_dir, &self.gateway, &user, local);
         // 受众集合随装配更新（D38 §3.1：没装就没受众；卸载/禁用即消失）
         {
             let auds = collect_audiences(&servers);
@@ -584,20 +834,28 @@ impl AgentHost {
         Ok(())
     }
 
-    fn spawn_child(&self) -> Result<mpsc::Receiver<()>, String> {
+    /// 拉起 RT（调用方持 spawn_lock 且已取好用户目录）。`user_dir`=当前用户的
+    /// 数据根（D40）：runtime.db/记忆/技能/专家全在其下，经 env 注入，RT 零改动
+    fn spawn_child(&self, user_dir: &Path) -> Result<mpsc::Receiver<()>, String> {
         if self.shared.halted.load(Ordering::SeqCst) {
             // 紧急停止后的首次命令=显式恢复
             self.shared.halted.store(false, Ordering::SeqCst);
         }
-        std::fs::create_dir_all(&self.data_dir).map_err(|e| format!("数据目录创建失败: {e}"))?;
+        std::fs::create_dir_all(user_dir).map_err(|e| format!("数据目录创建失败: {e}"))?;
         if !self.bin.exists() {
             return Err(format!(
                 "bbrt 二进制不存在（{}）；先 cargo build -p bbrt 或设 BBC_RT_BIN",
                 self.bin.display()
             ));
         }
+        // 默认用户工作空间同批注入（D40）：RT 侧 default_user_workspace 认同一 env，
+        // 日常/任务/定时会话的沙箱根与落盘目录随用户走
+        let workspace = self.user_workspace()?;
+        let (uid, _) = self.current_user();
+        std::fs::create_dir_all(&self.data_dir).ok();
         // stderr 落盘（append）：Runtime 告警/panic 可观测（2026-11-10 内嵌卡
-        // 卡死排查——inherit 在桌面形态无处可看；stdout 是协议通道不能动）
+        // 卡死排查——inherit 在桌面形态无处可看；stdout 是协议通道不能动）。
+        // 日志留机器级根（跨用户连续，排障不必换目录翻）
         let mut err_log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -608,14 +866,18 @@ impl AgentHost {
             use std::io::Write as _;
             let _ = writeln!(
                 f,
-                "── spawn: gateway={} bin={}",
+                "── spawn: gateway={} bin={} uid={} data={} workspace={}",
                 self.gateway,
-                self.bin.display()
+                self.bin.display(),
+                uid,
+                user_dir.display(),
+                workspace.display()
             );
         }
         let mut child = Command::new(&self.bin);
         child
-            .env("BBC_RT_DATA_DIR", &self.data_dir)
+            .env("BBC_RT_DATA_DIR", user_dir)
+            .env("BBC_RT_DEFAULT_WORKSPACE", &workspace)
             .env("BBC_RT_GATEWAY", &self.gateway)
             // 公司域 MCP 网关（D18 §3.5：agent 经 im_history 自读会话上下文等
             // 公司域能力；命名 corp → 工具命名空间 mcp.corp.*）
@@ -650,11 +912,15 @@ impl AgentHost {
         let stdin = child.stdin.take().ok_or("stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("stdout 不可用")?;
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let gen;
         {
             let mut p = self.shared.proc.lock().unwrap();
+            // 新代（D40）：此前若有旧泵未退，其 gen 已因 kill_child/本次自增而过期
+            p.gen += 1;
             p.child = Some(child);
             p.stdin = Some(stdin);
             p.ready = false;
+            gen = p.gen;
         }
         // 事件泵：行读 → obo.renew 应答 / reply_to 关联 / UNT → 键名归一 → 会话缓存 → emit。
         // stream.delta 合批（2026-11-11 卡顿修复）：每 token 一条 delta emit 进
@@ -685,6 +951,12 @@ impl AgentHost {
             }
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
+                // D40 代际自检：本泵服务的 RT 已被杀停替换即退出（防旧用户尾部事件
+                // 写进新用户的缓存/界面，也防 EOF 收尾清掉新 RT 的句柄）
+                if !shared.is_current_gen(gen) {
+                    eprintln!("[pump] EXIT stale-gen {gen}"); // TEMP 排错（验收后移除）
+                    return;
+                }
                 let line = match line {
                     Ok(l) => l,
                     Err(e) => {
@@ -706,7 +978,7 @@ impl AgentHost {
                     eprintln!("[pump] evt {msg_type}");
                 }
                 if msg_type == "runtime.ready" {
-                    shared.mark_ready();
+                    shared.mark_ready(gen);
                     let _ = ready_tx.send(());
                 }
                 if msg_type == "obo.renew" {
@@ -744,10 +1016,13 @@ impl AgentHost {
                 shared.apply_session_event(&msg_type, &env["payload"]);
                 emit(normalize_event(&msg_type, env["payload"].clone()));
             }
+            eprintln!("[pump] EXIT eof（bbrt stdout 关闭）"); // TEMP 排错
+            if !shared.is_current_gen(gen) {
+                return; // 已被新一代替换：收尾交给新泵/切换方
+            }
             flush_deltas!();
             // EOF：Runtime 退出——标记 down + 壳自产 runtime.state（前端未知类型忽略）
-            eprintln!("[pump] EXIT eof（bbrt stdout 关闭）"); // TEMP 排错
-            shared.mark_down();
+            shared.mark_down(gen);
             emit(
                 json!({ "type": "runtime.state", "session_id": null, "state": "down", "reason": "process-exited" }),
             );
@@ -756,9 +1031,12 @@ impl AgentHost {
     }
 
     /// REQ：ensure 运行 + 写 stdin + 等 reply_to 回执（同步阻塞——调用方均为
-    /// 声明 (async) 的 Tauri 命令，跑在 async_runtime 线程池，不占主线程）
+    /// 声明 (async) 的 Tauri 命令，跑在 async_runtime 线程池，不占主线程）。
+    /// D40 归属复核：排队等 RT 期间用户被切换则作废（见 request_scope）
     pub fn request(&self, msg_type: &str, payload: Value) -> Result<Value, String> {
+        let scope = self.request_scope()?;
         self.ensure_running()?;
+        self.check_scope(&scope)?;
         self.request_inner(msg_type, payload)
     }
 
@@ -785,9 +1063,11 @@ impl AgentHost {
         }
     }
 
-    /// fire-and-forget（model.switch 等无成对回执）
+    /// fire-and-forget（model.switch 等无成对回执）；归属复核同 request（D40）
     pub fn fire(&self, msg_type: &str, payload: Value) -> Result<(), String> {
+        let scope = self.request_scope()?;
         self.ensure_running()?;
+        self.check_scope(&scope)?;
         self.fire_inner(msg_type, payload)
     }
 
@@ -967,21 +1247,35 @@ impl AgentHost {
         )
     }
 
-    /// 紧急停止：杀 Runtime + 未决 REQ 全部失败（D09 §4.6）
+    /// 紧急停止：杀 Runtime + 未决 REQ 全部失败（D09 §4.6）。持 spawn_lock——
+    /// 不与正在握手的 ensure_running 抢同一进程句柄
     pub fn emergency_stop(&self) -> Value {
-        let mut p = self.shared.proc.lock().unwrap();
-        let killed = if p.child.as_mut().is_some_and(|c| c.kill().is_ok()) {
-            1u64
-        } else {
-            0
-        };
-        let cancelled = p.pending.len() as u64;
-        p.child = None;
-        p.stdin = None;
-        p.ready = false;
-        drop(p);
+        let _guard = self.shared.spawn_lock.lock().unwrap();
+        let cancelled = self.shared.proc.lock().unwrap().pending.len() as u64;
+        let killed = if self.shared.kill_child() { 1u64 } else { 0u64 };
         self.shared.halted.store(true, Ordering::SeqCst);
         json!({ "killed_pids": killed, "cancelled_requests": cancelled })
+    }
+}
+
+/// 用户目录名（D40）：`u-{uid}`。uid 即服务端 users.id（bigint 主键、全局唯一，
+/// 实际恒为十进制数字串）；仍做白名单校验防异常值进路径——分隔符/控制字符/盘符
+/// 冒号等一律拒（调用方按未登录处理，不落盘）。空 uid=未登录
+fn user_dir_name(uid: &str) -> Result<String, String> {
+    if uid.is_empty() {
+        return Err(NOT_LOGGED_IN.into());
+    }
+    let legal = uid.len() <= 64
+        && uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if legal {
+        Ok(format!("u-{uid}"))
+    } else {
+        Err(format!(
+            "用户标识非法，无法定位数据目录（长度 {}）",
+            uid.len()
+        ))
     }
 }
 
@@ -1223,7 +1517,7 @@ fn assemble_mcp_servers(
             continue;
         };
         let root = ver_dir.display().to_string();
-        let config = crate::plugin_commands::read_plugin_config(&base);
+        let config = crate::plugin_commands::read_plugin_config(&base, &user.0);
         for (name, def) in servers {
             if taken.contains(name) {
                 eprintln!("[bbc-bridge] 插件 {id} MCP server 名 '{name}' 与系统级/先到冲突，跳过");
@@ -1277,7 +1571,8 @@ fn append_personal(
     taken: &mut Vec<String>,
     user: &(String, String),
 ) {
-    for (name, def) in crate::mcp_commands::read_personal_servers(data_dir) {
+    // 钥匙串账号带 uid 前缀（D40）：secret 合并按当前用户查
+    for (name, def) in crate::mcp_commands::read_personal_servers(data_dir, &user.0) {
         if taken.contains(&name) {
             eprintln!("[bbc-bridge] 个人 MCP server 名 '{name}' 与系统级/插件级冲突，跳过");
             continue;
@@ -1651,6 +1946,7 @@ mod tests {
                 stdin: None,
                 pending: HashMap::new(),
                 ready: false,
+                gen: 0,
             }),
             sessions: Mutex::new(vec![SessionCache {
                 id: "s1".into(),
@@ -1697,6 +1993,257 @@ mod tests {
             &json!({ "sessionId": "ghost", "restored": false }),
         );
         assert_eq!(shared.sessions.lock().unwrap()[0].status, "starting");
+    }
+
+    // ── D40：本地数据按用户分区（目录名/切换/未登录拒绝/请求归属/泵代际）──
+
+    fn host_for(dir: &Path) -> AgentHost {
+        AgentHost::new(dir.to_path_buf(), Arc::new(|_| {}))
+    }
+
+    /// 工作空间解析覆写（accounts/默认根）是进程级全局：改写它的测试必须串行，
+    /// 否则并行用例读到别人的覆写值（relocate/switch_user 两用例互踩实测）
+    static WS_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bbc-d40-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn cache_row(id: &str) -> SessionCache {
+        SessionCache {
+            id: id.into(),
+            title: String::new(),
+            workspace: String::new(),
+            mode: "ask".into(),
+            model_override: None,
+            status: "idle".into(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn user_dir_name_accepts_uid_rejects_path_chars() {
+        assert_eq!(user_dir_name("7").unwrap(), "u-7");
+        assert_eq!(user_dir_name("a-b_C9").unwrap(), "u-a-b_C9");
+        assert!(user_dir_name("").unwrap_err().contains("未登录"));
+        for bad in ["../x", "a/b", "a\\b", "C:d", "a b", "名字", "\u{1}"] {
+            assert!(user_dir_name(bad).is_err(), "应拒: {bad:?}");
+        }
+        assert!(user_dir_name(&"x".repeat(65)).is_err(), "超长应拒");
+    }
+
+    #[test]
+    fn switch_user_rescopes_data_dir_and_clears_caches() {
+        let _guard = WS_OVERRIDE_LOCK.lock().unwrap();
+        let dir = tmp_dir("switch");
+        crate::workspace_root::use_default_root_for_test(Some(dir.join("ws")));
+        let host = host_for(&dir);
+        let env_workspace = std::env::var("BBC_RT_DEFAULT_WORKSPACE").is_ok();
+        // 未登录：无用户级目录、会话类命令拒绝
+        assert!(host.user_data_dir().is_err());
+        if !env_workspace {
+            assert!(host.user_workspace().is_err());
+        }
+        assert!(host.request("x", json!({})).unwrap_err().contains("未登录"));
+
+        // 预置上一个用户的缓存痕迹 + 跟随者
+        host.shared.sessions.lock().unwrap().push(cache_row("old"));
+        host.shared
+            .audiences
+            .lock()
+            .unwrap()
+            .push(("bbc-aigw".into(), vec![]));
+        let seen: Arc<Mutex<Vec<(String, Option<PathBuf>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        host.on_user_switch(Arc::new(move |s| {
+            sink.lock()
+                .unwrap()
+                .push((s.uid.clone(), s.data_dir.clone()))
+        }));
+
+        assert!(host.switch_user("7", "张三"));
+        assert_eq!(host.user_data_dir().unwrap(), dir.join("ws").join("u-7"));
+        if !env_workspace {
+            assert_eq!(user_workspace_suffix(&host), "u-7/workspace");
+        }
+        assert!(
+            host.shared.sessions.lock().unwrap().is_empty(),
+            "切换须清会话缓存"
+        );
+        assert!(
+            host.shared.audiences.lock().unwrap().is_empty(),
+            "切换须清受众集合"
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [("7".to_string(), Some(dir.join("ws").join("u-7")))]
+        );
+
+        // 同 uid 仅改名：不算切换、不触发跟随者
+        assert!(!host.switch_user("7", "李四"));
+        assert_eq!(host.current_user().1, "李四");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // 换用户：目录随 uid 变
+        assert!(host.switch_user("8", "王五"));
+        assert_eq!(host.user_data_dir().unwrap(), dir.join("ws").join("u-8"));
+
+        // 登出：切到空用户，作用域无目录
+        assert!(host.switch_user("", ""));
+        assert!(host.user_data_dir().is_err());
+        assert_eq!(
+            seen.lock().unwrap().last().unwrap(),
+            &("".to_string(), None)
+        );
+        crate::workspace_root::use_default_root_for_test(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// user_workspace 的路径尾两段（~/.baobaochat/<u-uid>/workspace）——HOME 各机不同只比尾部
+    fn user_workspace_suffix(host: &AgentHost) -> String {
+        let ws = host.user_workspace().unwrap();
+        let parts: Vec<_> = ws
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        parts[parts.len() - 2..].join("/")
+    }
+
+    /// 挪动根工作空间全链路（四次收正 2026-11-27）：默认→自选（**全部用户一起搬**
+    /// /索引落规范目录/跟随者按当前作用域回调/工作区解析跟走）→ 回默认（搬回+索引
+    /// 改指默认）；未初始化同位=幂等只落索引。默认根覆写隔离真 HOME；索引随宿主
+    /// 参数走（machine_root）天然自密
+    #[test]
+    fn relocate_workspace_root_moves_all_users_together() {
+        let _guard = WS_OVERRIDE_LOCK.lock().unwrap();
+        let dir = tmp_dir("relocate");
+        let custom = dir.join("custom-root");
+        let default_root = dir.join("ws");
+        crate::workspace_root::use_default_root_for_test(Some(default_root.clone()));
+        let host = host_for(&dir); // machine_root=dir：索引落 dir/workspace-root.json
+        assert!(host.switch_user("7", "张三"));
+
+        // 预置默认根下两个用户的数据 + 跟随者捕获
+        let u7 = default_root.join("u-7");
+        let u8 = default_root.join("u-8");
+        std::fs::create_dir_all(u7.join("eco")).unwrap();
+        std::fs::write(u7.join("runtime.db"), "db-7").unwrap();
+        std::fs::create_dir_all(&u8).unwrap();
+        std::fs::write(u8.join("runtime.db"), "db-8").unwrap();
+        let seen: Arc<Mutex<Vec<Option<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        host.on_user_switch(Arc::new(move |s| {
+            sink.lock().unwrap().push(s.data_dir.clone())
+        }));
+
+        // 未初始化 + 同位（启动向导选「使用默认位置」）：幂等只落索引，不报错不搬移
+        host.relocate_workspace_root(&default_root).unwrap();
+        assert!(crate::workspace_root::is_initialized(&dir));
+        assert!(u7.join("runtime.db").exists()); // 位置未动
+
+        // 默认 → 自选：全部用户一起搬 + 索引写入 + 解析跟走 + hooks 新作用域
+        host.relocate_workspace_root(&custom).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(custom.join("u-7/runtime.db")).unwrap(),
+            "db-7"
+        );
+        assert_eq!(
+            std::fs::read_to_string(custom.join("u-8/runtime.db")).unwrap(),
+            "db-8"
+        );
+        assert!(!u7.exists() && !u8.exists());
+        assert_eq!(host.user_data_dir().unwrap(), custom.join("u-7"));
+        assert!(!crate::workspace_root::is_default_location(&dir));
+        if !host.workspace_env_pinned() {
+            assert_eq!(
+                host.user_workspace().unwrap(),
+                custom.join("u-7/workspace")
+            );
+        }
+        assert_eq!(
+            *seen.lock().unwrap().last().unwrap(),
+            Some(custom.join("u-7"))
+        );
+
+        // 自选 → 默认：一起搬回 + 索引改指默认（不清除，清除=重新触发启动向导）
+        host.relocate_workspace_root(&default_root).unwrap();
+        assert!(std::fs::read_to_string(u7.join("runtime.db")).unwrap() == "db-7");
+        assert!(std::fs::read_to_string(u8.join("runtime.db")).unwrap() == "db-8");
+        assert!(!custom.join("u-7").exists());
+        assert!(crate::workspace_root::is_default_location(&dir));
+        assert_eq!(host.user_data_dir().unwrap(), u7);
+        if !host.workspace_env_pinned() {
+            assert_eq!(user_workspace_suffix(&host), "u-7/workspace");
+        }
+
+        crate::workspace_root::use_default_root_for_test(None); // 还原覆写防泄漏
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_token_stops_previous_user() {
+        let dir = tmp_dir("logout");
+        let host = host_for(&dir);
+        host.switch_user("7", "张三");
+        host.shared.sessions.lock().unwrap().push(cache_row("s7"));
+        *host.shared.token.lock().unwrap() = Some(("t".into(), 0));
+        host.clear_token();
+        assert!(host.user_data_dir().is_err(), "登出后无用户级目录");
+        assert!(
+            host.shared.sessions.lock().unwrap().is_empty(),
+            "登出须清会话缓存"
+        );
+        assert!(host.shared.token.lock().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_is_voided_when_user_switched_while_waiting() {
+        // 归属复核：进入命令时记下 uid，等 RT 期间被切换则作废
+        let dir = tmp_dir("scope");
+        let host = host_for(&dir);
+        host.switch_user("7", "张三");
+        let scope = host.request_scope().unwrap();
+        assert!(host.check_scope(&scope).is_ok());
+        host.switch_user("8", "王五");
+        assert!(!host.scope_valid(&scope));
+        assert!(host.check_scope(&scope).unwrap_err().contains("用户已切换"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pump_generation_guards_stale_callbacks() {
+        let (shared, _) = shared_with_starting_session();
+        // 当前代=0：正常收尾生效
+        let (tx, _rx) = mpsc::channel();
+        shared.proc.lock().unwrap().pending.insert("h-1".into(), tx);
+        assert!(shared.is_current_gen(0));
+        shared.mark_ready(0);
+        assert!(shared.proc.lock().unwrap().ready);
+        // 杀停（换用户）：代际自增，在途 REQ 清空
+        assert!(!shared.kill_child(), "无进程可杀");
+        assert!(!shared.is_current_gen(0));
+        assert_eq!(shared.proc.lock().unwrap().gen, 1);
+        assert!(shared.proc.lock().unwrap().pending.is_empty());
+        // 新代拉起后，旧代泵的迟到回调不得动当前句柄
+        let (tx, _rx) = mpsc::channel();
+        shared.proc.lock().unwrap().pending.insert("h-2".into(), tx);
+        shared.mark_ready(0);
+        assert!(
+            !shared.proc.lock().unwrap().ready,
+            "旧代 mark_ready 不得置位新代"
+        );
+        shared.mark_down(0);
+        assert_eq!(
+            shared.proc.lock().unwrap().pending.len(),
+            1,
+            "旧代 EOF 不得清新代在途请求"
+        );
+        shared.mark_down(1);
+        assert!(shared.proc.lock().unwrap().pending.is_empty());
     }
 
     // ── D38 批5：统一身份装配（x-bbc-auth 解析/旧写法归一/stdio 拒装/受众=目的地）──

@@ -69,6 +69,7 @@ D15 v0.2 + D19 已实现资产（标注 D23 去向）：
 - **一次性迁移（bbrt 启动执行，幂等）**：既有用户级 slug.md 文件族逐条转 `{op:"add"}` 灌入 journal（四类→十类映射见 §3.1），重投影生成首个 USER.md，旧文件移 `archive/`；项目分区零迁移。
 - `BBC_MEMORY_ROOT` env 覆盖记忆根——测试/联调隔离（防 :8090 测试期 agent 脏记忆污染日常 USER.md；与 BBC_RT_DEFAULT_WORKSPACE 同族模式）。
 - P2 同步到来时：老根整体 mv 进 `u-{uid}/` 一层即完成按用户切分（拍板 #2），非重构。
+- **2026-11-27 [D40](D40-本地数据按用户分区详细设计.md) 兑现**：按用户分区当日落地，且范围从记忆扩到全部本地状态——`u-{uid}` 一层加在整个 `agent-runtime` 根上，记忆根实际为 `{dataDir}/u-{uid}/agent/memory/`（由壳注入 `BBC_RT_DATA_DIR`，bbrt 零改动）。拍板 #2「不做 user 身份键 / 人轴外包 OS 账号」随之作废；根目录存量按 D40 拍板 #2 零迁移作废、原地留存。
 
 ## 3. 公共层（global）设计
 

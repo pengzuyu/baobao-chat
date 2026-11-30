@@ -14,6 +14,7 @@ pub mod ext_agent;
 pub mod mcp_commands;
 pub mod plugin_commands;
 pub mod schedule;
+pub mod workspace_root;
 
 use std::sync::Arc;
 
@@ -135,6 +136,9 @@ pub fn run() {
             std::panic::set_hook(Box::new(|info| {
                 eprintln!("[bbc-panic] {info}");
             }));
+            // 钥匙串后端自检（2026-11-27）：keyring 未开平台 feature 时是内存 mock，密钥
+            // 静默不持久化。后台线程做一次往返探测（钥匙串 IO 不占主线程），mock 则告警
+            std::thread::spawn(auth_commands::keyring_self_check);
             // 窗口尺寸按显示器工作区收口（2026-11-23 Windows 真机：窗口高出屏幕导致
             // 贴底 UI 与贴边弹层落到可视区外，表现为「点了没反应」）
             if let Some(main_win) = app.get_webview_window("main") {
@@ -174,18 +178,23 @@ pub fn run() {
                 app.deep_link()
                     .on_open_url(move |event| forward(event.urls()));
             }
-            // Agent 宿主桥：数据目录={appData}/agent-runtime；事件泵→WebView（agent://event）
+            // Agent 宿主桥：机器级根=规范目录 {appData}/agent-runtime（四次收正
+            // 2026-11-27：device-id/接入面令牌/bbrt.log/调度锁/公司日历/根工作空间
+            // 地址索引都在这，随应用卸载规范管理）；根工作空间默认 ~/.baobaochat
+            // （启动向导一次性定位，全部用户 u-{uid} 隔离共居一处）；事件泵→WebView
             let handle = app.handle().clone();
             let data_dir = handle
                 .path()
                 .app_data_dir()
                 .map_err(|e| format!("app_data_dir 不可用: {e}"))?
                 .join("agent-runtime");
+            let _ = std::fs::create_dir_all(&data_dir);
             // 外部智能体接入面（D30 批1）：ExtHub 先建——emit 闭包 fan-out
             // （WebView + ExtHub.dispatch 任务状态机）+ 命令层防环查询共用
             let hub = Arc::new(ext_agent::ExtHub::new());
             let hub_emit = hub.clone();
-            // D35 定时任务：本地调度（tasks/runs/calendar）+ 事件旁路（会话状态→run）
+            // D35 定时任务：本地调度（tasks/runs/calendar）+ 事件旁路（会话状态→run）。
+            // 机器级目录只放调度锁与公司日历；任务/历史随用户登录重绑到 <根工作空间>/u-{uid}/schedules（D40）
             let schedule_store = schedule::Store::open(data_dir.join("schedules"))?;
             let schedule_rt = schedule::Runtime::new(app.handle().clone(), schedule_store);
             let rt_emit = schedule_rt.clone();
@@ -201,15 +210,24 @@ pub fn run() {
             host.attach_ext_hub(hub.clone()); // B3：/mcp/local 本地工具面（schedule_*）
             app.manage(host.clone());
             app.manage(hub.clone());
-            // 附件图片显示授权（2026-11-26）：清单落盘 appData + 启动恢复 webview
-            // asset scope（历史气泡缩略图重启不丢）；handle 已被 emit 闭包 move——
-            // 用 app.handle() 另取
-            let asset_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app_data_dir 不可用: {e}"))?;
-            let asset_grants = asset_grants::AssetGrants::load(asset_dir, Some(app.handle()));
-            app.manage(asset_grants);
+            // 附件图片显示授权（2026-11-26）：清单随用户数据目录走（D40），启动时未登录
+            // 不绑定；登录后重绑并把历史条目恢复进 webview asset scope
+            let asset_grants = Arc::new(asset_grants::AssetGrants::new(Some(app.handle().clone())));
+            app.manage(asset_grants.clone());
+            // D40 用户切换跟随（switch_user 实际切换后逐个回调）：定时任务 Store 重绑 /
+            // 附件授权清单重载 / 外部任务表清空
+            {
+                let rt = schedule_rt.clone();
+                host.on_user_switch(Arc::new(move |scope| rt.on_user_switch(scope)));
+            }
+            {
+                let assets = asset_grants.clone();
+                host.on_user_switch(Arc::new(move |scope| assets.rebind(scope.data_dir.clone())));
+            }
+            {
+                let hub_for_switch = hub.clone();
+                host.on_user_switch(Arc::new(move |_| hub_for_switch.clear_tasks()));
+            }
             // 调度线程：抢到单实例锁才跑（双开时只有首个实例执行任务）
             if !schedule::start(schedule_rt.clone(), host.clone()) {
                 eprintln!("[bbc-schedule] 另一个实例持有调度锁，本实例不跑定时任务");
@@ -248,6 +266,10 @@ pub fn run() {
             agent_commands::memory_list,
             agent_commands::memory_delete,
             agent_commands::memory_forget,
+            agent_commands::auth_switch_user,
+            agent_commands::workspace_root_get,
+            agent_commands::workspace_root_set,
+            agent_commands::workspace_root_reset,
             agent_commands::auth_set_token,
             agent_commands::auth_clear_token,
             auth_commands::device_id,

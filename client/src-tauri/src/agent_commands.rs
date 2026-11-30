@@ -71,7 +71,7 @@ pub fn agent_start_session(
 #[tauri::command(async)]
 pub fn agent_input(
     host: Host,
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     app: tauri::AppHandle,
     session_id: String,
     text: String,
@@ -163,7 +163,7 @@ pub fn agent_attach_stat(paths: Vec<String>) -> Result<Value, String> {
 /// inbox/ 后按普通附件引用。data 为 PNG/JPEG 原始字节（前端 Clipboard 从
 /// clipboardData 拿的 blob 字节）
 #[tauri::command(async)]
-pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
+pub fn agent_paste_image(host: Host, data_base64: String) -> Result<Value, String> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.as_bytes())
@@ -179,13 +179,8 @@ pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
         Some(0x52) => "webp",
         _ => return Err("剪贴板内容不是支持的图片格式".into()),
     };
-    // 用户工作空间 inbox（与 RT default_user_workspace 同源解析——BBC_RT_DEFAULT_WORKSPACE 优先）
-    let root = std::env::var("BBC_RT_DEFAULT_WORKSPACE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs_home().join(".baobaochat/workspace"));
-    let inbox = root.join("inbox");
+    // 用户工作空间 inbox：取宿主同源解析（D40 按用户分区——RT 侧拿的是同一路径）
+    let inbox = host.user_workspace()?.join("inbox");
     std::fs::create_dir_all(&inbox).map_err(|e| format!("inbox 目录创建失败：{e}"))?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -194,12 +189,6 @@ pub fn agent_paste_image(data_base64: String) -> Result<Value, String> {
     let path = inbox.join(format!("paste-{ts}.{ext}"));
     std::fs::write(&path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
     Ok(json!({ "path": path.to_string_lossy() }))
-}
-
-fn dirs_home() -> PathBuf {
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 /// 在文件管理器中定位文件（附件卡点击/预览定位；复用 opener 插件）
@@ -221,7 +210,7 @@ pub fn sys_grant_asset_paths(app: tauri::AppHandle, paths: Vec<String>) -> Resul
 /// 会话删除时的附件显示授权清理（agent_delete_session 内联调用；命令供测试/兜底）
 #[tauri::command(async)]
 pub fn agent_asset_revoke_session(
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     session_id: String,
 ) -> Result<Value, String> {
     let removed = assets.revoke_session(&session_id);
@@ -274,7 +263,7 @@ pub fn agent_stop(host: Host, session_id: String, reason: String) -> Result<Valu
 #[tauri::command(async)]
 pub fn agent_delete_session(
     host: Host,
-    assets: State<'_, crate::asset_grants::AssetGrants>,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
     session_id: String,
 ) -> Result<Value, String> {
     host.delete_session(&session_id)?;
@@ -403,10 +392,29 @@ pub fn agent_runs_list(host: Host, session_id: Option<String>) -> Result<Value, 
     Ok(json!({ "items": result["items"].clone() }))
 }
 
+/// 用户切换（D40 按用户分区）：登录链路**第一步**调用——停上一个用户的 RT、清会话
+/// 缓存、把数据目录切到 u-{uid}，并通知定时任务/附件授权/外部任务表重绑。
+/// 只切换不拉 RT（毫秒级返回）：前端 await 本命令后才落登录态、才发会话类命令，
+/// 保证它们恒落新用户目录。uid 未变时为空操作
+#[tauri::command(async)]
+pub fn auth_switch_user(
+    host: Host,
+    user_id: Option<String>,
+    user_name: Option<String>,
+) -> Result<(), String> {
+    let _ = host.switch_user(
+        user_id.as_deref().unwrap_or(""),
+        user_name.as_deref().unwrap_or(""),
+    );
+    Ok(())
+}
+
 /// 登录/刷新成功后下发 token（D28 批0/Q0-2：宿主持 access 试签 OBO → obo.token
 /// 下发 RT 的 OboCache；obo.renew 由桥真换签）。user_id/user_name（D22/L4）：
 /// 装配器静态替换 ${BBC_USER_ID}/${BBC_USER_NAME} 用——换账号触发装配重推（stdio
-/// env 是 spawn 快照）；did/perms：OBO agent_session_id 归因前缀与 scope（先于 token）
+/// env 是 spawn 快照）；did/perms：OBO agent_session_id 归因前缀与 scope。
+/// 顺序（D40）：**用户切换先于一切**——set_access_token 含一次阻塞换票 HTTP，用户
+/// 若排在其后写入，登录后的首批会话命令会拿到「未登录」
 #[tauri::command(async)]
 pub fn auth_set_token(
     host: Host,
@@ -417,20 +425,146 @@ pub fn auth_set_token(
     did: Option<String>,
     perms: Option<Vec<String>>,
 ) -> Result<(), String> {
+    if let Some(id) = user_id.as_deref() {
+        let _ = host.set_user(id, user_name.as_deref().unwrap_or("")); // 失败仅告警（重登自愈）
+    }
     if let Some(d) = did {
         host.set_device(&d, perms.as_deref().unwrap_or(&[]));
     }
-    let r = host.set_access_token(token, expires_at);
-    if let (Some(id), Some(name)) = (user_id, user_name) {
-        let _ = host.set_user(&id, &name); // 失败仅告警（重登自愈）
-    }
-    r
+    host.set_access_token(token, expires_at)
 }
 
-/// 登出清 token 缓存（D28 批0/Q0-3）：Rust 侧 Shared.token/user 归零——
-/// 此前登出无清理命令，缓存残留至下次登录
+/// 登出清 token 缓存（D28 批0/Q0-3）：Rust 侧 Shared.token 归零 + 切到空用户
+/// （D40：停 RT、清会话缓存、定时任务解绑——此前登出后 RT 带旧票续命、定时任务照跑）
 #[tauri::command(async)]
 pub fn auth_clear_token(host: Host) -> Result<(), String> {
     host.clear_token();
     Ok(())
+}
+
+// ── 工作空间位置（D40 增量，2026-11-27 二次拍板：账号数据根可整体挪动，
+//    ~/.baobaochat 只留地址索引 accounts/<uid>.json；动机=Windows AppData 全在 C 盘） ──
+
+/// 根工作空间查询（启动向导 + 设置页双消费）：initialized=索引存在（缺失=启动
+/// 待向导，不分用户）；root=当前生效根；defaultRoot=默认 ~/.baobaochat；
+/// agentWorkspace/userDir 仅登录时有值
+#[tauri::command(async)]
+pub fn workspace_root_get(host: Host) -> Result<Value, String> {
+    let machine = host.data_dir();
+    let (uid, _) = host.current_user();
+    Ok(json!({
+        "initialized": crate::workspace_root::is_initialized(machine),
+        "root": crate::workspace_root::resolve_root(machine).display().to_string(),
+        "defaultRoot": crate::workspace_root::default_root().display().to_string(),
+        "isDefault": crate::workspace_root::is_default_location(machine),
+        "loggedIn": !uid.is_empty(),
+        "userDir": host.user_data_dir().ok().map(|p| p.display().to_string()),
+        "agentWorkspace": host.user_workspace().ok().map(|p| p.display().to_string()),
+        "workspaceEnvPinned": host.workspace_env_pinned(),
+    }))
+}
+
+/// 搬移守卫：有运行中会话或未收口定时 run 时不许搬库（进行中状态映射会随
+/// 目录搬移断链；RT 持 sqlite 句柄由 relocate 内部先杀再搬）
+fn relocate_guard(
+    host: &Host<'_>,
+    schedule_rt: &State<'_, Arc<crate::schedule::Runtime>>,
+) -> Result<(), String> {
+    if host.running_session_count() > 0 {
+        return Err("有运行中的会话，请先停止再迁移工作空间".into());
+    }
+    if schedule_rt.has_active_runs() {
+        return Err("有运行中的定时任务，请等待完成再迁移工作空间".into());
+    }
+    Ok(())
+}
+
+/// 挪动根工作空间到新位置（含启动向导初始化：两个选择都走本命令——选默认传
+/// defaultRoot，relocate 幂等初始化只落索引不报错；**不分用户，所有账号一起迁移**；
+/// 登录前可调用——启动向导先于登录）：守卫 → 目标校验（空目录/新路径、与现状/
+/// 规范目录不嵌套）→ relocate_workspace_root（杀 RT+搬全部 u-{uid}+重写索引+
+/// 跟随者重绑）
+#[tauri::command(async)]
+pub fn workspace_root_set(
+    host: Host,
+    schedule_rt: State<'_, Arc<crate::schedule::Runtime>>,
+    new_root: String,
+) -> Result<Value, String> {
+    if host.workspace_env_pinned() {
+        return Err("当前由 BBC_RT_DEFAULT_WORKSPACE 环境变量钉死工作区，搬移不可用".into());
+    }
+    let target = PathBuf::from(new_root.trim());
+    if target.as_os_str().is_empty() {
+        return Err("目标目录不能为空".into());
+    }
+    let machine = host.data_dir();
+    let uninitialized = !crate::workspace_root::is_initialized(machine);
+    // 未初始化（启动向导）：目标已含当前兜底位置，跳过同位校验由 relocate 幂等化处理
+    if !uninitialized {
+        let old_root = crate::workspace_root::resolve_root(machine);
+        if target.exists() {
+            let empty_dir = target.is_dir()
+                && std::fs::read_dir(&target)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false);
+            if !empty_dir {
+                return Err("目标目录已存在且非空，请选择空目录或新路径".into());
+            }
+        }
+        let _ = std::fs::create_dir_all(&target);
+        let target_c =
+            std::fs::canonicalize(&target).map_err(|e| format!("目标目录不可访问: {e}"))?;
+        // 拒绝与现状互相嵌套/同位（搬进自己内部=数据被吞）；规范目录一并纳管
+        let machine_c =
+            std::fs::canonicalize(machine).map_err(|e| format!("规范目录不可访问: {e}"))?;
+        let old_c = std::fs::canonicalize(&old_root).unwrap_or(old_root);
+        if old_c == target_c
+            || crate::workspace_root::is_inside(&target_c, &old_c)
+            || crate::workspace_root::is_inside(&old_c, &target_c)
+        {
+            return Err("目标目录不能与当前根工作空间相同或互相嵌套".into());
+        }
+        if crate::workspace_root::is_inside(&target_c, &machine_c)
+            || crate::workspace_root::is_inside(&machine_c, &target_c)
+        {
+            return Err("目标目录不能与规范目录相同或互相嵌套".into());
+        }
+        relocate_guard(&host, &schedule_rt)?;
+    }
+    host.relocate_workspace_root(&target)?;
+    Ok(json!({
+        "root": crate::workspace_root::resolve_root(machine).display().to_string(),
+        "agentWorkspace": host.user_workspace().ok().map(|p| p.display().to_string()),
+    }))
+}
+
+/// 回默认根位置（~/.baobaochat）：全部用户一起搬回 + 索引改指默认
+/// （不清索引——清了会被判定为未初始化重新触发启动向导）
+#[tauri::command(async)]
+pub fn workspace_root_reset(
+    host: Host,
+    schedule_rt: State<'_, Arc<crate::schedule::Runtime>>,
+) -> Result<Value, String> {
+    if host.workspace_env_pinned() {
+        return Err("当前由 BBC_RT_DEFAULT_WORKSPACE 环境变量钉死工作区，搬移不可用".into());
+    }
+    let machine = host.data_dir();
+    if crate::workspace_root::is_default_location(machine) {
+        return Ok(json!({
+            "root": crate::workspace_root::resolve_root(machine).display().to_string(),
+        }));
+    }
+    let target = crate::workspace_root::default_root();
+    if target.exists()
+        && std::fs::read_dir(&target)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err("默认位置 ~/.baobaochat 已有内容，先手工清理再回迁".into());
+    }
+    relocate_guard(&host, &schedule_rt)?;
+    host.relocate_workspace_root(&target)?;
+    Ok(json!({
+        "root": crate::workspace_root::resolve_root(machine).display().to_string(),
+    }))
 }

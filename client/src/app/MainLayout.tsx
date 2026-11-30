@@ -197,8 +197,8 @@ export function MainLayout() {
         return;
       }
       if (key === 'logout') {
-        logout();
-        navigate('/auth', { replace: true });
+        // 登出中遮罩立即上屏（App 壳渲染），清理完成后整页重载到登录页（D40）——无需就地跳转
+        void logout();
       }
     },
   };

@@ -8,6 +8,8 @@
 
 ---
 
+> **⚠ 2026-11-27 [D40](D40-本地数据按用户分区详细设计.md) 修订（认证域 P0 欠账两处）**：①批0「refresh 落钥匙串」依赖的 keyring 自 Q0-1 上线起是**内存 mock**（Cargo 裸依赖未开平台 feature，keyring 3 这种配置下写入随 Entry 析构即丢且不报错）——启动免密恢复实际从未生效，插件/个人 MCP 密钥同样从未落盘；已按平台开启原生后端（macOS `apple-native` / Windows `windows-native` / Linux `sync-secret-service`）并加启动自检 `keyring_self_check`（mock 或不可用则 stderr 告警）。②登出清理升级：「登出中」遮罩 → 按序清理（服务端吊销 → 壳停 RT/切空用户 → 弃钥匙串凭据 → 清本地缓存）→ 整页重载；`/auth/logout` 改为先于清 token 发出（原实现先清后发，实际不带 Bearer，服务端 refresh 未被吊销）。
+
 ## 0. 拍板点（2026-11-16 会话裁决，勿重提）
 
 | # | 拍板 | 内容 |
