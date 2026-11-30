@@ -5,7 +5,8 @@
  *   1) presign 取直传票据 {storage_key, upload_url}
  *   2) PUT 文件到 upload_url（浏览器直传 RustFS，不经 Go 服务）
  *   3) 本地算 sha256 + 读 .sig 文本 → register 登记草稿
- * 发布：整版本四平台齐后 publish；回滚=把历史版本 published_at 提到最新（清单指针）。
+ * 发布/撤回/回滚：按行（版本×平台）操作，各平台线上版本独立推进；回滚=把该平台目标版本的
+ * published_at 提到最新（清单指针）。platform 缺省时服务端按整版本处理（兼容只传 version 的旧调用）。
  */
 
 import { http } from '../../../shared/api/http';
@@ -28,7 +29,10 @@ export interface ClientRelease {
 
 export interface ReleaseList {
   items: ClientRelease[];
+  /** 各平台线上版本里 semver 最高者（旧字段，保留兼容） */
   live_version: string;
+  /** 各平台线上版本（平台键→版本号；该平台 published_at 最新者所属版本）。旧服务端不回此字段 */
+  live_platforms?: Record<string, string>;
 }
 
 export interface PresignResp {
@@ -64,16 +68,32 @@ export async function apiReleaseRegister(body: {
   return http.post<ClientRelease>('/admin/client-releases', body);
 }
 
-export async function apiReleasePublish(version: string, channel: string): Promise<{ published: number }> {
-  return http.post<{ published: number }>('/admin/client-releases/publish', { version, channel });
+export async function apiReleasePublish(
+  version: string,
+  channel: string,
+  platform?: string,
+): Promise<{ published: number }> {
+  return http.post<{ published: number }>('/admin/client-releases/publish', { version, channel, platform });
 }
 
-export async function apiReleaseRevoke(version: string, channel: string): Promise<{ revoked: number }> {
-  return http.post<{ revoked: number }>('/admin/client-releases/revoke', { version, channel });
+export async function apiReleaseRevoke(
+  version: string,
+  channel: string,
+  platform?: string,
+): Promise<{ revoked: number }> {
+  return http.post<{ revoked: number }>('/admin/client-releases/revoke', { version, channel, platform });
 }
 
-export async function apiReleaseRollback(version: string, channel: string): Promise<{ rolled_back_to: string }> {
-  return http.post<{ rolled_back_to: string }>('/admin/client-releases/rollback', { version, channel });
+export async function apiReleaseRollback(
+  version: string,
+  channel: string,
+  platform?: string,
+): Promise<{ rolled_back_to: string; platform?: string }> {
+  return http.post<{ rolled_back_to: string; platform?: string }>('/admin/client-releases/rollback', {
+    version,
+    channel,
+    platform,
+  });
 }
 
 export async function apiReleaseDelete(id: number): Promise<{ ok: boolean }> {

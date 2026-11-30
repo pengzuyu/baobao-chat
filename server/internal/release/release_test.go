@@ -109,7 +109,141 @@ func TestStorageKeyFor(t *testing.T) {
 	}
 }
 
-// buildInfo 核心：线上版本=published_at 最新；历史按 semver 倒序；下载 URL 指向各自版本
+// perPlatformRecs 按平台模型样本（已发布，published_at DESC）：
+// mac 0.1.10 先发、Windows 0.1.9 后发——各平台版本号不同步是常态
+func perPlatformRecs(now time.Time) []Record {
+	return []Record{
+		{Version: "0.1.9", Platform: "windows-x86_64", Filename: "BaobaoChat_0.1.9_x64-setup.exe",
+			StorageKey: "v0.1.9/windows-x86_64/BaobaoChat_0.1.9_x64-setup.exe", Size: 300, SHA256: "dd",
+			Signature: "sw", HasSig: true, Notes: "win 0.1.9", Status: StatusPublished, PublishedAt: now},
+		{Version: "0.1.10", Platform: "darwin-aarch64", Filename: "BaobaoChat.app.tar.gz",
+			StorageKey: "v0.1.10/darwin-aarch64/BaobaoChat.app.tar.gz", Size: 100, SHA256: "ee",
+			Signature: "sm", HasSig: true, Notes: "mac 0.1.10", Status: StatusPublished, PublishedAt: now.Add(-time.Hour)},
+		{Version: "0.1.10", Platform: "darwin-aarch64", Filename: "BaobaoChat_0.1.10_aarch64.dmg",
+			StorageKey: "v0.1.10/darwin-aarch64/BaobaoChat_0.1.10_aarch64.dmg", Size: 200, SHA256: "ff",
+			Notes: "mac 0.1.10", Status: StatusPublished, PublishedAt: now.Add(-time.Hour)},
+		{Version: "0.1.9", Platform: "darwin-aarch64", Filename: "BaobaoChat.app.tar.gz",
+			StorageKey: "v0.1.9/darwin-aarch64/BaobaoChat.app.tar.gz", Size: 90, SHA256: "cc",
+			Signature: "s0", HasSig: true, Notes: "mac 0.1.9", Status: StatusPublished, PublishedAt: now.Add(-48 * time.Hour)},
+	}
+}
+
+// TestPerPlatformLive 各平台线上版本独立（2026-11-30 用户拍板「不同平台应该分开，各自平台
+// 分别记录自己的历史版本」）：Windows 0.1.9 后发，不得抢走 mac 0.1.10 的线上指针。
+func TestPerPlatformLive(t *testing.T) {
+	recs := perPlatformRecs(time.Now().UTC())
+	live := liveByPlatform(recs)
+	if live["darwin-aarch64"] != "0.1.10" || live["windows-x86_64"] != "0.1.9" {
+		t.Fatalf("各平台线上版本：%v", live)
+	}
+	if got := maxLiveVersion(live); got != "0.1.10" {
+		t.Fatalf("最高线上版本=%s want 0.1.10", got)
+	}
+	// 列表接口口径：记录任意顺序、混入草稿也不影响（草稿不算线上）
+	mixed := append([]Record{{Version: "0.2.0", Platform: "linux-x86_64", Status: StatusDraft}}, recs...)
+	if got := livePlatformVersions(mixed); got["linux-x86_64"] != "" || got["darwin-aarch64"] != "0.1.10" || got["windows-x86_64"] != "0.1.9" {
+		t.Fatalf("列表接口各平台线上版本：%v", got)
+	}
+
+	base := "http://bbc.example.internal"
+	// 旧客户端固定地址清单：单版本→取最高线上版本 0.1.10，只带处于该版本的 mac
+	old := buildLatestManifest(base, recs)
+	if old.Version != "0.1.10" || old.Notes != "mac 0.1.10" {
+		t.Fatalf("旧清单 version=%s notes=%q", old.Version, old.Notes)
+	}
+	if _, has := old.Platforms["windows-x86_64"]; has {
+		t.Fatalf("旧清单不应带落后一版的 Windows：%+v", old.Platforms)
+	}
+	if u := old.Platforms["darwin-aarch64"]; u.Signature != "sm" || u.URL != base+"/update/releases/v0.1.10/darwin-aarch64/BaobaoChat.app.tar.gz" {
+		t.Fatalf("旧清单 mac 载荷：%+v", u)
+	}
+
+	// 按平台清单：各自指向各自线上版本
+	win := buildPlatformManifest(base, recs, "windows-x86_64")
+	if win.Version != "0.1.9" || len(win.Platforms) != 1 || win.Platforms["windows-x86_64"].Signature != "sw" {
+		t.Fatalf("Windows 清单 version=%s platforms=%+v", win.Version, win.Platforms)
+	}
+	mac := buildPlatformManifest(base, recs, "darwin-aarch64")
+	if mac.Version != "0.1.10" || len(mac.Platforms) != 1 || mac.Platforms["darwin-aarch64"].Signature != "sm" {
+		t.Fatalf("mac 清单 version=%s platforms=%+v", mac.Version, mac.Platforms)
+	}
+	// 无已发布记录的平台 → 空清单（handler 据此 404）
+	if got := buildPlatformManifest(base, recs, "linux-x86_64"); got.Version != "" {
+		t.Fatalf("无发布的平台应空清单，得 version=%s", got.Version)
+	}
+
+	// 官网数据：platforms 视图各平台各一份（线上版本+该版本下载项）；顶层=最高线上版本那一份；
+	// releases 历史仍按版本聚合（semver 倒序，含全部平台）
+	info := buildInfo(base, recs)
+	if info.Version != "0.1.10" || len(info.Platforms) != 2 || len(info.Releases) != 2 || info.Releases[0].Version != "0.1.10" {
+		t.Fatalf("info 顶层=%s platforms=%d releases=%d", info.Version, len(info.Platforms), len(info.Releases))
+	}
+	find := func(p string) *PlatformRelease {
+		for i := range info.Platforms {
+			if info.Platforms[i].Platform == p {
+				return &info.Platforms[i]
+			}
+		}
+		return nil
+	}
+	if w := find("windows-x86_64"); w == nil || w.Version != "0.1.9" || len(w.Downloads) != 1 || w.Downloads[0].File != "BaobaoChat_0.1.9_x64-setup.exe" {
+		t.Fatalf("Windows 平台视图：%+v", find("windows-x86_64"))
+	}
+	if m := find("darwin-aarch64"); m == nil || m.Version != "0.1.10" || len(m.Downloads) != 2 {
+		t.Fatalf("mac 平台视图：%+v", find("darwin-aarch64"))
+	}
+	if find("linux-x86_64") != nil {
+		t.Fatal("无已发布记录的平台不应出现在 platforms 视图")
+	}
+}
+
+// TestPerPlatformRollbackPointer 回滚=只切该平台指针：mac 被回滚到 0.1.9 后，mac 清单与
+// 官网卡片回到 0.1.9；Windows 不受影响；历史里 0.1.10 仍在
+func TestPerPlatformRollbackPointer(t *testing.T) {
+	now := time.Now().UTC()
+	recs := perPlatformRecs(now)
+	// mac 0.1.9 的包被 TouchVersion 提到最前；mac 0.1.10 仍 published 但不再是最新的
+	out := []Record{{Version: "0.1.9", Platform: "darwin-aarch64", Filename: "BaobaoChat.app.tar.gz",
+		StorageKey: "v0.1.9/darwin-aarch64/BaobaoChat.app.tar.gz", Size: 90, SHA256: "cc",
+		Signature: "s0", HasSig: true, Notes: "mac 0.1.9", Status: StatusPublished, PublishedAt: now.Add(time.Minute)}}
+	out = append(out, recs...)
+
+	base := "http://bbc.example.internal"
+	if got := liveByPlatform(out)["darwin-aarch64"]; got != "0.1.9" {
+		t.Fatalf("回滚后 mac 线上版本=%s want 0.1.9", got)
+	}
+	if mac := buildPlatformManifest(base, out, "darwin-aarch64"); mac.Version != "0.1.9" || mac.Platforms["darwin-aarch64"].Signature != "s0" {
+		t.Fatalf("回滚后 mac 清单 version=%s platforms=%+v", mac.Version, mac.Platforms)
+	}
+	if win := buildPlatformManifest(base, out, "windows-x86_64"); win.Version != "0.1.9" || win.Platforms["windows-x86_64"].Signature != "sw" {
+		t.Fatalf("回滚 mac 不应影响 Windows：%+v", win)
+	}
+	info := buildInfo(base, out)
+	if info.Version != "0.1.9" || info.Platforms[1].Version != "0.1.9" || info.Releases[0].Version != "0.1.10" {
+		t.Fatalf("回滚后官网数据 顶层=%s mac视图=%s 历史[0]=%s", info.Version, info.Platforms[1].Version, info.Releases[0].Version)
+	}
+	// 两平台线上版本一致 → 旧清单同时带两个平台
+	if old := buildLatestManifest(base, out); old.Version != "0.1.9" || len(old.Platforms) != 2 {
+		t.Fatalf("旧清单 version=%s platforms=%+v", old.Version, old.Platforms)
+	}
+}
+
+// TestVersionReqPlatform 发布/撤回/回滚的 platform 可选参数：缺省=整版本；给了须是受支持的平台
+func TestVersionReqPlatform(t *testing.T) {
+	v := versionReq{Version: "0.1.9"}
+	if err := v.validate(); err != nil || v.Channel != ChannelStable || v.scope() != "" || v.target() != "stable/0.1.9" {
+		t.Fatalf("缺省 platform：err=%v channel=%s scope=%q target=%q", err, v.Channel, v.scope(), v.target())
+	}
+	v = versionReq{Version: "0.1.9", Channel: ChannelBeta, Platform: "windows-x86_64"}
+	if err := v.validate(); err != nil || v.scope() == "" || v.target() != "beta/0.1.9/windows-x86_64" {
+		t.Fatalf("指定 platform：err=%v scope=%q target=%q", err, v.scope(), v.target())
+	}
+	if err := (&versionReq{Version: "0.1.9", Platform: "os2"}).validate(); err == nil {
+		t.Fatal("未知 platform 应拒绝")
+	}
+}
+
+// buildDownloads/groupByVersion 核心：历史按 semver 倒序；下载 URL 指向各自版本；updater 文件标 autoUpdate
 // （本测试直接用 Module.Info 的内部逻辑等价物：构造记录 → 期望结构）
 func TestBuildInfoSemantics(t *testing.T) {
 	now := time.Now().UTC()

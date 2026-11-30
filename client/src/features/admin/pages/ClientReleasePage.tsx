@@ -1,12 +1,16 @@
 /**
  * 管理后台 · 客户端发布（D39）：管理员上传安装包并发布，客户端自动更新与官网下载区
- * 由服务端动态清单驱动（/update/latest.json、/update/release-info.json）。
+ * 由服务端动态清单驱动（/update/latest.json、/update/<target>/<arch>/latest.json、/update/release-info.json）。
  *
  * 流程：选包（左安装包 / 右 .sig 双拖拽区，桌面端整窗拖入按类型自动分配）→
  *      版本号自动识别回填（macOS 读包内 Info.plist / Windows·Linux 读文件名）→
  *      直传对象存储（预签名，不经服务端）→
  *      登记草稿（点击上传时统一读 sig 文件；服务端强制 minisign 验签+包内版本一致性
  *      校验）→ 列表行内「发布」→ 出问题行内「回滚/撤回」（清单指针语义）。
+ *
+ * 各平台独立（2026-11-30 用户拍板「不同平台应该分开，各自平台分别记录自己的历史版本」）：
+ * 列表一行=一个平台的一个版本；发布/回滚/撤回只作用于该行的平台，各平台线上版本
+ * （该平台最近一次发布/回滚指向的版本）互不影响——发 Windows 0.1.9 不会抢走 macOS 0.1.10。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -84,23 +88,14 @@ function platformCompleteness(items: ClientRelease[], version: string, platform:
   return { missing };
 }
 
-/** 该版本全部已知平台的缺口清单（发布确认用；未登记任何产物的平台不算缺口） */
-function versionGaps(items: ClientRelease[], version: string): string[] {
-  const out: string[] = [];
-  const platforms = new Set(items.filter((i) => i.version === version && i.status !== 'revoked').map((i) => i.platform));
-  platforms.forEach((p) => {
-    const { missing } = platformCompleteness(items, version, p);
-    if (missing.length > 0) {
-      out.push(`${PLATFORMS.find((x) => x.value === p)?.label ?? p} 缺 ${missing.join('、')}`);
-    }
-  });
-  return out;
-}
-
 function fmtSize(n: number): string {
   if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
   if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
   return `${n} B`;
+}
+
+function platformLabel(key: string): string {
+  return PLATFORMS.find((x) => x.value === key)?.label ?? key;
 }
 
 /**
@@ -379,11 +374,11 @@ export function ClientReleasePage() {
     }
   };
 
-  const doPublish = async (version: string) => {
-    setOpBusy(`publish:${version}`);
+  const doPublish = async (version: string, platform: string) => {
+    setOpBusy(`publish:${version}:${platform}`);
     try {
-      const r = await apiReleasePublish(version, channel);
-      void message.success(`已发布 ${version}（${r.published} 个平台包）`);
+      const r = await apiReleasePublish(version, channel, platform);
+      void message.success(`已发布 ${platformLabel(platform)} v${version}（${r.published} 个制品进入分发）`);
       await load(channel);
     } catch (e) {
       void message.error(String(e instanceof Error ? e.message : e));
@@ -392,11 +387,11 @@ export function ClientReleasePage() {
     }
   };
 
-  const doRevoke = async (version: string) => {
-    setOpBusy(`revoke:${version}`);
+  const doRevoke = async (version: string, platform: string) => {
+    setOpBusy(`revoke:${version}:${platform}`);
     try {
-      const r = await apiReleaseRevoke(version, channel);
-      void message.success(`已撤回 ${version}（${r.revoked} 个平台包，已装用户不受影响）`);
+      const r = await apiReleaseRevoke(version, channel, platform);
+      void message.success(`已撤回 ${platformLabel(platform)} v${version}（${r.revoked} 个制品，已装用户不受影响）`);
       await load(channel);
     } catch (e) {
       void message.error(String(e instanceof Error ? e.message : e));
@@ -405,11 +400,11 @@ export function ClientReleasePage() {
     }
   };
 
-  const doRollback = async (version: string) => {
-    setOpBusy(`rollback:${version}`);
+  const doRollback = async (version: string, platform: string) => {
+    setOpBusy(`rollback:${version}:${platform}`);
     try {
-      await apiReleaseRollback(version, channel);
-      void message.success(`已回滚：线上版本 → ${version}`);
+      await apiReleaseRollback(version, channel, platform);
+      void message.success(`已回滚：${platformLabel(platform)} 线上版本 → v${version}`);
       await load(channel);
     } catch (e) {
       void message.error(String(e instanceof Error ? e.message : e));
@@ -428,6 +423,11 @@ export function ClientReleasePage() {
     }
   };
 
+  // 该平台的线上版本（各平台独立推进）。旧服务端只回 live_version 时退回全局单值比较
+  const liveOf = (platform: string): string =>
+    data.live_platforms ? (data.live_platforms[platform] ?? '') : data.live_version;
+  const isLive = (g: GroupedRow): boolean => liveOf(g.platform) === g.version;
+
   const columns: ColumnsType<GroupedRow> = [
     {
       title: '版本',
@@ -436,7 +436,7 @@ export function ClientReleasePage() {
       render: (v: string, g) => (
         <Space size={4}>
           <Typography.Text strong>v{v}</Typography.Text>
-          {g.status === 'published' && v === data.live_version ? <Tag color="blue">线上</Tag> : null}
+          {(g.status === 'published' || g.status === 'mixed') && isLive(g) ? <Tag color="blue">线上</Tag> : null}
         </Space>
       ),
     },
@@ -445,7 +445,7 @@ export function ClientReleasePage() {
       dataIndex: 'platform',
       width: 190,
       render: (p: string, g) => {
-        const label = PLATFORMS.find((x) => x.value === p)?.label ?? p;
+        const label = platformLabel(p);
         if (!PLATFORM_EXPECT[p]) return label;
         const { missing } = platformCompleteness(data.items, g.version, p);
         return (
@@ -511,17 +511,18 @@ export function ClientReleasePage() {
           return (
             <Space size={4}>
               <Popconfirm
-                title={`发布 v${g.version}？`}
+                title={`发布 ${platformLabel(g.platform)} v${g.version}？`}
                 description={(() => {
-                  const gaps = versionGaps(data.items, g.version);
-                  return gaps.length > 0
-                    ? `进入分发（客户端可升级）。产物缺口：${gaps.join('；')}——可发布后补传再发布`
-                    : '各平台更新包与官网直链包齐备，进入分发（客户端可升级）';
+                  const { missing } = platformCompleteness(data.items, g.version, g.platform);
+                  const scope = '只作用于该平台（该平台客户端可升级、官网出现下载），不影响其它平台';
+                  return missing.length > 0
+                    ? `${scope}。产物缺口：${missing.join('、')}——可发布后补传再发布`
+                    : `${scope}；更新包与官网直链包齐备`;
                 })()}
                 okText="发布"
-                onConfirm={() => void doPublish(g.version)}
+                onConfirm={() => void doPublish(g.version, g.platform)}
               >
-                <Button size="small" type="primary" ghost loading={opBusy === `publish:${g.version}`}>
+                <Button size="small" type="primary" ghost loading={opBusy === `publish:${g.version}:${g.platform}`}>
                   发布
                 </Button>
               </Popconfirm>
@@ -543,12 +544,12 @@ export function ClientReleasePage() {
           return (
             <Space size={4}>
               <Popconfirm
-                title={`重新发布 v${g.version}？`}
-                description="重新进入分发且立即成为线上版本（客户端下次检查即升级）"
+                title={`重新发布 ${platformLabel(g.platform)} v${g.version}？`}
+                description="重新进入该平台分发，并成为该平台的线上版本（该平台客户端下次检查即升级）；不影响其它平台"
                 okText="重新发布"
-                onConfirm={() => void doPublish(g.version)}
+                onConfirm={() => void doPublish(g.version, g.platform)}
               >
-                <Button size="small" type="primary" ghost loading={opBusy === `publish:${g.version}`}>
+                <Button size="small" type="primary" ghost loading={opBusy === `publish:${g.version}:${g.platform}`}>
                   重新发布
                 </Button>
               </Popconfirm>
@@ -566,29 +567,30 @@ export function ClientReleasePage() {
             </Space>
           );
         }
-        const isLive = g.version === data.live_version;
+        const pLabel = platformLabel(g.platform);
+        const live = isLive(g);
         return (
           <Space size={4}>
-            {!isLive && (
+            {!live && (
               <Popconfirm
-                title={`回滚到 v${g.version}？`}
-                description="线上清单指针切回该版本（不挪文件；客户端下次检查即回到该版本）"
+                title={`回滚 ${pLabel} 到 v${g.version}？`}
+                description="只切该平台的线上指针（不挪文件；该平台客户端下次检查即回到此版本），不影响其它平台"
                 okText="回滚"
-                onConfirm={() => void doRollback(g.version)}
+                onConfirm={() => void doRollback(g.version, g.platform)}
               >
-                <Button size="small" loading={opBusy === `rollback:${g.version}`}>
+                <Button size="small" loading={opBusy === `rollback:${g.version}:${g.platform}`}>
                   回滚
                 </Button>
               </Popconfirm>
             )}
             <Popconfirm
-              title={`撤回 v${g.version}？`}
-              description="从分发移除（已安装用户不受影响）"
+              title={`撤回 ${pLabel} v${g.version}？`}
+              description="从该平台分发移除（官网下架、客户端不再被推送此版本；已安装用户不受影响），不影响其它平台"
               okText="撤回"
               okButtonProps={{ danger: true }}
-              onConfirm={() => void doRevoke(g.version)}
+              onConfirm={() => void doRevoke(g.version, g.platform)}
             >
-              <Button size="small" danger loading={opBusy === `revoke:${g.version}`}>
+              <Button size="small" danger loading={opBusy === `revoke:${g.version}:${g.platform}`}>
                 撤回
               </Button>
             </Popconfirm>
@@ -612,22 +614,35 @@ export function ClientReleasePage() {
 
       <Card
         size="small"
-        title="线上版本"
+        title="线上版本（各平台独立）"
         extra={
           <Button type="primary" onClick={() => setUploadOpen(true)}>
             上传安装包
           </Button>
         }
       >
-        <Descriptions size="small" column={1}>
-          <Descriptions.Item label="当前线上">
-            {data.live_version ? (
-              <Tag color="blue">v{data.live_version}</Tag>
-            ) : (
-              <Typography.Text type="secondary">尚未发布（客户端将回落静态清单）</Typography.Text>
-            )}
-          </Descriptions.Item>
-        </Descriptions>
+        {data.live_platforms ? (
+          Object.values(data.live_platforms).some(Boolean) ? (
+            <Descriptions size="small" column={2}>
+              {PLATFORMS.map((p) => (
+                <Descriptions.Item key={p.value} label={p.label}>
+                  {data.live_platforms?.[p.value] ? (
+                    <Tag color="blue">v{data.live_platforms[p.value]}</Tag>
+                  ) : (
+                    <Typography.Text type="secondary">—</Typography.Text>
+                  )}
+                </Descriptions.Item>
+              ))}
+            </Descriptions>
+          ) : (
+            <Typography.Text type="secondary">尚未发布（客户端将回落静态清单）</Typography.Text>
+          )
+        ) : (
+          // 旧服务端只回全局 live_version
+          <Typography.Text type="secondary">
+            当前线上 {data.live_version ? <Tag color="blue">v{data.live_version}</Tag> : '尚未发布'}
+          </Typography.Text>
+        )}
       </Card>
 
       <Alert
@@ -637,7 +652,8 @@ export function ClientReleasePage() {
         description={
           <span>
             ① 上传弹窗按平台分槽位：更新包（应用内自更新，必配 .sig）+ 官网直链包（官网下载，可选），版本号自动识别；
-            ② 列表按版本×平台聚合，一行管全部产物；发布/回滚/撤回在行内操作；
+            ② 列表按版本×平台聚合，一行=一个平台的一个版本；发布/回滚/撤回在行内操作，只作用于该行的平台，
+            各平台线上版本各自独立（发 Windows 0.1.9 不影响 macOS 0.1.10）；
             ③ 登记时服务端强制校验签名与包内版本；④ 发布后内容不可改，只能撤回或发新版本。
           </span>
         }

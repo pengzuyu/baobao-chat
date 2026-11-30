@@ -22,11 +22,14 @@ type Fetcher interface {
 	GetReleaseObject(ctx context.Context, storageKey string) (io.ReadCloser, error)
 }
 
-// RegisterPublicRoutes 公开更新面（不鉴权；接入层 nginx 形态仅转发两个清单路径
-// 到本服务，/update/releases/ 由 nginx 直出对象存储；无接入层形态三条都进本服务）
+// RegisterPublicRoutes 公开更新面（不鉴权；接入层 nginx 形态仅转发清单路径
+// 到本服务，/update/releases/ 由 nginx 直出对象存储；无接入层形态全部进本服务）。
+// latest.json=旧客户端固定地址（全平台单版本）；/update/<target>/<arch>/latest.json=
+// 新客户端地址模板落点（按平台清单，各平台线上版本独立）。
 func (m *Module) RegisterPublicRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /update/latest.json", m.HandleLatestManifest)
 	mux.HandleFunc("GET /update/release-info.json", m.HandleReleaseInfo)
+	mux.HandleFunc("GET /update/{target}/{arch}/latest.json", m.HandlePlatformManifest)
 	mux.HandleFunc("GET /update/releases/{key...}", m.HandleReleaseDownload)
 }
 

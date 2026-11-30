@@ -89,6 +89,7 @@ docker compose --profile core --profile media up -d          # 或显式多组
 | 文件 | 职责 | 生成方 |
 |---|---|---|
 | `/update/latest.json` | **Tauri updater 事实安装源**：壳 `plugins.updater` 直连，ed25519 验签后安装（样例见 `updates/latest.json.example`） | CI 发布流水线（`tauri signer sign` 各平台包后生成） |
+| `/update/<target>/<arch>/latest.json` | **按平台 updater 清单**（如 `/update/windows/x86_64/latest.json`）：各平台线上版本独立；客户端 v0.1.11 起按地址模板 `/update/{{target}}/{{arch}}/latest.json` 请求，旧客户端仍走上一行 | bbc-app 动态生成（管理后台「客户端发布」页发布后生效；无数据时回落静态 `latest.json`） |
 | `/update/update-manifest.json` | **自研渠道/灰度决策清单**（channel/rollout 百分比/force 最低版本）：阶段二壳侧消费决策是否触发更新 | 发布流水线（当前 compose 内联占位） |
 
 启用 updater 前置：`npm --prefix client run tauri signer generate` 生成 ed25519 密钥对——私钥入 CI（`TAURI_SIGNING_PRIVATE_KEY[/PASSWORD]`），公钥填 `client/src-tauri/tauri.conf.json` `plugins.updater.pubkey`（为空时壳自动禁用更新并打启动提示，不阻塞发布）。

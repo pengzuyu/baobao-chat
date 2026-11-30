@@ -105,25 +105,29 @@ ORDER BY published_at DESC, id DESC`
 	return out, rows.Err()
 }
 
-// PublishVersion 整版本发布：该版本全部 draft 行 → published（published_at=now）。
+// PublishVersion 发布：该版本 draft/revoked 行 → published（published_at=now）。
+// platform 非空时只作用于该平台的行（各平台独立发布）；空=整版本全部平台。
 // 返回影响行数（0=无可发布草稿——要么不存在，要么已发布）。
-func (s *Store) PublishVersion(ctx context.Context, tenantID int64, channel, version string) (int64, error) {
+func (s *Store) PublishVersion(ctx context.Context, tenantID int64, channel, version, platform string) (int64, error) {
 	// 撤回后可重新发布（0.1.6 修：revoked 也是「已登记未分发」的制品，重新发布=
-	// 重新进入分发且 publish_at 提升为 now，立即成为线上版本；draft/revoked 一并捞起）
+	// 重新进入分发且 publish_at 提升为 now，立即成为该平台线上版本；draft/revoked 一并捞起）
 	const q = `UPDATE client_release SET status = 'published', published_at = now(), updated_at = now()
-WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status IN ('draft', 'revoked')`
-	tag, err := s.db.Exec(ctx, q, tenantID, channel, version)
+WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status IN ('draft', 'revoked')
+  AND ($4 = '' OR platform = $4)`
+	tag, err := s.db.Exec(ctx, q, tenantID, channel, version, platform)
 	if err != nil {
 		return 0, fmt.Errorf("release: publish: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }
 
-// RevokeVersion 撤回整版本（published → revoked；从清单与历史移除，文件保留供审计）。
-func (s *Store) RevokeVersion(ctx context.Context, tenantID int64, channel, version string) (int64, error) {
+// RevokeVersion 撤回（published → revoked；从清单与历史移除，文件保留供审计）。
+// platform 非空时只撤该平台；空=整版本。
+func (s *Store) RevokeVersion(ctx context.Context, tenantID int64, channel, version, platform string) (int64, error) {
 	const q = `UPDATE client_release SET status = 'revoked', updated_at = now()
-WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status = 'published'`
-	tag, err := s.db.Exec(ctx, q, tenantID, channel, version)
+WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status = 'published'
+  AND ($4 = '' OR platform = $4)`
+	tag, err := s.db.Exec(ctx, q, tenantID, channel, version, platform)
 	if err != nil {
 		return 0, fmt.Errorf("release: revoke: %w", err)
 	}
@@ -131,11 +135,13 @@ WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status = 'published'`
 }
 
 // TouchVersion 回滚：把目标版本 published_at 提升为 now（清单指针语义，不挪文件）。
+// platform 非空时只动该平台——只切该平台的线上指针，其它平台不受影响。
 // status 需仍为 published（撤回过的版本不能回滚——先重新发布）。
-func (s *Store) TouchVersion(ctx context.Context, tenantID int64, channel, version string) (int64, error) {
+func (s *Store) TouchVersion(ctx context.Context, tenantID int64, channel, version, platform string) (int64, error) {
 	const q = `UPDATE client_release SET published_at = now(), updated_at = now()
-WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status = 'published'`
-	tag, err := s.db.Exec(ctx, q, tenantID, channel, version)
+WHERE tenant_id = $1 AND channel = $2 AND version = $3 AND status = 'published'
+  AND ($4 = '' OR platform = $4)`
+	tag, err := s.db.Exec(ctx, q, tenantID, channel, version, platform)
 	if err != nil {
 		return 0, fmt.Errorf("release: rollback: %w", err)
 	}

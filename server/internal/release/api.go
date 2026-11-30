@@ -147,21 +147,18 @@ func (m *Module) HandleList(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	// 概要：当前线上版本（published_at 最新者）+ 各平台覆盖
-	live := ""
-	liveAt := time.Time{}
-	for _, it := range items {
-		if it.Status == StatusPublished && it.PublishedAt.After(liveAt) {
-			live = it.Version
-			liveAt = it.PublishedAt
-		}
-	}
-	httpx.OK(w, r, map[string]any{"items": items, "live_version": live})
+	// 概要：各平台线上版本（该平台 published_at 最新者，平台间独立）；
+	// live_version=其中 semver 最高者（旧前端只认单值，保留兼容）
+	live := livePlatformVersions(items)
+	httpx.OK(w, r, map[string]any{"items": items, "live_version": maxLiveVersion(live), "live_platforms": live})
 }
 
+// versionReq 发布/撤回/回滚入参。Platform 可选：给定时只作用于该平台的记录（各平台独立发布，
+// 2026-11-30）；缺省=整版本全部平台（兼容只传 version 的旧前端）
 type versionReq struct {
-	Version string `json:"version"`
-	Channel string `json:"channel"`
+	Version  string `json:"version"`
+	Channel  string `json:"channel"`
+	Platform string `json:"platform"`
 }
 
 func (v *versionReq) validate() error {
@@ -171,10 +168,29 @@ func (v *versionReq) validate() error {
 	if v.Channel == "" {
 		v.Channel = ChannelStable
 	}
+	if v.Platform != "" && !knownPlatform(v.Platform) {
+		return fmt.Errorf("platform 不支持：%s", v.Platform)
+	}
 	return nil
 }
 
-// HandlePublish POST /api/v1/admin/client-releases/publish（整版本发布）
+// scope 平台限定时的中文后缀（错误提示用）
+func (v *versionReq) scope() string {
+	if v.Platform == "" {
+		return ""
+	}
+	return "（" + PlatformLabel(v.Platform) + "）"
+}
+
+// target 审计用的「通道/版本[/平台]」标识
+func (v *versionReq) target() string {
+	if v.Platform != "" {
+		return v.Channel + "/" + v.Version + "/" + v.Platform
+	}
+	return v.Channel + "/" + v.Version
+}
+
+// HandlePublish POST /api/v1/admin/client-releases/publish（发布；platform 可选限定单平台）
 func (m *Module) HandlePublish(w http.ResponseWriter, r *http.Request) {
 	var req versionReq
 	if err := decodeJSON(r, &req); err != nil {
@@ -185,20 +201,20 @@ func (m *Module) HandlePublish(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	n, err := m.store.PublishVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version)
+	n, err := m.store.PublishVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version, req.Platform)
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return
 	}
 	if n == 0 {
-		httpx.Fail(w, r, errors.New("该版本没有可发布的草稿（可能已发布或不存在）"))
+		httpx.Fail(w, r, errors.New("该版本"+req.scope()+"没有可发布的草稿（可能已发布或不存在）"))
 		return
 	}
-	m.audit(r, "client_release.publish", req.Channel+"/"+req.Version)
+	m.audit(r, "client_release.publish", req.target())
 	httpx.OK(w, r, map[string]any{"published": n})
 }
 
-// HandleRevoke POST /api/v1/admin/client-releases/revoke（撤回整版本）
+// HandleRevoke POST /api/v1/admin/client-releases/revoke（撤回；platform 可选限定单平台）
 func (m *Module) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	var req versionReq
 	if err := decodeJSON(r, &req); err != nil {
@@ -209,21 +225,22 @@ func (m *Module) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	n, err := m.store.RevokeVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version)
+	n, err := m.store.RevokeVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version, req.Platform)
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return
 	}
 	if n == 0 {
-		httpx.Fail(w, r, errors.New("该版本没有已发布记录（可能已撤回或仍是草稿）"))
+		httpx.Fail(w, r, errors.New("该版本"+req.scope()+"没有已发布记录（可能已撤回或仍是草稿）"))
 		return
 	}
-	m.audit(r, "client_release.revoke", req.Channel+"/"+req.Version)
+	m.audit(r, "client_release.revoke", req.target())
 	httpx.OK(w, r, map[string]any{"revoked": n})
 }
 
 // HandleRollback POST /api/v1/admin/client-releases/rollback
-// 把目标版本提升为线上（清单指针→published_at=now；不挪文件、不改内容）
+// 把目标版本提升为该平台的线上版本（清单指针→published_at=now；不挪文件、不改内容；
+// platform 缺省=整版本全部平台）
 func (m *Module) HandleRollback(w http.ResponseWriter, r *http.Request) {
 	var req versionReq
 	if err := decodeJSON(r, &req); err != nil {
@@ -234,17 +251,17 @@ func (m *Module) HandleRollback(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	n, err := m.store.TouchVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version)
+	n, err := m.store.TouchVersion(r.Context(), bbcpg.DefaultTenantID, req.Channel, req.Version, req.Platform)
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return
 	}
 	if n == 0 {
-		httpx.Fail(w, r, errors.New("目标版本不是已发布状态（撤回过的版本需先重新发布）"))
+		httpx.Fail(w, r, errors.New("该版本"+req.scope()+"不是已发布状态（撤回过的版本需先重新发布）"))
 		return
 	}
-	m.audit(r, "client_release.rollback", req.Channel+"/"+req.Version)
-	httpx.OK(w, r, map[string]any{"rolled_back_to": req.Version})
+	m.audit(r, "client_release.rollback", req.target())
+	httpx.OK(w, r, map[string]any{"rolled_back_to": req.Version, "platform": req.Platform})
 }
 
 // HandleDelete DELETE /api/v1/admin/client-releases/{id}（仅草稿）

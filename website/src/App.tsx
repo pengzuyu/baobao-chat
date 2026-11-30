@@ -10,6 +10,7 @@ import {
   groupDownloads,
   formatSize,
   formatDate,
+  type PlatformHistoryEntry,
   type ReleaseInfo,
 } from './release';
 
@@ -184,27 +185,26 @@ function Roadmap() {
   );
 }
 
-/** 历史版本列表（可回退下载；数据源 release-info.json 的 releases 数组） */
-function HistoryReleases({ current }: { current: ReleaseInfo }) {
-  const history = (current.releases ?? []).filter((r) => r.version !== current.version);
+/** 单个平台卡片内的历史版本（该平台自己的版本线；可回退下载） */
+function PlatformHistory({ history }: { history: PlatformHistoryEntry[] }) {
   if (history.length === 0) return null;
   return (
-    <details className="release-notes history-releases">
+    <details className="release-notes card-notes">
       <summary>历史版本（{history.length} 个，可回退下载）</summary>
       <div className="history-list">
-        {history.map((r) => (
-          <div key={r.version} className="history-item">
+        {history.map((h) => (
+          <div key={h.version} className="history-item">
             <div className="history-head">
-              <strong>v{r.version}</strong>
-              <span>{formatDate(r.date)}</span>
+              <strong>v{h.version}</strong>
+              <span>{formatDate(h.date)}</span>
             </div>
             <ul>
-              {r.downloads.map((d) => (
+              {h.items.map((d) => (
                 <li key={d.file}>
                   <a href={d.url} download>
                     {d.file}
                   </a>
-                  <span className="download-meta"> · {formatSize(d.size)} · {d.label}</span>
+                  <span className="download-meta"> · {formatSize(d.size)}</span>
                 </li>
               ))}
             </ul>
@@ -229,17 +229,24 @@ function DownloadSection() {
   }, []);
 
   const groups = info && info !== 'loading' ? groupDownloads(info) : [];
+  const published = groups.filter((g) => g.version);
+  // 各平台线上版本一致时给一句总的「最新版本」；不一致（各平台独立发版的常态）则卡片各看各的
+  const uniform = published.length > 0 && published.every((g) => g.version === published[0].version);
 
   return (
     <section id="download" className="section">
       <div className="container">
         <h2 className="section-title">下载</h2>
         <p className="section-sub">
-          {info && info !== 'loading' ? (
-            <>
-              最新版本 <strong>v{info.version}</strong>
-              {info.date ? ` · ${formatDate(info.date)} 发布` : ''}
-            </>
+          {info && info !== 'loading' && published.length > 0 ? (
+            uniform ? (
+              <>
+                最新版本 <strong>v{published[0].version}</strong>
+                {published[0].date ? ` · ${formatDate(published[0].date)} 发布` : ''}
+              </>
+            ) : (
+              '各平台独立发布，以下为各平台当前最新版本'
+            )
           ) : (
             '获取各平台安装包'
           )}
@@ -260,30 +267,45 @@ function DownloadSection() {
                     <h3>{g.title}</h3>
                     {g.current ? <span className="download-badge">推荐</span> : null}
                   </div>
-                  <p className="download-hint">{g.hint}</p>
-                  <ul className="download-files">
-                    {g.items.map((d) => (
-                      <li key={d.file}>
-                        <a href={d.url} download>
-                          {d.file}
-                        </a>
-                        <span className="download-meta">
-                          {formatSize(d.size)}
-                          {d.autoUpdate ? ' · 支持应用内更新' : ' · 手动升级'}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
+                  {g.version ? (
+                    <>
+                      <p className="download-card__version">
+                        <strong>v{g.version}</strong>
+                        {g.date ? <span> · {formatDate(g.date)} 发布</span> : null}
+                      </p>
+                      <p className="download-hint">{g.hint}</p>
+                      <ul className="download-files">
+                        {g.items.map((d) => (
+                          <li key={d.file}>
+                            <a href={d.url} download>
+                              {d.file}
+                            </a>
+                            <span className="download-meta">
+                              {formatSize(d.size)}
+                              {d.autoUpdate ? ' · 支持应用内更新' : ' · 手动升级'}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                      {g.notes ? (
+                        <details className="release-notes card-notes">
+                          <summary>v{g.version} 更新说明</summary>
+                          <pre>{g.notes}</pre>
+                        </details>
+                      ) : null}
+                      <PlatformHistory history={g.history} />
+                    </>
+                  ) : (
+                    <>
+                      <p className="download-card__version">
+                        <span>暂未发布</span>
+                      </p>
+                      <p className="download-hint">{g.hint}</p>
+                    </>
+                  )}
                 </div>
               ))}
             </div>
-            {info.notes ? (
-              <details className="release-notes">
-                <summary>v{info.version} 更新说明</summary>
-                <pre>{info.notes}</pre>
-              </details>
-            ) : null}
-            <HistoryReleases current={info} />
             <p className="download-verify">
               安装包均附 minisign 签名（客户端自动校验）；校验和见各文件 sha256，
               可在下载后自行核对。旧版本安装后启动即提示自动更新，无需手动重装。

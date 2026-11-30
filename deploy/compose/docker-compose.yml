@@ -547,9 +547,20 @@ configs:
             proxy_intercept_errors on;
             error_page 404 = @update_static;
           }
-          # 安装包制品（D39：对象存储直出，不经 app；版本路径不可变 → 长缓存）
+          # 按平台清单（新客户端地址模板 /update/{{target}}/{{arch}}/latest.json；各平台线上版本
+          # 独立。旧客户端仍走上面的 /update/latest.json）：app 404 → 回落静态 latest.json
+          location ~ ^/update/[a-z]+/[a-z0-9_]+/latest\.json$$ {
+            proxy_pass http://bbc_app;
+            proxy_set_header Host $$host;
+            proxy_set_header X-Forwarded-Proto $$scheme;
+            proxy_intercept_errors on;
+            error_page 404 = @update_static_platform;
+          }
+          # 安装包制品（D39：对象存储直出，不经 app；版本路径不可变 → 长缓存）。
+          # 对象键=releases/<storage_key>，proxy_pass 的 URI 段须带 releases/
+          # （此前少一段，RustFS 回 NoSuchKey；2026-11-30 真实 RustFS 实测）
           location /update/releases/ {
-            proxy_pass http://rustfs:9000/bbc-releases/;
+            proxy_pass http://rustfs:9000/bbc-releases/releases/;
             proxy_set_header Host $$host;
             add_header Cache-Control "public, max-age=31536000, immutable" always;
           }
@@ -558,6 +569,13 @@ configs:
             proxy_pass http://bbc_update/;
           }
           location @update_static {
+            # update-src 只认去掉 /update/ 前缀后的 /latest.json、/release-info.json
+            # （proxy_pass 不带 URI 时默认原样转发的仍是带前缀的原 URI → 404；2026-11-30 实测）
+            rewrite ^/update/(.*)$$ /$$1 break;
+            proxy_pass http://bbc_update;
+          }
+          location @update_static_platform {
+            rewrite ^ /latest.json break;
             proxy_pass http://bbc_update;
           }
 
@@ -617,9 +635,19 @@ configs:
             proxy_intercept_errors on;
             error_page 404 = @update_static;
           }
-          # 安装包制品（D39：对象存储直出，不经 app；版本路径不可变 → 长缓存）
+          # 按平台清单（同 80 块；新客户端地址模板落点，app 404 → 回落静态 latest.json）
+          location ~ ^/update/[a-z]+/[a-z0-9_]+/latest\.json$$ {
+            proxy_pass http://bbc_app;
+            proxy_set_header Host $$host;
+            proxy_set_header X-Forwarded-Proto $$scheme;
+            proxy_intercept_errors on;
+            error_page 404 = @update_static_platform;
+          }
+          # 安装包制品（D39：对象存储直出，不经 app；版本路径不可变 → 长缓存）。
+          # 对象键=releases/<storage_key>，proxy_pass 的 URI 段须带 releases/
+          # （此前少一段，RustFS 回 NoSuchKey；2026-11-30 真实 RustFS 实测）
           location /update/releases/ {
-            proxy_pass http://rustfs:9000/bbc-releases/;
+            proxy_pass http://rustfs:9000/bbc-releases/releases/;
             proxy_set_header Host $$host;
             add_header Cache-Control "public, max-age=31536000, immutable" always;
           }
@@ -628,6 +656,13 @@ configs:
             proxy_pass http://bbc_update/;
           }
           location @update_static {
+            # update-src 只认去掉 /update/ 前缀后的 /latest.json、/release-info.json
+            # （proxy_pass 不带 URI 时默认原样转发的仍是带前缀的原 URI → 404；2026-11-30 实测）
+            rewrite ^/update/(.*)$$ /$$1 break;
+            proxy_pass http://bbc_update;
+          }
+          location @update_static_platform {
+            rewrite ^ /latest.json break;
             proxy_pass http://bbc_update;
           }
 

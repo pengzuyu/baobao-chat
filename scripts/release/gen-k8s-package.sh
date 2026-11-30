@@ -87,6 +87,11 @@ JWT=$(openssl rand -hex 32)
 KMS=$(openssl rand -base64 32)
 S3AK=$(openssl rand -hex 8)
 S3SK=$(openssl rand -hex 16)
+# updater 公钥：客户端安装包登记时服务端强制验签用（与客户端内置公钥同一把；公开信息）。
+# 单源=client/src-tauri/tauri.conf.json 的 plugins.updater.pubkey（brand.json 的生成期产物）。
+# 此前要打包后手工补这一行再重算 SHA256SUMS，漏补=chart 默认空=服务端登记不验签。
+UPDATER_PUBKEY=$(node -e 'const c=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(c.plugins.updater.pubkey)' "$ROOT/client/src-tauri/tauri.conf.json")
+[ -n "$UPDATER_PUBKEY" ] || { echo "[gen-k8s-package] 读不到 updater 公钥（client/src-tauri/tauri.conf.json 的 plugins.updater.pubkey）" >&2; exit 1; }
 
 cat > "$PKG/values-k8s.example.yaml" <<EOF
 # BaobaoChat helm values（K8s 部署包 v$VER 预生成）
@@ -118,6 +123,7 @@ migrateJob:
 config:
   logLevel: info
   seedDemo: "0"
+  updaterPubkey: "$UPDATER_PUBKEY"   # 客户端更新包登记时强制验签（与客户端内置公钥同一把）
 
 externalServices:
   s3:
@@ -291,11 +297,16 @@ kubectl -n baobao-chat rollout status deploy/bbc-app
 
 \`\`\`bash
 # 新版本包内：镜像 load + push 私服（同步骤 1）后：
-helm -n baobao-chat upgrade bbc chart/$CHART_NAME.tgz -f values-k8s.example.yaml \\
-  --set global.imageTag=<新ver>
+# ⚠ 保数据升级必须 --reuse-values：包内 values 每次打包都重新随机生成 PG/JWT/KMS/S3 凭据，
+#   带 -f values-k8s.example.yaml 升级会把线上凭据覆盖掉（应用连不上库、已存的供应商密钥解不开）。
+#   包内 values 只用于「从零重装」；需要新增配置项时用 --set 逐项追加。
+helm -n baobao-chat upgrade bbc chart/$CHART_NAME.tgz \\
+  --reuse-values \\
+  --set global.imageTag=$VER
 kubectl -n baobao-chat rollout status deploy/bbc-app
-# 接入层镜像更新（官网/更新源内容变更时）
-kubectl -n baobao-chat set image deploy/bbc-web web=$REGISTRY/web:<新ver>
+# 接入层镜像更新（官网或接入层 nginx 配置变更时必做）
+kubectl -n baobao-chat set image deploy/bbc-web web=$REGISTRY/web:$VER
+kubectl -n baobao-chat rollout status deploy/bbc-web
 \`\`\`
 
 > migrateJob 是 helm hook：升级时自动重跑（迁移脚本幂等）。

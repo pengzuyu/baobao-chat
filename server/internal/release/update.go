@@ -1,6 +1,7 @@
 // update.go：公开更新面（裸 JSON——Tauri updater 与官网按原格式直接消费，
 // 不走内部 {code,data} 信封）。路径由接入层 nginx 转发：
 //   /update/latest.json、/update/release-info.json → 本服务
+//   /update/<target>/<arch>/latest.json             → 本服务（按平台清单，新客户端地址模板）
 //   /update/releases/**                            → 对象存储直出（不经本服务）
 package release
 
@@ -39,6 +40,29 @@ func (m *Module) HandleLatestManifest(w http.ResponseWriter, r *http.Request) {
 	}
 	// 无已发布版本 → 404 让接入层回落静态文件（脚本链路 publish.sh 写的 volumes/updates）
 	// ——两套发布链路自动共存：D39 有数据走动态，无数据走静态
+	if mf.Version == "" {
+		http.NotFound(w, r)
+		return
+	}
+	writeBare(w, mf)
+}
+
+// HandlePlatformManifest GET /update/{target}/{arch}/latest.json —— 按平台清单。
+// 新客户端用地址模板 /update/{{target}}/{{arch}}/latest.json 请求（平台键=<target>-<arch>，
+// 与清单 platforms 键一致）；返回静态形态、只含本平台，客户端解析路径不变。
+// 平台未知/该平台无已发布版本 → 404（接入层回落静态清单；无接入层则客户端本次检查失败）。
+func (m *Module) HandlePlatformManifest(w http.ResponseWriter, r *http.Request) {
+	platform := r.PathValue("target") + "-" + r.PathValue("arch")
+	if !knownPlatform(platform) {
+		http.NotFound(w, r)
+		return
+	}
+	base := m.baseURL(schemeOf(r), r.Host)
+	mf, err := m.PlatformManifest(r.Context(), bbcpg.DefaultTenantID, channelOf(r), platform, base)
+	if err != nil {
+		http.Error(w, `{"error":"manifest unavailable"}`, http.StatusInternalServerError)
+		return
+	}
 	if mf.Version == "" {
 		http.NotFound(w, r)
 		return

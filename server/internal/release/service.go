@@ -4,6 +4,7 @@ package release
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -85,19 +86,57 @@ func buildDownloads(base string, recs []Record) []Download {
 	return out
 }
 
-// Info 生成官网下载数据（/update/release-info.json）：线上版本 + 全历史
-func (m *Module) Info(ctx context.Context, tenantID int64, channel, base string) (*ReleaseInfo, error) {
-	recs, err := m.store.PublishedByChannel(ctx, tenantID, channel)
-	if err != nil {
-		return nil, err
+// liveByPlatform 各平台线上版本：输入已按 published_at DESC，每个平台遇到的首条记录所属版本
+// 即该平台的线上版本（=该平台最近一次发布/回滚指向的版本）。各平台独立推进——发 Windows 0.1.9
+// 不会抢走 macOS 0.1.10 的线上指针（2026-11-30 用户拍板「不同平台应该分开，各自平台分别记录
+// 自己的历史版本」，取代此前全局单一线上版本=published_at 最新记录所属版本）。
+func liveByPlatform(recs []Record) map[string]string {
+	live := make(map[string]string, 4)
+	for _, r := range recs {
+		if _, ok := live[r.Platform]; !ok {
+			live[r.Platform] = r.Version
+		}
 	}
-	order, groups := groupByVersion(recs) // order 首项 = published_at 最新的版本 = 线上
+	return live
+}
+
+// livePlatformVersions 列表接口用：记录任意顺序、含未发布态——只看已发布，按 published_at 倒序后求各平台线上版本
+func livePlatformVersions(items []Record) map[string]string {
+	pubs := make([]Record, 0, len(items))
+	for _, it := range items {
+		if it.Status == StatusPublished {
+			pubs = append(pubs, it)
+		}
+	}
+	sort.SliceStable(pubs, func(i, j int) bool { return pubs[i].PublishedAt.After(pubs[j].PublishedAt) })
+	return liveByPlatform(pubs)
+}
+
+// maxLiveVersion 各平台线上版本里 semver 最高者（旧客户端清单与 release-info 顶层字段用）
+func maxLiveVersion(live map[string]string) string {
+	vs := make([]string, 0, len(live))
+	for _, v := range live {
+		vs = append(vs, v)
+	}
+	SortVersionsDesc(vs)
+	if len(vs) == 0 {
+		return ""
+	}
+	return vs[0]
+}
+
+// buildInfo 纯函数形态的官网下载数据（recs=已发布记录，published_at DESC）：
+//   - platforms：按平台视图（官网主下载区）——各平台线上版本及其下载项，平台间互不影响；
+//   - releases：按版本视图（历史）——全历史 semver 倒序，每版含全部平台的下载项；
+//   - 顶层 version/date/notes/downloads：各平台线上版本里最高者的那一份（旧官网/脚本链路兼容）。
+func buildInfo(base string, recs []Record) *ReleaseInfo {
+	order, groups := groupByVersion(recs)
 	SortVersionsDesc(order)
 
 	entries := make([]ReleaseEntry, 0, len(order))
 	for _, v := range order {
 		rs := groups[v]
-		// date/notes 取该版本最新一条（整版本发布时一致）
+		// date/notes 取该版本最新一条（同批发布时一致）
 		date := rs[0].PublishedAt
 		if date.IsZero() {
 			date = rs[0].CreatedAt
@@ -109,56 +148,125 @@ func (m *Module) Info(ctx context.Context, tenantID int64, channel, base string)
 			Downloads: buildDownloads(base, rs),
 		})
 	}
-	info := &ReleaseInfo{Releases: entries}
-	if len(entries) > 0 {
-		info.Version = entries[0].Version
-		info.Date = entries[0].Date
-		info.Notes = entries[0].Notes
-		info.Downloads = entries[0].Downloads
+	live := liveByPlatform(recs)
+	plats := make([]PlatformRelease, 0, len(live))
+	for _, p := range Platforms {
+		v, ok := live[p.Key]
+		if !ok {
+			continue
+		}
+		rows := make([]Record, 0, 2)
+		for _, r := range recs {
+			if r.Version == v && r.Platform == p.Key {
+				rows = append(rows, r)
+			}
+		}
+		date := rows[0].PublishedAt
+		if date.IsZero() {
+			date = rows[0].CreatedAt
+		}
+		plats = append(plats, PlatformRelease{
+			Platform:  p.Key,
+			Label:     p.Label,
+			Version:   v,
+			Date:      date.UTC().Format(time.RFC3339),
+			Notes:     rows[0].Notes,
+			Downloads: buildDownloads(base, rows),
+		})
 	}
-	return info, nil
+	info := &ReleaseInfo{Releases: entries, Platforms: plats}
+	top := maxLiveVersion(live)
+	for _, e := range entries {
+		if e.Version == top {
+			info.Version, info.Date, info.Notes, info.Downloads = e.Version, e.Date, e.Notes, e.Downloads
+			break
+		}
+	}
+	return info
 }
 
-// LatestManifest 生成 Tauri updater 清单（/update/latest.json）：
-// 仅含线上版本，且每平台必须有签名（无签名的包不可用于应用内更新）。
-// 无任何可用平台时返回 version="" 的清单（客户端视为无更新）。
+// Info 生成官网下载数据（/update/release-info.json），结构见 buildInfo
+func (m *Module) Info(ctx context.Context, tenantID int64, channel, base string) (*ReleaseInfo, error) {
+	recs, err := m.store.PublishedByChannel(ctx, tenantID, channel)
+	if err != nil {
+		return nil, err
+	}
+	return buildInfo(base, recs), nil
+}
+
+// buildManifest 从已发布记录（published_at DESC）里取 keep 认可的记录组清单：
+// version 取其中最靠前一条所属版本（notes 同源），platforms 只收该版本下有签名的 updater 制品。
+// 无任何认可记录 → version=""（调用方视为无可分发）。
+func buildManifest(base string, recs []Record, keep func(Record) bool) *LatestManifest {
+	mf := &LatestManifest{Platforms: map[string]UpdatePayload{}}
+	var at time.Time
+	for _, r := range recs {
+		if !keep(r) {
+			continue
+		}
+		if mf.Version == "" {
+			mf.Version, mf.Notes = r.Version, r.Notes
+		}
+		if r.Version != mf.Version {
+			continue
+		}
+		if r.PublishedAt.After(at) {
+			at = r.PublishedAt
+		}
+		if !IsUpdaterFile(r.Filename) || !r.HasSig {
+			continue // 官网直链包或无签名的包不进 updater 清单
+		}
+		mf.Platforms[r.Platform] = UpdatePayload{
+			Signature: r.Signature,
+			URL:       fileURL(base, r.StorageKey),
+		}
+	}
+	if !at.IsZero() {
+		mf.PubDate = at.UTC().Format(time.RFC3339)
+	}
+	return mf
+}
+
+// LatestManifest 生成 Tauri updater 清单（/update/latest.json，旧客户端的固定地址），规则见 buildLatestManifest
 func (m *Module) LatestManifest(ctx context.Context, tenantID int64, channel, base string) (*LatestManifest, error) {
 	recs, err := m.store.PublishedByChannel(ctx, tenantID, channel)
 	if err != nil {
 		return nil, err
 	}
-	if len(recs) == 0 {
-		return &LatestManifest{Platforms: map[string]UpdatePayload{}}, nil
+	return buildLatestManifest(base, recs), nil
+}
+
+// buildLatestManifest 旧客户端固定地址的清单（纯函数；recs=已发布记录，published_at DESC）。
+// 更新器清单只有一个顶层 version、平台条目不带版本号（tauri-plugin-updater 2.14），
+// 且 requireSignedVersion 下签名版本须与清单版本一致——单份清单只能承载一个版本。
+// 故取各平台线上版本里 semver 最高者，只带「线上版本恰为该版本」的平台；落后一版的平台
+// 不进这份清单（其旧客户端暂不会被推送，追平或客户端换用按平台清单地址后恢复）。
+// 相比此前「最近发布者胜出」：后发一个低版本平台的包，不再抢走领先平台客户端的更新。
+func buildLatestManifest(base string, recs []Record) *LatestManifest {
+	live := liveByPlatform(recs)
+	top := maxLiveVersion(live)
+	return buildManifest(base, recs, func(r Record) bool {
+		return r.Version == top && live[r.Platform] == r.Version
+	})
+}
+
+// PlatformManifest 按平台清单（/update/<target>/<arch>/latest.json，新客户端地址模板
+// /update/{{target}}/{{arch}}/latest.json 的落点），规则见 buildPlatformManifest
+func (m *Module) PlatformManifest(ctx context.Context, tenantID int64, channel, platform, base string) (*LatestManifest, error) {
+	recs, err := m.store.PublishedByChannel(ctx, tenantID, channel)
+	if err != nil {
+		return nil, err
 	}
-	// 线上版本 = published_at 最新记录所属版本
-	live := recs[0].Version
-	plats := make(map[string]UpdatePayload, 4)
-	var notes string
-	var pubDate time.Time
-	for _, r := range recs {
-		if r.Version != live {
-			continue
-		}
-		if notes == "" {
-			notes = r.Notes
-		}
-		if r.PublishedAt.After(pubDate) {
-			pubDate = r.PublishedAt
-		}
-		if !IsUpdaterFile(r.Filename) || !r.HasSig {
-			continue // 官网直链包或无签名的包不进 updater 清单
-		}
-		plats[r.Platform] = UpdatePayload{
-			Signature: r.Signature,
-			URL:       fileURL(base, r.StorageKey),
-		}
-	}
-	return &LatestManifest{
-		Version:   live,
-		Notes:     notes,
-		PubDate:   pubDate.UTC().Format(time.RFC3339),
-		Platforms: plats,
-	}, nil
+	return buildPlatformManifest(base, recs, platform), nil
+}
+
+// buildPlatformManifest 只含该平台、版本=该平台线上版本，各平台更新节奏彻底独立。
+// 该平台无已发布记录 → version=""（handler 404）。
+func buildPlatformManifest(base string, recs []Record, platform string) *LatestManifest {
+	live := liveByPlatform(recs)
+	return buildManifest(base, recs, func(r Record) bool {
+		return r.Platform == platform && r.Version == live[platform]
+	})
 }
 
 // RegisterInput 登记制品入参

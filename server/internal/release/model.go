@@ -20,7 +20,7 @@ import (
 // 状态机
 const (
 	StatusDraft     = "draft"     // 已上传未发布
-	StatusPublished = "published" // 已发布（参与分发；线上版本=published_at 最新者）
+	StatusPublished = "published" // 已发布（参与分发；各平台线上版本=该平台 published_at 最新者）
 	StatusRevoked   = "revoked"   // 已撤回（从 latest 与历史均移除；已安装用户不受影响）
 )
 
@@ -53,6 +53,16 @@ func PlatformLabel(key string) string {
 		}
 	}
 	return key
+}
+
+// knownPlatform 平台键是否受支持
+func knownPlatform(key string) bool {
+	for _, p := range Platforms {
+		if p.Key == key {
+			return true
+		}
+	}
+	return false
 }
 
 // IsUpdaterFile 是否参与应用内自动更新（需 minisign 签名）
@@ -116,13 +126,24 @@ type UpdatePayload struct {
 	URL       string `json:"url"`
 }
 
+// PlatformRelease 官网「按平台」视图的一行：该平台线上版本及其下载项（各平台独立推进）
+type PlatformRelease struct {
+	Platform  string     `json:"platform"`
+	Label     string     `json:"label"`
+	Version   string     `json:"version"`
+	Date      string     `json:"date"` // RFC3339
+	Notes     string     `json:"notes"`
+	Downloads []Download `json:"downloads"`
+}
+
 // ReleaseInfo 官网下载数据（/update/release-info.json）
 type ReleaseInfo struct {
-	Version   string         `json:"version"`
-	Date      string         `json:"date"`
-	Notes     string         `json:"notes"`
-	Downloads []Download     `json:"downloads"`
-	Releases  []ReleaseEntry `json:"releases"`
+	Version   string            `json:"version"`
+	Date      string            `json:"date"`
+	Notes     string            `json:"notes"`
+	Downloads []Download        `json:"downloads"`
+	Releases  []ReleaseEntry    `json:"releases"`
+	Platforms []PlatformRelease `json:"platforms"` // 按平台视图（无已发布记录的平台不出；脚本链路的静态清单无此字段）
 }
 
 // compareSemver 语义化版本比较（返回 -1/0/1）；非法段按 0 处理
