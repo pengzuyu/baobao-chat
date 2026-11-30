@@ -33,6 +33,8 @@ import { Logo } from '../shared/ui/Logo';
 import { Avatar } from '../shared/ui/Avatar';
 import { AccentSwatches } from '../shared/ui/AccentSwatches';
 import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
+import { recheckOnLogin } from '../features/settings/updater';
+import { UpdateAvailableModal } from '../features/settings/components/UpdateAvailableModal';
 
 interface NavItem {
   to: string;
@@ -109,6 +111,12 @@ export function MainLayout() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [navigate]);
+
+  // 登录后更新补查（2026-11-29 拍板「登录后+启动双时机」）：兜住启动 3s 首查网络
+  // 未就绪的漏检；发现新版由 store.promptOpen 驱动中央弹窗（同版本只弹一次）
+  useEffect(() => {
+    void recheckOnLogin();
+  }, []);
 
   // ── 在线状态（pres.set 四档；用户拍板 2026-11-17：在线/离开/忙碌/离线=隐身）──
   const queryClient = useQueryClient();
@@ -313,6 +321,9 @@ export function MainLayout() {
           </ErrorBoundary>
         </Layout.Content>
       </Layout>
+      {/* 新版本自动提醒弹窗（2026-11-29 拍板：中央 Modal 必须点掉才消失；同版本只弹
+          一次。portal 渲染挂 Layout 内不依赖 DOM 位置；登录页不弹——仅主布局挂载） */}
+      <UpdateAvailableModal />
     </Layout>
   );
 }

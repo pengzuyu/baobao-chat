@@ -292,13 +292,17 @@ export function App() {
     ensureAgentEventSubscribed();
   }, []);
 
-  // 应用更新静默检查（D21，16 篇 §4.2：启动延迟 3s + 每 6h 复查；发现新版发
-  // 系统通知引导到「设置 · 关于」——通知回调在 App 层注入避免 settings→agent 横向 import）
+  // 应用更新静默检查（D21，16 篇 §4.2：启动延迟 3s + 每 6h 复查；登录后补查在
+  // MainLayout 挂载时 recheckOnLogin——2026-11-29 拍板「登录后+启动双时机」）。
+  // 发现新版 → 应用内中央弹窗（MainLayout 挂 UpdateAvailableModal 读 promptOpen，
+  // 展示变更说明+一键更新）+ 系统通知带变更摘要（触达壳不在前台场景；通知回调在
+  // App 层注入避免 settings→agent 横向 import）
   useEffect(() => {
     startUpdaterAutoCheck((info) => {
+      const brief = info.notes.replace(/\s+/g, ' ').trim().slice(0, 80);
       void sendSystemNotification(
         `${APP_NAME} · 发现新版本`,
-        `v${info.version} 已发布，可到「设置 · 关于」下载更新`,
+        `v${info.version} 已发布${brief ? `：${brief}` : ''}（详情可到「设置 · 关于」查看）`,
       );
     });
   }, []);

@@ -214,7 +214,9 @@ export function Elapsed({ startedAt }: { startedAt: number }) {
  * - LLM 调用数 = thinking/conclusion 文本段与工具段交替的合并段数（文本后紧跟
  *   工具=同一次调用，工具后新文本=下一次）
  * - 工具执行数 = 工具行（子任务行不计入，另计子 agent 数——stages 投影中
- *   其 name 前缀为「子任务」）
+ *   其 name 前缀为「子任务」；错误行同样不计入——stagesFromStream 借工具行
+ *   fail 样式进卡的「错误 N」行既非工具执行也非成功调用段，纯报错回合
+ *   只留用时段，2026-11-29 修 8011 回合虚增「1 次LLM调用·1 次工具执行」）
  * - durMs 缺省（未收口）省略用时段；仅基于 stages（landed 卡/其他端查看者可算）
  * - 计数为 0 的段不显示（2026-11-26 用户口径：没派子 agent 就不出「0 个子agent」）
  */
@@ -232,6 +234,9 @@ export function agentStatsText(stages: AgentStage[], durMs?: number | null): str
       if (name.startsWith('子任务')) {
         subs += 1;
         // 透明：不打断文本段（对齐 items 级口径——子任务卡不属 LLM 调用段）
+      } else if (name.startsWith('错误 ')) {
+        // 错误行透明：不计工具也不打断文本段（与子任务行同款特判——错误行只是
+        // 借工具行 fail 样式进卡，不是真实工具执行）
       } else {
         tools += 1;
         if (prev !== 'text') llmCalls += 1; // 无前置文本的工具批次=独立一次调用

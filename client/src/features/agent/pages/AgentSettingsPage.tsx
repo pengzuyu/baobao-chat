@@ -3,15 +3,16 @@
  * D01 §4.2 / D08 + 0023 多供应商）：
  * - 默认模型卡已退役（2026-11-26 对话档位单档化）：常用模型改为「选择即记住」的本地
  *   偏好（工作台模型面板/思考强度滑杆即时落盘，新建会话沿用），不再落服务端
- * - 我的供应商：个人 BYOK CRUD（≤5 个；密钥服务端加密落库，仅本人可用）
+ * - 我的供应商：个人 BYOK CRUD（≤5 个；密钥服务端加密落库，仅本人可用；
+ *   2026-11-29 录入/编辑改右侧抽屉表单，交互对齐 admin 侧 AiProvidersPage）
  * - 权限模式/紧急停止为 D08 既定约定（骨架；三级记忆管理卡已随记忆浏览面退役删除）
  * D26-O3：卡片壳→Card、行→List.Item、BYOK 表→Table、表单控件→Input/Select（settings-、admin-、bbc- 系自研类退役）。
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { Alert, Card, Input, List, Select, Space, Table, Typography, theme } from 'antd';
+import { Alert, Card, Drawer, Form, Input, List, Select, Space, Table, Tag, Typography, theme } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { Pencil, PlugZap, Plus, Save, Trash2, Undo2, Zap } from 'lucide-react';
+import { Pencil, PlugZap, Plus, Save, Trash2, Zap } from 'lucide-react';
 import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import {
@@ -79,29 +80,44 @@ export function AgentSettingsPage() {
   );
 }
 
-/* ── 我的供应商卡片（BYOK） ── */
+/* ── 我的供应商卡片（BYOK）：列表 + 新增/编辑抽屉（交互对齐 admin 侧 AiProvidersPage） ── */
+
+interface ProviderFormState {
+  id: string; // 空=新增
+  vendor: string; // 厂商预设 key（zhipu/deepseek/custom）
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  models: string[]; // 选中的模型 id 集（有序按加入序）
+  candidates: string[]; // 探测到的上游模型
+}
+
+const emptyProviderForm: ProviderFormState = {
+  id: '',
+  vendor: 'zhipu',
+  name: PROVIDER_PRESETS[0].name,
+  baseUrl: PROVIDER_PRESETS[0].baseUrl,
+  apiKey: '',
+  models: [],
+  candidates: [],
+};
 
 function MyProvidersCard() {
   const [mine, setMine] = useState<AIProvider[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [vendor, setVendor] = useState('zhipu');
-  const [editingId, setEditingId] = useState(''); // 空=新增；有值=编辑该供应商
+  const [form, setForm] = useState<ProviderFormState>(emptyProviderForm);
+  const [open, setOpen] = useState(false); // 新增/编辑抽屉
   const [editingKey, setEditingKey] = useState(false); // 编辑态是否重填密钥
-  const [name, setName] = useState('');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
   const [connResult, setConnResult] = useState<{ ok: boolean; ms: number; models: number } | null>(null);
-  const [candidates, setCandidates] = useState<string[]>([]);
-  const [models, setModels] = useState<string[]>([]);
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [formError, setFormError] = useState('');
 
   const reload = async () => {
     try {
       setMine(await fetchMyProviders());
     } catch {
-      /* 静默：卡片各行已有行内提示 */
+      /* 静默：列表失败由全局 toast 兜底展示 */
     } finally {
       setLoaded(true);
     }
@@ -110,106 +126,121 @@ function MyProvidersCard() {
     void reload();
   }, []);
 
-  const resetForm = () => {
-    setEditingId('');
-    setEditingKey(false);
-    setVendor('zhipu');
-    setName('');
-    setBaseUrl('');
-    setApiKey('');
-    setCandidates([]);
-    setModels([]);
-    setConnResult(null);
-    setError('');
-  };
-
-  /** 选厂商：预设自动填名称与 Base URL，清空候选与已选（切换=重来，与 admin 侧一致） */
+  /** 选厂商：预设自动填名称与 Base URL（自定义=清空手填），用户仍可改（切换=重来，同 admin 侧） */
   const pickVendor = (key: string) => {
     const preset = PROVIDER_PRESETS.find((p) => p.key === key) ?? PROVIDER_PRESETS[2];
-    setVendor(key);
-    setName(preset.name);
-    setBaseUrl(preset.baseUrl);
-    setCandidates([]);
-    setModels([]);
     setConnResult(null);
+    setForm((f) => ({ ...f, vendor: key, name: preset.name || f.name, baseUrl: preset.baseUrl, candidates: [], models: [] }));
   };
 
-  /** 行内「编辑」：载入表单（密钥占位提示已保存；探测走服务端已存密钥） */
-  const edit = (p: AIProvider) => {
-    setEditingId(p.id);
+  /** 新增：表单复位后开抽屉 */
+  const openCreate = () => {
+    setForm(emptyProviderForm);
     setEditingKey(false);
-    setVendor(presetKeyOfBaseUrl(p.baseUrl));
-    setName(p.name);
-    setBaseUrl(p.baseUrl);
-    setApiKey('');
-    setModels(p.models.map((m) => m.id));
-    setCandidates(p.models.map((m) => m.id));
+    setFormError('');
     setConnResult(null);
-    setError('');
+    setOpen(true);
   };
 
-  /** 探测：连通验证并拉取上游模型清单（原两按钮同一接口，合一；候选缺项可手动输入）。
+  /** 行内「编辑」：载入表单开抽屉（密钥占位提示已保存；探测走服务端已存密钥） */
+  const edit = (p: AIProvider) => {
+    setForm({
+      id: p.id,
+      vendor: presetKeyOfBaseUrl(p.baseUrl),
+      name: p.name,
+      baseUrl: p.baseUrl,
+      apiKey: '',
+      models: p.models.map((m) => m.id),
+      candidates: p.models.map((m) => m.id),
+    });
+    setEditingKey(false);
+    setFormError('');
+    setConnResult(null);
+    setOpen(true);
+  };
+
+  /** 探测：连通验证并拉取上游模型清单填候选（原两按钮同一接口，合一；候选缺项可手动输入）。
    * 编辑态未重填密钥时用服务端已存密钥（probeMyProvider(id)） */
   const probe = async () => {
-    if (!baseUrl.trim()) {
-      setError('先填 Base URL');
+    const baseUrl = form.baseUrl.trim();
+    if (!baseUrl) {
+      setFormError('先填 Base URL');
       return;
     }
     setProbing(true);
-    setError('');
+    setFormError('');
     const startedAt = Date.now();
     try {
-      const list = editingId && !editingKey
-        ? await probeMyProvider(editingId)
-        : await probeMyProviderRaw(baseUrl.trim(), apiKey.trim());
+      const list = form.id && !editingKey
+        ? await probeMyProvider(form.id)
+        : await probeMyProviderRaw(baseUrl, form.apiKey.trim());
       setConnResult({ ok: true, ms: Date.now() - startedAt, models: list.length });
-      if (list.length === 0) setError('上游未返回模型清单（可手动输入模型 ID）');
-      setCandidates(list);
+      if (list.length === 0) setFormError('上游未返回模型清单（可手动输入模型 ID）');
+      setForm((f) => ({ ...f, candidates: list }));
     } catch (err) {
       setConnResult(null);
-      setError(errText(err, '连接失败'));
+      setFormError(errText(err, '连接失败'));
     } finally {
       setProbing(false);
     }
   };
 
   const submit = async () => {
-    const n = name.trim();
-    const b = baseUrl.trim().replace(/\/+$/, '');
-    if (!n || !b || models.length === 0) {
-      setError('名称/Base URL/模型清单均必填（模型可探测拉取或手动输入）');
+    const name = form.name.trim();
+    const baseUrl = form.baseUrl.trim().replace(/\/+$/, '');
+    if (!name || !baseUrl) {
+      setFormError('名称与 Base URL 必填');
+      return;
+    }
+    if (!/^https?:\/\//.test(baseUrl)) {
+      setFormError('Base URL 须以 http:// 或 https:// 开头');
+      return;
+    }
+    if (form.models.length === 0) {
+      setFormError('至少选择 1 个模型（可「测试连接并拉取模型」或手动输入）');
       return;
     }
     setSaving(true);
-    setError('');
+    setFormError('');
     try {
-      const input = { name: n, kind: 'openai_compatible' as const, baseUrl: b, apiKey: apiKey.trim() || undefined, models: models.map((id) => ({ id })) };
-      if (editingId) await updateMyProvider(editingId, input);
+      const input = {
+        name,
+        kind: 'openai_compatible' as const,
+        baseUrl,
+        apiKey: form.apiKey.trim() || undefined, // 留空=编辑态保留已存密钥；允许无鉴权上游（内网 vLLM）
+        models: form.models.map((id) => ({ id })),
+      };
+      if (form.id) await updateMyProvider(form.id, input);
       else await createMyProvider(input);
-      resetForm();
+      setOpen(false);
       await reload();
     } catch (err) {
-      setError(errText(err, editingId ? '保存失败' : '添加失败'));
+      setFormError(errText(err, form.id ? '保存失败' : '添加失败'));
     } finally {
       setSaving(false);
     }
   };
 
+  // 行内删除失败不在此认领——ApiError 未认领由全局 toast 兜底（main.tsx），就近可见
   const remove = async (id: string) => {
-    setError('');
-    try {
-      await deleteMyProvider(id);
-      if (editingId === id) resetForm();
-      await reload();
-    } catch (err) {
-      setError(errText(err, '删除失败'));
-    }
+    await deleteMyProvider(id);
+    if (form.id === id) setOpen(false); // 删除的正是抽屉里在编辑的那条 → 收抽屉
+    await reload();
   };
 
   const columns: ColumnsType<AIProvider> = [
     { title: '名称', dataIndex: 'name' },
     { title: 'Base URL', dataIndex: 'baseUrl', render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
-    { title: '模型', dataIndex: 'models', render: (ms: AIProvider['models']) => ms.map((m) => m.id).join('、') },
+    {
+      title: '模型',
+      dataIndex: 'models',
+      render: (ms: AIProvider['models']) =>
+        ms.map((m) => (
+          <Tag key={m.id} style={{ marginInlineEnd: 4 }}>
+            {m.id}
+          </Tag>
+        )),
+    },
     { title: '密钥', dataIndex: 'keyMask', render: (v: string) => (v ? <Typography.Text code>{v}</Typography.Text> : '—') },
     {
       title: '操作',
@@ -229,66 +260,102 @@ function MyProvidersCard() {
   ];
 
   return (
-    <Card size="small" data-testid="agent-my-providers" title="我的供应商">
-      <Typography.Paragraph type="secondary" style={{ fontSize: 12 }}>
-        自带 API Key 的个人模型接入（≤5 个；仅自己可用，密钥服务端加密）
-      </Typography.Paragraph>
-      {loaded ? (
-        mine.length > 0 ? (
-          <Table<AIProvider> rowKey="id" size="small" columns={columns} dataSource={mine} pagination={false} style={{ marginBottom: 10 }} />
-        ) : (
-          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 10 }}>
-            尚未添加个人供应商——在下方录入（如 DeepSeek/Qwen/智谱的个人 Key）
-          </Typography.Text>
-        )
-      ) : null}
-      <Space size={8} wrap style={{ marginBottom: 8 }}>
-        <Select
-          style={{ width: 150 }}
-          value={vendor}
-          onChange={pickVendor}
-          options={PROVIDER_PRESETS.map((p) => ({ value: p.key, label: p.label }))}
-        />
-        <Input style={{ width: 130 }} value={name} placeholder="名称（随厂商自动填）" onChange={(e) => setName(e.target.value)} />
-        <Input
-          style={{ width: 215 }}
-          value={baseUrl}
-          placeholder={vendor === 'custom' ? 'Base URL（https://…/v1）' : 'Base URL（自动填，可改）'}
-          onChange={(e) => setBaseUrl(e.target.value)}
-        />
-        <Input.Password
-          style={{ width: 190 }}
-          value={apiKey}
-          placeholder={editingId && !editingKey ? '密钥已保存（不改则留空）' : 'API Key'}
-          onChange={(e) => {
-            setEditingKey(true);
-            setApiKey(e.target.value);
-          }}
-        />
-        <Button variant="secondary" onClick={() => void probe()} loading={probing}>
-          <PlugZap size={13} /> 测试连接并拉取模型
-        </Button>
-        <Button onClick={() => void submit()} loading={saving}>
-          {editingId ? <Save size={13} /> : <Plus size={13} />} {editingId ? '保存修改' : '添加'}
-        </Button>
-        {editingId ? (
-          <Button variant="secondary" onClick={resetForm}>
-            <Undo2 size={13} /> 取消
+    <>
+      <Card
+        size="small"
+        data-testid="agent-my-providers"
+        title={
+          <Space size={8}>
+            我的供应商
+            <Typography.Text type="secondary">自带 API Key 的个人模型接入（≤5 个；仅自己可用，密钥服务端加密）</Typography.Text>
+          </Space>
+        }
+        extra={
+          <Button onClick={openCreate} data-testid="agent-my-prov-new">
+            <Plus size={13} /> 新增供应商
           </Button>
+        }
+      >
+        {loaded ? (
+          mine.length > 0 ? (
+            <Table<AIProvider> rowKey="id" size="small" columns={columns} dataSource={mine} pagination={false} />
+          ) : (
+            <Typography.Text type="secondary">
+              尚无个人供应商：点右上角「新增供应商」录入首个（如 DeepSeek/Qwen/智谱的个人 Key）
+            </Typography.Text>
+          )
         ) : null}
-      </Space>
-      {connResult ? (
-        <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 6 }}>
-          ✅ 连接成功（{connResult.ms}ms · 上游 {connResult.models} 个模型）
-        </Typography.Text>
-      ) : null}
-      <ProviderModelsEditor
-        models={models}
-        candidates={candidates}
-        onToggle={(id) => setModels((arr) => (arr.includes(id) ? arr.filter((x) => x !== id) : [...arr, id]))}
-        onAdd={(id) => setModels((arr) => (arr.includes(id) ? arr : [...arr, id]))}
-      />
-      {error ? <Alert type="error" showIcon message={error} style={{ marginTop: 8 }} /> : null}
-    </Card>
+      </Card>
+      {/* 新增/编辑抽屉：字段纵向排布（同 admin 侧），关闭即复位（destroyOnClose 清手填输入态） */}
+      <Drawer
+        title={form.id ? `编辑供应商：${form.name || form.id}` : '新增供应商'}
+        open={open}
+        onClose={() => setOpen(false)}
+        width={520}
+        destroyOnClose
+        footer={
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <Button variant="secondary" onClick={() => setOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={() => void submit()} loading={saving} data-testid="agent-my-prov-save">
+              <Save size={13} /> {form.id ? '保存修改' : '创建'}
+            </Button>
+          </div>
+        }
+      >
+        <Form layout="vertical">
+          <Form.Item label="厂商预设（自动填名称与 Base URL，可改）">
+            <Select
+              value={form.vendor}
+              onChange={pickVendor}
+              options={PROVIDER_PRESETS.map((p) => ({ value: p.key, label: p.label }))}
+            />
+          </Form.Item>
+          <Form.Item label="名称">
+            <Input value={form.name} placeholder="名称（随厂商自动填）" onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} />
+          </Form.Item>
+          <Form.Item label="Base URL（OpenAI 兼容根地址）">
+            <Input
+              value={form.baseUrl}
+              placeholder={form.vendor === 'custom' ? 'https://…/v1' : '随厂商自动填，可改'}
+              onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
+            />
+          </Form.Item>
+          <Form.Item label="API Key（内网无鉴权上游可留空）">
+            <Input.Password
+              value={form.apiKey}
+              placeholder={form.id && !editingKey ? '密钥已保存（不改则留空）' : 'API Key'}
+              onChange={(e) => {
+                setEditingKey(true);
+                setForm((f) => ({ ...f, apiKey: e.target.value }));
+              }}
+            />
+          </Form.Item>
+          <Space size={8} style={{ marginBottom: 8 }}>
+            <Button variant="secondary" onClick={() => void probe()} loading={probing} data-testid="agent-my-prov-probe">
+              <PlugZap size={13} /> 测试连接并拉取模型
+            </Button>
+            {connResult ? (
+              <Typography.Text type="secondary">✅ 连接成功（{connResult.ms}ms · 上游 {connResult.models} 个模型）</Typography.Text>
+            ) : null}
+          </Space>
+          <Form.Item label="模型清单（探测点选或手动输入——上游清单常不全，如智谱免费 Flash 系须手填）">
+            <ProviderModelsEditor
+              models={form.models}
+              candidates={form.candidates}
+              onToggle={(id) =>
+                setForm((f) => ({
+                  ...f,
+                  models: f.models.includes(id) ? f.models.filter((x) => x !== id) : [...f.models, id],
+                }))
+              }
+              onAdd={(id) => setForm((f) => ({ ...f, models: f.models.includes(id) ? f.models : [...f.models, id] }))}
+            />
+          </Form.Item>
+          {formError ? <Alert type="error" showIcon message={formError} /> : null}
+        </Form>
+      </Drawer>
+    </>
   );
 }

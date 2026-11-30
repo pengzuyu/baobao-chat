@@ -8,10 +8,13 @@
  * - @提及（INT-IM-24）：输入 @ 触发成员过滤面板（参与者取自已加载消息的去重发送者）
  * - 草稿存 feature store（500ms 防抖 PATCH state 多端同步，INT-IM-10）
  * - 禁言态 → antd Alert；工具条 → Button(text/icon)+Tooltip；@/斜杠面板自绘内联（键盘导航保真）
+ * - 表情面板 Popover 化（2026-11-29）：锚定 Smile 按钮上方弹出（placement=topLeft），
+ *   点外部自动关闭（trigger=click），表情包点击即发送且发送后关闭；Emoji 插入保持
+ *   面板打开支持连续插入（Esc/Smile 关闭）
  */
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Alert, Flex, Input, Tooltip, Typography, message, theme } from 'antd';
+import { Alert, Flex, Input, Popover, Tooltip, Typography, message, theme } from 'antd';
 import type { InputRef } from 'antd';
 import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
 import {
@@ -566,16 +569,34 @@ export function MessageInput({
             </Button>
           </Tooltip>
         ) : null}
-        <Tooltip title="表情">
-          <Button
-            variant="text"
-            size="small"
-            style={{ width: 28, height: 28, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: token.colorTextSecondary }}
-            onClick={() => setEmojiOpen((v) => !v)}
-          >
-            <Smile size={17} />
-          </Button>
-        </Tooltip>
+        <Popover
+          trigger="click"
+          placement="topLeft"
+          arrow={false}
+          open={emojiOpen}
+          onOpenChange={setEmojiOpen}
+          destroyTooltipOnHide
+          styles={{ body: { padding: 6 } }}
+          content={
+            <EmojiPicker
+              onPick={(e) => insertText(e)}
+              onPickSticker={(item) => {
+                onPickSticker?.(item); // 表情包点击即发送（0022）
+                setEmojiOpen(false); // 发送即关面板
+              }}
+            />
+          }
+        >
+          <Tooltip title="表情">
+            <Button
+              variant="text"
+              size="small"
+              style={{ width: 28, height: 28, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: token.colorTextSecondary }}
+            >
+              <Smile size={17} />
+            </Button>
+          </Tooltip>
+        </Popover>
         <Tooltip title="提及 @（输入 @ 也触发）">
           <Button
             variant="text"
@@ -693,20 +714,6 @@ export function MessageInput({
       ) : null}
       {voiceErr ? (
         <Alert type="error" message={voiceErr} style={{ fontSize: 12 }} />
-      ) : null}
-
-      {/* 分栏 emoji 选择器（INT-IM-25 完整版 + 0022 表情包）：插入/发送后不关面板，Smile 按钮/Esc 关闭 */}
-      {emojiOpen ? (
-        <div
-          style={{
-            padding: 4,
-            background: token.colorBgContainer,
-            border: `1px solid ${token.colorBorderSecondary}`,
-            borderRadius: token.borderRadius,
-          }}
-        >
-          <EmojiPicker onPick={(e) => insertText(e)} onPickSticker={onPickSticker} />
-        </div>
       ) : null}
 
       {mention && mentionList.length > 0 ? (
