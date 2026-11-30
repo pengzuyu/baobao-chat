@@ -599,10 +599,14 @@ export async function deleteAIProvider(id: string): Promise<void> {
   await http.delete(`/admin/ai/providers/${encodeURIComponent(id)}`);
 }
 
-/** 探活已建供应商（GET 上游 /models，返回可用模型 id 列表） */
-export async function probeAIProvider(id: string): Promise<string[]> {
+/** 探活已建供应商（GET 上游 /models，返回可用模型 id 列表）。
+ * baseUrl 可选：传入=用表单当前地址探测（库存 key）——编辑表单改了地址未保存时
+ * 「测试连通」也应测新值，而非库存旧值（2026-11-30 真机事故） */
+export async function probeAIProvider(id: string, baseUrl?: string): Promise<string[]> {
   if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  const data = await http.post<{ models: string[] }>(`/admin/ai/providers/${encodeURIComponent(id)}/probe`);
+  const data = await http.post<{ models: string[] }>(`/admin/ai/providers/${encodeURIComponent(id)}/probe`, {
+    baseUrl: baseUrl ?? '',
+  });
   return data.models;
 }
 

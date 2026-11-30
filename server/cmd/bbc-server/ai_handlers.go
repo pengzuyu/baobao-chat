@@ -160,7 +160,10 @@ func handleAIProviderProbeByID(reg *aigw.Registry, personal bool) http.HandlerFu
 				return
 			}
 		}
-		ids, err := reg.ProbeByID(r.Context(), id)
+		// body 可选：baseUrl 传入=测表单当前值（编辑未保存场景），缺省=库存值
+		var req aiProbeReq
+		_ = decodeJSON(r, &req)
+		ids, err := reg.ProbeByID(r.Context(), id, req.BaseURL)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return

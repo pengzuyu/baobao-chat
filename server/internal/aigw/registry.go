@@ -559,13 +559,19 @@ func ProbeRaw(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 	return probeModels(ctx, baseURL, apiKey)
 }
 
-// ProbeByID 已建供应商探活（行内密钥解密后直连）
-func (reg *Registry) ProbeByID(ctx context.Context, id int64) ([]string, error) {
+// ProbeByID 已建供应商探活（行内密钥解密后直连）。baseURLOverride 非空=用传入地址：
+// 编辑表单改了 baseUrl 未保存时，「测试连通」应测表单当前值而非库存旧值
+// （2026-11-30 真机事故：改 /v1 后直接点测试恒报旧地址错误，须先保存才绕得过）
+func (reg *Registry) ProbeByID(ctx context.Context, id int64, baseURLOverride string) ([]string, error) {
 	rec, err := reg.loadOne(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return probeModels(ctx, rec.baseURL, rec.keyPlain)
+	baseURL := rec.baseURL
+	if s := strings.TrimSpace(baseURLOverride); s != "" {
+		baseURL = s
+	}
+	return probeModels(ctx, baseURL, rec.keyPlain)
 }
 
 func probeModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
@@ -596,8 +602,17 @@ func probeModels(ctx context.Context, baseURL, apiKey string) ([]string, error) 
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
-		return nil, errx.New(errx.CodeDependencyDown, "响应非 OpenAI /models 形态")
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err := json.Unmarshal(raw, &body); err != nil {
+		// 带上响应类型与原文片段帮用户自救（2026-11-30 真机事故：new-api 未知路径
+		// 恒 200 SPA HTML——baseUrl 少 /v1，旧文案只说「形态不对」无从下手）
+		ct := resp.Header.Get("Content-Type")
+		hint := ""
+		if strings.Contains(ct, "text/html") {
+			hint = "——返回的是 HTML 页面，baseUrl 可能少了 /v1 路径或指向了网页而非 OpenAI 兼容 API"
+		}
+		return nil, errx.New(errx.CodeDependencyDown,
+			fmt.Sprintf("响应非 OpenAI /models 形态%s（Content-Type: %s；原文前 120 字: %.120s）", hint, ct, string(raw)))
 	}
 	out := make([]string, 0, len(body.Data))
 	for _, m := range body.Data {

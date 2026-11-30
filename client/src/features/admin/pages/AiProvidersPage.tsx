@@ -95,7 +95,9 @@ function ProvidersPanel() {
     try {
       const key = form.id && !editingKey ? '' : form.apiKey.trim(); // 未重填时用服务端已存密钥探测
       const models = form.id && !editingKey
-        ? await probeAIProvider(form.id)
+        // 编辑态：探测必须用表单当前 baseUrl（服务端用已存密钥 + 传入地址）——
+        // 传 form.id 探库存旧值会让「改了地址点测试」恒测旧地址（2026-11-30 真机事故）
+        ? await probeAIProvider(form.id, baseUrl)
         : await probeAIProviderRaw(baseUrl, key);
       setConnResult({ ok: true, ms: Date.now() - startedAt, models: models.length });
       if (models.length === 0) setFormError('上游未返回模型清单（可手动输入模型 ID）');
