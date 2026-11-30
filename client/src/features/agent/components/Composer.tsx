@@ -84,8 +84,10 @@ export function Composer({ disabled, disabledHint, centered = false, autoFocus =
   };
   // 原生拖拽（窗口 dragDropEnabled=true，HTML5 onDrop 不触发）与剪贴板图片
   const dragOver = useFileDrop(!disabled, (paths) => void addPaths(paths));
-  useImagePaste(!disabled, (bytes) => {
-    void savePastedImage(bytes)
+  useImagePaste(!disabled, (file) => {
+    void file
+      .arrayBuffer()
+      .then((buf) => savePastedImage(new Uint8Array(buf)))
       .then((path) => addPaths([path]))
       .catch((e: unknown) => antdMessage.error(e instanceof Error ? e.message : String(e)));
   });

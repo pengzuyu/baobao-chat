@@ -18,6 +18,12 @@ import { assetUrl, formatSize, revealPath } from './index';
 export interface StripItem extends AttachmentMeta {
   /** 粘贴图预览（blob objectURL；本机路径项走 assetUrl） */
   previewUrl?: string;
+  /** 上传中（IM 待发区发送循环驱动；agent 路径引用不经历上传不传——2026-11-30） */
+  uploading?: boolean;
+  /** 上传进度 0-100（uploading 时 chip 底部细进度条） */
+  progress?: number;
+  /** 发送失败（红边；可删除重选或再次点发送重试） */
+  failed?: boolean;
 }
 
 /** 输入框上方待发区 */
@@ -37,7 +43,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
           key={it.path}
           style={{
             position: 'relative',
-            border: `1px solid ${token.colorBorderSecondary}`,
+            border: `1px solid ${it.failed ? token.colorError : token.colorBorderSecondary}`,
             borderRadius: 8,
             padding: it.kind === 'image' ? 4 : '6px 10px',
             display: 'flex',
@@ -55,7 +61,7 @@ export const AttachmentStrip = memo(function AttachmentStrip({
             />
           ) : (
             <>
-              <FileText size={16} style={{ color: token.colorPrimary, flexShrink: 0 }} />
+              <FileText size={16} style={{ color: it.failed ? token.colorError : token.colorPrimary, flexShrink: 0 }} />
               <div style={{ minWidth: 0 }}>
                 <Typography.Text ellipsis style={{ fontSize: 12, maxWidth: 130, display: 'block' }}>
                   {it.name}
@@ -66,29 +72,56 @@ export const AttachmentStrip = memo(function AttachmentStrip({
               </div>
             </>
           )}
-          <button
-            type="button"
-            aria-label={`移除附件 ${it.name}`}
-            onClick={() => onRemove(it.path)}
-            style={{
-              position: 'absolute',
-              top: -6,
-              right: -6,
-              width: 18,
-              height: 18,
-              borderRadius: 999,
-              border: 'none',
-              background: token.colorTextTertiary,
-              color: token.colorBgContainer,
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: 0,
-            }}
-          >
-            <X size={11} />
-          </button>
+          {/* 上传进度条（uploading 时置于 chip 底部；完成后由状态更新移除） */}
+          {it.uploading ? (
+            <div
+              style={{
+                position: 'absolute',
+                left: 4,
+                right: 4,
+                bottom: 2,
+                height: 2,
+                borderRadius: 1,
+                overflow: 'hidden',
+                background: token.colorFillSecondary,
+              }}
+            >
+              <div
+                style={{
+                  width: `${Math.min(100, Math.max(0, it.progress ?? 0))}%`,
+                  height: '100%',
+                  background: token.colorPrimary,
+                  transition: 'width 0.2s',
+                }}
+              />
+            </div>
+          ) : null}
+          {/* 上传中不可移除（uploadFileSmart 无中止通道，删除语义不明）；失败/待发可删 */}
+          {!it.uploading ? (
+            <button
+              type="button"
+              aria-label={`移除附件 ${it.name}`}
+              onClick={() => onRemove(it.path)}
+              style={{
+                position: 'absolute',
+                top: -6,
+                right: -6,
+                width: 18,
+                height: 18,
+                borderRadius: 999,
+                border: 'none',
+                background: token.colorTextTertiary,
+                color: token.colorBgContainer,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 0,
+              }}
+            >
+              <X size={11} />
+            </button>
+          ) : null}
         </div>
       ))}
     </Flex>

@@ -30,14 +30,18 @@ func (p *Postgres) InsertSet(ctx context.Context, s Set) (Set, error) {
 func (p *Postgres) GetSet(ctx context.Context, id int64) (*Set, error) {
 	var s Set
 	var owner *string
+	var cover *int64 // cover_file_id 可空（建集未设封面）：NULL 扫 *int64，直扫 int64 会报 cannot scan NULL
 	err := p.pool.QueryRow(ctx,
 		`SELECT id, tenant_id, name, cover_file_id, owner_id, status FROM sticker_set WHERE id=$1`, id).
-		Scan(&s.ID, &s.TenantID, &s.Name, &s.CoverFileID, &owner, &s.Status)
+		Scan(&s.ID, &s.TenantID, &s.Name, &cover, &owner, &s.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if cover != nil {
+		s.CoverFileID = *cover
 	}
 	if owner != nil {
 		s.OwnerID = *owner
@@ -58,8 +62,12 @@ func (p *Postgres) ListSets(ctx context.Context, tenantID int64) ([]Set, error) 
 	for rows.Next() {
 		var s Set
 		var owner *string
-		if err := rows.Scan(&s.ID, &s.TenantID, &s.Name, &s.CoverFileID, &owner, &s.Status); err != nil {
+		var cover *int64 // 同 GetSet：cover_file_id NULL 兜底
+		if err := rows.Scan(&s.ID, &s.TenantID, &s.Name, &cover, &owner, &s.Status); err != nil {
 			return nil, err
+		}
+		if cover != nil {
+			s.CoverFileID = *cover
 		}
 		if owner != nil {
 			s.OwnerID = *owner

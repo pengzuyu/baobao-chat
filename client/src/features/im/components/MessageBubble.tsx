@@ -1203,7 +1203,10 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
 
           {/* 悬浮操作条（瘦身，INT-IM-25）：快捷 emoji + 回复 + ⋯（开统一菜单；
               编辑/撤回/转发/收藏/多选移入菜单，减少重复入口——快捷表情区无菜单语义，保留原样）。
-              agent 卡位置例外（2026-11-20 拍板）：气泡外围**右下角**（其余消息仍右上方）。
+              位置统一挂气泡**下方**（2026-11-30 用户拍板「表情条在气泡下面，不是上面」，
+              与 agent 卡 2026-11-20 右下角拍板同款 bottom:-27，消息流 paddingBottom:56 即为此留）。
+              水平锚点随气泡对齐侧（2026-11-30 用户报「表情条太靠右越出容器」）：对方消息左对齐，
+              右锚会让短消息左端越出容器左界——对方锚左缘、己方/agent 卡锚右缘。
               纯本地消息（'local'）只留 agent 卡「发送」入口 */}
           {actions && !selecting && !localNoBar && (hovered || emojiPickerOpen) ? (
             <Flex
@@ -1211,8 +1214,9 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
               gap={2}
               style={{
                 position: 'absolute',
-                ...(message.type === 'agent_card' ? { top: 'auto', bottom: -27 } : { top: -22 }),
-                right: 4,
+                top: 'auto',
+                bottom: -27,
+                ...(mine || message.type === 'agent_card' ? { right: 4 } : { left: 4 }),
                 padding: '2px 4px',
                 background: token.colorBgContainer,
                 border: `1px solid ${token.colorBorderSecondary}`,
@@ -1242,7 +1246,8 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
                   open={emojiPickerOpen}
                   onOpenChange={setEmojiPickerOpen}
                   trigger="click"
-                  placement={message.type === 'agent_card' ? 'bottomRight' : 'topRight'}
+                  /* 表情面板随悬浮条向下展开（条已统一在气泡下方，向上开会被气泡挡住） */
+                  placement="bottomRight"
                   content={
                     <EmojiPicker
                       onPick={(e) => {

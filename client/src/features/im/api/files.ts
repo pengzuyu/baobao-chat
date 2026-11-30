@@ -73,12 +73,20 @@ export function uploadFile(
     xhr.onabort = () => reject(new ApiError(9004, '上传已取消'));
     xhr.onload = () => {
       const envelope = xhr.response as { code?: number; data?: UploadResult; message?: string; trace_id?: string } | null;
+      // 服务端 message 优先（如 9004 时带「存储写入失败」等真因，2026-11-30 排障改进），
+      // 无消息回退码表文案；trace_id 随错误带出与 pod 日志对账
       if (xhr.status !== 200 || !envelope) {
-        reject(new ApiError(envelope?.code ?? 9004, envelope ? getErrorText(envelope.code ?? 9004) : getErrorText(9004)));
+        reject(
+          new ApiError(envelope?.code ?? 9004, (envelope?.message?.trim() || getErrorText(envelope?.code ?? 9004)), {
+            traceId: envelope?.trace_id,
+          }),
+        );
         return;
       }
       if (envelope.code !== 0 || !envelope.data) {
-        const err = new ApiError(envelope.code ?? 9004, getErrorText(envelope.code ?? 9004), { traceId: envelope.trace_id });
+        const err = new ApiError(envelope.code ?? 9004, envelope.message?.trim() || getErrorText(envelope.code ?? 9004), {
+          traceId: envelope.trace_id,
+        });
         reject(err);
         return;
       }
@@ -205,14 +213,17 @@ export async function uploadPart(uploadId: string, no: number, blob: Blob): Prom
     },
     body: blob,
   });
-  let envelope: { code?: number; message?: string } | null = null;
+  let envelope: { code?: number; message?: string; trace_id?: string } | null = null;
   try {
-    envelope = (await res.json()) as { code?: number; message?: string };
+    envelope = (await res.json()) as { code?: number; message?: string; trace_id?: string };
   } catch {
     /* 非 JSON 响应按 9004 处理 */
   }
   if (!res.ok || !envelope || envelope.code !== 0) {
-    throw new ApiError(envelope?.code ?? 9004, getErrorText(envelope?.code ?? 9004));
+    // 服务端 message 优先（真因透出，2026-11-30 排障改进）；trace_id 带出对账 pod 日志
+    throw new ApiError(envelope?.code ?? 9004, envelope?.message?.trim() || getErrorText(envelope?.code ?? 9004), {
+      traceId: envelope?.trace_id,
+    });
   }
 }
 

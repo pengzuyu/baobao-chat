@@ -44,7 +44,6 @@ import { CreateConvModal } from '../components/CreateConvModal';
 import { PersonPickerModal } from '../components/PersonPicker';
 import type { DirectoryUser } from '../../contacts/api/contacts';
 import type { AttachmentPayload } from '../../agent/bridge/types';
-import { FileSendPreview } from '../components/FileSendPreview';
 import { MessageBubble, type BubbleActions } from '../components/MessageBubble';
 import { MsgContextMenu, copyTextOf, type MenuAnchor, type MsgMenuActions } from '../components/stream/MsgContextMenu';
 import { ingestFromIm } from '../../kb/api/kb';
@@ -94,8 +93,6 @@ export function ChatPage() {
   const [createOpen, setCreateOpen] = useState(false);
   /** 发起单聊选人器（M3：「+」菜单/搜索框联系人/空态入口共用） */
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
-  /** 附件发送（D06 阶段一）：file input → 预览弹层 → upload+msg.send */
-  const [pickedFile, setPickedFile] = useState<File | null>(null);
   /**
    * 提示条 D26-O5 antd message 化（原 ann-banner 自研条退役）：
    * - showFavToast：收藏/入库/复制结果（INT-IM-06 摘要 toast；成功带「去收藏页」入口）
@@ -976,7 +973,7 @@ export function ChatPage() {
         overflowY: 'auto',
         padding: 16,
         /* 底部余量（2026-11-20 用户拍板「气泡与输入框保持一定距离」）：最后一条消息
-           下方留出 agent 卡右下角悬浮操作条（bottom:-27）完整显示的空间 */
+           下方留出悬浮操作条（bottom:-27，2026-11-30 起全部消息统一挂气泡下方）完整显示的空间 */
         paddingBottom: 56,
         display: 'flex',
         flexDirection: 'column',
@@ -1173,7 +1170,6 @@ export function ChatPage() {
           onEditSubmit={doEditSubmit}
           mentionCandidates={mentionCandidates}
           onMentionPicked={(uid, name) => pendingMentionsRef.current.push({ uid, name })}
-          onPickFile={setPickedFile}
           onSendVoice={(file, durationMs) => void sendVoiceFlow(file, durationMs)}
           onPickSticker={(item) => {
             if (!convId) return;
@@ -1286,9 +1282,6 @@ export function ChatPage() {
           if (picked[0]) void startDm(picked[0].uid);
         }}
       />
-      {pickedFile && convId ? (
-        <FileSendPreview convId={convId} file={pickedFile} onClose={() => setPickedFile(null)} />
-      ) : null}
     </div>
   );
 }

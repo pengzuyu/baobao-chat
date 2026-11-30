@@ -54,10 +54,12 @@ type pgxHourSink struct{ pool *pgxpool.Pool }
 // ExecUpsert ai_usage_hourly 聚合 upsert（id=毫秒时间戳*1000+序号，PK 冲突概率可忽略）
 func (s pgxHourSink) ExecUpsert(ctx context.Context, dim MeterDim, hour time.Time, requests, prompt, completion, errs int64) error {
 	id := time.Now().UnixMilli()*1000 + (dim.Provider % 1000)
+	// total_tokens 的 $11+$12 须显式 ::bigint：pgx 参数发 unspecified OID 时
+	// PG 解析 unknown+unknown 报 42725（operator is not unique），冒烟真库抓出
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO ai_usage_hourly (id, tenant_id, hour_bucket, user_id, svc_subject, session_id, scene, tier, provider_id,
 			requests, prompt_tokens, completion_tokens, total_tokens, errors)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11+$12, $13)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::bigint, $12::bigint, $11::bigint+$12::bigint, $13)
 		ON CONFLICT (tenant_id, hour_bucket, user_id, svc_subject, session_id, scene, tier, provider_id)
 		DO UPDATE SET requests = ai_usage_hourly.requests + EXCLUDED.requests,
 			prompt_tokens = ai_usage_hourly.prompt_tokens + EXCLUDED.prompt_tokens,

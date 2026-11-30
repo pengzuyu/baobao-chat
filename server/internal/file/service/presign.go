@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +62,9 @@ func (s *Service) initPresignSession(ctx context.Context, uploadID string, sess 
 	st, _ := s.presignStore()
 	s3Up, err := st.CreateMultipart(ctx, uploadID)
 	if err != nil {
+		// 原始 SDK 错误落日志（2026-11-30 bbc-data 桶缺失事故：对外只透 9004 消毒文案，
+		// 底层 NoSuchBucket 线索只在这条日志里）
+		log.Printf("[files] create multipart %s: %v", uploadID, err)
 		return nil, errx.New(errx.CodeInternal, "上传会话创建失败")
 	}
 	sess.s3UploadID = s3Up

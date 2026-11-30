@@ -3,8 +3,8 @@
  * - useFileDrop：Tauri 原生拖拽（窗口 dragDropEnabled 缺省 true，WebView 的
  *   HTML5 onDrop 不触发——必须走 getCurrentWebview().onDragDropEvent）；
  *   hover 高亮用 enter/leave 计数（over 事件高频，不驱动 React 状态）。
- * - useImagePaste：粘贴事件里取剪贴板图片（getAsFile→ArrayBuffer），交给
- *   调用方落盘（壳 agent_paste_image）。
+ * - useImagePaste：粘贴事件里取剪贴板图片（原始 File），调用方自行分流——
+ *   agent 走壳命令落盘（agent_paste_image），IM 进待发区（2026-11-30）。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -58,10 +58,11 @@ export function useFileDrop(enabled: boolean, onPaths: (paths: string[]) => void
   return dragOver;
 }
 
-/** 粘贴图片 → onImageData（原始字节；调用方走壳命令落盘） */
-export function useImagePaste(enabled: boolean, onImageData: (bytes: Uint8Array) => void): void {
-  const cbRef = useRef(onImageData);
-  cbRef.current = onImageData;
+/** 粘贴图片 → onImagePaste（原始 File，保 mime/文件名；调用方自行分流：
+ *  agent 落盘路径引用 / IM 待发区直收 File——2026-11-30 待发区改造） */
+export function useImagePaste(enabled: boolean, onImagePaste: (file: File) => void): void {
+  const cbRef = useRef(onImagePaste);
+  cbRef.current = onImagePaste;
 
   useEffect(() => {
     if (!enabled) return;
@@ -73,10 +74,7 @@ export function useImagePaste(enabled: boolean, onImageData: (bytes: Uint8Array)
           const f = item.getAsFile();
           if (!f) continue;
           e.preventDefault();
-          void f
-            .arrayBuffer()
-            .then((buf) => cbRef.current(new Uint8Array(buf)))
-            .catch(() => undefined);
+          cbRef.current(f);
           return;
         }
       }

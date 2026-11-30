@@ -11,6 +11,9 @@
  * - 表情面板 Popover 化（2026-11-29）：锚定 Smile 按钮上方弹出（placement=topLeft），
  *   点外部自动关闭（trigger=click），表情包点击即发送且发送后关闭；Emoji 插入保持
  *   面板打开支持连续插入（Esc/Smile 关闭）
+ * - 普通模式附件待发区（2026-11-30 待发区改造，FileSendPreview Modal 退役）：
+ *   选文件（多选）/拖入/粘贴截图 → chip 待发区零上传只呈现，可逐个删除、可追加；
+ *   点发送 → 文本先发（乐观上屏）→ 附件逐条上传+发送（chip 进度条，失败标红可重试）
  */
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
@@ -19,6 +22,7 @@ import type { InputRef } from 'antd';
 import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
 import {
   MAX_ATTACHMENTS,
+  MAX_FILE_MB,
   pathsToFiles,
   pickAttachmentPaths,
   savePastedImage,
@@ -27,9 +31,11 @@ import {
 import { AttachmentStrip, type StripItem } from '../../../shared/attachments/components';
 import { useFileDrop, useImagePaste } from '../../../shared/attachments/hooks';
 import type { AttachmentPayload } from '../../agent/bridge/types';
+import { ApiError, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { useImeGuard } from '../../../shared/hooks/useImeGuard';
 import { sendTyping } from '../api/im';
+import { sendAttachmentMessage, sendKindOf } from '../utils/sendAttachment';
 import type { Message } from '../model/types';
 import { EmojiPicker } from './EmojiPicker';
 import type { StickerItem } from '../api/stickers';
@@ -46,6 +52,31 @@ function voiceExtOf(mime: string): string {
   if (mime.includes('mp4')) return 'm4a';
   if (mime.includes('ogg')) return 'ogg';
   return 'webm';
+}
+
+/** 粘贴截图文件名后缀（mime→ext；未知回落 png——截图工具绝大多数输出 png） */
+function pasteExtOf(mime: string): string {
+  if (mime.includes('jpeg')) return 'jpg';
+  const table: Record<string, string> = {
+    'image/png': 'png',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/bmp': 'bmp',
+  };
+  return table[mime] ?? 'png';
+}
+
+/** 粘贴截图时间戳（yyyyMMdd-HHmmss，本地时区） */
+function pasteStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/** 普通模式附件待发区条目（File + chip 投影；strip.path=伪 id 仅供 key/删除，非本机路径） */
+interface PendingFile {
+  file: File;
+  strip: StripItem;
 }
 
 /** 斜杠命令表（2026-11-11：/agent 进入/退出机器人对话模式；@Agent 触发已下线留作他用） */
@@ -85,8 +116,6 @@ interface MessageInputProps {
   mentionCandidates: Array<{ uid: string; name: string }>;
   /** @选择后回填（写入 mentions range 由父层随发送携带） */
   onMentionPicked?: (uid: string, name: string) => void;
-  /** 附件选择（D06：file input → 父层 FileSendPreview 预览弹层） */
-  onPickFile?: (file: File) => void;
   /** 语音条发送（audio_clip：父层走 upload→msg.send，气泡由 msg.new 回流） */
   onSendVoice?: (file: File, durationMs: number) => void;
   /** 表情包点击即发送（0022 sticker；不传=表情面板无「表情包」页签） */
@@ -113,7 +142,6 @@ export function MessageInput({
   onEditSubmit,
   mentionCandidates,
   onMentionPicked,
-  onPickFile,
   onSendVoice,
   onPickSticker,
   agentMode,
@@ -157,25 +185,90 @@ export function MessageInput({
       message.error(e instanceof Error ? e.message : String(e));
     }
   };
-  useImagePaste(!!agentMode, (bytes) => {
-    void savePastedImage(bytes)
-      .then((path) => addAgentPaths([path]))
-      .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
+  /** 普通模式附件待发区（2026-11-30 待发区改造：三入口汇合，零上传只呈现） */
+  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
+  const pendingSeq = useRef(0);
+  /** 发送循环快照读用镜像（发送中新追加的留给下一轮） */
+  const pendingRef = useRef<PendingFile[]>([]);
+  pendingRef.current = pendingFiles;
+  /** 批量发送中（发送循环进行期锁发送入口，chip 自带进度条反馈） */
+  const [bulkSending, setBulkSending] = useState(false);
+  const addPendingFiles = (list: File[]) => {
+    const accepted: PendingFile[] = [];
+    for (const f of list) {
+      if (f.size <= 0) {
+        message.warning(`「${f.name}」是空文件，已跳过`);
+        continue;
+      }
+      if (f.size > MAX_FILE_MB << 20) {
+        message.warning(`「${f.name}」超过 ${MAX_FILE_MB}MB 上限，未添加`);
+        continue;
+      }
+      if (pendingRef.current.length + accepted.length >= MAX_ATTACHMENTS) {
+        message.warning(`附件过多（最多 ${MAX_ATTACHMENTS} 个）`);
+        break;
+      }
+      const kind = sendKindOf(f) === 'image' ? 'image' : 'file';
+      accepted.push({
+        file: f,
+        strip: {
+          path: `local-${++pendingSeq.current}`, // 伪 id：chip key/删除标识，非本机路径
+          name: f.name,
+          size: f.size,
+          kind,
+          ...(kind === 'image' ? { previewUrl: URL.createObjectURL(f) } : {}),
+        },
+      });
+    }
+    if (accepted.length > 0) setPendingFiles((prev) => [...prev, ...accepted]);
+  };
+  /** 删除待发附件（含 objectURL 释放；失败/待发态均可删） */
+  const removePending = (key: string) => {
+    setPendingFiles((prev) => {
+      const hit = prev.find((p) => p.strip.path === key);
+      if (hit?.strip.previewUrl) URL.revokeObjectURL(hit.strip.previewUrl);
+      return prev.filter((p) => p.strip.path !== key);
+    });
+  };
+  /** chip 状态补丁（发送循环驱动进度/失败态） */
+  const patchPending = (key: string, patch: Partial<StripItem>) => {
+    setPendingFiles((prev) =>
+      prev.map((p) => (p.strip.path === key ? { ...p, strip: { ...p.strip, ...patch } } : p)),
+    );
+  };
+  // 粘贴图片（两模式分流）：agent=落盘路径引用（agent_paste_image，零痕迹链路）；
+  // 普通=截图进待发区（友好命名，mime 定扩展名）——2026-11-30 聊天页发截图入口
+  useImagePaste(true, (file) => {
+    if (agentMode) {
+      void file
+        .arrayBuffer()
+        .then((buf) => savePastedImage(new Uint8Array(buf)))
+        .then((path) => addAgentPaths([path]))
+        .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
+      return;
+    }
+    addPendingFiles([new File([file], `截图-${pasteStamp()}.${pasteExtOf(file.type)}`, { type: file.type || 'image/png' })]);
   });
   // 桌面端整窗拖拽（2026-11-27 补齐回形针 tooltip 许诺的「拖入」）：agentMode
-  // 附件走路径引用（statAttachments 校验，与点击/粘贴同径）；普通模式拖入按
-  // 发送文件流程取首个（与点击单选一致，进 FileSendPreview 预览）
+  // 附件走路径引用（statAttachments 校验，与点击/粘贴同径）；普通模式全量入
+  // 待发区（2026-11-30 起，原「取首个进弹层」随 FileSendPreview 退役）
   const dragOver = useFileDrop(true, (paths) => {
     if (agentMode) {
       void addAgentPaths(paths);
       return;
     }
     void pathsToFiles(paths)
-      .then((files) => {
-        if (files[0]) onPickFile?.(files[0]);
-      })
+      .then((files) => addPendingFiles(files))
       .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
   });
+  // 会话切换/卸载：清待发区并释放预览 objectURL（跨会话残留会发错会话）
+  useEffect(() => {
+    return () => {
+      for (const p of pendingRef.current) {
+        if (p.strip.previewUrl) URL.revokeObjectURL(p.strip.previewUrl);
+      }
+    };
+  }, [convId]);
   // 回复卡「追问」：外部信号触发聚焦（徽标已由 ChatPage 置 agentMode）
   useEffect(() => {
     if (focusSignal) focusTa();
@@ -204,6 +297,33 @@ export function MessageInput({
     return members;
   }, [mention, mentionCandidates]);
 
+  /** 批量发送待发附件：串行逐条（上传→msg.send，seq 顺序稳定），chip 进度反馈；
+   *  单条失败标红留区（其余继续），末尾汇总提示——再次点发送即只重试残留失败项 */
+  const sendPendingAll = async () => {
+    const queue = pendingRef.current;
+    setBulkSending(true);
+    let lastErr: unknown = null;
+    try {
+      for (const p of queue) {
+        const key = p.strip.path;
+        patchPending(key, { uploading: true, progress: 0, failed: false });
+        try {
+          await sendAttachmentMessage(convId, p.file, (pct) => patchPending(key, { progress: pct }));
+          removePending(key); // 成功即出区（含 objectURL 释放）
+        } catch (e) {
+          lastErr = e;
+          patchPending(key, { uploading: false, failed: true });
+        }
+      }
+    } finally {
+      setBulkSending(false);
+    }
+    if (lastErr) {
+      const trace = lastErr instanceof ApiError && lastErr.traceId ? `（trace: ${lastErr.traceId}）` : '';
+      message.error(`${errText(lastErr, '发送失败，请重试')}${trace}`, 5);
+    }
+  };
+
   const doSend = () => {
     if (editing) {
       const text = draft.trim();
@@ -212,32 +332,44 @@ export function MessageInput({
     }
     const text = draft.trim();
     if ((!text && agentAtts.length === 0) || disabled || sending) return;
-    const atts: AttachmentPayload[] = agentAtts.map(({ path, name, size, kind }) => ({ path, name, size, kind }));
-    const result = onSend(text, atts);
-    const restore = () => {
-      setAgentAtts(atts); // Agent 失败还原附件待发区（草稿在 store 未动，无需还原）
-    };
-    if (result && typeof (result as Promise<boolean>).then === 'function') {
-      void (result as Promise<boolean | void>).then(
-        (sent) => {
-          if (sent === false) {
-            restore();
-            return;
-          }
-          onDraftChange('');
-          setAgentAtts([]);
-          setMention(null);
-        },
-        () => restore(),
-      );
-    } else if (result === false) {
-      restore();
+    if (agentMode) {
+      const atts: AttachmentPayload[] = agentAtts.map(({ path, name, size, kind }) => ({ path, name, size, kind }));
+      const result = onSend(text, atts);
+      const restore = () => {
+        setAgentAtts(atts); // Agent 失败还原附件待发区（草稿在 store 未动，无需还原）
+      };
+      if (result && typeof (result as Promise<boolean>).then === 'function') {
+        void (result as Promise<boolean | void>).then(
+          (sent) => {
+            if (sent === false) {
+              restore();
+              return;
+            }
+            onDraftChange('');
+            setAgentAtts([]);
+            setMention(null);
+          },
+          () => restore(),
+        );
+      } else if (result === false) {
+        restore();
+        return;
+      } else {
+        onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
+        setAgentAtts([]);
+        setMention(null);
+      }
+      setSending(true);
+      setTimeout(() => setSending(false), 300); // 乐观更新即时上屏，此处仅做按钮态节流
       return;
-    } else {
-      onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
-      setAgentAtts([]);
-      setMention(null);
     }
+    // 普通模式（2026-11-30 待发区改造）：文本先发（乐观上屏不变），附件随后
+    // 批量上传+逐条发送；批量进行中 bulkSending 锁重入，失败项残留可再点重试
+    if ((!text && pendingFiles.length === 0) || bulkSending) return;
+    if (text) onSend(text, []);
+    onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
+    setMention(null);
+    if (pendingFiles.length > 0) void sendPendingAll();
     setSending(true);
     setTimeout(() => setSending(false), 300); // 乐观更新即时上屏，此处仅做按钮态节流
   };
@@ -506,6 +638,10 @@ export function MessageInput({
       {agentMode && agentAtts.length > 0 ? (
         <AttachmentStrip items={agentAtts} onRemove={(p) => setAgentAtts((prev) => prev.filter((x) => x.path !== p))} />
       ) : null}
+      {/* 普通模式附件待发区（2026-11-30：零上传只呈现，可删可追加；发送循环驱动进度/失败态） */}
+      {!agentMode && pendingFiles.length > 0 ? (
+        <AttachmentStrip items={pendingFiles.map((p) => p.strip)} onRemove={removePending} />
+      ) : null}
       {/* 引用回复条 / 编辑条（互斥；编辑优先） */}
       {editing ? (
         <Flex
@@ -607,7 +743,7 @@ export function MessageInput({
             <AtSign size={17} />
           </Button>
         </Tooltip>
-        <Tooltip title={agentMode ? '附加文件给 Agent（也可拖入/粘贴）' : '发送文件/图片（也可拖入窗口）'}>
+        <Tooltip title={agentMode ? '附加文件给 Agent（也可拖入/粘贴）' : '发送文件/图片（可多选，也可拖入窗口/粘贴截图）'}>
           <Button
             variant="text"
             size="small"
@@ -626,17 +762,18 @@ export function MessageInput({
             <Paperclip size={17} />
           </Button>
         </Tooltip>
-        {/* 附件选择（D06）：选中后进 FileSendPreview 预览弹层；value 置空允许重选同一文件 */}
+        {/* 附件选择（D06）：多选直入待发区（2026-11-30 起不再弹预览层）；value 置空允许重选同一文件 */}
         <input
           ref={fileInputRef}
           type="file"
+          multiple
           style={{ display: 'none' }}
           data-testid="attach-input"
           accept="*/*"
           onChange={(e) => {
-            const f = e.target.files?.[0];
+            const files = Array.from(e.target.files ?? []);
             e.target.value = '';
-            if (f) onPickFile?.(f);
+            if (files.length > 0) addPendingFiles(files);
           }}
         />
         {/* 语音入口机器人模式下隐藏（2026-11-27）：录音会走 sendVoiceFlow 直接发进
@@ -791,8 +928,12 @@ export function MessageInput({
         <Text type="secondary" style={{ fontSize: 12 }}>
           {editing ? 'Enter 保存编辑，Esc 取消' : 'Enter 发送，Shift + Enter 换行'}
         </Text>
-        <Button onClick={doSend} disabled={!draft.trim() || sending}>
-          {editing ? '保存' : '发送'}
+        {/* 禁用=无可发内容（文字与待发附件皆空）或发送进行中（含附件批量上传） */}
+        <Button
+          onClick={doSend}
+          disabled={(!draft.trim() && (agentMode ? agentAtts.length === 0 : pendingFiles.length === 0)) || sending || bulkSending}
+        >
+          {editing ? '保存' : bulkSending ? '发送中…' : '发送'}
         </Button>
       </Flex>
     </div>

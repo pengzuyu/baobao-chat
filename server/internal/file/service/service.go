@@ -15,6 +15,7 @@ import (
 	_ "image/jpeg" // DecodeConfig 注册（宽高解析支持 jpeg）
 	_ "image/png"  // DecodeConfig 注册（宽高解析支持 png）
 	"io"
+	"log"
 	"net/http"
 	"path"
 	"strconv"
@@ -110,10 +111,13 @@ func (s *Service) Upload(ctx context.Context, tenantID int64, ownerID string, na
 		if err == filestore.ErrTooLarge {
 			return nil, errx.New(errx.CodeFileSizeLimit, "超过单文件大小上限")
 		}
+		// 原始存储错误落日志（对外只透 9004 消毒文案，排查靠这条）
+		log.Printf("[files] store save: %v", err)
 		return nil, errx.New(errx.CodeInternal, "存储写入失败")
 	}
 	// ② rename 原子落位（内容寻址幂等：目标已存在直接复用）
 	if err := s.store.Promote(ctx, tenantID, sha, tmpPath); err != nil {
+		log.Printf("[files] store promote: %v", err)
 		return nil, errx.New(errx.CodeInternal, "存储落位失败")
 	}
 

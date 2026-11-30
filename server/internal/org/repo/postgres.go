@@ -287,13 +287,14 @@ func (p *Postgres) DeleteDept(ctx context.Context, tenantID, deptID int64) error
 	return tx.Commit(ctx)
 }
 
-// AttachUser 挂部门（UK 幂等；首挂自动 primary）
+// AttachUser 挂部门（UK 幂等；首挂自动 primary）。
+// tenant_id NOT NULL 且无默认值，必须显式落（缺了即 23502 违例）
 func (p *Postgres) AttachUser(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error {
 	_, err := p.pool.Exec(ctx, `
-		INSERT INTO user_dept (user_id, dept_id, is_primary)
-		VALUES ($1,$2,$3)
+		INSERT INTO user_dept (user_id, dept_id, tenant_id, is_primary)
+		VALUES ($1,$2,$3,$4)
 		ON CONFLICT (user_id, dept_id) DO NOTHING`,
-		userID, deptID, isPrimary)
+		userID, deptID, tenantID, isPrimary)
 	return err
 }
 
