@@ -39,6 +39,8 @@ export interface PluginManifest {
   components: PluginComponents;
   risk?: string;
   category?: string;
+  /** 人类可读显示名（bbc.displayName，中文允许；标题展示优先，缺省回落 name） */
+  displayName?: string;
   netAllow?: string[];
   usesIdentity: boolean;
   /** D38：统一身份受众清单（x-bbc-auth 声明的 server url——安装确认页目的地语料） */
@@ -417,7 +419,7 @@ export function localToEntry(lp: LocalPlugin): PluginEntry {
   return {
     id: '',
     plugin_id: lp.pluginId,
-    name: lp.manifest.name || lp.pluginId,
+    name: lp.manifest.displayName || lp.manifest.name || lp.pluginId,
     description: lp.manifest.description,
     category: lp.manifest.category ?? '',
     policy: 3,

@@ -1295,7 +1295,8 @@ fn append_personal(
     }
 }
 
-/// 插件展示名（plugin.json 三目录名规范的 name 字段；list_plugins 自省面用）
+/// 插件展示名（bbc.displayName 优先——中文人类可读名；缺省回落 plugin.json
+/// 三目录名规范的 name 字段；list_plugins 自省面用）
 fn read_plugin_display_name(ver_dir: &std::path::Path) -> Option<String> {
     for dir in [".bbc-plugin", ".claude-plugin", ".zcode-plugin"] {
         let Ok(text) = std::fs::read_to_string(ver_dir.join(dir).join("plugin.json")) else {
@@ -1304,6 +1305,15 @@ fn read_plugin_display_name(ver_dir: &std::path::Path) -> Option<String> {
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        if let Some(dn) = v
+            .get("bbc")
+            .and_then(|b| b.get("displayName"))
+            .and_then(Value::as_str)
+        {
+            if !dn.trim().is_empty() {
+                return Some(dn.trim().to_string());
+            }
+        }
         if let Some(name) = v.get("name").and_then(Value::as_str) {
             if !name.trim().is_empty() {
                 return Some(name.trim().to_string());

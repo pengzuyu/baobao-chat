@@ -105,13 +105,19 @@ func (s *Service) uploadPluginAs(ctx context.Context, tenantID, userID int64, pk
 		return nil, errx.From(err)
 	}
 
+	// 显示名（bbc.displayName，中文允许）：name 列存人类可读名，缺省回落
+	// ID；更新时空=保留旧值不覆盖（新包未重新声明不抹掉已设显示名）
+	metaName := m.DisplayName
+	if metaName == "" {
+		metaName = m.Name
+	}
 	existing, gerr := repo.GetPluginByPluginID(ctx, tenantID, m.Name)
 	if gerr != nil {
 		if !isRepoNotFound(gerr) {
 			return nil, errx.From(gerr)
 		}
 		created, cerr := repo.InsertPlugin(ctx, ecorepo.Plugin{
-			TenantID: tenantID, PluginID: m.Name, Name: m.Name,
+			TenantID: tenantID, PluginID: m.Name, Name: metaName,
 			Description: m.Description, Category: m.Category, Policy: policy,
 			Readme: vr.Readme, OwnerUserID: owner, CreatedBy: userID,
 		})
@@ -124,7 +130,7 @@ func (s *Service) uploadPluginAs(ctx context.Context, tenantID, userID int64, pk
 	} else {
 		// 元数据随最新上传对齐（清单+README 为准）。delisted 也可追加版本
 		// （2026-11-26 拍板：先重新上架再发布新版本；上传不改状态，仍不可见）
-		if uerr := repo.UpdatePluginMeta(ctx, tenantID, existing.ID, m.Name, m.Description, m.Category, 0, vr.Readme); uerr != nil {
+		if uerr := repo.UpdatePluginMeta(ctx, tenantID, existing.ID, m.DisplayName, m.Description, m.Category, 0, vr.Readme); uerr != nil {
 			return nil, errx.From(uerr)
 		}
 	}

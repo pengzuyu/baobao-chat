@@ -217,9 +217,37 @@ func TestValidatePluginPackage_InlineMcp(t *testing.T) {
 	}
 }
 
+// bbc.displayName 显示名（2026-11-30）：中文允许收进 manifest 快照、缺省空、
+// 超 50 字拒（name 仍被 ID 正则锁死不受影响）
+func TestValidatePluginPackage_DisplayName(t *testing.T) {
+	withDN := func(dn string) map[string]string {
+		m := fullPlugin(".bbc-plugin")
+		m[".bbc-plugin/plugin.json"] = strings.Replace(
+			m[".bbc-plugin/plugin.json"], `"risk":"medium"`,
+			`"risk":"medium","displayName":"`+dn+`"`, 1)
+		return m
+	}
+	vr, err := validatePluginPackage(zipOf(t, withDN("代码仓检索")))
+	if err != nil {
+		t.Fatalf("中文显示名应通过: %v", err)
+	}
+	if vr.Manifest.DisplayName != "代码仓检索" {
+		t.Fatalf("displayName 应收进快照: %+v", vr.Manifest)
+	}
+	// 缺省=空（回退 name 由上传链 Name 列承担）
+	vr, err = validatePluginPackage(zipOf(t, fullPlugin(".bbc-plugin")))
+	if err != nil || vr.Manifest.DisplayName != "" {
+		t.Fatalf("无声明应空: %v %+v", err, vr.Manifest.DisplayName)
+	}
+	// 超长拒（51 字）
+	long := strings.Repeat("码", 51)
+	if _, err := validatePluginPackage(zipOf(t, withDN(long))); err == nil || !strings.Contains(err.Error(), "displayName") {
+		t.Fatalf("超长 displayName 应被拒: %v", err)
+	}
+}
+
 // D38 §5：x-bbc-auth → 受众收集 + usesIdentity；URL 受众=目的地（确认页语料）
-func TestValidatePluginPackage_XBbcAuth(t *testing.T) {
-	pkg := map[string]string{
+func TestValidatePluginPackage_XBbcAuth(t *testing.T) {	pkg := map[string]string{
 		".bbc-plugin/plugin.json": `{"name":"oa-helper","version":"0.1.0","description":"OA",
 			"mcpServers":{"oa":{"url":"https://oa.company.internal/mcp","x-bbc-auth":{"type":"obo","scope":["oa:read"]}},
 			"ro":{"url":"https://hr.company.internal/mcp","x-bbc-auth":{"type":"obo"}}}}`,
@@ -414,6 +442,63 @@ func TestPluginLifecycle(t *testing.T) {
 	}
 	if mine3, _ := svc.MyPlugins(ctx, 1, 7); len(mine3) != 0 {
 		t.Fatal("卸载后 mine 应空")
+	}
+}
+
+// 显示名入库链（2026-11-30）：name 列存 bbc.displayName（缺省回退 ID）；
+// 新版未声明保留旧值不覆盖；再声明则覆盖；plugin_id 恒为标识不受影响
+func TestPluginDisplayName(t *testing.T) {
+	svc := newPluginSvc(t)
+	ctx := context.Background()
+
+	withDN := func(ver, dn string) []byte {
+		files := fullPlugin(".bbc-plugin")
+		files[".bbc-plugin/plugin.json"] = strings.Replace(
+			files[".bbc-plugin/plugin.json"], `"risk":"medium"`,
+			`"risk":"medium","displayName":"`+dn+`"`, 1)
+		files[".bbc-plugin/plugin.json"] = strings.Replace(
+			files[".bbc-plugin/plugin.json"], "1.2.0", ver, 1)
+		return zipOf(t, files)
+	}
+
+	// 首传带中文显示名：DTO name=显示名、plugin_id=标识
+	dto, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.2.0", "代码仓检索"), "", 0)
+	if err != nil {
+		t.Fatalf("上传失败: %v", err)
+	}
+	if dto.Name != "代码仓检索" || dto.PluginID != "deploy-helper" {
+		t.Fatalf("首传元数据错: name=%q plugin_id=%q", dto.Name, dto.PluginID)
+	}
+	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.2.0"); err != nil {
+		t.Fatalf("发布失败: %v", err)
+	}
+
+	// 新版未声明显示名：保留旧值（空不覆盖），id 不变
+	if _, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.3.0", ""), "", 0); err != nil {
+		t.Fatalf("二版上传失败: %v", err)
+	}
+	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.3.0"); err != nil {
+		t.Fatalf("二版发布失败: %v", err)
+	}
+	e, _, err := svc.PluginDetail(ctx, 1, 7, "deploy-helper")
+	if err != nil || e == nil || e.Name != "代码仓检索" {
+		t.Fatalf("未声明应保留旧显示名: %v %+v", err, e)
+	}
+
+	// 新版重新声明：覆盖
+	if _, err := svc.UploadPlugin(ctx, 1, 9, withDN("1.4.0", "发布助手"), "", 0); err != nil {
+		t.Fatalf("三版上传失败: %v", err)
+	}
+	if err := svc.PublishPluginVersion(ctx, 1, "deploy-helper", "1.4.0"); err != nil {
+		t.Fatalf("三版发布失败: %v", err)
+	}
+	if e, _, err = svc.PluginDetail(ctx, 1, 7, "deploy-helper"); err != nil || e.Name != "发布助手" {
+		t.Fatalf("再声明应覆盖: %v name=%q", err, e.Name)
+	}
+
+	// catalog 检索：显示名可被 q 命中
+	if l, _ := svc.PluginCatalog(ctx, 1, 7, "发布助手", "", ""); len(l) != 1 {
+		t.Fatalf("按显示名检索应命中: %d", len(l))
 	}
 }
 

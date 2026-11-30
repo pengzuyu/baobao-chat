@@ -423,7 +423,7 @@ fn local_manifest(ver_dir: &std::path::Path, plugin_id: &str, fallback_version: 
         },
         "usesIdentity": uses_identity,
     });
-    for key in ["risk", "category"] {
+    for key in ["risk", "category", "displayName"] {
         if let Some(v) = non_empty(bbc.and_then(|b| b.get(key))) {
             m[key] = json!(v);
         }

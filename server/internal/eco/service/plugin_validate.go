@@ -59,6 +59,9 @@ type PluginManifest struct {
 	ConfigKeys    []string `json:"configKeys,omitempty"` // bbc.config 声明（详情页配置表单）
 	// ConfigSecrets secret 型配置键（L4：客户端分流钥匙串存储的判定依据）
 	ConfigSecrets []string `json:"configSecrets,omitempty"`
+	// DisplayName 人类可读显示名（bbc.displayName，中文允许；name 被 ID 正则
+	// 锁死为标识，市场/管理面标题显示优先用它，缺省回落 name）
+	DisplayName string `json:"displayName,omitempty"`
 }
 
 // pluginJSONRaw plugin.json 原始形态（组件字段 string=路径；mcpServers 两态）
@@ -73,10 +76,11 @@ type pluginJSONRaw struct {
 	McpServers  json.RawMessage `json:"mcpServers"` // string=路径 | object=内联
 	Hooks       json.RawMessage `json:"hooks"`
 	BBC         *struct {
-		Risk     string   `json:"risk"`
-		Category string   `json:"category"`
-		NetAllow []string `json:"netAllow"`
-		Config   []struct {
+		Risk        string   `json:"risk"`
+		Category    string   `json:"category"`
+		DisplayName string   `json:"displayName"`
+		NetAllow    []string `json:"netAllow"`
+		Config      []struct {
 			Key      string `json:"key"`
 			Label    string `json:"label"`
 			Type     string `json:"type"`
@@ -377,6 +381,13 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 			return nil, errx.New(errx.CodeBadRequest, "bbc.risk ∈ low|medium|high")
 		}
 		m.Category = raw.BBC.Category
+		// 显示名（中文允许，仅展示面；name 仍是标识与对账键不受影响）
+		if dn := strings.TrimSpace(raw.BBC.DisplayName); dn != "" {
+			if len([]rune(dn)) > 50 {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.displayName ≤50 字")
+			}
+			m.DisplayName = dn
+		}
 		m.NetAllow = raw.BBC.NetAllow
 		for _, c := range raw.BBC.Config {
 			if !reMcpServerID.MatchString(c.Key) {
