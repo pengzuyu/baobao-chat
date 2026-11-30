@@ -44,7 +44,7 @@ func (p *Postgres) Grant(ctx context.Context, e Entry) (Entry, error) {
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO resource_acl (id, tenant_id, resource_type, resource_id,
 			grant_type, grant_target, perm, granted_by, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE(NULLIF($8,'')::uuid, '00000000-0000-0000-0000-000000000000'::uuid),$9)
 		ON CONFLICT (tenant_id, resource_type, resource_id, grant_type, grant_target)
 		DO UPDATE SET perm=EXCLUDED.perm, expires_at=EXCLUDED.expires_at, granted_by=EXCLUDED.granted_by
 		RETURNING id, created_at`,

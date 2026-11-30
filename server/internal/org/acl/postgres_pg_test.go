@@ -98,7 +98,7 @@ func TestPGACLSmoke(t *testing.T) {
 	// 直接置过期再判：61005 过期后回落 tenant 公开 viewer（取最大语义）
 	if _, err := pool.Exec(ctx,
 		`UPDATE resource_acl SET expires_at=now()-interval '1 hour'
-		 WHERE grant_type=1 AND grant_target=$1 AND resource_id=$2`, 61005, resID); err != nil {
+		 WHERE grant_type=1 AND grant_target=$1 AND resource_id=$2`, "61005", resID); err != nil {
 		t.Fatal(err)
 	}
 	if p := svc.Resolve(ctx, 1, "kb.space", resID, "61005"); p != PermViewer {

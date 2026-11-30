@@ -625,12 +625,14 @@ func (p *Postgres) MuteMember(ctx context.Context, convID int64, userID string, 
 	return err
 }
 
-// UpdateConversationMeta 群名/群主变更（空串 = 不变；转让用）
+// UpdateConversationMeta 群名/群主变更（空串 = 不变；转让用）。
+// owner_id 为 uuid 列：NULLIF($n,'') 会让参数被推断成 text，COALESCE(text, uuid)
+// 直接类型失配（2026-11-30 真机建会话 9004 案）——须显式 ::uuid 收口
 func (p *Postgres) UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID string) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE conversation SET
 			name    = COALESCE(NULLIF($2, ''), name),
-			owner_id = COALESCE(NULLIF($3, ''), owner_id),
+			owner_id = COALESCE(NULLIF($3, '')::uuid, owner_id),
 			updated_at = now()
 		WHERE id = $1`, convID, name, ownerID)
 	return err

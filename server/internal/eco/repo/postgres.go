@@ -51,7 +51,8 @@ func (p *Postgres) Create(ctx context.Context, e Expert) (Expert, error) {
 	if err := tx.QueryRow(ctx, `
 		INSERT INTO eco_expert (id, tenant_id, expert_id, version, display, summary,
 			source, owner_user_id, manifest, status, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'`+ids.Nil+`'::uuid),$9,$10,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'`+ids.Nil+`'::uuid),$9,$10,
+			COALESCE(NULLIF($11,'')::uuid, '`+ids.Nil+`'::uuid))
 		RETURNING created_at, updated_at`,
 		e.ID, e.TenantID, e.ExpertID, e.Version, e.Display, e.Summary,
 		e.Source, e.OwnerUserID, e.Manifest, e.Status, e.CreatedBy).
