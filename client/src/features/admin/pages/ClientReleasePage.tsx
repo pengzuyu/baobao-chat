@@ -3,7 +3,8 @@
  * 由服务端动态清单驱动（/update/latest.json、/update/release-info.json）。
  *
  * 流程：选包（左安装包 / 右 .sig 双拖拽区，桌面端整窗拖入按类型自动分配）→
- *      版本号从包内 Info.plist 自动识别回填 → 直传对象存储（预签名，不经服务端）→
+ *      版本号自动识别回填（macOS 读包内 Info.plist / Windows·Linux 读文件名）→
+ *      直传对象存储（预签名，不经服务端）→
  *      登记草稿（点击上传时统一读 sig 文件；服务端强制 minisign 验签+包内版本一致性
  *      校验）→ 列表行内「发布」→ 出问题行内「回滚/撤回」（清单指针语义）。
  */
@@ -158,11 +159,22 @@ interface UploadForm {
 }
 
 /**
- * 从 .app.tar.gz 中识别版本号（读 Info.plist 的 CFBundleShortVersionString）。
+ * Windows/Linux 产物的版本号识别：tauri bundler 命名 `<产品名>_<版本>_<架构>[-setup].<ext>`
+ * （`…_0.1.9_x64-setup.exe` / `…_0.1.9_amd64.AppImage`）。版本两侧各有 `_` 界定，产品名里
+ * 带数字也不会误取；版本段收 semver（含 -beta.1 / +build 预发布与构建元数据）。
+ */
+const FILENAME_VERSION_RE = /_(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*)_[a-z0-9]+(?:[-_.][a-z0-9]+)*\.(?:exe|msi|appimage)$/i;
+
+/**
+ * 从更新包中识别版本号。
+ * macOS .app.tar.gz：文件名不带版本，读包内 Info.plist 的 CFBundleShortVersionString——
  * fflate 异步解压不卡 UI；tar 512B 头手写遍历（只找 Info.plist 一个 entry，够用）。
- * 非 .app.tar.gz / 解析失败 → null（保持手填；服务端 register 只对 tar.gz 强校验）。
+ * Windows/Linux：NSIS 整体固实压缩读不了包内，按 bundler 命名从文件名取（FILENAME_VERSION_RE）。
+ * 识别不出 → null（调用方提示手填；服务端 register 只对 tar.gz 强校验包内版本）。
  */
 async function detectPkgVersion(file: File): Promise<string | null> {
+  const named = FILENAME_VERSION_RE.exec(file.name);
+  if (named) return named[1];
   if (!/\.app\.tar\.gz$/i.test(file.name)) return null;
   try {
     const gz = new Uint8Array(await file.arrayBuffer());
@@ -259,6 +271,9 @@ export function ClientReleasePage() {
         if (ver) {
           form.setFieldValue('version', ver);
           void message.info(`已识别版本号 v${ver}（${f.name}）`);
+        } else {
+          // 识别不出必须出声：版本号在弹窗最顶部，静默留空的话点「上传并登记」只会被必填校验拦下
+          void message.warning(`未能从 ${f.name} 识别版本号，请在「版本号」栏手动填写`);
         }
       }
     }
@@ -283,7 +298,16 @@ export function ClientReleasePage() {
   });
 
   const doUpload = async () => {
-    const v = await form.validateFields();
+    let v: UploadForm;
+    try {
+      v = await form.validateFields();
+    } catch {
+      // 校验未过：antd 已在字段下方标红，这里只把第一个出错字段滚入视野并聚焦——
+      // 不接住的话拒绝冒成控制台 Uncaught，弹窗可滚动而出错字段常在视野外，体感是「点了没反应」
+      const first = form.getFieldsError().find((f) => f.errors.length > 0);
+      if (first) form.scrollToField(first.name, { focus: true, block: 'center' });
+      return;
+    }
     if (!pkgFile) {
       void message.error('请选择安装包文件');
       return;
@@ -639,7 +663,12 @@ export function ClientReleasePage() {
         width={560}
       >
         <Form form={form} layout="vertical" initialValues={{ platform: 'darwin-aarch64' }}>
-          <Form.Item name="version" label="版本号" extra="选择更新包后自动从包内识别，可手动修正" rules={[{ required: true, message: '如 0.1.7' }]}>
+          <Form.Item
+            name="version"
+            label="版本号"
+            extra="选择更新包后自动识别（macOS 读包内 / Windows·Linux 读文件名），可手动修正"
+            rules={[{ required: true, message: '请填写版本号，如 0.1.7' }]}
+          >
             <Input placeholder="0.1.7" />
           </Form.Item>
           <Form.Item name="platform" label="平台" rules={[{ required: true }]}>

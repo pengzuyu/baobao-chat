@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	errx "github.com/baobaochat/server/internal/platform/errors"
@@ -78,7 +77,10 @@ func (m *Module) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// 服务端校验（0.1.5）：验签 + 包内版本一致性（fetcher 与 pubkey 均就绪才启用；
 	// 前端已做识别与预检，这里是防「错文件/换包未换签名/版本填错」的最终闸）。
 	// 业务性失败→9001 带详情（前端信封 message 优先透出）；环境性失败→打日志留 trace_id 排查
-	if m.fetcher != nil && m.opts.UpdaterPubkey != "" && strings.HasSuffix(in.Filename, ".app.tar.gz") {
+	// 范围=全部 updater 产物（.app.tar.gz / .AppImage / -setup.exe）：验签与大小核对平台无关；
+	// 0.1.7 页面加了 Windows/Linux 槽位但此处仍只认 tar.gz，exe/AppImage 登记时曾整个跳过验签
+	//（2026-11-30 首个 Windows 包上传时发现）。包内版本只有 tar.gz 读得到（ExtractPkgVersion 其余返回空=跳过）。
+	if m.fetcher != nil && m.opts.UpdaterPubkey != "" && IsUpdaterFile(in.Filename) {
 		rc, err := m.fetcher.GetReleaseObject(r.Context(), in.StorageKey)
 		if err != nil {
 			log.Printf("[release] register %s/%s 拉取制品失败: %v", in.Version, in.Platform, err)

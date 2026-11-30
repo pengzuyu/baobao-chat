@@ -4,9 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -256,17 +258,14 @@ func TestVerifyMinisign(t *testing.T) {
 	}
 }
 
-// TestVerifyMinisignRealProduct 用本机真产物回归（存在才跑；CI 无产物时跳过）
+// TestVerifyMinisignRealProduct 用本机真产物回归（存在才跑；CI 无产物时跳过）。
+// 登记验签范围=全部 updater 产物：macOS 出包即签的 tar.gz 与 Windows CI 出包回 mac 补签的
+// exe 各验一份（两者同一把私钥、同一 minisign 格式，验签器平台无关）。
 func TestVerifyMinisignRealProduct(t *testing.T) {
 	root := "../../../" // 测试 cwd=internal/release → 仓库根
-	pkgPath := root + "out/release/v0.1.5/darwin-aarch64/BaobaoChat.app.tar.gz"
-	sigPath := pkgPath + ".sig"
-	confPath := root + "client/src-tauri/tauri.conf.json"
-	pkg, e1 := os.ReadFile(pkgPath)
-	sig, e2 := os.ReadFile(sigPath)
-	conf, e3 := os.ReadFile(confPath)
-	if e1 != nil || e2 != nil || e3 != nil {
-		t.Skip("本机无 v0.1.5 真产物，跳过")
+	conf, err := os.ReadFile(root + "client/src-tauri/tauri.conf.json")
+	if err != nil {
+		t.Skip("本机无 tauri.conf.json，跳过")
 	}
 	var confJSON struct {
 		Plugins struct {
@@ -278,8 +277,71 @@ func TestVerifyMinisignRealProduct(t *testing.T) {
 	if err := json.Unmarshal(conf, &confJSON); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyMinisign(confJSON.Plugins.Updater.Pubkey, string(sig), pkg); err != nil {
-		t.Fatalf("真产物验签失败: %v", err)
+	ran := 0
+	for _, rel := range []string{
+		"out/release/v0.1.9/darwin-aarch64/BaobaoChat.app.tar.gz",
+		"out/release/v0.1.9/windows-x86_64/BaobaoChat_0.1.9_x64-setup.exe",
+	} {
+		pkg, e1 := os.ReadFile(root + rel)
+		sig, e2 := os.ReadFile(root + rel + ".sig")
+		if e1 != nil || e2 != nil {
+			continue // 该产物不在本机
+		}
+		ran++
+		if err := VerifyMinisign(confJSON.Plugins.Updater.Pubkey, string(sig), pkg); err != nil {
+			t.Errorf("真产物验签失败 %s: %v", rel, err)
+		}
+	}
+	if ran == 0 {
+		t.Skip("本机无真产物，跳过")
+	}
+}
+
+type fakeFetcher struct {
+	data  []byte
+	calls int
+}
+
+func (f *fakeFetcher) GetReleaseObject(context.Context, string) (io.ReadCloser, error) {
+	f.calls++
+	return io.NopCloser(bytes.NewReader(f.data)), nil
+}
+
+// TestHandleRegisterVerifiesUpdaterArtifacts 登记验签的范围=全部 updater 产物。
+// 0.1.7 页面加了 Windows/Linux 槽位，但闸门曾只认 tar.gz → exe/AppImage 换包不换签名也能
+// 登记成草稿、发布后全体该平台客户端更新失败（2026-11-30 首个 Windows 包上传时发现）。
+// 每种产物都用「与制品不符的签名」登记，断言走到拉取+验签并拒绝。
+func TestHandleRegisterVerifiesUpdaterArtifacts(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyID := []byte{0x15, 0x2e, 0xee, 0x26, 0x0d, 0x37, 0x5b, 0x21}
+	pubBlob := append([]byte("Ed"), append(keyID, pub...)...)
+	pubkeyB64 := base64.StdEncoding.EncodeToString([]byte("untrusted comment: minisign public key: TEST\n" +
+		base64.StdEncoding.EncodeToString(pubBlob) + "\n"))
+	// 形合法、同一把钥，但签的是另一份内容（换包未换签名）
+	h := blake2b.Sum512([]byte("package content at signing time"))
+	sig := ed25519.Sign(priv, h[:])
+	sigText := base64.StdEncoding.EncodeToString([]byte("untrusted comment: signature from tauri secret key\n" +
+		base64.StdEncoding.EncodeToString(append([]byte("ED"), append(keyID, sig...)...)) + "\n"))
+
+	stored := []byte("package content actually uploaded")
+	for _, name := range []string{"BaobaoChat.app.tar.gz", "BaobaoChat_0.1.9_x64-setup.exe", "BaobaoChat_0.1.9_amd64.AppImage"} {
+		fetcher := &fakeFetcher{data: stored}
+		m := &Module{opts: Options{UpdaterPubkey: pubkeyB64}, fetcher: fetcher}
+		body, _ := json.Marshal(map[string]any{
+			"version": "0.1.9", "platform": "windows-x86_64", "filename": name,
+			"size": len(stored), "storage_key": "v0.1.9/windows-x86_64/" + name, "signature": sigText,
+		})
+		w := httptest.NewRecorder()
+		m.HandleRegister(w, httptest.NewRequest(http.MethodPost, "/api/v1/admin/client-releases", bytes.NewReader(body)))
+		if fetcher.calls != 1 {
+			t.Fatalf("%s: 应拉取制品验签，fetcher 调用 %d 次（响应 %s）", name, fetcher.calls, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "签名校验失败") {
+			t.Fatalf("%s: 换包未换签名应拒绝，响应 %s", name, w.Body.String())
+		}
 	}
 }
 
