@@ -373,6 +373,15 @@ func (p *OpenAICompatProvider) StreamChat(ctx context.Context, req *ChatRequest)
 			res.Err = fmt.Errorf("上游 %d: %s", resp.StatusCode, string(b))
 			return
 		}
+		// 非 SSE 防线（2026-11-30 真机事故）：上游 200 但返回 HTML/普通 JSON（baseUrl
+		// 配错、网关劫持页）时，下方逐行扫 data: 产出零帧且无错误 → 网关透传空流
+		// 「装成功」，RT 侧零正文正常收口、前端无任何提示。此地显式报错 → 候选降级
+		// 下一供应商（全败 8051），不再静默
+		if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<10))
+			res.Err = fmt.Errorf("上游响应非 SSE 流（Content-Type: %s；原文前 200 字: %.200s）——baseUrl 可能指向了网页而非 OpenAI 兼容端点", ct, string(b))
+			return
+		}
 		// SSE 逐 data: 行透传；usage 从终帧抓取
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
