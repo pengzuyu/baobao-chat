@@ -124,6 +124,8 @@ config:
   logLevel: info
   seedDemo: "0"
   updaterPubkey: "$UPDATER_PUBKEY"   # 客户端更新包登记时强制验签（与客户端内置公钥同一把）
+  publicBaseUrl: "http://$NODE_IP:30808"   # 对外可达基址（2026-12-01）：im_history 附件票据绝对化
+                                           # （Agent 凭 URL 直接下载）；S3 模式预签名本就是绝对地址，此项兜底
 
 externalServices:
   s3:
