@@ -107,6 +107,12 @@ export interface AgentSessionMeta {
   /** 会话级模型直达引用（0023 多供应商；p:<providerId>:<model>；缺省=公司默认档——
    *  2026-11-26 对话档位单档化：快/强档位与 modelPolicy 字段退役） */
   modelOverride?: string;
+  /** 场景形态（2026-12-01 贯通 session.list）：embedded=IM 日常对话——左栏日常/任务
+   *  二分权威源（此前只靠 IndexedDB embedded 映射，登出 localClearAll 清库后映射
+   *  恒空，日常会话全落错「任务」区）；缺省=老协议行（回退映射兜底） */
+  form?: 'embedded' | 'workbench';
+  /** embedded 会话来源聊天 ID（「回到聊天」按钮兜底数据源；映射被登出清理后仍可达） */
+  convId?: string;
   status: SessionStatus;
   createdAt: number;
   updatedAt: number;

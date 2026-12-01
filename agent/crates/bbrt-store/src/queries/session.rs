@@ -225,6 +225,9 @@ impl Store {
 
     /// 会话持久列表 × 工作区路径（D19 session.list 数据源）：
     /// LEFT JOIN agent_workspace，未关联（日常/历史行）workspace=""。
+    /// form/conv_id（2026-12-01 贯通）：左栏日常/任务二分权威源——此前前端只靠
+    /// IndexedDB embedded 映射二分，登出 localClearAll 清库后映射恒空，日常会话
+    /// 全部落错「任务」区（库列随 u-{uid} 目录存活，登出无损）。
     /// updated_at 倒序，limit 截断。
     pub fn list_sessions_with_workspace(
         &self,
@@ -232,7 +235,8 @@ impl Store {
     ) -> Result<Vec<SessionListRow>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, COALESCE(w.path, ''), s.mode, s.model_override, \
-                    s.status, s.created_at, s.updated_at, s.ended_at, s.summary
+                    s.status, s.created_at, s.updated_at, s.ended_at, s.summary, \
+                    s.form, s.conv_id
              FROM agent_session s
              LEFT JOIN agent_workspace w ON w.id = s.workspace_id
              ORDER BY s.updated_at DESC LIMIT ?1",
@@ -249,6 +253,8 @@ impl Store {
                 updated_at: row.get(7)?,
                 ended_at: row.get(8)?,
                 summary: row.get(9)?,
+                form: row.get(10)?,
+                conv_id: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -336,6 +342,10 @@ pub struct SessionListRow {
     pub updated_at: i64,
     pub ended_at: Option<i64>,
     pub summary: Option<String>,
+    /// 场景形态（embedded=IM 日常对话 / workbench=工作台任务·项目）
+    pub form: String,
+    /// embedded 会话来源聊天 ID（NULL=非 embedded）
+    pub conv_id: Option<String>,
 }
 
 #[cfg(test)]

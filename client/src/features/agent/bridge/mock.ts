@@ -131,9 +131,12 @@ function seedSessions(): AgentSessionMeta[] {
     {
       id: 'sess_mock_03',
       title: '周报草稿',
-      // D19：日常对话（无工作目录——文件/命令类工具不可用）
+      // D19：日常对话（无工作目录——文件/命令类工具不可用）；form=embedded
+      // （2026-12-01 贯通：左栏日常/任务二分权威源，对齐真实桥 session.list）
       workspace: '',
       mode: 'auto-edit',
+      form: 'embedded',
+      convId: 'conv_mock_01',
       status: 'idle',
       createdAt: now - 5 * HOUR,
       updatedAt: now - 3 * HOUR,
@@ -212,7 +215,7 @@ export class MockAgentBridge implements AgentBridge {
     return [...this.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  async startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, _origin?: import('./types').SessionOriginInfo): Promise<AgentSessionMeta> {
+  async startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: import('./types').SessionOriginInfo): Promise<AgentSessionMeta> {
     await delay(200);
     // D19：项目会话自动登记（对齐 bbrt manager.start 的 realpath upsert 行为）
     if (workspace) {
@@ -233,12 +236,15 @@ export class MockAgentBridge implements AgentBridge {
       }
     }
     // 建会话即 idle（对齐真实桥：session.start 同步等完 session.ready 回执才返回）
+    // form/convId 同步投影（2026-12-01）：origin=embedded=日常对话，对齐真实桥
     const meta: AgentSessionMeta = {
       id: `sess_${crypto.randomUUID()}`, // 对齐真实桥 ID 口径（sess_ + UUID v4）
       title: title?.trim() || '新会话',
       workspace,
       mode,
       modelOverride: model,
+      form: origin?.kind === 'embedded' ? 'embedded' : 'workbench',
+      convId: origin?.convId,
       status: 'idle',
       createdAt: Date.now(),
       updatedAt: Date.now(),

@@ -1271,25 +1271,48 @@ fn golden_d19_workspace_and_session_list_messages() {
     );
     golden(
         &RuntimeToHost::SessionListed {
-            items: vec![SessionListItem {
-                id: "sess-1".into(),
-                title: "会话 1".into(),
-                workspace: "/Users/me/code/baobao-chat".into(),
-                mode: "ask".into(),
-                model_override: None,
-                status: "ended".into(),
-                created_at: 1_780_000_000_000,
-                updated_at: 1_790_000_000_000,
-                ended_at: Some(1_790_000_000_500),
-                summary: Some("收口".into()),
-            }],
+            items: vec![
+                SessionListItem {
+                    id: "sess-1".into(),
+                    title: "会话 1".into(),
+                    workspace: "/Users/me/code/baobao-chat".into(),
+                    mode: "ask".into(),
+                    form: "workbench".into(),
+                    conv_id: None,
+                    model_override: None,
+                    status: "ended".into(),
+                    created_at: 1_780_000_000_000,
+                    updated_at: 1_790_000_000_000,
+                    ended_at: Some(1_790_000_000_500),
+                    summary: Some("收口".into()),
+                },
+                // embedded 行锁 form/convId 线格式（2026-12-01 贯通：左栏日常/任务
+                // 二分权威源；convId 缺省=None 时整键省略由首行锁定）
+                SessionListItem {
+                    id: "sess-2".into(),
+                    title: "与张三的对话".into(),
+                    workspace: "".into(),
+                    mode: "auto-edit".into(),
+                    form: "embedded".into(),
+                    conv_id: Some("1001".into()),
+                    model_override: None,
+                    status: "idle".into(),
+                    created_at: 1_780_000_000_000,
+                    updated_at: 1_790_000_000_000,
+                    ended_at: None,
+                    summary: None,
+                },
+            ],
         },
         json!({
             "type":"session.listed",
             "items":[{"id":"sess-1","title":"会话 1","workspace":"/Users/me/code/baobao-chat",
-                      "mode":"ask","status":"ended",
+                      "mode":"ask","form":"workbench","status":"ended",
                       "createdAt":1780000000000i64,"updatedAt":1790000000000i64,
-                      "endedAt":1790000000500i64,"summary":"收口"}]
+                      "endedAt":1790000000500i64,"summary":"收口"},
+                     {"id":"sess-2","title":"与张三的对话","workspace":"",
+                      "mode":"auto-edit","form":"embedded","convId":"1001","status":"idle",
+                      "createdAt":1780000000000i64,"updatedAt":1790000000000i64}]
         }),
     );
 }

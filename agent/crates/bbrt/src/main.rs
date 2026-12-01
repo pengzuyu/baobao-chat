@@ -839,6 +839,8 @@ fn dispatch(
                     title: r.title,
                     workspace: r.workspace,
                     mode: r.mode,
+                    form: r.form,
+                    conv_id: r.conv_id,
                     model_override: r.model_override,
                     status: r.status,
                     created_at: r.created_at,

@@ -48,6 +48,13 @@ import { embeddedSessionIds } from '../../im/agent/embedded';
  *  （同 bbc:agent-dock:collapsed 口径）。任务/日常两分区不在此口径（本来无折叠态）。 */
 const PROJECT_FOLD_KEY = 'bbc:agent-project-fold';
 
+/** IM 来源判定（💬 徽标与日常/任务二分共用）：会话行 form=embedded 为权威
+ *  （2026-12-01 贯通 session.list）；IndexedDB 映射命中=老壳/老协议行兜底——
+ *  映射登出即清，不可再作唯一依据 */
+function isEmbeddedSession(s: AgentSessionMeta, embeddedIds: Set<string>): boolean {
+  return s.form === 'embedded' || embeddedIds.has(s.id);
+}
+
 function readProjectFolds(): Record<string, boolean> {
   try {
     const raw = localStorage.getItem(PROJECT_FOLD_KEY);
@@ -336,7 +343,8 @@ export const AgentSessionList = memo(function AgentSessionList({
 }: AgentSessionListProps) {
   const { token } = theme.useToken();
 
-  // embedded 会话集合（💬 来源徽标；挂载时读一次——映射只在 IM 侧写入）
+  // embedded 会话集合（💬 来源徽标的映射兜底；挂载时读一次——映射只在 IM 侧写入。
+  // 权威判定已改会话行 form（2026-12-01），此集合仅兜老壳/老协议行）
   const [embeddedIds, setEmbeddedIds] = useState<Set<string>>(new Set());
   useEffect(() => {
     let cancelled = false;
@@ -376,14 +384,16 @@ export const AgentSessionList = memo(function AgentSessionList({
 
   // 空 workspace 会话二分（2026-11-17 用户报修：任务区「+」新建的会话发送消息后落进
   // 了日常区——2026-11-12 曾把全部 workspace='' 平铺进日常区兜底「新建不落左栏」，
-  // 副作用即本Bug）。现按来源分区：embeddedIds 命中=IM 来源（💬）→「日常对话」；
-  // 其余（工作台建的空目录会话，含历史未标记数据）→「任务」区。
-  // embedded 映射（IndexedDB）由 IM 侧在 ensureEmbeddedSession 建会话时恒写入，
-  // 未命中即工作台来源——口径对历史数据同样成立
+  // 副作用即本Bug）。按来源分区：IM 来源（💬）→「日常对话」；其余（工作台建的
+  // 空目录会话，含历史未标记数据）→「任务」区。
+  // 权威源=会话行 form（2026-12-01 用户报修「重登后日常会话全落任务区」：此前唯一
+  // 依据是 IndexedDB embedded 映射，而登出 localClearAll 清库后映射恒空——壳侧
+  // agent_session.form 随 u-{uid} 目录存活登出无损，经 session.list 贯通）；
+  // 映射命中降级为老壳/老协议行（form 缺省）的兜底
   const { chatSessions, taskSessions } = useMemo(() => {
     const chats: AgentSessionMeta[] = [];
     const tasks: AgentSessionMeta[] = [];
-    for (const s of dailySessions) (embeddedIds.has(s.id) ? chats : tasks).push(s);
+    for (const s of dailySessions) (isEmbeddedSession(s, embeddedIds) ? chats : tasks).push(s);
     return { chatSessions: chats, taskSessions: tasks };
   }, [dailySessions, embeddedIds]);
 
@@ -464,7 +474,7 @@ export const AgentSessionList = memo(function AgentSessionList({
       label: (
         <SessionRowLabel
           s={s}
-          embedded={embeddedIds.has(s.id)}
+          embedded={isEmbeddedSession(s, embeddedIds)}
           origin={origin ?? '日常对话（无工作目录）'}
           onRename={onRenameSession}
           onDelete={onDeleteSession}
@@ -556,7 +566,7 @@ export const AgentSessionList = memo(function AgentSessionList({
               label: (
                 <SessionRowLabel
                   s={s}
-                  embedded={embeddedIds.has(s.id)}
+                  embedded={isEmbeddedSession(s, embeddedIds)}
                   origin="IM 来源 · 无工作目录"
                   onRename={onRenameSession}
                   onDelete={onDeleteSession}

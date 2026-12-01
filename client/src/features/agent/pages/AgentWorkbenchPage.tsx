@@ -88,15 +88,15 @@ export function AgentWorkbenchPage() {
   const bp = useBreakpoint();
   const sessionsResizable = !sessionsCollapsed && (bp === 'L' || bp === 'XL');
   /** embedded 会话来源聊天（2026-11-11「回到聊天」：IndexedDB 映射反查 convId） */
-  const [embeddedConvId, setEmbeddedConvId] = useState<string | null>(null);
+  const [embeddedConvIdFromMap, setEmbeddedConvIdFromMap] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     if (!routeSessionId) {
-      setEmbeddedConvId(null);
+      setEmbeddedConvIdFromMap(null);
       return;
     }
     void convIdOfSession(routeSessionId).then((cid) => {
-      if (!cancelled) setEmbeddedConvId(cid);
+      if (!cancelled) setEmbeddedConvIdFromMap(cid);
     });
     return () => {
       cancelled = true;
@@ -107,6 +107,9 @@ export function AgentWorkbenchPage() {
   const init = useAgentStore((s) => s.init);
   const bridgeKind = useAgentStore((s) => s.bridgeKind);
   const sessions = useAgentStore((s) => s.sessions);
+  // 来源聊天有效值（2026-12-01 兜底）：映射登出即清（localClearAll 连 IndexedDB meta），
+  // 缺失时回会话行 convId（session.list 已贯通 agent_session.conv_id，登出无损）
+  const embeddedConvId = embeddedConvIdFromMap ?? sessions.find((x) => x.id === routeSessionId)?.convId ?? null;
   const sessionsLoading = useAgentStore((s) => s.sessionsLoading);
   const sessionsError = useAgentStore((s) => s.sessionsError);
   const createError = useAgentStore((s) => s.createError);

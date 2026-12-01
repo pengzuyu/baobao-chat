@@ -77,6 +77,10 @@ interface SessionRow {
   /** 0023 模型直达引用（agent_session.model_override）；缺省=公司默认档
    *  （2026-11-26 单档化：档位列已退役，会话行里不再有该键） */
   model_override?: string;
+  /** 场景形态（2026-12-01 贯通；老壳/老协议行可缺——mapSession 归一 undefined 走映射兜底） */
+  form?: string;
+  /** embedded 来源聊天 ID（snake_case：持久行经壳 camel_to_snake 归一，缓存行原样） */
+  conv_id?: string;
   /** 原始 IPC 字段（壳缓存瞬态可含 starting 等）：mapSession 归一为 SessionStatus */
   status: string;
   created_at: number;
@@ -129,6 +133,9 @@ function mapSession(row: SessionRow): AgentSessionMeta {
     workspace: row.workspace,
     mode: row.mode,
     modelOverride: row.model_override,
+    // 场景形态（2026-12-01）：严格两态归一，缺/异常=undefined（左栏回退映射兜底）
+    form: row.form === 'embedded' || row.form === 'workbench' ? row.form : undefined,
+    convId: row.conv_id,
     // starting=壳侧建会话 REQ 在途的瞬态（并发 list 的极小窗口）：前端枚举已无此态，归一 idle
     status: (row.status === 'starting' ? 'idle' : row.status) as SessionStatus,
     createdAt: row.created_at,
@@ -187,12 +194,15 @@ export class TauriAgentBridge implements AgentBridge {
     // 起始元信息由 session.state 事件补全；先给最小可用投影。
     // status 直接 idle：agent_start_session 同步等完 session.start→session.ready
     // 回执才返回，回执到时 RT 会话已就绪——不再经过 starting（新建即「空闲」可输入）
+    // form/convId 同步投影（2026-12-01）：与壳缓存行同口径（origin=embedded=日常对话）
     return {
       id: ack.session_id,
       title: title?.trim() || '新会话',
       workspace,
       mode,
       modelOverride: model,
+      form: origin?.kind === 'embedded' ? 'embedded' : 'workbench',
+      convId: origin?.convId,
       status: 'idle',
       createdAt: Date.now(),
       updatedAt: Date.now(),

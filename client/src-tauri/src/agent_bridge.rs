@@ -53,6 +53,12 @@ pub struct SessionCache {
     pub status: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// 场景形态（2026-12-01 贯通 session.list）：embedded=IM 日常对话——FE 左栏
+    /// 日常/任务二分权威源（登出清 IndexedDB 映射后前端曾全落错「任务」区）；
+    /// 持久行经 RT session.list 同名键回补，重启后由库行接管
+    pub form: String,
+    /// embedded 来源聊天 ID（「回到聊天」按钮兜底；None=非 embedded）
+    pub conv_id: Option<String>,
 }
 
 impl SessionCache {
@@ -61,6 +67,7 @@ impl SessionCache {
             "id": self.id, "title": self.title, "workspace": self.workspace,
             "mode": self.mode, "model_override": self.model_override, "status": self.status,
             "created_at": self.created_at, "updated_at": self.updated_at,
+            "form": self.form, "conv_id": self.conv_id,
         })
     }
 }
@@ -1135,6 +1142,13 @@ impl AgentHost {
             status: "starting".into(),
             created_at: now,
             updated_at: now,
+            // form 场景口径对齐 RT manager.start：origin=embedded=IM 日常对话
+            form: if origin == Some("embedded") {
+                "embedded".into()
+            } else {
+                "workbench".into()
+            },
+            conv_id: conv_id.map(str::to_string),
         });
         let payload = json!({
             "sessionId": sid, "workspace": workspace_norm, "mode": mode,
@@ -1288,7 +1302,8 @@ fn now_ms() -> i64 {
 }
 
 /// D19 session.list 持久行 camelCase → FE snake_case（mapSession 口径）：
-/// modelOverride→model_override 等四个复合键重命名，其余原样透传
+/// modelOverride→model_override 等五个复合键重命名，其余原样透传
+/// （form 同名直达；convId→conv_id 2026-12-01 场景贯通新增）
 fn camel_to_snake_session(row: &Value) -> Value {
     let mut out = row.clone();
     for (from, to) in [
@@ -1296,6 +1311,7 @@ fn camel_to_snake_session(row: &Value) -> Value {
         ("createdAt", "created_at"),
         ("updatedAt", "updated_at"),
         ("endedAt", "ended_at"),
+        ("convId", "conv_id"),
     ] {
         if let Some(v) = row.get(from) {
             out[to] = v.clone();
@@ -1958,6 +1974,8 @@ mod tests {
                 status: "starting".into(),
                 created_at: 0,
                 updated_at: 0,
+                form: "workbench".into(),
+                conv_id: None,
             }]),
             token: Mutex::new(None),
             // 并发防重入锁（ensure_running 双检查用；测试不经并发路径，空锁即可）
@@ -2022,6 +2040,8 @@ mod tests {
             status: "idle".into(),
             created_at: 0,
             updated_at: 0,
+            form: "workbench".into(),
+            conv_id: None,
         }
     }
 

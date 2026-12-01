@@ -375,6 +375,14 @@ pub struct SessionListItem {
     /// 工作目录（""=日常对话；未关联 workspace 的历史行同样为 ""）
     pub workspace: String,
     pub mode: String,
+    /// 场景形态（2026-12-01 贯通）：embedded=IM 日常对话 / workbench=工作台任务·项目
+    /// ——宿主工作台左栏日常/任务二分权威源（替代登出即清的前端 IndexedDB 映射）。
+    /// default 兼容旧 RT 行缺键（宿主与 RT 同包分发，防御性）
+    #[serde(default)]
+    pub form: String,
+    /// embedded 会话来源聊天 ID（None=非 embedded；「回到聊天」按钮兜底数据源）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conv_id: Option<String>,
     /// 会话级模型直达引用（p:<provider>:<model>；缺省=公司默认档 bbc-default——
     /// 2026-11-26 单档化：快/强档位与 model_policy 字段退役）
     #[serde(default, skip_serializing_if = "Option::is_none")]
