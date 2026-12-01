@@ -45,16 +45,14 @@ type uploadSession struct {
 	done        *fileapi.CompleteResult // complete 后幂等回放（重复 complete 同结果）
 }
 
-// uploadPolicy 上传前置策略校验（check/init 共用：服务端再校验，不信任端侧）
+// uploadPolicy 上传前置策略校验（check/init 共用：服务端再校验，不信任端侧；
+// 类型不设限——2026-11-30 用户拍板黑名单退役）
 func (s *Service) uploadPolicy(name string, size int64) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 255 {
 		return "", errx.New(errx.CodeBadRequest, "文件名非法（非空 ≤255）")
 	}
 	ext := normalizeExt(path.Ext(name))
-	if extBlacklist[ext] {
-		return "", errx.New(errx.CodeFileTypeForbidden, "文件类型不允许上传（."+ext+"）")
-	}
 	if size <= 0 || size > s.opts.MaxUploadBytes {
 		return "", errx.New(errx.CodeFileSizeLimit, "超过单文件大小上限")
 	}

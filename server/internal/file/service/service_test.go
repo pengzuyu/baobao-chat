@@ -130,14 +130,13 @@ func TestUploadMetadataAndImageDims(t *testing.T) {
 	}
 }
 
-// 扩展名黑名单：.exe/.sh → 4002
-func TestUploadBlacklist(t *testing.T) {
+// 类型不设限（2026-11-30 用户拍板黑名单退役）：exe/sh 等此前被拒类型现应放行
+func TestUploadNoTypeRestriction(t *testing.T) {
 	svc, _, _ := newSvc(t, nil)
 	ctx := context.Background()
 	for _, name := range []string{"危险.exe", "run.SH", "deploy.sh"} {
-		_, err := svc.Upload(ctx, 1, "10001", name, "application/octet-stream", 0, strings.NewReader("x"))
-		if code := codeOf(t, err); code != errx.CodeFileTypeForbidden {
-			t.Fatalf("%s 应拒 4002, got %d", name, code)
+		if _, err := svc.Upload(ctx, 1, "10001", name, "application/octet-stream", 0, strings.NewReader("x")); err != nil {
+			t.Fatalf("%s 黑名单退役后应放行, got %v", name, err)
 		}
 	}
 }

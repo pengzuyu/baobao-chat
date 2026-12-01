@@ -50,8 +50,8 @@ func (o *Options) fillDefaults() {
 	}
 }
 
-// extBlacklist 扩展名黑名单（v0.1 固定集；租户策略黑白名单阶段二接 admin_policy）
-var extBlacklist = map[string]bool{"exe": true, "sh": true}
+// extBlacklist 扩展名黑名单已退役（2026-11-30 用户拍板「文件发送不限制类型」；
+// 4002 错误码保留不复用，租户级策略黑白名单阶段二接 admin_policy 再议）
 
 // Service 实现 fileapi.FileService
 type Service struct {
@@ -96,9 +96,6 @@ func (s *Service) Upload(ctx context.Context, tenantID int64, ownerID string, na
 		return nil, errx.New(errx.CodeBadRequest, "文件名非法（非空 ≤255）")
 	}
 	ext := normalizeExt(path.Ext(name))
-	if extBlacklist[ext] {
-		return nil, errx.New(errx.CodeFileTypeForbidden, "文件类型不允许上传（."+ext+"）")
-	}
 
 	// ① 流式落临时文件 + sha256（超限即中止 4009；中转硬顶 20MB——S3 模式大文件走
 	// presign 直传，relay 只服务小文件，杜绝巨流穿服务端，D25 拍板④）

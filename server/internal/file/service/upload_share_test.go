@@ -174,9 +174,10 @@ func TestUploadSessionValidation(t *testing.T) {
 	if _, err := svc.UploadStatus(ctx, 1, "7", "nope", 0); codeOf(t, err) != errx.CodeFileUploadExpired {
 		t.Fatal("未知会话应 4008")
 	}
-	// 策略：黑名单/超限/名字非法在 check/init 双入口一致拒绝
-	if _, err := svc.Check(ctx, 1, "7", fileapi.CheckReq{SHA256: shaOf(content), Size: 1, Name: "x.exe"}); codeOf(t, err) != errx.CodeFileTypeForbidden {
-		t.Fatal("黑名单应 4002")
+	// 策略：超限/名字非法在 check/init 双入口一致拒绝（类型黑名单 2026-11-30 退役，
+	// x.exe 现应放行——上限判定只看 size）
+	if _, err := svc.Check(ctx, 1, "7", fileapi.CheckReq{SHA256: shaOf(content), Size: 1, Name: "x.exe"}); err != nil {
+		t.Fatalf("黑名单退役后 x.exe 应放行, got %v", err)
 	}
 	if _, err := svc.InitUpload(ctx, 1, "7", fileapi.UploadInitReq{SHA256: shaOf(content), Size: 99 << 20, Name: "x.bin"}); codeOf(t, err) != errx.CodeFileSizeLimit {
 		t.Fatal("超限应 4009")

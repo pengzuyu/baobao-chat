@@ -24,6 +24,7 @@ type Config struct {
 	BrandName           string        // 品牌显示名（D31 白标；OIDC 等待页等文案源）
 	DeepLinkScheme      string        // 桌面端深链 scheme（D31；须与客户端 brand/brand.json 对齐）
 	MailDomain          string        // 生成邮箱后缀（/setup 首超管+批量导入；D31 曾名 BootstrapMailDomain，2026-11-18 通用化改名；2026-11-26 起唯一权威源——brand.json mail_domain 退役，前端经 /config/public 运行时取）
+	PublicBaseURL       string        // 对外可达基址（2026-12-01 im_history 附件票据绝对化用：agent 拿 URL 直接下载；S3 模式预签名本就绝对地址不受影响；空=Local 模式票据保持相对路径）
 }
 
 // DevJWTSecret 开发默认 HS256 密钥（≥32 字节仅为通过长度校验；生产必经
@@ -67,6 +68,7 @@ func Load() *Config {
 	c.BrandName = envOr("BBC_BRAND_NAME", "BaobaoChat")
 	c.DeepLinkScheme = envOr("BBC_DEEP_LINK_SCHEME", "bbc")
 	c.MailDomain = envOr("BBC_MAIL_DOMAIN", "bbc.io")
+	c.PublicBaseURL = os.Getenv("BBC_PUBLIC_BASE_URL")
 	return c
 }
 

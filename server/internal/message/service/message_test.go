@@ -390,6 +390,78 @@ func TestSendFileMessageValidation(t *testing.T) {
 	}
 }
 
+// TestSendCompositeSegsFiles 混排 text 消息（body.segs）内附件走与独立 file 消息同一
+// 权限闭环（2026-12-01）：①每段 file_id 过 FileCheck（非 owner 的 source=upload 拒 2003；
+// source=message 转发放行）②段 file_id 非法拒 9001 ③每个附件都 FileMarkSent 回填——
+// 回填 conv_id 是目标会话成员获得下载权的依据，漏回填=转发后附件 403
+func TestSendCompositeSegsFiles(t *testing.T) {
+	ownerOf := map[int64]string{88: "10001", 99: ""}
+	sourceOf := map[int64]string{88: "upload", 99: "message"}
+	var checked, marked []int64
+	opts := Options{
+		FileCheck: func(ctx context.Context, senderID string, fileID int64) error {
+			checked = append(checked, fileID)
+			src, ok := sourceOf[fileID]
+			if !ok {
+				return errx.New(errx.CodeFileNotFound, "文件不存在")
+			}
+			if src != "message" && ownerOf[fileID] != senderID {
+				return errx.New(errx.CodePermACLDenied, "仅 owner 可发送该文件")
+			}
+			return nil
+		},
+		FileMarkSent: func(ctx context.Context, fileID int64, convID int64, msgSeq int64) error {
+			marked = append(marked, fileID)
+			return nil
+		},
+	}
+	svc, _, _ := seedFixture(t, opts)
+	ctx := context.Background()
+	segsPayload := func(cmid string, segs string) messageapi.SendPayload {
+		body := `{"text":"看这个","segs":[` + segs + `]}`
+		return messageapi.SendPayload{ConvID: "1", ClientMsgID: cmid, Type: "text", Body: json.RawMessage(body)}
+	}
+
+	// ① owner 发含两附件的混排：两段都校验 + 都回填
+	if _, err := svc.Send(ctx, "10001", segsPayload("s-1",
+		`{"t":"text","s":"看这个"},{"t":"img","file_id":"88"},{"t":"file","file_id":"99","name":"a.txt"}`)); err != nil {
+		t.Fatalf("owner 发送混排: %v", err)
+	}
+	if len(checked) != 2 || checked[0] != 88 || checked[1] != 99 {
+		t.Fatalf("两段附件都应过 FileCheck: %v", checked)
+	}
+	if len(marked) != 2 || marked[0] != 88 || marked[1] != 99 {
+		t.Fatalf("两段附件都应 MarkSent 回填: %v", marked)
+	}
+	// 非 owner 发他人 source=upload 附件的混排 → 2003（不能借 text 类型绕过归属校验）
+	checked, marked = nil, nil
+	if _, err := svc.Send(ctx, "10002", segsPayload("s-2", `{"t":"img","file_id":"88"}`)); errx.From(err).Code != errx.CodePermACLDenied {
+		t.Fatalf("非 owner 借 segs 发送他人文件应拒 2003: %v", err)
+	}
+	if len(marked) != 0 {
+		t.Fatalf("被拒不应回填: %v", marked)
+	}
+	// source=message：转发方复用放行 + 回填（转发到目标会话的下载权依据）
+	if _, err := svc.Send(ctx, "10002", segsPayload("s-3", `{"t":"file","file_id":"99"}`)); err != nil {
+		t.Fatalf("转发复用 segs 应放行: %v", err)
+	}
+	if len(marked) != 1 || marked[0] != 99 {
+		t.Fatalf("转发放行后应回填: %v", marked)
+	}
+	// ② 段 file_id 非法 → 9001
+	if _, err := svc.Send(ctx, "10001", segsPayload("s-4", `{"t":"img","file_id":"0"}`)); errx.From(err).Code != errx.CodeBadRequest {
+		t.Fatalf("segs 段 file_id 非法应拒 9001: %v", err)
+	}
+	// 纯文字（无 segs / segs 仅文本段）不受影响：零校验零回填
+	checked, marked = nil, nil
+	if _, err := svc.Send(ctx, "10001", segsPayload("s-5", `{"t":"text","s":"只有字"}`)); err != nil {
+		t.Fatalf("纯文本段混排: %v", err)
+	}
+	if len(checked) != 0 || len(marked) != 0 {
+		t.Fatalf("纯文本段不应触发文件校验/回填: checked=%v marked=%v", checked, marked)
+	}
+}
+
 // TestSendVoiceValidation audio_clip：duration_ms 1s~60s 窗口 + file_id 校验同 file
 func TestSendVoiceValidation(t *testing.T) {
 	opts := Options{

@@ -240,12 +240,13 @@ func main() {
 		fileRepo = filerepo.NewMemory()
 		fileTransfers = filerepo.NewMemoryTransfers()
 	}
-	// 单文件上限：Local=20MB（磁盘+中转形态）；S3=2GB（presign 直传大文件，D25；
-	// BBC_MAX_UPLOAD_MB 可覆盖——relay 中转另有 20MB 硬顶见 service.relayMaxBytes）
+	// 单文件上限：Local=20MB（磁盘+中转形态）；S3=3GB（presign 直传大文件，2026-11-30
+	// 用户拍板自 2GB 放开至 3GB；BBC_MAX_UPLOAD_MB 可覆盖——relay 中转另有 20MB 硬顶见
+	// service.relayMaxBytes）
 	fileMaxBytes := int64(20 << 20)
 	if fileStore != nil {
 		if _, isS3 := fileStore.(*filestore.S3); isS3 {
-			fileMaxBytes = int64(2 << 30)
+			fileMaxBytes = int64(3 << 30)
 			if mb := envOr("BBC_MAX_UPLOAD_MB", ""); mb != "" {
 				if v, perr := strconv.ParseInt(mb, 10, 64); perr == nil && v > 0 && v <= 10240 {
 					fileMaxBytes = v << 20
@@ -664,7 +665,11 @@ func main() {
 			return map[string]any{"msg_id": res.MsgID, "seq": res.Seq, "ts": res.TS}, nil
 		},
 		// im_history：agent 上下文自读（D18 §3.5 修订）——成员校验经 GetConvDetail
-		// （3019 拒非成员）；行摘要=「名字: 内容」，agent_card 提炼结论首段
+		// （3019 拒非成员）；行摘要=「名字(#seq): 内容」（#seq 供对齐引用块/定位），
+		// agent_card 提炼结论首段。附件下载（2026-12-01）：image/file/video/语音与
+		// 混排 segs 的图/文件段随行附一次性下载票据 URL——与用户点击查看/下载完全
+		// 同链路（canAccess 同款校验）；S3=预签名绝对地址直接用，Local=dl 相对路径
+		// 经 BBC_PUBLIC_BASE_URL 绝对化（未配保持相对），agent 拿 URL 自行拉取本体
 		ImHistory: func(ctx context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error) {
 			if _, err := msgMod.API().GetConvDetail(ctx, uid, convID); err != nil {
 				return nil, err
@@ -672,6 +677,20 @@ func main() {
 			msgs, err := msgMod.API().ListMessagesLatest(ctx, convID, limit)
 			if err != nil {
 				return nil, err
+			}
+			ticketURL := func(fileID string) string {
+				id, perr := strconv.ParseInt(fileID, 10, 64)
+				if perr != nil || id <= 0 {
+					return ""
+				}
+				t, terr := fileSvc.IssueClientTicket(ctx, tenantID, uid, id, "origin")
+				if terr != nil {
+					return ""
+				}
+				if strings.HasPrefix(t.URL, "http") || cfg.PublicBaseURL == "" {
+					return t.URL
+				}
+				return strings.TrimRight(cfg.PublicBaseURL, "/") + t.URL
 			}
 			lines := make([]string, 0, len(msgs))
 			for _, m := range msgs { // ListMessagesLatest 为倒序——翻成升序贴近阅读
@@ -681,13 +700,23 @@ func main() {
 						Text string `json:"text"`
 					}
 					_ = json.Unmarshal(m.Body, &b)
-					lines = append(lines, m.SenderName+": "+truncateRunesForMCP(b.Text, 300))
+					line := fmt.Sprintf("%s(#%d): %s", m.SenderName, m.Seq, truncateRunesForMCP(b.Text, 300))
+					for _, note := range imHistoryAttachNotes(m.Type, m.Body, ticketURL) {
+						line += " " + note
+					}
+					lines = append(lines, line)
 				case "agent_card":
-					lines = append(lines, "【Agent】"+agentCardDigestForMCP(m.Body))
+					lines = append(lines, fmt.Sprintf("%s(#%d): 【Agent】%s", m.SenderName, m.Seq, agentCardDigestForMCP(m.Body)))
 				case "system":
 					// 系统消息对上下文价值低，跳过
 				default:
-					lines = append(lines, m.SenderName+": ["+m.Type+"]")
+					// 附件消息（image/file/video/语音等）：行体=附件下载片（签票失败
+					// 降级仅名字占位）；无附件可提的类型（sticker 等）回退类型占位
+					if notes := imHistoryAttachNotes(m.Type, m.Body, ticketURL); len(notes) > 0 {
+						lines = append(lines, fmt.Sprintf("%s(#%d): %s", m.SenderName, m.Seq, strings.Join(notes, " ")))
+					} else {
+						lines = append(lines, fmt.Sprintf("%s(#%d): [%s]", m.SenderName, m.Seq, m.Type))
+					}
 				}
 			}
 			for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
@@ -3438,6 +3467,71 @@ func agentCardDigestForMCP(body json.RawMessage) string {
 		}
 	}
 	return "[Agent 卡片·进行中]"
+}
+
+// fileIDStringOf 消息体 file_id 字段取串（历史形态兼容：客户端 uuid7 改型后恒
+// 字符串，旧消息体可能存数字——json.Unmarshal 到 any 时数字落 float64）
+func fileIDStringOf(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		if x > 0 && x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+	case json.Number:
+		return x.String()
+	}
+	return ""
+}
+
+// imHistoryAttachNotes im_history 行内附件下载片（2026-12-01「agent 与用户点击
+// 同链路取文件」）：附件消息（image/file/video/audio_clip）取顶层 file_id，text
+// 混排取 segs 的 img/file 段；ticket 闭包产一次性下载 URL（签票失败/无 file_id
+// 降级为仅名字占位——行仍有「这里有个文件」的信息）。返回空=无可提附件
+func imHistoryAttachNotes(msgType string, body json.RawMessage, ticket func(fileID string) string) []string {
+	var b struct {
+		Name   string `json:"name"`
+		FileID any    `json:"file_id"`
+		Segs   []struct {
+			T      string `json:"t"`
+			Name   string `json:"name"`
+			FileID any    `json:"file_id"`
+		} `json:"segs"`
+	}
+	_ = json.Unmarshal(body, &b)
+	note := func(label, name, fid string) string {
+		if fid == "" && name == "" {
+			return ""
+		}
+		if url := ticket(fid); url != "" {
+			return fmt.Sprintf("[%s %s 下载:%s 120s内有效]", label, name, url)
+		}
+		return fmt.Sprintf("[%s %s]", label, name)
+	}
+	if label, ok := map[string]string{"image": "图片", "file": "文件", "video": "视频", "audio_clip": "语音"}[msgType]; ok {
+		if n := note(label, b.Name, fileIDStringOf(b.FileID)); n != "" {
+			return []string{n}
+		}
+		return nil
+	}
+	if msgType != "text" {
+		return nil
+	}
+	notes := make([]string, 0, 2)
+	for _, s := range b.Segs {
+		if s.T != "img" && s.T != "file" {
+			continue
+		}
+		label := "图片"
+		if s.T == "file" {
+			label = "文件"
+		}
+		if n := note(label, s.Name, fileIDStringOf(s.FileID)); n != "" {
+			notes = append(notes, n)
+		}
+	}
+	return notes
 }
 
 // seedBuiltinRoles 内置角色（is_builtin：名称/描述锁定，仅可改权限点）

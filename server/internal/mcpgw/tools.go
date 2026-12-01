@@ -91,7 +91,7 @@ func corpTools() []ToolDef {
 			// 运卡片内容，agent 持 conv_id 自行读取会话记录（含此前 agent_card
 			// 结论）。低风险只读；成员校验在闭包（防线三）
 			Name:        "im_history",
-			Description: "读取会话最近消息（自读上下文：了解群聊讨论与此前 Agent 回答）。返回按时间升序的摘要行数组；agent_card 提炼为【Agent】结论。",
+			Description: "读取会话最近消息（自读上下文：了解群聊讨论与此前 Agent 回答）。返回按时间升序的摘要行数组（行首 #n=会话内 seq）；图片/文件/视频/语音及混排消息内的图/文件段随行附一次性下载 URL（120s 内有效，需要文件本体时尽快下载保存后读取）；agent_card 提炼为【Agent】结论。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

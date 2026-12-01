@@ -19,6 +19,8 @@ data:
   # 同值——register 登记时服务端强制验签+包内版本一致性校验；空=跳过校验
   BBC_UPDATER_PUBKEY: {{ .Values.config.updaterPubkey | default "" | quote }}
   BBC_OIDC_ISSUER: {{ .Values.config.oidcIssuer | default "" | quote }}
+  # 对外可达基址（2026-12-01）：im_history 附件票据绝对化（Agent 直接下载）；空=Local 票据保持相对路径
+  BBC_PUBLIC_BASE_URL: {{ .Values.config.publicBaseUrl | default "" | quote }}
   BBC_REDIS_ADDR: {{ .Values.externalServices.redis.address | quote }}
   BBC_S3_ENDPOINT: {{ .Values.externalServices.s3.endpoint | quote }}
   BBC_S3_PUBLIC_ENDPOINT: {{ .Values.externalServices.s3.publicEndpoint | default "" | quote }}

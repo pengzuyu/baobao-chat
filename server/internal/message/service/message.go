@@ -166,6 +166,16 @@ var _ messageapi.MessageService = (*Service)(nil)
 // textBody text 消息 body 约定 {"text": "..."}（校验长度/敏感词用）
 type textBody struct {
 	Text string `json:"text"`
+	// 混排内容段（2026-11-30 segs）：文字/内联小图/文件卡按序混排为一条 text 消息。
+	// 服务端只取各段的 file_id 做归属校验与 conv_id 回填（与独立 file/image 消息同一
+	// 权限闭环——否则转发到其他会话后，目标会话成员对附件无下载权）；段内容原文透传
+	Segs []segBody `json:"segs"`
+}
+
+// segBody 混排内容段（只解析 t 与 file_id；s/name 等不参与校验）
+type segBody struct {
+	T      string `json:"t"`
+	FileID flexID `json:"file_id"`
 }
 
 // flexID file_id 兼容型：客户端传字符串（ID 口径），旧端/测试可能传数字——两者都收
@@ -302,6 +312,10 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 	}
 
 	// ③ 内容策略（3004/3005）
+	// 随消息发送需回填 conv_id 的文件（独立 file 消息 / sticker 封面 / 混排 text 各段）；
+	// checkIDs=其中还需归属校验的子集（sticker 封面除外，见 ③b'）
+	fileIDs := make([]int64, 0, 2)
+	checkIDs := make([]int64, 0, 2)
 	if p.Type == "text" {
 		var tb textBody
 		if len(p.Body) > 0 {
@@ -312,11 +326,20 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 		if err := s.validateText(tb.Text); err != nil {
 			return nil, err
 		}
+		// 混排内容段：内联小图/文件卡的 file_id 进同一权限闭环（归属校验 + conv_id 回填）
+		for _, sg := range tb.Segs {
+			if sg.T == "img" || sg.T == "file" {
+				if sg.FileID <= 0 {
+					return nil, errx.New(errx.CodeBadRequest, "segs 段 file_id 非法")
+				}
+				fileIDs = append(fileIDs, int64(sg.FileID))
+				checkIDs = append(checkIDs, int64(sg.FileID))
+			}
+		}
 	}
 	// ③b 文件消息校验（D06：file/image/audio_clip/video 携 body.file_id → file 域校验存在/owner/未删；
 	// audio_clip 另校验 duration_ms ≤60s；video 校验 duration ≤10min（传了才查）；
 	// image 可带 caption ≤500 字）
-	fileID := int64(0)
 	if p.Type == "file" || p.Type == "image" || p.Type == "audio_clip" || p.Type == "video" {
 		var fb fileBody
 		if len(p.Body) == 0 {
@@ -325,7 +348,8 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 		if err := json.Unmarshal(p.Body, &fb); err != nil || fb.FileID <= 0 {
 			return nil, errx.New(errx.CodeBadRequest, "file_id 非法")
 		}
-		fileID = int64(fb.FileID)
+		fileIDs = append(fileIDs, int64(fb.FileID))
+		checkIDs = append(checkIDs, int64(fb.FileID))
 		if p.Type == "audio_clip" {
 			var vb voiceBody
 			if err := json.Unmarshal(p.Body, &vb); err != nil || vb.DurationMs <= 0 || vb.DurationMs > voiceMaxMs {
@@ -345,11 +369,6 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 				return nil, errx.New(errx.CodeBadRequest, "随图说明 ≤500 字")
 			}
 		}
-		if s.opts.FileCheck != nil {
-			if err := s.opts.FileCheck(ctx, senderID, fileID); err != nil {
-				return nil, err
-			}
-		}
 	}
 	// ③c 表情包消息（0022）：body {sticker_id,file_id} → sticker 可见性 + file 归属
 	if p.Type == "sticker" {
@@ -365,7 +384,17 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 				return nil, err
 			}
 		}
-		fileID = int64(sb.FileID) // FileMarkSent 回填口径同 file
+		fileIDs = append(fileIDs, int64(sb.FileID)) // sticker 封面：只回填 conv_id（归属已由 StickerCheck 含 file 校验）
+	}
+	// ③b' 文件归属校验：独立 file/image/audio/video 与混排 segs 附件同一口径（owner 或
+	// 已随消息发过 source=message——转发放行口径）。sticker 封面不走此处：其 owner
+	// 常为管理员而非发送者，再过 CheckSendable 会误拒
+	if s.opts.FileCheck != nil {
+		for _, fid := range checkIDs {
+			if err := s.opts.FileCheck(ctx, senderID, fid); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// ③b mentions 上限 + 引用目标校验/快照（D03 §5.2：reply_digest 服务端冗余入 ext）
 	if len(p.Mentions) > s.opts.MaxMentions {
@@ -428,8 +457,13 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 		Message: msg, MemberIDs: members,
 	})
 	// ⑧ 文件消息回填（D06：source='message'+conv_id；尽力而为，失败不影响已落库消息）
-	if fileID > 0 && s.opts.FileMarkSent != nil {
-		_ = s.opts.FileMarkSent(ctx, fileID, convID, msg.Seq)
+	// ⑧ 文件回填（source='message'+conv_id；尽力而为，失败不影响已落库消息）——
+	// 独立 file 消息 / sticker 封面 / 混排 segs 各段统一走此处：回填 conv_id 是目标
+	// 会话成员获得下载权的依据（转发场景=改写为目标会话）
+	if s.opts.FileMarkSent != nil {
+		for _, fid := range fileIDs {
+			_ = s.opts.FileMarkSent(ctx, fid, convID, msg.Seq)
+		}
 	}
 	return &messageapi.SendResult{MsgID: msg.ID, Seq: msg.Seq, TS: msg.TS}, nil
 }

@@ -57,6 +57,9 @@ config:
   oidcIssuer: ""                       # compose: BBC_OIDC_ISSUER（生态应用 OIDC 登录的对外 issuer；
                                        #   空=按监听地址推导，内网 NodePort 场景须显式配 http://<node-ip>:30808/oauth2——
                                        #   端点挂在 /oauth2/ 路径下，后缀不可少）
+  publicBaseUrl: ""                    # compose: BBC_PUBLIC_BASE_URL；对外可达基址（2026-12-01 im_history
+                                       #   附件票据绝对化：Agent 凭 URL 直接下载文件本体。S3 模式预签名
+                                       #   本就是绝对地址不受影响；Local 存储模式建议显式配 http://<node-ip>:30808）
 
 # ---------------------------------------------------------------------------
 # 外部组件（§3.2：PG=CNPG Operator/StatefulSet，Redis=哨兵 StatefulSet，
