@@ -1329,8 +1329,9 @@ func main() {
 			releaseFetcher = s3s   // register 时拉回制品做验签/版本校验（0.1.5）
 		}
 		releaseMod := release.NewModule(pgPool, release.Options{
-			ObjectPublicBase: envOr("BBC_S3_PUBLIC_ENDPOINT", ""), // /update/releases/ 302 兜底（无接入层形态）
-			UpdaterPubkey:    envOr("BBC_UPDATER_PUBKEY", ""),      // 空=register 跳过验签（仅告警日志）
+			PublicBase:       cfg.PublicBaseURL,                     // 优先对外基址：接入层 $host 透传剥端口，清单直链落 80 被拒（2026-12-01）
+			ObjectPublicBase: envOr("BBC_S3_PUBLIC_ENDPOINT", ""),   // /update/releases/ 302 兜底（无接入层形态）
+			UpdaterPubkey:    envOr("BBC_UPDATER_PUBKEY", ""),       // 空=register 跳过验签（仅告警日志）
 		}, releasePresigner, releaseFetcher,
 			func(ctx context.Context, action, target string) {
 				_ = adminSvc.RecordAudit(ctx, bbcpg.DefaultTenantID, httpx.Claims(ctx).Subject, action, target, nil) // sub 直通（uuid v7）

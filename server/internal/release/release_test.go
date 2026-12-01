@@ -342,6 +342,34 @@ func downloadReq(key string) *http.Request {
 	return httptest.NewRequest(http.MethodGet, "/update/releases/"+key, nil)
 }
 
+// TestBaseURLPriority 对外基址解析优先级（2026-12-01 交付站回归：接入层 nginx 用
+// $host 透传剥掉端口，请求推导出的直链落 80 端口被拒；配置 BBC_PUBLIC_BASE_URL
+// 非空时必须压过请求推导）
+func TestBaseURLPriority(t *testing.T) {
+	// 配置优先：PublicBase 非空 → 无视请求 Host（即使其剥了端口）
+	m := &Module{opts: Options{PublicBase: "http://172.16.102.60:30808"}}
+	if got := m.baseURL("http", "172.16.102.60"); got != "http://172.16.102.60:30808" {
+		t.Fatalf("配置优先失效：got %q", got)
+	}
+	// 尾斜杠收敛
+	if got := m.baseURL("", ""); got != "http://172.16.102.60:30808" {
+		t.Fatalf("尾斜杠未收敛：got %q", got)
+	}
+	// 未配置 → 请求推导（NodePort 直连形态 Host 自带端口）
+	m2 := &Module{}
+	if got := m2.baseURL("http", "172.16.105.109:30808"); got != "http://172.16.105.109:30808" {
+		t.Fatalf("请求推导失效：got %q", got)
+	}
+	// scheme 缺失兜底 http
+	if got := m2.baseURL("", "host.example"); got != "http://host.example" {
+		t.Fatalf("scheme 兜底失效：got %q", got)
+	}
+	// 两者皆空 → 空串（清单 fileURL 退化为相对路径，原行为）
+	if got := m2.baseURL("", ""); got != "" {
+		t.Fatalf("双空应返回空串：got %q", got)
+	}
+}
+
 // TestRegisterPublicRoutes 公开更新面在真实 ServeMux 上的注册与裁决（2026-11-30 事故回归：
 // 通配 /update/releases/{key...} 与 /update/{target}/{arch}/latest.json 在
 // /update/releases/<arch>/latest.json 上重叠且互不包含，注册期即 panic，0.1.12 服务端

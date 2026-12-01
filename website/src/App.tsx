@@ -201,7 +201,8 @@ function PlatformHistory({ history }: { history: PlatformHistoryEntry[] }) {
             <ul>
               {h.items.map((d) => (
                 <li key={d.file}>
-                  <a href={d.url} download>
+                  {/* 新 tab 下载：安装包直链跨端口/跨域时 download 属性不生效，留在当前页跳转等于跳出官网 */}
+                  <a href={d.url} download target="_blank" rel="noopener noreferrer">
                     {d.file}
                   </a>
                   <span className="download-meta"> · {formatSize(d.size)}</span>
@@ -277,7 +278,8 @@ function DownloadSection() {
                       <ul className="download-files">
                         {g.items.map((d) => (
                           <li key={d.file}>
-                            <a href={d.url} download>
+                            {/* 同上：新 tab 下载，不把用户带离官网 */}
+                            <a href={d.url} download target="_blank" rel="noopener noreferrer">
                               {d.file}
                             </a>
                             <span className="download-meta">

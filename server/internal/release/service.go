@@ -13,7 +13,9 @@ import (
 
 // Options 装配参数
 type Options struct {
-	// PublicBase 兜底对外地址（如 http://bbc.example.internal；空=完全按请求推导）
+	// PublicBase 优先对外地址（BBC_PUBLIC_BASE_URL，如 http://172.16.102.60:30808；
+// 空=按请求推导）。语义=「唯一对外可达入口」：接入层 nginx 用 $host 透传会剥掉
+// 端口，清单下载直链落 80 端口被拒（2026-12-01 交付站真机事故），配置非空时必须压过请求推导
 	PublicBase string
 	// ObjectPublicBase 对象存储对外基址 scheme://host（BBC_S3_PUBLIC_ENDPOINT，如 RustFS
 	// NodePort）；空=未配置，/update/releases/ 下载路由 404。接入层 nginx 部署形态下该
@@ -41,15 +43,19 @@ func NewModule(db *pgxpool.Pool, opts Options, presigner Presigner, fetcher Fetc
 // Store 暴露存储层（api/update handler 用）
 func (m *Module) Store() *Store { return m.store }
 
-// baseURL 解析对外基址：优先请求推导（nginx 透传 Host），回落配置
+// baseURL 解析对外基址：优先配置（PublicBase 非空时压过请求推导，理由见 Options 注释），
+// 回落请求推导（nginx 透传 Host；bbc-app NodePort 直连形态 Host 自带端口，推导即正确）
 func (m *Module) baseURL(scheme, host string) string {
+	if m.opts.PublicBase != "" {
+		return strings.TrimSuffix(m.opts.PublicBase, "/")
+	}
 	if host != "" {
 		if scheme == "" {
 			scheme = "http"
 		}
 		return scheme + "://" + host
 	}
-	return strings.TrimSuffix(m.opts.PublicBase, "/")
+	return ""
 }
 
 // fileURL 制品下载地址（nginx 直出：/update/releases/<storage_key>）

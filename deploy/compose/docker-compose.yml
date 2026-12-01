@@ -545,16 +545,18 @@ configs:
           }
 
           # 客户端更新清单（D39 动态）+ 制品对象存储直出 + 静态兜底
+          # ⚠Host 用 $$http_host（客户端原始 Host 含端口）：app 按请求 Host 推导清单
+          # 下载直链，$$host 剥端口后直链落 80 被拒（2026-12-01 事故，与 k8s web 同修）
           location = /update/latest.json {
             proxy_pass http://bbc_app;
-            proxy_set_header Host $$host;
+            proxy_set_header Host $$http_host;
             proxy_set_header X-Forwarded-Proto $$scheme;
             proxy_intercept_errors on;
             error_page 404 = @update_static;
           }
           location = /update/release-info.json {
             proxy_pass http://bbc_app;
-            proxy_set_header Host $$host;
+            proxy_set_header Host $$http_host;
             proxy_set_header X-Forwarded-Proto $$scheme;
             proxy_intercept_errors on;
             error_page 404 = @update_static;
@@ -563,7 +565,7 @@ configs:
           # 独立。旧客户端仍走上面的 /update/latest.json）：app 404 → 回落静态 latest.json
           location ~ ^/update/[a-z]+/[a-z0-9_]+/latest\.json$$ {
             proxy_pass http://bbc_app;
-            proxy_set_header Host $$host;
+            proxy_set_header Host $$http_host;
             proxy_set_header X-Forwarded-Proto $$scheme;
             proxy_intercept_errors on;
             error_page 404 = @update_static_platform;
