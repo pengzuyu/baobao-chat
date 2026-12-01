@@ -13,9 +13,13 @@ thiserror = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Security",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_ProcessStatus",
   "Win32_System_Threading",
 ] }
+# 捕获输出解码兜底（launcher decode_by_oem_codepage）：cmd 内建/Python<3.15
+# 管道输出在中文系统为 GBK，非 UTF-8 字节按 OEM 代码页解码（2026-12-01 事故）
+encoding_rs = "0.8"

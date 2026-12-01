@@ -7,8 +7,11 @@
 //!   现为 DetachedCommand 后台命令与外部扫描的兼容口径，不改名）
 //! - **生命周期（L5）**：新进程组 → 墙钟超时（默认 300s，可配 1–600s）
 //!   → SIGINT → 3s 宽限 → SIGKILL 杀**整组**（kill(-pgid)）；主进程退出后防御性补杀
-//!   组内残留（nohup 后台进程场景，B12 行 8）。输出经临时文件捕获（不受残留进程持管道
-//!   影响而挂起），累计 1 MB 截断（头尾各 50% + `[truncated, total=N bytes]` 标注）。
+//!   组内残留（nohup 后台进程场景，B12 行 8）。**stdin 恒 NUL**（agent 命令无人交互；
+//!   继承管道会让提示型子进程永挂——2026-12-01 Windows 真机 python -c pass 实证）。
+//!   输出经临时文件捕获（不受残留进程持管道影响而挂起），累计 1 MB 截断
+//!   （头尾各 50% + `[truncated, total=N bytes]` 标注）；解码 UTF-8 优先、
+//!   windows 非 UTF-8 按 OEM 代码页兜底（cmd 内建/Python<3.15 locale 输出为 GBK）。
 //! - violation 记录（词法越界/资源超限/超时）经 [`ViolationSink`] 出口，语义不变。
 //!
 //! darwin/arm64 实测注（2026-11，macOS 26.5）：RLIMIT_AS 设置 EINVAL、RLIMIT_CPU 不被
@@ -237,6 +240,14 @@ impl SandboxLauncher {
         cmd.args(&argv[1..])
             .stdout(Stdio::from(out_f))
             .stderr(Stdio::from(err_f))
+            // stdin 隔离（2026-12-01 Windows 真机事故）：不设则继承本进程 stdin——
+            // 提示型子进程（REPL/凭据插件/pip 确认）读 stdin 即永挂。agent 执行的
+            // 命令本无人交互，NUL/EOF 让其立即走失败/默认路径（同 delegate 链
+            // spawn 后 close_stdin 教训）。曾实证 python -c pass 挂死（bpo-34780 同族）
+            .stdin(Stdio::null())
+            // Python 输出收 UTF-8 源：否则 Python<3.15 管道/文件输出走 locale 编码
+            // （中文 Windows=GBK），解码侧产出整片乱码（解码侧兜底见 read_captured）
+            .env("PYTHONUTF8", "1")
             .env("BBC_SANDBOX", "1")
             .env("TMPDIR", &temp_dir)
             .env("TMP", &temp_dir);
@@ -404,6 +415,10 @@ impl DetachedCommand {
         cmd.args(&spec.args)
             .stdout(Stdio::from(out_f))
             .stderr(Stdio::from(err_f))
+            // stdin 隔离（同 run()：提示型子进程读继承管道即永挂，python -c pass 实证）
+            .stdin(Stdio::null())
+            // 同 run()：Python<3.15 管道输出走 locale 编码（中文 Windows=GBK），收 UTF-8 源
+            .env("PYTHONUTF8", "1")
             .env("BBC_SANDBOX", "1")
             .env("TMPDIR", &temp_dir)
             .env("TMP", &temp_dir);
@@ -510,7 +525,8 @@ fn wait_grace(child: &mut std::process::Child, grace: Duration) -> bool {
 }
 
 /// 读捕获文件：≤1MB 原样；超限取头 512KB + 尾 512KB + 截断标注。
-/// 返回 (内容, 是否截断, 总字节数)
+/// 返回 (内容, 是否截断, 总字节数)。
+/// 解码口径见 [`decode_captured`]（2026-12-01 Windows 真机乱码事故收口）。
 fn read_captured(path: &Path) -> (String, bool, u64) {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -519,7 +535,7 @@ fn read_captured(path: &Path) -> (String, bool, u64) {
     let total = meta.len();
     if total <= OUTPUT_LIMIT {
         let bytes = fs::read(path).unwrap_or_default();
-        return (String::from_utf8_lossy(&bytes).into_owned(), false, total);
+        return (decode_captured(&bytes), false, total);
     }
     let half = (OUTPUT_LIMIT / 2) as usize;
     use std::io::{Read, Seek, SeekFrom};
@@ -534,10 +550,48 @@ fn read_captured(path: &Path) -> (String, bool, u64) {
     let _ = f.read_exact(&mut tail);
     let marker = format!("\n…[truncated, total={total} bytes]…\n");
     let mut out = String::with_capacity(half * 2 + marker.len());
-    out.push_str(&String::from_utf8_lossy(&head));
+    out.push_str(&decode_captured(&head));
     out.push_str(&marker);
-    out.push_str(&String::from_utf8_lossy(&tail));
+    out.push_str(&decode_captured(&tail));
     (out, true, total)
+}
+
+/// 捕获字节 → 文本：严格 UTF-8 校验优先（跨平台程序化输出主流，合法即原样）；
+/// 非 UTF-8 且 windows 时按 OEM 代码页兜底——cmd 内建（dir/ping/systeminfo…）
+/// 输出走控制台 OEM 代码页、Python<3.15 管道/文件输出走 locale 编码，中文系统
+/// 均为 CP936/GBK，直接 lossy 会产出整片 U+FFFD 乱码。GBK 字节几乎不可能
+/// 碰巧是合法 UTF-8，该启发式误判面极小。非 windows（恒 UTF-8 环境）退 lossy。
+fn decode_captured(bytes: &[u8]) -> String {
+    if std::str::from_utf8(bytes).is_ok() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    #[cfg(windows)]
+    {
+        decode_by_oem_codepage(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// windows：OEM 代码页 → encoding_rs 解码（带替换字符，与 lossy 观感一致）；
+/// 未映射的冷门代码页退 lossy 不硬猜
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn decode_by_oem_codepage(bytes: &[u8]) -> String {
+    // SAFETY: GetOEMCP 无参系统调用，返回当前 OEM 代码页标识符
+    let cp = unsafe { windows_sys::Win32::Globalization::GetOEMCP() };
+    let enc = match cp {
+        936 => encoding_rs::GBK,
+        54936 => encoding_rs::GB18030,
+        950 => encoding_rs::BIG5,
+        932 => encoding_rs::SHIFT_JIS,
+        949 => encoding_rs::EUC_KR,
+        874 => encoding_rs::WINDOWS_874,
+        _ => return String::from_utf8_lossy(bytes).into_owned(),
+    };
+    enc.decode(bytes).0.into_owned()
 }
 
 /// 记录 violation（有 sink 才记）
@@ -759,6 +813,28 @@ mod tests {
         assert!(content.contains("\"code\":8025"));
         assert!(content.contains("\"kind\":\"network\""));
         assert!(content.contains("\"tsMs\":42"));
+    }
+
+    #[test]
+    fn decode_captured_utf8_passthrough_all_platforms() {
+        assert_eq!(decode_captured(b""), "");
+        assert_eq!(decode_captured("hello 世界".as_bytes()), "hello 世界");
+        // UTF-8 合法即原样（含多字节中文），不走转码
+        let bytes = "部署成功 ✓".as_bytes().to_vec();
+        assert_eq!(decode_captured(&bytes), "部署成功 ✓");
+    }
+
+    /// windows：GBK 字节按 OEM 代码页解码（中文系统 CP936）——
+    /// 「中文」GBK 编码 = D6 D0 CE C4，UTF-8 非法，走兜底分支
+    #[test]
+    #[cfg(windows)]
+    fn decode_captured_gbk_fallback() {
+        let gbk = [0xD6u8, 0xD0, 0xCE, 0xC4];
+        assert_eq!(decode_captured(&gbk), "中文");
+        // ASCII 主体 + GBK 中文混排（dir 输出形态）
+        let mut mixed = b"Volume in drive C ".to_vec();
+        mixed.extend_from_slice(&gbk);
+        assert_eq!(decode_captured(&mixed), "Volume in drive C 中文");
     }
 
     #[test]
