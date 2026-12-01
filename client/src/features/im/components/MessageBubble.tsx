@@ -1559,7 +1559,12 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
 
   // ---- 一行折叠态（仅 IM；口径见组件头注）----
   const done = display.status !== 'running';
-  const [expanded, setExpanded] = useState(!done);
+  // 初始展开态（2026-12-01 用户口径重申「最新的气泡一定保持打开」）：running 恒
+  // 展开；收口卡终态落在 2 分钟宽限内（重进会话/切机器人模式重挂的「第一条气泡
+  // 默认折叠显空白」报修场景）也展开——折叠时点是「final 后 2 分钟」的绝对口径，
+  // 不因重挂重置；更早的历史卡默认折叠（页面切换重载即折叠）
+  const recentFinal = done && !!display.ended_at && Date.now() - display.ended_at < AGC_COLLAPSE_GRACE_MS;
+  const [expanded, setExpanded] = useState(!done || recentFinal);
   const graceTimerRef = useRef<number | null>(null);
   const clearGrace = useCallback(() => {
     if (graceTimerRef.current != null) {
@@ -1568,6 +1573,21 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
     }
   }, []);
   useEffect(() => clearGrace, [clearGrace]); // 卸载清定时器
+  // 挂载即已收口的卡（重进会话/重挂）：终态在宽限内 → 按剩余宽限补挂到点折叠
+  // （一次性；running→done 的运行中转换由下方 effect 起整段宽限，两路不重叠）
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    if (mountedRef.current) return;
+    mountedRef.current = true;
+    if (!done || !display.ended_at) return;
+    const left = AGC_COLLAPSE_GRACE_MS - (Date.now() - display.ended_at);
+    if (left <= 0) return;
+    graceTimerRef.current = window.setTimeout(() => {
+      graceTimerRef.current = null;
+      setExpanded(false);
+    }, left);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅挂载判定一次；后续转换走下方既有 effect
+  }, []);
   // running→done 转换（终态 PATCH/死会话校正）：起 2 分钟宽限，到点后台折叠
   const prevDoneRef = useRef(done);
   useEffect(() => {

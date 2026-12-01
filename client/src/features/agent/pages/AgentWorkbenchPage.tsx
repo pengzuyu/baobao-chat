@@ -619,7 +619,15 @@ export function AgentWorkbenchPage() {
     disabled: composerState.disabled,
     disabledHint: composerState.hint,
     canStop,
-    onSend: (text: string, attachments: AttachmentPayload[]) => void sendText(text, attachments),
+    // 发送即强制吸底（2026-12-01 用户口径：用户新发消息一定拉到最底——覆盖上滚
+    // 浏览历史中发送的场景；先行翻 stick 标志，提问行落流后 RO/轮询跟随自然接管）
+    onSend: (text: string, attachments: AttachmentPayload[]) => {
+      stickBottomRef.current = true;
+      setAtBottom(true);
+      setAwayCount(0);
+      streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight });
+      void sendText(text, attachments);
+    },
     onStop: stopActive,
     commands: pluginCommands,
     statusInfo: (

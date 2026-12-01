@@ -418,8 +418,17 @@ export function ChatPage() {
     if (prevKey === tailKey) return;
     prevTailKeyRef.current = tailKey;
     if (tailKey == null) return; // 空列表：只记键不动作
-    if (prevKey === undefined || stickBottomRef.current) {
-      el.scrollTop = el.scrollHeight; // 底部跟随（用户未上滚）/ 首跳最新
+    // 本人新发消息一律强制拉底（2026-12-01 用户口径：工作台/私聊/群聊统一——
+    // 自己主动发送即明确要看最新回复，覆盖「上滚浏览中发送」场景；含机器人模式
+    // 提问气泡（senderId=myUid 本地条）与 agent 卡落卡）。他人消息仍按贴底跟随，
+    // 上滚浏览不抢滚动条
+    const tail = messages[messages.length - 1];
+    const ownSend = !!tail && tail.senderId === myUid && tail.type !== 'system';
+    if (prevKey === undefined || stickBottomRef.current || ownSend) {
+      stickBottomRef.current = true;
+      setAtBottom(true);
+      setAwayCount(0);
+      el.scrollTop = el.scrollHeight; // 底部跟随（用户未上滚/本人发送）/ 首跳最新
     } else {
       // 用户在上方 → 按旧尾键之后的实际条数计数（批量一次到达不漏计；旧尾键
       // 已被撤回等找不到时按 1 兜底）
@@ -427,7 +436,7 @@ export function ChatPage() {
       const added = prevIdx === -1 ? 1 : messages.length - 1 - prevIdx;
       if (added > 0) setAwayCount((n) => n + added);
     }
-  }, [convId, tailKey, streamMounted, messages]);
+  }, [convId, tailKey, streamMounted, messages, myUid]);
 
   // AI 回答期间周期跟随（agent-web 同款）：agent 卡原地长高不增条数，length/
   // 尾键 effect 触发不了——300ms 轮询补跟随；内部判贴底才滚，用户上滚即自然
