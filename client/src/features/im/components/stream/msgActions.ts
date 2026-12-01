@@ -20,7 +20,7 @@ export interface MsgActionVisibility {
   reply: boolean;
   /** 组1：引用——只插入引用条，不预填文本不抢焦点 */
   quote: boolean;
-  /** 组1：复制——text 复制全文；非 text 复制类型化 digest（[图片] 等） */
+  /** 组1：复制——text/混排全量进剪贴板（richClipboard，粘贴可重现）；其余类型化 digest */
   copy: boolean;
   /** 组2：转发（PIM-10） */
   forward: boolean;
@@ -74,7 +74,9 @@ export function msgActionsVisible(msg: Message, myUid: string, now: number = Dat
     favorite: serverReachable,
     saveKb: serverReachable && msg.type === 'text',
     multiSelect: serverReachable,
-    edit: serverReachable && mine && msg.type === 'text' && now - msg.ts < MSG_EDIT_WINDOW_MS,
+    // 编辑仅纯文本（Edit API 只改 body.text；混排消息 segs 不可编辑——2026-11-30）
+    edit:
+      serverReachable && mine && msg.type === 'text' && !('segs' in msg.body) && now - msg.ts < MSG_EDIT_WINDOW_MS,
     recall: serverReachable && mine && now - msg.ts < MSG_RECALL_WINDOW_MS,
   };
 }

@@ -24,29 +24,35 @@ export function useFileDrop(enabled: boolean, onPaths: (paths: string[]) => void
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     let depth = 0;
-    void getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (cancelled) return;
-        if (event.payload.type === 'enter') {
-          depth = 1;
-          setDragOver(true);
-        } else if (event.payload.type === 'over') {
-          if (!dragOver) setDragOver(true);
-        } else if (event.payload.type === 'leave') {
-          depth = Math.max(0, depth - 1);
-          if (depth === 0) setDragOver(false);
-        } else if (event.payload.type === 'drop') {
-          depth = 0;
-          setDragOver(false);
-          const paths = event.payload.paths;
-          if (paths.length > 0) onPathsRef.current(paths);
-        }
-      })
-      .then((un) => {
-        if (cancelled) un();
-        else unlisten = un;
-      })
-      .catch(() => undefined); // 纯浏览器 dev：无原生拖拽事件
+    try {
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          if (cancelled) return;
+          if (event.payload.type === 'enter') {
+            depth = 1;
+            setDragOver(true);
+          } else if (event.payload.type === 'over') {
+            if (!dragOver) setDragOver(true);
+          } else if (event.payload.type === 'leave') {
+            depth = Math.max(0, depth - 1);
+            if (depth === 0) setDragOver(false);
+          } else if (event.payload.type === 'drop') {
+            depth = 0;
+            setDragOver(false);
+            const paths = event.payload.paths;
+            if (paths.length > 0) onPathsRef.current(paths);
+          }
+        })
+        .then((un) => {
+          if (cancelled) un();
+          else unlisten = un;
+        })
+        .catch(() => undefined);
+    } catch {
+      // 纯浏览器 dev：无 Tauri internals，getCurrentWebview() 取 metadata 同步抛
+      // （此前仅 .catch 兜 Promise 拒绝，2026-11-30 IM 页纯浏览器走查整页撞 ErrorBoundary）
+      return;
+    }
     return () => {
       cancelled = true;
       unlisten?.();

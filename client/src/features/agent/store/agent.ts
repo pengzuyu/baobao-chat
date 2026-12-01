@@ -23,6 +23,7 @@ import type {
 } from '../bridge/types';
 import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
 import type { AttachmentPayload } from '../bridge/types';
+import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
 
 /** 会话流条目（UI 投影模型；stream.delta 增量拼进 agentText/reasoning 尾项） */
@@ -38,6 +39,9 @@ export type StreamItem =
       turnDoneAt?: number;
       /** 本轮附件（2026-11-26：路径引用——气泡附件段渲染；历史回放从 WAL 同构） */
       attachments?: AttachmentPayload[];
+      /** 本轮提问气泡的本机 clientMsgId（2026-12-01 修重复恢复）：IM 落卡回写 KV
+       *  轮次记录，恢复重建用同一 id 保证幂等去重命中；WAL 回放轮不带 */
+      localQId?: string;
       /** 回合发起方（2026-11-20 修「工作台回合泄漏进 IM」）：im=聊天页发送
        *  （sendTextTo，落流卡覆盖）；workbench=工作台发送（sendText，不落卡）。
        *  历史回填/子 agent 流不带＝未知，EmbeddedAgentSync 按「非 im 不落」保守处理 */
@@ -181,7 +185,7 @@ interface AgentState {
   deleteSession: (sessionId: string) => Promise<void>;
   /** 定向发送（D18：embedded 会话由 im 侧显式指定 sessionId，不依赖 activeSessionId；
    *  首条用户消息自动派生标题（占位判定 + renameSession 落库）） */
-  sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[]) => Promise<void>;
+  sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[], localQId?: string) => Promise<void>;
   sendText: (text: string, attachments?: AttachmentPayload[]) => Promise<void>;
   respondPermission: (requestId: string, decision: 'allow' | 'deny', scope?: GrantScope, editedArgs?: Record<string, unknown>) => void;
   /** D20 澄清回答（全流按 questionId 扫描置终态 + bridge 下发） */
@@ -677,7 +681,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     // title 可选初始标题（IM embedded 来源名）；缺省=占位，首条消息后自动派生
     // origin 场景来源（2026-11-23）：embedded 会话带 IM 来源，runtime 注入场景段
-    // mode 权限档：缺省=默认档自主（IM embedded 显式传 ask，不走缺省）
+    // mode 权限档：缺省=默认档自主（工作台与 IM embedded 日常对话均走缺省，
+    // 2026-12-01 起 embedded 不再固定 ask）
     const meta = await bridge.startSession(opts?.workspace ?? '', opts?.mode ?? DEFAULT_PERMISSION_MODE, model, opts?.title, opts?.origin);
     set((s) => ({
       createError: null,
@@ -730,14 +735,14 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     await get().createSession({ mode, model });
   },
 
-  sendTextTo: async (sid, text, attachments) => {
+  sendTextTo: async (sid, text, attachments, localQId) => {
     // 仅附件无文字也发送（attachments-only；text 传空串——RT 侧占位提示模型）
     if (!sid || (!text.trim() && !(attachments ?? []).length)) return;
     const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
     // 乐观上屏（与 sendText 同款；embedded 会话在 im 聊天卡消费，工作台打开时同样可见）
     // origin=im：EmbeddedAgentSync 只落流聊天页发起的回合（工作台发起不进 IM 消息流）
     set((s) => ({
-      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: nextKey('u'), text, ts: Date.now(), origin: 'im', attachments }] },
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: nextKey('u'), text, ts: Date.now(), origin: 'im', attachments, localQId }] },
       sessions: touchSession(s.sessions, sid, {}),
     }));
     // 本地回合登记（回合开始的提问行对账据此跳过）；IPC 失败作废
@@ -750,8 +755,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     // 首条用户消息自动命名（2026-11-11：标题以用户所问为准，对齐 zcode 感觉）。
     // 仅占位标题会话（'新会话'/'会话 n'/老数据 title=session_id）——embedded
-    // 来源名等显式标题不被覆盖。失败静默（标题为辅链路，不阻断消息）
-    if (wasFirst) void get().deriveTitleIfPlaceholder(sid, text);
+    // 来源名等显式标题不被覆盖。失败静默（标题为辅链路，不阻断消息）。
+    // 引用块剥离（2026-12-01）：标题取用户问题本身，不带 [引用消息…] 标记前缀
+    if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
   },
 
   sendText: async (text, attachments) => {
@@ -771,7 +777,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       localTurns.delete(sid);
       throw err;
     }
-    if (wasFirst) void get().deriveTitleIfPlaceholder(sid, text);
+    if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
   },
 
   respondPermission: (requestId, decision, scope, editedArgs) => {

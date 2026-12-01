@@ -10,10 +10,25 @@ import { emit } from '../../../shared/bus';
 import { wsClient } from '../../../shared/api/ws';
 import { ApiError } from '../../../shared/api/http';
 import { sendTextMessage, updateConvState as apiUpdateConvState } from '../api/im';
+import { uploadFileSmart, type UploadResult } from '../api/files';
+import { sendKindOf, sendStandaloneMessage } from '../utils/sendAttachment';
 import { systemMessageText } from '../pages/systemMessageRegistry';
 // 本地持久化（写穿/outbox）——与 ../api/local 互引为运行时环（函数体引用，模块初始化无环序依赖）
 import { outboxBumpRetry, outboxEnqueue, outboxSettle, persistMessage, persistReadSeq, persistUpdatedLocal } from '../api/local';
-import type { Conversation, ConvUpdatedPushPayload, LocalAttachment, Mention, Message, MessageBody, MsgExt, SystemBody } from '../model/types';
+import type {
+  ContentSeg,
+  Conversation,
+  ConvUpdatedPushPayload,
+  Mention,
+  Message,
+  MessageBody,
+  MsgExt,
+  RichSendPlan,
+  ReplyDigest,
+  SendAck,
+  SystemBody,
+  UploadSeg,
+} from '../model/types';
 import '../events'; // 装载 bus 事件类型声明（im:unread-changed 等）
 
 interface ImState {
@@ -82,10 +97,20 @@ interface ImState {
   togglePin: (convId: string) => Promise<boolean>;
   toggleMute: (convId: string) => void;
 
-  /** 发送文本（乐观更新；replyToSeq 携带引用；mentions 含 @全体） */
-  sendText: (convId: string, text: string, replyToSeq?: number, mentions?: Mention[]) => Promise<void>;
+  /** 发送文本（乐观更新；replyToSeq 携带引用；mentions 含 @全体；bodyExtra 随 body
+   *  透传——segs 混排内容段 2026-11-30，进乐观 body 且重发路径保留） */
+  sendText: (convId: string, text: string, replyToSeq?: number, mentions?: Mention[], bodyExtra?: Record<string, unknown>) => Promise<void>;
   /** 失败重试：复用原 client_msg_id（幂等回原 seq，INT-IM-01a） */
   retrySend: (convId: string, clientMsgId: string) => Promise<void>;
+  /** 混排/附件发送（2026-12-01「气泡先行」）：点击发送即时上屏乐观气泡（混排一条+
+   *  独立大件各一条，附件进度在气泡上），上传与发送编排全在本模块完成 */
+  sendRich: (convId: string, plan: RichSendPlan & { replyToSeq?: number; mentions?: Mention[] }) => void;
+  /** 气泡失败段重传（乐观上传失败后气泡上「重试」入口） */
+  retryUploadSeg: (convId: string, clientMsgId: string, idx: number) => void;
+  /** 移除混排气泡中的失败段（重排 segs/进度段下标；全空且无文字则整条回收） */
+  removeUploadSeg: (convId: string, clientMsgId: string, idx: number) => void;
+  /** 整条回收未转正的乐观消息（独立大件失败「移除」；已 sent 不动） */
+  removeLocalMessage: (convId: string, clientMsgId: string) => void;
   /** 本地恢复：outbox 行重建端内 sending 消息（hydrateLocal 用） */
   enqueueOutbox: (clientMsgId: string, convId: string, text: string) => void;
   /** 本地恢复后的重放（重连/启动 resendOutbox 用） */
@@ -94,7 +119,9 @@ interface ImState {
   /** 纯本地消息（'local'，永不发送，2026-11-25）：IM 内嵌 Agent 提问气泡与过程卡
    *  仅本机可见——不走 outbox/本地消息表/会话摘要，对方与群友全程无感知 */
   /** 提问气泡（2026-11-26）：attachments=机器人模式附件（仅本机气泡渲染，不发送） */
-  appendLocalQuestion: (convId: string, text: string, attachments?: LocalAttachment[]) => void;
+  /** 返回本机提问气泡 clientMsgId（2026-12-01 修重复恢复：随回合交落卡链回写 KV
+   *  轮次记录 qId，恢复重建同键幂等） */
+  appendLocalQuestion: (convId: string, text: string, segs?: ContentSeg[], reply?: ReplyDigest) => string;
   /** 回收本地提问气泡（Agent 受理失败）：按文本匹配移除最近的本地 text 消息 */
   dropLocalQuestion: (convId: string, text: string) => void;
   upsertLocalAgentCard: (convId: string, clientMsgId: string, body: MessageBody) => void;
@@ -167,6 +194,64 @@ function sortMessages(list: Message[]): Message[] {
 /** 更新会话的 lastMsg 摘要（列表即时反馈） */
 function touchConv(convs: Conversation[], convId: string, digest: string, ts: number): Conversation[] {
   return convs.map((c) => (c.id === convId ? { ...c, lastMsgDigest: digest, lastMsgTs: ts } : c));
+}
+
+/* ── 混排/附件乐观发送编排（2026-12-01「先出气泡再传，进度在气泡上」）──
+ * File/上传任务/闸门均为模块级状态：不进 React 状态、不落持久化（重启即弃，
+ * 与旧「文件驻留输入框」同等生命周期）。预览 objectURL 所有权归 store——消息
+ * 转正（ack/msg.new 回流）或整条回收时 revoke。发送按会话串行链保序：混排先、
+ * 独立大件按 DOM 序（上传并发、发送串行，12-01 折中方案口径不变）。 */
+
+interface UploadTask {
+  file: File;
+  convId: string;
+  clientMsgId: string;
+  /** 混排=segs 下标；独立大件恒 0 */
+  idx: number;
+  standalone: boolean;
+  width?: number;
+  height?: number;
+}
+const uploadTasks = new Map<string, UploadTask>();
+const taskKey = (cMid: string, idx: number) => `${cMid}:${idx}`;
+
+/** 发送闸门：上传全部就绪才放行串行链上的实际发送（mixed=`${cMid}:mixed`、standalone=`${cMid}:0`） */
+interface SendGate {
+  promise: Promise<boolean>;
+  resolve: (send: boolean) => void;
+}
+function makeGate(): SendGate {
+  let resolve!: (send: boolean) => void;
+  const promise = new Promise<boolean>((r) => (resolve = r));
+  return { promise, resolve };
+}
+const sendGates = new Map<string, SendGate>();
+
+/** 会话级发送串行链：保 seq/DOM 顺序（前序失败不阻塞后序） */
+const sendChains = new Map<string, Promise<void>>();
+function chainSend(convId: string, run: () => Promise<void>): void {
+  const prev = sendChains.get(convId) ?? Promise.resolve();
+  const next = prev.then(run, run);
+  sendChains.set(convId, next.catch(() => undefined));
+}
+
+/** 释放乐观消息持有的预览 objectURL（转正/移除时恰一次） */
+function revokeUploads(m: Message): void {
+  for (const u of m.uploads ?? []) {
+    if (u.previewUrl) URL.revokeObjectURL(u.previewUrl);
+  }
+}
+
+function dropClientTasks(cMid: string): void {
+  for (const [k, t] of Array.from(uploadTasks.entries())) {
+    if (t.clientMsgId === cMid) uploadTasks.delete(k);
+  }
+  const mixed = sendGates.get(`${cMid}:mixed`);
+  const standalone = sendGates.get(taskKey(cMid, 0));
+  mixed?.resolve(false);
+  standalone?.resolve(false);
+  sendGates.delete(`${cMid}:mixed`);
+  sendGates.delete(taskKey(cMid, 0));
 }
 
 /** 按未读总数广播给 app 壳（导航徽标 + 托盘角标同源，D03 §8） */
@@ -289,7 +374,9 @@ export const useImStore = create<ImState>((set, get) => ({
       const hitIdx = list.findIndex((m) => m.clientMsgId === msg.clientMsgId);
       if (hitIdx >= 0) {
         const next = [...list];
-        // 本端发送副本命中推送：ext 以服务端真值覆盖（引用快照/回应权威源；本地预填兜底）
+        // 本端发送副本命中推送：ext 以服务端真值覆盖（引用快照/回应权威源；本地预填兜底）；
+        // 上传进度段转正剥离（预览 objectURL 一并释放——气泡切换票据渲染）
+        revokeUploads(next[hitIdx]);
         next[hitIdx] = {
           ...next[hitIdx],
           localState: 'sent',
@@ -297,6 +384,7 @@ export const useImStore = create<ImState>((set, get) => ({
           msgId: msg.msgId,
           ts: msg.ts,
           ext: msg.ext ?? next[hitIdx].ext,
+          uploads: undefined,
         };
         // 服务端真值到达即自愈：清 outbox 行 + 落本地库（settle 的 ack 写幂等兜底）；
         // 回填真 seq 后重排归位（乐观副本可能仍在顶部/中部，负序占位槽位可能偏移）
@@ -473,7 +561,7 @@ export const useImStore = create<ImState>((set, get) => ({
     void apiUpdateConvState(convId, { mute: next }).catch(() => undefined);
   },
 
-  sendText: async (convId, text, replyToSeq, mentions) => {
+  sendText: async (convId, text, replyToSeq, mentions, bodyExtra) => {
     const { myUid } = get();
     const clientMsgId = crypto.randomUUID(); // 发送幂等键（14 篇 §4.1）
     // 引用快照预填（INT-IM-04）：本端乐观消息即带 reply_digest，引用条即时渲染；
@@ -492,7 +580,8 @@ export const useImStore = create<ImState>((set, get) => ({
           },
         }
       : undefined;
-    // 乐观更新：先上屏 sending（灰钟），临时负序置底
+    // 乐观更新：先上屏 sending（灰钟），临时负序置底；bodyExtra（segs 混排内容段）
+    // 进乐观 body——settle 从 body 提取透传，重试路径天然保留
     const optimistic: Message = {
       msgId: '',
       convId,
@@ -501,7 +590,7 @@ export const useImStore = create<ImState>((set, get) => ({
       senderId: myUid,
       senderName: '我',
       type: 'text',
-      body: { text },
+      body: { text, ...bodyExtra },
       replyToSeq,
       mentions,
       ext,
@@ -529,6 +618,240 @@ export const useImStore = create<ImState>((set, get) => ({
       },
     }));
     await settle(set, get, convId, clientMsgId);
+  },
+
+  /** ── 混排/附件乐观发送（2026-12-01「先出气泡再传」拍板）──
+   * 点击发送即时上屏：文字+内联小件=一条混排气泡（占位 segs），独立大件=各一条
+   * 附件气泡；上传并发跑、进度直接 patch 到气泡，上传编排见模块级 runUpload。
+   * 发送经会话串行链保序（混排先、大件按 DOM 序），就绪闸门控制实际发送时机 */
+  sendRich: (convId, plan) => {
+    const { myUid } = get();
+    const ts = Date.now();
+    const replyTarget = plan.replyToSeq
+      ? (get().messagesByConv[convId] ?? []).find((m) => m.seq === plan.replyToSeq)
+      : undefined;
+    const replyExt = replyTarget
+      ? {
+          reply_digest: {
+            sender_id: replyTarget.senderId,
+            sender_name: replyTarget.senderName,
+            type: replyTarget.type,
+            digest: digestOf(replyTarget).slice(0, 60),
+            seq: replyTarget.seq,
+          },
+        }
+      : undefined;
+    const append = (optimistic: Message, digest: string) =>
+      set((s) => ({
+        messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...(s.messagesByConv[convId] ?? []), optimistic]) },
+        convs: touchConv(s.convs, convId, digest, optimistic.ts),
+      }));
+
+    // ① 混排气泡（文字+内联小件占位段；引用条乐观预填同 sendText 口径）
+    if (plan.text.trim() || plan.smalls.length > 0) {
+      const cMid = crypto.randomUUID();
+      const uploads: UploadSeg[] = plan.smalls.map((s) => ({
+        idx: s.segIdx,
+        progress: 0,
+        ...(s.kind === 'img' ? { previewUrl: URL.createObjectURL(s.file) } : {}),
+        ...(s.width ? { width: s.width } : {}),
+        ...(s.height ? { height: s.height } : {}),
+        name: s.file.name,
+        size: s.file.size,
+        ext: s.ext,
+        contentType: s.file.type || undefined,
+      }));
+      const optimistic: Message = {
+        msgId: '',
+        convId,
+        seq: nextLocalSeq(),
+        clientMsgId: cMid,
+        senderId: myUid,
+        senderName: '我',
+        type: 'text',
+        body: { text: plan.text, segs: plan.segs },
+        ...(replyExt ? { ext: replyExt } : {}),
+        uploads,
+        status: 1,
+        ts,
+        localState: 'sending',
+      };
+      append(optimistic, `我: ${digestOf(optimistic)}`);
+      const gate = makeGate();
+      sendGates.set(`${cMid}:mixed`, gate);
+      for (const s of plan.smalls) {
+        uploadTasks.set(taskKey(cMid, s.segIdx), {
+          file: s.file,
+          convId,
+          clientMsgId: cMid,
+          idx: s.segIdx,
+          standalone: false,
+          width: s.width,
+          height: s.height,
+        });
+      }
+      // 串行链先占位（混排先于大件发送），闸门就绪才真正发送；outbox 在发送时刻入队
+      // （上传中重启即弃——文件本就只在内存，旧「驻留输入框」同等生命周期）
+      chainSend(convId, async () => {
+        if (!(await gate.promise)) return;
+        const still = (get().messagesByConv[convId] ?? []).find((m) => m.clientMsgId === cMid && m.localState === 'sending');
+        if (!still) return; // 已被整条回收
+        void outboxEnqueue(cMid, convId, plan.text);
+        await settle(set, get, convId, cMid, plan.replyToSeq, plan.mentions);
+      });
+      for (const s of plan.smalls) void runUpload(set, get, uploadTasks.get(taskKey(cMid, s.segIdx))!);
+    }
+
+    // ② 独立大件：每件一条乐观附件气泡（type 按 sendKindOf；上传完经串行链发送）
+    for (const b of plan.bigs) {
+      const cMid = crypto.randomUUID();
+      const kind = sendKindOf(b.file);
+      const isImg = kind === 'image';
+      const optimistic: Message = {
+        msgId: '',
+        convId,
+        seq: nextLocalSeq(),
+        clientMsgId: cMid,
+        senderId: myUid,
+        senderName: '我',
+        type: kind,
+        body: {
+          file_id: '',
+          name: b.file.name,
+          size: b.file.size,
+          ext: b.ext,
+          contentType: b.file.type || undefined,
+          ...(isImg && b.width ? { width: b.width } : {}),
+          ...(isImg && b.height ? { height: b.height } : {}),
+        },
+        uploads: [
+          {
+            idx: 0,
+            progress: 0,
+            ...(isImg ? { previewUrl: URL.createObjectURL(b.file) } : {}),
+            ...(b.width ? { width: b.width } : {}),
+            ...(b.height ? { height: b.height } : {}),
+            name: b.file.name,
+            size: b.file.size,
+            ext: b.ext,
+            contentType: b.file.type || undefined,
+          },
+        ],
+        status: 1,
+        ts,
+        localState: 'sending',
+      };
+      append(optimistic, `我: ${digestOf(optimistic)}`);
+      const task: UploadTask = {
+        file: b.file,
+        convId,
+        clientMsgId: cMid,
+        idx: 0,
+        standalone: true,
+        width: b.width,
+        height: b.height,
+      };
+      uploadTasks.set(taskKey(cMid, 0), task);
+      const gate = makeGate();
+      sendGates.set(taskKey(cMid, 0), gate);
+      chainSend(convId, async () => {
+        if (!(await gate.promise)) return;
+        const m = (get().messagesByConv[convId] ?? []).find((x) => x.clientMsgId === cMid);
+        if (!m || m.localState !== 'sending' || !('file_id' in m.body) || !m.body.file_id) return;
+        const uploaded: UploadResult = {
+          id: m.body.file_id,
+          name: m.body.name ?? b.file.name,
+          size: m.body.size ?? b.file.size,
+          contentType: m.body.contentType ?? '',
+        };
+        try {
+          const ack = await sendStandaloneMessage(convId, b.file, uploaded, cMid);
+          // ack 即转正（不依赖 msg.new 回流——回流丢失也能落定）；persist 随 ack 写穿
+          flipStandaloneSent(set, get, convId, cMid, ack);
+        } catch {
+          // 发送失败（上传已成功）：段标红走重试（重传命中秒传，代价低）
+          patchUploadSeg(set, get, convId, cMid, 0, { failed: true });
+        }
+      });
+      void runUpload(set, get, task);
+    }
+  },
+
+  /** 气泡失败段重传：独立件重传后走新串行链项发送（原链项的闸门已消费） */
+  retryUploadSeg: (convId, clientMsgId, idx) => {
+    const task = uploadTasks.get(taskKey(clientMsgId, idx));
+    if (!task) return;
+    patchUploadSeg(set, get, convId, clientMsgId, idx, { failed: false, progress: 0 });
+    if (task.standalone) {
+      void runUpload(set, get, task).then(() => {
+        const m = (get().messagesByConv[convId] ?? []).find((x) => x.clientMsgId === clientMsgId);
+        if (!m || m.localState !== 'sending' || !('file_id' in m.body) || !m.body.file_id) return; // 上传仍失败
+        chainSend(convId, async () => {
+          const m2 = (get().messagesByConv[convId] ?? []).find((x) => x.clientMsgId === clientMsgId);
+          if (!m2 || m2.localState !== 'sending' || !('file_id' in m2.body) || !m2.body.file_id) return;
+          const uploaded: UploadResult = {
+            id: m2.body.file_id,
+            name: m2.body.name ?? task.file.name,
+            size: m2.body.size ?? task.file.size,
+            contentType: m2.body.contentType ?? '',
+          };
+          try {
+            const ack = await sendStandaloneMessage(convId, task.file, uploaded, clientMsgId);
+            flipStandaloneSent(set, get, convId, clientMsgId, ack);
+          } catch {
+            patchUploadSeg(set, get, convId, clientMsgId, idx, { failed: true });
+          }
+        });
+      });
+      return;
+    }
+    void runUpload(set, get, task); // 混排段：闸门仍待就绪，回填后由 runUpload 检查放行
+  },
+
+  /** 移除混排气泡中的失败段：segs/进度段同步重排下标（uploadTasks 键随迁）；
+   *  剩余段全部就绪则放行发送，全空且无文字则整条回收 */
+  removeUploadSeg: (convId, clientMsgId, idx) => {
+    uploadTasks.delete(taskKey(clientMsgId, idx));
+    for (const [k, t] of Array.from(uploadTasks.entries())) {
+      if (t.clientMsgId === clientMsgId && !t.standalone && t.idx > idx) {
+        uploadTasks.delete(k);
+        uploadTasks.set(taskKey(clientMsgId, t.idx - 1), { ...t, idx: t.idx - 1 });
+      }
+    }
+    let remainingText = '';
+    let unfinished = 0;
+    let empty = false;
+    set((s) => {
+      const list = s.messagesByConv[convId] ?? [];
+      return {
+        messagesByConv: {
+          ...s.messagesByConv,
+          [convId]: list.map((m) => {
+            if (m.clientMsgId !== clientMsgId || m.localState !== 'sending') return m;
+            // 混排仅 text 消息承载 segs（独立附件消息不走本动作）
+            if (!('text' in m.body) || !m.body.segs) return m;
+            const segs = m.body.segs.filter((_, i) => i !== idx);
+            revokeUploads(m); // 被移除段的本地预览不再被引用
+            const ups = (m.uploads ?? []).filter((u) => u.idx !== idx).map((u) => (u.idx > idx ? { ...u, idx: u.idx - 1 } : u));
+            const body: MessageBody = { text: m.body.text, segs };
+            remainingText = m.body.text;
+            unfinished = ups.filter((u) => !u.failed && u.progress < 100).length;
+            empty = !remainingText.trim() && segs.length === 0;
+            return { ...m, body, uploads: ups };
+          }),
+        },
+      };
+    });
+    if (empty) {
+      removeLocalMessage(set, get, convId, clientMsgId); // 内部会 resolve(false) 防链卡死
+      return;
+    }
+    if (unfinished === 0) sendGates.get(`${clientMsgId}:mixed`)?.resolve(true);
+  },
+
+  /** 整条回收未转正的乐观消息（独立大件失败「移除」；已 sent 不动防误删真消息） */
+  removeLocalMessage: (convId, clientMsgId) => {
+    removeLocalMessage(set, get, convId, clientMsgId);
   },
 
   /** 本地恢复：把 outbox 行重建为端内 sending 消息（hydrateLocal 用；已存在则跳过） */
@@ -567,8 +890,11 @@ export const useImStore = create<ImState>((set, get) => ({
    *  过程卡仅本机可见，永不发送——不走 outbox/本地消息表/会话摘要（对方/群友
    *  无感知），复用负序置底排序与 replaceMessages 保留分支两份现有保护 ── */
 
-  /** 提问气泡：普通本人 text 样式上屏（不落服务端） */
-  appendLocalQuestion: (convId, text, attachments) => {
+  /** 提问气泡：普通本人消息样式上屏（不落服务端）。segs=携带 path 的混排段
+   *  （2026-12-01 机器人模式与普通对话同款图文混排渲染；纯文字不带 segs 走旧形态）；
+   *  reply=引用来源（2026-12-01：机器人模式引用提问保持引用条，点击定位原消息——
+   *  ext.reply_digest 复用服务端回复快照渲染链路） */
+  appendLocalQuestion: (convId, text, segs, reply) => {
     const { myUid } = get();
     const optimistic: Message = {
       msgId: '',
@@ -578,17 +904,17 @@ export const useImStore = create<ImState>((set, get) => ({
       senderId: myUid,
       senderName: '我',
       type: 'text',
-      body: { text },
+      body: segs && segs.length > 0 ? { text, segs } : { text },
+      ...(reply ? { ext: { reply_digest: reply } } : {}),
       status: 1,
       ts: Date.now(),
       localState: 'local',
-      // 机器人模式附件（2026-11-26）：仅本机提问气泡渲染——服务端消息恒无此字段
-      attachments,
     };
     set((s) => ({
       // 不 touchConv：会话列表摘要不出现 agent 交互内容（列表预览只反映双方共同可见的消息）
       messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...(s.messagesByConv[convId] ?? []), optimistic]) },
     }));
+    return optimistic.clientMsgId;
   },
 
   dropLocalQuestion: (convId, text) => {
@@ -695,22 +1021,31 @@ async function settle(
 ): Promise<void> {
   const pending = (get().messagesByConv[convId] ?? []).find((m) => m.clientMsgId === clientMsgId);
   const text = pending && 'text' in pending.body ? pending.body.text : '';
+  // body 附加字段（segs 混排内容段等）随重发保留：从乐观 body 提取透传
+  let bodyExtra: Record<string, unknown> | undefined;
+  if (pending && 'text' in pending.body) {
+    const { text: _t, ...rest } = pending.body;
+    if (Object.keys(rest).length > 0) bodyExtra = rest;
+  }
   try {
-    const ack = await sendTextMessage(convId, clientMsgId, text, replyToSeq, mentions);
+    const ack = await sendTextMessage(convId, clientMsgId, text, replyToSeq, mentions, bodyExtra);
     set((s) => ({
       messagesByConv: {
         ...s.messagesByConv,
-        // 回填真 seq 后重排归位（乐观期按未决置底，此处转入 seq 序；D03 INT-IM-01 置底不变量）
+        // 回填真 seq 后重排归位（乐观期按未决置底，此处转入 seq 序；D03 INT-IM-01 置底不变量）；
+        // 上传进度段转正剥离（预览 objectURL 释放，气泡切换票据渲染）
         [convId]: sortMessages(
-          (s.messagesByConv[convId] ?? []).map((m) =>
-            m.clientMsgId === clientMsgId ? { ...m, localState: 'sent' as const, seq: ack.seq, msgId: ack.msgId, ts: ack.ts } : m,
-          ),
+          (s.messagesByConv[convId] ?? []).map((m) => {
+            if (m.clientMsgId !== clientMsgId) return m;
+            revokeUploads(m);
+            return { ...m, localState: 'sent' as const, seq: ack.seq, msgId: ack.msgId, ts: ack.ts, uploads: undefined };
+          }),
         ),
       },
     }));
     // outbox 出队 + 服务端态消息落库（pending 必在：乐观上屏先行）
     if (pending) {
-      const sent: Message = { ...pending, localState: 'sent', seq: ack.seq, msgId: ack.msgId, ts: ack.ts };
+      const sent: Message = { ...pending, localState: 'sent', seq: ack.seq, msgId: ack.msgId, ts: ack.ts, uploads: undefined };
       void outboxSettle(clientMsgId, true, sent);
     } else {
       void outboxSettle(clientMsgId, true);
@@ -737,11 +1072,143 @@ async function settle(
   }
 }
 
+/* ── 乐观发送编排的模块级实现（sendRich/retryUploadSeg/removeUploadSeg 共用；
+ *  与 settle 同款签名风格：显式接收 set/get，规避 create 闭包外泄）── */
+
+type SetFn = (partial: Partial<ImState> | ((s: ImState) => Partial<ImState>)) => void;
+type GetFn = () => ImState;
+
+/** 就地 patch 一条乐观消息的上传进度段（进度/失败态；气泡渲染直接消费） */
+function patchUploadSeg(set: SetFn, _get: GetFn, convId: string, clientMsgId: string, idx: number, patch: Partial<UploadSeg>): void {
+  set((s) => ({
+    messagesByConv: {
+      ...s.messagesByConv,
+      [convId]: (s.messagesByConv[convId] ?? []).map((m) =>
+        m.clientMsgId !== clientMsgId || !m.uploads
+          ? m
+          : { ...m, uploads: m.uploads.map((u) => (u.idx === idx ? { ...u, ...patch } : u)) },
+      ),
+    },
+  }));
+}
+
+/** 混排占位段回填真 file_id（上传完成；图片段顺带以服务端宽高纠正探测值） */
+function fillSegFileId(set: SetFn, get: GetFn, convId: string, clientMsgId: string, idx: number, up: UploadResult): void {
+  set((s) => ({
+    messagesByConv: {
+      ...s.messagesByConv,
+      [convId]: (s.messagesByConv[convId] ?? []).map((m) => {
+        if (m.clientMsgId !== clientMsgId || !('text' in m.body) || !m.body.segs) return m;
+        const segs = m.body.segs.map((sg, i): ContentSeg => {
+          if (i !== idx || sg.t === 'text') return sg;
+          return sg.t === 'img'
+            ? { ...sg, file_id: up.id, ...(up.width ? { width: up.width } : {}), ...(up.height ? { height: up.height } : {}) }
+            : { ...sg, file_id: up.id };
+        });
+        const body: MessageBody = { text: m.body.text, segs };
+        return { ...m, body };
+      }),
+    },
+  }));
+  void get;
+}
+
+/** 独立大件 body 回填真 file_id（气泡仍 compose 渲染至转正） */
+function fillBodyFileId(set: SetFn, get: GetFn, convId: string, clientMsgId: string, up: UploadResult): void {
+  set((s) => ({
+    messagesByConv: {
+      ...s.messagesByConv,
+      [convId]: (s.messagesByConv[convId] ?? []).map((m) => {
+        if (m.clientMsgId !== clientMsgId || m.type === 'text' || !('file_id' in m.body)) return m;
+        const isImg = m.type === 'image';
+        return {
+          ...m,
+          body: {
+            ...m.body,
+            file_id: up.id,
+            ...(isImg && up.width ? { width: up.width } : {}),
+            ...(isImg && up.height ? { height: up.height } : {}),
+          },
+        };
+      }),
+    },
+  }));
+  void get;
+}
+
+/** 独立大件发送 ack → 转正（revoke 预览、剥离 uploads、写穿本地库；standalone 无 outbox 行） */
+function flipStandaloneSent(set: SetFn, get: GetFn, convId: string, clientMsgId: string, ack: SendAck): void {
+  let sentRow: Message | undefined;
+  set((s) => ({
+    messagesByConv: {
+      ...s.messagesByConv,
+      [convId]: sortMessages(
+        (s.messagesByConv[convId] ?? []).map((m) => {
+          if (m.clientMsgId !== clientMsgId || m.localState === 'sent') return m;
+          revokeUploads(m);
+          sentRow = { ...m, localState: 'sent', seq: ack.seq, msgId: ack.msgId, ts: ack.ts, uploads: undefined };
+          return sentRow;
+        }),
+      ),
+    },
+  }));
+  if (sentRow) persistMessage(sentRow);
+  void get;
+}
+
+/** 整条回收未转正乐观消息：释放预览/任务/闸门（resolve(false) 防串行链卡死） */
+function removeLocalMessage(set: SetFn, get: GetFn, convId: string, clientMsgId: string): void {
+  const hit = (get().messagesByConv[convId] ?? []).find((m) => m.clientMsgId === clientMsgId);
+  if (!hit || hit.localState === 'sent') return; // 已转正不动（防误删真消息）
+  revokeUploads(hit);
+  dropClientTasks(clientMsgId);
+  set((s) => ({
+    messagesByConv: {
+      ...s.messagesByConv,
+      [convId]: (s.messagesByConv[convId] ?? []).filter((m) => m.clientMsgId !== clientMsgId),
+    },
+  }));
+}
+
+/** 单个附件上传任务（sendRich 派发 / retryUploadSeg 重跑共用；永不 reject——
+ *  失败段标红等重试，不阻塞其它段；混排段就绪后检查放行闸门） */
+async function runUpload(set: SetFn, get: GetFn, task: UploadTask): Promise<void> {
+  const patch = (p: Partial<UploadSeg>) => patchUploadSeg(set, get, task.convId, task.clientMsgId, task.idx, p);
+  patch({ failed: false, progress: 0 });
+  try {
+    const up = await uploadFileSmart(task.file, task.convId, (pct) => patch({ progress: pct }));
+    if (task.standalone) {
+      fillBodyFileId(set, get, task.convId, task.clientMsgId, up);
+      sendGates.get(taskKey(task.clientMsgId, 0))?.resolve(true);
+    } else {
+      fillSegFileId(set, get, task.convId, task.clientMsgId, task.idx, up);
+      // 全部占位段就绪（无失败且均有 file_id）→ 放行混排闸门
+      const m = (get().messagesByConv[task.convId] ?? []).find((x) => x.clientMsgId === task.clientMsgId);
+      const segs = m && 'segs' in m.body ? m.body.segs : undefined;
+      if (segs && segs.every((sg) => sg.t === 'text' || !!sg.file_id)) {
+        sendGates.get(`${task.clientMsgId}:mixed`)?.resolve(true);
+      }
+    }
+  } catch {
+    patch({ failed: true, progress: 0 }); // 闸门不开：气泡滞留 sending，等「重试」或「移除」
+  }
+}
+
 /** 类型化摘要（D03 §3.1：[图片][文件][语音]…；system 取文案） */
 export function digestOf(msg: Message): string {
   switch (msg.type) {
-    case 'text':
-      return 'text' in msg.body ? msg.body.text : '';
+    case 'text': {
+      if (!('text' in msg.body)) return '';
+      // 混排消息（2026-11-30 segs）：按内容段投影摘要，内联图/文件卡以占位符保留
+      // 在摘要里（否则会话列表/引用预览只看到文字，附件像不存在）
+      if (msg.body.segs?.length) {
+        return msg.body.segs
+          .map((s) => (s.t === 'text' ? s.s : s.t === 'img' ? '[图片]' : `[文件]${s.name ?? ''}`))
+          .join('')
+          .slice(0, 60);
+      }
+      return msg.body.text;
+    }
     case 'image':
       // caption 随图说明（04 §1.2）：会话摘要优先显示附言
       return ('caption' in msg.body && msg.body.caption) || '[图片]';

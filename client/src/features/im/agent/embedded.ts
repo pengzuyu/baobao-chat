@@ -12,7 +12,8 @@ import { getAgentBridge } from '../../agent/bridge';
 import { toolCallCommand, type AgentCardBody, type AgentStage } from '../../../shared/components/AgentProcessCard';
 import type { StreamItem } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
-import type { Message } from '../model/types';
+import type { ContentSeg, Message } from '../model/types';
+import { splitQuoteBlock, type QuoteRef } from './quoteContext';
 
 const MAP_KEY = 'agent_embedded_map'; // { [convId]: sessionId }
 
@@ -59,10 +60,18 @@ export async function setEmbeddedSessionId(convId: string, sessionId: string): P
 export interface AgentRoundRecord {
   /** 轮 token（agentCardRoundToken）——本地卡幂等键（轮内稳定/跨轮唯一） */
   clientMsgId: string;
-  /** 本轮提问全文（roundQuestionFullOf 口径；纯指令轮为空串） */
+  /** 本轮提问全文（roundQuestionFullOf 口径，引用块已剥离；纯指令轮为空串） */
   question: string;
+  /** 引用来源（2026-12-01 机器人模式引用提问：恢复提问气泡重建引用条用；
+   *  发给 Agent 的全文含引用块文本标记，此处存结构化剥离结果） */
+  reply?: QuoteRef;
   /** 本轮提问附件（2026-11-26 机器人模式；恢复提问气泡带图——仅本机可见） */
   attachments?: Array<{ path: string; name: string; size: number; kind: 'image' | 'file' }>;
+  /** 提问气泡本机 clientMsgId（2026-12-01 修重复恢复）：恢复重建用同一 id，
+   *  restoreLocalMessages 按 clientMsgId 幂等去重才命中——旧口径恢复态派生
+   *  {token}-q 与活态 local-q-{uuid} 不同键，同运行期内二次进入会话必重出气泡。
+   *  WAL 回放/重启后的轮无此值 → 派生 id（彼时活气泡已不在，无误重风险） */
+  qId?: string;
   /** 卡 body（落卡时 running 初态，终态 PATCH 回写快照） */
   body: AgentCardBody;
   /** 轮起点 ts（本轮最后一条 user 的 ts） */
@@ -93,19 +102,46 @@ export function roundQuestionFull(clientMsgId: string): string | undefined {
   return roundQuestions.get(clientMsgId);
 }
 
-/** 本轮问题全文提取（roundQuestionOf 同口径**不截断**；KV 记录/恢复气泡/分享引用共用）：
- *  「在我端继续」指令场景取【补充说明】后段；纯指令（上下文自读）返回空串 */
-export function roundQuestionFullOf(items: StreamItem[]): string {
+/** 引用来源注册表（2026-12-01 补链）：分享「发送到聊天」发布消息时挂原消息引用条
+ *  ——否则引用提问经 BOT 发布后，对方只看到「问：…」看不到当时引用的是哪条消息 */
+const roundReplies = new Map<string, QuoteRef>();
+
+function registerRoundReply(clientMsgId: string, reply: QuoteRef | null | undefined): void {
+  if (reply) roundReplies.set(clientMsgId, reply);
+}
+
+/** 分享取本轮引用来源：无引用/存量旧卡返回 undefined */
+export function roundReplyRef(clientMsgId: string): QuoteRef | undefined {
+  return roundReplies.get(clientMsgId);
+}
+
+/** 最后一条 user 文本 → 引用拆解+指令场景处理（roundQuestion* 系列共用内核）：
+ *  ① 引用块剥离（quoteContext 文本标记——发给 Agent 的全文含标记，此处拆出结构化
+ *    引用供 KV 记录/恢复气泡引用条用，2026-12-01）；②「在我端继续」指令场景取
+ *  【补充说明】后段；纯指令（上下文自读）question=''；无 user 条目返回 null */
+function roundQuestionParts(items: StreamItem[]): { question: string; reply: QuoteRef | null } | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const it = items[i];
     if (it.kind !== 'user') continue;
-    let t = it.text.trim();
+    const { quote, question: stripped } = splitQuoteBlock(it.text.trim());
+    let t = stripped;
     const m = t.match(/【补充说明】([\s\S]*)/);
     if (m) t = m[1].trim();
-    else if (t.startsWith('【上下文】')) return '';
-    return t;
+    else if (t.startsWith('【上下文】')) return { question: '', reply: quote };
+    return { question: t, reply: quote };
   }
-  return '';
+  return null;
+}
+
+/** 本轮问题全文提取（引用块已剥离；KV 记录/恢复气泡/分享引用共用）：
+ *  「在我端继续」指令场景取【补充说明】后段；纯指令（上下文自读）返回空串 */
+export function roundQuestionFullOf(items: StreamItem[]): string {
+  return roundQuestionParts(items)?.question ?? '';
+}
+
+/** 本轮引用来源（2026-12-01 机器人模式引用提问；null=无引用） */
+export function roundReplyOf(items: StreamItem[]): QuoteRef | null {
+  return roundQuestionParts(items)?.reply ?? null;
 }
 
 /** 本轮问题附件提取（2026-11-26）：最后一条 user 条目的 attachments（空=undefined） */
@@ -117,25 +153,56 @@ export function roundAttachmentsOf(items: StreamItem[]): Array<{ path: string; n
   return undefined;
 }
 
+/** 本轮提问气泡本机 id（2026-12-01 修重复恢复）：最后一条 user 条目的 localQId */
+export function roundLocalQIdOf(items: StreamItem[]): string | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it.kind === 'user') return it.localQId;
+  }
+  return undefined;
+}
+
 /** KV 轮次记录 → 本地消息序列（每轮=提问气泡（question 非空时）+ 过程卡）；
  *  seq 置 0 由 restoreLocalMessages 按序重分配负序 */
 function roundRecordsToMessages(records: AgentRoundRecord[], convId: string, myUid: string): Message[] {
   const msgs: Message[] = [];
   for (const r of records) {
     if (r.question || (r.attachments ?? []).length > 0) {
+      // 恢复气泡与现发同构（2026-12-01 混排统一）：附件重建为携带 path 的 segs——
+      // 与普通气泡同款 RichContent 渲染（图片 asset 直出/文件卡定位），不再走独立附件段
+      const segs: ContentSeg[] = [];
+      if (r.question) segs.push({ t: 'text', s: r.question });
+      for (const a of r.attachments ?? []) {
+        const dot = a.name.lastIndexOf('.');
+        segs.push(
+          a.kind === 'image'
+            ? { t: 'img', file_id: '', name: a.name, path: a.path }
+            : { t: 'file', file_id: '', name: a.name, size: a.size, ext: dot >= 0 ? a.name.slice(dot + 1).toLowerCase() : '', path: a.path },
+        );
+      }
       msgs.push({
         msgId: '',
         convId,
         seq: 0,
-        clientMsgId: `${r.clientMsgId}-q`,
+        // 与现发活气泡同键（r.qId）——restoreLocalMessages 幂等去重的命中前提；
+        // 旧记录/WAL 轮无 qId 回落派生 id（彼时活气泡已不存在，不产生重复）
+        clientMsgId: r.qId ?? `${r.clientMsgId}-q`,
         senderId: myUid,
         senderName: '我',
         type: 'text',
-        body: { text: r.question },
+        body: segs.length > 0 ? { text: r.question, segs } : { text: r.question },
+        // 引用条重建（2026-12-01 机器人模式引用提问）：KV 记录存结构化 QuoteRef，
+        // sender_id 未存（标记只有显示名）——ReplyQuote 渲染取 sender_name 兜底
+        ...(r.reply
+          ? {
+              ext: {
+                reply_digest: { sender_id: '', sender_name: r.reply.sender, type: 'text' as const, digest: r.reply.digest, seq: r.reply.seq },
+              },
+            }
+          : {}),
         status: 1,
         ts: r.ts,
         localState: 'local',
-        attachments: r.attachments,
       });
     }
     msgs.push({
@@ -161,7 +228,10 @@ function roundRecordsToMessages(records: AgentRoundRecord[], convId: string, myU
 export async function restoreAgentRounds(convId: string, myUid: string): Promise<void> {
   const records = await loadAgentRounds(convId);
   if (records.length === 0) return;
-  for (const r of records) registerRoundQuestion(r.clientMsgId, r.question);
+  for (const r of records) {
+    registerRoundQuestion(r.clientMsgId, r.question);
+    registerRoundReply(r.clientMsgId, r.reply);
+  }
   useImStore.getState().restoreLocalMessages(convId, roundRecordsToMessages(records, convId, myUid));
 }
 
@@ -177,14 +247,17 @@ export async function landAgentCard(
   body: AgentCardBody,
   question: string,
   attachments?: Array<{ path: string; name: string; size: number; kind: 'image' | 'file' }>,
+  reply?: QuoteRef | null,
+  qId?: string,
 ): Promise<void> {
   registerRoundQuestion(clientMsgId, question);
+  registerRoundReply(clientMsgId, reply);
   useImStore.getState().upsertLocalAgentCard(convId, clientMsgId, body);
   const records = await loadAgentRounds(convId);
   if (records.some((r) => r.clientMsgId === clientMsgId)) return;
   await saveAgentRounds(convId, [
     ...records,
-    { clientMsgId, question, body, ts: body.started_at ?? Date.now(), attachments },
+    { clientMsgId, question, body, ts: body.started_at ?? Date.now(), attachments, ...(reply ? { reply } : {}), ...(qId ? { qId } : {}) },
   ]);
 }
 
@@ -294,7 +367,7 @@ export function stagesSignature(stages: AgentStage[]): string {
  * agent 拿 conv_id 调 im_history 自读会话记录（含此前 agent_card 结论）。
  */
 export function contextInstruction(convId: string, convName?: string): string {
-  return `【上下文】请先调用工具 im_history（参数 conv_id=${convId}, limit=50）读取本会话${convName ? `「${convName}」` : ''}的最近消息（其中【Agent】开头的行是此前 AI 的回答），了解讨论上下文后，再继续处理我接下来的请求。`;
+  return `【上下文】请先调用工具 im_history（参数 conv_id=${convId}, limit=50）读取本会话${convName ? `「${convName}」` : ''}的最近消息（其中【Agent】开头的行是此前 AI 的回答），了解讨论上下文后，再继续处理我接下来的请求。图片/文件行带一次性下载链接（120s 内有效），需要文件本体时立即下载保存到工作空间再读取。`;
 }
 
 /** 轮次键前缀（agc-{sessionId}-r{轮序}；2026-11-10 口径：一轮问答一张卡）。
@@ -326,18 +399,10 @@ export function embeddedTitle(convName: string, convType: number): string {
 /** 本轮问题提取（2026-11-11 落流卡卡头标识）：取流内最后一条 user 文本；
  * 「在我端继续」指令场景取【补充说明】后段；纯指令（上下文自读）返回 null 不标识 */
 export function roundQuestionOf(items: StreamItem[]): string | undefined {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind !== 'user') continue;
-    let t = it.text.trim();
-    const m = t.match(/【补充说明】([\s\S]*)/);
-    if (m) t = m[1].trim();
-    else if (t.startsWith('【上下文】')) return undefined; // 纯自读指令，无可标识问题
-    if (!t) return undefined;
-    const chars = [...t];
-    return chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : t;
-  }
-  return undefined;
+  const t = roundQuestionParts(items)?.question;
+  if (!t) return undefined;
+  const chars = [...t];
+  return chars.length > 30 ? `${chars.slice(0, 30).join('')}…` : t;
 }
 
 /** embedded 映射反查（工作台「回到聊天」按钮数据源）：sessionId → convId */

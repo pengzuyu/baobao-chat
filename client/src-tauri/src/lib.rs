@@ -260,6 +260,7 @@ pub fn run() {
             agent_commands::agent_runs_list,
             agent_commands::agent_attach_stat,
             agent_commands::agent_paste_image,
+            agent_commands::agent_save_attachment,
             agent_commands::agent_asset_revoke_session,
             agent_commands::sys_reveal_path,
             agent_commands::sys_grant_asset_paths,

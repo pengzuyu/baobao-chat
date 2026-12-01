@@ -191,6 +191,45 @@ pub fn agent_paste_image(host: Host, data_base64: String) -> Result<Value, Strin
     Ok(json!({ "path": path.to_string_lossy() }))
 }
 
+/// IM 引用附件预取落盘（2026-12-01「图+小文件预取」拍板）：机器人模式引用含附件
+/// 消息提问时，前端取票下载字节交此命令写入用户工作空间 inbox/（与粘贴图同目录
+/// 同授权面），返回本机路径随提问走 attachments 通道交 Agent。name 只取末段防
+/// 路径穿越；重名加毫秒前缀防覆盖；写完即加运行时 asset scope（气泡预览先于
+/// 发送授权到位，持久授权仍由发送链路 grant_session 登记）。
+#[tauri::command(async)]
+pub fn agent_save_attachment(
+    host: Host,
+    app: tauri::AppHandle,
+    data_base64: String,
+    name: String,
+) -> Result<Value, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("附件数据解码失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("附件数据为空".into());
+    }
+    let safe = std::path::Path::new(&name)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .unwrap_or_else(|| "attachment".into());
+    let inbox = host.user_workspace()?.join("inbox");
+    std::fs::create_dir_all(&inbox).map_err(|e| format!("inbox 目录创建失败：{e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let mut path = inbox.join(&safe);
+    if path.exists() {
+        path = inbox.join(format!("{ts}-{safe}"));
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入失败：{e}"))?;
+    crate::asset_grants::allow_scope(&app, &[path.to_string_lossy().into_owned()]);
+    Ok(json!({ "path": path.to_string_lossy() }))
+}
+
 /// 在文件管理器中定位文件（附件卡点击/预览定位；复用 opener 插件）
 #[tauri::command(async)]
 pub fn sys_reveal_path(path: String) -> Result<(), String> {

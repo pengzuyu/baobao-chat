@@ -1,42 +1,39 @@
 /**
  * 消息输入区（D03 §3.1；D26-O7 全量 antd 换装）：
  * - Enter 发送 / Shift+Enter 换行（D01 §9）；IME 组合窗防误发（useImeGuard 原样保留）
- * - textarea → antd Input.TextArea（autoSize；键盘/光标/选区操作经 ref 直达原生 textarea 保真）
- * - 引用回复条（INT-IM-04）：replyTo 悬浮于输入框上，可关闭（内联 Flex + token）
- * - 编辑态（INT-IM-02）：原 bubble 文本转入输入框，Enter 提交 PATCH
- * - 正在输入（INT-IM-11）：输入事件 2.5s 节流发 msg.typing（stop 不发，静默；群聊默认关，OQ-B03）
- * - @提及（INT-IM-24）：输入 @ 触发成员过滤面板（参与者取自已加载消息的去重发送者）
- * - 草稿存 feature store（500ms 防抖 PATCH state 多端同步，INT-IM-10）
- * - 禁言态 → antd Alert；工具条 → Button(text/icon)+Tooltip；@/斜杠面板自绘内联（键盘导航保真）
- * - 表情面板 Popover 化（2026-11-29）：锚定 Smile 按钮上方弹出（placement=topLeft），
- *   点外部自动关闭（trigger=click），表情包点击即发送且发送后关闭；Emoji 插入保持
- *   面板打开支持连续插入（Esc/Smile 关闭）
- * - 普通模式附件待发区（2026-11-30 待发区改造，FileSendPreview Modal 退役）：
- *   选文件（多选）/拖入/粘贴截图 → chip 待发区零上传只呈现，可逐个删除、可追加；
- *   点发送 → 文本先发（乐观上屏）→ 附件逐条上传+发送（chip 进度条，失败标红可重试）
+ * - 两模式统一富文本混排编辑器（2026-11-30 拍板「输入框是什么样，发出去的气泡就是
+ *   什么样」；2026-12-01 追拍「机器人对话模式图文混排与普通对话保持一致」——同一
+ *   contenteditable 内核+同款卡片，差别只在发送链路）：普通模式文字与内联小图/文件
+ *   卡片合成一条 segs 消息（useRichEditor + RichContent 同款组件），点发送即收集
+ *   计划交 store 乐观上屏（转圈+上传进度在气泡上），输入框立即清空可继续下一条；
+ *   机器人模式附件保持零痕迹——路径引用（选择/拖拽 stat、粘贴落盘）随提问交本机
+ *   Agent 不上传，本机提问气泡以携带 path 的 segs 同款混排渲染（RichContent）
+ * - 引用回复条（INT-IM-04）；编辑态（INT-IM-02，混排消息不可编辑——Edit 仅文本）
+ * - 正在输入（INT-IM-11）；@提及（INT-IM-24，投影坐标定位）；草稿（INT-IM-10）
+ * - 禁言态 → antd Alert；工具条 → Button(text/icon)+Tooltip；@/斜杠面板自绘内联
+ * - 表情面板 Popover 化（2026-11-29）
  */
 
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Alert, Flex, Input, Popover, Tooltip, Typography, message, theme } from 'antd';
-import type { InputRef } from 'antd';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent } from 'react';
+import { Alert, Flex, Popover, Tooltip, Typography, message, theme } from 'antd';
 import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
 import {
   MAX_ATTACHMENTS,
-  MAX_FILE_MB,
   pathsToFiles,
   pickAttachmentPaths,
   savePastedImage,
   statAttachments,
 } from '../../../shared/attachments';
-import { AttachmentStrip, type StripItem } from '../../../shared/attachments/components';
-import { useFileDrop, useImagePaste } from '../../../shared/attachments/hooks';
+import { useFileDrop } from '../../../shared/attachments/hooks';
 import type { AttachmentPayload } from '../../agent/bridge/types';
-import { ApiError, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { useImeGuard } from '../../../shared/hooks/useImeGuard';
 import { sendTyping } from '../api/im';
-import { sendAttachmentMessage, sendKindOf } from '../utils/sendAttachment';
-import type { Message } from '../model/types';
+import { downloadUrl, getDownloadTicket } from '../api/files';
+import { MAX_SEND_FILE_BYTES } from '../utils/sendAttachment';
+import { parseRichPasteHtml } from '../utils/richClipboard';
+import type { ContentSeg, Message, RichSendPlan } from '../model/types';
+import { useRichEditor } from './useRichEditor';
 import { EmojiPicker } from './EmojiPicker';
 import type { StickerItem } from '../api/stickers';
 
@@ -73,25 +70,10 @@ function pasteStamp(): string {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
-/** 普通模式附件待发区条目（File + chip 投影；strip.path=伪 id 仅供 key/删除，非本机路径） */
-interface PendingFile {
-  file: File;
-  strip: StripItem;
-}
-
 /** 斜杠命令表（2026-11-11：/agent 进入/退出机器人对话模式；@Agent 触发已下线留作他用） */
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   { cmd: '/agent', desc: '进入与机器人对话模式（消息仅本机交 AI 处理不发送，再次执行取消）' },
 ];
-
-/**
- * antd TextArea ref（结构子集）：focus 走 antd 封装，光标/选区直达底层原生
- * textarea——insertText/@回填/斜杠补全的光标操作与原生路径完全一致（保真）。
- */
-interface TaRefLike {
-  focus: (options?: unknown) => void;
-  resizableTextArea?: { textArea: HTMLTextAreaElement | null };
-}
 
 interface MessageInputProps {
   convId: string;
@@ -102,9 +84,13 @@ interface MessageInputProps {
   disabledHint?: string;
   draft: string;
   onDraftChange: (text: string) => void;
-  /** 发送（text=草稿原文）。机器人模式下第二参=附件待发区（2026-11-26）；
-   *  返回 false=Agent 处理失败（还原草稿与附件），void/true=已受理（清空） */
-  onSend: (text: string, attachments: AttachmentPayload[]) => void | boolean | Promise<boolean | void>;
+  /** 机器人模式发送（text=投影文字；attachments=本机路径引用零痕迹随提问交 Agent；
+   *  segs=携带 path 的内容段仅落本机提问气泡，与普通气泡同款混排渲染）。
+   *  返回 false=Agent 处理失败（编辑器内容保留供重发），void/true=已受理 */
+  onSend: (text: string, attachments: AttachmentPayload[], segs?: ContentSeg[]) => void | boolean | Promise<boolean | void>;
+  /** 普通模式混排发送（2026-12-01「气泡先行」）：计划交 store 上屏乐观气泡并编排
+   *  上传/发送；返回 false=拒收（如 @全体被群策略拦）——输入框保留内容不清空 */
+  onSendRich: (plan: RichSendPlan) => boolean;
   /** 引用回复目标（null=普通发送）；发送后由父层清除 */
   replyTo: Message | null;
   onCancelReply: () => void;
@@ -135,6 +121,7 @@ export function MessageInput({
   draft,
   onDraftChange,
   onSend,
+  onSendRich,
   replyTo,
   onCancelReply,
   editing,
@@ -150,6 +137,8 @@ export function MessageInput({
 }: MessageInputProps) {
   const { token } = theme.useToken();
   const [sending, setSending] = useState(false);
+  /** 输入框容器聚焦态（混排改造：边框高亮由容器承载，textarea 无边框） */
+  const [boxFocused, setBoxFocused] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
   /** 录音态（recorder 引用经 ref 持有，state 仅驱动 UI） */
   const [recording, setRecording] = useState(false);
@@ -166,108 +155,70 @@ export function MessageInput({
   const [mentionIdx, setMentionIdx] = useState(0);
   /** 斜杠命令面板（2026-11-11：/ 开头且未断词时开启） */
   const [slashOpen, setSlashOpen] = useState(false);
-  const taRef = useRef<TaRefLike>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastTypingAt = useRef(0);
-  /** 机器人模式附件待发区（2026-11-26：回形针/粘贴两入口；仅 agentMode 使用与显示） */
-  const [agentAtts, setAgentAtts] = useState<StripItem[]>([]);
+  /** 混排编辑器（两模式同款，2026-12-01 追拍「机器人对话模式图文混排与普通对话
+   *  保持一致」）：普通模式附件=内存 File 发送时上传；机器人模式附件=本机路径
+   *  引用零痕迹（insertPath，选择/拖拽 stat、粘贴落盘），发送不经上传 */
+  const rich = useRichEditor();
+  /** 机器人模式路径附件入编辑器：去重（同路径不重复插）→ stat 取元数据 → 路径卡片 */
   const addAgentPaths = async (paths: string[]) => {
-    const fresh = paths.filter((x) => !agentAtts.some((a) => a.path === x));
+    const known = new Set(rich.attsList().map((a) => a.path).filter(Boolean));
+    const fresh = paths.filter((x) => !known.has(x));
     if (fresh.length === 0) return;
-    if (agentAtts.length + fresh.length > MAX_ATTACHMENTS) {
+    if (rich.attsList().length + fresh.length > MAX_ATTACHMENTS) {
       message.warning(`附件过多（最多 ${MAX_ATTACHMENTS} 个）`);
       return;
     }
     try {
       const metas = await statAttachments(fresh);
-      setAgentAtts((prev) => [...prev, ...metas]);
+      for (const m of metas) {
+        if (m.size <= 0) {
+          message.warning(`「${m.name}」是空文件，已跳过`);
+          continue;
+        }
+        rich.insertPath(m);
+      }
+      onRichInput();
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : String(e));
     }
   };
-  /** 普通模式附件待发区（2026-11-30 待发区改造：三入口汇合，零上传只呈现） */
-  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
-  const pendingSeq = useRef(0);
-  /** 发送循环快照读用镜像（发送中新追加的留给下一轮） */
-  const pendingRef = useRef<PendingFile[]>([]);
-  pendingRef.current = pendingFiles;
-  /** 批量发送中（发送循环进行期锁发送入口，chip 自带进度条反馈） */
-  const [bulkSending, setBulkSending] = useState(false);
-  const addPendingFiles = (list: File[]) => {
-    const accepted: PendingFile[] = [];
+  const insertRichFiles = (list: File[]) => {
     for (const f of list) {
       if (f.size <= 0) {
         message.warning(`「${f.name}」是空文件，已跳过`);
         continue;
       }
-      if (f.size > MAX_FILE_MB << 20) {
-        message.warning(`「${f.name}」超过 ${MAX_FILE_MB}MB 上限，未添加`);
+      if (f.size > MAX_SEND_FILE_BYTES) {
+        message.warning(`「${f.name}」超过 3GB 上限，未添加`);
         continue;
       }
-      if (pendingRef.current.length + accepted.length >= MAX_ATTACHMENTS) {
+      if (rich.attsList().length >= MAX_ATTACHMENTS) {
         message.warning(`附件过多（最多 ${MAX_ATTACHMENTS} 个）`);
         break;
       }
-      const kind = sendKindOf(f) === 'image' ? 'image' : 'file';
-      accepted.push({
-        file: f,
-        strip: {
-          path: `local-${++pendingSeq.current}`, // 伪 id：chip key/删除标识，非本机路径
-          name: f.name,
-          size: f.size,
-          kind,
-          ...(kind === 'image' ? { previewUrl: URL.createObjectURL(f) } : {}),
-        },
-      });
+      rich.insertFile(f, f.type.startsWith('image/') ? 'img' : 'file');
     }
-    if (accepted.length > 0) setPendingFiles((prev) => [...prev, ...accepted]);
+    onRichInput();
   };
-  /** 删除待发附件（含 objectURL 释放；失败/待发态均可删） */
-  const removePending = (key: string) => {
-    setPendingFiles((prev) => {
-      const hit = prev.find((p) => p.strip.path === key);
-      if (hit?.strip.previewUrl) URL.revokeObjectURL(hit.strip.previewUrl);
-      return prev.filter((p) => p.strip.path !== key);
-    });
-  };
-  /** chip 状态补丁（发送循环驱动进度/失败态） */
-  const patchPending = (key: string, patch: Partial<StripItem>) => {
-    setPendingFiles((prev) =>
-      prev.map((p) => (p.strip.path === key ? { ...p, strip: { ...p.strip, ...patch } } : p)),
-    );
-  };
-  // 粘贴图片（两模式分流）：agent=落盘路径引用（agent_paste_image，零痕迹链路）；
-  // 普通=截图进待发区（友好命名，mime 定扩展名）——2026-11-30 聊天页发截图入口
-  useImagePaste(true, (file) => {
-    if (agentMode) {
-      void file
-        .arrayBuffer()
-        .then((buf) => savePastedImage(new Uint8Array(buf)))
-        .then((path) => addAgentPaths([path]))
-        .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
-      return;
-    }
-    addPendingFiles([new File([file], `截图-${pasteStamp()}.${pasteExtOf(file.type)}`, { type: file.type || 'image/png' })]);
-  });
-  // 桌面端整窗拖拽（2026-11-27 补齐回形针 tooltip 许诺的「拖入」）：agentMode
-  // 附件走路径引用（statAttachments 校验，与点击/粘贴同径）；普通模式全量入
-  // 待发区（2026-11-30 起，原「取首个进弹层」随 FileSendPreview 退役）
+  // 粘贴统一走编辑器自身 onPaste（两模式同款入口；机器人模式图片分支落盘转路径引用，
+  // 见 onRichPaste）——document 级 useImagePaste 监听随 textarea 退役
+  // 桌面端整窗拖拽（2026-11-27）：机器人模式附件转路径引用卡片；普通模式全量插入
+  // 编辑器（光标处/末尾，混排节点）——原「取首个进弹层」随 FileSendPreview 退役
   const dragOver = useFileDrop(true, (paths) => {
     if (agentMode) {
       void addAgentPaths(paths);
       return;
     }
     void pathsToFiles(paths)
-      .then((files) => addPendingFiles(files))
+      .then((files) => insertRichFiles(files))
       .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
   });
-  // 会话切换/卸载：清待发区并释放预览 objectURL（跨会话残留会发错会话）
+  // 会话切换/卸载：清混排编辑器（含附件节点 root 卸载与 objectURL 释放）
   useEffect(() => {
-    return () => {
-      for (const p of pendingRef.current) {
-        if (p.strip.previewUrl) URL.revokeObjectURL(p.strip.previewUrl);
-      }
-    };
+    return () => rich.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [convId]);
   // 回复卡「追问」：外部信号触发聚焦（徽标已由 ChatPage 置 agentMode）
   useEffect(() => {
@@ -275,18 +226,50 @@ export function MessageInput({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSignal]);
 
-  /** 底层原生 textarea（光标/选区操作直达；antd 封装下同样持有 selectionStart 等） */
-  const taEl = () => taRef.current?.resizableTextArea?.textArea ?? null;
-  const focusTa = () => taRef.current?.focus();
+  /** 聚焦混排编辑器（光标落投影末尾）；preventScroll 防自动聚焦把消息列表拽到底 */
+  const focusTa = () => {
+    rich.focusAtEnd();
+  };
 
-  // 编辑态：原文本转入输入框（离开编辑态不动草稿）
+  // 编辑态：原文本写入混排编辑器（离开编辑态不动草稿；两模式同款）
   useEffect(() => {
     if (editing && 'text' in editing.body) {
       onDraftChange(editing.body.text);
+      rich.setPlainText(editing.body.text);
       focusTa();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editing?.msgId]);
+
+  // 模式切换附件随模式清理（2026-12-01 统一编辑器）：两模式附件语义不同——机器人
+  // =本机路径引用（零痕迹，误发普通会话=把本机文件泄进会话）；普通=内存 File（上传
+  // 服务器，机器人模式无上传链路发不出）。切换即清掉不适用一侧，文字草稿保留
+  useEffect(() => {
+    const list = rich.attsList();
+    const doomed = agentMode ? list.filter((a) => !a.path) : list.filter((a) => a.path);
+    if (doomed.length === 0) return;
+    for (const a of doomed) rich.removeAtt(a.key);
+    message.info(`已切换到${agentMode ? '机器人对话' : '普通'}模式：${doomed.length} 个待发附件已清空（发送链路不同）`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentMode]);
+
+  // 草稿 → 混排编辑器回填：会话切换 / 编辑态回填。守卫：编辑器当前投影与草稿一致
+  // 则不动（防「输入→草稿变→回填→光标重置」循环）；附件节点存在时也不动（附件
+  // 不在草稿里，回填会抹掉卡片）
+  useEffect(() => {
+    if (!rich.edRef.current) return;
+    if (Object.keys(rich.atts).length > 0) return;
+    if (rich.projectionOf() === draft) return;
+    rich.setPlainText(draft);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId, draft]);
+
+  // 进入会话/切换机器人模式：输入框自动聚焦（2026-12-01 用户要求，免鼠标点击）。
+  // 置于草稿回填之后——先恢复内容再落光标（末尾）；禁用态（禁言/多选）无输入框不抢焦点
+  useEffect(() => {
+    if (!disabled) focusTa();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId, agentMode]);
 
   const mentionList = useMemo(() => {
     if (!mention) return [];
@@ -297,81 +280,229 @@ export function MessageInput({
     return members;
   }, [mention, mentionCandidates]);
 
-  /** 批量发送待发附件：串行逐条（上传→msg.send，seq 顺序稳定），chip 进度反馈；
-   *  单条失败标红留区（其余继续），末尾汇总提示——再次点发送即只重试残留失败项 */
-  const sendPendingAll = async () => {
-    const queue = pendingRef.current;
-    setBulkSending(true);
-    let lastErr: unknown = null;
-    try {
-      for (const p of queue) {
-        const key = p.strip.path;
-        patchPending(key, { uploading: true, progress: 0, failed: false });
-        try {
-          await sendAttachmentMessage(convId, p.file, (pct) => patchPending(key, { progress: pct }));
-          removePending(key); // 成功即出区（含 objectURL 释放）
-        } catch (e) {
-          lastErr = e;
-          patchPending(key, { uploading: false, failed: true });
-        }
+  /** 混排编辑器输入同步（两模式共用）：先对账 DOM——退格/剪切删掉的附件卡片要同步
+   *  卸载 root + 释放 objectURL + 清元数据（否则 objectURL 泄漏、附件计数虚高）；
+   *  再投影 → 草稿/typing/@提及/斜杠 */
+  const onRichInput = () => {
+    rich.syncFromDom((proj, caret) => {
+      // /agent 命令补全（空格即执行）：切换 Agent 模式并清空编辑器（同 textarea 路径）
+      const cmd = proj.match(/^\/agent([\s　]|$)/);
+      if (cmd) {
+        onToggleAgentMode?.();
+        rich.clear();
+        onDraftChange('');
+        setMention(null);
+        setSlashOpen(false);
+        return;
       }
-    } finally {
-      setBulkSending(false);
+      onDraftChange(proj);
+      maybeTyping();
+      detectMention(proj, caret);
+      setSlashOpen(/^\/[a-z]*$/i.test(proj));
+    });
+  };
+
+  /** 自家混排复制粘贴重现（2026-12-01「混排一起复制，粘贴重现」）：剪贴板 html 带
+   *  data-bbc-rich 标记 → 按段还原进编辑器（图片转 File 普通模式走上传链；机器人
+   *  模式落盘转路径引用零痕迹；文件段凭 file_id 取票下载，机器人模式无上传链路降级
+   *  文字占位）；非自家内容不走此分支 */
+  const applyRichPasteItems = async (html: string) => {
+    const items = await parseRichPasteHtml(html);
+    if (!items) return;
+    for (const it of items) {
+      if (it.t === 'text') {
+        // 与 setPlainText 同规则：\n → BR（execCommand insertText 对 \n 不可靠，逐行插）
+        const lines = it.s.split('\n');
+        lines.forEach((line, i) => {
+          if (i > 0) rich.insertLineBreak();
+          if (line) rich.insertTextAtCaret(line);
+        });
+        continue;
+      }
+      if (it.t === 'img') {
+        const name = it.name || `粘贴图片-${pasteStamp()}.${pasteExtOf(it.mime)}`;
+        if (agentMode) {
+          // 零痕迹：图片字节落盘（agent_paste_image）→ 路径引用卡片
+          try {
+            const path = await savePastedImage(new Uint8Array(it.bytes));
+            await addAgentPaths([path]);
+          } catch (err: unknown) {
+            message.error(err instanceof Error ? err.message : String(err));
+          }
+          continue;
+        }
+        insertRichFiles([new File([it.bytes], name, { type: it.mime })]);
+        continue;
+      }
+      if (agentMode) {
+        rich.insertTextAtCaret(`[文件]${it.name ?? ''}`);
+        message.info('机器人模式不支持文件卡片粘贴重现，已插入文字占位');
+        continue;
+      }
+      // 文件段凭 file_id 取票下载 → File 重插（发送时重新上传，与拖入同链路）
+      try {
+        const t = await getDownloadTicket(it.fid);
+        const resp = await fetch(downloadUrl(t.url));
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        insertRichFiles([new File([blob], it.name || `文件-${Date.now()}${it.ext ? `.${it.ext}` : ''}`, { type: blob.type })]);
+      } catch (err: unknown) {
+        message.error(`文件取回失败：${err instanceof Error ? err.message : String(err)}`);
+        rich.insertTextAtCaret(`[文件]${it.name ?? ''}`);
+      }
     }
-    if (lastErr) {
-      const trace = lastErr instanceof ApiError && lastErr.traceId ? `（trace: ${lastErr.traceId}）` : '';
-      message.error(`${errText(lastErr, '发送失败，请重试')}${trace}`, 5);
+    onRichInput();
+  };
+
+  /** 编辑器粘贴：图片→光标处插入混排节点（截图友好命名；机器人模式先落盘转路径
+   *  引用——零痕迹，不走内存 File 上传链路）；自家混排 HTML（复制重现标记）按段还原；
+   *  文本→强制平文本插入（防富文本 HTML 污染 DOM 结构——混排 DOM 只允许文字节点/
+   *  BR/附件节点三种） */
+  const onRichPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    // 自家混排标记先拦（preventDefault 必须在手势内同步；解析/取数在 applyRichPasteItems 异步做）
+    const html = cd.getData('text/html');
+    if (html?.includes('data-bbc-rich')) {
+      e.preventDefault();
+      void applyRichPasteItems(html);
+      return;
+    }
+    for (const item of Array.from(cd.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (!f) continue;
+        e.preventDefault();
+        if (agentMode) {
+          // 零痕迹：截图落盘（agent_paste_image）→ 路径引用卡片
+          void f
+            .arrayBuffer()
+            .then((buf) => savePastedImage(new Uint8Array(buf)))
+            .then((path) => addAgentPaths([path]))
+            .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
+          return;
+        }
+        insertRichFiles([new File([f], `截图-${pasteStamp()}.${pasteExtOf(f.type)}`, { type: f.type || 'image/png' })]);
+        return;
+      }
+    }
+    const text = cd.getData('text/plain');
+    if (text) {
+      e.preventDefault();
+      rich.insertTextAtCaret(text);
+      onRichInput();
     }
   };
 
+  /** 编辑器按键：Enter 三态发送 / Shift+Enter 换行 / 面板导航（同 textarea 键位表） */
+  const onRichKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (mention && mentionList.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIdx((i) => (i + 1) % mentionList.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIdx((i) => (i - 1 + mentionList.length) % mentionList.length);
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      const d = imeEnterDecision(e.nativeEvent);
+      if (d === 'swallow') {
+        e.preventDefault();
+        return;
+      }
+      if (d === 'send') {
+        e.preventDefault();
+        if (mention && mentionList.length > 0) {
+          const it = mentionList[mentionIdx];
+          pickMention(it.uid, it.name);
+          return;
+        }
+        if (slashMatches.length > 0) {
+          execSlash(slashMatches[0].cmd);
+          return;
+        }
+        doSend();
+      }
+      return;
+    }
+    if (e.key === 'Enter' && e.shiftKey) {
+      e.preventDefault();
+      rich.insertLineBreak();
+      onRichInput();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (mention && mentionList.length > 0) {
+        setMention(null);
+        return;
+      }
+      if (emojiOpen) setEmojiOpen(false);
+      if (slashMatches.length > 0) setSlashOpen(false);
+      if (editing) onCancelEdit();
+    }
+  };
+
+  /** 发送分流：编辑态保存 / 机器人模式交 Agent / 普通模式混排乐观发送 */
   const doSend = () => {
     if (editing) {
       const text = draft.trim();
       if (text) onEditSubmit(text);
       return;
     }
-    const text = draft.trim();
-    if ((!text && agentAtts.length === 0) || disabled || sending) return;
     if (agentMode) {
-      const atts: AttachmentPayload[] = agentAtts.map(({ path, name, size, kind }) => ({ path, name, size, kind }));
-      const result = onSend(text, atts);
-      const restore = () => {
-        setAgentAtts(atts); // Agent 失败还原附件待发区（草稿在 store 未动，无需还原）
+      // 零痕迹发送（2026-12-01 统一编辑器）：collectAgentPlan 出投影文字+路径附件+
+      // 携带 path 的 segs（仅落本机提问气泡）。受理失败不清编辑器（文字与路径卡片
+      // 原地保留，直接再按发送即重试）；受理成功才清空
+      if (disabled || sending) return;
+      const plan = rich.collectAgentPlan();
+      if (!plan.text.trim() && plan.atts.length === 0) return;
+      const result = onSend(plan.text, plan.atts, plan.atts.length > 0 ? plan.segs : undefined);
+      const accept = () => {
+        rich.clear();
+        onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
+        setMention(null);
       };
       if (result && typeof (result as Promise<boolean>).then === 'function') {
         void (result as Promise<boolean | void>).then(
           (sent) => {
-            if (sent === false) {
-              restore();
-              return;
-            }
-            onDraftChange('');
-            setAgentAtts([]);
-            setMention(null);
+            if (sent === false) return; // 失败：编辑器内容保留供重试
+            accept();
           },
-          () => restore(),
+          () => undefined, // 异常：同样保留（ChatPage 已弹错误提示）
         );
       } else if (result === false) {
-        restore();
         return;
       } else {
-        onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
-        setAgentAtts([]);
-        setMention(null);
+        accept();
       }
       setSending(true);
       setTimeout(() => setSending(false), 300); // 乐观更新即时上屏，此处仅做按钮态节流
       return;
     }
-    // 普通模式（2026-11-30 待发区改造）：文本先发（乐观上屏不变），附件随后
-    // 批量上传+逐条发送；批量进行中 bulkSending 锁重入，失败项残留可再点重试
-    if ((!text && pendingFiles.length === 0) || bulkSending) return;
-    if (text) onSend(text, []);
-    onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
-    setMention(null);
-    if (pendingFiles.length > 0) void sendPendingAll();
-    setSending(true);
-    setTimeout(() => setSending(false), 300); // 乐观更新即时上屏，此处仅做按钮态节流
+    doRichSend();
+  };
+
+  /** 发送（普通模式，2026-12-01「气泡先行」拍板）：点击即收集发送计划交 store——
+   *  混排气泡+独立大件气泡即时上屏（转圈+进度在气泡上），上传/串行发送/失败重试
+   *  全在 store.sendRich 编排；输入框立即清空不再等待，期间可继续打字发送下一条。
+   *  返回 false=ChatPage 拒收（如 @全体被群策略拦），内容保留 */
+  const doRichSend = (): boolean => {
+    if (disabled) return false;
+    const plan = rich.collectSendPlan();
+    if (!plan.text.trim() && plan.smalls.length === 0 && plan.bigs.length === 0) return false;
+    const accepted = onSendRich(plan);
+    if (accepted !== false) {
+      rich.clear();
+      onDraftChange(''); // 清空草稿（发送成功或手动清空同步空串，INT-IM-10）
+      setMention(null);
+      setSending(true);
+      setTimeout(() => setSending(false), 300); // 乐观上屏即时完成，此处仅做按钮态节流
+    }
+    return accepted !== false;
   };
 
   /** typing 节流 2.5s（INT-IM-11；stop 不发）；群聊 typingEnabled=false 不上报（OQ-B03） */
@@ -475,42 +606,10 @@ export function MessageInput({
     setMention(null);
   };
 
+  /** 表情/@按钮插入：execCommand 光标处插入（两模式同款） */
   const insertText = (insert: string) => {
-    const ta = taEl();
-    const start = ta?.selectionStart ?? draft.length;
-    const end = ta?.selectionEnd ?? draft.length;
-    const next = draft.slice(0, start) + insert + draft.slice(end);
-    onDraftChange(next);
-    if (insert.includes('@')) detectMention(next, start + insert.length); // 工具条插入同触发面板
-    requestAnimationFrame(() => {
-      if (ta) {
-        ta.selectionStart = ta.selectionEnd = start + insert.length;
-        ta.focus();
-      }
-    });
-  };
-
-  const onChange = (v: string) => {
-    // /agent 命令补全（空格即执行）：切换 Agent 模式（再执行=取消）并吃掉命令词
-    const cmd = v.match(/^\/agent([\s　]|$)/);
-    if (cmd) {
-      onToggleAgentMode?.();
-      const rest = v.slice(cmd[0].length);
-      onDraftChange(rest);
-      requestAnimationFrame(() => {
-        const ta = taEl();
-        if (ta) {
-          ta.selectionStart = ta.selectionEnd = rest.length;
-          ta.focus();
-        }
-      });
-      return;
-    }
-    onDraftChange(v);
-    maybeTyping();
-    const pos = taEl()?.selectionStart ?? v.length;
-    detectMention(v, pos);
-    setSlashOpen(/^\/[a-z]*$/i.test(v));
+    rich.insertTextAtCaret(insert);
+    onRichInput();
   };
 
   /** 斜杠命令命中列表（输入 / 即出提示面板） */
@@ -519,83 +618,26 @@ export function MessageInput({
     [slashOpen, draft],
   );
 
-  /** 执行命令（面板点击/Enter）：/agent=切换模式+清草稿 */
+  /** 执行命令（面板点击/Enter）：/agent=切换模式+清编辑器与草稿 */
   const execSlash = (cmd: string) => {
     if (cmd === '/agent') onToggleAgentMode?.();
+    rich.clear();
     onDraftChange('');
     setSlashOpen(false);
     requestAnimationFrame(() => focusTa());
   };
 
+  /** @提及回填：投影区间替换（replaceRange，两模式同款） */
   const pickMention = (uid: string, name: string) => {
-    if (mention) {
-      const pos = taEl()?.selectionStart ?? draft.length;
-      const before = draft.slice(0, pos);
-      const after = draft.slice(pos);
-      const replaced = `${before.slice(0, mention.start)}@${name} ${after}`;
-      onDraftChange(replaced);
-      onMentionPicked?.(uid, name);
-      setMention(null);
-      requestAnimationFrame(() => {
-        const ta = taEl();
-        if (ta) {
-          const caret = mention.start + name.length + 2;
-          ta.selectionStart = ta.selectionEnd = caret;
-          ta.focus();
-        }
-      });
-    }
+    if (!mention) return;
+    const caret = rich.caretPlainOffset();
+    rich.replaceRange(mention.start, Math.max(caret, mention.start), `@${name} `);
+    onRichInput();
+    onMentionPicked?.(uid, name);
+    setMention(null);
   };
 
   const { imeEnterDecision, imeCompositionProps } = useImeGuard();
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // @面板导航：↑↓（Enter/Esc 归入下方统一处理；D03 §3.2 富文本输入框）
-    if (mention && mentionList.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        setMentionIdx((i) => (i + 1) % mentionList.length);
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        setMentionIdx((i) => (i - 1 + mentionList.length) % mentionList.length);
-        return;
-      }
-    }
-    // Enter 三态（useImeGuard v3）：ime=组合中交给输入法；swallow=确认键余波，吞掉不换行；
-    // send=按面板优先级执行（@选中 > 斜杠执行 > 发送）
-    if (e.key === 'Enter' && !e.shiftKey) {
-      const d = imeEnterDecision(e.nativeEvent);
-      if (d === 'swallow') {
-        e.preventDefault();
-        return;
-      }
-      if (d === 'send') {
-        e.preventDefault();
-        if (mention && mentionList.length > 0) {
-          const it = mentionList[mentionIdx];
-          pickMention(it.uid, it.name);
-          return;
-        }
-        if (slashMatches.length > 0) {
-          execSlash(slashMatches[0].cmd);
-          return;
-        }
-        doSend();
-      }
-      return;
-    }
-    if (e.key === 'Escape') {
-      // 面板逐个关（@优先），全关后 Esc 才取消编辑
-      if (mention && mentionList.length > 0) {
-        setMention(null);
-        return;
-      }
-      if (emojiOpen) setEmojiOpen(false);
-      if (slashMatches.length > 0) setSlashOpen(false);
-      if (editing) onCancelEdit();
-    }
-  };
 
   /** 面板浮层公共内联样式（锚定输入区容器 absolute；原自研面板类退役） */
   const panelStyle: React.CSSProperties = {
@@ -635,13 +677,6 @@ export function MessageInput({
         borderRadius: 4,
       }}
     >
-      {agentMode && agentAtts.length > 0 ? (
-        <AttachmentStrip items={agentAtts} onRemove={(p) => setAgentAtts((prev) => prev.filter((x) => x.path !== p))} />
-      ) : null}
-      {/* 普通模式附件待发区（2026-11-30：零上传只呈现，可删可追加；发送循环驱动进度/失败态） */}
-      {!agentMode && pendingFiles.length > 0 ? (
-        <AttachmentStrip items={pendingFiles.map((p) => p.strip)} onRemove={removePending} />
-      ) : null}
       {/* 引用回复条 / 编辑条（互斥；编辑优先） */}
       {editing ? (
         <Flex
@@ -743,7 +778,7 @@ export function MessageInput({
             <AtSign size={17} />
           </Button>
         </Tooltip>
-        <Tooltip title={agentMode ? '附加文件给 Agent（也可拖入/粘贴）' : '发送文件/图片（可多选，也可拖入窗口/粘贴截图）'}>
+        <Tooltip title={agentMode ? '附加文件给 Agent（也可拖入/粘贴）' : '插入文件/图片到输入框（混排后一起发送）'}>
           <Button
             variant="text"
             size="small"
@@ -762,7 +797,7 @@ export function MessageInput({
             <Paperclip size={17} />
           </Button>
         </Tooltip>
-        {/* 附件选择（D06）：多选直入待发区（2026-11-30 起不再弹预览层）；value 置空允许重选同一文件 */}
+        {/* 附件选择（D06）：多选插入混排编辑器（2026-11-30 混排改造）；value 置空允许重选同一文件 */}
         <input
           ref={fileInputRef}
           type="file"
@@ -773,7 +808,7 @@ export function MessageInput({
           onChange={(e) => {
             const files = Array.from(e.target.files ?? []);
             e.target.value = '';
-            if (files.length > 0) addPendingFiles(files);
+            if (files.length > 0) insertRichFiles(files);
           }}
         />
         {/* 语音入口机器人模式下隐藏（2026-11-27）：录音会走 sendVoiceFlow 直接发进
@@ -914,28 +949,83 @@ export function MessageInput({
         </div>
       ) : null}
 
-      <Input.TextArea
-        ref={taRef as React.Ref<InputRef>}
-        data-testid="chat-input-textarea"
-        autoSize={{ minRows: 3, maxRows: 10 }}
-        placeholder={editing ? '编辑消息…（Esc 取消）' : `写入 ${convId} …`}
-        value={draft}
-        onChange={(e) => onChange(e.target.value)}
-        onKeyDown={onKeyDown}
-        {...imeCompositionProps}
-      />
-      <Flex justify="space-between" align="center" gap={8}>
-        <Text type="secondary" style={{ fontSize: 12 }}>
-          {editing ? 'Enter 保存编辑，Esc 取消' : 'Enter 发送，Shift + Enter 换行'}
-        </Text>
-        {/* 禁用=无可发内容（文字与待发附件皆空）或发送进行中（含附件批量上传） */}
-        <Button
-          onClick={doSend}
-          disabled={(!draft.trim() && (agentMode ? agentAtts.length === 0 : pendingFiles.length === 0)) || sending || bulkSending}
-        >
-          {editing ? '保存' : bulkSending ? '发送中…' : '发送'}
-        </Button>
-      </Flex>
+      {/* 输入框容器（2026-11-30 混排改造；2026-12-01 两模式统一）：contenteditable
+          富文本混排——文字+内联小图/文件卡片同框，与气泡同款渲染；机器人模式仅
+          发送链路不同（路径引用零痕迹），卡片视觉完全一致 */}
+      <div
+        style={{
+          border: `1px solid ${boxFocused ? token.colorPrimary : token.colorBorderSecondary}`,
+          borderRadius: 10,
+          background: token.colorBgContainer,
+          padding: '4px 10px 6px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 4,
+          transition: 'border-color 0.2s',
+        }}
+      >
+        <div style={{ position: 'relative' }}>
+          {!draft && Object.keys(rich.atts).length === 0 ? (
+            <span
+              aria-hidden
+              style={{
+                position: 'absolute',
+                inset: '8px 0 auto 2px',
+                pointerEvents: 'none',
+                color: token.colorTextQuaternary,
+                fontSize: 13,
+                userSelect: 'none',
+              }}
+            >
+              {editing
+                ? '编辑消息…（Esc 取消）'
+                : agentMode
+                  ? '向机器人提问；可粘贴/拖入图片与文件一起交给 AI（仅本机不发送）'
+                  : '输入消息；直接粘贴/拖入图片与文件，混排后一起发送'}
+            </span>
+          ) : null}
+          <div
+            ref={rich.edRef}
+            contentEditable
+            suppressContentEditableWarning
+            role="textbox"
+            aria-multiline
+            data-testid="chat-input-rich"
+            style={{
+              minHeight: 84,
+              maxHeight: 220,
+              overflowY: 'auto',
+              outline: 'none',
+              fontSize: 13,
+              lineHeight: 1.6,
+              padding: '8px 2px',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              cursor: 'text',
+            }}
+            onInput={() => onRichInput()}
+            onKeyDown={onRichKeyDown}
+            onPaste={onRichPaste}
+            onFocus={() => setBoxFocused(true)}
+            onBlur={() => setBoxFocused(false)}
+            {...imeCompositionProps}
+          />
+        </div>
+        <Flex justify="space-between" align="center" gap={8}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            {editing ? 'Enter 保存编辑，Esc 取消' : 'Enter 发送，Shift + Enter 换行'}
+          </Text>
+          {/* 禁用=无可发内容（文字与附件皆空）或机器人模式发送节流中。
+              2026-12-01 乐观先行：附件上传不再锁键——气泡先行上屏，上传期间可继续
+              打字发下一条 */}
+          <Button
+            onClick={doSend}
+            disabled={(!draft.trim() && Object.keys(rich.atts).length === 0) || (agentMode && sending)}
+          >
+            {editing ? '保存' : '发送'}
+          </Button>
+        </Flex>
+      </div>
     </div>
   );
 }

@@ -41,6 +41,7 @@ import type { ClarifySubmit } from '../components/ClarifyCard';
 import { ModelThinkPicker } from '../components/ModelThinkPicker';
 import { ContextUsageMeter } from '../components/ContextUsageMeter';
 import { clearEmbeddedSessionId, convIdOfSession } from '../../im/agent/embedded';
+import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { sendBotText } from '../../im/api/im';
 import { useImStore } from '../../im/store/im';
 import { Composer } from '../components/Composer';
@@ -278,9 +279,11 @@ export function AgentWorkbenchPage() {
       if (!text.trim()) return false;
       const name = useImStore.getState().convs.find((c) => c.id === embeddedConvId)?.name;
       try {
-        // 2026-11-25 引用式：提问全文随分享置顶（回合 user 条目即问题原文），
-        // 与聊天页卡分享同格式——提问不落会话流后，接收方需要上下文
-        await sendBotText(embeddedConvId, text, user.text.trim() || undefined);
+        // 引用链（2026-12-01 拍板，与聊天页卡分享同口径）：问题文本不再随发——
+        // 本轮提问引用过消息时挂原消息引用条（quoteContext 标记解析 seq），对方
+        // 看得到讨论的是哪条；无引用轮=纯结论一条
+        const replySeq = splitQuoteBlock(user.text).quote?.seq;
+        await sendBotText(embeddedConvId, text, replySeq);
         message.success(`已发送到${name ? ` ${name}` : '对应聊天'}`);
         return true;
       } catch {

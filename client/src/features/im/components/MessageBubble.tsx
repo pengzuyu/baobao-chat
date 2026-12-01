@@ -19,9 +19,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Flex, Image, Popover, Tag, Typography, message as antdMessage, theme } from 'antd';
+import { LoadingOutlined } from '@ant-design/icons';
 import { useAgentStore } from '../../agent/store/agent';
 import { getAgentBridge } from '../../agent/bridge';
-import { currentRoundItems, roundQuestionFull, roundQuestionOf, stagesFromStream } from '../agent/embedded';
+import { currentRoundItems, roundQuestionOf, roundReplyRef, stagesFromStream } from '../agent/embedded';
 import { sendBotText } from '../api/im';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
@@ -31,7 +32,6 @@ import {
   Check,
   CheckCheck,
   ChevronDown,
-  Clock3,
   FileText,
   Image as ImageIcon,
   Lightbulb,
@@ -48,7 +48,6 @@ import {
 import { Avatar } from '../../../shared/ui/Avatar';
 import { Button } from '../../../shared/ui/Button';
 import { AgentProcessCard, agentStatsText, type AgentCardBody } from '../../../shared/components/AgentProcessCard';
-import { AttachmentList } from '../../../shared/attachments/components';
 import { getErrorText } from '../../../shared/api/http';
 import { formatBytes } from '../../../shared/utils/format';
 import { digestOf } from '../store/im';
@@ -58,8 +57,10 @@ import { ApplyCard } from './ApplyCard';
 import { EmojiPicker } from './EmojiPicker';
 import { hasAnyMsgAction, msgActionsVisible } from './stream/msgActions';
 import type { MenuAnchor } from './stream/MsgContextMenu';
+import { FileCardSeg, fitImgSize, InlineImageSeg } from './RichContent';
 import { isBotTextMsg } from '../model/types';
 import type {
+  ContentSeg,
   FileMessageBody,
   MemberRole,
   Mention,
@@ -67,6 +68,7 @@ import type {
   MergeForwardBody,
   SystemBody,
 } from '../model/types';
+import { RichContent } from './RichContent';
 
 const { Text } = Typography;
 
@@ -134,6 +136,10 @@ interface MessageBubbleProps {
   /** 打开统一右键菜单（INT-IM-25）：右键/长按 500ms/悬浮条 ⋯ 三入口共用；
    *  system（仅复制）可开、撤回占位不可开——由 hasAnyMsgAction 判定 */
   onOpenMsgMenu?: (m: Message, at: MenuAnchor) => void;
+  /** 乐观附件段动作（2026-12-01 气泡先行）：失败段重传 / 移除
+   *  （混排消息=移除该段并重排下标；独立附件消息=整条回收） */
+  onUploadRetry?: (m: Message, idx: number) => void;
+  onUploadRemove?: (m: Message, idx: number) => void;
 }
 
 /**
@@ -188,8 +194,9 @@ function StateTag({
   if (message.localState === 'local') return null; // 纯本地消息（2026-11-25 'local'）：无收发尾标
   if (message.localState === 'sending')
     return (
+      // 转圈（2026-12-01 用户拍板「发送中就有转圈圈状态」）：静态灰钟退役
       <span title="发送中" style={{ fontSize: 12, color: token.colorTextTertiary, display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-        <Clock3 size={13} />
+        <LoadingOutlined spin style={{ fontSize: 13 }} />
       </span>
     );
   if (message.localState === 'sent') {
@@ -868,6 +875,7 @@ function ImageCard({ body }: { body: FileMessageBody }) {
       <div data-testid="msg-image-loading" title={body.name} style={{ width: 180, height: 130, background: token.colorBgLayout, borderRadius: 12 }} />
     );
   }
+  const fit = fitImgSize(body.width, body.height, 240, 320);
   return (
     <>
       {/* 包裹层拦冒泡：预览点击不透传到消息行（多选行点击切换） */}
@@ -878,9 +886,12 @@ function ImageCard({ body }: { body: FileMessageBody }) {
           alt={body.name ?? '图片'}
           title={body.name}
           /* 预留宽高（2026-11-11）：blob 加载前浏览器即可按比例占位——首屏跳底后
-           * 图片加载不再撑高把视口顶离最新消息（maxWidth/maxHeight + object-fit 截幅） */
-          width={body.width || undefined}
-          height={body.height || undefined}
+           * 图片加载不再撑高把视口顶离最新消息（maxWidth/maxHeight + object-fit 截幅）。
+           * ⚠ 宽高必须先经 fitImgSize 收幅（rc-image 的 width/height 落外层包裹 div、
+           *   style 上限只到 img——原图自然尺寸直传会把「查看大图」遮罩撑满整个气泡，
+           *   2026-12-01 用户报），未知的场合由 img CSS 上限兜底收缩包裹层 */
+          width={fit.width}
+          height={fit.height}
           style={{ maxWidth: 240, maxHeight: 320, objectFit: 'contain', borderRadius: 12 }}
           preview={{
             visible: zoom,
@@ -927,6 +938,8 @@ export function MessageBubble({
   onSelectToggle,
   onOpenMsgMenu,
   onOpenReceipts,
+  onUploadRetry,
+  onUploadRemove,
 }: MessageBubbleProps) {
   const { token } = theme.useToken();
   /** 完整表情选择器 popover（INT-IM-25：悬浮条「更多表情」真选择器，antd Popover 承载） */
@@ -1004,6 +1017,12 @@ export function MessageBubble({
   const isMerge = message.type === 'merge_forward';
   const isImage = message.type === 'image';
   const isFile = message.type === 'file';
+  /** 混排内容段（2026-11-30）：body.segs 存在 → RichContent 渲染（文字+内联小图+
+   *  文件卡片，与输入框同款组件；mentions 高亮暂不覆盖混排段） */
+  const richSegs =
+    isText && 'segs' in message.body && Array.isArray((message.body as { segs?: unknown }).segs) && ((message.body as { segs: unknown[] }).segs).length > 0
+      ? ((message.body as { segs: ContentSeg[] }).segs)
+      : null;
   // 语音条（audio_clip：body 同 file 形态 + duration_ms）
   const isAudio = message.type === 'audio_clip';
   const audioBody = isAudio && 'file_id' in message.body ? (message.body as FileMessageBody) : null;
@@ -1021,6 +1040,10 @@ export function MessageBubble({
   /** AI 名义消息（2026-11-20 拍板「{senderName}的BOT」）：agent 结论经「发送到聊天」
    *  发出——恒按对方样式（ChatPage mine 判定已排除），AI 头像+「xx的BOT」名义+markdown 渲染 */
   const isBot = isBotTextMsg(message);
+
+  /** 机器人模式提问气泡（2026-12-01 用户拍板「气泡加标记」）：唯一 localState='local'
+   *  的 text 消息——零痕迹未上会话，加显式标识避免误认为已发出（恢复气泡同款生效） */
+  const isLocalQuestion = message.localState === 'local' && message.type === 'text' && mine;
 
   /** agent_card 体窄化（D18 §4.1：kind=embedded_agent 才渲染过程卡；未知 kind 走兜底附件卡） */
 function isAgentCardBody(b: unknown): b is AgentCardBody {
@@ -1048,11 +1071,12 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
       }
     }
     if (!md.trim()) return false;
-    // 引用式拼装（2026-11-25）：提问全文优先取本机注册表（本地轮）；存量服务端旧卡
-    // 无注册回落卡头 question（30 字截断）；纯指令轮无问题=只发正文
-    const q = roundQuestionFull(message.clientMsgId) ?? (b.question?.trim() ? b.question : undefined);
+    // 引用链（2026-12-01）：本轮引用过消息则发布消息挂原消息引用条——对方看得到
+    // 讨论的是哪条。问题文本不再随发（2026-12-01 拍板：提问属发起人私有，退役
+    // 2026-11-25 的 `> **问：**` 拼装；无引用轮=纯结论一条）
+    const replySeq = roundReplyRef(message.clientMsgId)?.seq;
     try {
-      await sendBotText(message.convId, md, q);
+      await sendBotText(message.convId, md, replySeq);
       return true;
     } catch {
       antdMessage.error('发送失败，请重试');
@@ -1152,15 +1176,26 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
           }}
         >
           {isText ? (
-            <span style={{ ...bubbleStyle(false), fontSize: token.fontSize, color: token.colorText, wordBreak: 'break-word', ...(isBot ? undefined : { whiteSpace: 'pre-wrap' }) }}>
-              {message.attachments?.length ? (
-                // 本机提问气泡附件（2026-11-26 机器人模式；仅 local='local' 消息携带）
-                <AttachmentList attachments={message.attachments} />
-              ) : null}
+            <span style={{ ...bubbleStyle(false), fontSize: token.fontSize, color: token.colorText, wordBreak: 'break-word', ...(isBot ? undefined : { whiteSpace: 'pre-wrap' }), ...(isLocalQuestion ? { background: 'var(--bbc-primary-light)' } : {}) }}>
               <ReplyQuote message={message} onLocate={actions?.onLocate} />
-              {/* bot 名义消息（2026-11-20）：markdown 原文渲染（拍板「渲染完的信息」，
-                  非本人样式的原 markdown 源码文本）；无 mention 语义 */}
-              {isBot ? (
+              {/* 混排消息（2026-11-30）：RichContent 渲染内容段（与输入框同款组件）；
+                  乐观期（2026-12-01 气泡先行）未就绪段走 compose 形态（本地预览+进度）；
+                  本机提问气泡（机器人模式零痕迹）seg 携带 path 同款渲染——2026-12-01
+                  起与普通对话图文混排完全一致，旧 attachments 独立附件段退役 */}
+              {richSegs ? (
+                <RichContent
+                  segs={richSegs}
+                  uploads={message.localState === 'sending' ? message.uploads : undefined}
+                  onUploadRetry={
+                    message.localState === 'sending' && onUploadRetry ? (idx) => onUploadRetry(message, idx) : undefined
+                  }
+                  onUploadRemove={
+                    message.localState === 'sending' && onUploadRemove ? (idx) => onUploadRemove(message, idx) : undefined
+                  }
+                />
+              ) : isBot ? (
+                /* bot 名义消息（2026-11-20）：markdown 原文渲染（拍板「渲染完的信息」，
+                    非本人样式的原 markdown 源码文本）；无 mention 语义 */
                 <MarkdownText text={text} />
               ) : (
                 <Text>
@@ -1172,10 +1207,51 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
                   已编辑
                 </Text>
               ) : null}
+              {isLocalQuestion ? (
+                <Text style={{ display: 'block', fontSize: 11, color: 'var(--bbc-primary)', marginTop: 4 }}>
+                  🤖 已发机器人 · 对方不可见
+                </Text>
+              ) : null}
             </span>
           ) : isMerge ? (
             <span style={bubbleStyle(true)}>
               <MergeForwardCard message={message} onOpen={actions?.onOpenMergeDetail} />
+            </span>
+          ) : isImage && fileBody && !fileBody.file_id && message.uploads?.length ? (
+            // 独立大图待发（2026-12-01 气泡先行）：本地预览+上传进度遮罩，转正后切 ImageCard
+            <span style={bubbleStyle(true)}>
+              <InlineImageSeg
+                seg={{
+                  t: 'img',
+                  file_id: '',
+                  name: fileBody.name,
+                  contentType: fileBody.contentType,
+                  width: fileBody.width,
+                  height: fileBody.height,
+                }}
+                mode="compose"
+                previewUrl={message.uploads[0].previewUrl}
+                progress={message.uploads[0].progress}
+                uploading={!message.uploads[0].failed}
+                failed={message.uploads[0].failed}
+                onRetry={onUploadRetry ? () => onUploadRetry(message, 0) : undefined}
+                onRemoveSeg={onUploadRemove ? () => onUploadRemove(message, 0) : undefined}
+              />
+            </span>
+          ) : (isFile || isVideo) && message.uploads?.length && 'file_id' in message.body && !message.body.file_id ? (
+            // 独立文件/视频待发：文件卡+进度条（视频海报/时长随发送链路补齐，转正后切 VideoCard）
+            <span style={bubbleStyle(true)}>
+              <FileCardSeg
+                name={message.uploads[0].name}
+                size={message.uploads[0].size}
+                ext={message.uploads[0].ext}
+                mode="compose"
+                progress={message.uploads[0].progress}
+                uploading={!message.uploads[0].failed}
+                failed={message.uploads[0].failed}
+                onRetry={onUploadRetry ? () => onUploadRetry(message, 0) : undefined}
+                onRemove={onUploadRemove ? () => onUploadRemove(message, 0) : undefined}
+              />
             </span>
           ) : isImage && fileBody ? (
             <span style={bubbleStyle(true)}>

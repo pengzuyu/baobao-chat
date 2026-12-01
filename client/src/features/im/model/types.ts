@@ -46,6 +46,86 @@ export interface FileMessageBody {
   poster_file_id?: string;
 }
 
+/* ── 混排内容段（2026-11-30 混排气泡改造）──
+ * 文字/内联小图/文件卡片按序混排为一条消息：输入框与气泡共用同一渲染形态
+ * （用户拍板「输入框是什么样，发出去的气泡就是什么样」）。body.text=纯文本投影
+ * （旧端/会话摘要/搜索兜底），segs=有序内容段（服务端 body 原文透传零改动）。 */
+export interface TextSeg {
+  t: 'text';
+  s: string;
+}
+/** 内联小图（用户拍板：宽高收小，点击灯箱看详情；加载失败显错误态） */
+export interface ImgSeg {
+  t: 'img';
+  file_id: string;
+  name?: string;
+  contentType?: string;
+  width?: number;
+  height?: number;
+  /** 本机绝对路径（仅本机提问气泡携带——机器人模式零痕迹，asset 直出渲染；
+   *  服务端消息永不携带，转发/收藏不会外泄本机路径） */
+  path?: string;
+}
+/** 内联文件卡片（按扩展名分族换图标：文档/表格/演示/代码/压缩包/音视频…） */
+export interface FileSeg {
+  t: 'file';
+  file_id: string;
+  name?: string;
+  size?: number;
+  ext?: string;
+  /** 本机绝对路径（仅本机提问气泡携带，点击 Finder 定位；服务端消息永不携带） */
+  path?: string;
+}
+export type ContentSeg = TextSeg | ImgSeg | FileSeg;
+
+/** 发送计划·内联小件（≤8MB 与文字合成一条；segIdx=在 plan.segs 中占位段的下标） */
+export interface RichSendSmall {
+  file: File;
+  segIdx: number;
+  kind: 'img' | 'file';
+  ext?: string;
+  width?: number;
+  height?: number;
+}
+
+/** 发送计划·独立大件（>8MB 拆为独立消息紧随其后，2026-12-01 折中方案） */
+export interface RichSendBig {
+  file: File;
+  ext?: string;
+  width?: number;
+  height?: number;
+}
+
+/** 混排发送计划（点击发送即时收集；上传/发送编排全在 store.sendRich） */
+export interface RichSendPlan {
+  text: string;
+  /** 占位段（小件 file_id 置空串，上传完成后由 store 回填；永不随空 id 发送） */
+  segs: ContentSeg[];
+  smalls: RichSendSmall[];
+  bigs: RichSendBig[];
+}
+
+/**
+ * 乐观消息的附件上传进度段（2026-12-01「先出气泡再传，进度在气泡上」拍板）：
+ * 仅本端 sending 期渲染（idx 对应 body.segs 内容段下标；独立单文件恒 0）。
+ * previewUrl 为本地 objectURL——所有权归 store：消息转正（ack/msg.new）/移除时
+ * revoke。服务端消息与本地持久化行永不携带本字段（转正时剥离）。
+ */
+export interface UploadSeg {
+  idx: number;
+  /** 0-100；100=上传完成（等待发送落库） */
+  progress: number;
+  failed?: boolean;
+  /** 图片本地预览（未转正前直显，免票据加载） */
+  previewUrl?: string;
+  width?: number;
+  height?: number;
+  name?: string;
+  size?: number;
+  ext?: string;
+  contentType?: string;
+}
+
 /** 合并转发消息体（PIM-10/PIM-11，D03 §3.2）：服务端 merge 落库 shape
  * {title,count,items[{sender_id,sender_name,type,digest,origin_conv,origin_seq}]} */
 export interface MergeForwardBody {
@@ -58,8 +138,9 @@ export interface MergeForwardBody {
 export type MessageBody =
   /** text 消息体；bot=true 为「AI 名义消息」（2026-11-20：agent 结论经「发送到聊天」
    *  发出——服务端 text 校验只解析 text 字段、body 原文透传落库，渲染侧按 bot 标记
-   *  走对方样式：左对齐+AI 头像+「{senderName}的BOT」名义+markdown 渲染） */
-  | { text: string; bot?: true }
+   *  走对方样式：左对齐+AI 头像+「{senderName}的BOT」名义+markdown 渲染）；
+   *  segs=混排内容段（2026-11-30，文字+内联图+文件卡片一条消息，渲染见 RichContent） */
+  | { text: string; bot?: true; segs?: ContentSeg[] }
   | FileMessageBody
   | SystemBody
   | MergeForwardBody
@@ -106,17 +187,8 @@ export interface Message {
   ts: number;
   /** 仅本端消息：sending/sent/failed（乐观更新） */
   localState?: MsgLocalState;
-  /** 本机提问气泡附件（2026-11-26 机器人模式；仅 localState='local' 消息携带——
-   *  服务端消息/其他端永不携带；渲染=气泡内附件段，「提问仅本机可见」口径不变） */
-  attachments?: LocalAttachment[];
-}
-
-/** 本机提问气泡附件元数据（结构=agent 域 AttachmentMeta 镜像；跨域解耦不引 agent 类型） */
-export interface LocalAttachment {
-  path: string;
-  name: string;
-  size: number;
-  kind: 'image' | 'file';
+  /** 附件上传进度段（2026-12-01 乐观先行；仅本端 sending 期携带，转正即剥离） */
+  uploads?: UploadSeg[];
 }
 
 export interface UserConvState {

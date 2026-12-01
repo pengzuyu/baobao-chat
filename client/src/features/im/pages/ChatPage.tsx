@@ -34,9 +34,9 @@ import {
 import { uploadFileSmart } from '../api/files';
 import { sendStickerMessage } from '../api/stickers';
 import { hydrateConv, hydrateLocal, hookSyncOnReconnect, resendOutbox, runSync } from '../api/local';
-import { isBotTextMsg, type Mention, type Message } from '../model/types';
+import { isBotTextMsg, type ContentSeg, type Mention, type Message, type RichSendPlan } from '../model/types';
 import { formatMuteUntil } from './systemMessageRegistry';
-import { TYPING_TTL_MS, useImStore } from '../store/im';
+import { TYPING_TTL_MS, digestOf, useImStore } from '../store/im';
 import { ChatHeader } from '../components/ChatHeader';
 import { ConversationList } from '../components/ConversationList';
 import { ConvInfoSidebar } from '../components/ConvInfoSidebar';
@@ -51,12 +51,15 @@ import { MessageInput } from '../components/MessageInput';
 import { EmbeddedAgentSync } from '../agent/EmbeddedAgentSync';
 import type { AgentCardBody } from '../../../shared/components/AgentProcessCard';
 import { embeddedTitle, getEmbeddedSessionId, restoreAgentRounds, setEmbeddedSessionId, validEmbeddedSessionId } from '../agent/embedded';
+import { buildQuoteBlock, quoteAttachLines } from '../agent/quoteContext';
+import { prefetchQuotedAttachments, quotedAttachmentsOf, quotedPayloadsOf, quotedSegsOf } from '../agent/quoteFetch';
 import { useAgentStore } from '../../agent/store/agent';
 import { ForwardModal } from '../components/ForwardModal';
 import { ReadReceiptModal } from '../components/ReadReceiptModal';
 import { MultiSelectBar } from '../components/MultiSelectBar';
 import { MergeForwardDrawer } from '../components/MergeForwardDrawer';
 import { SearchPanel } from '../components/SearchPanel';
+import { copyMsgRich } from '../utils/richClipboard';
 
 /** 消息流 forbidden 判定：被移出(3001)/会话不存在(3019)/群解散(3002)（D03 PIM-02 六态） */
 /** 贴底判定阈值（agent-web 同款 80px：距底不足此值视为贴底，恢复跟随） */
@@ -286,8 +289,8 @@ export function ChatPage() {
     // 创建即带来源标题（与xxx的对话/xxx · 群聊）——工作台左栏可辨识
     const created = await useAgentStore.getState().createSession({
       workspace: '',
-      // mode 固定 ask、不跟随工作台默认档（D18：逐工具审批弹框=群聊内嵌提示词注入防线）
-      mode: 'ask',
+      // mode 缺省=默认档自主（2026-12-01 拍板：与工作台新会话一致，D18「固定 ask」
+      // 口径退役；auto-edit 黑名单四类仍弹卡，且会话内可随时切档）
       title: embeddedTitle(activeConv?.name ?? '', activeConv?.type ?? 1),
       // 场景来源（2026-11-23）：embedded 带 IM 来源——runtime 场景段常驻
       // conv_id/单聊/群聊事实（compact 后仍可自愈拉 im_history）
@@ -299,14 +302,16 @@ export function ChatPage() {
 
   /** Agent 流程（D18 §2/§3.1）：问题交本会话 embedded Agent 处理，回复经落流卡回流。
    *  失败必须可见（2026-11-16 幽灵映射事故：裸 void 全链静默=发消息无任何反馈）。
-   *  附件（2026-11-26）：随提问交 agent（本机路径引用）；返回成败供输入框还原 */
-  const agentFlow = async (rawText: string, attachments?: AttachmentPayload[]): Promise<boolean> => {
+   *  附件（2026-11-26）：随提问交 agent（本机路径引用）；localQId=本机提问气泡 id
+   *  （2026-12-01 修重复恢复：随流 user 条目→落卡回写 KV，恢复重建同键幂等）；
+   *  返回成败供输入框还原 */
+  const agentFlow = async (rawText: string, attachments?: AttachmentPayload[], localQId?: string): Promise<boolean> => {
     if (!convId) return false;
     const question = rawText.replace(/^\/agent\s*/, '').trim() || rawText;
     try {
       const sid = await ensureEmbeddedSession();
       setEmbeddedActive(sid);
-      await useAgentStore.getState().sendTextTo(sid, question, attachments);
+      await useAgentStore.getState().sendTextTo(sid, question, attachments, localQId);
       return true;
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e);
@@ -666,6 +671,8 @@ export function ChatPage() {
     onReply: (m) => {
       setEditing(null);
       setReplyTo(m);
+      // INT-IM-04：回复即聚焦输入框直接撰写（focusSignal→focusTa 两模式分流）
+      setAgentFocusTick((t) => t + 1);
     },
     // agent 卡「追问」（2026-11-26）：切机器人对话模式+聚焦输入框——继续同一
     // embedded 会话上下文（会话不死），附件经输入框 📎/拖拽/粘贴加
@@ -723,23 +730,21 @@ export function ChatPage() {
   }, []);
   /** 菜单动作：全部复用 bubbleActions 现有 handlers；回复/引用/复制为菜单新增语义 */
   const msgMenuActions: MsgMenuActions = {
-    // 回复=携带引用发消息：插入引用条 + 聚焦输入框直接撰写（INT-IM-04）
+    // 回复=携带引用发消息：插入引用条 + 聚焦输入框（聚焦已收编 bubbleActions.onReply）
     onReply: (m) => {
       bubbleActions.onReply(m);
-      requestAnimationFrame(() => {
-        // D26-O7：textarea 已换 antd Input.TextArea（data-testid 直挂 textarea），聚焦锚点同口径迁移
-        document.querySelector<HTMLTextAreaElement>('textarea[data-testid="chat-input-textarea"]')?.focus();
-      });
     },
     // 引用=只插入引用条，不预填文本不抢焦点（现 MessageInput 引用条支持）
     onQuote: (m) => {
       setEditing(null);
       setReplyTo(m);
     },
-    // 复制：text 全文；非 text 类型化 digest；system 模板文案（copyTextOf 统一）
+    // 复制（2026-12-01「混排一起复制」）：text 全文/图片/文件段一起进剪贴板
+    // （richClipboard plain+html 双写，粘贴回输入框可整条重现）；其余类型旧 digest 文案
     onCopy: (m) => {
-      void navigator.clipboard?.writeText(copyTextOf(m)).catch(() => undefined);
-      showFwdToast('已复制到剪贴板', true, undefined, 2.5);
+      void copyMsgRich(m, copyTextOf(m)).then((ok) => {
+        showFwdToast(ok ? '已复制到剪贴板' : '复制失败，请重试', ok, undefined, 2.5);
+      });
     },
     onForward: bubbleActions.onForward,
     onFavorite: bubbleActions.onFavorite,
@@ -790,40 +795,15 @@ export function ChatPage() {
   // 搜索框联系人命中（M3）：搜人即聊——点人发起单聊直达
   const onPickPerson = useCallback((u: DirectoryUser) => void startDm(u.uid), [startDm]);
 
-  /** 输入框发送（text=草稿；atts=机器人模式附件待发区，2026-11-26）。
-   *  返回 false=Agent 受理失败（输入框还原草稿与附件）；void=已受理 */
-  const doSend = (text: string, atts?: AttachmentPayload[]): boolean | void => {
-    if (!convId) return;
-    // Agent 模式 / /agent 前缀（2026-11-11 命令口径；@Agent 触发已下线留作他用）
-    const toAgent = agentMode || /^\/agent([\s　]|$)/.test(text);
-    if (toAgent) {
-      // 2026-11-25 拍板：提问不落会话流——本地气泡（localState='local' 仅本人可见）
-      // + 交 embedded Agent，对方/群友全程无感知；最终结论经卡上「发送」以 bot 名义
-      // 发引用式消息（问+正文），未点发送前会话零痕迹
-      const question = text.replace(/^\/agent\s*/, '').trim() || text;
-      useImStore.getState().appendLocalQuestion(convId, question, atts);
-      pendingMentionsRef.current = []; // @面板选择作废（提问不发送，提及无从谈起）
-      setReplyTo(null);
-      void agentFlow(question, atts).then((ok) => {
-        if (!ok) {
-          // 受理失败（幽灵映射/会话丢失等）：本地提问气泡回收（发得出去才算数）；
-          // 草稿已被输入框受理清空——错误提示+气泡回收兜底，重发成本低
-          useImStore.getState().dropLocalQuestion(convId, question);
-        }
-      });
-      return;
-    }
-    // @全体：文本包含「@全体」即携带 all mention（服务端按 mention_all_policy 校验 3014）
+  /** @提及组装（doSend 与 doSendRich 共用）：@全体受群策略（3014）；@面板选择的
+   *  个人提及随发送携带（uid + 首个命中位置作 range）。blocked=策略拦截需中止 */
+  const buildMentions = (text: string): { mentions?: Mention[]; blocked: boolean } => {
     const mentions: Mention[] = [];
     const at = text.indexOf('@全体');
     if (at >= 0) {
-      if (!allowMentionAll) {
-        message.warning(<span data-testid="mention-all-blocked">当前群策略不允许你使用 @全体</span>, 3);
-        return;
-      }
+      if (!allowMentionAll) return { blocked: true };
       mentions.push({ uid: '', all: true, range: [at, at + 3] });
     }
-    // 个人 @：@面板选择的提及随发送携带（uid + 首个命中位置作 range；正式版按光标精确重算）
     const picked = pendingMentionsRef.current;
     pendingMentionsRef.current = [];
     for (const p of picked) {
@@ -831,10 +811,79 @@ export function ChatPage() {
       if (idx < 0) continue; // 用户已删掉 @文本：视为放弃提及
       mentions.push({ uid: p.uid, all: false, range: [idx, idx + p.name.length + 1] });
     }
+    return { mentions: mentions.length > 0 ? mentions : undefined, blocked: false };
+  };
+
+  /** 输入框发送（text=投影文字；atts=机器人模式本机路径附件；segs=携带 path 的混排
+   *  段仅落本机提问气泡，2026-12-01 与普通对话同款图文混排渲染）。
+   *  返回 false=Agent 受理失败（编辑器内容保留供重试）；void=已受理 */
+  const doSend = (text: string, atts?: AttachmentPayload[], segs?: ContentSeg[]): boolean | void => {
+    if (!convId) return;
+    // Agent 模式 / /agent 前缀（2026-11-11 命令口径；@Agent 触发已下线留作他用）
+    const toAgent = agentMode || /^\/agent([\s　]|$)/.test(text);
+    if (toAgent) {
+      // 2026-11-25 拍板：提问不落会话流——本地气泡（localState='local' 仅本人可见）
+      // + 交 embedded Agent，对方/群友全程无感知；最终结论经卡上「发送」以 bot 名义
+      // 发引用式消息（问+正文+原消息引用条），未点发送前会话零痕迹
+      const question = text.replace(/^\/agent\s*/, '').trim() || text;
+      // 引用随提问交 Agent（2026-12-01）：否则模型不知道引用了什么——提问全文前置
+      // 引用块（quoteContext 文本标记，RT user.text 原样落 WAL 工作台可见）；
+      // 本机提问气泡挂 ext.reply_digest 保持引用条（点击定位原消息）。
+      // 引用附件预取（2026-12-01「图+小文件预取」拍板）：图片无条件/文件≤8MB 取票
+      // 下载落 inbox/ 交 Agent 本机路径；超限/失败/超时降级指引行不阻塞提问
+      const quoted = replyTo;
+      const reply = quoted
+        ? { sender_id: quoted.senderId, sender_name: quoted.senderName, type: quoted.type, digest: digestOf(quoted), seq: quoted.seq }
+        : undefined;
+      pendingMentionsRef.current = []; // @面板选择作废（提问不发送，提及无从谈起）
+      setReplyTo(null);
+      const cid = convId;
+      void (async () => {
+        const pfAtts = quoted ? await prefetchQuotedAttachments(quotedAttachmentsOf(quoted)) : [];
+        const agentText =
+          quoted
+            ? `${buildQuoteBlock(
+                { convId: cid, seq: quoted.seq, sender: quoted.senderName, digest: digestOf(quoted) },
+                quoteAttachLines(pfAtts, cid),
+              )}${question}`
+            : question;
+        // 预取段并入气泡 segs（本机卡片渲染，与直发附件同款）+ attachments 通道
+        const mergedSegs =
+          pfAtts.some((a) => a.path) || (atts?.length ?? 0) > 0 ? [...(segs ?? []), ...quotedSegsOf(pfAtts)] : undefined;
+        const allAtts = [...(atts ?? []), ...quotedPayloadsOf(pfAtts)];
+        const localQId = useImStore.getState().appendLocalQuestion(cid, question, mergedSegs, reply);
+        const ok = await agentFlow(agentText, allAtts.length > 0 ? allAtts : undefined, localQId);
+        if (!ok) {
+          // 受理失败（幽灵映射/会话丢失等）：本地提问气泡回收（发得出去才算数）；
+          // 编辑器内容保留——错误提示+气泡回收兜底，重发成本低
+          useImStore.getState().dropLocalQuestion(cid, question);
+        }
+      })();
+      return;
+    }
+    const { mentions, blocked } = buildMentions(text);
+    if (blocked) {
+      message.warning(<span data-testid="mention-all-blocked">当前群策略不允许你使用 @全体</span>, 3);
+      return;
+    }
     // Agent 模式已在函数头部提前分流（2026-11-25：提问不落会话流，走本地气泡）；
     // 此处只剩普通发送
-    void sendText(convId, text, replyTo?.seq, mentions.length > 0 ? mentions : undefined);
+    void sendText(convId, text, replyTo?.seq, mentions);
     setReplyTo(null);
+  };
+
+  /** 混排乐观发送（2026-12-01「气泡先行」拍板）：计划交 store 上屏乐观气泡并编排
+   *  上传/串行发送/失败重试。返回 false=拒收（@全体被拦）——输入框保留内容 */
+  const doSendRich = (plan: RichSendPlan): boolean => {
+    if (!convId) return false;
+    const { mentions, blocked } = buildMentions(plan.text);
+    if (blocked) {
+      message.warning(<span data-testid="mention-all-blocked">当前群策略不允许你使用 @全体</span>, 3);
+      return false;
+    }
+    useImStore.getState().sendRich(convId, { ...plan, replyToSeq: replyTo?.seq, mentions });
+    setReplyTo(null);
+    return true;
   };
   const doEditSubmit = (text: string) => {
     if (!editing) return;
@@ -1017,6 +1066,14 @@ export function ChatPage() {
              * bot 名义消息同口径（2026-11-20「{senderName}的BOT」——AI 头像+左对齐） */
             mine={m.senderId === myUid && m.type !== 'system' && m.type !== 'agent_card' && !isBotTextMsg(m)}
             onRetry={(clientMsgId) => convId && void retrySend(convId, clientMsgId)}
+            /* 乐观附件段（2026-12-01 气泡先行）：失败段重传；移除按消息形态分流
+             *  （混排=移除该段重排下标，独立附件=整条回收） */
+            onUploadRetry={(m, idx) => useImStore.getState().retryUploadSeg(m.convId, m.clientMsgId, idx)}
+            onUploadRemove={(m, idx) => {
+              const st = useImStore.getState();
+              if (m.type === 'text') st.removeUploadSeg(m.convId, m.clientMsgId, idx);
+              else st.removeLocalMessage(m.convId, m.clientMsgId);
+            }}
             peerReadSeq={(convId && peerReadSeq[convId]) || 0}
             actions={m.type === 'system' ? undefined : bubbleActions}
             myUid={myUid}
@@ -1163,6 +1220,7 @@ export function ChatPage() {
           draft={drafts[convId] ?? ''}
           onDraftChange={(text) => setDraft(convId, text)}
           onSend={doSend}
+          onSendRich={doSendRich}
           replyTo={replyTo}
           onCancelReply={() => setReplyTo(null)}
           editing={editing}

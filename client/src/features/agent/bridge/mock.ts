@@ -133,7 +133,7 @@ function seedSessions(): AgentSessionMeta[] {
       title: '周报草稿',
       // D19：日常对话（无工作目录——文件/命令类工具不可用）
       workspace: '',
-      mode: 'ask',
+      mode: 'auto-edit',
       status: 'idle',
       createdAt: now - 5 * HOUR,
       updatedAt: now - 3 * HOUR,

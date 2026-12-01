@@ -50,6 +50,17 @@ export function assetUrl(path: string): string {
   return convertFileSrc(path);
 }
 
+/** assetUrl 安全版：纯浏览器 dev 无 __TAURI_INTERNALS__，convertFileSrc 同步抛
+ *  （同 getCurrentWebview 坑）——渲染路径（气泡恢复/混排卡片预览）不可抛，回落空串
+ *  由上层走错误态/占位降级 */
+export function assetUrlSafe(path: string): string {
+  try {
+    return convertFileSrc(path);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Tauri 拖拽路径数组 → File 数组（2026-11-27，自发版页上传上收为共享工具）。
  * 用途：需要自己读字节（直传/sha256/解包解析）的拖拽场景；只要路径的场景
@@ -83,6 +94,19 @@ export async function savePastedImage(bytes: Uint8Array): Promise<string> {
   }
   const b64 = btoa(binary);
   const rep = await invoke<{ path: string }>('agent_paste_image', { dataBase64: b64 });
+  return rep.path;
+}
+
+/** IM 引用附件预取落盘（2026-12-01「图+小文件预取」拍板）：下载字节写入用户
+ *  工作空间 inbox/（与粘贴图同目录），返回本机路径随提问交 Agent。壳侧只取
+ *  name 末段防穿越+重名毫秒前缀+运行时 asset scope（气泡预览先于发送授权） */
+export async function saveAttachmentBytes(bytes: Uint8Array, name: string): Promise<string> {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  const b64 = btoa(binary);
+  const rep = await invoke<{ path: string }>('agent_save_attachment', { dataBase64: b64, name });
   return rep.path;
 }
 
