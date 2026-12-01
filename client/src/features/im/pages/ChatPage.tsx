@@ -391,6 +391,21 @@ export function ChatPage() {
   const [hasOlder, setHasOlder] = useState(true);
   const loadingOlderRef = useRef(false);
   const oldestSeqRef = useRef<number | null>(null);
+  // 滚动事件竞态守卫指纹（2026-12-01，同工作台）：lastPin=最近程序化写底
+  // {时刻, 落笔时高度}；userGestureAt=最近 wheel/touch 手势时刻（程序化 scrollTo
+  // 不触发 wheel，据此区分「用户上滚」与「内容膨胀派生的滚动事件」）
+  const lastPinRef = useRef<{ at: number; height: number }>({ at: 0, height: 0 });
+  const userGestureAtRef = useRef(0);
+  const noteUserGesture = useCallback(() => {
+    userGestureAtRef.current = performance.now();
+  }, []);
+  /** 程序化写底统一入口：记落笔指纹（onStreamScroll 竞态守卫判据源） */
+  const pinBottom = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastPinRef.current = { at: performance.now(), height: el.scrollHeight };
+  }, []);
   /** 尾键追踪（替代 length 计数）：prepend 不动尾键天然不误计/不触发滚动 */
   const prevTailKeyRef = useRef<string | null | undefined>(undefined);
 
@@ -428,7 +443,7 @@ export function ChatPage() {
       stickBottomRef.current = true;
       setAtBottom(true);
       setAwayCount(0);
-      el.scrollTop = el.scrollHeight; // 底部跟随（用户未上滚/本人发送）/ 首跳最新
+      pinBottom(); // 底部跟随（用户未上滚/本人发送）/ 首跳最新
     } else {
       // 用户在上方 → 按旧尾键之后的实际条数计数（批量一次到达不漏计；旧尾键
       // 已被撤回等找不到时按 1 兜底）
@@ -436,7 +451,7 @@ export function ChatPage() {
       const added = prevIdx === -1 ? 1 : messages.length - 1 - prevIdx;
       if (added > 0) setAwayCount((n) => n + added);
     }
-  }, [convId, tailKey, streamMounted, messages, myUid]);
+  }, [convId, tailKey, streamMounted, messages, myUid, pinBottom]);
 
   // AI 回答期间周期跟随（agent-web 同款）：agent 卡原地长高不增条数，length/
   // 尾键 effect 触发不了——300ms 轮询补跟随；内部判贴底才滚，用户上滚即自然
@@ -448,15 +463,16 @@ export function ChatPage() {
   useEffect(() => {
     if (!agentRunning) return;
     const follow = () => {
-      const el = streamRef.current;
-      if (el && stickBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (!stickBottomRef.current) return;
+      if (performance.now() - userGestureAtRef.current < 300) return; // 手势窗口内不抢写（防贴底阈值内拖回）
+      pinBottom();
     };
     const timer = setInterval(follow, 300);
     return () => {
       clearInterval(timer);
       follow(); // 终态收口兜底
     };
-  }, [agentRunning]);
+  }, [agentRunning, pinBottom]);
 
   /** 首屏即判历史尽头：初始页不足一页（50 条）= 更早已无记录——短会话不必等触顶
    *  尝试才知道到底（2026-11-12 用户口径：到底即顶部居中提示）。已翻过页
@@ -497,10 +513,19 @@ export function ChatPage() {
   const onStreamScroll = useCallback(() => {
     const el = streamRef.current;
     if (!el) return;
+    // 竞态守卫（2026-12-01 同工作台）：轮询写底派生的 scroll 事件可能在更晚一帧
+    // 派发，期间落流卡/混排消息又长高——程序化写底被误判成用户上滚取消吸底。
+    // 非手势 + 400ms 内刚写过底 + 高度仍在增长 → 判为内容膨胀保持吸底；真实上滚
+    // 带手势戳即时取消。阈值维持 80px（本页无工作台级瞬膨胀场景，未放宽）
+    const pin = lastPinRef.current;
+    const gestureFresh = performance.now() - userGestureAtRef.current < 300;
+    const spurious =
+      stickBottomRef.current && !gestureFresh && pin.at > 0 && performance.now() - pin.at < 400 && el.scrollHeight > pin.height + 1;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
-    stickBottomRef.current = near;
-    setAtBottom((v) => (v === near ? v : near)); // 同值不重渲染
-    if (near) setAwayCount(0);
+    const stick = near || spurious;
+    stickBottomRef.current = stick;
+    setAtBottom((v) => (v === stick ? v : stick)); // 同值不重渲染
+    if (stick) setAwayCount(0);
     if (el.scrollTop <= 40) loadOlder();
   }, [loadOlder]);
 
@@ -1038,6 +1063,8 @@ export function ChatPage() {
         gap: 12,
       }}
       onScroll={onStreamScroll}
+      onWheel={noteUserGesture}
+      onTouchMove={noteUserGesture}
       onClick={(e) => {
         // 多选模式点空白退出（INT-IM-14；气泡行自身 stopPropagation 之外的空白区）
         if (msActive && e.target === e.currentTarget) exitMultiSelect();
@@ -1132,11 +1159,10 @@ export function ChatPage() {
             : undefined
       }
       onClick={() => {
-        const el = streamRef.current;
         stickBottomRef.current = true;
         setAtBottom(true);
         setAwayCount(0);
-        if (el) el.scrollTop = el.scrollHeight;
+        pinBottom();
       }}
       style={{ position: 'absolute', right: 24, bottom: 12, zIndex: 10 }}
     />

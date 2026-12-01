@@ -56,6 +56,10 @@ const EMPTY_ITEMS: StreamItem[] = [];
 /** 空 run 常量（同上：稳定引用让 useMemo/子组件免无谓重算） */
 const EMPTY_RUNS: RunInfo[] = [];
 
+/** 贴底判定阈值（2026-12-01 用户口径放宽 40→160：瞬间大块输出把视口一下推离底
+ *  一大截，阈值太窄极易退出跟随态；配合滚动事件竞态守卫用，见 onStreamScroll） */
+const NEAR_BOTTOM_PX = 160;
+
 /** 会话状态徽标色（原 agent-status-badge--* 口径：运行=绿/等待=橙/错误=红/其余灰） */
 function statusTagColor(status: string): string | undefined {
   if (status === 'running' || status === 'subagent_fanout') return 'success';
@@ -264,6 +268,23 @@ export function AgentWorkbenchPage() {
   const stickBottomRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true); // ref 供 RO/计数读，state 供浮标渲染
   const [awayCount, setAwayCount] = useState(0); // 离底期间新增流条目数（浮标 Badge）
+  // 滚动事件竞态守卫指纹（2026-12-01 报修「瞬间大块输出膨胀打穿吸底」）：
+  // lastPin=最近一次程序化写底 {时刻, 落笔时 scrollHeight}；userGestureAt=最近一次
+  // wheel/touch 手势时刻——用户真实滚动判据，优先级高于一切启发式
+  const lastPinRef = useRef<{ at: number; height: number }>({ at: 0, height: 0 });
+  const userGestureAtRef = useRef(0);
+  /** 程序化写底统一入口：记落笔指纹（onStreamScroll 竞态守卫的判据源） */
+  const pinBottom = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    lastPinRef.current = { at: performance.now(), height: el.scrollHeight };
+  }, []);
+  /** 用户手势戳（wheel/touch 原生事件——程序化 scrollTo 不触发，据此区分
+   *  「用户上滚」与「内容膨胀派生的滚动事件」） */
+  const noteUserGesture = useCallback(() => {
+    userGestureAtRef.current = performance.now();
+  }, []);
   /** 回合「发送到聊天」（2026-11-20 修订：固定发到本会话对应的来源私聊/群聊，
    *  不弹目标选择、不支持发到其他会话）——最终回答以 **bot 名义**消息发出（AI 头像+
    *  「{发起人}的BOT」+markdown 渲染，非本人样式）；非 embedded 会话无来源
@@ -313,7 +334,7 @@ export function AgentWorkbenchPage() {
       // 落到帧边界，同帧多次触发合并为末次值
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        if (stickBottomRef.current) el.scrollTop = el.scrollHeight;
+        if (stickBottomRef.current) pinBottom();
       });
     });
     ro.observe(content);
@@ -321,24 +342,26 @@ export function AgentWorkbenchPage() {
       ro.disconnect();
       cancelAnimationFrame(raf);
     };
-  }, [streamState]);
+  }, [streamState, pinBottom]);
   // 回合进行中 300ms 周期跟随兜底（对齐聊天页 agentRunning 口径）：流式 delta 原地
   // 长高/收口前最后一次增高不依赖 RO 也能跟住——RO 失联（分支重建 DOM 等边角）期间
   // 输出不丢跟随；内部判贴底才滚，用户上滚即自然停跟（不抢滚动条），滚回底部恢复；
+  // 手势窗口内（wheel/touch 进行中）跳写，防放大后的贴底阈值把用户拖回底部；
   // cleanup 补滚一次兜住收口最后一次增高
   const followDuringTurn = !!activeSession && TURN_ACTIVE_STATUSES.has(activeSession.status);
   useEffect(() => {
     if (!followDuringTurn) return;
     const follow = () => {
-      const el = streamRef.current;
-      if (el && stickBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (!stickBottomRef.current) return;
+      if (performance.now() - userGestureAtRef.current < 300) return;
+      pinBottom();
     };
     const timer = window.setInterval(follow, 300);
     return () => {
       window.clearInterval(timer);
       follow();
     };
-  }, [followDuringTurn]);
+  }, [followDuringTurn, pinBottom]);
   // 切会话重置跟随态 + 首跳兜底：新会话历史全量在 DOM（无上翻分页），进入即
   // 底部；rAF 直跳兜「两会话内容等高、RO 无变化不触发」的极端情况
   useEffect(() => {
@@ -347,11 +370,10 @@ export function AgentWorkbenchPage() {
     setAwayCount(0);
     prevLenRef.current = items.length; // 计数基线换会话重置（跨会话差值不计数）
     const raf = requestAnimationFrame(() => {
-      const el = streamRef.current;
-      if (el && stickBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (stickBottomRef.current) pinBottom();
     });
     return () => cancelAnimationFrame(raf);
-  }, [activeSessionId]);
+  }, [activeSessionId, pinBottom]);
   // 离底计数（声明序在重置之后：切会话时基线已重置、差值为零不误计）：仅计
   // items 净增（新块挂载计 1；流式 delta 原地长高不增条目——由 RO 吸底与
   // 运行中红点表达）
@@ -363,10 +385,23 @@ export function AgentWorkbenchPage() {
   const onStreamScroll = useCallback(() => {
     const el = streamRef.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    stickBottomRef.current = near;
-    setAtBottom((v) => (v === near ? v : near)); // 同值不重渲染
-    if (near) setAwayCount(0);
+    // 滚动事件竞态守卫（2026-12-01 用户报修「瞬间大块输出膨胀打穿吸底」）：
+    // 吸底写经 rAF 落地，其派生的 scroll 事件可能在更晚一帧才派发——期间 React
+    // 又 commit 了大块输出（长结论/表格一次渲染数百 px），事件按新 scrollHeight
+    // 计距远离底部，我们自己的程序化写底被误判成用户上滚 → 取消吸底，且 RO 重钉
+    // 的前置检查同样读到 false，跟随自此失效（阈值 40px 时代尤甚）。
+    // 守卫=非用户手势（wheel/touch 判据）+ 400ms 内刚写过底 + 高度较落笔时仍在
+    // 增长 → 判为内容膨胀而非用户滚动，保持吸底交 RO/轮询重钉；真实上滚带手势
+    // 戳（或高度未变）一律即时取消
+    const pin = lastPinRef.current;
+    const gestureFresh = performance.now() - userGestureAtRef.current < 300;
+    const spurious =
+      stickBottomRef.current && !gestureFresh && pin.at > 0 && performance.now() - pin.at < 400 && el.scrollHeight > pin.height + 1;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+    const stick = near || spurious;
+    stickBottomRef.current = stick;
+    setAtBottom((v) => (v === stick ? v : stick)); // 同值不重渲染
+    if (stick) setAwayCount(0);
   }, []);
 
   // ---- 动作 ----
@@ -583,11 +618,10 @@ export function AgentWorkbenchPage() {
             : undefined
       }
       onClick={() => {
-        const el = streamRef.current;
         stickBottomRef.current = true;
         setAtBottom(true);
         setAwayCount(0);
-        if (el) el.scrollTop = el.scrollHeight;
+        pinBottom();
       }}
       style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 12 + (gatePad > 0 ? gatePad + 8 : 0), zIndex: 10 }}
     />
@@ -596,13 +630,14 @@ export function AgentWorkbenchPage() {
     // 相对定位包裹层（聊天页 messageStream-wrap 同构）：浮标/门控弹层以此为定位
     // 祖先，恒浮于输入框正上方；ok 与 degraded/offline 两分支共用（内联于 streamNode）
     <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }} ref={streamRef} onScroll={onStreamScroll}>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }} ref={streamRef} onScroll={onStreamScroll} onWheel={noteUserGesture} onTouchMove={noteUserGesture}>
         {/* 内容层：padding/gap 自滚动容器移入（RO 观察本层高度，运行提示挂载等
-            非 items 驱动的高度变化也能触发吸底）；视觉口径不变（padding 16/gap 14）；
-            门控弹层在位时底部垫高（bottom 保持：吸底下最新输出顶到弹层上方不被遮挡） */}
+            非 items 驱动的高度变化也能触发吸底）；底部 padding 28=2026-12-01 用户
+            口径「输入框与消息间隔弄大一点」（原 16）；门控弹层在位时底部再垫高
+            （bottom 保持：吸底下最新输出顶到弹层上方不被遮挡） */}
         <div
           ref={streamContentRef}
-          style={{ padding: gatePad > 0 ? `16px 16px ${16 + gatePad + 8}px` : 16, display: 'flex', flexDirection: 'column', gap: 14 }}
+          style={{ padding: gatePad > 0 ? `16px 16px ${28 + gatePad + 8}px` : '16px 16px 28px', display: 'flex', flexDirection: 'column', gap: 14 }}
         >
           <AgentStreamView items={items} onRespond={handleRespond} active={turnActive} onShareTurn={embeddedConvId ? shareTurnToConv : undefined} />
         </div>
@@ -625,7 +660,7 @@ export function AgentWorkbenchPage() {
       stickBottomRef.current = true;
       setAtBottom(true);
       setAwayCount(0);
-      streamRef.current?.scrollTo({ top: streamRef.current.scrollHeight });
+      pinBottom();
       void sendText(text, attachments);
     },
     onStop: stopActive,
