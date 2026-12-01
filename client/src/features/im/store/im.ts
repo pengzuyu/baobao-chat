@@ -679,6 +679,10 @@ export const useImStore = create<ImState>((set, get) => ({
       append(optimistic, `我: ${digestOf(optimistic)}`);
       const gate = makeGate();
       sendGates.set(`${cMid}:mixed`, gate);
+      // 纯文本无上传方：闸门只由 runUpload 完成时开启（runUpload 失败则滞留等重试/移除），
+      // smalls 为空时无人开闸 → settle 永不执行，气泡恒「发送中」且不进 outbox
+      // （2026-12-01 交付站真机事故：所有纯文本消息都不发出），立即放行
+      if (plan.smalls.length === 0) gate.resolve(true);
       for (const s of plan.smalls) {
         uploadTasks.set(taskKey(cMid, s.segIdx), {
           file: s.file,
