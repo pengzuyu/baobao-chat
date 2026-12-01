@@ -66,6 +66,9 @@ client/src-tauri/tauri.release.conf.json
 # ---- 本地构建产物/会话目录 ----
 server/bbc-server
 .zcode/
+# 临时探查/调试目录（2026-12-01 清理 d3b295e 误入库的 .zcode-tmp/.tmp_zcode_invest）
+.zcode-tmp/
+.tmp_*/
 
 # ---- 本地开发运行时数据（内存/单机二进制落盘，测试产物）----
 data/
