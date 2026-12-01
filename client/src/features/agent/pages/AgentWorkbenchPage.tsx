@@ -532,7 +532,8 @@ export function AgentWorkbenchPage() {
   const status = activeSession?.status;
   // 停止=中断当前轮（2026-11-11）：有在跑的流/工具才显示（唯一入口=发送旁
   // Composer，2026-11-18 头部重复按钮退役）；paused=内部自动暂停
-  // （OBO 到期/步数超限等），无流可断，只能「结束」；全局杀进程兜底=⌘⇧.
+  // （步数超限 2026-12-01 软化后主循环已无生产者，仅 mock/旧镜像残留），
+  // 无流可断，只能「结束」；全局杀进程兜底=⌘⇧.
   const canStop = status === 'running' || status === 'waiting_permission' || status === 'waiting_clarify' || status === 'subagent_fanout';
   const modeOption = AGENT_MODE_OPTIONS.find((m) => m.value === activeSession?.mode);
   // 当前会话模型：modelSwitched 维护的值优先，否则取会话行的直达引用；都没有=公司默认档

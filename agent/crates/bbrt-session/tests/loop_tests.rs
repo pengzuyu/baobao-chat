@@ -699,7 +699,7 @@ fn memory_heuristic_and_daily_report() {
 #[test]
 fn consecutive_failures_no_circuit_break() {
     // 2026-11-25 熔断退役（用户拍板：不自动杀会话）：模型每轮都要工具、全部
-    // Blocked 也不得提前终止——继续跑满步数上限由 MAX_STEPS 收口 paused；
+    // Blocked 也不得提前终止——继续跑满步数上限由 MAX_STEPS 收口；
     // 防失控=步数上限+用户中断，不再有连续失败熔断路径
     let sink = Arc::new(CollectSink::default());
     let model = Arc::new(AlwaysToolModel);
@@ -718,10 +718,13 @@ fn consecutive_failures_no_circuit_break() {
     let report = runner.run_turn("反复失败", &d, None);
     // 旧熔断在第 4 次失败即终止；现在必须远超熔断阈值、由步数上限收口
     assert!(report.tool_calls >= 10, "tool_calls={} 应跑满步数上限而非熔断提前终止", report.tool_calls);
-    assert!(report.paused);
+    // 2026-12-01 软化：步数收口不再 paused 卡死——收口 idle+提示卡（回「继续」接续）
+    assert!(report.steps_exhausted);
+    assert!(!report.paused);
     assert!(events_of(sink.as_ref())
         .iter()
-        .any(|e| matches!(e, SessionEvent::StateChanged { state, .. } if state == "paused")));
+        .any(|e| matches!(e, SessionEvent::StateChanged { state, reason, .. }
+            if state == "idle" && reason == "steps_exhausted")));
     // 熔断错误不再产生
     assert!(!events_of(sink.as_ref())
         .iter()
@@ -923,7 +926,8 @@ fn summarizer_trait_object_compatible() {
 
 #[test]
 fn max_steps_guard() {
-    // AlwaysTool + 全部成功执行 → 步数达 MAX_STEPS 停
+    // AlwaysTool + 全部成功执行 → 步数达 MAX_STEPS 停（2026-12-01 软化：
+    // 不再 paused 卡死——收口 idle 可续，回复「继续」接续）
     let sink = Arc::new(CollectSink::default());
     let model = Arc::new(AlwaysToolOk);
     let tools = Arc::new(FakeTools {
@@ -940,7 +944,8 @@ fn max_steps_guard() {
     );
     let report = runner.run_turn("无限工具循环", &d, None);
     assert!(report.steps <= MAX_STEPS);
-    assert!(report.paused);
+    assert!(report.steps_exhausted);
+    assert!(!report.paused);
 }
 
 struct AlwaysToolOk;

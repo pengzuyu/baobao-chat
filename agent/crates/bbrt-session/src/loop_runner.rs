@@ -27,10 +27,12 @@ use crate::events::{SessionEvent, SessionSink, StreamChannel};
 use crate::executor::{CheckOutcome, ToolExecutor, ToolInvocation, ToolOutcome};
 use crate::state::{self, SessionState};
 
-/// 循环上限（D11 §3 表：步数>50）。连续工具失败熔断已退役（2026-11-25
+/// 循环上限（D11 §3 表原定 50；2026-12-01 用户拍板放宽至 200——长编码
+/// 任务 50 步不够用）。连续工具失败熔断已退役（2026-11-25
 /// 用户拍板：不自动杀会话——用户拒绝/连续失败都不终止本轮，防失控由
-/// 步数上限 + 用户中断兜底；8021 码位随之彻底无生产者）
-pub const MAX_STEPS: usize = 50;
+/// 步数上限 + 用户中断兜底；8021 码位随之彻底无生产者）。到上限同样
+/// 不再 paused 卡死——收口 idle+提示卡（同日软化拍板，见 run_turn 步数分支）
+pub const MAX_STEPS: usize = 200;
 
 /// 子任务同步等待窗（D16 决策④：探查/专家超窗转后台；2026-11-24 用户拍板
 /// 默认 120s→600s——真实调查任务 120s 普遍超窗转后台，本轮内看不到结果）
@@ -428,6 +430,10 @@ pub struct TurnReport {
     /// 用户中断（2026-11-11「停止」新语义）：收口报 idle（可继续追问），
     /// 与 paused（内部限制/错误自动暂停，不可续）区分
     pub interrupted: bool,
+    /// 步数上限收口（2026-12-01 软化拍板）：不再转 paused 卡死——收口 idle
+    /// 并往流尾发提示卡（回复「继续」接续；历史/工具结果全保留，新回合
+    /// 步数从零计）。paused 自此无主循环生产者（字段保留防 mock/旧镜像）
+    pub steps_exhausted: bool,
 }
 
 impl SessionRunner {
@@ -596,8 +602,10 @@ impl SessionRunner {
 
         loop {
             if report.steps >= MAX_STEPS {
-                // 步数上限=防失控循环的真暂停（唯一保留 paused 的场景，罕见）
-                report.paused = true;
+                // 步数上限=防失控兜底（2026-12-01 软化：不再 paused 卡死——
+                // 收口 idle+流尾提示卡，回复「继续」接续；WAL 落 turn.limit
+                // 行供重开回放还原提示卡）
+                report.steps_exhausted = true;
                 break;
             }
             // 用户中断：不进 paused（paused=内部限制/错误自动暂停且 resume 未实现），
@@ -1101,20 +1109,30 @@ impl SessionRunner {
             }
         }
 
-        // 收尾状态：用户中断 → idle（可继续）；内部限制/错误 → paused
+        // 收尾状态：用户中断 → idle（可继续）；内部限制/错误 → paused；
+        // 步数收口（2026-12-01 软化）→ idle（回「继续」接续）
         self.state = if report.paused && !report.interrupted {
             state::pause(self.state).unwrap_or(SessionState::Paused)
         } else {
             state::complete_round(self.state).unwrap_or(SessionState::Idle)
         };
+        // 步数收口落 WAL（turn.limit 行）：重开回放还原提示卡（用户重进会话
+        // 能看到上轮为何停在半路）；recover() 忽略该行（UI 提示，不进模型上下文）
+        if report.steps_exhausted {
+            deps.wal.append(
+                &self.session_id,
+                "turn.limit",
+                &serde_json::json!({ "steps": report.steps }).to_string(),
+            );
+        }
         // 崩溃恢复契约：turn 边界（recovery 以 turn.end 关闭 in_turn 窗口——
         // 未闭合的残留 pending_user 同样兜底入历史，用户输入不丢）
         deps.wal.append(
             &self.session_id,
             "turn.end",
             &format!(
-                "{{\"steps\":{},\"paused\":{},\"interrupted\":{}}}",
-                report.steps, report.paused, report.interrupted
+                "{{\"steps\":{},\"paused\":{},\"interrupted\":{},\"steps_exhausted\":{}}}",
+                report.steps, report.paused, report.interrupted, report.steps_exhausted
             ),
         );
         emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
@@ -1126,6 +1144,8 @@ impl SessionRunner {
             },
             reason: if report.interrupted {
                 "user-interrupt".into()
+            } else if report.steps_exhausted {
+                "steps_exhausted".into()
             } else if report.paused {
                 "limit_or_interrupt".into()
             } else {

@@ -431,6 +431,11 @@ pub enum HistoryItem {
         message: String,
         fatal: bool,
     },
+    /// 回合步数收口（turn.limit WAL 行投影；2026-12-01 步数上限软化：不再
+    /// paused 卡死——收口 idle+提示卡，重开回放保留提示，用户能看到上轮
+    /// 为何停在半路；文案在前端单源，此处只带回执步数；旧 WAL 行无此类型）
+    #[serde(rename = "turnLimit", rename_all = "camelCase")]
+    TurnLimit { steps: u32 },
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
     Tool {

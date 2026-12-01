@@ -57,7 +57,9 @@ export interface SessionOriginInfo {
  *  ts/turnDoneAt=turn 行 created_at 配对（折叠统计行冻结用时回放，旧行可缺）；
  *  reasoning=思考全文（assistant.thinking 行投影，重开还原过程区）；
  *  error=回合错误（turn.error 行投影，2026-11-23：错误卡重开保留——
- *  模型不可用/流中断/超限等重进会话可见，旧行无此类型） */
+ *  模型不可用/流中断/超限等重进会话可见，旧行无此类型）；
+ *  turnLimit=回合步数收口（turn.limit 行投影，2026-12-01 步数上限软化——
+ *  提示卡重开保留，旧行无此类型） */
 export type HistoryItem =
   | {
       kind: 'user';
@@ -70,6 +72,9 @@ export type HistoryItem =
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
   | { kind: 'error'; code: number; message: string; fatal: boolean }
+  /** 回合步数收口（turn.limit 行投影；2026-12-01 步数上限软化——不再 paused
+   *  卡死，重开回放还原提示卡「回复继续接续」，旧 WAL 行无此类型） */
+  | { kind: 'turnLimit'; steps: number }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**

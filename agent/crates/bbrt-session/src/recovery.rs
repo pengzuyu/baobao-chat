@@ -261,7 +261,8 @@ fn wal_attachments(payload: &serde_json::Value) -> Vec<bbrt_protocol::Attachment
 /// （ok/summary 旧行可缺 → name-only）。审批/澄清卡是即时交互不入历史。
 /// turn.start/end 行的 created_at 配对盖 user 条目 ts/turnDoneAt——折叠统计行
 /// 冻结用时回放还原；assistant.thinking → Reasoning（D33 思考回放批次）；
-/// turn.error → Error（2026-11-23：错误卡重开保留）。
+/// turn.error → Error（2026-11-23：错误卡重开保留）；turn.limit → TurnLimit
+/// （2026-12-01 步数收口软化：提示卡重开保留）。
 pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
     let mut items: Vec<HistoryItem> = Vec::new();
     let mut turn_started_at: Option<i64> = None;
@@ -311,6 +312,13 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     code: payload.get("code").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     message: str_field("message").unwrap_or_default(),
                     fatal: payload.get("fatal").and_then(|x| x.as_bool()).unwrap_or(false),
+                });
+            }
+            // 回合步数收口（2026-12-01 软化）：重开回放提示卡——上轮到步数
+            // 上限停在半路，回复「继续」接续；文案在前端单源，此处只透传步数
+            "turn.limit" => {
+                items.push(HistoryItem::TurnLimit {
+                    steps: payload.get("steps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 });
             }
             "tool.call" => items.push(HistoryItem::Tool {
@@ -735,6 +743,41 @@ mod history_tests {
                 message: "legacy 行".into(),
                 fatal: false,
             }]
+        );
+    }
+
+    /// 2026-12-01 步数收口软化：turn.limit → TurnLimit——重开回放还原提示卡
+    /// （上轮到步数上限停在半路，回复「继续」接续；recover() 不投影该行，
+    /// 提示只给用户看不进模型上下文）；旧行缺 steps 降级 0
+    #[test]
+    fn wal_history_projects_turn_limit() {
+        let events = vec![
+            ev_at(1, 1_000, "turn.start", r#"{"text_len":6}"#),
+            ev(2, "user.text", r#"{"text":"跑个长任务"}"#),
+            ev(3, "turn.limit", r#"{"steps":200}"#),
+            ev_at(
+                4,
+                4_000,
+                "turn.end",
+                r#"{"steps":200,"paused":false,"interrupted":false,"steps_exhausted":true}"#,
+            ),
+        ];
+        assert_eq!(
+            wal_history(&events),
+            vec![
+                HistoryItem::User {
+                    text: "跑个长任务".into(),
+                    ts: Some(1_000),
+                    turn_done_at: Some(4_000),
+                    attachments: vec![],
+                },
+                HistoryItem::TurnLimit { steps: 200 },
+            ]
+        );
+        // 旧行缺 steps → 0 降级不 panic
+        assert_eq!(
+            wal_history(&[ev(1, "turn.limit", r#"{}"#)]),
+            vec![HistoryItem::TurnLimit { steps: 0 }]
         );
     }
 

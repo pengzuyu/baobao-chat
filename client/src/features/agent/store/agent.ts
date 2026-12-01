@@ -382,6 +382,10 @@ function nextKey(prefix: string): string {
   return `${prefix}-${itemSeq}`;
 }
 
+/** 步数收口提示卡文案（单源：直播 stateChanged 与重开回放 turnLimit 共用——
+ *  2026-12-01 步数上限软化：不再 paused 卡死，收口 idle 可回「继续」接续） */
+const STEP_LIMIT_HINT = '本回合步数已尽，回复「继续」接续';
+
 /** 历史条目 → 流条目（回合气泡同构渲染；key 前缀 h- 区分直播条目。
  *  工具行合成 call/result 事件（args=脱敏 JSON 串 parse——D33 §3.4 WAL 补记后
  *  重启回放工具卡保真；旧行无 args → {} 降级）；reasoning 行→思考条目、
@@ -396,6 +400,9 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
       return { kind: 'reasoning', key: `h-r${i}`, text: it.text, streaming: false };
     case 'error':
       return { kind: 'error', key: `h-e${i}`, code: it.code, message: it.message, fatal: it.fatal };
+    case 'turnLimit':
+      // 步数收口提示卡（2026-12-01 软化）：重开回放与直播同文案（STEP_LIMIT_HINT 单源）
+      return { kind: 'system', key: `h-l${i}`, text: STEP_LIMIT_HINT };
     case 'tool':
       return {
         kind: 'tool',
@@ -1014,9 +1021,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 此时回合尚未开始）。覆盖式打最后一个 user（终值=最后收口时刻）
           const terminal = event.state === 'idle' || event.state === 'error' || event.state === 'ended' || event.state === 'paused';
           if (!terminal) return { sessions };
-          const list = s.streams[event.sessionId] ?? [];
+          // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
+          // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
+          let streams = s.streams;
+          if (event.reason === 'steps_exhausted') {
+            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: STEP_LIMIT_HINT };
+            streams = { ...s.streams, [event.sessionId]: [...(s.streams[event.sessionId] ?? []), item] };
+          }
+          const list = streams[event.sessionId] ?? [];
           const last = list.length > 0 ? list[list.length - 1] : undefined;
-          return last && last.kind !== 'user' ? { sessions, streams: stampTurnDone(s.streams, event.sessionId) } : { sessions };
+          return last && last.kind !== 'user' ? { sessions, streams: stampTurnDone(streams, event.sessionId) } : { sessions, streams };
         }
         case 'toolCall': {
           const list = s.streams[event.sessionId] ?? [];
@@ -1318,7 +1332,8 @@ export function composerDisabledFor(status: SessionStatus | undefined): { disabl
     case 'subagent_fanout':
       return { disabled: true, hint: '子任务执行中…' };
     case 'paused':
-      // 暂停入口已移除（2026-11-11）：paused 只剩步数上限等罕见内部触发，不可恢复
+      // 暂停入口已移除（2026-11-11）；步数上限 2026-12-01 软化后主循环已无
+      // paused 生产者——分支保留防 mock 演示/旧会话镜像残留
       return { disabled: true, hint: '会话已自动暂停（内部限制），请新建会话继续' };
     // ended/error 不再禁输入（2026-11-11「会话不死」）：发消息即复活，
     // RT 重放事件镜像续上下文——落 default 可输入分支
