@@ -297,6 +297,16 @@ export function App() {
         unlisten = fn;
       });
     });
+    // 冷启动兜底（2026-12-01 Windows SSO）：深链拉起 App 时壳 setup 期的 emit 早于
+    // 本监听注册（WebView 未加载完即丢），壳侧 PENDING_AUTH_REQ 暂存了一份——
+    // 挂载即主动拉取（壳只回 10 分钟内的请求）；关卡时调 clear 清壳侧暂存
+    void invoke<string | null>('deeplink_auth_req_pending')
+      .then((req) => {
+        if (req) setOidcConfirmReq(req);
+      })
+      .catch(() => {
+        /* 壳旧版本无此命令：仅事件通道，静默 */
+      });
     return () => unlisten?.();
   }, []);
   useEmergencyStopHotkey();
@@ -469,7 +479,15 @@ export function App() {
       <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       {oidcConfirmReq && (
-        <OidcConfirmCard reqId={oidcConfirmReq} onClose={() => setOidcConfirmReq(null)} />
+        <OidcConfirmCard
+          reqId={oidcConfirmReq}
+          onClose={() => {
+            setOidcConfirmReq(null);
+            void invoke('deeplink_auth_req_clear').catch(() => {
+              /* 壳旧版本无此命令：静默 */
+            });
+          }}
+        />
       )}
       <DevPanel />
     </BrowserRouter>

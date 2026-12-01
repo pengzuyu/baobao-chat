@@ -16,7 +16,8 @@ pub mod plugin_commands;
 pub mod schedule;
 pub mod workspace_root;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{Emitter, Manager};
 
@@ -26,6 +27,32 @@ use agent_bridge::AgentHost;
 #[tauri::command]
 async fn sys_open_url(url: String) -> Result<(), String> {
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// OIDC 深链确认请求暂存（2026-12-01 Windows SSO）：冷启动（深链拉起 App）时
+/// setup 期的 oidc://confirm-req emit 早于 WebView 加载完成，前端 listen 尚未注册
+/// 事件被丢——落一份内存暂存，前端挂载后经 deeplink_auth_req_pending 主动拉取兜底。
+/// 带时间戳只回 10 分钟内的请求（对齐服务端确认码 TTL 量级），陈年请求不复活
+static PENDING_AUTH_REQ: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+const AUTH_REQ_REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// 前端挂载后拉取暂存的确认请求（peek 语义——壳只存最近一条，关卡时前端调 clear）
+#[tauri::command]
+fn deeplink_auth_req_pending() -> Option<String> {
+    PENDING_AUTH_REQ
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < AUTH_REQ_REPLAY_TTL)
+        .map(|(req, _)| req.clone())
+}
+
+/// 确认卡关闭（手动关/授权完成自动关）时清暂存，避免下次启动复活已处理请求
+#[tauri::command]
+fn deeplink_auth_req_clear() {
+    if let Ok(mut guard) = PENDING_AUTH_REQ.lock() {
+        *guard = None;
+    }
 }
 
 /// HTTP GET 桩：正式版 REST/预签名下载由 Rust 传输引擎统一代理（02 篇），此处仅演示 IPC 结构
@@ -109,6 +136,19 @@ pub fn run() {
         .unwrap_or("")
         .to_string();
     let mut builder = tauri::Builder::default()
+        // 单实例（2026-12-01 Windows SSO）：Windows 深链协议处理器每次都起新进程
+        // （macOS LaunchServices 路由给已运行实例，Windows/Linux 无此机制），浏览器点
+        // 「打开应用」恒弹第二个 App。第二实例在 Builder::run 之前把 argv 转给主实例
+        // 即退出，窗口不会闪；deep-link feature 保证 URL 先转发给 deep-link 插件
+        // （主实例 on_open_url 收到 deep-link://new-url）再进本回调——回调只管把主窗拉前台。
+        // 必须先于 deep-link 插件注册
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         // 目录/文件选择（D13）
@@ -146,7 +186,9 @@ pub fn run() {
             }
             // 深链路由（D28 批2/Q2b）：bbc://auth?req={id} → WebView 事件
             // oidc://confirm-req（确认卡组件监听）。冷启动（链接拉起 App）经
-            // get_current 补投；运行中经 deep-link://new-url。dev 形态 macOS 需
+            // get_current 补投（⚠该 emit 早于 WebView 加载完成会被前端丢，落
+            // PENDING_AUTH_REQ 由前端挂载后拉取兜底）；运行中经 deep-link://new-url
+            // （第二实例由单实例插件 deep-link feature 转发而来）。dev 形态 macOS 需
             // 运行时 register（发布形态 Info.plist 由构建注入）
             use tauri_plugin_deep_link::DeepLinkExt;
             {
@@ -164,6 +206,11 @@ pub fn run() {
                                 .map(|(_, v)| v.to_string())
                                 .unwrap_or_default();
                             if !req.is_empty() {
+                                // 暂存兜底：emit 可能早于前端 listen 注册（冷启动竞态）被丢，
+                                // 前端挂载后经 deeplink_auth_req_pending 主动拉取
+                                if let Ok(mut guard) = PENDING_AUTH_REQ.lock() {
+                                    *guard = Some((req.clone(), Instant::now()));
+                                }
                                 let _ = emit_handle
                                     .emit("oidc://confirm-req", serde_json::json!({ "req": req }));
                             }
@@ -238,6 +285,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             sys_open_url,
+            deeplink_auth_req_pending,
+            deeplink_auth_req_clear,
             http_get_stub,
             win_minimize,
             open_devtools,
