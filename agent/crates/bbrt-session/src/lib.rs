@@ -6,6 +6,7 @@
 //! - events.rs     会话对外事件（SessionSink；D11 §4 会话子集 + D15 记忆/日报）
 //! - executor.rs   工具执行契约（依赖倒置：session 定义、bbrt-tools 实现）
 //! - expert.rs     专家装配器（D14：manifest 解析+装配过滤+受限子会话）
+//! - env_info.rs   运行环境注入（[Environment] 段：OS/工具链探测，进提示词稳定前缀）
 //! - loop_runner.rs 核心循环（08 §4.1 可执行化：组装→流式→工具轮→审批）
 //! - manager.rs    多会话管理（≤3 活跃、存储生命周期、审批路由）
 //!
@@ -20,6 +21,7 @@ pub mod attachments;
 pub mod bg_hub;
 pub mod brand;
 pub mod compactor;
+pub mod env_info;
 pub mod events;
 pub mod executor;
 pub mod expert;
