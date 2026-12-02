@@ -26,7 +26,7 @@ import { SkeletonList, SkeletonStream } from '../../../shared/ui/Skeleton';
 import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
 import { useConnectionStore } from '../../../shared/store/connection';
-import { useAgentStore, selectActiveSession, composerDisabledFor, type StreamItem } from '../store/agent';
+import { useAgentStore, selectActiveSession, composerDisabledFor, draftKeyForSession, type StreamItem } from '../store/agent';
 import { AGENT_MODE_OPTIONS, RUN_KIND_LABELS, RUN_STATUS_LABELS, SESSION_STATUS_LABELS } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode, RunInfo } from '../bridge/types';
 import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
@@ -667,6 +667,10 @@ export function AgentWorkbenchPage() {
   // 会话输入区共用 props（底部横条 / 空会话居中浮卡同套：会话已存在，发送走
   // sendText；空会话居中=2026-11-23 用户口径「无聊天历史不沉底」，zcode 同款）
   const composerProps = {
+    // 草稿按会话键存 store（2026-12-02）：居中/底部两种形态同键——空会话发出首条后
+    // 从居中切到底部不丢；切会话各存各的，不再把 A 的半句带进 B。无选中会话时
+    // composerProps 不被渲染，'' 仅满足类型
+    draftKey: draftKeyForSession(activeSessionId ?? ''),
     disabled: composerState.disabled,
     disabledHint: composerState.hint,
     canStop,
@@ -778,8 +782,9 @@ export function AgentWorkbenchPage() {
 
         {/* 中：会话视图 / 新建会话页（/agent/new 懒创建——居中输入，无会话头/右坞） */}
         <section style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-          {/* key=workspace：任务⇄项目/换项目即重挂——草稿文本与模式/模型选择不跨上下文
-              带入；同上下文重复点 + URL 不变，草稿保留 */}
+          {/* key=workspace：任务⇄项目/换项目即重挂，重置本页瞬态（发送中/错误提示）。
+              草稿（文字/附件/模式）按 workspace 键存 store——不跨上下文带入，切走回来
+              各自恢复；同上下文重复点 + URL 不变，实例不重挂 */}
           {isCompose && composeWorkspace !== null ? (
             <AgentComposeView key={composeWorkspace} workspace={composeWorkspace} aiProviders={aiProviders} pluginCommands={pluginCommands} />
           ) : activeSession ? (

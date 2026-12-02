@@ -10,6 +10,8 @@
  * - centered（2026-11-23 懒创建）：居中浮卡形态——新建会话页/空会话无聊天历史时
  *   输入框居中（zcode 同款）；缺省=底部横条。onSend 可回 Promise<boolean>，
  *   resolve false=未发出（如建会话失败）→ 还原输入原文
+ * - 草稿受控（2026-12-02）：文字/附件待发区按 draftKey 存 store（非组件局部 state）——
+ *   切会话/切页面回来不丢，不同上下文互不串台；发送=整份摘除，未发出=整份还原
  * D26-O4：textarea→Input.TextArea(autoSize)、壳类 agent-composer* 退役（内联布局）；
  * 自动聚焦/快捷键/IME 防误发/禁言态行为原样保留。
  * 附件（2026-11-26）：📎 选择/拖拽/粘贴 → 待发区 chip（AttachmentStrip）→ 随消息发送；
@@ -31,8 +33,16 @@ import {
 import { AttachmentStrip, type StripItem } from '../../../shared/attachments/components';
 import { useFileDrop, useImagePaste } from '../../../shared/attachments/hooks';
 import type { AttachmentPayload } from '../bridge/types';
+import { useAgentStore } from '../store/agent';
+
+/** 无草稿时的附件待发区（稳定空引用：AttachmentStrip memo 不因新数组重渲） */
+const EMPTY_ATTACHMENTS: StripItem[] = [];
 
 interface ComposerProps {
+  /** 草稿键（2026-12-02）：文字/附件待发区按此键存 store，切会话/切页面回来不丢、
+   *  不同上下文互不串台——新建页=项目路径（draftKeyForNew）、已有会话=sessionId
+   *  （draftKeyForSession）；同一上下文的居中/底部两种形态传同一键 */
+  draftKey: string;
   disabled: boolean;
   disabledHint?: string;
   /** 居中浮卡形态（2026-11-23 新建会话页/空会话）：无聊天历史时输入框居中展示
@@ -59,15 +69,22 @@ interface ComposerProps {
   commands?: PluginCommand[];
 }
 
-export function Composer({ disabled, disabledHint, centered = false, autoFocus = false, canStop, onSend, onStop, modePicker, modelPicker, statusInfo, commands = [] }: ComposerProps) {
+export function Composer({ draftKey, disabled, disabledHint, centered = false, autoFocus = false, canStop, onSend, onStop, modePicker, modelPicker, statusInfo, commands = [] }: ComposerProps) {
   const { token } = theme.useToken();
-  const [text, setText] = useState('');
+  // 文字/附件待发区=受控草稿（store 按上下文键保存）；只订阅本键，其它上下文的草稿
+  // 变化不波及本实例
+  const draft = useAgentStore((s) => s.drafts[draftKey]);
+  const patchDraft = useAgentStore((s) => s.patchDraft);
+  const clearDraft = useAgentStore((s) => s.clearDraft);
+  const text = draft?.text ?? '';
+  const pending = draft?.attachments ?? EMPTY_ATTACHMENTS;
+  const setText = (value: string) => patchDraft(draftKey, { text: value });
+  const setPending = (update: (prev: StripItem[]) => StripItem[]) => patchDraft(draftKey, (prev) => ({ attachments: update(prev.attachments) }));
   const taRef = useRef<HTMLTextAreaElement>(null);
   const { imeEnterDecision, imeCompositionProps } = useImeGuard();
-  const [slashOpen, setSlashOpen] = useState(false);
+  // 恢复出的草稿以 / 开头 → 命令下拉照常打开（回到离开时的状态；之后仍由输入驱动）
+  const [slashOpen, setSlashOpen] = useState(text.startsWith('/'));
   const [slashIdx, setSlashIdx] = useState(0);
-  /** 附件待发区（📎/拖拽/粘贴三入口汇合；去重按路径，上限与壳侧同步 20） */
-  const [pending, setPending] = useState<StripItem[]>([]);
   const addPaths = async (paths: string[]) => {
     const fresh = paths.filter((p) => !pending.some((x) => x.path === p));
     if (fresh.length === 0) return;
@@ -124,23 +141,18 @@ export function Composer({ disabled, disabledHint, centered = false, autoFocus =
       kind,
     }));
     const result = onSend(outgoing, attachments);
-    setText('');
-    setPending([]);
+    // 发送即乐观清空：整份草稿摘除（文字/附件已消费；新建页随行的模式草稿一并作废——
+    // 下次新建回默认档）。未发出再整份还原（用户所输原文与附件，非斜杠渲染后的模板）
+    const snapshot = draft;
+    clearDraft(draftKey);
     setSlashOpen(false);
     taRef.current?.focus();
-    if (result && typeof result.then === 'function') {
-      // 未发出（resolve false / 抛错）→ 还原用户所输原文与附件（非斜杠渲染后的模板）
+    if (result && typeof result.then === 'function' && snapshot) {
       void result.then(
         (sent) => {
-          if (sent === false) {
-            setText(text);
-            setPending(pending);
-          }
+          if (sent === false) patchDraft(draftKey, snapshot);
         },
-        () => {
-          setText(text);
-          setPending(pending);
-        },
+        () => patchDraft(draftKey, snapshot),
       );
     }
   };

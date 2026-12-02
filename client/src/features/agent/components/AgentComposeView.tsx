@@ -9,6 +9,10 @@
  *   常用模型（2026-11-26 选择即记住：初值=常用值，选择同步落盘）；首建生效；会话建立后由
  *   store setMode/switchModel 接管，
  *   控件与会话视图同款（Dropdown+ModelThinkPicker，full-auto 二次确认）
+ * - 草稿保持（2026-12-02 用户报修「已输入/已选模式，切到其它页面或会话就消失了」）：
+ *   文字/附件/模式按 workspace 键存 store（draftKeyForNew，与 Composer 同键）——切走
+ *   回来原样恢复，任务与各项目的草稿互不带入；首条消息发出即整份作废（模式回默认档）。
+ *   模型不入草稿：重挂初值即本地常用值，本就是用户所选
  * - 发送链路：createSession（store 置 activeSessionId+头插列表）→ void sendText
  *   （origin='workbench' 乐观上屏+首条消息派生标题；sendTextTo 恒 origin='im' 勿用）
  *   → navigate /agent/s/:id；失败（bbrt 缺失/8001 超限等）停留本页 Alert 提示
@@ -19,7 +23,7 @@ import { useNavigate } from 'react-router-dom';
 import { Alert, Dropdown, Flex, Modal, Typography, theme, type MenuProps } from 'antd';
 import { FolderOpen, ShieldCheck } from 'lucide-react';
 import { Button } from '../../../shared/ui/Button';
-import { useAgentStore } from '../store/agent';
+import { draftKeyForNew, useAgentStore } from '../store/agent';
 import { AGENT_MODE_OPTIONS, DEFAULT_PERMISSION_MODE } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode } from '../bridge/types';
 import { ModelThinkPicker } from './ModelThinkPicker';
@@ -46,9 +50,14 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
   const workspaces = useAgentStore((s) => s.workspaces);
 
   // 权限模式/模型=本页草稿态：随 createSession 落到新会话（模式默认档=自主）。
+  // 模式存 store 草稿（按 workspace 键，与 Composer 的文字/附件同键）：切走回来保持；
+  // 重挂（任务⇄项目/换项目）初值即该项目自己的草稿，无草稿=默认档
+  const draftKey = draftKeyForNew(workspace);
+  const mode = useAgentStore((s) => s.drafts[draftKey]?.mode) ?? DEFAULT_PERMISSION_MODE;
+  const patchDraft = useAgentStore((s) => s.patchDraft);
+  const setMode = useCallback((next: PermissionMode) => patchDraft(draftKey, { mode: next }), [draftKey, patchDraft]);
   // 模型草稿初值=本地常用模型（2026-11-26 选择即记住：'default'=公司默认档 /
   // 'p:<id>:<model>'=直达引用）；常用值被失效自愈改写时草稿跟随，用户手选后不再覆盖
-  const [mode, setMode] = useState<PermissionMode>(DEFAULT_PERMISSION_MODE);
   const modelPref = useAgentStore((s) => s.modelPref);
   const setModelPref = useAgentStore((s) => s.setModelPref);
   const [modelChoice, setModelChoice] = useState<string>(modelPref);
@@ -78,7 +87,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
       }
       setMode(next);
     },
-    [mode],
+    [mode, setMode],
   );
 
   const modeMenu: MenuProps = {
@@ -167,6 +176,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
       <div style={{ width: '100%', maxWidth: 760 }}>
         {sendError ? <Alert type="error" showIcon message={sendError} style={{ marginBottom: 12 }} /> : null}
         <Composer
+          draftKey={draftKey}
           centered
           autoFocus
           disabled={sending}

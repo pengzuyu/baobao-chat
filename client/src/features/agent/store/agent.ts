@@ -26,6 +26,7 @@ import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
 import type { AttachmentPayload, TurnEndInfo } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
+import type { StripItem } from '../../../shared/attachments/components';
 
 /** 会话流条目（UI 投影模型；stream.delta 增量拼进 agentText/reasoning 尾项） */
 export type StreamItem =
@@ -121,6 +122,42 @@ export type DockTab = {
   title: string;
 };
 
+/**
+ * 输入区草稿（2026-12-02 用户报修「新建会话已输入/已选模式，切到其它页面或会话就
+ * 消失了」）：按上下文键存 store 而非组件局部 state——此前草稿跟着 Composer 实例走，
+ * 新建页一卸载（切会话/切页面）文字/附件/模式全丢；已有会话之间切换时实例却被复用，
+ * A 会话的半句话串到 B 会话。
+ * - 键见 draftKeyForNew / draftKeyForSession；同一上下文内居中/底部两种 Composer 形态共用
+ * - 模型不入草稿：新建页模型走本地常用模型（选择即记住），重挂初值即用户所选
+ * - 空草稿不占条目（发送成功/删到空即摘除）；仅进程内保留，重启不恢复
+ */
+export interface ComposerDraft {
+  text: string;
+  /** 附件待发区（📎/拖拽/粘贴汇合） */
+  attachments: StripItem[];
+  /** 新建页专属：权限模式草稿（已有会话的模式由会话行驱动，不入草稿）。
+   *  缺省=默认档自主；随首条消息建会话生效 */
+  mode?: PermissionMode;
+}
+
+/** 新建页草稿键（workspace='' 任务新建 / 绝对路径=该项目新建） */
+export const draftKeyForNew = (workspace: string): string => `new:${workspace}`;
+/** 已有会话草稿键 */
+export const draftKeyForSession = (sessionId: string): string => `session:${sessionId}`;
+
+const EMPTY_DRAFT: ComposerDraft = { text: '', attachments: [] };
+
+/** 空草稿判定：无文字无附件、模式为缺省或默认档 */
+function isEmptyDraft(d: ComposerDraft): boolean {
+  return d.text === '' && d.attachments.length === 0 && (d.mode === undefined || d.mode === DEFAULT_PERMISSION_MODE);
+}
+
+/** 附件待发区是否没变：同引用，或逐项同引用（filter 总返回新数组——删不存在的
+ *  附件不能被判成变化） */
+function sameAttachments(a: StripItem[], b: StripItem[]): boolean {
+  return a === b || (a.length === b.length && a.every((x, i) => x === b[i]));
+}
+
 interface AgentState {
   /** 桥类型（mock=本地剧本 / tauri=真实宿主） */
   bridgeKind: 'mock' | 'tauri';
@@ -156,6 +193,13 @@ interface AgentState {
   dockActiveBySession: Record<string, string | null>;
   /** 右栏收起态（localStorage 持久化；无 tab 时坞整体不显示） */
   dockCollapsed: boolean;
+
+  /** 上下文键 → 输入区草稿（见 ComposerDraft；键前缀 new:/session: 不相交） */
+  drafts: Record<string, ComposerDraft>;
+  /** 局部更新草稿（浅合并；支持函数式读前值；合并后为空即摘除条目，无变化不通知） */
+  patchDraft: (key: string, patch: Partial<ComposerDraft> | ((prev: ComposerDraft) => Partial<ComposerDraft>)) => void;
+  /** 整份摘除（发送成功=草稿已消费；删除会话连带清理） */
+  clearDraft: (key: string) => void;
 
   /** 思考强度档位（2026-11-11 zcode 同款三档；全局用户选择，随每条消息下发）。
    *  2026-11-26 起本地持久化——选择即记住，重开沿用 */
@@ -623,9 +667,31 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   dockTabs: [],
   dockActiveBySession: {},
   dockCollapsed: readDockCollapsed(),
+  drafts: {},
 
   workspaces: [],
   workspacesLoading: false,
+
+  patchDraft: (key, patch) =>
+    set((s) => {
+      const prev = s.drafts[key];
+      const base = prev ?? EMPTY_DRAFT;
+      const merged: ComposerDraft = { ...base, ...(typeof patch === 'function' ? patch(base) : patch) };
+      // 三个字段都没变 → 不产生新状态（删不存在的附件、清空已是空的文字）
+      if (prev && prev.text === merged.text && sameAttachments(prev.attachments, merged.attachments) && prev.mode === merged.mode) return s;
+      const drafts = { ...s.drafts };
+      if (isEmptyDraft(merged)) delete drafts[key];
+      else drafts[key] = merged;
+      return { drafts };
+    }),
+
+  clearDraft: (key) =>
+    set((s) => {
+      if (!(key in s.drafts)) return s;
+      const drafts = { ...s.drafts };
+      delete drafts[key];
+      return { drafts };
+    }),
 
 
   init: async () => {
@@ -751,9 +817,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   deleteSession: async (sid) => {
     await bridge.deleteSession(sid);
     set((s) => {
-      const prune = <T extends Record<string, unknown>>(rec: T): T => {
+      // key 缺省=sid（各会话索引表）；草稿表键带前缀，由调用方传入
+      const prune = <T extends Record<string, unknown>>(rec: T, key: string = sid): T => {
         const next = { ...rec };
-        delete next[sid];
+        delete next[key];
         return next;
       };
       return {
@@ -765,6 +832,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         historyLoadedBySession: prune(s.historyLoadedBySession),
         dockActiveBySession: prune(s.dockActiveBySession),
         dockTabs: s.dockTabs.filter((t) => t.sessionId !== sid),
+        // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
+        drafts: prune(s.drafts, draftKeyForSession(sid)),
         activeSessionId: s.activeSessionId === sid ? null : s.activeSessionId,
       };
     });
