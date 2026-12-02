@@ -11,6 +11,8 @@
  * - 创建用户弹窗：工号自动建议（姓名全拼+重名两位补零递增，可手改）/姓名/
  *   邮箱=前缀@统一后缀（前缀默认跟工号可改；2026-11-26 部署侧单源运行时取）/
  *   所属组织（默认=触发节点）/角色（默认不授权）——初始口令=工号+!BBC 首登强制改密
+ * - 改名弹窗（2026-12-02）：只改姓名，工号/邮箱按注册同款规则自动重置（工号=新姓名
+ *   全拼重名递增、邮箱=工号@后缀）——修复注册未用中文名的用户；工号即登录账号
  * - 批量导入弹窗（2026-11-18 收编，原独立 ImportPage 退役）：导入前选目标组织（可
  *   无组织）；文件只认姓名，工号/邮箱服务端按规范生成不支持自定义（邮箱=工号@部署后缀）
  * - 用户表角色列（2026-11-18）：服务端 ListUsers 聚合 roles 引用，点击角色 Tag 开
@@ -51,6 +53,7 @@ import {
   renameDept,
   createDept,
   detachDeptMember,
+  renameUser,
   suggestEmpno,
   type AdminRole,
   type DeptMemberRow,
@@ -329,6 +332,85 @@ function CreateDeptModal({
   );
 }
 
+/* ── 改名弹窗（2026-12-02）：只改姓名，工号/邮箱按注册同款规则自动重置——
+   修复注册时未用中文名导致工号/邮箱前缀不规范的用户 ── */
+
+function RenameUserModal({
+  open,
+  user,
+  onClose,
+  onRenamed,
+}: {
+  open: boolean;
+  user: AdminUser | null;
+  onClose: () => void;
+  onRenamed: (u: AdminUser) => void;
+}) {
+  const [name, setName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [err, setErr] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setName(user?.display_name ?? '');
+    setErr('');
+  }, [open, user]);
+
+  const submit = async () => {
+    if (!user) return;
+    setErr('');
+    setSubmitting(true);
+    try {
+      const u = await renameUser(user.id, name.trim());
+      onRenamed(u);
+    } catch (e) {
+      setErr(errText(e, '改名失败，请稍后重试'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      title="改名（自动重置工号/邮箱）"
+      onCancel={onClose}
+      destroyOnClose
+      data-testid="rename-user-modal"
+      footer={[
+        <Button key="cancel" variant="secondary" onClick={onClose}>
+          取消
+        </Button>,
+        <Button
+          key="ok"
+          loading={submitting}
+          disabled={!name.trim() || name.trim() === (user?.display_name ?? '')}
+          onClick={() => void submit()}
+          data-testid="rename-user-submit"
+        >
+          保存
+        </Button>,
+      ]}
+    >
+      <Space direction="vertical" size={4} style={{ width: '100%', marginTop: 8 }}>
+        <Typography.Text>姓名 *</Typography.Text>
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="真实姓名（≤50 字）"
+          onPressEnter={() => name.trim() && void submit()}
+          data-testid="rename-user-name"
+        />
+        <Typography.Text type="secondary">
+          保存后按注册同款规则自动重置：工号=姓名全拼（重名两位补零递增）、邮箱=工号@统一后缀。
+          工号即登录账号——改后需用新工号登录（已登录会话不受影响），旧工号将释放。
+        </Typography.Text>
+        {err ? <Alert type="error" showIcon message={err} /> : null}
+      </Space>
+    </Modal>
+  );
+}
+
 /* ── 角色权限只读抽屉（用户表角色 Tag 点击；全量字典勾选态只读，编辑走角色管理页） ── */
 
 function RolePermDrawer({ role, onClose }: { role: { id: string; name: string } | null; onClose: () => void }) {
@@ -432,6 +514,8 @@ export function OrgDirectoryPage() {
   // 弹窗：批量导入（2026-11-18 收编；默认挂当前选中部门）
   const [importOpen, setImportOpen] = useState(false);
   const [importDept, setImportDept] = useState('');
+  // 弹窗：改名重置登录账号（2026-12-02；全公司表/部门成员表共用）
+  const [renameTarget, setRenameTarget] = useState<AdminUser | null>(null);
   // 角色权限只读抽屉（用户表角色 Tag 点击打开）
   const [permRole, setPermRole] = useState<{ id: string; name: string } | null>(null);
   // 右栏（全公司=用户列表原 UsersPage 能力）
@@ -574,6 +658,15 @@ export function OrgDirectoryPage() {
     setActionOk(`已创建 ${u.display_name}（${u.employee_no}）——初始口令=工号+“!BBC”，首登强制改密`);
     void query.refetch();
     refreshDirectory(); // 树内用户叶子同步
+    if (selected) void reloadMembers(selected);
+  };
+
+  // 改名重置登录账号回调（2026-12-02）：新工号/新邮箱要显式提示——登录账号已变更
+  const onRenamed = (u: AdminUser) => {
+    setRenameTarget(null);
+    setActionOk(`已改名 ${u.display_name}：新工号 ${u.employee_no} / 新邮箱 ${u.email || '—'}——下次登录请用新工号（已记审计）`);
+    void query.refetch();
+    refreshDirectory(); // 树内用户叶子姓名同步
     if (selected) void reloadMembers(selected);
   };
 
@@ -818,26 +911,32 @@ export function OrgDirectoryPage() {
       title: '操作',
       key: 'ops',
       width: 220,
-      render: (_, u) =>
-        u.status === 1 ? (
-          <Button
-            variant="danger"
-            size="small"
-            loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
-            onClick={() => toggle(u.id, u.display_name, u.status)}
-          >
-            禁用
+      render: (_, u) => (
+        <Space size={4}>
+          <Button variant="secondary" size="small" onClick={() => setRenameTarget(u)} data-testid="user-rename-btn">
+            改名
           </Button>
-        ) : (
-          <Button
-            variant="secondary"
-            size="small"
-            loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
-            onClick={() => toggle(u.id, u.display_name, u.status)}
-          >
-            启用
-          </Button>
-        ),
+          {u.status === 1 ? (
+            <Button
+              variant="danger"
+              size="small"
+              loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
+              onClick={() => toggle(u.id, u.display_name, u.status)}
+            >
+              禁用
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              size="small"
+              loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
+              onClick={() => toggle(u.id, u.display_name, u.status)}
+            >
+              启用
+            </Button>
+          )}
+        </Space>
+      ),
     },
   ];
 
@@ -855,9 +954,24 @@ export function OrgDirectoryPage() {
     {
       title: '操作',
       key: 'ops',
-      width: 240,
+      width: 300,
       render: (_, m) => (
         <Space size={4}>
+          <Button
+            variant="secondary"
+            size="small"
+            onClick={() =>
+              setRenameTarget({
+                id: m.user_id,
+                employee_no: m.employee_no || m.user_id,
+                display_name: m.name || m.user_id,
+                status: m.status === 2 ? 2 : 1,
+                scopes: [],
+              })
+            }
+          >
+            改名
+          </Button>
           {m.status === 2 ? (
             <Button
               variant="secondary"
@@ -1043,6 +1157,7 @@ export function OrgDirectoryPage() {
 
       <CreateUserModal open={modalOpen} deptId={modalDept} tree={tree ?? []} onClose={() => setModalOpen(false)} onCreated={onCreated} />
       <CreateDeptModal open={deptModalOpen} parentId={deptModalParent} tree={tree ?? []} onClose={() => setDeptModalOpen(false)} onCreated={onDeptCreated} />
+      <RenameUserModal open={renameTarget !== null} user={renameTarget} onClose={() => setRenameTarget(null)} onRenamed={onRenamed} />
       <ImportUsersModal open={importOpen} tree={tree ?? []} defaultDeptId={importDept} onClose={() => setImportOpen(false)} onImported={onImported} />
       <RolePermDrawer role={permRole} onClose={() => setPermRole(null)} />
     </Flex>

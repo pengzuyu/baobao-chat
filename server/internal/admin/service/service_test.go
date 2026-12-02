@@ -721,3 +721,68 @@ func TestCreateUser(t *testing.T) {
 		t.Fatal("撞号应拒绝")
 	}
 }
+
+// TestRenameUser 改名自动重置登录账号（2026-12-02）：工号=新姓名全拼（重名递增、
+// 本人旧工号不阻塞候选=同名保号）、邮箱=工号@MailDomain；审计 user.rename；
+// 不踢线不吊销（票据走 uid）；旧工号释放、新工号可登录。
+func TestRenameUser(t *testing.T) {
+	svc, orgRepo, _, fx := newFixture(nil)
+	ctx := context.Background()
+
+	// bob（英文注册名 Bob）改中文名 → 工号/邮箱按全拼重生成
+	u, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "鲍博")
+	if err != nil {
+		t.Fatalf("改名失败: %v", err)
+	}
+	if u.DisplayName != "鲍博" || u.EmployeeNo != "baobo" || u.Email != "baobo@corp.io" {
+		t.Fatalf("应重置 baobo/baobo@corp.io: %+v", u)
+	}
+	if _, err := orgRepo.GetUserByLogin(ctx, 1, "bob"); err == nil {
+		t.Fatal("旧工号应已释放")
+	}
+	if got, err := orgRepo.GetUserByLogin(ctx, 1, "baobo"); err != nil || got == nil || got.ID != fx.bobID {
+		t.Fatalf("新工号应可登录命中本人: %v %+v", err, got)
+	}
+	if len(fx.kicked) != 0 || len(fx.revoked) != 0 {
+		t.Fatal("改名不应踢线/吊销会话")
+	}
+
+	// 重名递增：bob 再改名 Alice → alice 被 alice 用户占用 → alice02
+	u2, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u2.EmployeeNo != "alice02" || u2.Email != "alice02@corp.io" {
+		t.Fatalf("重名应递增 alice02: %+v", u2)
+	}
+
+	// 同名保号：本人旧工号不阻塞候选（占用者即本人视为可用）
+	jack, err := orgRepo.CreateUser(ctx, orgapi.User{TenantID: 1, EmployeeNo: "zhangsan", DisplayName: "Jack", Status: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u3, err := svc.RenameUser(ctx, 1, fx.aliceID, jack.ID, "张三")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u3.EmployeeNo != "zhangsan" {
+		t.Fatalf("同名改名应保号 zhangsan: %+v", u3)
+	}
+
+	// 审计 user.rename（时间线最新在前）
+	page, err := svc.ListAudit(ctx, 1, 0, 20)
+	if err != nil || len(page.Items) != 3 || page.Items[0].Action != "user.rename" {
+		t.Fatalf("应 3 条审计且最新为 rename: %v %+v", err, page.Items)
+	}
+
+	// 非法输入：空名 / 生僻字纯符号 / 用户不存在
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "  "); err == nil {
+		t.Fatal("空名应拒绝")
+	}
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "···"); err == nil {
+		t.Fatal("无法生成拼音工号应拒绝")
+	}
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, "no-such-uid", "张三"); err == nil {
+		t.Fatal("用户不存在应拒绝")
+	}
+}

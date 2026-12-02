@@ -334,6 +334,41 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID,
 	return &out, nil
 }
 
+// RenameUser 改名并按注册同款规则重置登录账号：工号=新姓名全拼（重名两位补零
+// 递增，本人旧工号不阻塞候选——同名改名可保号）、邮箱=新工号@MailDomain（与
+// 批量导入同源）。改动即登录账号变更——票据走 uid，已登录会话不受影响，
+// 不踢线不吊销；下次登录用新工号/新邮箱。
+func (s *Service) RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string) (*adminapi.AdminUser, error) {
+	name := strings.TrimSpace(displayName)
+	if name == "" || len([]rune(name)) > 50 {
+		return nil, errx.New(errx.CodeBadRequest, "姓名非法（非空 ≤50 字）")
+	}
+	u, err := s.same.GetUser(ctx, targetUserID)
+	if err != nil || u == nil {
+		return nil, errx.New(errx.CodeNotFound, "用户不存在")
+	}
+	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	email := empno + "@" + s.opts.MailDomain
+	if err := s.users.RenameUser(ctx, tenantID, targetUserID, name, empno, email); err != nil {
+		return nil, errx.From(err)
+	}
+	_ = s.audit(ctx, tenantID, operatorID, "user.rename", "user:"+targetUserID, map[string]any{
+		"user_id":          targetUserID,
+		"old_display_name": u.DisplayName, "new_display_name": name,
+		"old_employee_no": u.EmployeeNo, "new_employee_no": empno,
+		"old_email": u.Email, "new_email": email,
+	})
+	after := *u
+	after.DisplayName = name
+	after.EmployeeNo = empno
+	after.Email = email
+	out := toAdminUser(after)
+	return &out, nil
+}
+
 // ── Agent 策略（只读快照）──
 
 // defaultAgentPolicy v0.1 默认工具策略（09 篇 §5.2 语义的字段名对齐；
@@ -1091,6 +1126,12 @@ func pinyinBase(name string) string {
 // SuggestEmpno 工号建议：基名重名两位补零递增（zhangsan→zhangsan02→zhangsan03，
 // 用户拍板口径；首号无后缀）。查重经 UserReader.GetByLogin（与导入同口径）。
 func (s *Service) SuggestEmpno(ctx context.Context, tenantID int64, name string) (string, error) {
+	return s.suggestEmpnoExcluding(ctx, tenantID, name, "")
+}
+
+// suggestEmpnoExcluding 工号建议内部版：selfUID 非空时占用者即本人视为可用
+// （改名重生成场景——本人旧工号不阻塞候选，同名改名可保号）。
+func (s *Service) suggestEmpnoExcluding(ctx context.Context, tenantID int64, name, selfUID string) (string, error) {
 	base := pinyinBase(strings.TrimSpace(name))
 	if base == "" {
 		return "", errx.New(errx.CodeBadRequest, "姓名无法生成拼音工号（生僻字/纯符号），请手填")
@@ -1104,7 +1145,8 @@ func (s *Service) SuggestEmpno(ctx context.Context, tenantID int64, name string)
 		if i > 0 {
 			cand = fmt.Sprintf("%s%02d", base, i+1)
 		}
-		if u, err := s.same.GetUserByLogin(ctx, tenantID, cand); err != nil || u == nil {
+		if u, err := s.same.GetUserByLogin(ctx, tenantID, cand); err != nil || u == nil ||
+			(selfUID != "" && u.ID == selfUID) {
 			return cand, nil
 		}
 	}

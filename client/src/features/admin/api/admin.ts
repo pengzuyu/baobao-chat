@@ -85,6 +85,16 @@ export async function postUserStatus(userId: string, action: 'disable' | 'enable
   return http.post<AdminUser>(`/admin/users/${encodeURIComponent(userId)}/${action}`);
 }
 
+/** 改名并按注册同款规则重置登录账号（PATCH {display_name}；服务端重生成工号/邮箱，响应含新登录账号） */
+export async function renameUser(userId: string, displayName: string): Promise<AdminUser> {
+  if (USE_MOCK) {
+    await delay(300);
+    const pinyin = displayName.trim().toLowerCase() || 'user';
+    return { id: userId, employee_no: pinyin, display_name: displayName.trim(), email: `${pinyin}@bbc.io`, status: 1, scopes: [] };
+  }
+  return http.patch<AdminUser>(`/admin/users/${encodeURIComponent(userId)}`, { display_name: displayName });
+}
+
 /** Agent 工具策略只读快照 */
 export async function fetchAgentPolicy(): Promise<AgentPolicySnapshot> {
   if (USE_MOCK) {

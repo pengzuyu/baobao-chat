@@ -88,6 +88,9 @@ type UserAdminReader interface {
 	SetUserStatus(ctx context.Context, id string, status int) error
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
 	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
+	// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
+	// 规则生成后传入）；不存在返回 ErrUserNotFound
+	RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error
 }
 
 // ── 组织树（D10 PAD-04 / D12 §3；物化路径 /1/7/23/ 前缀匹配"本部门及以下"） ──

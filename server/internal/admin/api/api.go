@@ -314,6 +314,9 @@ type AdminService interface {
 	ListUsers(ctx context.Context, tenantID int64, keyword string, status int, cursor string, limit int) (*UserPage, error)
 	// SetUserStatus 启用/禁用（禁用=踢线+吊销 refresh+审计；enable 幂等恢复）
 	SetUserStatus(ctx context.Context, tenantID int64, operatorID, targetUserID string, status int) (*AdminUser, error)
+	// RenameUser 改名并按注册同款规则重置登录账号（工号=新姓名全拼重名递增、
+	// 邮箱=新工号@MailDomain；审计 user.rename；返回含新登录账号）
+	RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string) (*AdminUser, error)
 	// AgentPolicy agent 工具策略只读快照
 	AgentPolicy(ctx context.Context, tenantID int64) (*AgentPolicySnapshot, error)
 	// UpdateAgentToolPolicy 行级 upsert（D7：快照 source 切 table；热更事件随 Agent 域阶段二）

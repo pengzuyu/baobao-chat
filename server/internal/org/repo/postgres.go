@@ -165,6 +165,21 @@ func (p *Postgres) SetUserSignature(ctx context.Context, id string, signature st
 	return nil
 }
 
+// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
+// 规则生成；updated_at 一并刷新）
+func (p *Postgres) RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error {
+	tag, err := p.pool.Exec(ctx,
+		`UPDATE users SET display_name=$3, employee_no=$4, email=$5, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, id, displayName, employeeNo, email)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return orgapi.ErrUserNotFound
+	}
+	return nil
+}
+
 // ── 组织树 PG 实现（0001 dept 表；物化路径随建随算） ──
 
 const lockKeyDept int64 = 9125

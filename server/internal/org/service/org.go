@@ -71,6 +71,12 @@ func (s *Service) SetPassword(ctx context.Context, tenantID int64, userID string
 	return s.repo.SetPassword(ctx, tenantID, userID, passwordHash)
 }
 
+// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
+// 规则生成后透传仓储）
+func (s *Service) RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error {
+	return s.repo.RenameUser(ctx, tenantID, id, displayName, employeeNo, email)
+}
+
 // ── 部门归属读（kb 三层知识检索消费；orgapi.DeptScopeReader 实现）──
 
 // UserDeptIDsOf 用户直接所属部门集 + 主部门 ID（primary=0 表示未挂任何部门）

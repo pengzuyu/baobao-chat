@@ -3137,7 +3137,9 @@ func handleAdminUsers(svc adminapi.AdminService) http.HandlerFunc {
 // adminActor 管理写请求的操作人（uid=UUIDv7 串）
 func adminActor(r *http.Request) (string, error) { return uidFrom(r) }
 
-// handleAdminUserPatch 用户资料/状态（API-ADM-06 PATCH 务实版：v0.1 仅 status 字段）
+// handleAdminUserPatch 用户资料/状态（API-ADM-06）：status（启用/禁用）与
+// display_name（改名并按注册同款规则自动重置工号/邮箱，2026-12-02）至少一项；
+// 同传时先改名后改状态。响应返回变更后的用户（含新登录账号，供端侧提示）。
 func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		operatorID, err := adminActor(r)
@@ -3151,20 +3153,33 @@ func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
 			return
 		}
 		var req struct {
-			Status int `json:"status"`
+			Status      int     `json:"status"`
+			DisplayName *string `json:"display_name"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			httpx.Fail(w, r, err)
 			return
 		}
-		if req.Status == 0 {
-			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "status 必填（1 启用 / 2 禁用）"))
+		if req.Status == 0 && req.DisplayName == nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "status 或 display_name 至少一项"))
 			return
 		}
-		resp, err := svc.SetUserStatus(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, req.Status)
-		if err != nil {
-			httpx.Fail(w, r, err)
-			return
+		var resp *adminapi.AdminUser
+		if req.DisplayName != nil {
+			renamed, err := svc.RenameUser(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, *req.DisplayName)
+			if err != nil {
+				httpx.Fail(w, r, err)
+				return
+			}
+			resp = renamed
+		}
+		if req.Status != 0 {
+			st, err := svc.SetUserStatus(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, req.Status)
+			if err != nil {
+				httpx.Fail(w, r, err)
+				return
+			}
+			resp = st
 		}
 		httpx.OK(w, r, resp)
 	}

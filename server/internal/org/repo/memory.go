@@ -34,6 +34,9 @@ type Repo interface {
 	SetUserStatus(ctx context.Context, id string, status int) error
 	// SetUserSignature 个人签名自助更新（长度校验在 service；行不存在返回 ErrUserNotFound）
 	SetUserSignature(ctx context.Context, id string, signature string) error
+	// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
+	// 规则生成）；行不存在返回 ErrUserNotFound
+	RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
 	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
 
@@ -196,6 +199,31 @@ func (m *Memory) SetUserSignature(_ context.Context, id string, signature string
 		return orgapi.ErrUserNotFound
 	}
 	u.Signature = signature
+	return nil
+}
+
+// RenameUser 改名并重置登录账号（工号/邮箱联动；byLogin 索引同步迁移）
+func (m *Memory) RenameUser(_ context.Context, tenantID int64, id, displayName, employeeNo, email string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.byID[id]
+	if !ok {
+		return orgapi.ErrUserNotFound
+	}
+	// 旧登录名（工号/邮箱/手机号）先摘除再按新值回填（与 CreateUser 同一索引口径）
+	for _, name := range []string{u.EmployeeNo, u.Email, u.Phone} {
+		if name != "" {
+			delete(m.byLogin, loginKey(u.TenantID, name))
+		}
+	}
+	u.DisplayName = displayName
+	u.EmployeeNo = employeeNo
+	u.Email = email
+	for _, name := range []string{u.EmployeeNo, u.Email, u.Phone} {
+		if name != "" {
+			m.byLogin[loginKey(u.TenantID, name)] = id
+		}
+	}
 	return nil
 }
 
