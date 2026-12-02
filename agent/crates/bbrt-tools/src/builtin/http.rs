@@ -73,6 +73,7 @@ pub(crate) fn fetch(env: &ExecEnv, args: &Value) -> Result<ExecOutput, ToolBlock
         ],
         cwd: Some(env.workspace.clone()),
         env: Vec::new(),
+        raw_arg: None,
     };
     let opts = super::cmd::base_run_opts(env);
     run_with_launcher(env, spec, opts)

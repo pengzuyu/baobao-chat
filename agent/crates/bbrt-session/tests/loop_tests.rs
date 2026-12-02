@@ -1838,6 +1838,7 @@ impl ToolExecutor for BgShellTools {
             args: vec!["-c".into(), "echo bg-hello-world".into()],
             cwd: None,
             env: vec![],
+            raw_arg: None,
         };
         bbrt_sec::sandbox::DetachedCommand::spawn(&spec, &bbrt_sec::sandbox::RunOpts::default())
     }

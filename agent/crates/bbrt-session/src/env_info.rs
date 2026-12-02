@@ -25,6 +25,15 @@ const PROBE_TOOLS: &[&str] = &[
     "ffmpeg", "apt", "dnf", "pacman",
 ];
 
+/// windows 实际解释 shell 的声明（[Environment] Host 行；稳定前缀的一部分，
+/// 仅 windows 生效——其余平台前缀逐字节不变）。解释器名之外只声明 harness
+/// 自身的行为约定（2026-12-02 拍板，对齐 ZCode 系统提示词的口径）：run_command
+/// 每次调用是新进程，`cd` 不带到下一次——分两步「先 cd 再 git」会落在默认 cwd
+/// 跑。shell 语言知识不进提示词，由模型自己掌握（cmd 的 cd 要 /d 才切盘符、`;`
+/// 不分隔命令、git pathspec 的反斜杠是转义——同日 Windows 真机三者的坑都踩过）
+const WINDOWS_SHELL_LABEL: &str = "cmd.exe (`cmd /C`; every call is a fresh process, so cd \
+     does not carry over to the next call)";
+
 /// 探测结果缓存（进程级一次；system_prompt_base 每次会话装配/子 agent 都调用）
 static ENV_NOTE: OnceLock<String> = OnceLock::new();
 
@@ -47,7 +56,7 @@ fn build_env_note() -> String {
     // 与 run_command 实际解释器对齐（bbrt-tools cmd.rs shell_spec：unix=/bin/sh -c，
     // windows=cmd /C）——引号/管道/重定向语法由它决定，不是用户登录 shell
     let shell_label = if cfg!(windows) {
-        "cmd.exe (`cmd /C`)"
+        WINDOWS_SHELL_LABEL
     } else {
         "POSIX sh (`sh -c`)"
     };
@@ -99,6 +108,26 @@ fn is_executable_file(f: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// windows 声明只含 harness 约定（2026-12-02 拍板，对齐 ZCode 系统提示词的
+    /// 口径）：声明「每次调用是新进程、cd 不带到下一次」；shell 语言知识
+    /// （cd /d、`;` 分隔符、路径分隔符）不进提示词——反向断言锁住这条取舍
+    #[test]
+    fn windows_shell_label_states_harness_contract_only() {
+        let label = WINDOWS_SHELL_LABEL;
+        assert!(label.starts_with("cmd.exe (`cmd /C`"), "{label}");
+        for needle in ["fresh process", "cd does not carry over"] {
+            assert!(label.contains(needle), "缺 {needle}: {label}");
+        }
+        for banned in ["/d", "never ;", "forward slash", "pass cwd"] {
+            assert!(
+                !label.contains(banned),
+                "不应含 shell 语言知识 {banned}: {label}"
+            );
+        }
+        // 拼接契约：Host 行仍以 "unreachable here." 收口（见下一用例）
+        assert!(!label.contains("\n\n["));
+    }
 
     /// 追加段格式：段头 + 当前 OS 的可读名 + 工具行（不断言具体工具——CI/真机环境各异）
     #[test]

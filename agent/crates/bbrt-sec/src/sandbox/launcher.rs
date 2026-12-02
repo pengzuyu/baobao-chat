@@ -237,8 +237,9 @@ impl SandboxLauncher {
         };
 
         let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .stdout(Stdio::from(out_f))
+        cmd.args(&argv[1..]);
+        apply_raw_arg(&mut cmd, spec);
+        cmd.stdout(Stdio::from(out_f))
             .stderr(Stdio::from(err_f))
             // stdin 隔离（2026-12-01 Windows 真机事故）：不设则继承本进程 stdin——
             // 提示型子进程（REPL/凭据插件/pip 确认）读 stdin 即永挂。agent 执行的
@@ -366,6 +367,7 @@ impl SandboxLauncher {
             resource_killed,
             pgid,
             temp_dir: temp_dir.clone(),
+            cwd: spec.cwd.clone(),
         }
     }
 }
@@ -373,6 +375,20 @@ impl SandboxLauncher {
 /// 超时收敛到 [1,600]s
 fn clamp_timeout(secs: u64) -> u64 {
     secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)
+}
+
+/// RunSpec.raw_arg 追加（run 与 DetachedCommand::spawn 共用）。windows：经
+/// CommandExt::raw_arg 原样附加到命令行末尾，不做 CRT 引号转义（cmd.exe 不按
+/// CRT 规则解析——2026-12-02 Windows 真机事故，见 bbrt-tools cmd.rs shell_spec；
+/// Rust 文档明示该 API 即为 `cmd.exe /c` 这类程序设计）。其余平台无此形态
+/// （raw_arg 恒 None）。
+#[allow(unused_variables)]
+fn apply_raw_arg(cmd: &mut Command, spec: &RunSpec) {
+    #[cfg(windows)]
+    if let Some(raw) = &spec.raw_arg {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(raw);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +409,8 @@ pub struct DetachedCommand {
     temp_dir: PathBuf,
     stdout_file: PathBuf,
     stderr_file: PathBuf,
+    /// 进程实际工作目录（spawn 时自 RunSpec.cwd 记下，finish 回填 ExitResult）
+    cwd: Option<PathBuf>,
 }
 
 impl DetachedCommand {
@@ -412,8 +430,9 @@ impl DetachedCommand {
             fs::File::create(&stderr_file).map_err(|e| format!("stderr 文件创建失败: {e}"))?;
 
         let mut cmd = Command::new(&spec.program);
-        cmd.args(&spec.args)
-            .stdout(Stdio::from(out_f))
+        cmd.args(&spec.args);
+        apply_raw_arg(&mut cmd, spec);
+        cmd.stdout(Stdio::from(out_f))
             .stderr(Stdio::from(err_f))
             // stdin 隔离（同 run()：提示型子进程读继承管道即永挂，python -c pass 实证）
             .stdin(Stdio::null())
@@ -442,6 +461,7 @@ impl DetachedCommand {
             temp_dir,
             stdout_file,
             stderr_file,
+            cwd: spec.cwd.clone(),
         })
     }
 
@@ -480,6 +500,7 @@ impl DetachedCommand {
             resource_killed: signal.is_some() && exit_code.is_none(),
             pgid: self.pgid,
             temp_dir: self.temp_dir.clone(),
+            cwd: self.cwd.clone(),
         }
     }
 }
@@ -616,6 +637,10 @@ pub struct RunSpec {
     pub cwd: Option<PathBuf>,
     /// 附加环境变量（PATH/HOME/LANG 等白名单变量由调用方裁剪后传入）
     pub env: Vec<(String, String)>,
+    /// 原样尾段（windows `cmd /S /C` 专用）：追加在 args 之后，不经 std 对普通参数
+    /// 的 CRT 引号转义（含空格即包引号、内部 `"` 前插 `\`）——cmd.exe 不按 CRT
+    /// 规则解析。不得含 \r\n（调用方负责；工具层已拒绝多行命令文本）
+    pub raw_arg: Option<String>,
 }
 
 /// 执行选项
@@ -673,6 +698,9 @@ pub struct ExitResult {
     pub pgid: i32,
     /// 本次执行临时目录（keep_temp 时保留可查）
     pub temp_dir: PathBuf,
+    /// 进程实际工作目录（RunSpec.cwd；None=继承本进程 cwd 或 spawn 前置失败）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 impl ExitResult {
@@ -691,7 +719,30 @@ impl ExitResult {
             resource_killed: false,
             pgid: 0,
             temp_dir: temp_dir.to_path_buf(),
+            cwd: None,
         }
+    }
+
+    /// 静默成功的显式回执：exit 0 且 stdout/stderr 皆空 →
+    /// `[exit_code=0] (no output) cwd=…`（未指定 cwd=继承本进程，不带附注）；
+    /// 其余情形 None（有输出或非零退出——回执由调用方按既有口径组装）。
+    /// 空串回给模型=「静默无输出」：分不清执行了没输出、没执行、结果丢失
+    /// （2026-12-02 Windows 真机：`git diff -- <文件>` 无匹配、`cd` 未生效后的
+    /// 空跑，都被读成「调用返回完全空白」）。附实际 cwd——空输出最常见的误判
+    /// 来源是命令跑在了非预期目录
+    pub fn silent_receipt(&self) -> Option<String> {
+        if self.exit_code != Some(0)
+            || !self.stdout.trim().is_empty()
+            || !self.stderr.trim().is_empty()
+        {
+            return None;
+        }
+        let cwd = self
+            .cwd
+            .as_deref()
+            .map(|p| format!(" cwd={}", p.display()))
+            .unwrap_or_default();
+        Some(format!("[exit_code=0] (no output){cwd}"))
     }
 }
 
@@ -713,6 +764,7 @@ mod tests {
             args: vec!["-c".into(), "echo bg-out; echo bg-err 1>&2".into()],
             cwd: None,
             env: vec![],
+            raw_arg: None,
         };
         let opts = RunOpts {
             temp_dir: Some(dir.path().clone()),
@@ -741,6 +793,7 @@ mod tests {
             args: vec!["60".into()],
             cwd: None,
             env: vec![],
+            raw_arg: None,
         };
         let opts = RunOpts {
             temp_dir: Some(dir.path().clone()),
@@ -787,6 +840,115 @@ mod tests {
         assert_eq!(clamp_timeout(0), 1);
         assert_eq!(clamp_timeout(300), 300);
         assert_eq!(clamp_timeout(60_000), 600);
+    }
+
+    /// 样例结果（cwd 可变；其余字段取静默成功的最小形态）
+    fn sample_exit(cwd: Option<&Path>) -> ExitResult {
+        ExitResult {
+            exit_code: Some(0),
+            signal: None,
+            ok: true,
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            total_output_bytes: 0,
+            timeout_killed: false,
+            resource_killed: false,
+            pgid: 1,
+            temp_dir: PathBuf::new(),
+            cwd: cwd.map(Path::to_path_buf),
+        }
+    }
+
+    /// 静默回执三形态：exit 0 无输出（带 cwd）/ 未指定 cwd（不臆造附注）/
+    /// 有输出或非零退出（None——回执由调用方按既有口径组装）
+    #[test]
+    fn silent_receipt_shapes() {
+        let sub = Path::new("/w/sub");
+        let r = sample_exit(Some(sub));
+        assert_eq!(
+            r.silent_receipt().as_deref(),
+            Some("[exit_code=0] (no output) cwd=/w/sub")
+        );
+        // 仅空白的输出也算静默
+        let r = ExitResult {
+            stdout: " \n".into(),
+            ..sample_exit(None)
+        };
+        assert!(r.silent_receipt().is_some());
+        // 非零退出 / 有输出 → None
+        let r = ExitResult {
+            exit_code: Some(1),
+            ok: false,
+            ..sample_exit(Some(sub))
+        };
+        assert!(r.silent_receipt().is_none());
+        let r = ExitResult {
+            stderr: "x".into(),
+            ..sample_exit(Some(sub))
+        };
+        assert!(r.silent_receipt().is_none());
+    }
+
+    /// ExitResult.cwd 回填 + 静默回执：同步 run 与 DetachedCommand 两条真实进程
+    /// 路径一致（未指定 cwd=None；spawn 前置失败=None）
+    #[test]
+    #[cfg(unix)]
+    fn exit_result_carries_cwd_and_silent_receipt() {
+        let dir = TempDir::new("cwd");
+        let spec = RunSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ":".into()],
+            cwd: Some(dir.path().clone()),
+            ..RunSpec::default()
+        };
+        let expected = format!("[exit_code=0] (no output) cwd={}", dir.path().display());
+
+        let r = SandboxLauncher::new().run(&spec, &RunOpts::default());
+        assert_eq!(r.cwd.as_deref(), Some(dir.path().as_path()));
+        assert_eq!(r.silent_receipt().as_deref(), Some(expected.as_str()));
+
+        let mut det = DetachedCommand::spawn(&spec, &RunOpts::default()).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while det.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "后台命令未在 5s 内退出");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let r = det.finish();
+        assert_eq!(r.cwd.as_deref(), Some(dir.path().as_path()));
+        assert_eq!(r.silent_receipt().as_deref(), Some(expected.as_str()));
+
+        // 未指定 cwd（继承本进程）→ None
+        let no_cwd = RunSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ":".into()],
+            ..RunSpec::default()
+        };
+        let r = SandboxLauncher::new().run(&no_cwd, &RunOpts::default());
+        assert_eq!(r.exit_code, Some(0));
+        assert!(r.cwd.is_none());
+        // 程序不存在（spawn 前置失败）→ None
+        let missing = RunSpec {
+            program: "/nonexistent/definitely-not-exist-xyz".into(),
+            ..RunSpec::default()
+        };
+        let r = SandboxLauncher::new().run(&missing, &RunOpts::default());
+        assert!(r.exit_code.is_none() && !r.stderr.is_empty());
+        assert!(r.cwd.is_none());
+    }
+
+    /// ExitResult 序列化兼容：cwd=None 不产出键（既有 JSON 形态不变）；
+    /// 旧形态（无 cwd 字段）可反序列化
+    #[test]
+    fn exit_result_serde_backward_compatible() {
+        let none = serde_json::to_value(sample_exit(None)).unwrap();
+        assert!(none.get("cwd").is_none(), "{none}");
+        let some = serde_json::to_value(sample_exit(Some(Path::new("/w")))).unwrap();
+        assert_eq!(some["cwd"], "/w");
+        let legacy = serde_json::to_value(sample_exit(None)).unwrap();
+        let back: ExitResult = serde_json::from_value(legacy).unwrap();
+        assert!(back.cwd.is_none());
     }
 
     #[test]

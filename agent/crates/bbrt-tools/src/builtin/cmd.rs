@@ -5,7 +5,8 @@
 //! 2. cwd 校验 ∈ 工作区（Write 意图，8020）；
 //! 3. **L2 词法写意图预检**：重定向目标（`>`/`>>`/`2>`）与写类命令的操作数路径
 //!    逐一经 PathPolicy.validate(Write) 校验，越界 → violation + blocked（8020/8024）；
-//! 4. program 解析为绝对路径；
+//! 4. program 解析为绝对路径；命令字符串按平台 shell 解释（unix=/bin/sh -c，
+//!    windows=cmd /S /C + 原样尾段，引号规则见 [`shell_spec`]）；
 //! 5. SandboxLauncher 真实执行：violation sink、超时/资源超限映射 8023/8022、
 //!    输出截断标注（launcher 内建 1MB 头尾各 50%）。
 //!
@@ -84,7 +85,8 @@ pub(crate) fn prepare_run_spec(
     precheck_write_targets(env, cmd_text, &cwd)?;
 
     // 执行形态：cmd 数组 → 直接 exec（program+args）；
-    // 命令字符串 → /bin/sh -c（重定向/管道等 shell 语义由 sh 解释，预检已扫过写目标）
+    // 命令字符串 → shell 解释形态（重定向/管道等 shell 语义由对应 shell 解释，
+    // 预检已扫过写目标；windows 的引号规则见 shell_spec）
     Ok(match cmd_array(args) {
         Some(parts) if !parts.is_empty() => {
             let (program, rest) = parts.split_first().expect("非空已确认");
@@ -93,32 +95,64 @@ pub(crate) fn prepare_run_spec(
                 args: rest.to_vec(),
                 cwd: Some(cwd),
                 env: Vec::new(),
+                raw_arg: None,
             }
         }
-        _ => shell_spec(cmd_text, cwd),
+        _ => shell_spec(cmd_text, cwd)?,
     })
 }
 
 /// 命令字符串 → shell 解释形态（重定向/管道等 shell 语义由对应 shell 解释，
-/// 预检已扫过写目标）：unix=/bin/sh -c；windows=cmd /C
-fn shell_spec(cmd_text: &str, cwd: PathBuf) -> RunSpec {
-    #[cfg(unix)]
-    {
-        RunSpec {
-            program: resolve_program("sh"),
-            args: vec!["-c".to_string(), cmd_text.to_string()],
-            cwd: Some(cwd),
-            env: Vec::new(),
+/// 预检已扫过写目标）：unix=/bin/sh -c；windows 见 [`windows_shell_spec`]
+fn shell_spec(cmd_text: &str, cwd: PathBuf) -> Result<RunSpec, ToolBlock> {
+    if cfg!(windows) {
+        if let Some(reason) = multiline_rejection(cmd_text) {
+            return Err(deny(CODE_TOOL_ARGS, reason));
         }
+        return Ok(windows_shell_spec(cmd_text, cwd, resolve_program("cmd")));
     }
-    #[cfg(windows)]
-    {
-        RunSpec {
-            program: resolve_program("cmd"),
-            args: vec!["/C".to_string(), cmd_text.to_string()],
-            cwd: Some(cwd),
-            env: Vec::new(),
-        }
+    Ok(RunSpec {
+        program: resolve_program("sh"),
+        args: vec!["-c".to_string(), cmd_text.to_string()],
+        cwd: Some(cwd),
+        env: Vec::new(),
+        raw_arg: None,
+    })
+}
+
+/// windows 命令文本含换行 → 拒绝理由。cmd /C 把 \r\n 当命令行的截断/歧义边界，
+/// 多行文本怎么解释不可预测（此前 std 对含换行的普通参数直接报「参数错误」，
+/// 模型看不出所以然）——明确告知改用 && 连接。纯函数，跨平台可测
+fn multiline_rejection(cmd_text: &str) -> Option<&'static str> {
+    if cmd_text.contains(['\r', '\n']) {
+        Some("命令文本含换行：cmd /C 不支持多行命令，多条命令请用 && 连接（单条命令不要换行）")
+    } else {
+        None
+    }
+}
+
+/// windows：`cmd /S /C "<命令文本原样>"`（2026-12-02 Windows 真机事故收口）。
+///
+/// 此前经 `args` 传 `/C` + 命令文本：std 对普通参数做 CRT 转义——含空格即包一层
+/// 引号、内部每个 `"` 前插 `\`；cmd.exe 不认 `\"`，再按自己的 /C 规则剥引号，
+/// 带引号的命令必然变形（真机：`git -C "D:\…" diff` → `'\"git\"' 不是内部或外部
+/// 命令`；`… > 文件 2>&1` → 「文件名、目录名或卷标语法不正确」）。两处对症：
+/// - 原样尾段（[`RunSpec::raw_arg`]）：逐字节追加，不经 CRT 转义——Rust 文档明示
+///   raw_arg 即为 `cmd.exe /c` 这类不按 CRT 规则解析的程序设计；
+/// - 外层一对引号 + `/S`：/S 强制 cmd 走「去首引号 + 去最后一个引号」规则，恰好
+///   只剥掉外层这一对。不加 /S 时 cmd 先判「恰好两个引号且其间无特殊字符且是
+///   可执行名」才保留引号，否则才走旧规则——命令含引号/`&`/`>` 时落在哪条规则
+///   随文本而变。
+///
+/// 两步合起来：cmd 拿到的命令行与命令文本逐字节相等，含首尾自带引号的文本同样
+/// 成立（见 tests：windows_cmd_s_c_roundtrip_is_identity）。
+fn windows_shell_spec(cmd_text: &str, cwd: PathBuf, program: String) -> RunSpec {
+    RunSpec {
+        program,
+        args: vec!["/S".to_string(), "/C".to_string()],
+        cwd: Some(cwd),
+        env: Vec::new(),
+        raw_arg: Some(format!("\"{cmd_text}\"")),
     }
 }
 
@@ -199,6 +233,12 @@ pub(crate) fn exit_summary(r: &ExitResult) -> String {
             "[输出超 1MB 截断，total={} bytes]",
             r.total_output_bytes
         ));
+    }
+    // exit 0 且无任何输出 → 显式回执（空串回给模型=「静默无输出」，分不清执行了
+    // 没输出、没执行、结果丢失；2026-12-02 Windows 真机事故）。拼装单源在
+    // ExitResult::silent_receipt——loop_runner 后台收割线程同款消费
+    if let Some(receipt) = r.silent_receipt() {
+        parts.push(receipt);
     }
     parts.join("\n")
 }
@@ -554,5 +594,127 @@ mod tests {
         // D32 起 launcher 无探测/等级概念；这里只验证类型可构造（编译期契约）
         let _l: SandboxLauncher = SandboxLauncher::new();
         let _ = fs::canonicalize("/tmp");
+    }
+
+    // ---- windows shell 形态（2026-12-02 Windows 真机引号事故收口）----
+    // 本组测试不依赖 windows：被测的是「拼出什么命令行」这一纯数据形态。
+
+    /// cmd /S /C 的剥引号规则（cmd /? 原文：/S → 若 /C 后首字符是引号，去掉它并
+    /// 去掉命令行最后一个引号）。仅用于测试侧模拟 cmd 的第一步
+    fn cmd_s_c_strip(after_c: &str) -> String {
+        let s = after_c.strip_prefix('"').unwrap_or(after_c);
+        match s.rfind('"') {
+            Some(i) => format!("{}{}", &s[..i], &s[i + 1..]),
+            None => s.to_string(),
+        }
+    }
+
+    /// std 对普通参数的 CRT 转义（sys/pal/windows/args.rs append_arg 的主体规则：
+    /// 含空格即包引号、内部 `"` 前插 `\`；尾部反斜杠加倍与本组用例无关，略）
+    fn std_crt_quote(arg: &str) -> String {
+        let mut out = String::from("\"");
+        for ch in arg.chars() {
+            if ch == '"' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
+
+    #[test]
+    fn windows_shell_spec_原样尾段不经转义() {
+        let spec = windows_shell_spec(
+            "git -C \"D:\\work\\vem-base-web\" diff",
+            PathBuf::from("D:\\work"),
+            "C:\\Windows\\System32\\cmd.EXE".into(),
+        );
+        assert_eq!(spec.program, "C:\\Windows\\System32\\cmd.EXE");
+        assert_eq!(spec.args, vec!["/S", "/C"]);
+        assert_eq!(spec.cwd.as_deref(), Some(Path::new("D:\\work")));
+        let raw = spec.raw_arg.as_deref().expect("raw_arg");
+        // 外层一对引号 + 命令文本逐字节；内部引号原样（不是 \"）
+        assert_eq!(raw, "\"git -C \"D:\\work\\vem-base-web\" diff\"");
+        assert!(!raw.contains("\\\""), "不得出现 CRT 转义的 \\\"：{raw}");
+    }
+
+    /// 外层引号被 /S 规则剥掉后 = 命令文本原文，与内部引号/特殊字符/首尾形态无关
+    #[test]
+    fn windows_cmd_s_c_roundtrip_is_identity() {
+        let cases = [
+            // 带引号路径（真机故障：'\"git\"' 不是内部或外部命令）
+            "git -C \"D:\\work\\vem-base-web\" diff",
+            // 引号 + 重定向（真机故障：文件名、目录名或卷标语法不正确）
+            "git -C \"D:\\work\\vem-base-web\" diff > \"D:\\work\\out.txt\" 2>&1",
+            // 首尾自带引号的可执行路径
+            "\"C:\\Program Files\\Git\\cmd\\git.exe\" status",
+            // 引号内的 & 不是命令分隔符
+            "git commit -m \"fix: a & b\"",
+            "cd /d D:\\work\\vem-base-web && git status",
+            "git diff -- src/a.tsx",
+            "echo 100% 中文",
+            "echo \"",
+            "cd \"D:\\dir\\\\",
+            "echo \"unterminated",
+        ];
+        for cmd in cases {
+            let spec = windows_shell_spec(cmd, PathBuf::from("D:\\work"), "cmd".into());
+            let raw = spec.raw_arg.expect("raw_arg");
+            assert_eq!(cmd_s_c_strip(&raw), cmd, "roundtrip 应逐字节还原：{cmd:?}");
+        }
+    }
+
+    /// 旧形态反证：命令文本经 std CRT 转义后再过 cmd 的剥引号（旧形态无 /S，
+    /// 含内部引号的命令引号数≠2 → 同样落到「去首尾引号」旧规则），得到的不是
+    /// 原文——「带引号的复合命令基本不可用」的来源。无引号命令两形态等价，
+    /// 所以此前只在高频用引号的 Windows 路径场景暴露
+    #[test]
+    fn legacy_args_form_mangles_quoted_command() {
+        let cmd = "git -C \"D:\\work\\vem-base-web\" diff";
+        let mangled = cmd_s_c_strip(&std_crt_quote(cmd));
+        assert_ne!(mangled, cmd);
+        assert!(
+            mangled.contains("\\\""),
+            "cmd 看到的应是带反斜杠的引号：{mangled}"
+        );
+        assert_eq!(cmd_s_c_strip(&std_crt_quote("git status")), "git status");
+    }
+
+    #[test]
+    fn 多行命令_windows拒绝理由() {
+        assert!(multiline_rejection("cd a && git status").is_none());
+        let reason = multiline_rejection("cd a\ngit status").expect("含换行应拒绝");
+        assert!(reason.contains("&&"), "应指明替代写法：{reason}");
+        assert!(multiline_rejection("git status\r").is_some());
+    }
+
+    /// 结果摘要：静默成功（exit 0 + 无输出）给显式回执并带实际 cwd；
+    /// 未指定 cwd 不臆造附注；有输出/非零退出沿用既有口径
+    #[test]
+    fn 结果摘要_静默成功给显式回执() {
+        let mut r = ExitResult {
+            exit_code: Some(0),
+            signal: None,
+            ok: true,
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: "  \n".into(),
+            truncated: false,
+            total_output_bytes: 0,
+            timeout_killed: false,
+            resource_killed: false,
+            pgid: 1,
+            temp_dir: PathBuf::new(),
+            cwd: Some(PathBuf::from("/w/sub")),
+        };
+        assert_eq!(exit_summary(&r), "[exit_code=0] (no output) cwd=/w/sub");
+        r.cwd = None;
+        assert_eq!(exit_summary(&r), "[exit_code=0] (no output)");
+        r.exit_code = Some(1);
+        assert_eq!(exit_summary(&r), "[exit_code=1]");
+        r.exit_code = Some(0);
+        r.stdout = " M src/a.tsx\n".into();
+        assert_eq!(exit_summary(&r), " M src/a.tsx");
     }
 }

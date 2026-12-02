@@ -1678,6 +1678,12 @@ impl SessionRunner {
                         r.total_output_bytes
                     ));
                 }
+                // 静默成功同款显式回执（与同步路径 cmd::exit_summary 同一单源：
+                // ExitResult::silent_receipt——否则 task.wait 取回的是空摘要）
+                let summary = match r.silent_receipt() {
+                    Some(receipt) => receipt,
+                    None => summary,
+                };
                 let summary = crate::subagent::truncate_chars(&summary, 2000);
                 let status = if cancelled {
                     "cancelled"
