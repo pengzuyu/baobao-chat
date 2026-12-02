@@ -290,6 +290,51 @@ export function currentRoundItems(items: StreamItem[]): StreamItem[] {
   return idx >= 0 ? items.slice(idx + 1) : items;
 }
 
+/** Agent 会话运行态集合（与工作台 TURN_ACTIVE_STATUSES 同口径） */
+export const AGENT_LIVE_STATUSES = new Set<string>([
+  'running',
+  'waiting_permission',
+  'waiting_clarify',
+  'subagent_fanout',
+]);
+
+/** 回合是否仍开着（落流卡 live 判定 / IM 停止键显隐共用；2026-12-02 抽出——此前
+ *  内联在 MessageBubble）：会话行运行态，或回合权威口径仍开着——最后一条 user 未
+ *  收口 turnDoneAt 且已有回答事件（兜底会话行缺失/迟到，重载竞态） */
+export function turnOpen(status: string | undefined, stream: StreamItem[] | undefined): boolean {
+  if (status !== undefined && AGENT_LIVE_STATUSES.has(status)) return true;
+  if (!stream) return false;
+  let lastUser: { turnDoneAt?: number } | null = null;
+  let hasReply = false;
+  for (const it of stream) {
+    if (it.kind === 'user') lastUser = it;
+    else hasReply = true;
+  }
+  return !!lastUser && !lastUser.turnDoneAt && hasReply;
+}
+
+/** 本轮是否被用户「停止」中断（2026-12-02）：回合内带 reason 标记的「已停止」提示行
+ *  （直播 stateChanged 与重开回放同构）。落流卡据此按 cancelled 收口——此前中断的
+ *  回合一律落 done=「已完成」，与自己停掉的半截回答自相矛盾 */
+export function roundInterrupted(items: StreamItem[]): boolean {
+  return items.some((it) => it.kind === 'system' && it.reason === 'user-interrupt');
+}
+
+/** 落流卡状态（EmbeddedAgentSync 写路径与无人 PATCH 时的读路径兜底同口径）：
+ *  会话终态（error/ended）优先 failed；其后本轮被用户「停止」→ cancelled；其余收口
+ *  done；未收口 running。历史口径保留：非终态的收口不看流内错误卡（failed 只认
+ *  会话终态） */
+export function cardStatusFor(input: {
+  terminal: boolean;
+  failed: boolean;
+  roundClosed: boolean;
+  interrupted: boolean;
+}): 'running' | 'done' | 'failed' | 'cancelled' {
+  if (input.terminal) return input.failed ? 'failed' : input.interrupted ? 'cancelled' : 'done';
+  if (input.roundClosed) return input.interrupted ? 'cancelled' : 'done';
+  return 'running';
+}
+
 /**
  * StreamItems → 卡片 stages 投影（工具/子任务统一为 tool 行；
  * permission/user 不进卡——审批在活动卡弹框，用户消息本身在消息流）。

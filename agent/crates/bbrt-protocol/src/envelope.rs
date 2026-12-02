@@ -55,6 +55,24 @@ pub enum Decision {
     Deny,
 }
 
+/// 审批落定结果（RT→宿主镜像上行）：allow/deny=用户应答回执，
+/// cancelled=「停止」中断时运行时主动作废（下行应答不出现此值）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResolvedDecision {
+    Allow,
+    Deny,
+    Cancelled,
+}
+
+/// 提问落定结果（RT→宿主镜像上行）：answered=已作答，cancelled=「停止」中断
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClarifyResolution {
+    Answered,
+    Cancelled,
+}
+
 /// 澄清选项（clarify.request.options 项；D20）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -463,6 +481,11 @@ pub enum HistoryItem {
     /// 模型自己停了。重开回放提示「可回复继续接着写」；文案在前端单源）
     #[serde(rename = "turnTruncated")]
     TurnTruncated,
+    /// 回合被用户「停止」中断（turn.end 行 interrupted:true 投影；2026-12-02：
+    /// 此前中断的半截回复重开按正常完成静默呈现——与步数/截断同款回放提示，
+    /// 用户能看到上轮为何停在半路；文案在前端单源）
+    #[serde(rename = "turnInterrupted")]
+    TurnInterrupted,
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
     Tool {
@@ -997,6 +1020,29 @@ pub enum RuntimeToHost {
         /// true=可多选；false/缺省=单选
         #[serde(default)]
         multi_select: bool,
+    },
+
+    /// 审批落定镜像（UNT；循环层 PermissionResolved 上行）。allow/deny=用户应答的
+    /// 回执镜像；cancelled=「停止」中断时运行时主动作废未决审批。与下行
+    /// permission.response 同名双向（ping/pong 同款）。
+    /// 2026-12-02：此前 bridge 把镜像当「宿主自己发的」丢弃且无上行变体——中断
+    /// 作废永远到不了宿主，审批弹层在停止后残留
+    #[serde(rename = "permission.response", rename_all = "camelCase")]
+    PermissionResolved {
+        session_id: String,
+        request_id: String,
+        decision: ResolvedDecision,
+        scope: GrantScope,
+    },
+
+    /// 提问落定镜像（UNT；循环层 ClarifyResolved 上行）。answered=已作答（answers
+    /// 为所选 label 拼接）；cancelled=「停止」中断。与下行 clarify.response 同名双向
+    #[serde(rename = "clarify.response", rename_all = "camelCase")]
+    ClarifyResolved {
+        session_id: String,
+        question_id: String,
+        decision: ClarifyResolution,
+        answers: String,
     },
 
     /// 上下文压缩通知（UNT；phase=start 时 freed/kept 为空）

@@ -93,6 +93,9 @@ export type HistoryItem =
   /** 回合输出被长度上限截断（turn.truncated 行投影；2026-12-02：此前按正常完成
    *  静默收口，用户看到半句话以为模型自己停了——重开回放还原提示卡） */
   | { kind: 'turnTruncated' }
+  /** 回合被用户「停止」中断（turn.end 行 interrupted 旗投影；2026-12-02：此前中断的
+   *  半截回复重开按正常完成静默呈现——重开回放还原「已停止」提示，旧 WAL 行无此类型） */
+  | { kind: 'turnInterrupted' }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**

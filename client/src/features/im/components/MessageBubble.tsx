@@ -23,7 +23,7 @@ import { LoadingOutlined } from '@ant-design/icons';
 import { useAgentStore } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
 import { getAgentBridge } from '../../agent/bridge';
-import { currentRoundItems, roundQuestionOf, roundReplyRef, stagesFromStream } from '../agent/embedded';
+import { currentRoundItems, roundInterrupted, roundQuestionOf, roundReplyRef, stagesFromStream, turnOpen } from '../agent/embedded';
 import { sendBotText } from '../api/im';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
@@ -1483,14 +1483,6 @@ function FileCardFallback({ name }: { name: string }) {
   );
 }
 
-/** Agent 会话运行态集合（落流卡 live 判定；与工作台 TURN_ACTIVE_STATUSES 同口径） */
-const AGENT_LIVE_STATUSES = new Set<string>([
-  'running',
-  'waiting_permission',
-  'waiting_clarify',
-  'subagent_fanout',
-]);
-
 /** 落流卡完成后保持展开的宽限（2026-11-11 用户口径）：到点后台自动折叠成摘要卡
  * （无倒计时 UI）；期间用户再向 agent 发消息=新回合开始，旧卡立即折叠 */
 const AGC_COLLAPSE_GRACE_MS = 120_000;
@@ -1527,22 +1519,12 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
   const stream = useAgentStore((s) => (sid ? s.streams[sid] : undefined));
   const respondPermission = useAgentStore((s) => s.respondPermission);
   const respondClarifyAction = useAgentStore((s) => s.respondClarify);
-  // 会话真实运行态：会话行运行态，或回合权威口径仍开着（最后一条 user 未收口
-  // turnDoneAt 且已有回答事件）——后者兜底会话行缺失/迟到（重载竞态），与
-  // EmbeddedAgentSync 收口判定同口径
-  const live = useMemo(() => {
-    if (!sid) return false;
-    const m = sessions?.find((x) => x.id === sid);
-    if (m && AGENT_LIVE_STATUSES.has(m.status)) return true;
-    if (!stream) return false;
-    let lastUser: { turnDoneAt?: number } | null = null;
-    let hasReply = false;
-    for (const it of stream) {
-      if (it.kind === 'user') lastUser = it;
-      else hasReply = true;
-    }
-    return !!lastUser && !lastUser.turnDoneAt && hasReply;
-  }, [sid, sessions, stream]);
+  // 会话真实运行态（turnOpen：会话行运行态，或最后一条 user 未收口 turnDoneAt 且
+  // 已有回答事件）——与 EmbeddedAgentSync 收口判定、聊天页停止键显隐同口径
+  const live = useMemo(
+    () => (sid ? turnOpen(sessions?.find((x) => x.id === sid)?.status, stream) : false),
+    [sid, sessions, stream],
+  );
   // 待审批（三端同步）：该会话最近一条未决 permission
   const pendingPerm = useMemo(() => {
     if (!stream) return null;
@@ -1575,8 +1557,15 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
   }, [live, body, stream]);
   const display: AgentCardBody =
     liveProj ??
-    // 状态校正兜底（无人 PATCH 场景）：落流停在 running 而会话已收口 → 按 done 渲染
-    (body.status === 'running' && !live ? { ...body, status: 'done', ended_at: body.ended_at ?? Date.now() } : body);
+    // 状态校正兜底（无人 PATCH 场景）：落流停在 running 而会话已收口 → 按真实终态
+    // 渲染；本轮是用户「停止」收口的按 cancelled（2026-12-02，此前一律 done）
+    (body.status === 'running' && !live
+      ? {
+          ...body,
+          status: stream && roundInterrupted(currentRoundItems(stream)) ? 'cancelled' : 'done',
+          ended_at: body.ended_at ?? Date.now(),
+        }
+      : body);
 
   // 结论纯文本（2026-11-20）：折叠态摘要用（剥 markdown）——「发送到本会话」按钮
   // 移至气泡外悬浮操作条（折叠卡内绝对定位与两行结论重叠，用户报异常），此处不再管发送
@@ -1673,10 +1662,21 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
   // 折叠摘要卡（2026-11-11 用户口径）：首行「Agent 状态：本轮问题」+ 思考过程行 +
   // 正文两行截断省略号——等宽统一、结构固定，点开完整内容（壳体 inline+token）
   if (!expanded) {
+    // cancelled=用户「停止」收口（2026-12-02）：中性色——是自己停的，不是出错
     const stateLabel =
-      display.status === 'done' ? '已完成' : display.status === 'failed' ? '失败' : display.status === 'cancelled' ? '已取消' : '运行中';
+      display.status === 'done'
+        ? '已完成'
+        : display.status === 'failed'
+          ? '失败'
+          : display.status === 'cancelled'
+            ? '已停止'
+            : '运行中';
     const stateColor =
-      display.status === 'done' ? token.colorSuccess : display.status === 'failed' || display.status === 'cancelled' ? token.colorError : token.colorTextSecondary;
+      display.status === 'done'
+        ? token.colorSuccess
+        : display.status === 'failed'
+          ? token.colorError
+          : token.colorTextSecondary;
     const hasThinking = display.stages.some((s) => s.t === 'thinking');
     const durMs = display.started_at && display.ended_at ? display.ended_at - display.started_at : null;
     return (

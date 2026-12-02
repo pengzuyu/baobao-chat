@@ -332,7 +332,8 @@ export function AgentProcessCard({ body, live, startedAt, staleAfterMs, actions,
       color={stale || body.status === 'cancelled' ? 'default' : body.status === 'done' ? 'success' : 'error'}
       style={{ marginInlineEnd: 0 }}
     >
-      {stale ? '已中断' : body.status === 'done' ? '已完成' : body.status === 'failed' ? '失败' : '已取消'}
+      {/* cancelled=用户「停止」收口（2026-12-02 起有生产者：中断回合的 IM 落流卡） */}
+      {stale ? '已中断' : body.status === 'done' ? '已完成' : body.status === 'failed' ? '失败' : '已停止'}
     </Tag>
   );
 

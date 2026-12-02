@@ -109,6 +109,10 @@ interface MessageInputProps {
   /** Agent 模式（D18 §3.1）：点亮后本条消息交给内嵌 Agent 处理（不传=不显示入口） */
   agentMode?: boolean;
   onToggleAgentMode?: () => void;
+  /** 本会话 Agent 回合进行中（2026-12-02 IM 停止入口——此前唯一入口=工作台）：与
+   *  agentMode 无关——回合在工作台发起、用户切回聊天页时同样可停；不传=不出停止键 */
+  agentCanStop?: boolean;
+  onStopAgent?: () => void;
   /** 聚焦信号（2026-11-26 回复卡「追问」：递增计数触发输入框聚焦） */
   focusSignal?: number;
 }
@@ -133,6 +137,8 @@ export function MessageInput({
   onPickSticker,
   agentMode,
   onToggleAgentMode,
+  agentCanStop = false,
+  onStopAgent,
   focusSignal,
 }: MessageInputProps) {
   const { token } = theme.useToken();
@@ -1018,12 +1024,22 @@ export function MessageInput({
           {/* 禁用=无可发内容（文字与附件皆空）或机器人模式发送节流中。
               2026-12-01 乐观先行：附件上传不再锁键——气泡先行上屏，上传期间可继续
               打字发下一条 */}
-          <Button
-            onClick={doSend}
-            disabled={(!draft.trim() && Object.keys(rich.atts).length === 0) || (agentMode && sending)}
-          >
-            {editing ? '保存' : '发送'}
-          </Button>
+          <Flex align="center" gap={8}>
+            {/* 停止（红色，与工作台输入框同款）：中断本会话 Agent 当前轮，会话保留
+                可继续追问。不受发送节流/编辑态影响——编辑旧消息时回合照样能停 */}
+            {agentCanStop && onStopAgent ? (
+              <Button variant="danger" onClick={onStopAgent} data-testid="agent-stop">
+                <Square size={12} aria-hidden />
+                停止
+              </Button>
+            ) : null}
+            <Button
+              onClick={doSend}
+              disabled={(!draft.trim() && Object.keys(rich.atts).length === 0) || (agentMode && sending)}
+            >
+              {editing ? '保存' : '发送'}
+            </Button>
+          </Flex>
         </Flex>
       </div>
     </div>

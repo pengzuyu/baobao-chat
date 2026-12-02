@@ -354,6 +354,21 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
             }
             // 收口时刻回填最后一个 user 条目（与直播收口盖 turnDoneAt 同口径）
             "turn.end" => {
+                // 用户中断（2026-12-02）：turn.end 的 interrupted 旗 → 提示条目（与步数/
+                // 截断同款重开回放——此前中断的半截回复按正常完成静默呈现）；旧行无此
+                // 字段 → false 不出条目。置于回填之前：条目落回合最末。中断优先于步数
+                // 收口（与直播 stateChanged 的 reason 取值同序）：同回合两者皆真时
+                // 顶掉前一行已投影的步数提示，只留一条
+                if payload
+                    .get("interrupted")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                {
+                    if matches!(items.last(), Some(HistoryItem::TurnLimit { .. })) {
+                        items.pop();
+                    }
+                    items.push(HistoryItem::TurnInterrupted);
+                }
                 if let Some(HistoryItem::User { turn_done_at, .. }) = items
                     .iter_mut()
                     .rev()
@@ -793,6 +808,70 @@ mod history_tests {
         assert_eq!(
             wal_history(&[ev(1, "turn.limit", r#"{}"#)]),
             vec![HistoryItem::TurnLimit { steps: 0 }]
+        );
+    }
+
+    /// 用户中断重开回放（2026-12-02）：turn.end 的 interrupted 旗 → 提示条目落回合
+    /// 最末；旧行无字段/false 不出条目；与步数收口同回合时中断优先只留一条
+    #[test]
+    fn wal_history_projects_turn_interrupted() {
+        let interrupted = vec![
+            ev_at(1, 1_000, "turn.start", r#"{}"#),
+            ev(2, "user.text", r#"{"text":"写个脚本"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"stop","text":"先看目录"}"#,
+            ),
+            ev_at(
+                4,
+                3_000,
+                "turn.end",
+                r#"{"steps":1,"paused":false,"interrupted":true,"reason":"user-interrupt","retries":0}"#,
+            ),
+        ];
+        assert_eq!(
+            wal_history(&interrupted),
+            vec![
+                HistoryItem::User {
+                    text: "写个脚本".into(),
+                    ts: Some(1_000),
+                    turn_done_at: Some(3_000),
+                    attachments: vec![],
+                },
+                HistoryItem::Assistant {
+                    text: "先看目录".into()
+                },
+                HistoryItem::TurnInterrupted,
+            ]
+        );
+        // 旧行无 interrupted 字段 → 不出条目（存量 WAL 回放不变）
+        let legacy = vec![
+            ev(1, "user.text", r#"{"text":"旧回合"}"#),
+            ev(2, "turn.end", r#"{"steps":1,"paused":false}"#),
+        ];
+        assert_eq!(wal_history(&legacy).len(), 1);
+        // 中断优先于步数收口：顶掉前一行已投影的步数提示
+        let both = vec![
+            ev(1, "user.text", r#"{"text":"长任务"}"#),
+            ev(2, "turn.limit", r#"{"steps":200}"#),
+            ev(
+                3,
+                "turn.end",
+                r#"{"steps":200,"paused":false,"interrupted":true,"steps_exhausted":true}"#,
+            ),
+        ];
+        assert_eq!(
+            wal_history(&both),
+            vec![
+                HistoryItem::User {
+                    text: "长任务".into(),
+                    ts: None,
+                    turn_done_at: Some(0),
+                    attachments: vec![],
+                },
+                HistoryItem::TurnInterrupted,
+            ]
         );
     }
 

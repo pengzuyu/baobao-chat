@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bbrt_protocol::{
-    Blocked, CompactionPhase, Envelope, GrantScope, ModelSwitchReason, Preview, RiskLevel,
-    RuntimeToHost, SessionState, StreamChannel, Usage,
+    Blocked, ClarifyResolution, CompactionPhase, Envelope, GrantScope, ModelSwitchReason, Preview,
+    ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, Usage,
 };
 use bbrt_session::events::SessionEvent;
 use bbrt_session::SessionSink;
@@ -278,7 +278,29 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
                     .collect(),
             }
         }
-        SessionEvent::PermissionResolved { .. } => return None, // 镜像事件：宿主自己发的，不回显
+        // 审批落定镜像上行（2026-12-02）：原按「宿主自己发的，不回显」丢弃——但循环层
+        // 发出的是权威落定事件，其中 cancelled 是「停止」中断时运行时主动作废，宿主
+        // 无从得知 → 审批弹层停止后残留。用户应答（allow/deny）的镜像到达时宿主已
+        // 本地先行落定，前端按「未决才写」幂等，回传无副作用
+        SessionEvent::PermissionResolved {
+            session_id,
+            request_id,
+            decision,
+            scope,
+        } => RuntimeToHost::PermissionResolved {
+            session_id: session_id.clone(),
+            request_id: request_id.clone(),
+            decision: match decision.as_str() {
+                "allow" => ResolvedDecision::Allow,
+                "deny" => ResolvedDecision::Deny,
+                _ => ResolvedDecision::Cancelled,
+            },
+            scope: match scope.as_str() {
+                "session" => GrantScope::Session,
+                "permanent" => GrantScope::Permanent,
+                _ => GrantScope::Once,
+            },
+        },
         // D20 澄清：question_id 已进路由表（emit 处登记）；2026-11-12 协议补会话字段
         // （同 permission.request——无会话字段则宿主壳无法路由，提问卡永不弹）
         SessionEvent::ClarifyRequest {
@@ -301,7 +323,21 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
                 multi_select: *multi_select,
             }
         }
-        SessionEvent::ClarifyResolved { .. } => return None, // 镜像事件：宿主自己发的，不回显
+        // 提问落定镜像上行（同审批：cancelled=「停止」中断作废，须到达宿主）
+        SessionEvent::ClarifyResolved {
+            session_id,
+            question_id,
+            decision,
+            answers,
+        } => RuntimeToHost::ClarifyResolved {
+            session_id: session_id.clone(),
+            question_id: question_id.clone(),
+            decision: match decision.as_str() {
+                "answered" => ClarifyResolution::Answered,
+                _ => ClarifyResolution::Cancelled,
+            },
+            answers: answers.clone(),
+        },
         SessionEvent::Compaction {
             session_id,
             phase,
@@ -380,4 +416,116 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             turn: turn.clone(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bbrt_protocol::{ClarifyResolution, ResolvedDecision};
+    use serde_json::json;
+
+    /// 「停止」中断作废未决审批/提问的镜像须上行（2026-12-02 用户报修：审批与提问
+    /// 弹窗在停止后不关）。原实现把两个镜像事件当「宿主自己发的」丢弃，而作废
+    /// 只有运行时知道——宿主收不到，弹层按「未决」一直显示
+    #[test]
+    fn resolved_mirrors_map_upstream_with_wire_shape() {
+        // 审批：cancelled（运行时主动作废）
+        let cancelled = map_event(&SessionEvent::PermissionResolved {
+            session_id: "sess-1".into(),
+            request_id: "pr-c1".into(),
+            decision: "cancelled".into(),
+            scope: "once".into(),
+        })
+        .expect("镜像事件不得丢弃");
+        assert_eq!(
+            cancelled,
+            RuntimeToHost::PermissionResolved {
+                session_id: "sess-1".into(),
+                request_id: "pr-c1".into(),
+                decision: ResolvedDecision::Cancelled,
+                scope: GrantScope::Once,
+            }
+        );
+        // 信封形态=壳泵读的 type/payload：type 在信封层，payload 键 camelCase
+        // （壳 normalize_event 递归转 snake 后与前端既有 permission.response case 对齐）
+        let env = Envelope::wrap(1, "r-evt-1", &cancelled).unwrap();
+        assert_eq!(env.msg_type, "permission.response");
+        assert_eq!(
+            env.payload,
+            json!({
+                "sessionId": "sess-1",
+                "requestId": "pr-c1",
+                "decision": "cancelled",
+                "scope": "once"
+            })
+        );
+        // 审批：用户应答回执（allow/session、deny/permanent 原样映射）
+        let allowed = map_event(&SessionEvent::PermissionResolved {
+            session_id: "sess-1".into(),
+            request_id: "pr-c2".into(),
+            decision: "allow".into(),
+            scope: "session".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            allowed,
+            RuntimeToHost::PermissionResolved {
+                decision: ResolvedDecision::Allow,
+                scope: GrantScope::Session,
+                ..
+            }
+        ));
+        let denied = map_event(&SessionEvent::PermissionResolved {
+            session_id: "sess-1".into(),
+            request_id: "pr-c3".into(),
+            decision: "deny".into(),
+            scope: "permanent".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            denied,
+            RuntimeToHost::PermissionResolved {
+                decision: ResolvedDecision::Deny,
+                scope: GrantScope::Permanent,
+                ..
+            }
+        ));
+
+        // 提问：cancelled
+        let q_cancelled = map_event(&SessionEvent::ClarifyResolved {
+            session_id: "sess-1".into(),
+            question_id: "q-c9".into(),
+            decision: "cancelled".into(),
+            answers: String::new(),
+        })
+        .expect("镜像事件不得丢弃");
+        assert_eq!(
+            q_cancelled,
+            RuntimeToHost::ClarifyResolved {
+                session_id: "sess-1".into(),
+                question_id: "q-c9".into(),
+                decision: ClarifyResolution::Cancelled,
+                answers: String::new(),
+            }
+        );
+        let env = Envelope::wrap(1, "r-evt-2", &q_cancelled).unwrap();
+        assert_eq!(env.msg_type, "clarify.response");
+        assert_eq!(
+            env.payload,
+            json!({"sessionId": "sess-1", "questionId": "q-c9", "decision": "cancelled", "answers": ""})
+        );
+        // 提问：已作答（wire 值 answered——前端按此值区分，不得套用审批的 allow）
+        let q_answered = map_event(&SessionEvent::ClarifyResolved {
+            session_id: "sess-1".into(),
+            question_id: "q-c9".into(),
+            decision: "answered".into(),
+            answers: "方案 A".into(),
+        })
+        .unwrap();
+        let env = Envelope::wrap(1, "r-evt-3", &q_answered).unwrap();
+        assert_eq!(
+            env.payload,
+            json!({"sessionId": "sess-1", "questionId": "q-c9", "decision": "answered", "answers": "方案 A"})
+        );
+    }
 }

@@ -50,7 +50,7 @@ import { ingestFromIm } from '../../kb/api/kb';
 import { MessageInput } from '../components/MessageInput';
 import { EmbeddedAgentSync } from '../agent/EmbeddedAgentSync';
 import type { AgentCardBody } from '../../../shared/components/AgentProcessCard';
-import { embeddedTitle, getEmbeddedSessionId, restoreAgentRounds, setEmbeddedSessionId, validEmbeddedSessionId } from '../agent/embedded';
+import { embeddedTitle, getEmbeddedSessionId, restoreAgentRounds, setEmbeddedSessionId, turnOpen, validEmbeddedSessionId } from '../agent/embedded';
 import { buildQuoteBlock, quoteAttachLines } from '../agent/quoteContext';
 import { prefetchQuotedAttachments, quotedAttachmentsOf, quotedPayloadsOf, quotedSegsOf } from '../agent/quoteFetch';
 import { useAgentStore } from '../../agent/store/agent';
@@ -460,6 +460,16 @@ export function ChatPage() {
     () => messages.some((m) => m.type === 'agent_card' && (m.body as AgentCardBody).status === 'running'),
     [messages],
   );
+  // 本会话 Agent 回合是否可停止（2026-12-02 IM 停止入口——此前唯一入口=工作台）。
+  // 看会话行与流（turnOpen），不看落流卡 status：孤儿卡（终态 PATCH 丢失）会让停止键
+  // 常驻。selector 只取引用、派生移入 useMemo（流式期每次 set 都跑 selector，勿在
+  // 其中扫流——MessageBubble 同款口径）
+  const embeddedSession = useAgentStore((s) => (embeddedActive ? s.sessions.find((x) => x.id === embeddedActive) : undefined));
+  const embeddedStream = useAgentStore((s) => (embeddedActive ? s.streams[embeddedActive] : undefined));
+  const agentCanStop = useMemo(() => turnOpen(embeddedSession?.status, embeddedStream), [embeddedSession, embeddedStream]);
+  const handleStopAgent = useCallback(() => {
+    if (embeddedActive) useAgentStore.getState().stopSession(embeddedActive);
+  }, [embeddedActive]);
   useEffect(() => {
     if (!agentRunning) return;
     const follow = () => {
@@ -1249,6 +1259,8 @@ export function ChatPage() {
           convId={convId}
           agentMode={agentMode}
           onToggleAgentMode={() => setAgentMode((v) => !v)}
+          agentCanStop={agentCanStop}
+          onStopAgent={handleStopAgent}
           focusSignal={agentFocusTick}
           /* typing 上报仅单聊（OQ-B03 拍板：群聊默认关——大群广播扰动高；广播群本就只读） */
           typingEnabled={activeConv?.type === 1}

@@ -6,12 +6,12 @@
 use std::io::Cursor;
 
 use bbrt_protocol::{
-    read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption, CodecError,
-    CompactionPhase, Decision, EndReason, Envelope, GrantScope, HistoryItem, HostToRuntime,
-    McpServerWire, McpTransportWire, MemoryListItem, MemoryScope, ModelSwitchReason,
-    OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason, RiskLevel, RuntimeToHost,
-    SessionState, StreamChannel, SubagentPhase, SubagentResult, ThinkingLevel, ToolSource,
-    ToolsReloadReason, Usage, PROTOCOL_VERSION,
+    read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption,
+    ClarifyResolution, CodecError, CompactionPhase, Decision, EndReason, Envelope, GrantScope,
+    HistoryItem, HostToRuntime, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope,
+    ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason,
+    ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, SubagentPhase,
+    SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason, Usage, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -209,6 +209,19 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             ],
             multi_select: false,
         },
+        // 2026-12-02 审批/提问落定镜像上行（停止中断作废须到达宿主）
+        RuntimeToHost::PermissionResolved {
+            session_id: "sess-1".into(),
+            request_id: "pr-call-1".into(),
+            decision: ResolvedDecision::Cancelled,
+            scope: GrantScope::Once,
+        },
+        RuntimeToHost::ClarifyResolved {
+            session_id: "sess-1".into(),
+            question_id: "q-call-1".into(),
+            decision: ClarifyResolution::Cancelled,
+            answers: String::new(),
+        },
         RuntimeToHost::CompactionEvent {
             session_id: "sess-1".into(),
             phase: CompactionPhase::Done,
@@ -375,8 +388,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        31,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result"
+        33,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像"
     );
     for msg in &all {
         roundtrip(msg);
@@ -643,6 +656,79 @@ fn golden_clarify_request_and_response() {
             "answers":["加漂移窗口"]
         }),
     );
+}
+
+/// 审批/提问落定镜像上行双契约（2026-12-02）：与下行应答同名双向；上行带 sessionId
+/// （宿主按会话落流），decision 取值与前端 bridge/tauri.ts 既有 case 的字面判断对齐
+/// （审批 allow|deny|cancelled、提问 answered|cancelled）
+#[test]
+fn golden_resolved_mirrors_upstream() {
+    golden(
+        &RuntimeToHost::PermissionResolved {
+            session_id: "sess-9".into(),
+            request_id: "req-9".into(),
+            decision: ResolvedDecision::Cancelled,
+            scope: GrantScope::Once,
+        },
+        json!({
+            "type":"permission.response","sessionId":"sess-9","requestId":"req-9",
+            "decision":"cancelled","scope":"once"
+        }),
+    );
+    // 用户应答回执形态
+    golden(
+        &RuntimeToHost::PermissionResolved {
+            session_id: "sess-9".into(),
+            request_id: "req-9".into(),
+            decision: ResolvedDecision::Allow,
+            scope: GrantScope::Session,
+        },
+        json!({
+            "type":"permission.response","sessionId":"sess-9","requestId":"req-9",
+            "decision":"allow","scope":"session"
+        }),
+    );
+    golden(
+        &RuntimeToHost::ClarifyResolved {
+            session_id: "sess-9".into(),
+            question_id: "q-call-9".into(),
+            decision: ClarifyResolution::Cancelled,
+            answers: String::new(),
+        },
+        json!({
+            "type":"clarify.response","sessionId":"sess-9","questionId":"q-call-9",
+            "decision":"cancelled","answers":""
+        }),
+    );
+    golden(
+        &RuntimeToHost::ClarifyResolved {
+            session_id: "sess-9".into(),
+            question_id: "q-call-9".into(),
+            decision: ClarifyResolution::Answered,
+            answers: "加漂移窗口".into(),
+        },
+        json!({
+            "type":"clarify.response","sessionId":"sess-9","questionId":"q-call-9",
+            "decision":"answered","answers":"加漂移窗口"
+        }),
+    );
+    // 同名下行的两个变体互不串扰：上行带 sessionId，下行不带
+    let up: RuntimeToHost = serde_json::from_str(
+        r#"{"type":"permission.response","sessionId":"sess-9","requestId":"req-9","decision":"cancelled","scope":"once"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        up,
+        RuntimeToHost::PermissionResolved {
+            decision: ResolvedDecision::Cancelled,
+            ..
+        }
+    ));
+    let down: HostToRuntime = serde_json::from_str(
+        r#"{"type":"permission.response","requestId":"req-9","decision":"deny","scope":"once"}"#,
+    )
+    .unwrap();
+    assert!(matches!(down, HostToRuntime::PermissionResponse { .. }));
 }
 
 #[test]
@@ -1385,6 +1471,11 @@ fn golden_session_history_messages() {
             args: None,
         },
         json!({"kind":"tool","callId":"c9","tool":"bash"}),
+    );
+    // 2026-12-02 用户中断回放条目（turn.end interrupted 旗投影；文案在前端单源）
+    golden(
+        &HistoryItem::TurnInterrupted,
+        json!({"kind":"turnInterrupted"}),
     );
 }
 

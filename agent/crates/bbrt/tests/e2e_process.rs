@@ -312,6 +312,184 @@ fn e2e_full_runtime_process() {
     let _ = child.wait();
 }
 
+/// 进程级端到端·停止中断作废未决审批（2026-12-02 用户报修「审批/提问弹窗在停止后
+/// 没有关闭」）：Ask 档高危命令触发审批等待 → 宿主发 session.interrupt →
+/// permission.response{cancelled} **上行到宿主**（此前被 bridge 丢弃——作废只有
+/// 运行时知道，宿主收不到，弹层一直挂着）→ 状态收口 reason=user-interrupt →
+/// session.history 回放带 turnInterrupted（前端据此还原「已停止」提示）
+#[test]
+fn e2e_interrupt_voids_pending_permission_upstream() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 一轮：模型要跑高危命令（Ask 档必审批）。中断后回合结束，网关不再被请求
+    let round1 = format!(
+        "{}{}{}",
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-rm","function":{"name":"run_command","arguments":""}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":\"rm -rf ./nope\"}"}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#
+        ),
+    );
+    let script = Arc::new(Mutex::new(vec![round1]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_mock_gateway(listener, script);
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+
+    let stdin = child.stdin.take().unwrap();
+    let mut stdin = stdin;
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _init = until(&pump, "initialize.result", &mut seen);
+    let _ready = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: "sess-stop".into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _sr = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: "sess-stop".into(),
+            text: "删掉 nope".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+
+    // 审批请求上行（带会话字段）→ 等待中
+    let req = until(&pump, "permission.request", &mut seen);
+    assert_eq!(
+        req.payload.get("sessionId").and_then(|s| s.as_str()),
+        Some("sess-stop")
+    );
+    let request_id = req
+        .payload
+        .get("requestId")
+        .and_then(|s| s.as_str())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !request_id.is_empty(),
+        "审批请求应带 requestId: {}",
+        req.payload
+    );
+
+    // 宿主「停止」
+    send_msg(
+        &mut stdin,
+        "h-4",
+        &HostToRuntime::SessionInterrupt {
+            session_id: "sess-stop".into(),
+        },
+    );
+
+    // 作废镜像上行到宿主（本用例的核心断言：修前这条永远不发）
+    let resolved = until(&pump, "permission.response", &mut seen);
+    assert_eq!(
+        resolved.payload.get("sessionId").and_then(|s| s.as_str()),
+        Some("sess-stop"),
+        "作废镜像须带会话字段: {}",
+        resolved.payload
+    );
+    assert_eq!(
+        resolved.payload.get("requestId").and_then(|s| s.as_str()),
+        Some(request_id.as_str())
+    );
+    assert_eq!(
+        resolved.payload.get("decision").and_then(|s| s.as_str()),
+        Some("cancelled")
+    );
+
+    // 状态收口：idle + reason=user-interrupt（前端据此落「已停止」提示行）
+    let mut idle: Option<Envelope> = None;
+    for _ in 0..8 {
+        let env = until(&pump, "session.state", &mut seen);
+        if env.payload.get("state").and_then(|s| s.as_str()) == Some("idle") {
+            idle = Some(env);
+            break;
+        }
+    }
+    let idle = idle.expect("中断后应收口 idle");
+    assert_eq!(
+        idle.payload.get("reason").and_then(|s| s.as_str()),
+        Some("user-interrupt")
+    );
+
+    // 高危命令不得被执行（作废=拒绝，不是放行）
+    assert!(
+        !seen.iter().chain(std::iter::once(&resolved)).any(|e| {
+            e.msg_type == "tool.result"
+                && e.payload.get("ok").and_then(|o| o.as_bool()) == Some(true)
+        }),
+        "被中断的审批不应产生成功的工具结果"
+    );
+
+    // 重开回放：turn.end 的 interrupted 旗 → turnInterrupted 条目
+    send_msg(
+        &mut stdin,
+        "h-5",
+        &HostToRuntime::SessionHistory {
+            session_id: "sess-stop".into(),
+        },
+    );
+    let hist = until(&pump, "session.history.result", &mut seen);
+    let items = hist
+        .payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        items
+            .iter()
+            .any(|it| it.get("kind").and_then(|k| k.as_str()) == Some("turnInterrupted")),
+        "历史应带 turnInterrupted: {items:?}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// 进程级端到端·回合续跑（2026-12-02 回合韧性）：网关鉴权拒绝（401）→ 回合以 8011
 /// 中断，error 事件携带回合级信息（reason=gateway_rejected、resumable=true）且状态
 /// 收口 reason 不再是笼统的 "stop" → 宿主发 session.resume → runtime 原样重发（不追加

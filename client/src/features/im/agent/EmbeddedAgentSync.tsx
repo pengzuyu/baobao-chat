@@ -25,7 +25,7 @@ import { getAgentBridge } from '../../agent/bridge';
 import type { GrantScope } from '../../agent/bridge/types';
 import { ClarifyForm, type ClarifySubmit } from '../../agent/components/ClarifyCard';
 import { useImStore } from '../store/im';
-import { agentCardRoundToken, currentRoundItems, landAgentCard, patchAgentCard, roundAttachmentsOf, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
+import { agentCardRoundToken, cardStatusFor, currentRoundItems, landAgentCard, patchAgentCard, roundAttachmentsOf, roundInterrupted, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
 
 const TERMINAL_STATES = new Set(['error', 'ended']);
 
@@ -164,7 +164,15 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
     // 只投影当前轮（最后一条 user 之后）——喂全会话流会让新卡在模型响应前
     // 顶着上一轮的 conclusion（2026-11-11「新卡带旧答案」修复）
     const { stages, sources, rounds } = stagesFromStream(currentRoundItems(stream));
-    const status: AgentCardBody['status'] = terminal ? (failed ? 'failed' : 'done') : roundClosed ? 'done' : 'running';
+    // 用户中断收口（2026-12-02）：本轮带「已停止」提示行 → 卡按 cancelled 落流
+    // （cardStatusFor）。此前中断的回合一律落 done=「已完成」，与自己停掉的半截
+    // 回答自相矛盾
+    const status = cardStatusFor({
+      terminal,
+      failed,
+      roundClosed,
+      interrupted: roundInterrupted(currentRoundItems(stream)),
+    });
     const sig = `${stagesSignature(stages)}#${status}#${rounds}`;
     if (sig === lastSigRef.current) return;
     lastSigRef.current = sig;

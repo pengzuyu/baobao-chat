@@ -87,7 +87,10 @@ export type StreamItem =
       status: 'running' | 'done' | 'failed';
       summary?: string;
     }
-  | { kind: 'system'; key: string; text: string }
+  /** 系统提示行。reason=回合收口原因标记（2026-12-02）：user-interrupt=用户点了
+   *  「停止」——TurnBlock 据此把收口折叠行的绿勾换成停止图标（中断的回合不是
+   *  完成，打勾与「已停止」提示自相矛盾） */
+  | { kind: 'system'; key: string; text: string; reason?: 'user-interrupt' }
   /** 记账回执（D42 §4.6，2026-12-02）：自动轨的记忆写入（用户说「记住」直存 / 同错
    *  教训 / 收尾蒸馏）——不出独立卡，只在回合末「记录 N 条」归并行里计数并列出
    *  标题。模型主动调 memory_save / progress_update 走工具条目；两路来源不相交
@@ -258,7 +261,10 @@ interface AgentState {
   respondClarify: (questionId: string, answers: string[], freeText?: string) => void;
   /** 运行中子任务取消（探查/专家/终端后台命令通用） */
   cancelRun: (runId: string) => void;
-  /** 中断当前轮（2026-11-11：取代旧暂停/恢复——收口 idle，会话保留可继续追问） */
+  /** 中断指定会话的当前轮（2026-12-02 IM 聊天页停止入口：embedded 会话往往不是
+   *  activeSessionId，不能只认工作台当前会话）——收口 idle，会话保留可继续追问 */
+  stopSession: (sessionId: string) => void;
+  /** 中断当前会话的轮（2026-11-11：取代旧暂停/恢复——收口 idle，会话保留可继续追问） */
   stopActive: () => void;
   /** 回合续跑（2026-12-02）：上一回合因模型/网关失败中断后原样重发（不追加用户消息，
    *  历史完整）。被拒（上一回合已正常结束/会话不存在）落系统提示行 */
@@ -505,6 +511,29 @@ const STEP_LIMIT_HINT = '本回合步数已尽，回复「继续」接续';
  *  共用——2026-12-02：模型回复被输出长度上限截断，此前按正常完成静默收口） */
 const TRUNCATED_HINT = '回复达到输出长度上限被截断，可回复「继续」让其接着写';
 
+/** 用户中断提示卡文案（单源：直播 stateChanged(reason=user-interrupt) 与重开回放
+ *  turnInterrupted 共用——2026-12-02 用户报修：点「停止」后回合静默收口，半截回复
+ *  看着像正常说完，没有任何「被你停掉」的标记） */
+const INTERRUPTED_HINT = '已停止：你手动中断了本轮，可继续追问';
+
+/** 未决门控作废（2026-12-02 用户报修「审批/提问弹窗在停止后没有一起关闭」）：
+ *  回合收口后不可能再有未决审批/提问——运行时的等待循环必先作废（cancelled）。
+ *  三道保证里的前两道在此：点「停止」本地先行（运行时要等 1s 轮询才回传 cancelled，
+ *  弹层应点击即关）+ 终态 stateChanged 兜底（镜像在途丢失、运行时不发事件的收口
+ *  路径）；第三道=运行时镜像事件本身（permissionResponse/clarifyResponse，未决
+ *  才写，幂等）。无未决条目返回原数组（引用不变不触发渲染） */
+function voidPendingGates(list: StreamItem[]): StreamItem[] {
+  if (!list.some((it) => (it.kind === 'permission' && it.outcome === null) || (it.kind === 'clarify' && it.answer === null))) {
+    return list;
+  }
+  const at = Date.now();
+  return list.map((it) => {
+    if (it.kind === 'permission' && it.outcome === null) return { ...it, outcome: { decision: 'cancelled' as const, at } };
+    if (it.kind === 'clarify' && it.answer === null) return { ...it, answer: { decision: 'cancelled' as const, answers: '', at } };
+    return it;
+  });
+}
+
 /** 历史条目 → 流条目（回合气泡同构渲染；key 前缀 h- 区分直播条目。
  *  工具行合成 call/result 事件（args=脱敏 JSON 串 parse——D33 §3.4 WAL 补记后
  *  重启回放工具卡保真；旧行无 args → {} 降级）；reasoning 行→思考条目、
@@ -525,6 +554,9 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
     case 'turnLimit':
       // 步数收口提示卡（2026-12-01 软化）：重开回放与直播同文案（STEP_LIMIT_HINT 单源）
       return { kind: 'system', key: `h-l${i}`, text: STEP_LIMIT_HINT };
+    case 'turnInterrupted':
+      // 用户中断提示（2026-12-02）：重开回放与直播同文案（INTERRUPTED_HINT 单源）
+      return { kind: 'system', key: `h-i${i}`, text: INTERRUPTED_HINT, reason: 'user-interrupt' };
     case 'tool':
       return {
         kind: 'tool',
@@ -996,9 +1028,22 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     void bridge.cancelRun(runId).catch(() => undefined);
   },
 
+  stopSession: (sid) => {
+    if (!sid) return;
+    // 弹层点击即关：未决审批/提问本地先行作废（见 voidPendingGates）——运行时
+    // 等待循环 1s 轮询查中断旗，回传 cancelled 最长滞后 1s，这期间弹层不该还挂着
+    set((s) => {
+      const cur = s.streams[sid];
+      if (!cur) return s;
+      const cleared = voidPendingGates(cur);
+      return cleared === cur ? s : { streams: { ...s.streams, [sid]: cleared } };
+    });
+    void bridge.interrupt(sid).catch(() => undefined);
+  },
+
   stopActive: () => {
     const sid = get().activeSessionId;
-    if (sid) void bridge.interrupt(sid).catch(() => undefined);
+    if (sid) get().stopSession(sid);
   },
 
   resumeTurn: (sessionId) => {
@@ -1229,14 +1274,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           }
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
-          let streams = s.streams;
-          // 非干净收口的流尾提示（2026-12-02 回合生命周期）：步数耗尽 / 输出截断；
-          // 模型/网关失败的收尾卡由 error 事件自带（turn 字段），不在此重复
+          // 未决门控兜底作废（见 voidPendingGates）：回合已收口，仍显示为等待的审批/
+          // 提问都是残留——不经「停止」按钮的收口路径、镜像在途丢失、旧运行时不回传
+          const cur = s.streams[event.sessionId];
+          const cleared = cur ? voidPendingGates(cur) : undefined;
+          let streams = cleared && cleared !== cur ? { ...s.streams, [event.sessionId]: cleared } : s.streams;
+          // 非干净收口的流尾提示（2026-12-02 回合生命周期）：步数耗尽 / 输出截断 /
+          // 用户中断；模型/网关失败的收尾卡由 error 事件自带（turn 字段），不在此重复
           const hint =
-            event.reason === 'steps_exhausted' ? STEP_LIMIT_HINT : event.reason === 'truncated' ? TRUNCATED_HINT : null;
+            event.reason === 'user-interrupt'
+              ? { text: INTERRUPTED_HINT, reason: 'user-interrupt' as const }
+              : event.reason === 'steps_exhausted'
+                ? { text: STEP_LIMIT_HINT }
+                : event.reason === 'truncated'
+                  ? { text: TRUNCATED_HINT }
+                  : null;
           if (hint) {
-            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: hint };
-            streams = { ...s.streams, [event.sessionId]: [...(s.streams[event.sessionId] ?? []), item] };
+            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: hint.text, reason: hint.reason };
+            streams = { ...streams, [event.sessionId]: [...(streams[event.sessionId] ?? []), item] };
           }
           const list = streams[event.sessionId] ?? [];
           const last = list.length > 0 ? list[list.length - 1] : undefined;
@@ -1268,18 +1323,19 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
         case 'permissionResponse': {
-          // 宿主回执镜像（多端/快捷键一致）；已落定终态的保持原样
+          // 宿主回执镜像（多端/快捷键一致）；已落定终态的保持原样。本地先行落定后
+          // 镜像必到一次（2026-12-02 起运行时真的回传）——无未决匹配不产生新状态，
+          // 否则每次审批整条流白重渲一次
           const list = s.streams[event.sessionId] ?? [];
-          return {
-            streams: {
-              ...s.streams,
-              [event.sessionId]: list.map((it) =>
-                it.kind === 'permission' && it.request.requestId === event.requestId && it.outcome === null
-                  ? { ...it, outcome: { decision: event.decision, scope: event.scope, at: Date.now() } }
-                  : it,
-              ),
-            },
-          };
+          let changed = false;
+          const next = list.map((it) => {
+            if (it.kind === 'permission' && it.request.requestId === event.requestId && it.outcome === null) {
+              changed = true;
+              return { ...it, outcome: { decision: event.decision, scope: event.scope, at: Date.now() } };
+            }
+            return it;
+          });
+          return changed ? { streams: { ...s.streams, [event.sessionId]: next } } : s;
         }
         case 'clarifyRequest': {
           // D20：提问卡入流 + 系统通知（不超时——无 permTimers 同款倒计时）
@@ -1289,18 +1345,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
         case 'clarifyResponse': {
-          // 宿主回执镜像（多端一致）；answered=答案串 / cancelled=用户中断
+          // 宿主回执镜像（多端一致）；answered=答案串 / cancelled=用户中断。
+          // 无未决匹配不产生新状态（同 permissionResponse）
           const list = s.streams[event.sessionId] ?? [];
-          return {
-            streams: {
-              ...s.streams,
-              [event.sessionId]: list.map((it) =>
-                it.kind === 'clarify' && it.request.questionId === event.questionId && it.answer === null
-                  ? { ...it, answer: { decision: event.decision, answers: event.answers, at: Date.now() } }
-                  : it,
-              ),
-            },
-          };
+          let changed = false;
+          const next = list.map((it) => {
+            if (it.kind === 'clarify' && it.request.questionId === event.questionId && it.answer === null) {
+              changed = true;
+              return { ...it, answer: { decision: event.decision, answers: event.answers, at: Date.now() } };
+            }
+            return it;
+          });
+          return changed ? { streams: { ...s.streams, [event.sessionId]: next } } : s;
         }
         case 'modelSwitched': {
           // 2026-11-12 用户口径：切换提示不进回复气泡（chip 即时反映模型，

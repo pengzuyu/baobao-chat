@@ -18,7 +18,7 @@
 
 import { memo, useMemo, useState, type ReactNode } from 'react';
 import { Button, Spin, Typography, theme } from 'antd';
-import { AlertCircle, CheckCircle2, ChevronRight, RotateCcw, Send } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ChevronRight, CircleStop, RotateCcw, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
 import { agentStatsText, Elapsed, isPlanTool, isRecordTool } from '../../../../shared/components/AgentProcessCard';
 import { stagesFromStream } from '../../../im/agent/embedded';
@@ -277,6 +277,9 @@ export const TurnBlock = memo(
     const lastAnswer = lastAnswerIdx >= 0 ? (items[lastAnswerIdx] as Extract<StreamItem, { kind: 'agentText' }>) : null;
 
     const turnFailed = items.some((it) => it.kind === 'error');
+    // 用户中断收口（2026-12-02）：流尾的「已停止」提示行带 reason 标记——中断的回合
+    // 不是完成，折叠行不打绿勾（与提示行自相矛盾），换停止图标
+    const turnInterrupted = items.some((it) => it.kind === 'system' && it.reason === 'user-interrupt');
     // 未决审批/提问/错误不可折叠藏起（口径延续）
     const hasBlocking = processItems.some(
       (it) =>
@@ -329,9 +332,12 @@ export const TurnBlock = memo(
               aria-hidden
               style={{ transform: showProcess ? 'rotate(90deg)' : 'none', transition: 'transform .2s', color: token.colorTextTertiary }}
             />
-            {/* 失败收口的回合不打绿勾（2026-12-02：此前出错回合的折叠行照样显「✓」） */}
+            {/* 失败收口的回合不打绿勾（2026-12-02：此前出错回合的折叠行照样显「✓」）；
+                用户停止的回合同理（停止图标，回合未完成） */}
             {turnFailed ? (
               <AlertCircle size={12} aria-hidden style={{ color: token.colorError }} />
+            ) : turnInterrupted ? (
+              <CircleStop size={12} aria-hidden style={{ color: token.colorTextTertiary }} />
             ) : (
               <CheckCircle2 size={12} aria-hidden style={{ color: token.colorSuccess }} />
             )}

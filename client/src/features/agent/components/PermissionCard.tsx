@@ -42,7 +42,9 @@ export function scopeLabel(s?: GrantScope): string {
 export function permissionSettledText(item: PermissionItem): { text: string; tone: 'ok' | 'dim' } | null {
   const { outcome } = item;
   if (outcome === null) return null;
-  if (outcome.decision === 'cancelled') return { text: '审批已作废（会话暂停/紧急停止）', tone: 'dim' };
+  // cancelled=「停止」中断时运行时主动作废（2026-11-25 起审批不超时，唯一作废来源
+  // 就是用户停止/紧急停止；旧文案「会话暂停」已无此语义）
+  if (outcome.decision === 'cancelled') return { text: '审批已作废（会话已停止）', tone: 'dim' };
   if (outcome.decision === 'deny') return { text: '拒绝执行', tone: 'dim' };
   return { text: `审批通过 · ${scopeLabel(outcome.scope)}`, tone: 'ok' };
 }
