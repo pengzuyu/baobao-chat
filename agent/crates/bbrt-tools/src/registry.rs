@@ -165,8 +165,14 @@ mod tests {
     #[test]
     fn 内置清单_风险级与类别映射() {
         let reg = ToolRegistry::builtin();
-        // D13-A2 行 1：只读
-        for name in ["read_file", "list_dir", "glob_files", "grep_files"] {
+        // D13-A2 行 1：只读（vision_analyze 看图同档——本体只读不落盘）
+        for name in [
+            "read_file",
+            "list_dir",
+            "glob_files",
+            "grep_files",
+            "vision_analyze",
+        ] {
             let d = reg.get(name).unwrap_or_else(|| panic!("{name} 未注册"));
             assert_eq!(d.category, ActionCategory::ReadOnly, "{name}");
             assert_eq!(d.risk, RiskLevel::Low, "{name}");

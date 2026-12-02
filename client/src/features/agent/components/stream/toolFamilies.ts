@@ -7,6 +7,7 @@
 
 import {
   Brain,
+  Eye,
   FilePen,
   FilePlus,
   FileSearch,
@@ -87,6 +88,10 @@ export function classifyTool(tool: string): ToolFamilyMeta {
       // 子 agent 通用派发入口（2026-11-26 起由主 Agent 显式工具调用发起）：
       // 卡上动作词用「派发子 agent」，子任务过程走子 Agent 卡/侧栏 run 流
       return { family: 'generic', label: '派发子 agent', icon: Radar };
+    case 'vision_analyze':
+      // 图片识别（2026-12-02 转述路径）：结果=图片的文字描述，走 generic 展开
+      // （参数行 + 描述正文）；头部关键参数=图片路径（generic 首个字符串值）
+      return { family: 'generic', label: '看图', icon: Eye };
     default:
       break;
   }

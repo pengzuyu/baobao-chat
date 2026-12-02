@@ -31,8 +31,15 @@ use bbrt_sec::sandbox::path::{is_sensitive_file, read_realpath};
 
 use super::{deny, ExecEnv, ToolBlock};
 
-/// 读工具参数名（path 可缺省=工作区，四个读工具同口径）
-pub(crate) const READ_TOOLS: &[&str] = &["read_file", "list_dir", "glob_files", "grep_files"];
+/// 读工具清单（path 缺省=工作区根；vision_analyze 看图读盘同口径——inbox 附件
+/// 自动授权、工作区外读弹卡、敏感红卡仅本次，全部复用既有读审批）
+pub(crate) const READ_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "glob_files",
+    "grep_files",
+    "vision_analyze",
+];
 
 /// 工具名是否读审批适用
 pub(crate) fn is_read_tool(tool: &str) -> bool {

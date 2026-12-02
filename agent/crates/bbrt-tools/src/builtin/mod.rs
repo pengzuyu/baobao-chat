@@ -28,6 +28,7 @@ pub mod search;
 pub mod sessions;
 pub mod skill;
 pub mod subagent;
+pub mod vision;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -237,4 +238,8 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由
     // 主 Agent 以工具调用显式发起——前置隐藏判定 planner 退役）
     registry.register(subagent::spawn_subagents_def());
+    // 图片识别（2026-12-02）：转述路径——图片经会话附件管线转 data URL 后发给
+    // 会话当前模型看图转文字（执行体在 pipeline dispatch——模型客户端经
+    // ToolsConfig.model 注入，模型按会话登记表路由）
+    registry.register(vision::vision_analyze_def());
 }

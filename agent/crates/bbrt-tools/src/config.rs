@@ -69,6 +69,10 @@ pub struct ToolsConfig {
     /// session_search 的数据源——项目登记表与会话事件索引都在这里；逐查询取锁）。
     /// None=未装配（单测/嵌入式）→ 三个工具降级返回不可用提示
     pub store: Option<Arc<Mutex<bbrt_store::Store>>>,
+    /// 模型客户端（vision_analyze 看图调用用：与主对话同一 AigwClient 单例，
+    /// 具体模型按会话登记表 set_session_model 路由）。None=未装配（单测/嵌入式）
+    /// → vision_analyze 降级返回不可用提示
+    pub model: Option<Arc<dyn bbrt_aigw::ChatClient>>,
 }
 
 impl ToolsConfig {
@@ -95,6 +99,7 @@ impl ToolsConfig {
             default_workspace: None,
             skills: None,
             store: None,
+            model: None,
         }
     }
 
@@ -143,6 +148,7 @@ impl Default for ToolsConfig {
             default_workspace: None,
             skills: None,
             store: None,
+            model: None,
         }
     }
 }

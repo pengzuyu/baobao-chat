@@ -188,7 +188,10 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "list_plugins" | "list_projects" | "use_project" | "session_search"
         // 技能装载与记忆读取（2026-11-26 补登记：ToolDef 早已声明只读，但本表漏项
         // 致其落兜底档——确认档逐次弹卡、工具卡风险级误标中危）
-        | "skill" | "memory_read" => {
+        | "skill" | "memory_read"
+        // 图片识别（2026-12-02：转述路径看图，本体只读不落盘；工作区外/敏感图的
+        // 读边界在读审批层表达——read_access READ_TOOLS 同步登记）
+        | "vision_analyze" => {
             Some(ActionCategory::ReadOnly)
         }
         // 记忆工具：仅写本机记忆目录（D15 §2.2 W1：风险级低，全档放行，
@@ -801,6 +804,23 @@ mod tests {
                     "{tool} @ {mode:?} 只读工具应全档放行"
                 );
             }
+        }
+    }
+
+    /// 图片识别 vision_analyze 归只读档：三档全放行（本体不落盘，读边界在读
+    /// 审批层）。回归背景：薄门面工具只在注册表登记、不补 static_category 会落
+    /// 兜底的任意命令档——确认档逐次弹卡、工具卡风险级误标中危
+    #[test]
+    fn vision_analyze_is_readonly_in_all_modes() {
+        let f = Fixture::new();
+        let args = json!({"path": "inbox/shot.png", "question": "图里有什么"});
+        let c = call("vision_analyze", &args);
+        assert_eq!(classify_action(&c, &f.ctx()), ActionCategory::ReadOnly);
+        for mode in MODES {
+            assert!(
+                matches!(permission_gate(mode, &c, &f.ctx()), Decision::Allow { .. }),
+                "vision_analyze @ {mode:?} 应全档放行"
+            );
         }
     }
 

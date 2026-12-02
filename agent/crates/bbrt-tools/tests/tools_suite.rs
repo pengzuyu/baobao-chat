@@ -2075,3 +2075,309 @@ fn 读审批_波浪号路径展开后正确判定() {
         CheckOutcome::NeedConfirm { .. }
     ));
 }
+
+// ---------------------------------------------------------------------------
+// vision_analyze（2026-12-02）：转述路径看图——会话模型跟随 / region 裁剪 /
+// 读审批复用 / 模型客户端注入（假 ChatClient 捕获请求断言 wire 形态）
+// ---------------------------------------------------------------------------
+
+/// 假视觉模型：捕获请求 + 固定回复（fail=true 时返回 400 模拟模型不支持图片）
+struct FakeVisionModel {
+    requests: Arc<Mutex<Vec<bbrt_aigw::ChatRequest>>>,
+    reply: String,
+    fail: bool,
+}
+
+impl bbrt_aigw::ChatClient for FakeVisionModel {
+    fn chat(
+        &self,
+        req: &bbrt_aigw::ChatRequest,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<bbrt_aigw::StreamEvent, bbrt_aigw::AigwError>> + Send>,
+        bbrt_aigw::AigwError,
+    > {
+        self.requests.lock().unwrap().push(req.clone());
+        if self.fail {
+            return Err(bbrt_aigw::AigwError::HttpStatus {
+                code: 400,
+                detail: "image input not supported".into(),
+            });
+        }
+        Ok(Box::new(
+            vec![
+                Ok(bbrt_aigw::StreamEvent::TextDelta {
+                    text: self.reply.clone(),
+                }),
+                Ok(bbrt_aigw::StreamEvent::Done {
+                    finish: bbrt_aigw::FinishReason::Stop,
+                    usage: bbrt_aigw::Usage::default(),
+                    model: None,
+                }),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+/// vision 夹具：工作区 + 会话表（sess-daily=日常→ws/user-ws）+ 假模型注入
+struct VisionFixture {
+    #[allow(dead_code)] // 保留目录存活
+    ws: tempfile::TempDir,
+    ex: PipelineExecutor,
+    requests: Arc<Mutex<Vec<bbrt_aigw::ChatRequest>>>,
+}
+
+impl VisionFixture {
+    fn new(reply: &str) -> Self {
+        Self::build(reply, false)
+    }
+
+    fn build(reply: &str, fail: bool) -> Self {
+        let ws = tempfile::tempdir().expect("ws");
+        let reg = {
+            let r = bbrt_session::SessionWorkspaces::new();
+            r.set("sess-daily", None);
+            r
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut cfg = ToolsConfig::new(ws.path());
+        cfg.policy = Some(ToolPolicy::default());
+        cfg.default_workspace = Some(ws.path().join("user-ws"));
+        cfg.session_workspaces = Some(reg);
+        cfg.model = Some(Arc::new(FakeVisionModel {
+            requests: Arc::clone(&requests),
+            reply: reply.into(),
+            fail,
+        }));
+        Self {
+            ws,
+            ex: PipelineExecutor::new(Arc::new(cfg)),
+            requests,
+        }
+    }
+
+    fn captured(&self) -> Vec<bbrt_aigw::ChatRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn vision_call(path: &Path, question: &str, region: Option<[i64; 4]>) -> ToolInvocation {
+    let mut args = serde_json::json!({
+        "path": path.to_string_lossy(),
+        "question": question,
+    });
+    if let Some(r) = region {
+        args["region"] = serde_json::json!(r);
+    }
+    call_in("vision_analyze", args, "sess-daily")
+}
+
+/// 夹具 PNG（父目录不存在则创建）
+fn write_test_png(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let img = image::RgbImage::from_fn(w, h, |x, _| image::Rgb([(x % 256) as u8, 200, 100]));
+    let p = dir.join(name);
+    img.save_with_format(&p, image::ImageFormat::Png).unwrap();
+    p
+}
+
+/// 解码 data URL 里的图片，返回 (宽, 高)
+fn data_url_dims(url: &str) -> (u32, u32) {
+    use base64::Engine;
+    let b64 = url.split_once("base64,").expect("data url").1;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap();
+    let img = image::load_from_memory(&bytes).unwrap();
+    (img.width(), img.height())
+}
+
+/// happy path：转述回流 + 请求 wire 形态（单条多模态 user 消息/会话模型跟随）+
+/// region 字节同步（发出的图就是裁剪区——参考项目 payload 不同步回归）
+#[test]
+fn vision_analyze_转述回流_请求带图与会话模型跟随_region字节同步() {
+    let f = VisionFixture::new("A red square on white background.");
+    let png = write_test_png(&f.ws.path().join("user-ws"), "shot.png", 320, 200);
+
+    // 会话模型登记（生产路径每轮 turn 开始由 loop_runner 推送；测试直推）
+    f.ex.set_session_model("sess-daily", "p:9:glm-4.5v");
+    let c = vision_call(&png, "什么颜色？", Some([10, 20, 110, 70]));
+    assert!(
+        matches!(
+            f.ex.check(PermissionMode::Ask, &c),
+            CheckOutcome::Allow { .. }
+        ),
+        "工作区内只读读图应免审批"
+    );
+    let (summary, truncated, exit_code, _) = ok_of(f.ex.execute(PermissionMode::Ask, &c));
+    assert_eq!(exit_code, None);
+    assert!(!truncated);
+    assert!(summary.contains("Image analysis"), "{summary}");
+    assert!(summary.contains("A red square"), "{summary}");
+    assert!(summary.contains("shot.png"), "{summary}");
+
+    let reqs = f.captured();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    // 会话模型跟随：请求 model=登记值
+    assert_eq!(req.model, "p:9:glm-4.5v");
+    // 单条多模态 user 消息：文本段带问题、图像段 data URL、无工具无思考
+    assert_eq!(req.messages.len(), 1);
+    assert_eq!(req.messages[0].role, "user");
+    assert!(req.tools.is_empty());
+    assert!(req.thinking.is_none());
+    let bbrt_aigw::MessageContent::Parts(parts) = &req.messages[0].content else {
+        panic!("应为 Parts: {:?}", req.messages[0].content);
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(
+        &parts[0],
+        bbrt_aigw::ContentPart::Text { text } if text.contains("什么颜色？")
+    ));
+    let url = match &parts[1] {
+        bbrt_aigw::ContentPart::ImageUrl { image_url } => &image_url.url,
+        other => panic!("第二段应为图像: {other:?}"),
+    };
+    assert!(url.starts_with("data:image/jpeg;base64,"));
+    // region [10,20,110,70] 对 320×200：发出去的就是 100×50 裁剪区
+    assert_eq!(data_url_dims(url), (100, 50));
+}
+
+/// 未登记会话回默认档（与主循环缺省口径一致）；无 region 读全图（小图不缩放）
+#[test]
+fn vision_analyze_未登记会话回默认档_无region读全图() {
+    let f = VisionFixture::new("full image description");
+    let png = write_test_png(&f.ws.path().join("user-ws"), "small.png", 64, 32);
+    let c = vision_call(&png, "describe", None);
+    let (summary, ..) = ok_of(f.ex.execute(PermissionMode::Ask, &c));
+    assert!(summary.contains("full image description"), "{summary}");
+    assert!(summary.contains("small.png"), "{summary}");
+    let reqs = f.captured();
+    assert_eq!(reqs[0].model, bbrt_session::DEFAULT_MODEL_ALIAS);
+    let bbrt_aigw::MessageContent::Parts(parts) = &reqs[0].messages[0].content else {
+        panic!("应为 Parts");
+    };
+    let url = match &parts[1] {
+        bbrt_aigw::ContentPart::ImageUrl { image_url } => &image_url.url,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(data_url_dims(url), (64, 32), "小图不放大不缩放");
+}
+
+/// 越界 region：显式报错带实际尺寸（模型可自愈），不 clamp、不发起模型调用
+#[test]
+fn vision_analyze_region越界报错带实际尺寸() {
+    let f = VisionFixture::new("never called");
+    let png = write_test_png(&f.ws.path().join("user-ws"), "shot.png", 320, 200);
+    let c = vision_call(&png, "x", Some([0, 0, 999, 999]));
+    let (code, msg) = blocked_code(f.ex.execute(PermissionMode::Ask, &c));
+    assert_eq!(code, 8002, "{msg}");
+    assert!(msg.contains("320x200"), "{msg}");
+    assert!(f.captured().is_empty(), "越界不应发起模型调用");
+}
+
+/// 非图片/损坏文件：解码失败文案清晰，不发起模型调用
+#[test]
+fn vision_analyze_非图片解码失败() {
+    let f = VisionFixture::new("never");
+    let dir = f.ws.path().join("user-ws");
+    fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("fake.png");
+    fs::write(&p, b"not an image").unwrap();
+    let c = vision_call(&p, "x", None);
+    let (code, msg) = blocked_code(f.ex.execute(PermissionMode::Ask, &c));
+    assert_eq!(code, 8002, "{msg}");
+    assert!(msg.contains("无法解码图片"), "{msg}");
+    assert!(f.captured().is_empty());
+}
+
+/// 模型调用失败：错误透传（含网关原文）——常见于当前模型不支持图片输入
+#[test]
+fn vision_analyze_模型调用失败透传() {
+    let f = VisionFixture::build("never", true);
+    let png = write_test_png(&f.ws.path().join("user-ws"), "shot.png", 64, 32);
+    let c = vision_call(&png, "x", None);
+    let (code, msg) = blocked_code(f.ex.execute(PermissionMode::Ask, &c));
+    assert_eq!(code, 8002, "{msg}");
+    assert!(msg.contains("视觉模型调用失败"), "{msg}");
+    assert!(msg.contains("image input not supported"), "{msg}");
+}
+
+/// 客户端未装配（旧壳/嵌入式）：明确拒绝不 panic
+#[test]
+fn vision_analyze_客户端未装配拒绝() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = ToolsConfig::new(ws.path());
+    cfg.policy = Some(ToolPolicy::default());
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+    let png = write_test_png(ws.path(), "shot.png", 64, 32);
+    let c = call(
+        "vision_analyze",
+        serde_json::json!({"path": png.to_string_lossy(), "question": "x"}),
+    );
+    let (code, msg) = blocked_code(ex.execute(PermissionMode::Ask, &c));
+    assert_eq!(code, 8002, "{msg}");
+    assert!(msg.contains("模型客户端未装配"), "{msg}");
+}
+
+/// 工作区外读图：读审批复用（Ask 档弹卡 / full-auto 放行）——inbox 附件经
+/// register_attachments 自动放行同 read_file 口径
+#[test]
+fn vision_analyze_工作区外读弹审批卡_fullauto放行() {
+    let f = VisionFixture::new("outside desc");
+    let outside = tempfile::tempdir().expect("outside");
+    let png = write_test_png(outside.path(), "shot.png", 64, 32);
+    let c = vision_call(&png, "x", None);
+    assert!(matches!(
+        f.ex.check(PermissionMode::Ask, &c),
+        CheckOutcome::NeedConfirm { .. }
+    ));
+    assert!(matches!(
+        f.ex.check(PermissionMode::FullAuto, &c),
+        CheckOutcome::Allow { .. }
+    ));
+    // full-auto 直接执行成功
+    let (summary, ..) = ok_of(f.ex.execute(PermissionMode::FullAuto, &c));
+    assert!(summary.contains("outside desc"), "{summary}");
+}
+
+/// 超长描述截断标注（工具结果直接进主对话上下文，防一次看图吃穿预算）
+#[test]
+fn vision_analyze_超长描述截断标注() {
+    let long = "很长的描述。".repeat(1000); // 6000 字符
+    let f = VisionFixture::new(&long);
+    let png = write_test_png(&f.ws.path().join("user-ws"), "shot.png", 64, 32);
+    let c = vision_call(&png, "x", None);
+    let (summary, truncated, ..) = ok_of(f.ex.execute(PermissionMode::Ask, &c));
+    assert!(truncated);
+    assert!(
+        summary.chars().count() < long.chars().count(),
+        "截断后不应超过上限+头部: {}",
+        summary.chars().count()
+    );
+}
+
+/// 附件自动授权复用：inbox 里的图（用户引用附件预取落盘后登记）免审批直接看
+#[test]
+fn vision_analyze_附件登记免审批() {
+    let f = VisionFixture::new("inbox desc");
+    let inbox = f.ws.path().join("user-ws").join("inbox");
+    fs::create_dir_all(&inbox).unwrap();
+    let png = write_test_png(&inbox, "paste-1.png", 64, 32);
+    // 工作区内本就免审批；这里验证登记路径（工作区外场景同 read_file 测试覆盖）
+    let atts = vec![bbrt_context::AttachmentRef {
+        path: png.to_string_lossy().into_owned(),
+        kind: bbrt_context::AttachmentKind::Image,
+        name: "paste-1.png".into(),
+        size: 100,
+        mime: Some("image/png".into()),
+    }];
+    f.ex.register_attachments("sess-daily", &atts);
+    let c = vision_call(&png, "x", None);
+    assert!(matches!(
+        f.ex.check(PermissionMode::Ask, &c),
+        CheckOutcome::Allow { .. }
+    ));
+    let (summary, ..) = ok_of(f.ex.execute(PermissionMode::Ask, &c));
+    assert!(summary.contains("inbox desc"), "{summary}");
+}

@@ -96,10 +96,9 @@ impl std::fmt::Display for ImageLoadError {
     }
 }
 
-/// 读盘 → 缩放 → JPEG → base64 data URL。
-///
-/// 透明底铺白（JPEG 无 alpha，不铺会变黑底）；GIF/WebP 动图只取首帧。
-pub fn load_image_data_url(path: &str) -> Result<String, ImageLoadError> {
+/// 读盘 + 大小/像素上限检查 + 解码（[`load_image_data_url`] 与
+/// [`load_image_region_data_url`] 共用）。
+fn open_image_checked(path: &str) -> Result<DynamicImage, ImageLoadError> {
     let meta = std::fs::metadata(path).map_err(|_| ImageLoadError::NotFound)?;
     if !meta.is_file() {
         return Err(ImageLoadError::NotFound);
@@ -112,6 +111,12 @@ pub fn load_image_data_url(path: &str) -> Result<String, ImageLoadError> {
     if w * h > MAX_IMAGE_PIXELS {
         return Err(ImageLoadError::TooLarge);
     }
+    Ok(img)
+}
+
+/// 缩放到最长边 + 铺白 + JPEG q85 → base64 data URL（两条加载路径共用出码）。
+fn encode_jpeg_data_url(img: DynamicImage) -> Result<String, ImageLoadError> {
+    let (w, h) = (u64::from(img.width()), u64::from(img.height()));
     // 最长边超限才缩放（thumbnail 保持宽高比、落在 MAX_EDGE×MAX_EDGE 内；小图不放大）
     let scaled = if w.max(h) > u64::from(MAX_EDGE) {
         img.thumbnail(MAX_EDGE, MAX_EDGE)
@@ -135,6 +140,62 @@ pub fn load_image_data_url(path: &str) -> Result<String, ImageLoadError> {
         "data:image/jpeg;base64,{}",
         base64::engine::general_purpose::STANDARD.encode(buf)
     ))
+}
+
+/// 读盘 → 缩放 → JPEG → base64 data URL。
+///
+/// 透明底铺白（JPEG 无 alpha，不铺会变黑底）；GIF/WebP 动图只取首帧。
+pub fn load_image_data_url(path: &str) -> Result<String, ImageLoadError> {
+    let img = open_image_checked(path)?;
+    encode_jpeg_data_url(img)
+}
+
+/// 带区域裁剪加载的失败原因（`vision_analyze` 工具用；越界带实际尺寸供模型自愈）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegionError {
+    /// 文件层面失败（不存在/超大/解码失败），原因同 [`ImageLoadError`]
+    File(ImageLoadError),
+    /// region 四元组非法（x1>=x2 或 y1>=y2）
+    InvalidRegion,
+    /// region 超出图片边界（带实际宽高；不 clamp——钳制出的区域非调用方预期，
+    /// 描述失真且难排查，显式报错让模型按实际尺寸下一轮自愈）
+    OutOfBounds { width: u32, height: u32 },
+}
+
+impl std::fmt::Display for RegionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegionError::File(e) => write!(f, "{e}"),
+            RegionError::InvalidRegion => {
+                write!(f, "invalid region: require x1 < x2 and y1 < y2")
+            }
+            RegionError::OutOfBounds { width, height } => {
+                write!(f, "region out of bounds: image is {width}x{height}")
+            }
+        }
+    }
+}
+
+/// 读盘 → region 裁剪 → 缩放 → JPEG → base64 data URL。
+///
+/// region=[x1,y1,x2,y2] 像素坐标（左上/右下）。裁剪在缩放前应用（裁剪区保留
+/// 全分辨率）；裁剪生效后缩放/编码均从裁剪后像素走——发出去的字节必须就是
+/// 裁剪区，否则 region 语义静默失效。
+pub fn load_image_region_data_url(path: &str, region: [u32; 4]) -> Result<String, RegionError> {
+    let [x1, y1, x2, y2] = region;
+    if x1 >= x2 || y1 >= y2 {
+        return Err(RegionError::InvalidRegion);
+    }
+    let img = open_image_checked(path).map_err(RegionError::File)?;
+    let (w, h) = (img.width(), img.height());
+    if x2 > w || y2 > h {
+        return Err(RegionError::OutOfBounds {
+            width: w,
+            height: h,
+        });
+    }
+    let cropped = img.crop_imm(x1, y1, x2 - x1, y2 - y1);
+    encode_jpeg_data_url(cropped).map_err(RegionError::File)
 }
 
 /// alpha 通道铺白底合成（c·a + 255·(1−a)）
@@ -358,6 +419,60 @@ mod tests {
             Err(ImageLoadError::Decode)
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 解码 data URL 里的图片字节，返回 (宽, 高)
+    fn decode_dims(url: &str) -> (u32, u32) {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(url.split_once("base64,").unwrap().1)
+            .unwrap();
+        let img = image::load_from_memory(&bytes).unwrap();
+        (img.width(), img.height())
+    }
+
+    #[test]
+    fn 区域裁剪_发出字节即裁剪区_越界显式报错带实际尺寸() {
+        let (dir, path) = write_png("region.png", 320, 200);
+        // 合法裁剪：小图不触发缩放，解码尺寸必须==裁剪区（payload 同步回归）
+        let url = load_image_region_data_url(&path, [10, 20, 110, 70]).unwrap();
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+        assert_eq!(decode_dims(&url), (100, 50));
+        // 大图裁剪后仍超最长边 → 缩放生效
+        let (dir2, big) = write_png("region-big.png", 3000, 1000);
+        let url2 = load_image_region_data_url(&big, [0, 0, 3000, 1000]).unwrap();
+        assert_eq!(decode_dims(&url2), (1568, 523));
+        // 越界：x2/y2 超出实际尺寸 → 显式报错并带实际宽高（不 clamp）
+        assert_eq!(
+            load_image_region_data_url(&path, [0, 0, 999, 999]),
+            Err(RegionError::OutOfBounds {
+                width: 320,
+                height: 200
+            })
+        );
+        assert_eq!(
+            load_image_region_data_url(&path, [0, 0, 100, 201]),
+            Err(RegionError::OutOfBounds {
+                width: 320,
+                height: 200
+            })
+        );
+        // 逻辑非法 + 文件缺失
+        assert_eq!(
+            load_image_region_data_url(&path, [10, 10, 5, 50]),
+            Err(RegionError::InvalidRegion)
+        );
+        assert_eq!(
+            load_image_region_data_url("/nonexistent/bbc-att/none.png", [0, 0, 1, 1]),
+            Err(RegionError::File(ImageLoadError::NotFound))
+        );
+        let out = RegionError::OutOfBounds {
+            width: 320,
+            height: 200,
+        }
+        .to_string();
+        assert!(out.contains("320x200"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
     }
 
     #[test]

@@ -148,6 +148,23 @@ fn run() -> Result<(), String> {
     // D19 会话工作区表（manager 与 tools 管线共享：start/end 维护，
     // 工具执行按会话解析沙箱根）
     let session_workspaces = bbrt_session::SessionWorkspaces::new();
+    // 模型客户端先于工具管线装配（vision_analyze 看图调用与主对话/辅助调用
+    // 共用同一 AigwClient 单例）
+    let obo_for_model = Arc::clone(&obo);
+    let static_token = token.clone();
+    let model = Arc::new(AigwClient::new(&gateway, move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // D38 单票制：aigw 票受众=bbc-aigw；static_token 仅开发态兜底（拍板 6：
+        // 正式链路换票失败不回落主 access，缓存空=AigwClient 侧 401 降级）
+        obo_for_model
+            .lock()
+            .ok()
+            .and_then(|c| c.get(AUD_AIGW, now).map(str::to_string))
+            .unwrap_or_else(|| static_token.clone())
+    }));
     let tools = Arc::new(bbrt_tools::PipelineExecutor::new(bbrt_tools::ToolsConfig {
         // 策略必须显式 Some：None 会被 gate ①按"策略缺失=最严档 Ask"压回
         // （09 §7.4），会话模式全失效（full-auto 仍全量审批的根因）。桌面单机
@@ -168,22 +185,9 @@ fn run() -> Result<(), String> {
         // 任务感知工作台：list_projects / use_project / session_search 的数据源
         // （项目登记表 + 会话事件索引，本机 runtime.db）
         store: Some(store.clone()),
+        // vision_analyze：与主对话同一客户端单例（模型按会话登记表路由）
+        model: Some(model.clone()),
         ..Default::default()
-    }));
-    let obo_for_model = Arc::clone(&obo);
-    let static_token = token.clone();
-    let model = Arc::new(AigwClient::new(&gateway, move || {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // D38 单票制：aigw 票受众=bbc-aigw；static_token 仅开发态兜底（拍板 6：
-        // 正式链路换票失败不回落主 access，缓存空=AigwClient 侧 401 降级）
-        obo_for_model
-            .lock()
-            .ok()
-            .and_then(|c| c.get(AUD_AIGW, now).map(str::to_string))
-            .unwrap_or_else(|| static_token.clone())
     }));
     // D23/M2：公共层压实器接线（USER.md 超 3000 字时仅软条目进公司默认档凝缩，
     // 禁止/授权硬条目引擎侧结构性隔离不进 LLM；失败保留旧视图）

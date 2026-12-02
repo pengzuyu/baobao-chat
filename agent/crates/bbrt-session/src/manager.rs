@@ -435,6 +435,12 @@ impl SessionManager {
             runner.model_override = model_override.map(str::to_string);
             // 换模型后视觉降级标记失效（新模型可能支持图片输入，重新尝试）
             runner.reset_vision();
+            // 会话模型登记同步推给工具层（vision_analyze 看图跟随新模型）
+            let effective = runner
+                .model_override
+                .clone()
+                .unwrap_or_else(|| crate::DEFAULT_MODEL_ALIAS.to_string());
+            self.deps.tools.set_session_model(&sid, &effective);
             drop(guard);
             // 持久化（修既有缺陷：此前切换不回写 agent_session，重启即丢）
             if let Some(store) = &self.store {

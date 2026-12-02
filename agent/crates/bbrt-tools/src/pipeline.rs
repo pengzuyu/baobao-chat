@@ -64,6 +64,9 @@ pub struct PipelineExecutor {
     /// 读授权登记表（2026-11-26 读审批化：附件自动授权 + 读审批的会话票据；
     /// Arc 跨 session_env 克隆共享，子代理直调 execute 同表校验）
     read_access: std::sync::Arc<builtin::read_access::ReadAccess>,
+    /// 会话当前模型登记表（vision_analyze 看图调用用：每轮 turn 开始/切模型时
+    /// 经 set_session_model 推送，session_id → 生效模型引用；查不到回默认档）
+    session_models: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// D19 workspace 类工具（依赖会话工作目录做沙箱根；项目会话=项目目录，
@@ -76,6 +79,7 @@ const WORKSPACE_BOUND_TOOLS: &[&str] = &[
     "glob_files",
     "grep_files",
     "run_command",
+    "vision_analyze",
 ];
 
 impl PipelineExecutor {
@@ -114,6 +118,7 @@ impl PipelineExecutor {
             policies: std::sync::Mutex::new(std::collections::HashMap::new()),
             whitelist_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             read_access: Arc::new(builtin::read_access::ReadAccess::default()),
+            session_models: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -175,6 +180,17 @@ impl PipelineExecutor {
         let mut env = self.session_env(session_id);
         env.full_auto = mode == bbrt_sec::gate::PermissionMode::FullAuto;
         env
+    }
+
+    /// 会话生效模型引用（vision_analyze 看图调用用；未登记/未装配回默认档，
+    /// 与主循环缺省口径一致）
+    fn session_model_of(&self, session_id: &str) -> String {
+        self.session_models
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| bbrt_session::DEFAULT_MODEL_ALIAS.to_string())
     }
 
     /// D19 会话项目目录（memory_save 作用域路由用）：日常/未登记 → None（用户级）
@@ -537,6 +553,12 @@ impl ToolExecutor for PipelineExecutor {
             "glob_files" => builtin::search::glob_files(&env, &args),
             "grep_files" => builtin::search::grep_files(&env, &args),
             "run_command" => builtin::cmd::run(&env, &args),
+            "vision_analyze" => builtin::vision::analyze(
+                &env,
+                &args,
+                self.config.model.as_ref(),
+                &self.session_model_of(&call.session_id),
+            ),
             "http_fetch" => builtin::http::fetch(&env, &args),
             "memory_save" => {
                 let ws = self.session_ws_path(&call.session_id);
@@ -679,6 +701,15 @@ impl ToolExecutor for PipelineExecutor {
     fn register_attachments(&self, session_id: &str, attachments: &[bbrt_context::AttachmentRef]) {
         self.read_access
             .register_attachments(session_id, attachments);
+    }
+
+    /// 会话当前模型登记（vision_analyze 看图跟随主对话模型；每轮 turn 开始与
+    /// switch_model 时推送，幂等覆写）
+    fn set_session_model(&self, session_id: &str, model: &str) {
+        self.session_models
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.to_string(), model.to_string());
     }
 }
 

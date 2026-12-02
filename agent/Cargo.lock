@@ -166,6 +166,7 @@ dependencies = [
 name = "bbrt-tools"
 version = "0.1.15"
 dependencies = [
+ "base64",
  "bbrt-aigw",
  "bbrt-context",
  "bbrt-mcp",
@@ -174,6 +175,7 @@ dependencies = [
  "bbrt-sec",
  "bbrt-session",
  "bbrt-store",
+ "image",
  "regex",
  "serde",
  "serde_json",
