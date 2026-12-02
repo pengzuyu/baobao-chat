@@ -1,7 +1,8 @@
 /**
  * 消息动作可见性判定（D03 §4.1 INT-IM-25）：
  * 右键/长按菜单与悬浮操作条共用同一套显隐条件——
- * 组1：回复/引用/复制；组2：转发/收藏/多选；组3：编辑（本人 text ≤5min）/撤回（本人 ≤24h）。
+ * 组1：回复/复制；组2：转发/收藏/多选；组3：编辑（本人 text ≤5min）/撤回（本人 ≤24h）。
+ * （「引用」已并入「回复」——2026-12-02 用户拍板：产出消息同形态，仅聚焦差异无实际收益）
  * - 撤回占位（status=2，含实时转 system 形态与历史真值）：无任何操作
  * - system 消息：仅「复制」文案（§3.12 不参与回执/其余菜单）
  * - 服务端侧动作（转发/收藏/多选/编辑/撤回）须已落服务端（msgId 非空——sending/failed 乐观消息不可达）
@@ -18,8 +19,6 @@ export const MSG_RECALL_WINDOW_MS = 24 * 60 * 60 * 1000;
 export interface MsgActionVisibility {
   /** 组1：回复——插入引用条并聚焦输入框（携带 reply_to_seq 发送） */
   reply: boolean;
-  /** 组1：引用——只插入引用条，不预填文本不抢焦点 */
-  quote: boolean;
   /** 组1：复制——text/混排全量进剪贴板（richClipboard，粘贴可重现）；其余类型化 digest */
   copy: boolean;
   /** 组2：转发（PIM-10） */
@@ -38,7 +37,6 @@ export interface MsgActionVisibility {
 
 const NONE: MsgActionVisibility = {
   reply: false,
-  quote: false,
   copy: false,
   forward: false,
   favorite: false,
@@ -66,7 +64,6 @@ export function msgActionsVisible(msg: Message, myUid: string, now: number = Dat
   const mine = msg.senderId === myUid;
   return {
     reply: true,
-    quote: true,
     copy: true,
     // agent 卡不支持转发到其他会话（2026-11-20 拍板）：分享唯一出口=「发送到本会话」
     // （悬浮操作条按钮）；多选批量含 agent_card 的转发在 ChatPage openForward 兜底拦截

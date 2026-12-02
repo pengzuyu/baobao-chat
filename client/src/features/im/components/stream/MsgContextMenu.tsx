@@ -2,7 +2,8 @@
  * 消息统一右键/长按菜单（D03 §4.1 INT-IM-25）：
  * - 触发：气泡右键（桌面）/ 长按 500ms（触屏，MessageBubble 内合成）——本组件只负责呈现
  * - 分组（条件显隐共用 msgActionsVisible）：
- *   组1 回复 / 引用 / 复制；组2 转发 / 收藏 / 多选；组3 编辑（本人 text ≤5min）/ 撤回（本人 ≤24h）
+ *   组1 回复 / 复制；组2 转发 / 收藏 / 多选；组3 编辑（本人 text ≤5min）/ 撤回（本人 ≤24h）
+ *   （「引用」已并入「回复」（2026-12-02 用户拍板）：产出消息同形态，仅聚焦差异无实际收益）
  * - system 仅「复制」、撤回占位无菜单（由调用方判定后不打开）
  * - 定位：antd 无 context menu 组件——portal 到 body + 视口坐标 + 渲染后测量翻转
  *   （靠右→左移、靠底→上移）由本组件自持；菜单内容走 antd Menu（items/divider/danger）
@@ -15,7 +16,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Menu, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { BookMarked, Copy, Forward, ListChecks, Pencil, Quote, Reply, Star, Undo2 } from 'lucide-react';
+import { BookMarked, Copy, Forward, ListChecks, Pencil, Reply, Star, Undo2 } from 'lucide-react';
 import type { Message, SystemBody } from '../../model/types';
 import { digestOf } from '../../store/im';
 import { systemMessageText } from '../../pages/systemMessageRegistry';
@@ -29,7 +30,6 @@ export interface MenuAnchor {
 
 export interface MsgMenuActions {
   onReply: (m: Message) => void;
-  onQuote: (m: Message) => void;
   onCopy: (m: Message) => void;
   onForward: (m: Message) => void;
   onFavorite: (m: Message) => void;
@@ -123,7 +123,7 @@ export function MsgContextMenu({ message, myUid, anchor, onClose, ...actions }: 
   };
 
   // 分组存在性（决定组间分隔线）
-  const hasGroup1 = vis.reply || vis.quote || vis.copy;
+  const hasGroup1 = vis.reply || vis.copy;
   const hasGroup2 = vis.forward || vis.favorite || vis.saveKb || vis.multiSelect;
   const hasGroup3 = vis.edit || vis.recall;
 
@@ -131,9 +131,6 @@ export function MsgContextMenu({ message, myUid, anchor, onClose, ...actions }: 
   const items: MenuProps['items'] = [
     ...(vis.reply
       ? [{ key: 'reply', label: <MenuItemLabel icon={<Reply size={14} />} label="回复" action="reply" /> }]
-      : []),
-    ...(vis.quote
-      ? [{ key: 'quote', label: <MenuItemLabel icon={<Quote size={14} />} label="引用" action="quote" /> }]
       : []),
     ...(vis.copy
       ? [{ key: 'copy', label: <MenuItemLabel icon={<Copy size={14} />} label="复制" action="copy" /> }]
@@ -163,9 +160,6 @@ export function MsgContextMenu({ message, myUid, anchor, onClose, ...actions }: 
     switch (key) {
       case 'reply':
         run(actions.onReply);
-        break;
-      case 'quote':
-        run(actions.onQuote);
         break;
       case 'copy':
         run(actions.onCopy);

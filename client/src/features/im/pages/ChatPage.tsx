@@ -762,16 +762,12 @@ export function ChatPage() {
   const openMsgMenu = useCallback((m: Message, at: MenuAnchor) => {
     setMenuMsg({ msg: m, anchor: at });
   }, []);
-  /** 菜单动作：全部复用 bubbleActions 现有 handlers；回复/引用/复制为菜单新增语义 */
+  /** 菜单动作：全部复用 bubbleActions 现有 handlers；回复/复制为菜单新增语义
+   *  （「引用」已并入回复——2026-12-02 用户拍板：产出消息同形态，仅聚焦差异无实际收益） */
   const msgMenuActions: MsgMenuActions = {
     // 回复=携带引用发消息：插入引用条 + 聚焦输入框（聚焦已收编 bubbleActions.onReply）
     onReply: (m) => {
       bubbleActions.onReply(m);
-    },
-    // 引用=只插入引用条，不预填文本不抢焦点（现 MessageInput 引用条支持）
-    onQuote: (m) => {
-      setEditing(null);
-      setReplyTo(m);
     },
     // 复制（2026-12-01「混排一起复制」）：text 全文/图片/文件段一起进剪贴板
     // （richClipboard plain+html 双写，粘贴回输入框可整条重现）；其余类型旧 digest 文案
@@ -1109,6 +1105,14 @@ export function ChatPage() {
               const st = useImStore.getState();
               if (m.type === 'text') st.removeUploadSeg(m.convId, m.clientMsgId, idx);
               else st.removeLocalMessage(m.convId, m.clientMsgId);
+            }}
+            /* 撤回重编（2026-12-02 用户拍板）：占位条「重新编辑」→ 原文回草稿+聚焦输入框 */
+            onReedit={(msgId) => {
+              const text = useImStore.getState().recallReedit[msgId];
+              if (!text) return;
+              setEditing(null);
+              if (convId) setDraft(convId, text);
+              setAgentFocusTick((t) => t + 1);
             }}
             peerReadSeq={(convId && peerReadSeq[convId]) || 0}
             actions={m.type === 'system' ? undefined : bubbleActions}

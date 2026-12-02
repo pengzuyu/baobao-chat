@@ -21,6 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Flex, Image, Popover, Tag, Typography, message as antdMessage, theme } from 'antd';
 import { LoadingOutlined } from '@ant-design/icons';
 import { useAgentStore } from '../../agent/store/agent';
+import { useImStore } from '../store/im';
 import { getAgentBridge } from '../../agent/bridge';
 import { currentRoundItems, roundQuestionOf, roundReplyRef, stagesFromStream } from '../agent/embedded';
 import { sendBotText } from '../api/im';
@@ -57,7 +58,7 @@ import { ApplyCard } from './ApplyCard';
 import { EmojiPicker } from './EmojiPicker';
 import { hasAnyMsgAction, msgActionsVisible } from './stream/msgActions';
 import type { MenuAnchor } from './stream/MsgContextMenu';
-import { FileCardSeg, fitImgSize, InlineImageSeg } from './RichContent';
+import { FileCardSeg, fitImgSize, InlineImageSeg, useLightboxOrigin } from './RichContent';
 import { isBotTextMsg } from '../model/types';
 import type {
   ContentSeg,
@@ -140,6 +141,9 @@ interface MessageBubbleProps {
    *  （混排消息=移除该段并重排下标；独立附件消息=整条回收） */
   onUploadRetry?: (m: Message, idx: number) => void;
   onUploadRemove?: (m: Message, idx: number) => void;
+  /** 撤回重编（2026-12-02 用户拍板「撤回之后应该支持重新编辑」）：占位条「重新编辑」
+   *  点击 → 原文回草稿+聚焦输入框（store recallReedit 有原文才渲染入口） */
+  onReedit?: (msgId: string) => void;
 }
 
 /**
@@ -799,11 +803,11 @@ function AudioClipCard({ body, mine }: { body: FileMessageBody; mine: boolean })
 function ImageCard({ body }: { body: FileMessageBody }) {
   const { token } = theme.useToken();
   const [objUrl, setObjUrl] = useState<string | null>(null);
-  const [originUrl, setOriginUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [zoom, setZoom] = useState(false);
+  // 灯箱原图懒加载（preview 打开才取 origin 票据；失败静默用缩略）——与混排内联图共用 useLightboxOrigin
+  const originUrl = useLightboxOrigin(body.file_id, zoom);
   const urlRef = useRef<string | null>(null);
-  const originRef = useRef<string | null>(null);
 
   const load = useCallback(async (fileId: string) => {
     setFailed(false);
@@ -825,34 +829,9 @@ function ImageCard({ body }: { body: FileMessageBody }) {
     void load(body.file_id);
     return () => {
       if (urlRef.current) URL.revokeObjectURL(urlRef.current);
-      if (originRef.current) URL.revokeObjectURL(originRef.current);
       urlRef.current = null;
-      originRef.current = null;
     };
   }, [load, body.file_id]);
-
-  // 灯箱原图懒加载（preview 打开才取 origin 票据；失败静默用缩略）
-  useEffect(() => {
-    if (!zoom || originUrl) return;
-    let alive = true;
-    (async () => {
-      try {
-        const t = await getDownloadTicket(body.file_id, 'origin');
-        const resp = await fetch(downloadUrl(t.url));
-        if (!resp.ok) return;
-        const blob = await resp.blob();
-        if (!alive) return;
-        const u = URL.createObjectURL(blob);
-        originRef.current = u;
-        setOriginUrl(u);
-      } catch {
-        /* 原图取失败：灯箱继续展示缩略 */
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [zoom, originUrl, body.file_id]);
 
   if (failed) {
     return (
@@ -940,12 +919,35 @@ export function MessageBubble({
   onOpenReceipts,
   onUploadRetry,
   onUploadRemove,
+  onReedit,
 }: MessageBubbleProps) {
   const { token } = theme.useToken();
   /** 完整表情选择器 popover（INT-IM-25：悬浮条「更多表情」真选择器，antd Popover 承载） */
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
-  /** 悬浮操作条显隐（原 CSS :hover 退役）：行 hover 或 popover 打开时可见 */
+  /** 悬浮操作条显隐：**气泡本体** hover（2026-12-02 用户拍板「只有鼠标落在气泡本体
+   *  上才弹」——头像/名字/回应条不触发）或 popover 打开时可见。
+   *  hover 需停留 300ms 才弹（同日用户报「不要立刻展示，会遮挡气泡消息」）——划过
+   *  不弹，移出立即收；popover 打开期间恒显不受影响 */
   const [hovered, setHovered] = useState(false);
+  /** 多选行 hover 高亮（与弹条 hover 分域）：整行即时显隐无延迟——多选下整行可点，
+   *  高亮跟随行域而非气泡域（弹条域收紧时保留） */
+  const [rowHovered, setRowHovered] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearHoverTimer, [clearHoverTimer]); // 卸载清定时器
+  /** 「发送到聊天」已发态（组件态不持久化——刷新后可再发，重复发送=有意再发一条）。
+   *  ⚠ 必须挂早退分支之前（2026-12-02 用户报「撤回页面报错 React #300」）：撤回把
+   *  同一实例原地转 system 占位（seq 键不变），此前本钩子位于 system/status=2 早退
+   *  之后——重渲染钩子数变少直接炸整页（条件钩子违规） */
+  const [botSent, setBotSent] = useState(false);
+  /** 撤回重编原文（2026-12-02 用户拍板「撤回之后应该支持重新编辑」）：本人撤回的
+   *  纯文本消息由 store 捕获原文，占位条附「重新编辑」入口（会话级，重启自然消失） */
+  const reeditText = useImStore((s) => (message.msgId ? s.recallReedit[message.msgId] : undefined));
   // 右键/长按可开菜单判定（INT-IM-25 与悬浮条/菜单同源 msgActionsVisible）：
   // 撤回占位（status=2）无任何项不开；system 仅「复制」可开
   const canOpenMenu = !!onOpenMsgMenu && hasAnyMsgAction(msgActionsVisible(message, myUid));
@@ -993,6 +995,8 @@ export function MessageBubble({
     }
     // 撤回占位等本地生成的 system 形态（body={text}）——status=2 时 canOpenMenu 已为 false
     const text = 'text' in message.body ? message.body.text : '群通知';
+    // 撤回重编入口（2026-12-02 用户拍板）：仅本人撤回且 store 捕获了原文（纯文本）的占位条
+    const canReedit = message.status === 2 && mine && !!reeditText;
     return (
       <div
         data-testid="msg-system"
@@ -1000,6 +1004,18 @@ export function MessageBubble({
         {...menuTriggerProps}
       >
         {text}
+        {canReedit ? (
+          <a
+            data-testid="msg-reedit"
+            style={{ marginInlineStart: 8, color: token.colorPrimary, cursor: 'pointer' }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onReedit?.(message.msgId);
+            }}
+          >
+            重新编辑
+          </a>
+        ) : null}
       </div>
     );
   }
@@ -1058,8 +1074,6 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
    *  其他私聊/群聊）；收口且有结论才给入口；返回是否成功（按钮翻「已发送到聊天」） */
   const agentCardShareable =
     message.type === 'agent_card' && isAgentCardBody(message.body) && (message.body as AgentCardBody).status !== 'running';
-  /** 「发送到聊天」已发态（组件态不持久化——刷新后可再发，重复发送=有意再发一条） */
-  const [botSent, setBotSent] = useState(false);
   const sendAgentCardConclusion = async (): Promise<boolean> => {
     if (!isAgentCardBody(message.body)) return false;
     const b = message.body;
@@ -1109,18 +1123,22 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
         display: 'flex',
         gap: 8,
         maxWidth: '86%',
-        ...(mine ? { alignSelf: 'flex-end', flexDirection: 'row-reverse' } : undefined),
+        /* 对方行显式 flex-start（2026-12-02 用户报「水平位置都会展示」）：列容器默认
+         * stretch 会把行拉到 86% 全宽——气泡右侧大片空白也在行 hover 域内误弹操作条；
+         * 收幅为内容宽后 hover 域与气泡区域一致 */
+        ...(mine ? { alignSelf: 'flex-end', flexDirection: 'row-reverse' } : { alignSelf: 'flex-start' }),
         ...(selecting
           ? {
               cursor: 'pointer',
               borderRadius: 8,
-              background: selected ? 'var(--bbc-primary-light)' : hovered ? token.colorFillQuaternary : undefined,
+              background: selected ? 'var(--bbc-primary-light)' : rowHovered ? token.colorFillQuaternary : undefined,
             }
           : undefined),
       }}
       onClick={selecting ? doToggle : undefined}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      /* 行层 hover 只管多选高亮（即时）；弹条 hover 挂气泡壳层（见下方 holder） */
+      onMouseEnter={() => setRowHovered(true)}
+      onMouseLeave={() => setRowHovered(false)}
       {...menuTriggerProps}
     >
       {/* 多选复选框浮层（system/撤回占位已在上方早退，不参与多选；
@@ -1173,6 +1191,19 @@ function isAgentCardBody(b: unknown): b is AgentCardBody {
             flexDirection: 'column',
             maxWidth: '100%',
             ...(selecting ? { pointerEvents: 'none' } : undefined),
+          }}
+          /* 弹条 hover 域=气泡壳（2026-12-02 用户拍板）：壳内含气泡本体与悬浮操作条
+           * （条是壳的子元素）——气泡移入条上不中断 hover，可顺路点击 */
+          onMouseEnter={() => {
+            clearHoverTimer();
+            hoverTimerRef.current = window.setTimeout(() => {
+              hoverTimerRef.current = null;
+              setHovered(true);
+            }, 300);
+          }}
+          onMouseLeave={() => {
+            clearHoverTimer();
+            setHovered(false);
           }}
         >
           {isText ? (

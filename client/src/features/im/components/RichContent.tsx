@@ -41,10 +41,13 @@ const { Text } = Typography;
 
 /** 灯箱预览配置（查看大图 mask + 工具条前置「复制图片」）：此前灯箱里复制拿到的
  *  是消息文字（2026-12-01 用户报）——复制图片按钮直接把图像数据写剪贴板（统一转
- *  PNG），粘贴到输入框/外部应用重现原图 */
-function imagePreview(src: string) {
+ *  PNG），粘贴到输入框/外部应用重现原图。ctrl 可选：控制态显隐（原图懒加载用）。
+ *  rootClassName 统一挂 bbc-image-lightbox（global.css 按原图尺寸展示的覆写锚点） */
+function imagePreview(src: string, ctrl?: { visible?: boolean; onVisibleChange?: (v: boolean) => void }) {
   return {
     src,
+    ...ctrl,
+    rootClassName: 'bbc-image-lightbox',
     mask: <Text style={{ fontSize: 11, color: '#fff' }}>查看大图</Text>,
     toolbarRender: (node: React.ReactElement) => (
       <>
@@ -81,6 +84,53 @@ export function fitImgSize(w?: number, h?: number, maxW = INLINE_IMG_MAX_W, maxH
   if (!w || !h || w <= 0 || h <= 0) return {};
   const scale = Math.min(maxW / w, maxH / h, 1);
   return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+}
+
+/**
+ * 灯箱原图懒加载：enabled（灯箱打开）才取 origin 票据 → blob → objectURL；失败静默
+ * 回落缩略。此前混排内联小图的灯箱恒显 240 缩略「查看还是缩小版」（2026-12-02 用户报）
+ * ——与气泡独立图片 ImageCard 同口径，收口此 hook 共用（ImageCard 亦已切换）。
+ * fileId 变化（组件复用）时回收旧图并复位，复位后自动重取。
+ */
+export function useLightboxOrigin(fileId: string, enabled: boolean) {
+  const [originUrl, setOriginUrl] = useState<string | null>(null);
+  const originRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!enabled || originUrl || !fileId) return;
+    let alive = true;
+    (async () => {
+      try {
+        const t = await getDownloadTicket(fileId, 'origin');
+        const resp = await fetch(downloadUrl(t.url));
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        if (!alive) return;
+        const u = URL.createObjectURL(blob);
+        originRef.current = u;
+        setOriginUrl(u);
+      } catch {
+        /* 原图取失败：灯箱继续展示缩略 */
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [enabled, originUrl, fileId]);
+  // fileId 变化：回收旧原图并复位（触发上方 effect 重取）
+  useEffect(() => {
+    if (originRef.current) URL.revokeObjectURL(originRef.current);
+    originRef.current = null;
+    setOriginUrl(null);
+  }, [fileId]);
+  // 卸载回收
+  useEffect(
+    () => () => {
+      if (originRef.current) URL.revokeObjectURL(originRef.current);
+      originRef.current = null;
+    },
+    [],
+  );
+  return originUrl;
 }
 
 /* ── 文件分族（ext → 图标/配色/标签）── */
@@ -177,6 +227,10 @@ export function InlineImageSeg({ seg, mode = 'bubble', previewUrl, progress, upl
   const [objUrl, setObjUrl] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const urlRef = useRef<string | null>(null);
+  // 灯箱控制态 + 原图懒加载（2026-12-02 用户报「查看还是缩小版」）：此前 preview 恒传
+  // 240 缩略 src——打开时才懒取 origin，取到后灯箱自动换原图（失败回落缩略）
+  const [zoom, setZoom] = useState(false);
+  const originUrl = useLightboxOrigin(seg.file_id, zoom);
 
   const load = useCallback(async (fileId: string) => {
     setLoadFailed(false);
@@ -233,7 +287,7 @@ export function InlineImageSeg({ seg, mode = 'bubble', previewUrl, progress, upl
           borderRadius: 8,
           display: 'block',
         }}
-        preview={imagePreview(src)}
+        preview={imagePreview(originUrl ?? src, { visible: zoom, onVisibleChange: setZoom })}
       />
       {mode === 'compose' && uploading ? (
         <span

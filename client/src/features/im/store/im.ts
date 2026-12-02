@@ -62,10 +62,15 @@ interface ImState {
   drafts: Record<string, string>;
   setDraft: (convId: string, text: string) => void;
 
+  /** 撤回重编原文（2026-12-02 用户拍板「撤回之后应该支持重新编辑」）：本人撤回的
+   *  纯文本消息在原地转占位前捕获原文，占位条据此显「重新编辑」（会话级——服务端
+   *  不存撤回内容，重启后自然无入口；键=msgId） */
+  recallReedit: Record<string, string>;
+
   /** msg.new 推送入流 */
   appendIncoming: (msg: Message) => void;
 
-  /** msg.recall 推送：原地转撤回占位（seq 不断裂，INT-IM-03） */
+  /** msg.recall 推送：原地转撤回占位（seq 不断裂，INT-IM-03）；本人纯文本捕获原文供重编 */
   applyRecall: (convId: string, msgId: string, operatorId: string) => void;
   /** msg.updated 推送：编辑原地更新（INT-IM-02；body 泛化） */
   applyUpdated: (convId: string, msgId: string, body: MessageBody, editedAt: number, editVersion: number) => void;
@@ -305,6 +310,7 @@ export const useImStore = create<ImState>((set, get) => ({
     }),
 
   drafts: {},
+  recallReedit: {},
   setDraft: (convId, text) => {
     set((s) => ({ drafts: { ...s.drafts, [convId]: text } }));
     clearTimeout(draftTimers.get(convId));
@@ -409,14 +415,24 @@ export const useImStore = create<ImState>((set, get) => ({
   },
 
   applyRecall: (convId, msgId, operatorId) => {
-
     set((s) => {
       const list = s.messagesByConv[convId];
       if (!list) return s;
       let hit = false;
+      let reeditText: string | undefined;
       const next = list.map((m) => {
         if (m.msgId !== msgId || m.status === 2) return m;
         hit = true;
+        // 撤回重编（2026-12-02 用户拍板）：本人撤回纯文本 → 捕获原文供「重新编辑」
+        // （混排/文件/图片不支持——重编仅回填草稿文本）
+        if (
+          operatorId === s.myUid &&
+          m.type === 'text' &&
+          !('segs' in m.body) &&
+          'text' in m.body
+        ) {
+          reeditText = m.body.text;
+        }
         // 占位转 system 形态渲染（seq 保留不断裂）；文案区分本人/他人（INT-IM-03）
         return {
           ...m,
@@ -427,10 +443,13 @@ export const useImStore = create<ImState>((set, get) => ({
         };
       });
       if (!hit) return s;
-      return { messagesByConv: { ...s.messagesByConv, [convId]: next } };
+      return {
+        messagesByConv: { ...s.messagesByConv, [convId]: next },
+        ...(reeditText !== undefined ? { recallReedit: { ...s.recallReedit, [msgId]: reeditText } } : null),
+      };
     });
-      void persistUpdatedLocal(convId, msgId);
-    },
+    void persistUpdatedLocal(convId, msgId);
+  },
 
 
   applyUpdated: (convId, msgId, body, editedAt, editVersion) => {
