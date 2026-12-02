@@ -39,9 +39,12 @@ export interface AgentStreamViewProps {
   /** 回合「发送到聊天」入口（2026-11-20）：仅工作台主时间线传入——右栏子 agent
    *  流不传（子 agent 回答回流主对话，不独立分享） */
   onShareTurn?: (user: UserItem, items: StreamItem[]) => void;
+  /** 回合续跑入口（2026-12-02）：仅工作台主时间线传入，只挂到末回合的收尾卡
+   *  （右栏子 agent 流不传） */
+  onRetry?: () => void;
 }
 
-export function AgentStreamView({ items, onRespond, active = false, onShareTurn }: AgentStreamViewProps) {
+export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry }: AgentStreamViewProps) {
   const { head, turns } = useMemo(() => groupTurns(items), [items]);
   return (
     <>
@@ -55,6 +58,7 @@ export function AgentStreamView({ items, onRespond, active = false, onShareTurn 
             items={t.items}
             active={i === turns.length - 1 && active}
             onRespond={onRespond}
+            onRetry={i === turns.length - 1 ? onRetry : undefined}
             onShare={onShareTurn}
           />
         </Fragment>

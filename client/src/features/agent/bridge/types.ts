@@ -51,6 +51,21 @@ export interface SessionOriginInfo {
   convType: 'single' | 'group';
 }
 
+/** 回合终止信息（2026-12-02 回合生命周期）：错误终止了回合时随 error 事件与
+ *  turn.error 历史行携带（直播与重开回放同源）——错误卡据此升级为「回合级收尾卡」：
+ *  说明为何停、完成了多少步、自动重试了几次、能否原样重发续跑 */
+export interface TurnEndInfo {
+  /** 停止原因标识：gateway_unreachable / stream_interrupted / gateway_rejected /
+   *  context_overflow / protocol_error */
+  reason: string;
+  /** 已完成步数（不含失败那步） */
+  steps: number;
+  /** 失败那步的自动重试次数（0=未重试） */
+  attempts: number;
+  /** 能否原样重发续跑（agent_resume；8010 超限/协议错为 false） */
+  resumable: boolean;
+}
+
 /** 会话历史条目（session.history 回执；WAL 摘要级投影——工作台打开会话加载
  *  聊天记录，IM embedded 与工作台同一会话跨端共用。ok/summary 旧 WAL 行可缺；
  *  args=脱敏 JSON 字符串（D33 §3.4 工具卡回放保真），旧行可缺；
@@ -71,10 +86,13 @@ export type HistoryItem =
     }
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
-  | { kind: 'error'; code: number; message: string; fatal: boolean }
+  | { kind: 'error'; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }
   /** 回合步数收口（turn.limit 行投影；2026-12-01 步数上限软化——不再 paused
    *  卡死，重开回放还原提示卡「回复继续接续」，旧 WAL 行无此类型） */
   | { kind: 'turnLimit'; steps: number }
+  /** 回合输出被长度上限截断（turn.truncated 行投影；2026-12-02：此前按正常完成
+   *  静默收口，用户看到半句话以为模型自己停了——重开回放还原提示卡） */
+  | { kind: 'turnTruncated' }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**
@@ -205,8 +223,12 @@ export interface HistoryLoadResult {
 export type AgentEvent =
   | { type: 'streamDelta'; sessionId: string; seq: number; delta: string; channel: 'text' | 'reasoning' }
   | { type: 'streamDone'; sessionId: string; finishReason: string; usage: TurnUsage }
-  /** 协议级错误（error NTF：8011 模型不可用/流中断、8010 超限等；sessionId 可空=全局错误） */
-  | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean }
+  /** 回合内自动重试（stream.retry UNT；2026-12-02）：某步模型请求瞬时失败后会话循环
+   *  退避重发同一请求。reset=true=失败那次已流出半截内容，须丢弃本步尾部文本段 */
+  | { type: 'streamRetry'; sessionId: string; attempt: number; maxAttempts: number; reason: string; reset: boolean }
+  /** 协议级错误（error NTF：8011 模型不可用/流中断、8010 超限等；sessionId 可空=全局错误）；
+   *  turn=错误终止了回合时的回合级信息（非回合级错误缺省） */
+  | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }
   | { type: 'stateChanged'; sessionId: string; state: SessionStatus; reason?: string }
   | {
       type: 'toolCall';
@@ -323,6 +345,10 @@ export interface AgentBridge {
   /** 中断当前轮（agent_interrupt：LLM 流内/工具间检查点断，收口 idle 可继续追问；
    *  2026-11-11 取代旧 pause/resume 用户通道——暂停按钮已移除） */
   interrupt(sessionId: string): Promise<void>;
+  /** 回合续跑（agent_resume → session.resume；2026-12-02）：上一回合因模型/网关失败
+   *  中断后原样重发——不追加用户消息，历史完整，步数从零计。上一回合已正常结束
+   *  runtime 回 8002（reject） */
+  resume(sessionId: string): Promise<void>;
   /** 会话重命名（agent_rename：RT 落库 + 宿主缓存同步；返回截断后的最终标题） */
   renameSession(sessionId: string, title: string): Promise<string>;
   /** 删除会话（agent_delete_session→RT session.delete：回合运行中拒绝 8002；

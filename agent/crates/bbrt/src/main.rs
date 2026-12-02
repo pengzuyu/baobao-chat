@@ -576,6 +576,59 @@ fn dispatch(
         }
         // 中途切权限模式（补协议缺口：此前宿主仅本地记录，门控恒按
         // session.start 时的模式）——NTF 无成对回执，UI 状态宿主本地已改
+        // 回合续跑（2026-12-02）：上一回合因 8011 中断后原样重发。可续跑性同步判定
+        // （不成立直接回 8002，不让界面先闪「运行中」）；成立则 turn 线程执行，回执
+        // 口径同 user.message（状态镜像）。会话复活口径同 user.message（NotFound →
+        // 从库行还原后再续：can_resume 是结构性判定，WAL 恢复的历史同样成立）
+        HostToRuntime::SessionResume { session_id } => {
+            let resume_err = |code: u32, message: String| {
+                Some(RuntimeToHost::Error {
+                    code,
+                    message,
+                    fatal: false,
+                    session_id: Some(session_id.clone()),
+                    turn: None,
+                })
+            };
+            match mgr.can_resume(&session_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return resume_err(
+                        8002,
+                        format!("会话 {session_id} 上一回合已正常结束，无需续跑"),
+                    )
+                }
+                Err(bbrt_session::manager::ManagerError::NotFound(_)) => {
+                    match revive_session(store, mgr, &session_id) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return resume_err(8001, "会话不存在（库中无行）".to_string())
+                        }
+                        Err(e) => return resume_err(8001, e),
+                    }
+                    if !matches!(mgr.can_resume(&session_id), Ok(true)) {
+                        return resume_err(
+                            8002,
+                            format!("会话 {session_id} 上一回合已正常结束，无需续跑"),
+                        );
+                    }
+                }
+                Err(e) => return resume_err(8002, e.to_string()),
+            }
+            let mgr2 = mgr.clone();
+            let sid = session_id.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = mgr2.resume_turn(&sid) {
+                    // 前置判定后状态已变（竞态窗口极小）——如实上报
+                    emit_turn_error(&sid, &e.to_string());
+                }
+            });
+            Some(RuntimeToHost::SessionStateReport {
+                session_id,
+                state: bbrt_protocol::SessionState::Running,
+                reason: "queued".into(),
+            })
+        }
         HostToRuntime::SessionSetMode { session_id, mode } => {
             let (sec_mode, mode_str) = match mode {
                 bbrt_protocol::PermissionMode::Ask => (bbrt_sec::gate::PermissionMode::Ask, "ask"),

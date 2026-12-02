@@ -298,6 +298,7 @@ pub fn run() {
             agent_commands::agent_switch_model,
             agent_commands::agent_set_mode,
             agent_commands::agent_interrupt,
+            agent_commands::agent_resume,
             agent_commands::agent_rename,
             agent_commands::agent_stop,
             agent_commands::agent_delete_session,

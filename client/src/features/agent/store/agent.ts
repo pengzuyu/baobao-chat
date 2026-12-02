@@ -22,7 +22,7 @@ import type {
   TurnUsage,
 } from '../bridge/types';
 import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
-import type { AttachmentPayload } from '../bridge/types';
+import type { AttachmentPayload, TurnEndInfo } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
 
@@ -89,7 +89,7 @@ export type StreamItem =
   /** 错误卡（error NTF 投影：8011 模型不可用/流中断、8010 超限等；2026-11-23 起
    *  随 turn.error WAL 行持久化——重开会话回放保留，用户能看到 agent 为何没回复；
    *  旧 WAL 行无此类型，历史错误轮照旧只剩用户消息） */
-  | { kind: 'error'; key: string; code: number; message: string; fatal: boolean };
+  | { kind: 'error'; key: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo };
 
 /**
  * 右栏内容坞 tab（D33 2026-11-19 修订：右栏通用化为可扩展内容区）：
@@ -194,6 +194,9 @@ interface AgentState {
   cancelRun: (runId: string) => void;
   /** 中断当前轮（2026-11-11：取代旧暂停/恢复——收口 idle，会话保留可继续追问） */
   stopActive: () => void;
+  /** 回合续跑（2026-12-02）：上一回合因模型/网关失败中断后原样重发（不追加用户消息，
+   *  历史完整）。被拒（上一回合已正常结束/会话不存在）落系统提示行 */
+  resumeTurn: (sessionId: string) => void;
   /** 首条消息派生标题（占位判定 + renameSession 落库；embedded 显式标题不覆盖） */
   deriveTitleIfPlaceholder: (sessionId: string, text: string) => Promise<void>;
   endActive: () => void;
@@ -386,6 +389,10 @@ function nextKey(prefix: string): string {
  *  2026-12-01 步数上限软化：不再 paused 卡死，收口 idle 可回「继续」接续） */
 const STEP_LIMIT_HINT = '本回合步数已尽，回复「继续」接续';
 
+/** 输出截断提示卡文案（单源：直播 stateChanged(reason=truncated) 与重开回放 turnTruncated
+ *  共用——2026-12-02：模型回复被输出长度上限截断，此前按正常完成静默收口） */
+const TRUNCATED_HINT = '回复达到输出长度上限被截断，可回复「继续」让其接着写';
+
 /** 历史条目 → 流条目（回合气泡同构渲染；key 前缀 h- 区分直播条目。
  *  工具行合成 call/result 事件（args=脱敏 JSON 串 parse——D33 §3.4 WAL 补记后
  *  重启回放工具卡保真；旧行无 args → {} 降级）；reasoning 行→思考条目、
@@ -399,7 +406,10 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
     case 'reasoning':
       return { kind: 'reasoning', key: `h-r${i}`, text: it.text, streaming: false };
     case 'error':
-      return { kind: 'error', key: `h-e${i}`, code: it.code, message: it.message, fatal: it.fatal };
+      // 回合级信息随行带回（2026-12-02）：错误终止了回合时收尾卡带重试入口
+      return { kind: 'error', key: `h-e${i}`, code: it.code, message: it.message, fatal: it.fatal, turn: it.turn };
+    case 'turnTruncated':
+      return { kind: 'system', key: `h-t${i}`, text: TRUNCATED_HINT };
     case 'turnLimit':
       // 步数收口提示卡（2026-12-01 软化）：重开回放与直播同文案（STEP_LIMIT_HINT 单源）
       return { kind: 'system', key: `h-l${i}`, text: STEP_LIMIT_HINT };
@@ -454,6 +464,15 @@ function closeStreaming(items: StreamItem[]): StreamItem[] {
     return next;
   }
   return items;
+}
+
+/** 回合内重试（stream.retry{reset}，2026-12-02）：丢弃失败那次已流出的本步文本段。
+ *  尾部连续的正文/思考条目即本步——上一步的正文之后必跟其工具条目（回合能继续
+ *  到这一步说明上一步发了工具调用）；模型历史里本就没有半截内容，重试成功后两侧一致 */
+function dropTrailingText(items: StreamItem[]): StreamItem[] {
+  let end = items.length;
+  while (end > 0 && (items[end - 1].kind === 'agentText' || items[end - 1].kind === 'reasoning')) end -= 1;
+  return end === items.length ? items : items.slice(0, end);
 }
 
 /** 回合收口打点（2026-11-11）：终态 stateChanged 时给最后一个 user 条目盖
@@ -830,6 +849,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const sid = get().activeSessionId;
     if (sid) void bridge.interrupt(sid).catch(() => undefined);
   },
+
+  resumeTurn: (sessionId) => {
+    void bridge.resume(sessionId).catch((err: unknown) => {
+      const text = err instanceof Error ? err.message : String(err);
+      set((s) => ({
+        streams: {
+          ...s.streams,
+          [sessionId]: [...(s.streams[sessionId] ?? []), { kind: 'system', key: nextKey('sys'), text: `无法续跑：${text}` }],
+        },
+      }));
+    });
+  },
   /** 首条消息派生标题（占位判定见 isPlaceholderTitle；rename 落库 + 本地同步） */
   deriveTitleIfPlaceholder: async (sid, text) => {
     const meta = get().sessions.find((m) => m.id === sid);
@@ -1009,8 +1040,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             code: event.code,
             message: event.message,
             fatal: event.fatal,
+            turn: event.turn,
           };
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
+        }
+        // 回合内自动重试（2026-12-02）：失败那次已流出半截内容时丢弃本步尾部文本段
+        // （reset），并出「正在重试」提示——重试是 agent 的动作，须可见
+        case 'streamRetry': {
+          const cur = s.streams[event.sessionId] ?? [];
+          const base = event.reset ? dropTrailingText(cur) : cur;
+          const item: StreamItem = {
+            kind: 'system',
+            key: nextKey('sys'),
+            text: `模型请求瞬时失败，正在自动重试（第 ${event.attempt}/${event.maxAttempts} 次）：${event.reason}`,
+          };
+          return { streams: { ...s.streams, [event.sessionId]: [...base, item] } };
         }
         case 'stateChanged': {
           // 状态机投影：会话列表状态点/头部徽标/输入区禁用规则共用
@@ -1024,8 +1068,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
           let streams = s.streams;
-          if (event.reason === 'steps_exhausted') {
-            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: STEP_LIMIT_HINT };
+          // 非干净收口的流尾提示（2026-12-02 回合生命周期）：步数耗尽 / 输出截断；
+          // 模型/网关失败的收尾卡由 error 事件自带（turn 字段），不在此重复
+          const hint =
+            event.reason === 'steps_exhausted' ? STEP_LIMIT_HINT : event.reason === 'truncated' ? TRUNCATED_HINT : null;
+          if (hint) {
+            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: hint };
             streams = { ...s.streams, [event.sessionId]: [...(s.streams[event.sessionId] ?? []), item] };
           }
           const list = streams[event.sessionId] ?? [];

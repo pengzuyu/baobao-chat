@@ -377,6 +377,20 @@ impl SessionManager {
         result.map_err(|_| ManagerError::NotResumable(session_id.into()))
     }
 
+    /// 会话能否续跑（session.resume 的同步前置判定，宿主据此直接回错而不是让
+    /// 界面先闪「运行中」）；回合进行中（runner 被取走）视为不可续跑
+    pub fn can_resume(&self, session_id: &str) -> Result<bool, ManagerError> {
+        let resumable = {
+            let sessions = self.sessions.lock().unwrap();
+            let entry = sessions
+                .get(session_id)
+                .ok_or_else(|| ManagerError::NotFound(session_id.into()))?;
+            let runner = entry.runner.lock().unwrap();
+            runner.as_ref().is_some_and(SessionRunner::can_resume)
+        };
+        Ok(resumable)
+    }
+
     /// permission.response 路由（router 持有的 sender 克隆即时投递）
     pub fn respond_permission(
         &self,

@@ -734,6 +734,11 @@ pub enum HostToRuntime {
         session_id: String,
         mode: PermissionMode,
     },
+    /// 回合续跑（2026-12-02）：上一回合因模型/网关失败中断后原样重发——不追加用户
+    /// 消息，历史完整进入同一循环。上一回合已正常结束回 8002；回执=状态镜像
+    /// （同 user.message），过程经 stream.* / session.state 事件回流
+    #[serde(rename = "session.resume", rename_all = "camelCase")]
+    SessionResume { session_id: String },
 
     /// 会话重命名（REQ→session.renamed；标题派生/手动改名统一通道）
     #[serde(rename = "session.rename", rename_all = "camelCase")]

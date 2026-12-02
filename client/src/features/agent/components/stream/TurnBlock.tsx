@@ -12,11 +12,12 @@
  */
 
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { Spin, Typography, theme } from 'antd';
-import { CheckCircle2, ChevronRight, Send } from 'lucide-react';
+import { Button, Spin, Typography, theme } from 'antd';
+import { AlertCircle, CheckCircle2, ChevronRight, RotateCcw, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
 import { agentStatsText, Elapsed } from '../../../../shared/components/AgentProcessCard';
 import { stagesFromStream } from '../../../im/agent/embedded';
+import type { TurnEndInfo } from '../../bridge/types';
 import { useAgentStore, type StreamItem } from '../../store/agent';
 import { ToolBlock } from './ToolBlock';
 import { SkillCard } from './SkillCard';
@@ -49,23 +50,74 @@ export function SystemRow({ text }: { text: string }) {
   );
 }
 
-/** 错误行（8011/8010 等；不可静默，红字行内卡——不可折叠藏起） */
-export function ErrorRow({ code, message, fatal }: { code: number; message: string; fatal: boolean }) {
+/** 停止原因文案（turn.reason 标识 → 中文；未知标识原样显示） */
+const TURN_STOP_LABELS: Record<string, string> = {
+  gateway_unreachable: '网关不可达',
+  stream_interrupted: '模型响应中断',
+  gateway_rejected: '请求被网关拒绝',
+  context_overflow: '上下文超限',
+  protocol_error: '协议错误',
+};
+
+/** 错误行（8011/8010 等；不可静默，红字行内卡——不可折叠藏起）。
+ *  带 turn（错误终止了回合，2026-12-02）时升级为「回合级收尾卡」：首行说明为何停 +
+ *  完成步数/自动重试次数，技术原文退为次行；可续跑的带「重试」入口（原样重发，
+ *  不用用户手打「继续」）。此前只有一行「出错了（8011）：模型不可用…」混在工具行
+ *  里，既没说回合已终止，也没说重试过几次、完成了多少 */
+export function ErrorRow({
+  code,
+  message,
+  fatal,
+  turn,
+  onRetry,
+}: {
+  code: number;
+  message: string;
+  fatal: boolean;
+  turn?: TurnEndInfo;
+  onRetry?: () => void;
+}) {
   const { token } = theme.useToken();
+  const box = {
+    alignSelf: 'stretch',
+    fontSize: 12,
+    lineHeight: 1.6,
+    color: token.colorError,
+    background: token.colorErrorBg,
+    border: `1px solid ${token.colorErrorBorder}`,
+    borderRadius: token.borderRadius,
+    padding: '6px 10px',
+  } as const;
+  if (!turn) {
+    return <div style={box}>{fatal ? '严重错误' : '出错了'}（{code}）：{message}</div>;
+  }
+  const label = TURN_STOP_LABELS[turn.reason] ?? turn.reason;
   return (
-    <div
-      style={{
-        alignSelf: 'stretch',
-        fontSize: 12,
-        lineHeight: 1.6,
-        color: token.colorError,
-        background: token.colorErrorBg,
-        border: `1px solid ${token.colorErrorBorder}`,
-        borderRadius: token.borderRadius,
-        padding: '6px 10px',
-      }}
-    >
-      {fatal ? '严重错误' : '出错了'}（{code}）：{message}
+    <div style={{ ...box, display: 'flex', flexDirection: 'column', gap: 4 }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '2px 8px' }}>
+        <AlertCircle size={14} aria-hidden style={{ flex: 'none' }} />
+        <span style={{ fontWeight: 600 }}>
+          {fatal ? '严重错误' : '回合已中断'}：{label}
+        </span>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          已完成 {turn.steps} 步
+          {turn.attempts > 0 ? ` · 已自动重试 ${turn.attempts} 次` : ''}
+        </Typography.Text>
+        {turn.resumable && onRetry ? (
+          <Button
+            size="small"
+            type="link"
+            icon={<RotateCcw size={12} aria-hidden />}
+            onClick={onRetry}
+            style={{ padding: 0, height: 'auto', marginLeft: 'auto' }}
+          >
+            重试
+          </Button>
+        ) : null}
+      </div>
+      <div style={{ wordBreak: 'break-word' }}>
+        （{code}）{message}
+      </div>
     </div>
   );
 }
@@ -99,6 +151,7 @@ export function renderStreamItems(
   items: StreamItem[],
   onRespond: (d: PermissionDecision) => void,
   onRespondClarify: (questionId: string, s: ClarifySubmit) => void = defaultRespondClarify,
+  onRetry?: () => void,
 ): ReactNode[] {
   const permByCallId = new Map<string, Extract<StreamItem, { kind: 'permission' }>>();
   const clarifyByCallId = new Map<string, Extract<StreamItem, { kind: 'clarify' }>>();
@@ -144,7 +197,7 @@ export function renderStreamItems(
       case 'system':
         return <SystemRow key={item.key} text={item.text} />;
       case 'error':
-        return <ErrorRow key={item.key} code={item.code} message={item.message} fatal={item.fatal} />;
+        return <ErrorRow key={item.key} code={item.code} message={item.message} fatal={item.fatal} turn={item.turn} onRetry={onRetry} />;
       default:
         return null;
     }
@@ -159,6 +212,9 @@ interface TurnBlockProps {
   /** 回合进行中：过程平铺全显示 + 实时统计不打烊 */
   active: boolean;
   onRespond: (d: PermissionDecision) => void;
+  /** 回合续跑入口（2026-12-02）：仅主时间线末回合传入——收尾卡「重试」按钮；
+   *  右栏子 agent 流不传（子 agent 的失败随摘要回流主对话） */
+  onRetry?: () => void;
   /** 回合收口后「发送到聊天」入口（2026-11-20）：把最终回答以 bot 名义消息发到
    *  本会话对应的私聊/群聊；仅主时间线传入（右栏子 agent 流不出现）；
    *  返回是否成功（true=按钮翻「已发送到聊天」并禁用） */
@@ -166,7 +222,7 @@ interface TurnBlockProps {
 }
 
 export const TurnBlock = memo(
-  function TurnBlock({ user, items, active, onRespond, onShare }: TurnBlockProps) {
+  function TurnBlock({ user, items, active, onRespond, onRetry, onShare }: TurnBlockProps) {
     const { token } = theme.useToken();
     // 最终回答 = 最后一段 agentText；其余进过程区
     let lastAnswerIdx = -1;
@@ -178,13 +234,23 @@ export const TurnBlock = memo(
     }
     // 尾部系统提示（最终回答之后到达：回合收口后切权限模式/会话结束等）不属于过程——
     // 从过程区切出落回合最末（2026-11-26 修「切模式提示跑到上一个回答正文上方、还随
-    // 过程折叠藏起」）；最终回答之前的系统提示照旧归过程区
+    // 过程折叠藏起」）；最终回答之前的系统提示照旧归过程区。
+    // 回合级收尾卡（带 turn 的 error，2026-12-02）同属尾部：它说明整个回合为何停，
+    // 必须是回合里最后看到的东西，不能混进可折叠的过程区
     let tailStart = items.length;
-    while (tailStart > lastAnswerIdx + 1 && items[tailStart - 1].kind === 'system') tailStart -= 1;
+    while (tailStart > lastAnswerIdx + 1) {
+      const tail = items[tailStart - 1];
+      if (tail.kind === 'system' || (tail.kind === 'error' && tail.turn !== undefined)) {
+        tailStart -= 1;
+      } else {
+        break;
+      }
+    }
     const tailItems = items.slice(tailStart);
     const processItems = items.filter((_, i) => i !== lastAnswerIdx && i < tailStart);
     const lastAnswer = lastAnswerIdx >= 0 ? (items[lastAnswerIdx] as Extract<StreamItem, { kind: 'agentText' }>) : null;
 
+    const turnFailed = items.some((it) => it.kind === 'error');
     // 未决审批/提问/错误不可折叠藏起（口径延续）
     const hasBlocking = processItems.some(
       (it) =>
@@ -237,7 +303,12 @@ export const TurnBlock = memo(
               aria-hidden
               style={{ transform: showProcess ? 'rotate(90deg)' : 'none', transition: 'transform .2s', color: token.colorTextTertiary }}
             />
-            <CheckCircle2 size={12} aria-hidden style={{ color: token.colorSuccess }} />
+            {/* 失败收口的回合不打绿勾（2026-12-02：此前出错回合的折叠行照样显「✓」） */}
+            {turnFailed ? (
+              <AlertCircle size={12} aria-hidden style={{ color: token.colorError }} />
+            ) : (
+              <CheckCircle2 size={12} aria-hidden style={{ color: token.colorSuccess }} />
+            )}
             <span>{statsText}</span>
           </button>
         ) : null}
@@ -249,7 +320,7 @@ export const TurnBlock = memo(
         ) : null}
         {showProcess && processItems.length > 0 ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-            {renderStreamItems(processItems, onRespond)}
+            {renderStreamItems(processItems, onRespond, undefined, onRetry)}
           </div>
         ) : null}
         {/* 最终正文：常开 + 流式光标 */}
@@ -317,13 +388,14 @@ export const TurnBlock = memo(
           </div>
         ) : null}
         {/* 尾部系统提示：回合最末（最终回答之后到达的切模式提示/会话结束等） */}
-        {tailItems.length > 0 ? renderStreamItems(tailItems, onRespond) : null}
+        {tailItems.length > 0 ? renderStreamItems(tailItems, onRespond, undefined, onRetry) : null}
       </div>
     );
   },
   (a, b) =>
     a.active === b.active &&
     a.onRespond === b.onRespond &&
+    a.onRetry === b.onRetry &&
     a.onShare === b.onShare &&
     a.user === b.user &&
     a.items.length === b.items.length &&

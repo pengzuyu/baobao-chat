@@ -476,6 +476,12 @@ export function AgentWorkbenchPage() {
   const handleGateClarify = useCallback((questionId: string, s: ClarifySubmit) => {
     void useAgentStore.getState().respondClarify(questionId, s.answers, s.freeText || undefined);
   }, []);
+  /** 回合续跑（2026-12-02 收尾卡「重试」）：直调 store，引用稳定（TurnBlock memo
+   *  逐条引用比较——流式期间本页每 delta 重渲，inline 闭包会让末回合失去 memo） */
+  const handleRetryTurn = useCallback(() => {
+    const sid = useAgentStore.getState().activeSessionId;
+    if (sid) useAgentStore.getState().resumeTurn(sid);
+  }, []);
   /** 弹层实测高度 → 垫高流内容层 padding（底部保持：吸底下最新输出顶到弹层上方
    *  不被遮挡；padding 变化经既有内容层 RO 自然触发跟底）。dock 空时渲染 null
    *  （ref 置空），出现/消失（布尔依赖）与流区分支重建时重挂重测 */
@@ -640,7 +646,13 @@ export function AgentWorkbenchPage() {
           ref={streamContentRef}
           style={{ padding: gatePad > 0 ? `16px 16px ${28 + gatePad + 8}px` : '16px 16px 28px', display: 'flex', flexDirection: 'column', gap: 14 }}
         >
-          <AgentStreamView items={items} onRespond={handleRespond} active={turnActive} onShareTurn={embeddedConvId ? shareTurnToConv : undefined} />
+          <AgentStreamView
+            items={items}
+            onRespond={handleRespond}
+            active={turnActive}
+            onShareTurn={embeddedConvId ? shareTurnToConv : undefined}
+            onRetry={turnActive ? undefined : handleRetryTurn}
+          />
         </div>
       </div>
       {scrollFab}

@@ -312,6 +312,176 @@ fn e2e_full_runtime_process() {
     let _ = child.wait();
 }
 
+/// 进程级端到端·回合续跑（2026-12-02 回合韧性）：网关鉴权拒绝（401）→ 回合以 8011
+/// 中断，error 事件携带回合级信息（reason=gateway_rejected、resumable=true）且状态
+/// 收口 reason 不再是笼统的 "stop" → 宿主发 session.resume → runtime 原样重发（不追加
+/// 用户消息）→ 正文回流 → 正常完成 → 再续跑回 8002。覆盖协议→宿主分发→manager→
+/// runner→事件全链路。
+#[test]
+fn e2e_resume_after_gateway_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 响应剧本（栈：pop 顺序与请求相反）：第 1 次请求 401，续跑那次 200
+    let body = format!(
+        "{}{}",
+        sse_line(r#"{"choices":[{"delta":{"content":"续上了"},"finish_reason":"stop"}]}"#),
+        sse_line("[DONE]")
+    );
+    let replies = Arc::new(Mutex::new(vec![
+        (200u16, "text/event-stream", body),
+        (
+            401u16,
+            "application/json",
+            r#"{"error":{"code":1003,"message":"令牌已过期"}}"#.to_string(),
+        ),
+    ]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let replies = Arc::clone(&replies);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Some((status, ctype, body)) = replies.lock().unwrap().pop() else {
+                    break;
+                };
+                if read_http_request(&mut s).is_err() {
+                    continue;
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+                let _ = s.flush();
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    let sid = "sess-e2e-resume";
+
+    // ① 握手 ② 会话 ③ 用户输入
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: sid.into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: sid.into(),
+            text: "说点什么".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+
+    // ④ 中断：错误事件带回合级信息，状态 reason=gateway_rejected
+    let err = until(&pump, "error", &mut seen);
+    assert_eq!(err.payload.get("code").and_then(|c| c.as_u64()), Some(8011));
+    let turn = err.payload.get("turn").expect("错误事件应带回合级信息");
+    assert_eq!(
+        turn.get("reason").and_then(|r| r.as_str()),
+        Some("gateway_rejected")
+    );
+    assert_eq!(turn.get("resumable").and_then(|r| r.as_bool()), Some(true));
+    assert_eq!(
+        turn.get("attempts").and_then(|a| a.as_u64()),
+        Some(0),
+        "鉴权失败不重试"
+    );
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("gateway_rejected")),
+        "状态收口应带停止原因"
+    );
+
+    // ⑤ 续跑：原样重发（网关这次放行）→ 正文 → 正常完成
+    send_msg(
+        &mut stdin,
+        "h-4",
+        &HostToRuntime::SessionResume {
+            session_id: sid.into(),
+        },
+    );
+    let delta = until(&pump, "stream.delta", &mut seen);
+    assert_eq!(
+        delta.payload.get("delta").and_then(|d| d.as_str()),
+        Some("续上了")
+    );
+    let _ = until(&pump, "stream.done", &mut seen);
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("completed"))
+    );
+
+    // ⑥ 上一回合已正常结束 → 再续跑回 8002（不进入运行态）
+    send_msg(
+        &mut stdin,
+        "h-5",
+        &HostToRuntime::SessionResume {
+            session_id: sid.into(),
+        },
+    );
+    let err2 = until(&pump, "error", &mut seen);
+    assert_eq!(
+        err2.payload.get("code").and_then(|c| c.as_u64()),
+        Some(8002)
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn send_msg<W: Write>(w: &mut W, id: &str, msg: &HostToRuntime) {
     let env = Envelope::wrap(1, id, msg).expect("打包信封");
     let mut buf = Vec::new();

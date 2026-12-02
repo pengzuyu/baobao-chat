@@ -304,6 +304,13 @@ export class MockAgentBridge implements AgentBridge {
     else void this.scriptRunCommand(s, ctx);
   }
 
+  /** 回合续跑（2026-12-02）：mock 没有可续跑的中断态，按「上一回合已正常结束」拒绝 */
+  async resume(sessionId: string): Promise<void> {
+    const s = this.sessions.find((x) => x.id === sessionId);
+    if (!s) throw new Error(`会话不存在: ${sessionId}`);
+    throw new Error(`会话 ${sessionId} 上一回合已正常结束，无需续跑`);
+  }
+
   /** 中断当前轮（2026-11-11：取代旧 pause/resume——收口 idle 可继续追问） */
   async interrupt(sessionId: string): Promise<void> {
     const ctx = this.contexts.get(sessionId);

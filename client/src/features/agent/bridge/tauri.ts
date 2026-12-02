@@ -11,6 +11,7 @@
  * | startSession() | `agent_start_session` | `{ workspace_id?: string, form: 'workbench', mode: PermissionMode, model?: string }` → `{ session_id }` |
  * | sendMessage() | `agent_input` | `{ session_id, text, attachments?: [] }` → `{ ok: true }` |
  * | interrupt() | `agent_interrupt` | `{ session_id }` → `{ ok }`（2026-11-11 取代旧 pause/resume：中断当前轮，收口 idle） |
+ * | resume() | `agent_resume` | `{ session_id }` → `{ ok }`（2026-12-02 回合续跑：上一回合中断后原样重发；已正常结束回 8002） |
  * | renameSession() | `agent_rename` | `{ session_id, title }` → `{ ok, title }`（标题落库+宿主缓存同步） |
  * | endSession() | `agent_stop` | `{ session_id, reason: 'user' }` → `{ ok }` |
  * | emergencyStop() | `agent_emergency_stop` | `{}` → `{ killed_pids: number[], cancelled_requests: string[] }` |
@@ -34,8 +35,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { parseToolArgs } from './types';
-import type {
-  AgentBridge,
+import type {AgentBridge,
   AgentEvent,
   AgentSessionMeta,
   AgentWorkspaceInfo,
@@ -50,8 +50,7 @@ import type {
   RiskLevel,
   RunInfo,
   SessionStatus,
-  TurnUsage,
-} from './types';
+  TurnUsage, TurnEndInfo} from './types';
 
 /** wire usage（snake_case）→ TurnUsage（D36：cached_tokens/model 可选，缺省=未知） */
 function mapTurnUsage(raw: { in?: number; out?: number; cached_tokens?: number; model?: string } | undefined): TurnUsage | undefined {
@@ -228,6 +227,10 @@ export class TauriAgentBridge implements AgentBridge {
     await invoke('agent_switch_model', { sessionId, model: model ?? null });
   }
 
+  async resume(sessionId: string): Promise<void> {
+    await invoke('agent_resume', { sessionId });
+  }
+
   async interrupt(sessionId: string): Promise<void> {
     await invoke('agent_interrupt', { sessionId });
   }
@@ -349,8 +352,24 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
     case 'session.ended':
       return { type: 'sessionEnded', sessionId: sid, summary: str(raw.summary) };
     // 协议级错误（8011 模型不可用/流中断、8010 超限等；session_id 可空=全局错误）
-    case 'error':
-      return { type: 'error', sessionId: sid, code: num(raw.code), message: str(raw.message), fatal: raw.fatal === true };
+    // 回合内自动重试（2026-12-02）：前端丢弃半截流式段并出「正在重试」提示
+    case 'stream.retry':
+      return {
+        type: 'streamRetry',
+        sessionId: sid,
+        attempt: num(raw.attempt),
+        maxAttempts: num(raw.max_attempts),
+        reason: str(raw.reason),
+        reset: raw.reset === true,
+      };
+    case 'error': {
+      const t = raw.turn as Partial<TurnEndInfo> | undefined;
+      const turn =
+        t && typeof t.reason === 'string'
+          ? { reason: t.reason, steps: Number(t.steps ?? 0), attempts: Number(t.attempts ?? 0), resumable: t.resumable === true }
+          : undefined;
+      return { type: 'error', sessionId: sid, code: num(raw.code), message: str(raw.message), fatal: raw.fatal === true, turn };
+    }
     case 'tool.call':
       return {
         type: 'toolCall',
