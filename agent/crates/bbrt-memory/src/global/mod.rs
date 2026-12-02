@@ -17,7 +17,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::knowledge::store::find_secret;
 use crate::Clock;
 
 pub mod compact;
@@ -156,7 +155,7 @@ impl Default for GlobalType {
     }
 }
 
-/// 公共层错误（D15 §4 脱敏拒写同口径）
+/// 公共层错误（容量约束；D15 §4 脱敏拒写 2026-12-02 作废）
 #[derive(Debug, thiserror::Error)]
 pub enum GlobalError {
     /// 条目规范化后为空
@@ -165,9 +164,6 @@ pub enum GlobalError {
     /// 单条超 80 字
     #[error("公共记忆单条超限：{actual} 字 > 上限 {max} 字（一条一事实，凝练到一句）")]
     EntryTooLong { actual: usize, max: usize },
-    /// 命中密钥特征拒写
-    #[error("内容命中密钥特征，拒写：{0}（D15 §4 脱敏约束）")]
-    Sensitive(&'static str),
     /// 文件 IO
     #[error("IO 错误: {0}")]
     Io(#[from] io::Error),
@@ -401,7 +397,7 @@ impl GlobalStore {
     }
 
     /// 写入一条（全部写入路径的统一入口）。
-    /// 校验：非空、≤80 字、脱敏双检（D15 §4 同口径）。
+    /// 校验：非空、≤80 字（2026-12-02 起不再做密钥特征拒写——用户拍板凭证可落盘）。
     pub fn add(
         &self,
         gtype: GlobalType,
@@ -418,9 +414,6 @@ impl GlobalStore {
                 actual: count,
                 max: MAX_ENTRY_CHARS,
             });
-        }
-        if let Some(what) = find_secret(text) {
-            return Err(GlobalError::Sensitive(what));
         }
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         // 同题判定（先于追加）：同 type+归一文本存在 → updated 语义
@@ -603,7 +596,9 @@ pub fn migrate_legacy_user_store(
         };
         if let Some(gtype) = gtype {
             let text = global_line(&e.title, &e.body);
-            if !text.is_empty() && find_secret(&text).is_none() {
+            // 不做密钥特征过滤（2026-12-02 拍板：密码/密钥可进记忆）——迁移时
+            // 静默丢条目等于用户升级后凭空少了一条记忆
+            if !text.is_empty() {
                 store
                     .append_op(&GlobalOp {
                         op: "add".to_string(),

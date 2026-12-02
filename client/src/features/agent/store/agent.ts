@@ -17,6 +17,7 @@ import type {
   HistoryLoadResult,
   RunInfo,
   GrantScope,
+  MemoryType,
   PermissionMode,
   SessionStatus,
   TurnUsage,
@@ -86,6 +87,18 @@ export type StreamItem =
       summary?: string;
     }
   | { kind: 'system'; key: string; text: string }
+  /** 记账回执（D42 §4.6，2026-12-02）：自动轨的记忆写入（用户说「记住」直存 / 同错
+   *  教训 / 收尾蒸馏）——不出独立卡，只在回合末「记录 N 条」归并行里计数并列出
+   *  标题。模型主动调 memory_save / progress_update 走工具条目；两路来源不相交
+   *  （主动路径不发 memory.saved），不会重复计数 */
+  | {
+      kind: 'record';
+      key: string;
+      title: string;
+      memoryType: MemoryType;
+      updated: boolean;
+      scope?: 'user' | 'project';
+    }
   /** 错误卡（error NTF 投影：8011 模型不可用/流中断、8010 超限等；2026-11-23 起
    *  随 turn.error WAL 行持久化——重开会话回放保留，用户能看到 agent 为何没回复；
    *  旧 WAL 行无此类型，历史错误轮照旧只剩用户消息） */
@@ -1149,11 +1162,30 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           };
         }
         case 'memorySaved': {
-          // 记忆回执不出灰条（2026-11-25 真机反馈拍板）：模型调用 memory_save
-          // 本就有工具调用块（ToolCall/ToolResult 展示写入参数与结果），灰条是
-          // 叠在工具块上的冗余结果通知；自动轨（W1 启发式/W2 错误教训/W3 收尾）
-          // 是系统行为，静默落库不打扰。协议事件保留（后端照发），仅不产生 UI。
-          return {};
+          // 记忆回执不出灰条（2026-11-25 真机反馈拍板：模型调用 memory_save 本就有
+          // 工具调用块），但不再静默丢弃（2026-12-02 D42 §4.6）：落 record 条目，
+          // 回合末「记录 N 条」归并行计数并列出标题——用户看得到 agent 记了什么。
+          // 自动轨（说「记住」直存 / 同错教训 / 收尾蒸馏）原先完全不可见。
+          // 回执插到尾部仍在流式的正文/思考之前：appendDelta/closeStreaming 只认
+          // 尾条目，夹在流式段后面会把一段正文切成两段、光标卡住。运行时只在步骤
+          // 之间发这个事件，正常碰不到——此处是不依赖时序的防御
+          let list = s.streams[event.sessionId] ?? [];
+          let at = list.length;
+          while (at > 0) {
+            const t = list[at - 1];
+            if (t !== undefined && (t.kind === 'agentText' || t.kind === 'reasoning') && t.streaming) at -= 1;
+            else break;
+          }
+          const item: StreamItem = {
+            kind: 'record',
+            key: nextKey('rec'),
+            title: event.title,
+            memoryType: event.memoryType,
+            updated: event.updated,
+            scope: event.scope,
+          };
+          list = [...list.slice(0, at), item, ...list.slice(at)];
+          return { streams: { ...s.streams, [event.sessionId]: list } };
         }
         case 'sessionEnded': {
           const list = s.streams[event.sessionId] ?? [];

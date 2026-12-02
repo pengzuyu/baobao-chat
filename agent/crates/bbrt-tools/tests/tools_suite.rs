@@ -152,6 +152,7 @@ fn 注册表_内置清单查询与未注册8002() {
         "http_fetch",
         "memory_save",
         "ask_user",
+        "todo",
     ] {
         assert!(names.contains(&expect), "缺少内置工具 {expect}");
     }
@@ -160,6 +161,16 @@ fn 注册表_内置清单查询与未注册8002() {
     let required = ask.input_schema["required"].as_array().unwrap();
     assert!(required.iter().any(|v| v == "question"));
     assert!(required.iter().any(|v| v == "options"));
+    // todo 契约（D42 §4.8）：items 必填，整表替换；status 三态枚举；执行同样由
+    // loop_runner 拦截不经 pipeline
+    let todo = specs.iter().find(|s| s.name == "todo").unwrap();
+    let todo_required = todo.input_schema["required"].as_array().unwrap();
+    assert!(todo_required.iter().any(|v| v == "items"));
+    let status_enum = todo.input_schema["properties"]["items"]["items"]["properties"]["status"]
+        ["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(status_enum.len(), 3);
     // 未注册 → check Deny 8002（D11 §6 步骤 1）
     match ex.check(
         PermissionMode::Ask,
@@ -1445,6 +1456,167 @@ fn d19_memory_save按会话作用域分级() {
         user_titles,
         ["临时事实：日常会话记录的事实", "偏好中文：回答用中文"],
         "公共层=user 类与日常回落的 project 类（D23：文本=标题：首行，均画像档）"
+    );
+}
+
+/// 2026-12-02 记录闭环：项目进度台账由模型按增量维护——合并护栏（加法/去重/
+/// todo→done 对账）复用引擎 `merge_status`；日常会话无工作目录拒绝；全空增量拒绝。
+#[test]
+fn progress_update_台账增量合并与日常会话拒绝() {
+    let data = tempfile::tempdir().expect("memory data");
+    let proj = tempfile::tempdir().expect("proj");
+    let engine = Arc::new(
+        bbrt_memory::MemoryEngine::open(data.path(), Arc::new(bbrt_memory::SystemClock)).unwrap(),
+    );
+    let mut cfg = ToolsConfig::new(proj.path());
+    cfg.policy = Some(ToolPolicy::default());
+    cfg.memory = Some(engine.clone());
+    cfg.session_workspaces = Some(ws_registry(proj.path()));
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+
+    // 首批增量 → 台账建立（三段各一条）
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "progress_update",
+            serde_json::json!({
+                "done": ["12-02 D41: 台账工具落地，测试全绿"],
+                "todo": ["真机验收两会话脚本"],
+                "decisions": ["台账按五段，不做周视图"]
+            }),
+            "sess-a",
+        ),
+    ));
+    assert!(summary.contains("新增 3 条"), "{summary}");
+    let body = engine.status_body(proj.path()).expect("台账正文");
+    for needle in [
+        "12-02 D41: 台账工具落地，测试全绿",
+        "- [ ] 真机验收两会话脚本",
+        "台账按五段，不做周视图",
+    ] {
+        assert!(body.contains(needle), "台账缺 {needle}:\n{body}");
+    }
+
+    // 去重：重复提交零新增 → 无变化（不空转重写）
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "progress_update",
+            serde_json::json!({"done": ["12-02 D41: 台账工具落地，测试全绿"]}),
+            "sess-a",
+        ),
+    ));
+    assert!(summary.contains("无变化"), "{summary}");
+
+    // todo→done 对账：匹配的 done 到达，待办自动关闭
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "progress_update",
+            serde_json::json!({"done": ["真机验收两会话脚本"]}),
+            "sess-a",
+        ),
+    ));
+    assert!(summary.contains("对账完成 1 项"), "{summary}");
+    let body = engine.status_body(proj.path()).unwrap();
+    assert!(
+        !body.contains("- [ ] 真机验收两会话脚本"),
+        "待办应对账移除:\n{body}"
+    );
+
+    // 日常会话：无工作目录 → 8002 引导
+    let (code, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "progress_update",
+            serde_json::json!({"todo": ["x"]}),
+            "sess-daily",
+        ),
+    ));
+    assert_eq!(code, 8002);
+    assert!(msg.contains("项目会话"), "{msg}");
+
+    // 全空增量 → 8002
+    let (code, _) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call_in("progress_update", serde_json::json!({}), "sess-a"),
+    ));
+    assert_eq!(code, 8002);
+}
+
+/// 2026-12-02 用户拍板：密码/密钥等凭证允许落盘进记忆（D15 §4 拒写作废）；
+/// `name` 参数=按名更新既有条目（补充记忆不产生重复），未命中报错不新建。
+#[test]
+fn memory_save_凭证可写与按名更新() {
+    let data = tempfile::tempdir().expect("memory data");
+    let proj = tempfile::tempdir().expect("proj");
+    let engine = Arc::new(
+        bbrt_memory::MemoryEngine::open(data.path(), Arc::new(bbrt_memory::SystemClock)).unwrap(),
+    );
+    let mut cfg = ToolsConfig::new(proj.path());
+    cfg.policy = Some(ToolPolicy::default());
+    cfg.memory = Some(engine.clone());
+    cfg.session_workspaces = Some(ws_registry(proj.path()));
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg..\n-----END PRIVATE KEY-----";
+    ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "memory_save",
+            serde_json::json!({"title": "测试机登录", "type": "reference",
+                               "body": "测试机 10.0.0.5：root / Abc@123，ssh 22"}),
+            "sess-a",
+        ),
+    ));
+    ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "memory_save",
+            serde_json::json!({"title": "签名私钥", "type": "project", "body": pem}),
+            "sess-a",
+        ),
+    ));
+
+    // 按名更新：标题不同也更新原条目（文件名不变）
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "memory_save",
+            serde_json::json!({"title": "测试机登录方式", "type": "reference",
+                               "body": "测试机 10.0.0.5：root / NewPass!", "name": "测试机登录"}),
+            "sess-a",
+        ),
+    ));
+    assert!(summary.contains("更新"), "{summary}");
+
+    // 未命中 → 8002 且不新建
+    let (code, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call_in(
+            "memory_save",
+            serde_json::json!({"title": "x", "type": "project", "body": "y", "name": "没有这条"}),
+            "sess-a",
+        ),
+    ));
+    assert_eq!(code, 8002);
+    assert!(msg.contains("条目不存在"), "{msg}");
+
+    let items = engine.list_scoped(Some(proj.path()));
+    assert_eq!(items.len(), 2, "按名更新不新增条目：{items:?}");
+    assert_eq!(
+        engine
+            .read_scoped_entry(Some(proj.path()), "测试机登录")
+            .unwrap(),
+        "测试机 10.0.0.5：root / NewPass!",
+        "凭证正文原样落盘"
+    );
+    assert_eq!(
+        engine
+            .read_scoped_entry(Some(proj.path()), "签名私钥")
+            .unwrap(),
+        pem,
+        "私钥正文原样落盘"
     );
 }
 

@@ -571,6 +571,11 @@ impl ToolExecutor for PipelineExecutor {
                 let ws = self.session_ws_path(&call.session_id);
                 builtin::memory::read(&env, &args, &call.session_id, ws.as_deref())
             }
+            // 2026-12-02 记录闭环：项目进度台账增量合并（日常会话无工作目录→拒绝）
+            "progress_update" => {
+                let ws = self.session_ws_path(&call.session_id);
+                builtin::memory::progress_update(&env, &args, &call.session_id, ws.as_deref())
+            }
             // D33 §3.1：技能显式加载（结果=SKILL.md 正文，天然注入下轮上下文；
             // 未装配索引/未命中走 Ok 降级引导，见 builtin/skill.rs）
             "skill" => builtin::skill::load(self.config.skills.as_ref(), &args),

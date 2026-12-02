@@ -195,8 +195,10 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
             Some(ActionCategory::ReadOnly)
         }
         // 记忆工具：仅写本机记忆目录（D15 §2.2 W1：风险级低，全档放行，
-        // 归入只读档即"三档自动"语义；密钥特征拒写由 bbrt-memory 落盘侧兜底）
-        "memory_save" | "memory.save" => Some(ActionCategory::ReadOnly),
+        // 归入只读档即"三档自动"语义）；progress_update=项目进度台账增量合并
+        // （2026-12-02 记录闭环，同语义同档）；todo=会话级计划清单（D42 §4.8：
+        // loop_runner 专用路径不经门控，此处登记只为工具卡风险级不误标）
+        "memory_save" | "memory.save" | "progress_update" | "todo" => Some(ActionCategory::ReadOnly),
         // 文件编辑（A2 行 2）；memory_forget=删除记忆条目（随 ToolDef 声明归编辑档）。
         // git_commit/git_status/git_diff 随 2026-11-27 git 工具整域退役出表——git 统一走
         // run_command，门禁在命令层表达（读子命令=shell_readonly 只读档；push 下方
@@ -1134,17 +1136,22 @@ mod tests {
 
     #[test]
     fn memory_save_auto_allowed_in_all_modes() {
-        // D15 §2.2 W1：记忆工具全档放行（只写本机记忆目录；密钥拒写在 memory 落盘侧）
+        // D15 §2.2 W1：记忆工具全档放行（只写本机记忆目录）
         let f = Fixture::new();
-        for mode in MODES {
-            assert!(matches!(
-                permission_gate(
-                    mode,
-                    &call("memory_save", &json!({"title":"端口"})),
-                    &f.ctx()
-                ),
-                Decision::Allow { .. }
-            ));
+        for tool in ["memory_save", "progress_update"] {
+            for mode in MODES {
+                assert!(
+                    matches!(
+                        permission_gate(
+                            mode,
+                            &call(tool, &json!({"title":"端口","todo":["x"]})),
+                            &f.ctx()
+                        ),
+                        Decision::Allow { .. }
+                    ),
+                    "{tool} 在 {mode:?} 应自动放行"
+                );
+            }
         }
     }
 

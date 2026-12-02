@@ -81,6 +81,7 @@ fn save_memory_persists_and_updates() {
                 body: "开发服务固定走 8090。".into(),
                 session: "s1".into(),
                 links: vec![],
+                name: None,
             },
         )
         .unwrap();
@@ -100,23 +101,33 @@ fn save_memory_persists_and_updates() {
                 body: "改：8090 只用于开发。".into(),
                 session: "s1".into(),
                 links: vec![],
+                name: None,
             },
         )
         .unwrap();
     assert!(outcome2.saved.updated);
     assert_eq!(engine.list_scoped(Some(&ws)).len(), 1);
 
-    // 拒敏路径：save_memory 不落盘
-    assert!(engine
+    // 2026-12-02 用户拍板：密码/密钥允许落盘进记忆——原拒敏路径改为可写
+    // （日常回落的 reference 落公共层：项目分区列表不变，用户级可见）
+    engine
         .save_memory(&SaveInput {
             title: "秘密".into(),
             mtype: MemoryType::Reference,
             body: "AKIAIOSFODNN7EXAMPLE".into(),
             session: "s1".into(),
             links: vec![],
+            name: None,
         })
-        .is_err());
+        .unwrap();
     assert_eq!(engine.list_scoped(Some(&ws)).len(), 1);
+    assert!(
+        engine
+            .list_scoped(None)
+            .iter()
+            .any(|s| s.title.contains("AKIAIOSFODNN7EXAMPLE")),
+        "凭证条目应在用户级可见"
+    );
 }
 
 // ---------------------------------------------------------------------------

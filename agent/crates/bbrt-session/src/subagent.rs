@@ -214,12 +214,17 @@ pub fn run_probe(
 
     let system_full = probe_system(&ctx, &spec.task);
     // 子 agent 工具面：恒剔除 spawn_subagents（派发入口只属主 Agent，防嵌套——
-    // 执行体也只承接主循环）；D35 无人值守另剔 ask_user（无执行体，防误调）
+    // 执行体也只承接主循环）与 todo（会话级计划只属主 agent，D42 §4.8；执行体
+    // 也只承接主循环）；D35 无人值守另剔 ask_user（无执行体，防误调）
     let tools = ctx
         .tools
         .tool_specs()
         .into_iter()
-        .filter(|s| s.name != SPAWN_SUBAGENTS_TOOL && (!ctx.unattended || s.name != "ask_user"))
+        .filter(|s| {
+            s.name != SPAWN_SUBAGENTS_TOOL
+                && s.name != "todo"
+                && (!ctx.unattended || s.name != "ask_user")
+        })
         .collect::<Vec<_>>();
     let mut history: Vec<Round> = vec![];
     let mut steps = 0usize;

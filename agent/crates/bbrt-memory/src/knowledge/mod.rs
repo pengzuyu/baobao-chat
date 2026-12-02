@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Clock;
-use store::{find_secret, normalize_title, slugify, INDEX_FILE};
+use store::{normalize_title, slugify, INDEX_FILE};
 
 /// 召回注入的行数上限（D15 §2.3：≤200 行，超限截断+提示）
 pub const RECALL_MAX_LINES: usize = 200;
@@ -105,27 +105,42 @@ impl KnowledgeStore {
         }
     }
 
-    /// W1 写入（D15 §2.2 同题更新规则 + §2.1 脱敏约束；D23 §4.2 LRU 废除；
+    /// W1 写入（D15 §2.2 同题更新规则；D23 §4.2 LRU 废除；
     /// D37 拍板：**单条正文不限大小**——D15 的 4KB 上限废除，增长治理靠
-    /// 使用纪律 + 注入侧 assemble 预算截断兜底，以后有需要再加容量）：
-    /// 1. 标题规范化（≤40 字护索引）、标题与正文过密钥特征扫描（命中拒写）；
-    /// 2. slug 相等或 title 完全相等 → 原地更新（保留 created_at）；
+    /// 使用纪律 + 注入侧 assemble 预算截断兜底，以后有需要再加容量；
+    /// 2026-12-02 拍板：密码/密钥等凭证可写，D15 §4 脱敏拒写在知识记忆范围作废）：
+    /// 1. 标题规范化（≤40 字护索引）；
+    /// 2. 定位既有条目——`name` 给定=按名精确命中（未命中报 `EntryNotFound`，
+    ///    文件名不变原地更新）；否则 slug 相等或 title 完全相等 → 原地更新
+    ///    （保留 created_at）；
     /// 3. 先写条目文件（tmp+rename），再整写 `MEMORY.md` 索引。
     ///    条目数不设限——知识类静默淘汰的事故面大于无限增长（蒸馏纪律 P1 治理）。
     pub fn save(&self, input: &SaveInput) -> Result<SaveResult, MemoryError> {
         let title = normalize_title(&input.title).ok_or(MemoryError::EmptyTitle)?;
-        // 脱敏双检：标题与正文都不得携带密钥特征（D15 §4）
-        if let Some(what) = find_secret(&title).or_else(|| find_secret(&input.body)) {
-            return Err(MemoryError::SensitiveContent(what));
-        }
-        let name = slugify(&title);
+        // 按名更新：name 非空=显式指定既有条目（索引链接里的文件名主干）
+        let by_name = match input.name.as_deref().map(str::trim) {
+            Some(n) if !n.is_empty() => {
+                Self::validate_name(n)?;
+                Some(n.to_string())
+            }
+            _ => None,
+        };
+        let name = by_name.clone().unwrap_or_else(|| slugify(&title));
         let now = self.clock.now_rfc3339();
 
         let (mut entries, _) = store::scan_entries(&self.dir);
-        // 同题更新：slug 相等或 title 完全相等（D15 §2.2）
-        let existing = entries
-            .iter()
-            .position(|e| e.name == name || e.title == title);
+        // 按名更新必须命中；缺省走同题更新：slug 相等或 title 完全相等（D15 §2.2）
+        let existing = if by_name.is_some() {
+            let i = entries
+                .iter()
+                .position(|e| e.name == name)
+                .ok_or_else(|| MemoryError::EntryNotFound(name.clone()))?;
+            Some(i)
+        } else {
+            entries
+                .iter()
+                .position(|e| e.name == name || e.title == title)
+        };
         let created_at = match existing {
             Some(i) => entries[i].created_at.clone(), // 保留首次创建时刻
             None => now.clone(),
@@ -358,7 +373,7 @@ fn is_cjk(ch: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::store::{hook_of, index_line, MemoryEntry, MemoryType};
+    use super::store::{hook_of, index_line, MemoryEntry, MemoryType, MAX_HOOK_CHARS};
 
     #[test]
     fn index_line_uses_hook_from_body_first_line() {
@@ -395,8 +410,12 @@ mod tests {
         assert_eq!(hook_of(&e), "标题兜底");
         e.body = String::new();
         assert_eq!(hook_of(&e), "标题兜底");
-        // D23 §4.2：索引钩子渲染层截断 ≤40 字（索引=路由信息非正文）
-        e.body = "长".repeat(60);
-        assert_eq!(hook_of(&e).chars().count(), 40);
+        // 渲染层截断到 MAX_HOOK_CHARS（2026-12-02 由 40 提到 400：记下的东西
+        // 下次会话要能直接用，只露开头就得再调 memory_read）
+        e.body = "长".repeat(MAX_HOOK_CHARS + 60);
+        assert_eq!(hook_of(&e).chars().count(), MAX_HOOK_CHARS);
+        // 40~400 字的事实（如一整行连接信息）完整进索引行
+        e.body = "长".repeat(120);
+        assert_eq!(hook_of(&e).chars().count(), 120);
     }
 }

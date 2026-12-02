@@ -165,13 +165,15 @@ mod tests {
     #[test]
     fn 内置清单_风险级与类别映射() {
         let reg = ToolRegistry::builtin();
-        // D13-A2 行 1：只读（vision_analyze 看图同档——本体只读不落盘）
+        // D13-A2 行 1：只读（vision_analyze 看图同档——本体只读不落盘；
+        // todo=会话级计划清单，D42 §4.8：只改会话内状态）
         for name in [
             "read_file",
             "list_dir",
             "glob_files",
             "grep_files",
             "vision_analyze",
+            "todo",
         ] {
             let d = reg.get(name).unwrap_or_else(|| panic!("{name} 未注册"));
             assert_eq!(d.category, ActionCategory::ReadOnly, "{name}");
@@ -193,8 +195,10 @@ mod tests {
         );
         // git 四件 2026-11-27 整域退役：push 门禁语义由 shell 命令层表达
         //（run_command git push 跟档、force 进危险规则库；外名防御在 gate.static_category）
-        // 记忆写入：低风险（gate 未知工具兜底任意命令档，见 pipeline 注释）
+        // 记忆写入：低风险（gate 未知工具兜底任意命令档，见 pipeline 注释）；
+        // progress_update=台账增量合并（2026-12-02 记录闭环），同族同风险级
         assert_eq!(reg.get("memory_save").unwrap().risk, RiskLevel::Low);
+        assert_eq!(reg.get("progress_update").unwrap().risk, RiskLevel::Low);
         // 未注册
         assert!(reg.get("nope").is_none());
         assert!(reg.risk("nope").is_none());

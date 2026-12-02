@@ -158,6 +158,7 @@ fn lesson_candidate_saves_as_feedback_memory_once() {
             body: lesson.body.clone(),
             session: "sess-1".to_string(),
             links: vec![],
+            name: None,
         })
         .unwrap();
     assert!(!r1.updated, "首存为新增");
@@ -168,6 +169,7 @@ fn lesson_candidate_saves_as_feedback_memory_once() {
             body: repeat.body.clone(),
             session: "sess-1".to_string(),
             links: vec![],
+            name: None,
         })
         .unwrap();
     assert!(r2.updated, "重复教训走同题更新");

@@ -27,6 +27,7 @@ pub mod executor;
 pub mod expert;
 pub mod loop_runner;
 pub mod manager;
+pub mod plan;
 pub mod recovery;
 pub mod skills;
 pub mod state;

@@ -63,6 +63,7 @@ fn input(title: &str, body: &str, mtype: MemoryType) -> SaveInput {
         mtype,
         session: "sess-1".to_string(),
         links: vec![],
+        name: None,
     }
 }
 
@@ -139,22 +140,23 @@ fn forget_三态与回加() {
 }
 
 // ---------------------------------------------------------------------------
-// 校验拒写：单条 >80 字 / 密钥特征
+// 校验拒写：单条 >80 字（密钥特征拒写 2026-12-02 作废——用户拍板凭证可落盘）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 单条超限与脱敏拒写() {
+fn 单条超限拒写_密钥可写() {
     let (dir, eng) = engine("reject", "2026-11-12");
     let long = "长".repeat(MAX_ENTRY_CHARS + 1);
     let err = eng
         .save_global(GlobalType::Preference, &long, "s")
         .unwrap_err();
     assert!(err.to_string().contains("80"), "{err}");
-    let err = eng
-        .save_global(GlobalType::Glossary, "密钥 password=hunter2", "s")
-        .unwrap_err();
-    assert!(err.to_string().contains("密钥特征"), "{err}");
     assert!(journal_lines(&dir.0).is_empty(), "拒写不落 journal");
+
+    // 2026-12-02 用户拍板：密码/密钥等凭证允许落盘进记忆（原样入视图）
+    eng.save_global(GlobalType::Glossary, "密钥 password=hunter2", "s")
+        .unwrap();
+    assert!(view(&dir.0).contains("密钥 password=hunter2"));
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,7 @@ pub mod search;
 pub mod sessions;
 pub mod skill;
 pub mod subagent;
+pub mod todo;
 pub mod vision;
 
 use std::path::PathBuf;
@@ -219,12 +220,17 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     registry.register(memory::memory_save_def());
     registry.register(memory::memory_forget_def());
     registry.register(memory::memory_read_def());
+    // 项目进度台账增量维护（2026-12-02 记录闭环：执行体在 pipeline dispatch——
+    // 合并走 MemoryEngine::merge_status，护栏原样复用）
+    registry.register(memory::progress_update_def());
     registry.register(memory::subagent_adjust_def());
     registry.register(memory::subagent_cancel_def());
     // 统一后台任务体系：等待任意后台任务结果（loop_runner 拦截，仅注册可发现性）
     registry.register(memory::task_wait_def());
     // D20：提问卡（loop_runner 拦截，仅注册可发现性）
     registry.register(ask_user::ask_user_def());
+    // D42 §4.8：会话级计划清单（loop_runner 拦截，仅注册可发现性；子 agent 工具面剔除）
+    registry.register(todo::todo_def());
     // D33：技能显式加载（执行体在 pipeline dispatch——SkillIndex 经 ToolsConfig 注入）
     registry.register(skill::skill_def());
     // D22/D26 自省面收口：已装插件与 MCP server 清单（执行体在 pipeline dispatch）

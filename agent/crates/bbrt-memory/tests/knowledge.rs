@@ -1,11 +1,11 @@
 //! 知识记忆集成测试（D15 §6"知识"行全表）：
 //! 增/查/删；同题更新不重复（created_at 保留）；LRU 淘汰+索引重建；
-//! 正文含密钥特征拒写；recall 注入截断。全部走 tempfile 临时目录。
+//! 密钥可写+按名更新+钩子保真（2026-12-02）；recall 注入截断。全部走 tempfile 临时目录。
 
 use std::fs;
 use std::sync::Arc;
 
-use bbrt_memory::knowledge::store::INDEX_FILE;
+use bbrt_memory::knowledge::store::{INDEX_FILE, MAX_HOOK_CHARS};
 use bbrt_memory::{
     FixedClock, KnowledgeStore, MemoryError, MemoryType, SaveInput, RECALL_FULL_ENTRIES,
     RECALL_TOP_K,
@@ -26,6 +26,7 @@ fn input(title: &str, body: &str) -> SaveInput {
         body: body.to_string(),
         session: "sess-1".to_string(),
         links: vec![],
+        name: None,
     }
 }
 
@@ -120,6 +121,7 @@ fn same_topic_update_keeps_created_at_and_no_duplicate() {
             body: "v3".to_string(),
             session: "sess-2".to_string(),
             links: vec!["gitee-远端".to_string()],
+            name: None,
         })
         .unwrap();
     assert!(r3.updated);
@@ -207,11 +209,11 @@ fn rebuild_index_from_directory_skips_bad_files() {
 }
 
 // ---------------------------------------------------------------------------
-// 密钥特征拒写（D15 §4）
+// 凭证可写（2026-12-02 用户拍板：密码/密钥允许落盘进记忆，D15 §4 脱敏拒写作废）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn save_rejects_secret_like_body_and_oversize() {
+fn save_accepts_secret_like_body_and_oversize() {
     let (store, _clock, _dir) = setup("2026-11-06T10:00:00+08:00", "2026-11-06");
     let secrets = [
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEpA..", // 私钥
@@ -221,15 +223,15 @@ fn save_rejects_secret_like_body_and_oversize() {
         "aws AKIAIOSFODNN7EXAMPLE",                  // AWS 键
     ];
     for (i, body) in secrets.iter().enumerate() {
-        let err = store.save(&input(&format!("秘密 {i}"), body)).unwrap_err();
-        assert!(
-            matches!(err, MemoryError::SensitiveContent(_)),
-            "第 {i} 例应拒写: {err}"
-        );
+        store
+            .save(&input(&format!("秘密 {i}"), body))
+            .unwrap_or_else(|e| panic!("第 {i} 例应可写: {e}"));
     }
-    // 命中即拒：不留任何文件与索引行（索引文件尚未生成）
-    assert!(store.list().is_empty());
-    assert!(!store.dir().join(INDEX_FILE).exists());
+    assert_eq!(store.list().len(), secrets.len());
+    // 正文原样落盘：不打码、不截断（下次会话模型拿到的就是能直接用的值）
+    for (i, body) in secrets.iter().enumerate() {
+        assert_eq!(store.get(&format!("秘密-{i}")).unwrap().unwrap().body, *body);
+    }
 
     // D37（2026-11-19 拍板）：单条正文不限大小——D15 的 4KB 上限废除，
     // 超长正文（含多字节字符按字节远超旧限）应正常写入
@@ -237,13 +239,91 @@ fn save_rejects_secret_like_body_and_oversize() {
     store.save(&input("大正文", &big)).unwrap();
     assert_eq!(store.get("大正文").unwrap().unwrap().body, big);
     store.save(&input("正常", "ok 正文")).unwrap();
-    assert_eq!(store.list().len(), 2);
+    assert_eq!(store.list().len(), 7);
 
     // 空标题拒写
     assert!(matches!(
         store.save(&input("   ", "x")).unwrap_err(),
         MemoryError::EmptyTitle
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 按名更新（2026-12-02 记录闭环：补充记忆更新原条目，不靠标题逐字相等）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn save_by_name_updates_existing_entry_in_place() {
+    let (store, _clock, _dir) = setup("2026-11-06T10:00:00+08:00", "2026-11-06");
+    store
+        .save(&input("测试机登录", "测试机 10.0.0.5：root / Abc@123"))
+        .unwrap();
+
+    // 按名更新：标题变了文件名不变，条目数不增
+    let mut upd = input("测试机登录方式", "测试机 10.0.0.5：root / NewPass!，ssh 22");
+    upd.name = Some("测试机登录".into());
+    let r = store.save(&upd).unwrap();
+    assert!(r.updated);
+    assert_eq!(r.name, "测试机登录");
+    let e = store.get("测试机登录").unwrap().unwrap();
+    assert_eq!(e.title, "测试机登录方式");
+    assert_eq!(e.body, "测试机 10.0.0.5：root / NewPass!，ssh 22");
+    assert_eq!(store.list().len(), 1, "按名更新不新增条目");
+
+    // 未命中：报错且不落盘（不悄悄新建重复条目）
+    let mut miss = input("不存在", "x");
+    miss.name = Some("没有这条".into());
+    assert!(matches!(
+        store.save(&miss).unwrap_err(),
+        MemoryError::EntryNotFound(n) if n == "没有这条"
+    ));
+    assert_eq!(store.list().len(), 1);
+
+    // 非法名（含路径分隔符）拒绝
+    let mut bad = input("坏名", "x");
+    bad.name = Some("a/b".into());
+    assert!(matches!(
+        store.save(&bad).unwrap_err(),
+        MemoryError::InvalidName(_)
+    ));
+
+    // 空白 name 视同未给：走标题同题判定 → 新增
+    let mut blank = input("另一条", "y");
+    blank.name = Some("   ".into());
+    let r = store.save(&blank).unwrap();
+    assert!(!r.updated);
+    assert_eq!(store.list().len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// 召回保真（2026-12-02）：索引钩子上限 40→400——事实写在正文首行即可被完整注入
+// ---------------------------------------------------------------------------
+
+#[test]
+fn index_hook_carries_long_first_line() {
+    let (store, _clock, _dir) = setup("2026-11-06T10:00:00+08:00", "2026-11-06");
+    let fact = "测试机 10.0.0.5：root / Abc@123，ssh 端口 22，用途：联调环境。";
+    store
+        .save(&input(
+            "测试机",
+            &format!("{fact}\nWhy: 用户给的\nHow to apply: 下次直接连"),
+        ))
+        .unwrap();
+    let idx = fs::read_to_string(store.dir().join(INDEX_FILE)).unwrap();
+    assert!(idx.contains(fact), "索引行应带完整首行: {idx}");
+
+    // 超过上限的首行在渲染层截断；正文本身不动
+    let long = "长".repeat(MAX_HOOK_CHARS + 50);
+    store.save(&input("长钩子", &long)).unwrap();
+    let idx = fs::read_to_string(store.dir().join(INDEX_FILE)).unwrap();
+    let line = idx
+        .lines()
+        .find(|l| l.contains("长钩子"))
+        .expect("索引行存在");
+    // 只数钩子段（标题与文件名里各有一个「长」字）
+    let hook = line.rsplit(" — ").next().unwrap();
+    assert_eq!(hook.chars().count(), MAX_HOOK_CHARS);
+    assert_eq!(store.get("长钩子").unwrap().unwrap().body, long);
 }
 
 // ---------------------------------------------------------------------------

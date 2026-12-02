@@ -3,11 +3,13 @@
 //!
 //! 直通 `bbrt_memory::MemoryEngine`：
 //! - type=十类（画像/偏好/风格/习惯/禁止/授权/人际/术语/目标/教训）→ **公共层**
-//!   journal+USER.md（单条 ≤80 字、密钥特征拒写、同题去重、目标过期自清）；
+//!   journal+USER.md（单条 ≤80 字、同题去重、目标过期自清）；
 //! - type=user/project/feedback/reference → 知识记忆（项目分区/回落公共层，
 //!   引擎内路由——user 恒公共层画像、日常会话三类回落，D23 落地修订 A）；
+//! - name 参数（2026-12-02）=按名更新既有知识条目（补充记忆不产生重复）；
+//! - 2026-12-02 用户拍板：密码/密钥等凭证可写——引擎不再做密钥特征拒写；
 //! - journal 落 `memory.saved` 事件由 MemoryEngine 自记（被动轨同源）；
-//! - 注册为低风险（知识写入经脱敏约束）。
+//! - 注册为低风险（只读档全模式自动放行）。
 
 use bbrt_memory::{GlobalType, MemoryType, SaveInput};
 use serde_json::{json, Value};
@@ -42,6 +44,8 @@ pub(crate) fn save(
                 .collect()
         })
         .unwrap_or_default();
+    // 按名更新（2026-12-02）：空白视同未给（走标题同题判定）
+    let name = str_arg(args, "name").filter(|n| !n.trim().is_empty());
 
     let (result, ms) = timed(|| -> Result<ExecOutput, ToolBlock> {
         let engine = env.memory.as_ref().ok_or_else(|| {
@@ -102,6 +106,7 @@ pub(crate) fn save(
             body,
             session: session_id.to_string(),
             links,
+            name,
         };
         // 引擎内 D23 路由：user 恒公共层；项目会话三类落分区；日常三类回落公共层
         match engine.save_memory_scoped(ws, &input) {
@@ -131,7 +136,7 @@ pub(crate) fn save(
                     duration_ms: 0,
                 })
             }
-            // 含 D15 §4 脱敏拒写（SensitiveContent）与公共层 80 字上限等
+            // 含按名更新未命中（EntryNotFound）与公共层 80 字上限等
             Err(e) => Err(deny(CODE_TOOL_ARGS, format!("记忆写入被拒：{e}"))),
         }
     });
@@ -142,38 +147,46 @@ pub(crate) fn save(
     })
 }
 
-/// memory_save 工具定义（D23：双枚举——公共层十类+项目知识四类；
-/// 采集话术即写入门禁，随描述下发）
+/// memory_save 工具定义（D23：双枚举——公共层十类+项目知识四类）。
+/// 2026-12-02 记录闭环：描述从「门禁式自问」改为程序式——判据是「用户下次是否
+/// 还得再说一遍」（原两问「换个项目还成立吗/明天还成立吗」只保留给公共层十类，
+/// 那是它的容量约束不是知识记忆的门槛）；事实写正文首行（索引钩子据此渲染）
 pub fn memory_save_def() -> ToolDef {
     ToolDef {
         name: "memory_save".into(),
-        description: "Save a long-term memory. Ask yourself before writing: does it still hold \
-                      in a different project? Will it still hold tomorrow? Either no → do not \
-                      write to the global layer (write project knowledge instead, or skip). \
-                      Global layer (user-wide USER.md, ≤3000 chars) — pass the enum value \
-                      verbatim: 画像=stable facts about who the user is / 偏好=content & \
-                      process choices / 风格=presentation form / 习惯=periodic behavior / \
-                      禁止=hard prohibition (lifted only explicitly) / 授权=standing \
-                      permission / 人际=collaboration facts about a specific person / 术语=\
-                      private vocabulary / 目标=phase-scoped direction (auto-expires past \
-                      its deadline) / 教训=generalized failure patterns. Project knowledge \
-                      (project sessions): project=project facts / feedback=lessons / \
-                      reference=external pointers (one fact per file + MEMORY.md index, \
-                      same-topic writes update in place; casual sessions fall back to the \
-                      global layer automatically). Keep each item to one crisp line."
+        description: "Save a long-term memory — anything the user would otherwise have to tell \
+                      you again in this project: decisions (with rejected options and why), \
+                      conventions, environment facts, connection details, corrections, pitfalls. \
+                      One fact per entry; title names the thing; body states the fact on the \
+                      first line, then Why and How to apply lines. Types — project: project \
+                      facts & decisions / feedback: corrections & lessons / reference: external \
+                      pointers & environment details / user: identity & preferences; or, for \
+                      facts that must hold in every project, the global layer (user-wide \
+                      USER.md) — pass the enum value verbatim: 画像=stable facts about who the \
+                      user is / 偏好=content & process choices / 风格=presentation form / \
+                      习惯=periodic behavior / 禁止=hard prohibition (lifted only explicitly) / \
+                      授权=standing permission / 人际=collaboration facts about a specific \
+                      person / 术语=private vocabulary / 目标=phase-scoped direction \
+                      (auto-expires past its deadline) / 教训=generalized failure patterns \
+                      (ask first: does it hold in a different project and tomorrow? either no → \
+                      write project knowledge instead). Project knowledge = one file per fact + \
+                      MEMORY.md index (no size limit); casual sessions fall back to the global \
+                      layer automatically. To amend an existing entry pass its name instead of \
+                      creating a second one. Check the index first; don't duplicate a topic."
             .into(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "One-line title (global layer: the item's main sentence; ≤40 chars)"},
+                "title": {"type": "string", "description": "One-line title naming the thing (global layer: the item's main sentence; ≤40 chars)"},
                 "type": {"type": "string",
                          "enum": ["画像", "偏好", "风格", "习惯", "禁止", "授权",
                                   "人际", "术语", "目标", "教训",
                                   "user", "project", "feedback", "reference"],
-                         "description": "Pick the value verbatim from the enum. Ten Chinese types → global USER.md (≤80 chars per item); four English types → project knowledge / fallback (default user)"},
-                "body": {"type": "string", "description": "Supplementary body (global layer: first line merges into the single line; knowledge memories ≤4KB)"},
+                         "description": "Pick the value verbatim from the enum. Ten Chinese types → global USER.md (≤80 chars per item, facts that hold in every project); four English types → project knowledge / fallback (default user)"},
+                "body": {"type": "string", "description": "The fact on the first line, then Why and How to apply lines (global layer: first line merges into the single line; project knowledge has no size limit)"},
                 "links": {"type": "array", "items": {"type": "string"},
-                          "description": "Related memory slugs (project knowledge only; optional)"}
+                          "description": "Related memory slugs (project knowledge only; optional)"},
+                "name": {"type": "string", "description": "Existing project-knowledge entry to update in place: the file stem inside an index link's parentheses. Omit to create new (a matching title updates in place)"}
             },
             "required": ["title", "body"]
         }),
@@ -327,6 +340,108 @@ pub fn memory_read_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+    }
+}
+
+/// progress_update 实现（2026-12-02 记录闭环：项目进度台账开放给模型按**增量**写）。
+/// 合并走引擎 `merge_status`——加法合并/去重/todo→done 对账/密钥脱敏护栏原样
+/// 复用：模型只提交增量、不能整篇覆盖，D37「不能绕过合并护栏整篇覆盖」的语义
+/// 不变（原 `type=status` 手工写入拒绝保留）。日常会话无工作目录 → 拒绝。
+pub(crate) fn progress_update(
+    env: &ExecEnv,
+    args: &Value,
+    session_id: &str,
+    ws: Option<&std::path::Path>,
+) -> Result<ExecOutput, ToolBlock> {
+    let Some(ws) = ws.filter(|w| !w.as_os_str().is_empty()) else {
+        return Err(deny(
+            CODE_TOOL_ARGS,
+            "progress_update 仅项目会话可用：日常对话没有工作目录，也就没有项目进度台账",
+        ));
+    };
+    // 参数即 StatusDelta（五段可选字符串数组；未知键忽略）
+    let delta: bbrt_memory::StatusDelta = serde_json::from_value(args.clone())
+        .map_err(|e| deny(CODE_TOOL_ARGS, format!("progress_update 参数不合法：{e}")))?;
+    if delta.done.len()
+        + delta.todo.len()
+        + delta.blockers.len()
+        + delta.decisions.len()
+        + delta.pitfalls.len()
+        == 0
+    {
+        return Err(deny(
+            CODE_TOOL_ARGS,
+            "progress_update 至少提交一个字段（done/todo/blockers/decisions/pitfalls），每项一句话",
+        ));
+    }
+
+    let (result, ms) = timed(|| -> Result<ExecOutput, ToolBlock> {
+        let engine = env.memory.as_ref().ok_or_else(|| {
+            deny(
+                CODE_TOOL_ARGS,
+                "progress_update 不可用（8002）：MemoryEngine 未装配",
+            )
+        })?;
+        match engine.merge_status(ws, &delta, session_id) {
+            Ok(Some((_outcome, stats))) => Ok(ExecOutput {
+                summary: format!(
+                    "进度台账已更新：新增 {} 条，对账完成 {} 项待办",
+                    stats.added, stats.completed
+                ),
+                truncated: false,
+                exit_code: None,
+                duration_ms: 0,
+            }),
+            Ok(None) => Ok(ExecOutput {
+                summary: "进度台账无变化：提交的条目都已存在或没有可合并的内容".into(),
+                truncated: false,
+                exit_code: None,
+                duration_ms: 0,
+            }),
+            Err(e) => Err(deny(CODE_TOOL_ARGS, format!("进度台账更新失败：{e}"))),
+        }
+    });
+    let out = result?;
+    Ok(ExecOutput {
+        duration_ms: ms,
+        ..out
+    })
+}
+
+/// progress_update 工具定义（2026-12-02 记录闭环：台账从「会话结束自动合并」
+/// 改为由模型随工作进度增量维护——W3 只在 session.end 触发，正常跑完的会话
+/// 台账从不更新）
+pub fn progress_update_def() -> ToolDef {
+    ToolDef {
+        name: "progress_update".into(),
+        description: "Update this project's cross-session progress ledger with a delta — the \
+                      ledger (done/todo/blockers/decisions/pitfalls) is what the next session \
+                      reads first when resuming this project. Call it as work completes and \
+                      before the final answer of a work turn. Items merge additively with \
+                      dedupe (never overwrite); a todo item is closed automatically when a \
+                      matching done item arrives. done = what you completed, one line each, \
+                      prefixed with date + task; todo = what remains; blockers = what is stuck \
+                      and why; decisions = calls made for this task (generalizable lessons go \
+                      to memory_save instead); pitfalls = traps hit this session. Project \
+                      sessions only."
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "done": {"type": "array", "items": {"type": "string"},
+                         "description": "Completed items, e.g. \"12-02 D41: ledger tool landed, tests green\""},
+                "todo": {"type": "array", "items": {"type": "string"},
+                         "description": "Next steps that remain"},
+                "blockers": {"type": "array", "items": {"type": "string"},
+                             "description": "Blockers and risks"},
+                "decisions": {"type": "array", "items": {"type": "string"},
+                              "description": "Task-scoped decisions made this session"},
+                "pitfalls": {"type": "array", "items": {"type": "string"},
+                             "description": "Traps hit this session"}
+            }
+        }),
+        risk: RiskLevel::Low,
+        category: bbrt_sec::gate::ActionCategory::FileEdit,
     }
 }
 

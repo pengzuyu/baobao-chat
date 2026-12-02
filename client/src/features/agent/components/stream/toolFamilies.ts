@@ -14,6 +14,7 @@ import {
   FileText,
   Globe,
   HelpCircle,
+  ListChecks,
   Plug,
   Radar,
   Search,
@@ -31,6 +32,7 @@ export type ToolFamily =
   | 'web'
   | 'memory'
   | 'ask'
+  | 'plan'
   | 'mcp'
   | 'internal'
   | 'generic';
@@ -56,6 +58,7 @@ const MEMORY_LABELS: Record<string, string> = {
   memory_save: '记忆保存',
   memory_forget: '记忆移除',
   memory_read: '记忆读取',
+  progress_update: '进度更新',
 };
 
 const INTERNAL_TOOLS = new Set(['subagent.adjust', 'subagent.cancel']);
@@ -84,6 +87,10 @@ export function classifyTool(tool: string): ToolFamilyMeta {
       return { family: 'web', label: '网络', icon: Globe };
     case 'ask_user':
       return { family: 'ask', label: '提问', icon: HelpCircle };
+    case 'todo':
+      // 会话级计划清单（D42 §4.8）：主时间线由回合内的计划块（PlanBlock）展示，
+      // 不逐张出卡；右栏子 agent 流里没有这个工具
+      return { family: 'plan', label: '计划', icon: ListChecks };
     case 'spawn_subagents':
       // 子 agent 通用派发入口（2026-11-26 起由主 Agent 显式工具调用发起）：
       // 卡上动作词用「派发子 agent」，子任务过程走子 Agent 卡/侧栏 run 流
@@ -109,6 +116,30 @@ function pickStr(args: Record<string, unknown>, keys: string[]): string | undefi
   return undefined;
 }
 
+/** progress_update 头行：五段按非空段计数 */
+function progressHead(args: Record<string, unknown>): string | undefined {
+  const LABELS: Array<[string, string]> = [
+    ['done', '已做'],
+    ['todo', '待办'],
+    ['blockers', '阻塞'],
+    ['decisions', '决策'],
+    ['pitfalls', '坑'],
+  ];
+  const parts = LABELS.flatMap(([k, label]) => {
+    const n = Array.isArray(args[k]) ? (args[k] as unknown[]).length : 0;
+    return n > 0 ? [`${label} ${n}`] : [];
+  });
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+/** todo 头行：条数与完成数 */
+function planHead(args: Record<string, unknown>): string | undefined {
+  const items = Array.isArray(args.items) ? (args.items as Array<{ status?: unknown }>) : [];
+  if (items.length === 0) return '清空计划';
+  const done = items.filter((it) => it?.status === 'completed').length;
+  return `${items.length} 项 · 已完成 ${done}`;
+}
+
 /** 头部行内关键参数（单行截断展示）：路径/查询/命令/URL…… */
 export function toolHeadParam(tool: string, args: Record<string, unknown>): string | undefined {
   // 派发子 agent：关键参数=任务条数（tasks 是对象数组，generic 分支按「首个字符串值」取不到）
@@ -130,7 +161,16 @@ export function toolHeadParam(tool: string, args: Record<string, unknown>): stri
       return pickStr(args, ['url', 'input', 'query']);
     case 'memory':
     case 'ask':
-      return pickStr(args, ['name', 'memory_type', 'contains', 'question']);
+      if (tool === 'progress_update') {
+        // 台账增量（D42 §4.3）：五段数组按非空段计数（「已做 2 · 待办 1」）——
+        // pickStr 对数组只会拼接首段全文
+        return progressHead(args);
+      }
+      // 记忆保存/移除：头行带条目标题（title / contains）——此前只取 name、
+      // memory_type 等 memory_save 都不传的字段，头行只有动作词看不出存了什么
+      return pickStr(args, ['title', 'contains', 'name', 'memory_type', 'question']);
+    case 'plan':
+      return planHead(args);
     case 'mcp': {
       const m = splitMcpName(tool);
       return m?.rest || tool;

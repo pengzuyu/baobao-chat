@@ -171,7 +171,6 @@ impl From<GlobalError> for MemoryError {
             GlobalError::EntryTooLong { actual, max } => {
                 MemoryError::GlobalEntryTooLong { actual, max }
             }
-            GlobalError::Sensitive(w) => MemoryError::SensitiveContent(w),
             GlobalError::Io(io) => MemoryError::Io(io),
         }
     }
@@ -648,6 +647,7 @@ impl MemoryEngine {
             mtype: MemoryType::Status,
             session: session.to_string(),
             links: vec![],
+            name: None,
         };
         let outcome = self.save_memory_scoped(Some(&real), &input)?;
         Ok(Some((outcome, stats)))
@@ -738,6 +738,7 @@ mod scoped_tests {
             mtype: MemoryType::Project,
             session: "sess-1".to_string(),
             links: vec![],
+            name: None,
         }
     }
 

@@ -96,6 +96,7 @@ fn status_rejected_for_daily_sessions() {
         mtype: MemoryType::Status,
         session: "sess-1".to_string(),
         links: vec![],
+        name: None,
     };
     let err = eng.save_memory_scoped(None, &input).unwrap_err();
     assert!(
@@ -120,6 +121,7 @@ fn refuses_to_overwrite_same_title_non_status_entry() {
             mtype: MemoryType::Project,
             session: "sess-1".to_string(),
             links: vec![],
+            name: None,
         },
     )
     .unwrap();

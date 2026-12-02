@@ -8,6 +8,11 @@
  * - 未决审批/提问与 error 行强制展开（不可折叠藏起——口径延续自回合气泡时代）
  * - 尾部系统提示（最终回答之后到达：回合收口后切权限模式/会话结束）不进过程区，
  *   落回合最末（2026-11-26）
+ * - 记账归并（D42 §4.6，2026-12-02）：记忆/台账工具卡与自动轨记忆回执不进过程区，
+ *   回合末归并成一条「记录 N 条」折叠行（RecordRow）——记账不该是用户最后看到的
+ *   东西，统计里也从「工具执行」剔出单列
+ * - 计划块（D42 §4.8）：todo 工具卡不进过程区，统计行下方常驻计划清单（PlanBlock）
+ *   随状态更新——收口后全完成折成一行，留有未完成项则展开标出停在哪
  * - memo 逐条引用比较（appendDelta 保旧条目引用稳定是前提，2026-11-11 卡顿口径延续）
  */
 
@@ -15,7 +20,7 @@ import { memo, useMemo, useState, type ReactNode } from 'react';
 import { Button, Spin, Typography, theme } from 'antd';
 import { AlertCircle, CheckCircle2, ChevronRight, RotateCcw, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
-import { agentStatsText, Elapsed } from '../../../../shared/components/AgentProcessCard';
+import { agentStatsText, Elapsed, isPlanTool, isRecordTool } from '../../../../shared/components/AgentProcessCard';
 import { stagesFromStream } from '../../../im/agent/embedded';
 import type { TurnEndInfo } from '../../bridge/types';
 import { useAgentStore, type StreamItem } from '../../store/agent';
@@ -25,9 +30,18 @@ import { ReasoningBlock } from './ReasoningBlock';
 import { PermissionCard, type PermissionDecision } from '../PermissionCard';
 import { ClarifyCard, type ClarifySubmit } from '../ClarifyCard';
 import { SubagentCard } from '../SubagentCard';
+import { RecordRow, recordEntries } from './RecordRow';
+import { PlanBlock } from './PlanBlock';
 import { TypingState } from '../TypingState';
 
 type UserItem = Extract<StreamItem, { kind: 'user' }>;
+
+/** 计划条目（D42 §4.8）：todo 工具调用——不进过程区，由回合内计划块展示 */
+const isPlanItem = (it: StreamItem): boolean => it.kind === 'tool' && isPlanTool(it.call.tool);
+
+/** 记账条目（D42 §4.6）：记忆/台账工具调用 + 自动轨记忆回执 */
+const isRecordItem = (it: StreamItem): boolean =>
+  it.kind === 'record' || (it.kind === 'tool' && isRecordTool(it.call.tool));
 
 /** 系统提示行（记忆沉淀/子任务汇总等；居中灰条） */
 export function SystemRow({ text }: { text: string }) {
@@ -247,7 +261,19 @@ export const TurnBlock = memo(
       }
     }
     const tailItems = items.slice(tailStart);
-    const processItems = items.filter((_, i) => i !== lastAnswerIdx && i < tailStart);
+    // 记账条目与计划条目抽出过程区（D42 §4.6/§4.8）：记账回合末归并成一行，计划由
+    // 回合内常驻的计划块展示（运行中也一样——都不在过程里逐张展开）
+    const processItems = items.filter(
+      (it, i) => i !== lastAnswerIdx && i < tailStart && !isRecordItem(it) && !isPlanItem(it),
+    );
+    const recordItems = useMemo(() => items.filter(isRecordItem), [items]);
+    const planItems = useMemo(() => items.filter(isPlanItem), [items]);
+    // 统计里的「记录 N 条」= 保存+更新的成功条数（与折叠行首个数字同一来源；
+    // 自动轨回执不在 stages 里，故这里给定覆盖值）
+    const recordCount = useMemo(
+      () => recordEntries(recordItems).filter((e) => e.kind === 'save' && !e.failed).length,
+      [recordItems],
+    );
     const lastAnswer = lastAnswerIdx >= 0 ? (items[lastAnswerIdx] as Extract<StreamItem, { kind: 'agentText' }>) : null;
 
     const turnFailed = items.some((it) => it.kind === 'error');
@@ -264,8 +290,8 @@ export const TurnBlock = memo(
     const statsText = useMemo(() => {
       const { stages } = stagesFromStream(items);
       const durMs = !active && user.turnDoneAt ? user.turnDoneAt - user.ts : null;
-      return agentStatsText(stages, durMs);
-    }, [items, active, user.turnDoneAt, user.ts]);
+      return agentStatsText(stages, durMs, recordCount);
+    }, [items, active, user.turnDoneAt, user.ts, recordCount]);
 
     const [expanded, setExpanded] = useState(false);
     /** 本回合「发送到聊天」已发态（2026-11-20）：成功后翻文案禁用（memo 内组件态，
@@ -312,6 +338,9 @@ export const TurnBlock = memo(
             <span>{statsText}</span>
           </button>
         ) : null}
+        {/* 计划块（D42 §4.8）：统计行下方、常驻，不随过程区折叠——计划是这一回合的
+            骨架；数据=本回合最后一次 todo 调用 */}
+        {planItems.length > 0 ? <PlanBlock items={planItems} active={active} /> : null}
         {/* 运行中实时统计（不打烊口径） */}
         {active && processItems.length > 0 ? (
           <Typography.Text type="secondary" style={{ fontSize: 12, paddingInline: 4 }}>
@@ -387,6 +416,9 @@ export const TurnBlock = memo(
             </button>
           </div>
         ) : null}
+        {/* 记账归并行（D42 §4.6）：最终回答之后、尾部收尾卡之前——安静的一行，
+            点开看本回合记了什么；不是「最后一条回答」 */}
+        {recordItems.length > 0 ? <RecordRow items={recordItems} /> : null}
         {/* 尾部系统提示：回合最末（最终回答之后到达的切模式提示/会话结束等） */}
         {tailItems.length > 0 ? renderStreamItems(tailItems, onRespond, undefined, onRetry) : null}
       </div>

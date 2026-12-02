@@ -1269,6 +1269,7 @@ fn system_prompt_carries_memory_guidance_and_recall() {
         mtype: bbrt_memory::MemoryType::Project,
         session: "seed".into(),
         links: vec![],
+        name: None,
     })
     .unwrap();
     let d = deps(model.clone(), tools, sink, Some(mem));
@@ -1368,6 +1369,7 @@ fn memory_snapshot_frozen_across_turns() {
         mtype: bbrt_memory::MemoryType::Project,
         session: "s-snap".into(),
         links: vec![],
+        name: None,
     })
     .unwrap();
     let _ = runner.run_turn("第二轮", &d, None);
@@ -2428,4 +2430,417 @@ fn manager_persists_scene_form_and_conv_id() {
         assert_eq!(row.form, "workbench");
         assert_eq!(row.conv_id, None);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 汇报缺失兜底（D42 §4.7）：工作回合最终文本为空/过短 → 在其后追加一条 user 轮
+// 提醒「给用户汇报」再跑一步，每回合最多一次；记账工具不算干活
+// ---------------------------------------------------------------------------
+
+/// 剧本步：一次工具调用（指定工具名）、一段纯文本（finish=stop）、
+/// 「一段正文 + 一次工具调用」同一步发出（真实模型常见：边叙述边干活），
+/// 或一次 `todo` 调用（参数原样给定，D42 §4.8 计划清单）
+enum Step {
+    Tool(&'static str),
+    Text(&'static str),
+    ToolText(&'static str, &'static str),
+    Todo(&'static str),
+}
+
+/// 充分的最终汇报（≥40 字）
+const LONG_REPORT: &str =
+    "已完成收口记录门的改造：改了 loop_runner.rs 与测试，cargo test 全绿。剩余：真机验证由你执行。";
+
+/// 按剧本回放并捕获每次请求的消息序列（role, 文本）
+struct ReportModel {
+    calls: AtomicUsize,
+    steps: Vec<Step>,
+    seen: Mutex<Vec<Vec<(String, String)>>>,
+}
+
+impl ChatClient for ReportModel {
+    fn chat(
+        &self,
+        req: &ChatRequest,
+    ) -> Result<
+        Box<dyn Iterator<Item = Result<StreamEvent, bbrt_aigw::AigwError>> + Send>,
+        bbrt_aigw::AigwError,
+    > {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen.lock().unwrap().push(
+            req.messages
+                .iter()
+                .map(|m| (m.role.clone(), m.content.text().to_string()))
+                .collect(),
+        );
+        let usage = Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cached_tokens: None,
+        };
+        let stop = |text: &str, usage: Usage| {
+            vec![
+                Ok(StreamEvent::TextDelta { text: text.into() }),
+                Ok(StreamEvent::Done {
+                    finish: FinishReason::Stop,
+                    usage,
+                    model: None,
+                }),
+            ]
+        };
+        let events: Vec<Result<StreamEvent, bbrt_aigw::AigwError>> = match self.steps.get(n) {
+            Some(Step::Tool(name)) => vec![
+                Ok(StreamEvent::ToolCallBegin {
+                    index: 0,
+                    id: format!("c{n}"),
+                    name: (*name).into(),
+                }),
+                Ok(StreamEvent::ToolCallDelta {
+                    index: 0,
+                    args_delta: "{\"path\":\"a\"}".into(),
+                }),
+                Ok(StreamEvent::Done {
+                    finish: FinishReason::ToolCalls,
+                    usage,
+                    model: None,
+                }),
+            ],
+            Some(Step::ToolText(name, text)) => vec![
+                Ok(StreamEvent::TextDelta {
+                    text: (*text).into(),
+                }),
+                Ok(StreamEvent::ToolCallBegin {
+                    index: 0,
+                    id: format!("c{n}"),
+                    name: (*name).into(),
+                }),
+                Ok(StreamEvent::ToolCallDelta {
+                    index: 0,
+                    args_delta: "{\"path\":\"a\"}".into(),
+                }),
+                Ok(StreamEvent::Done {
+                    finish: FinishReason::ToolCalls,
+                    usage,
+                    model: None,
+                }),
+            ],
+            Some(Step::Todo(args)) => vec![
+                Ok(StreamEvent::ToolCallBegin {
+                    index: 0,
+                    id: format!("c{n}"),
+                    name: "todo".into(),
+                }),
+                Ok(StreamEvent::ToolCallDelta {
+                    index: 0,
+                    args_delta: (*args).into(),
+                }),
+                Ok(StreamEvent::Done {
+                    finish: FinishReason::ToolCalls,
+                    usage,
+                    model: None,
+                }),
+            ],
+            Some(Step::Text(t)) => stop(t, usage),
+            None => stop("（剧本耗尽）", usage),
+        };
+        Ok(Box::new(events.into_iter()))
+    }
+}
+
+/// 跑一个回合，返回（回合报告，各次请求的消息序列）
+fn run_report_script(
+    steps: Vec<Step>,
+) -> (
+    bbrt_session::loop_runner::TurnReport,
+    Vec<Vec<(String, String)>>,
+) {
+    let (reports, seen) = run_report_turns(vec![steps]);
+    (reports.into_iter().next().expect("一个回合一份报告"), seen)
+}
+
+/// 同一个 runner 连跑多个回合（每个内层 Vec 一个回合；剧本按调用次序连续消耗），
+/// 返回各回合报告与全部请求的消息序列
+fn run_report_turns(
+    turns: Vec<Vec<Step>>,
+) -> (
+    Vec<bbrt_session::loop_runner::TurnReport>,
+    Vec<Vec<(String, String)>>,
+) {
+    let turn_count = turns.len();
+    let script: Vec<Step> = turns.into_iter().flatten().collect();
+    let model = Arc::new(ReportModel {
+        calls: AtomicUsize::new(0),
+        steps: script,
+        seen: Mutex::new(vec![]),
+    });
+    let tools = Arc::new(FakeTools {
+        confirm: false,
+        executed: Mutex::new(vec![]),
+        fail: false,
+    });
+    let sink = Arc::new(CollectSink::default());
+    let d = deps(model.clone(), tools, sink, None);
+    let mut runner = SessionRunner::new("s-report".into(), "/ws".into(), PermissionMode::Ask, None);
+    let reports = (0..turn_count)
+        .map(|i| runner.run_turn(&format!("第 {i} 轮"), &d, None))
+        .collect();
+    let seen = model.seen.lock().unwrap().clone();
+    (reports, seen)
+}
+
+fn note_count(msgs: &[(String, String)]) -> usize {
+    msgs.iter()
+        .filter(|(_, t)| t.contains("Give the user the report"))
+        .count()
+}
+
+/// 干了活、最终文本过短 → 追加一次提醒；提醒之后给出完整汇报才收口
+#[test]
+fn report_missing_nudge_once_after_work() {
+    let (report, seen) = run_report_script(vec![
+        Step::Tool("write_file"),
+        Step::Text("完成了。"),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 3, "写文件 → 过短收口被提醒 → 汇报");
+    // 第二次请求以工具结果收尾；模型给出过短文本后不直接收口
+    assert_eq!(seen[1].last().unwrap().0, "tool");
+    // 第三次请求：过短文本之后紧跟一条 user 轮提醒（不是追加在更早的工具结果尾部）
+    let n = seen[2].len();
+    assert_eq!(seen[2][n - 2].0, "assistant");
+    assert_eq!(seen[2][n - 2].1, "完成了。");
+    assert_eq!(seen[2][n - 1].0, "user");
+    assert!(seen[2][n - 1].1.contains("not the user"));
+    assert!(report.report_nudged);
+    assert_eq!(report.work_writes, 1);
+    assert_eq!(report.steps, 3);
+}
+
+/// 最终文本充分 → 不提醒
+#[test]
+fn report_sufficient_no_nudge() {
+    let (report, seen) = run_report_script(vec![Step::Tool("write_file"), Step::Text(LONG_REPORT)]);
+    assert_eq!(seen.len(), 2);
+    assert!(!report.report_nudged);
+    assert_eq!(note_count(&seen[1]), 0);
+}
+
+/// 总结在回合更早已给出、收尾只剩一句短话 → 不提醒（ZCode 真实数据：自然收口且
+/// 最终文本不足 40 字的 41 个工作回合里 35 个是这种形态——按最终文本判会多提醒 35 次）
+#[test]
+fn report_earlier_in_turn_short_tail_no_nudge() {
+    let (report, seen) = run_report_script(vec![
+        Step::ToolText("read_file", LONG_REPORT),
+        Step::Tool("write_file"),
+        Step::Text("已记录。"),
+    ]);
+    assert_eq!(seen.len(), 3, "总结在前、收尾一句在后：不该被要求重写汇报");
+    assert!(!report.report_nudged);
+    assert_eq!(note_count(&seen[2]), 0);
+    assert_eq!(report.max_text_chars, LONG_REPORT.chars().count());
+}
+
+/// 纯问答（没干活）→ 短回答是正常的，不提醒
+#[test]
+fn report_nudge_skipped_without_work() {
+    let (report, seen) = run_report_script(vec![Step::Text("好的。")]);
+    assert_eq!(seen.len(), 1);
+    assert!(!report.report_nudged);
+}
+
+/// 提醒过一次仍过短 → 直接收口，不循环
+#[test]
+fn report_nudge_at_most_once() {
+    let (report, seen) = run_report_script(vec![
+        Step::Tool("write_file"),
+        Step::Text("完成了。"),
+        Step::Text("好了。"),
+    ]);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(note_count(&seen[2]), 1);
+    assert!(report.report_nudged);
+}
+
+/// 以问号收尾的短文本是向用户提问，不算汇报缺失
+#[test]
+fn report_nudge_skips_question() {
+    let (report, seen) = run_report_script(vec![
+        Step::Tool("write_file"),
+        Step::Text("要用方案 A 还是 B？"),
+    ]);
+    assert_eq!(seen.len(), 2);
+    assert!(!report.report_nudged);
+}
+
+/// 记账工具（记忆/台账）不算干活：只存了记忆就过短收口，不提醒
+#[test]
+fn bookkeeping_is_not_work() {
+    let (report, seen) = run_report_script(vec![Step::Tool("memory_save"), Step::Text("完成了。")]);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(report.work_ok, 0);
+    assert_eq!(report.work_writes, 0);
+    assert!(!report.report_nudged);
+}
+
+/// 只读调用累计到阈值也算干活
+#[test]
+fn reads_reaching_threshold_count_as_work() {
+    let (report, seen) = run_report_script(vec![
+        Step::Tool("read_file"),
+        Step::Tool("read_file"),
+        Step::Tool("read_file"),
+        Step::Text("完成了。"),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 5);
+    assert!(report.report_nudged);
+    assert_eq!(report.work_ok, 3);
+    assert_eq!(report.work_writes, 0);
+}
+
+// ---------------------------------------------------------------------------
+// 会话级计划清单（D42 §4.8）：todo 专用路径 + 收口时未完成项提醒一次
+// ---------------------------------------------------------------------------
+
+const PLAN_OPEN: &str = r#"{"items":[{"content":"改自然停止分支","status":"in_progress"},{"content":"补测试","status":"pending"}]}"#;
+const PLAN_DONE: &str = r#"{"items":[{"content":"改自然停止分支","status":"completed"},{"content":"补测试","status":"completed"}]}"#;
+const PLAN_EMPTY: &str = r#"{"items":[]}"#;
+const PLAN_NOTE_MARK: &str = "Your plan still has";
+
+/// todo：整表替换会话计划，计数与清单作为工具结果回给模型；全完成的计划收口不提醒
+#[test]
+fn todo_replaces_plan_and_echoes_to_model() {
+    let (report, seen) = run_report_script(vec![Step::Todo(PLAN_DONE), Step::Text(LONG_REPORT)]);
+    assert_eq!(seen.len(), 2);
+    let (role, summary) = &seen[1].last().unwrap();
+    assert_eq!(role, "tool");
+    assert!(
+        summary.contains("计划已更新（2 项：已完成 2 · 进行中 0 · 待办 0）"),
+        "{summary}"
+    );
+    assert!(summary.contains("- [x] 改自然停止分支"), "{summary}");
+    assert!(!report.plan_nudged);
+}
+
+/// 收口时计划还有未完成项 → 追加一条 user 轮提醒一次；模型把计划标完成后正常收口
+#[test]
+fn plan_open_items_nudged_once_then_completes() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo(PLAN_OPEN),
+        Step::Tool("write_file"),
+        Step::Text(LONG_REPORT),
+        Step::Todo(PLAN_DONE),
+        Step::Text("两项都做完了。"),
+    ]);
+    assert_eq!(
+        seen.len(),
+        5,
+        "todo → 写文件 → 汇报 → 被提醒 → 标完成 → 收尾"
+    );
+    let note = seen[3].last().unwrap();
+    assert_eq!(note.0, "user");
+    assert!(note
+        .1
+        .contains("[system note from the harness, not the user]"));
+    assert!(
+        note.1.contains("Your plan still has 2 open item(s)"),
+        "{}",
+        note.1
+    );
+    assert!(note.1.contains("- [>] 改自然停止分支") && note.1.contains("- [ ] 补测试"));
+    assert!(
+        seen[4].last().unwrap().1.contains("已完成 2"),
+        "标完成的结果回给模型"
+    );
+    assert!(report.plan_nudged);
+    assert!(
+        !report.report_nudged,
+        "回合更早已有成段汇报，不再触发汇报提醒"
+    );
+}
+
+/// 计划全部完成 → 不提醒
+#[test]
+fn plan_complete_no_nudge() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo(PLAN_DONE),
+        Step::Tool("write_file"),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 3);
+    assert!(!report.plan_nudged);
+}
+
+/// 最终文本以问号收尾=在等用户 → 即使计划有未完成项也不打扰
+#[test]
+fn plan_open_but_asking_user_no_nudge() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo(PLAN_OPEN),
+        Step::Tool("write_file"),
+        Step::Text("第二项要现在做吗？"),
+    ]);
+    assert_eq!(seen.len(), 3);
+    assert!(!report.plan_nudged);
+}
+
+/// 提醒过一次仍未完成 → 直接收口，不循环
+#[test]
+fn plan_nudge_at_most_once() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo(PLAN_OPEN),
+        Step::Text("先做了一半。"),
+        Step::Text("剩下的等你给数据"),
+    ]);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[2]
+            .iter()
+            .filter(|(_, t)| t.contains(PLAN_NOTE_MARK))
+            .count(),
+        1
+    );
+    assert!(report.plan_nudged);
+}
+
+/// 上一回合留下的旧计划不在新回合末尾被翻出来催（提醒只针对本回合写过的计划）
+#[test]
+fn stale_plan_from_previous_turn_not_nudged() {
+    let (reports, seen) = run_report_turns(vec![
+        vec![Step::Todo(PLAN_OPEN), Step::Text("先列了计划，方向对吗？")],
+        vec![Step::Tool("write_file"), Step::Text(LONG_REPORT)],
+    ]);
+    assert_eq!(seen.len(), 4);
+    assert!(!reports[0].plan_nudged, "问号收尾不提醒");
+    assert!(!reports[1].plan_nudged, "新回合没写计划，旧计划不催");
+    assert!(!seen[3].iter().any(|(_, t)| t.contains(PLAN_NOTE_MARK)));
+}
+
+/// 参数非法 → 被阻止（模型可修正重发），计划不变、不算写过
+#[test]
+fn todo_invalid_args_blocked() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo("{\"items\":[{\"content\":\"x\"}]}"),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 2);
+    let (role, summary) = &seen[1].last().unwrap();
+    assert_eq!(role, "tool");
+    assert!(
+        summary.contains("[被阻止 8002]") && summary.contains("第 1 项 status"),
+        "{summary}"
+    );
+    assert!(!report.plan_nudged);
+}
+
+/// 空清单清掉计划 → 收口无未完成项，不提醒
+#[test]
+fn todo_empty_list_clears_plan() {
+    let (report, seen) = run_report_script(vec![
+        Step::Todo(PLAN_OPEN),
+        Step::Todo(PLAN_EMPTY),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].last().unwrap().1.contains("计划已清空"));
+    assert!(!report.plan_nudged);
 }

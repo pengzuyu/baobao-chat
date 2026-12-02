@@ -1,16 +1,19 @@
 //! 项目进度台账正文编解码（D37）：`status` 类型记忆条目的五段正文纯函数层。
 //!
 //! - **不是存储层**——真相仍是 `KnowledgeStore` 的普通记忆条目（同题原地更新/
-//!   tmp+rename 原子写/密钥拒写/索引重建全复用）；本文件只做
+//!   tmp+rename 原子写/索引重建全复用）；本文件只做
 //!   「解析现有正文 → 合并 delta → 渲染新正文」三步纯变换；
 //! - **完全扁平五段**：待办/已做/阻塞/决策/坑（无目标/无线程/无 ID；多任务
 //!   并行靠条目自带任务名前缀区分，如 `11-19 D35：批0-4 已推 697707c`）；
 //! - **合并是加法**：归一化去重 + 新 done 对账移除同义 todo；不删既有条目、
 //!   不做容量裁剪（D37 拍板不限大小，增长治理交使用纪律 + 注入侧 assemble
-//!   预算截断兜底）；单条命中密钥特征整条丢弃计 redacted；
+//!   预算截断兜底）；**不做密钥特征脱敏**（2026-12-02 用户拍板：密码、密钥
+//!   可落盘进记忆，台账与知识记忆同口径——原先命中密钥特征整条丢弃的做法作废）；
 //! - **拒绝覆盖**：正文非五段格式（或为空但 delta 无有效条目）→ 返回 None
 //!   不写盘——宁可不动，不可误删；
-//! - 唯一写入方 = W3 会话结束提炼（`memory_save` 工具拒绝 status 手工写入）。
+//! - 写入方 = `progress_update` 工具增量合并（D42 §4.3）与 W3 会话结束提炼，
+//!   两者都走本文件的 `merge_status_body`（`memory_save` 拒绝 status 整篇写入，
+//!   防绕过合并护栏）。
 //!
 //! 渲染段序 = 注入优先级：待办（驱动续作）→ 已做 → 阻塞 → 决策 → 坑
 //! （注入侧万一被 assemble 预算截断，从尾部丢起，先丢最不敏感的段）。
@@ -18,7 +21,6 @@
 use serde::Deserialize;
 
 use crate::global::normalize_text;
-use crate::knowledge::store::find_secret;
 
 /// 台账条目标题（同时是 slug——CJK 原样保留；每项目一条，同题原地更新）
 pub const STATUS_TITLE: &str = "项目进度台账";
@@ -54,8 +56,6 @@ pub struct StatusMergeStats {
     pub added: usize,
     /// 因新 done 对账移除的 todo 数
     pub completed: usize,
-    /// 命中密钥特征被丢弃的条目数
-    pub redacted: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -204,10 +204,6 @@ pub(crate) fn merge_status_body(
     let mut stats = StatusMergeStats::default();
 
     for raw in cleaned(&delta.done) {
-        if find_secret(raw).is_some() {
-            stats.redacted += 1;
-            continue;
-        }
         let key = normalize_text(raw);
         let before = doc.todo.len();
         doc.todo.retain(|t| normalize_text(t) != key);
@@ -217,10 +213,6 @@ pub(crate) fn merge_status_body(
         }
     }
     for raw in cleaned(&delta.todo) {
-        if find_secret(raw).is_some() {
-            stats.redacted += 1;
-            continue;
-        }
         // 已在 done → 不复活；已在 todo → 去重
         if doc
             .done
@@ -239,10 +231,6 @@ pub(crate) fn merge_status_body(
         (&mut doc.pitfalls, &delta.pitfalls),
     ] {
         for raw in cleaned(src) {
-            if find_secret(raw).is_some() {
-                stats.redacted += 1;
-                continue;
-            }
             if push_unique(slot, raw) {
                 stats.added += 1;
             }
@@ -335,8 +323,10 @@ mod tests {
         assert!(merge_status_body(Some("自由正文"), &delta(&["x"], &[])).is_none());
     }
 
+    /// 台账不脱敏（2026-12-02 用户拍板）：带密钥特征的条目原样保留——台账是
+    /// 项目自己的工作记录，连接信息落在坑/决策里是常态
     #[test]
-    fn merge_drops_secret_items() {
+    fn merge_keeps_secret_items() {
         let d = StatusDelta {
             done: vec![
                 "正常进展".into(),
@@ -346,11 +336,11 @@ mod tests {
             ..Default::default()
         };
         let (body, stats) = merge_status_body(None, &d).unwrap();
-        assert_eq!(stats.redacted, 2);
-        assert_eq!(stats.added, 2);
+        assert_eq!(stats.added, 4);
+        assert_eq!(stats.completed, 0);
         assert!(body.contains("正常进展") && body.contains("正常待办"));
-        assert!(!body.contains("eyJ"));
-        assert!(!body.contains("password="));
+        assert!(body.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(body.contains("password=hunter2"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! `MEMORY.md` 一行一记忆索引（ZCode 式）。
 //!
 //! 本文件只管"文件层"：frontmatter 手写解析/序列化（仅 `key: value` 与
-//! `key: [a, b]` 行，不引 yaml 库）、slug 化、脱敏特征扫描、目录扫描、
+//! `key: [a, b]` 行，不引 yaml 库）、slug 化、目录扫描、
 //! 索引重写；save/list/delete/recall 的业务语义在 `mod.rs` 的
 //! `KnowledgeStore`。（D37：单条 4KB 上限废除——项目记忆与状态不限大小，
 //! 2026-11-19 用户拍板，以后有需要再加。）
@@ -16,9 +16,12 @@ use std::path::Path;
 
 /// 标题上限（一句话 ≤40 字）
 pub const MAX_TITLE_CHARS: usize = 40;
-/// 索引钩子上限（D23 §4.2：索引行=路由信息非正文——钩子在渲染层截断到
-/// 与标题同口径 40 字；索引可重建故无损，自动路径长首行不拒写防丢教训）
-pub const MAX_HOOK_CHARS: usize = MAX_TITLE_CHARS;
+/// 索引钩子上限（渲染层截断；索引可重建故无损，自动路径长首行不拒写防丢教训）。
+/// 2026-12-02 由 40 字（D23 §4.2 标题同口径）提到 400：召回注入的是索引行，
+/// 40 字时一条记忆下次会话只露开头——密码、命令、一字不差的约定都看不全，
+/// 模型得再调 memory_read 才能用（记录闭环：记下的东西下次要能直接用）。
+/// 成本上限：条目 ≤ `RECALL_FULL_ENTRIES` 全量注入，最坏 条数×400 字。
+pub const MAX_HOOK_CHARS: usize = 400;
 /// 索引文件名（启动注入 / 重建目标）；索引可从目录重建，故非权威
 pub const INDEX_FILE: &str = "MEMORY.md";
 
@@ -81,19 +84,24 @@ pub struct MemoryEntry {
     pub body: String,
 }
 
-/// 写入输入（W1 模型工具 `memory.save{title, type, body, links?}` 与 W2 候选共用）
+/// 写入输入（W1 模型工具 `memory.save{title, type, body, links?, name?}` 与 W2 候选共用）
 #[derive(Debug, Clone)]
 pub struct SaveInput {
     /// 标题（内部会做规范化：折叠空白、截 40 字）
     pub title: String,
     /// 记忆类型
     pub mtype: MemoryType,
-    /// 正文（D37 起不限大小；命中密钥特征拒写）
+    /// 正文（D37 起不限大小；2026-12-02 起密码/密钥等凭证可写——用户拍板，
+    /// D15 §4「命中密钥特征拒写」在知识记忆范围作废）
     pub body: String,
     /// 产生会话
     pub session: String,
     /// 关联记忆
     pub links: Vec<String>,
+    /// 按名更新（2026-12-02）：Some=索引链接里的文件名主干，命中既有条目则
+    /// 原地更新其正文/标题（文件名不变），未命中报 `EntryNotFound`——不悄悄
+    /// 新建重复条目。None=按 slug/标题同题判定，否则新增。公共层类型忽略本字段
+    pub name: Option<String>,
 }
 
 /// 索引重建结果：成功条数 + 容错跳过的坏文件数
@@ -105,12 +113,12 @@ pub struct IndexOutcome {
     pub skipped: usize,
 }
 
-/// 记忆存储层错误（含 D15 §4 脱敏拒写与 §2.1 容量约束）
+/// 记忆存储层错误（§2.1 容量约束 + 按名更新未命中；D15 §4 脱敏拒写 2026-12-02 作废）
 #[derive(Debug, thiserror::Error)]
 pub enum MemoryError {
-    /// 正文/标题命中密钥特征 → 拒写（D15 §4）
-    #[error("内容命中密钥特征，拒写：{0}（D15 §4 脱敏约束）")]
-    SensitiveContent(&'static str),
+    /// 按名更新未命中既有条目（2026-12-02）
+    #[error("记忆条目不存在：{0}（按名更新须命中既有条目；name 取索引链接里的文件名主干）")]
+    EntryNotFound(String),
     /// D37：status（项目进度台账）仅属于项目会话——日常对话无工作目录
     #[error("项目进度（status）仅属于项目会话：日常对话无工作目录")]
     StatusRequiresProject,
@@ -129,7 +137,7 @@ pub enum MemoryError {
 }
 
 // ---------------------------------------------------------------------------
-// 标题规范化 / slug / 脱敏
+// 标题规范化 / slug
 // ---------------------------------------------------------------------------
 
 /// 标题规范化：折叠空白为单空格、去首尾、截 40 字；空标题返回 None
@@ -172,63 +180,6 @@ pub(crate) fn slugify(title: &str) -> String {
     } else {
         out
     }
-}
-
-/// 脱敏特征扫描（D15 §4）：正文命中私钥/JWT/password=/AWS 键任一特征即拒写。
-/// 返回特征描述用于错误提示。不依赖 bbrt-sec（本 crate 依赖受限），
-/// 记忆正文是唯一自由文本入口，写入端就地拒敏。
-/// 私钥用后缀 `PRIVATE KEY-----` 匹配——覆盖 PKCS#8/RSA/EC/OPENSSH 全部
-/// `-----BEGIN X PRIVATE KEY-----` 头（D15 表述的 "BEGIN PRIVATE KEY" 亦在其中）。
-pub(crate) fn find_secret(text: &str) -> Option<&'static str> {
-    if text.contains("PRIVATE KEY-----") {
-        return Some("私钥片段（BEGIN … PRIVATE KEY）");
-    }
-    if text.to_ascii_lowercase().contains("password=") {
-        return Some("口令赋值（password=…）");
-    }
-    if has_jwt_segment(text) {
-        return Some("JWT 令牌段（eyJ…）");
-    }
-    if has_aws_access_key(text) {
-        return Some("AWS 访问键（AKIA…）");
-    }
-    None
-}
-
-/// `eyJ` 开头且后随 ≥20 个 base64url 字符 → 视为 JWT 段
-fn has_jwt_segment(text: &str) -> bool {
-    let hay = text.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = hay[from..].windows(3).position(|w| w == b"eyJ") {
-        let start = from + rel + 3;
-        let run = hay[start..]
-            .iter()
-            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            .count();
-        if run >= 20 {
-            return true;
-        }
-        from = from + rel + 1;
-    }
-    false
-}
-
-/// `AKIA` + 恰好 16 位 [A-Z0-9] → AWS Access Key ID
-fn has_aws_access_key(text: &str) -> bool {
-    let hay = text.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = hay[from..].windows(4).position(|w| w == b"AKIA") {
-        let start = from + rel + 4;
-        if start + 16 <= hay.len()
-            && hay[start..start + 16]
-                .iter()
-                .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return true;
-        }
-        from = from + rel + 1;
-    }
-    false
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +364,7 @@ pub(crate) fn write_entry(dir: &Path, e: &MemoryEntry) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试：纯函数（frontmatter/slug/脱敏）
+// 单元测试：纯函数（frontmatter/slug）
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -478,23 +429,5 @@ mod tests {
             MAX_TITLE_CHARS
         );
         assert_eq!(normalize_title("   "), None);
-    }
-
-    #[test]
-    fn secret_patterns_hit() {
-        assert!(find_secret("-----BEGIN RSA PRIVATE KEY-----\nMIIE...").is_some());
-        assert!(find_secret("token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIi").is_some());
-        assert!(find_secret("db_url?password=secret123").is_some());
-        assert!(find_secret("PASSWORD=hunter2").is_some()); // 大小写不敏感
-        assert!(find_secret("key = AKIAIOSFODNN7EXAMPLE").is_some()); // AWS 文档键
-    }
-
-    #[test]
-    fn secret_patterns_miss_normal_text() {
-        assert!(find_secret("端口 8090 约定，别用 8080。").is_none());
-        assert!(find_secret("eyJ 太短").is_none()); // eyJ 后 base64 长度不足
-        assert!(find_secret("AKIAIOSFODNN7EXAMPL").is_none()); // 少一位
-        assert!(find_secret("akiaIOSFODNN7EXAMPLE").is_none()); // 小写不算
-        assert!(find_secret("password 是 secret").is_none()); // 无等号
     }
 }
