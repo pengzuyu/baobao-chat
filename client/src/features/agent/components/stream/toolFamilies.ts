@@ -88,8 +88,8 @@ export function classifyTool(tool: string): ToolFamilyMeta {
     case 'ask_user':
       return { family: 'ask', label: '提问', icon: HelpCircle };
     case 'todo':
-      // 会话级计划清单（D42 §4.8）：主时间线由回合内的计划块（PlanBlock）展示，
-      // 不逐张出卡；右栏子 agent 流里没有这个工具
+      // 会话级计划清单（D42 §4.8）：运行中由会话动态入口（D43，头部右上角）展示、收口后
+      // 留回合内计划块（PlanBlock）记录，不逐张出卡；右栏子 agent 流里没有这个工具
       return { family: 'plan', label: '计划', icon: ListChecks };
     case 'spawn_subagents':
       // 子 agent 通用派发入口（2026-11-26 起由主 Agent 显式工具调用发起）：

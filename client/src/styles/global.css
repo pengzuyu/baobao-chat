@@ -1129,6 +1129,36 @@ body.bbc-col-resizing {
   padding: 10px 12px 12px;
 }
 
+/* ─── D43 2026-12-02：会话动态入口（工作台头部右上角：计划/子任务摘要 chip）───
+   头部空间紧张时 chip 收缩、文字省略号，不出横向滚动条：antd Button 本身
+   inline-flex，只需放开 min-width 并让文本 span 可缩；图标位/箭头不缩。
+   .agent-live-ellipsis=可缩省略的文本段；.agent-live-current=计划 chip 的当前项段
+   （限宽，免得一个长条目把标题挤没；全文在悬停提示与面板里） */
+.agent-live-chip.ant-btn {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.agent-live-chip .ant-btn-icon {
+  flex-shrink: 0;
+}
+.agent-live-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.agent-live-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-live-current {
+  max-width: 220px;
+}
+
 /* ─── 2026-11-24：工作台左栏会话菜单行高差分（AgentSessionList）───
    ConfigProvider Menu token 已把会话项/加载更多/提示行收 28（itemHeight）+ 行距 2；
    项目行是 SubMenu 标题、与会话项共用同一 token——单独回抬 32（600 字重项目名 +

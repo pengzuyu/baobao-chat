@@ -11,8 +11,9 @@
  * - 记账归并（D42 §4.6，2026-12-02）：记忆/台账工具卡与自动轨记忆回执不进过程区，
  *   回合末归并成一条「记录 N 条」折叠行（RecordRow）——记账不该是用户最后看到的
  *   东西，统计里也从「工具执行」剔出单列
- * - 计划块（D42 §4.8）：todo 工具卡不进过程区，统计行下方常驻计划清单（PlanBlock）
- *   随状态更新——收口后全完成折成一行，留有未完成项则展开标出停在哪
+ * - 计划块（D42 §4.8）：todo 工具卡不进过程区；收口后统计行下方留本回合的计划记录
+ *   （PlanBlock）——全部完成折成一行，留有未完成项则展开标出停在哪。运行中不渲染：
+ *   实时视图在会话动态入口（D43，头部右上角固定可见，不随流滚走）
  * - memo 逐条引用比较（appendDelta 保旧条目引用稳定是前提，2026-11-11 卡顿口径延续）
  */
 
@@ -344,9 +345,10 @@ export const TurnBlock = memo(
             <span>{statsText}</span>
           </button>
         ) : null}
-        {/* 计划块（D42 §4.8）：统计行下方、常驻，不随过程区折叠——计划是这一回合的
-            骨架；数据=本回合最后一次 todo 调用 */}
-        {planItems.length > 0 ? <PlanBlock items={planItems} active={active} /> : null}
+        {/* 计划块（D42 §4.8）：收口后留作本回合的计划记录（历史），不随过程区折叠。
+ *            运行中不渲染——实时视图在会话动态入口（D43，头部右上角固定可见）；数据=
+ *            本回合最后一次被接受的 todo 调用 */}
+        {!active && planItems.length > 0 ? <PlanBlock items={planItems} /> : null}
         {/* 运行中实时统计（不打烊口径） */}
         {active && processItems.length > 0 ? (
           <Typography.Text type="secondary" style={{ fontSize: 12, paddingInline: 4 }}>

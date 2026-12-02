@@ -54,6 +54,7 @@
 | D39 | [插件README与市场统计元数据设计](D39-插件README与市场统计元数据设计.md) | D22/D34/D38 | **插件市场说明文档+统计信号补全**：README.md 双位置识别（包根优先→命中清单目录内，只认大写，≤64KB 超限拒，CRLF 归一）·**插件级元数据随最新上传对齐**（与 name/description 同组非版本快照，版本行不存）·仅 detail 口返回（列表不背长文，repo 单查 GetPluginReadme）·装机数=COUNT GROUP BY 当前装机口径（每用户一行天然去重/卸载即减，不做累计计数器）·个人插件前端隐藏装机数·readme 远程图片一律拦截（MarkdownText 加 blockRemoteImages prop 防 beacon，文本链接保留）·updated_at 顺带透出·管理端 v0 只加装机数列 |
 | D40 | [本地数据按用户分区详细设计](D40-本地数据按用户分区详细设计.md) | D19/D22/D23/D28/D30/D35 | **桌面端本地状态按登录用户隔离**：机器级根 `{appData}/agent-runtime/` 下加 `u-{uid}/` 一层（runtime.db/记忆/插件/个人 MCP/定时任务/附件授权）+ 默认工作区 `~/.baobaochat/u-{uid}/workspace`·bbrt 零改动（env BBC_RT_DATA_DIR/BBC_RT_DEFAULT_WORKSPACE 注入）·`switch_user` 唯一切换入口（持 spawn_lock 停旧 RT→清缓存→通知跟随模块重绑·泵代际防旧泵清掉新 RT 句柄·请求归属复核）·未登录拒绝会话命令与外部接入面·定时任务仅登录期间调度·前端登录先等 `auth_switch_user`·登出=遮罩→按序清理→整页重载·用户级偏好键带 uid·**存量零迁移作废**·顺修 keyring 裸依赖=内存 mock（refresh token/密钥从未落盘，按平台开 feature+启动自检） |
 | D42 | [Agent 记录习惯设计](D42-Agent记录习惯设计.md) | D15/D19/D23/D37/D08/D18 | **模型自记（记忆+台账）**：主路径=提示词驱动的同步自记（单一判据「用户是否还得再说一遍」·时机=事情发生的当下·条目带 Why/How to apply 与示例·记账静默、最终消息即汇报）·通道低摩擦（解除密钥拒写/按名更新/索引钩子 40→400/`progress_update` 台账增量工具走 merge_status）·凭证作普通内容不单列·不做回合末提醒与后台整理（先量记录率）·harness 只补界面归并折叠行+统计单列与汇报缺失兜底·诊断：收尾蒸馏实际只在点「停止」时触发 |
+| D43 | [工作台会话动态入口设计](D43-工作台会话动态入口设计.md) | D33/D42/D27/D36 | **「会话现在的状态」的固定落点**：工作台头部右上角摘要 chip（计划=当前目标 / 子任务），类级通用容器 `SessionLiveChips`+可注册分区 `LiveSection`·有内容才出现、内容区零占用·点击弹浮层（封顶 30vh/260px、右对齐向左展开）·计划取全会话流最后一次被接受的 todo（跳过 Blocked）·回合内计划块转收口后记录·头部「历史子任务」下拉并入子任务分区·头部紧张时当前项段先省略号（antd Button 多子节点包裹层坑） |
 
 ## 模板（D01 §13）
 

@@ -101,7 +101,7 @@
 
 - **形态**：右栏=通用内容坞 `AgentRightDock`（原 `AgentContextSidebar` 删除）；**无固定 tab**——内容全部按需打开，无 tab 时整坞不渲染（不占宽）。
 - **会话归属/隔离（硬口径）**：每个 `DockTab` 带 `sessionId`（调用子 agent 的主会话）+ `key=subagent:<runId>`；内容坞**只渲染 `sessionId === 当前会话` 的 tab**——切会话=整条 tab 条与激活 tab 一起换（`dockActiveBySession` 按会话记忆），A 会话的 tab 绝不出现在 B 会话下（含 IM 内嵌/定时任务等后台会话），子 agent 过程始终可追溯到发起它的会话；tab tooltip 另带「所属会话标题」双保险。
-- **入口（点击才开）**：① 中栏子任务卡「查看过程」→ `openRunTab(sessionId, runId, taskDigest)`；② 中栏头部「历史子任务」下拉（仅当前会话有 run 记录时出现，最近 20 条）——覆盖重启后子任务卡不在会话流里的历史 run 回看（`subagent.spawn` 不入 session.history 投影）。
+- **入口（点击才开）**：① 中栏子任务卡「查看过程」→ `openRunTab(sessionId, runId, taskDigest)`；② 中栏头部「历史子任务」下拉（仅当前会话有 run 记录时出现，最近 20 条）——覆盖重启后子任务卡不在会话流里的历史 run 回看（`subagent.spawn` 不入 session.history 投影）。**2026-12-02 [D43](D43-工作台会话动态入口设计.md)：② 并入头部右上角「子任务」chip 的面板**（同数据源 `runsBySession`，运行中在前、其余按时间倒序、点行开右坞），头部不再有独立下拉。
 - **tab 形态**：antd `Tabs type="editable-card"`（可关闭、无 + 号）；label=类型标签（探查/专家/终端，按 `runsBySession` 反查）+ 摘要截断 + 运行中圆点；关闭激活 tab 回落同会话最后一个，全关即坞隐藏。
 - **数据**：直播 `sideStreams[runId]`（`subagentSpawn` 播种 user 条目=taskDigest；`subagentTrace` 投影：text→agentText、tool_call/result→tool 条目按 callId 配对）；打开时若空 → `loadRunHistory(runId)` 回放（run.history REQ，D33 §3.3 不变）。
 - **布局**：`useSplitWidth('agent-dock', 400, 280, 760, 'right')` + `SplitHandle`（中栏与坞之间；右侧栏向右拖=变窄）+ `paneRef` 拖动直写；**收起/展开**：展开态按钮在坞 tab 条最右（右上角），收起态按钮在中栏 header 最右（运行中 tab 带圆点）。原「运行详情激活即 304→480」动态加宽退役。
@@ -131,7 +131,7 @@
 | 2 | 工具族形态 | 读（路径+行区间）/写（路径+行数字节）/编辑（红绿 diff）/终端（$ 命令+输出+exit）/git/搜索/MCP 徽标；运行中展开落定折叠 |
 | 3 | 技能 | 消息提及技能场景 → 模型调 skill 工具 → 时间线 SkillCard；索引区文案为新口径 |
 | 4 | 收口折叠 | 完成后过程折叠一行（用时/LLM/工具/子agent 统计），只留正文；点击展开 |
-| 5 | 子 agent 内容坞 | 点子任务卡「查看过程」→ 右栏打开该 run 过程 tab（与中栏同款平铺流，运行中/完成后均可看）；并行多子任务=多 tab 可切换/逐个关闭；切会话后右栏只显示该会话的 tab（不串台），切回恢复原激活 tab；拖分界条调宽（刷新保持）、右上角收起/展开（收起态中栏 header 展开钮带运行中圆点）；重启 App 后经「历史子任务」下拉回看旧 run |
+| 5 | 子 agent 内容坞 | 点子任务卡「查看过程」→ 右栏打开该 run 过程 tab（与中栏同款平铺流，运行中/完成后均可看）；并行多子任务=多 tab 可切换/逐个关闭；切会话后右栏只显示该会话的 tab（不串台），切回恢复原激活 tab；拖分界条调宽（刷新保持）、右上角收起/展开（收起态中栏 header 展开钮带运行中圆点）；重启 App 后经头部右上角「子任务」chip 面板回看旧 run（D43，原「历史子任务」下拉） |
 | 6 | 重启保真 | 重启 App 打开历史会话：工具卡仍有命令/路径/diff（args 保真）；旧会话（升级前数据）降级不报错 |
 | 7 | IM 零变化 | 聊天内嵌 agent 卡/落流卡形态与改前一致 |
 | 8 | 用户消息 | 平铺块形态，发送/流式收口正常 |

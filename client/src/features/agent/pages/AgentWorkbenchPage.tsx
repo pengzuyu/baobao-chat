@@ -1,7 +1,9 @@
 /**
  * PAG-01/02/03 Agent 工作台（/agent[/s/:sessionId]，D08 §3.1/§3.3）：
  * - 左：会话列表（窄栏 + 新建 + 二级导航入口；2026-11-19 起 run 记录不再进左栏）
- * - 中：会话视图（头部状态徽标 + 会话流 + 输入区；停止唯一入口=发送旁）；
+ * - 中：会话视图（头部 + 会话流 + 输入区；停止唯一入口=发送旁）；头部右上角=会话
+ *   动态入口（D43 2026-12-02）：计划（当前目标）/子任务的摘要 chip，有内容才出现，
+ *   不随流滚动、不占内容区高度；原头部「历史子任务」下拉并入其子任务分区；
  *   /agent/new=新建会话页（2026-11-23 懒创建裁决：点 + 只进页不建会话，首条
  *   消息发送时才 createSession——zcode 同款居中输入；空会话同居中口径）
  * - 右：**内容坞**（D33 2026-11-19 修订）：无固定 tab，按需打开子 agent 过程
@@ -18,7 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Dropdown, Flex, FloatButton, Modal, Tag, Typography, message, theme, type MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowDown, History, MessageCircle, PanelLeftOpen, PanelRightOpen, Plus, ShieldCheck } from 'lucide-react';
+import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Plus, ShieldCheck } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
@@ -27,7 +29,7 @@ import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
 import { useConnectionStore } from '../../../shared/store/connection';
 import { useAgentStore, selectActiveSession, composerDisabledFor, draftKeyForSession, type StreamItem } from '../store/agent';
-import { AGENT_MODE_OPTIONS, RUN_KIND_LABELS, RUN_STATUS_LABELS, SESSION_STATUS_LABELS } from '../bridge/types';
+import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode, RunInfo } from '../bridge/types';
 import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
 import { DEFAULT_MODEL_KEY, cacheModelProviders, isModelPrefStale, type ModelProviders } from '../utils/modelPref';
@@ -35,6 +37,9 @@ import { AgentSubNav } from '../components/AgentSubNav';
 import { AgentSessionList } from '../components/AgentSessionList';
 import { AgentComposeView } from '../components/AgentComposeView';
 import { AgentRightDock } from '../components/AgentRightDock';
+import { SessionLiveChips, type LiveSection } from '../components/SessionLiveChips';
+import { planSection } from '../components/LivePlanSection';
+import { runsSection } from '../components/LiveRunsSection';
 import { AgentStreamView } from '../components/stream/AgentStreamView';
 import { GateDock, type GateItem } from '../components/GateDock';
 import type { PermissionDecision } from '../components/PermissionCard';
@@ -129,7 +134,6 @@ export function AgentWorkbenchPage() {
   const dockTabsAll = useAgentStore((s) => s.dockTabs);
   const dockCollapsed = useAgentStore((s) => s.dockCollapsed);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
-  const openRunTab = useAgentStore((s) => s.openRunTab);
   const workspaces = useAgentStore((s) => s.workspaces);
   const registerProject = useAgentStore((s) => s.registerProject);
   const sendText = useAgentStore((s) => s.sendText);
@@ -561,30 +565,18 @@ export function AgentWorkbenchPage() {
   const dockVisible = !!activeSession && dockTabs.length > 0;
   const showDock = dockVisible && !dockCollapsed;
   const dockRunning = dockTabs.some((t) => runs.some((r) => r.id === t.runId && r.status === 'running'));
-  /** 历史子任务下拉（当前会话 run，最近 20；重启后子任务卡不在流里时的回看入口） */
-  const historyRuns = useMemo(() => [...runs].sort((a, b) => b.createdAt - a.createdAt).slice(0, 20), [runs]);
-  const runStatusColor = (s: RunInfo['status']): string =>
-    s === 'running' ? token.colorSuccess : s === 'failed' || s === 'interrupted' ? token.colorError : token.colorTextTertiary;
-  const historyMenu: MenuProps = {
-    items: historyRuns.map((r) => ({
-      key: r.id,
-      label: (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, maxWidth: 360 }} title={`${RUN_KIND_LABELS[r.kind]} · ${RUN_STATUS_LABELS[r.status]}${r.summary ? ` · ${r.summary}` : ''}`}>
-          <Tag color={r.kind === 'expert' ? 'purple' : r.kind === 'terminal' ? 'green' : undefined} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}>
-            {RUN_KIND_LABELS[r.kind]}
-          </Tag>
-          <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>
-            {r.summary || r.defRef.replace('builtin.', '') || r.id}
-          </span>
-          <span style={{ flexShrink: 0, fontSize: 11, color: runStatusColor(r.status) }}>{RUN_STATUS_LABELS[r.status]}</span>
-        </div>
+  // ---- 会话动态入口（D43 2026-12-02）：当前会话的「现在状态」分区——计划（当前目标）
+  //      在前、子任务在后；两者都无=头部不出现。计划取全会话流最后一次被接受的 todo
+  //      （会话级现状，不随回合滚动）；子任务数据源=runs（原头部「历史子任务」下拉
+  //      同源，随之并入：面板里运行中在前、其余按时间倒序，点行开右坞过程 tab）。
+  //      位置=头部右上角（首版 header 下独立行占内容区 30px，用户走查否决）----
+  const liveSections = useMemo(
+    () =>
+      [planSection({ items }), runsSection({ sessionId: activeSessionId ?? '', runs })].filter(
+        (s): s is LiveSection => s !== null,
       ),
-    })),
-    onClick: ({ key }) => {
-      const r = runs.find((x) => x.id === key);
-      if (r && activeSession) openRunTab(activeSession.id, r.id, r.summary || r.defRef.replace('builtin.', '') || r.id);
-    },
-  };
+    [items, activeSessionId, runs],
+  );
 
   // ---- 模型选择（0023；2026-11-26 单档化）：公司默认 + 公司供应商模型 + 我的供应商模型
   //      （ModelThinkPicker 面板承载，与思考强度合体）；回执 modelSwitched 事件驱动 UI ----
@@ -830,22 +822,20 @@ export function AgentWorkbenchPage() {
                 <Tag color={statusTagColor(activeSession.status)} style={{ flexShrink: 0 }}>
                   {SESSION_STATUS_LABELS[activeSession.status]}
                 </Tag>
-                <Flex align="center" gap={8} style={{ marginLeft: 'auto' }}>
+                {/* 右侧：会话动态入口（计划/子任务 chip，D43）+ 回到聊天 + 展开右坞。
+                    minWidth:0 让这一组可缩——头部空间紧张时 chip 先省略号（标题块随之
+                    让位），动作钮不缩 */}
+                <Flex align="center" gap={8} style={{ marginLeft: 'auto', minWidth: 0 }}>
+                  {/* key=会话 id——切会话重挂，面板展开态不跨会话沿用 */}
+                  <SessionLiveChips key={activeSession.id} sections={liveSections} />
                   {embeddedConvId ? (
-                    <Button variant="text" onClick={() => navigate(`/im/c/${embeddedConvId}`)} title="回到来源聊天会话">
+                    <Button variant="text" style={{ flexShrink: 0 }} onClick={() => navigate(`/im/c/${embeddedConvId}`)} title="回到来源聊天会话">
                       <MessageCircle size={12} aria-hidden />
                       回到聊天
                     </Button>
                   ) : null}
-                  {/* 历史子任务（当前会话 run）：重启后子任务卡不在流里时的回看入口——
-                      点行在右栏内容坞打开该 run 过程 tab（不进左栏、不占固定 tab） */}
-                  {runs.length > 0 ? (
-                    <Dropdown menu={{ ...historyMenu, style: { maxHeight: 420, overflowY: 'auto' } }} trigger={['click']} placement="bottomRight">
-                      <Button variant="text" size="small" icon={<History size={14} aria-hidden />} title="历史子任务（本会话）">
-                        历史子任务
-                      </Button>
-                    </Dropdown>
-                  ) : null}
+                  {/* 历史子任务入口已并入会话动态入口的子任务分区（D43 2026-12-02：
+                      重启后子任务卡不在流里时，从那里点行开右坞过程 tab） */}
                   {/* 右栏内容坞收起态 → 展开入口（右上角）；运行中圆点提示。
                       展开态时收起按钮在内容坞 tab 条最右（AgentRightDock） */}
                   {dockVisible && dockCollapsed ? (
@@ -853,6 +843,7 @@ export function AgentWorkbenchPage() {
                       <Button
                         variant="text"
                         size="small"
+                        style={{ flexShrink: 0 }}
                         onClick={() => setDockCollapsed(false)}
                         title={dockRunning ? '展开右栏（有子任务运行中）' : '展开右栏'}
                         icon={<PanelRightOpen size={16} aria-hidden />}
