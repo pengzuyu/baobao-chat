@@ -27,7 +27,7 @@
 use thiserror::Error;
 
 /// AI 网关客户端统一错误。
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum AigwError {
     /// 网关不可达：TCP 连接失败，或响应头到达前连接中断。附具体原因（连接被拒/
     /// 连接超时/写入失败/对端关闭）——进 8011 卡片文案。

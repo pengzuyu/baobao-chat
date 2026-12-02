@@ -13,7 +13,7 @@ pub use envelope::{
     MemoryListItem, MemoryScope, ModelSwitchReason, OboTokenEntry, PermissionMode, Preview,
     ProtocolError, RenewReason, RiskLevel, RuntimeToHost, SessionListItem, SessionState,
     StreamChannel, SubagentPhase, SubagentResult, SubagentTraceItem, ThinkingLevel, ToolSource,
-    ToolsReloadReason, Usage, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
+    ToolsReloadReason, TurnEndInfo, Usage, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
 };
 // CodecError 定义于 codec 模块（envelope 内不再重复导出）
 pub use codec::CodecError;

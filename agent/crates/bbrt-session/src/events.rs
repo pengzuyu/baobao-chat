@@ -181,6 +181,21 @@ pub enum SessionEvent {
         code: u32,
         message: String,
         fatal: bool,
+        /// 错误终止了回合时的回合级信息（2026-12-02：停止原因/完成步数/重试次数/
+        /// 能否续跑——错误卡据此升级为回合级收尾卡）；非回合级错误缺省
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<bbrt_protocol::TurnEndInfo>,
+    },
+    /// 回合内自动重试通知（2026-12-02 回合韧性）：某一步模型请求瞬时失败，会话
+    /// 循环按退避重发同一请求。reset=true=失败那次已向界面流出过半截内容，前端
+    /// 丢弃本步尾部未闭合流式段后接新内容（不落 WAL：重试成功属瞬时过程噪音，
+    /// 只有最终失败才经 turn.error 持久化）
+    StreamRetry {
+        session_id: String,
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+        reset: bool,
     },
 }
 

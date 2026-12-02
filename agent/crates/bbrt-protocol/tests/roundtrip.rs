@@ -299,6 +299,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             message: "ai-gateway 不可用".into(),
             fatal: false,
             session_id: Some("sess-1".into()),
+            turn: None,
         },
         // D15 §2.4/§3.3 追加（3 UNT + 3 回执）
         RuntimeToHost::MemorySaved {
@@ -828,6 +829,7 @@ fn golden_stream_done_usage_and_error() {
             message: "ai-gateway 不可用".into(),
             fatal: false,
             session_id: None,
+            turn: None,
         },
         json!({"type":"error","code":8011,"message":"ai-gateway 不可用","fatal":false}),
     );
@@ -1138,6 +1140,7 @@ fn codec_write_read_roundtrip() {
             message: "压缩后仍超限".into(),
             fatal: false,
             session_id: None,
+            turn: None,
         },
     )
     .unwrap();
@@ -1355,6 +1358,7 @@ fn golden_session_history_messages() {
                     code: 8011,
                     message: "模型不可用: 网关连接失败".into(),
                     fatal: false,
+                    turn: None,
                 },
             ],
             last_usage: None,

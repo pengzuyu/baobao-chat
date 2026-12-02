@@ -54,6 +54,8 @@ pub enum ManagerError {
     NotFound(String),
     #[error("会话 {0} 正在处理上一条输入")]
     Busy(String),
+    #[error("会话 {0} 上一回合已正常结束，无需续跑")]
+    NotResumable(String),
     #[error("存储错误: {0}")]
     Store(String),
 }
@@ -339,6 +341,40 @@ impl SessionManager {
         *entry.state.lock().unwrap() = runner.state();
         *entry.runner.lock().unwrap() = Some(runner);
         Ok(report)
+    }
+
+    /// session.resume（2026-12-02 回合可续跑）：上一回合因 8011 中断后原样重发——
+    /// 不追加用户消息，历史完整进入同一循环（步数从零计）。上一回合已正常结束
+    /// （历史末轮是模型回复）→ NotResumable；回合进行中 → Busy
+    pub fn resume_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ManagerError::NotFound(session_id.into()))?;
+        let mut runner = entry
+            .runner
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| ManagerError::Busy(session_id.into()))?;
+        if !runner.can_resume() {
+            *entry.runner.lock().unwrap() = Some(runner);
+            return Err(ManagerError::NotResumable(session_id.into()));
+        }
+        // 后台产物注入（与 run_turn_with 同口径：超窗探查/专家的摘要回填主上下文）
+        for join in self.hub.drain_joins(session_id) {
+            runner.inject_bg_join(&join.run_id, &join.name, &join.summary);
+        }
+        let result = runner.resume_turn(&self.deps);
+        *entry.state.lock().unwrap() = runner.state();
+        *entry.runner.lock().unwrap() = Some(runner);
+        result.map_err(|_| ManagerError::NotResumable(session_id.into()))
     }
 
     /// permission.response 路由（router 持有的 sender 克隆即时投递）

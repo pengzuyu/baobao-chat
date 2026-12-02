@@ -396,6 +396,25 @@ pub struct SessionListItem {
     pub summary: Option<String>,
 }
 
+/// 回合终止信息（2026-12-02 回合生命周期：错误事件若导致回合终止，随 error NTF 与
+/// turn.error WAL 行携带——直播与重开回放同源，错误卡据此升级为「回合级收尾卡」：
+/// 说明为何停、完成了多少、自动重试了几次、能否原样重发续跑）。非回合级错误
+/// （协议错/管理类 8xxx）与旧 WAL 行缺省 None。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnEndInfo {
+    /// 停止原因稳定标识（前端据此出文案与重试入口）：gateway_unreachable /
+    /// stream_interrupted / gateway_rejected / context_overflow / protocol_error
+    pub reason: String,
+    /// 本回合已完成步数（模型往返次数；重试不重复计）
+    pub steps: u32,
+    /// 失败步骤的自动重试次数（0=未重试）
+    pub attempts: u32,
+    /// 能否原样重发续跑（8011 诸类=true：已完成的步骤都在历史里；8010 超限/
+    /// 协议错=false：重发只会得到同样结果）
+    pub resumable: bool,
+}
+
 /// 会话历史条目（session.history 回执；工作台打开会话加载聊天记录）。
 /// WAL 摘要级投影：user 原文 / assistant 原文 / 工具名+结果摘要；
 /// 审批·澄清卡是即时交互不入历史（WAL 不回放）。旧 WAL 行缺新字段时
@@ -430,12 +449,20 @@ pub enum HistoryItem {
         code: u32,
         message: String,
         fatal: bool,
+        /// 该错误是否终止了回合及其回合级信息（旧 WAL 行缺省 None=仅错误行）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnEndInfo>,
     },
     /// 回合步数收口（turn.limit WAL 行投影；2026-12-01 步数上限软化：不再
     /// paused 卡死——收口 idle+提示卡，重开回放保留提示，用户能看到上轮
     /// 为何停在半路；文案在前端单源，此处只带回执步数；旧 WAL 行无此类型）
     #[serde(rename = "turnLimit", rename_all = "camelCase")]
     TurnLimit { steps: u32 },
+    /// 回合输出被长度上限截断（turn.truncated WAL 行投影；2026-12-02：模型回复
+    /// 因 max_tokens 截断——旧实现按「正常完成」静默收口，用户看到半句话以为
+    /// 模型自己停了。重开回放提示「可回复继续接着写」；文案在前端单源）
+    #[serde(rename = "turnTruncated")]
+    TurnTruncated,
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
     Tool {
@@ -884,6 +911,20 @@ pub enum RuntimeToHost {
         usage: Usage,
     },
 
+    /// 回合内自动重试通知（UNT；2026-12-02 回合韧性）：某一步模型请求瞬时失败
+    /// （网关不可达/断流/5xx），会话循环按退避重发同一请求。attempt 从 1 起；
+    /// reset=true 表示失败那次已向界面流出过半截正文/思考——前端丢弃本步尾部
+    /// 未闭合的流式段后接新内容（模型历史里本就没有半截内容，重试成功后两侧一致）
+    #[serde(rename = "stream.retry", rename_all = "camelCase")]
+    StreamRetry {
+        session_id: String,
+        attempt: u32,
+        max_attempts: u32,
+        /// 失败原因（错误卡同源文案）
+        reason: String,
+        reset: bool,
+    },
+
     /// 工具调用展示（UNT；args 已脱敏，全文在 Runtime 内部）
     #[serde(rename = "tool.call", rename_all = "camelCase")]
     ToolCall {
@@ -1046,6 +1087,10 @@ pub enum RuntimeToHost {
         fatal: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// 错误终止了回合时的回合级信息（停止原因/完成步数/重试次数/能否续跑）；
+        /// 非回合级错误缺省
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnEndInfo>,
     },
 
     // -- D15 §2.4/§3.3 追加（UNT 事件 + REQ 成对回执） --

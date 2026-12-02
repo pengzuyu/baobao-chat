@@ -48,8 +48,8 @@ pub use expert::{
     ManifestTools,
 };
 pub use loop_runner::{
-    EventLog, LoopDeps, NoopEventLog, PermissionDecision, PermissionResponse, Scene, SessionRunner,
-    TurnReport, MAX_STEPS,
+    EventLog, LoopDeps, NoopEventLog, PermissionDecision, PermissionResponse, ResumeError, Scene,
+    SessionRunner, TurnReport, TurnStop, MAX_STEPS,
 };
 pub use manager::{
     register_workspace, ManagerError, RestoredSummary, SessionManager, SessionWorkspaces,

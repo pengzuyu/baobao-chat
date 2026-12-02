@@ -170,6 +170,20 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
                 model: model.clone(),
             },
         },
+        // 回合内自动重试通知（2026-12-02）：前端丢弃半截流式段并出「正在重试」提示
+        SessionEvent::StreamRetry {
+            session_id,
+            attempt,
+            max_attempts,
+            reason,
+            reset,
+        } => RuntimeToHost::StreamRetry {
+            session_id: session_id.clone(),
+            attempt: *attempt,
+            max_attempts: *max_attempts,
+            reason: reason.clone(),
+            reset: *reset,
+        },
         SessionEvent::ToolCall {
             session_id,
             call_id,
@@ -357,11 +371,13 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             code,
             message,
             fatal,
+            turn,
         } => RuntimeToHost::Error {
             code: *code,
             message: message.clone(),
             fatal: *fatal,
             session_id: Some(session_id.clone()),
+            turn: turn.clone(),
         },
     })
 }

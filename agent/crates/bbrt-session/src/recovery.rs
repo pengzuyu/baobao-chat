@@ -308,12 +308,25 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
             // 回合错误（2026-11-23 修「错误信息不保留」）：重开回放错误卡，
             // 用户能看到 agent 为何没回复（模型不可用/流中断/超限等）
             "turn.error" => {
+                // 回合级信息（2026-12-02）：错误终止了回合时随行落盘，重开回放错误卡
+                // 升级为回合级收尾卡；旧行/非回合级错误无此字段 → None
+                let turn = payload
+                    .get("turn")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<bbrt_protocol::TurnEndInfo>(v).ok());
                 items.push(HistoryItem::Error {
                     code: payload.get("code").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     message: str_field("message").unwrap_or_default(),
-                    fatal: payload.get("fatal").and_then(|x| x.as_bool()).unwrap_or(false),
+                    fatal: payload
+                        .get("fatal")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    turn,
                 });
             }
+            // 输出截断（2026-12-02）：重开回放提示卡——回复被长度上限截断，旧实现按
+            // 正常完成静默收口；文案在前端单源
+            "turn.truncated" => items.push(HistoryItem::TurnTruncated),
             // 回合步数收口（2026-12-01 软化）：重开回放提示卡——上轮到步数
             // 上限停在半路，回复「继续」接续；文案在前端单源，此处只透传步数
             "turn.limit" => {
@@ -732,6 +745,7 @@ mod history_tests {
                     code: 8011,
                     message: "模型不可用: 网关连接失败".into(),
                     fatal: false,
+                    turn: None,
                 },
             ]
         );
@@ -742,6 +756,7 @@ mod history_tests {
                 code: 0,
                 message: "legacy 行".into(),
                 fatal: false,
+                turn: None,
             }]
         );
     }
@@ -955,5 +970,68 @@ mod history_tests {
         assert_eq!(old.in_tokens, 10);
         assert_eq!(old.cached_tokens, None);
         assert_eq!(old.model, None);
+    }
+
+    /// 2026-12-02 回合生命周期：turn.error 带 turn 回合级信息 → 历史错误卡携带
+    /// （重开回放升级为回合级收尾卡）；旧行/非回合级错误无此字段 → None；
+    /// turn.truncated → TurnTruncated（重开回放还原截断提示）
+    #[test]
+    fn wal_history_projects_turn_info_and_truncated() {
+        let items = wal_history(&[
+            ev_at(1, 1_000, "turn.start", r#"{"text_len":6}"#),
+            ev(2, "user.text", r#"{"text":"长任务"}"#),
+            ev(
+                3,
+                "turn.error",
+                r#"{"code":8011,"message":"模型不可用: AI 网关不可达（连接被拒绝）","fatal":false,"turn":{"reason":"gateway_unreachable","steps":4,"attempts":5,"resumable":true}}"#,
+            ),
+            ev_at(
+                4,
+                4_000,
+                "turn.end",
+                r#"{"steps":5,"paused":false,"interrupted":false,"steps_exhausted":false,"reason":"gateway_unreachable","retries":5}"#,
+            ),
+        ]);
+        assert_eq!(
+            items,
+            vec![
+                HistoryItem::User {
+                    text: "长任务".into(),
+                    ts: Some(1_000),
+                    turn_done_at: Some(4_000),
+                    attachments: vec![],
+                },
+                HistoryItem::Error {
+                    code: 8011,
+                    message: "模型不可用: AI 网关不可达（连接被拒绝）".into(),
+                    fatal: false,
+                    turn: Some(bbrt_protocol::TurnEndInfo {
+                        reason: "gateway_unreachable".into(),
+                        steps: 4,
+                        attempts: 5,
+                        resumable: true,
+                    }),
+                },
+            ]
+        );
+        // 旧 WAL 行无 turn 字段 → None（仅错误行，不出重试按钮）
+        assert_eq!(
+            wal_history(&[ev(
+                1,
+                "turn.error",
+                r#"{"code":8011,"message":"旧版错误","fatal":false}"#
+            )]),
+            vec![HistoryItem::Error {
+                code: 8011,
+                message: "旧版错误".into(),
+                fatal: false,
+                turn: None,
+            }]
+        );
+        // 输出截断行投影
+        assert_eq!(
+            wal_history(&[ev(1, "turn.truncated", "{}")]),
+            vec![HistoryItem::TurnTruncated]
+        );
     }
 }

@@ -38,6 +38,9 @@ pub const MAX_STEPS: usize = 200;
 /// 默认 120s→600s——真实调查任务 120s 普遍超窗转后台，本轮内看不到结果）
 pub const SUBAGENT_WAIT_WINDOW: Duration = Duration::from_secs(600);
 
+/// 退避等待期间检查用户中断旗的轮询间隔
+const RETRY_POLL: Duration = Duration::from_millis(200);
+
 /// run_command 同步等待阈值（hybrid：到点未完不杀，自动转后台返回任务 id
 /// 保住执行进度——对齐 Claude Code「超时转后台」；用户拍板 300s 保持现状口径）
 pub(crate) const BG_SWITCH_AFTER_SECS: u64 = 300;
@@ -386,6 +389,11 @@ pub struct SessionRunner {
     /// 当前模型不支持图片输入（2026-11-26）：带图请求被网关拒绝、改发路径清单
     /// 重试成功后置位，之后图片附件只以路径清单进上下文；切换模型清除
     pub(crate) vision_unsupported: bool,
+    /// 上一回合的思考档位（session.resume 续跑沿用：续跑没有用户消息可带档位，
+    /// 不记就得回落缺省 medium，静默降档）
+    last_thinking: Option<bbrt_protocol::ThinkingLevel>,
+    /// 模型请求瞬时失败的重试策略（缺省 60s 预算 5 次；测试可注入小基数加速）
+    pub retry_policy: bbrt_aigw::RetryPolicy,
 }
 
 impl SessionRunner {
@@ -450,6 +458,79 @@ pub(crate) fn user_workspace_line(ws: &std::path::Path) -> String {
     )
 }
 
+/// 回合停止原因（2026-12-02 回合生命周期）：主循环每条退出路径都有稳定标识——
+/// 随 `StateChanged.reason` 上行、落 WAL `turn.end`（reason/retries）与 `turn.error`
+/// （回合级信息）。此前自然完成、输出截断、8010/8011 错误对外一律 reason="stop"，
+/// 用户只见「它自己停了」，排障只能靠倒推尾部事件。「模型自停 vs 任务完成」的区分
+/// 需要完成度门（任务清单对象），不在本批。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStop {
+    /// 模型不再发起工具调用（干净的完成收口）
+    #[default]
+    Completed,
+    /// 模型回复被输出长度上限截断（finish=length 且无工具调用）
+    Truncated,
+    /// 步数上限（turn.limit 提示卡）
+    StepsExhausted,
+    /// 用户中断
+    Interrupted,
+    /// 网关不可达（连接失败/等响应头超时），自动重试耗尽
+    GatewayUnreachable,
+    /// 响应流中断（已出字后断流），回合内重发耗尽
+    StreamInterrupted,
+    /// 网关/上游拒绝（鉴权、参数、档位未配置等；重发无益）
+    GatewayRejected,
+    /// 上下文超限（8010）
+    ContextOverflow,
+    /// 协议/序列化错误（非瞬时）
+    ProtocolError,
+}
+
+impl TurnStop {
+    /// 线上标识（StateChanged.reason 与 WAL/错误事件 turn.reason 同一字符串；
+    /// steps_exhausted / user-interrupt 沿用既有取值）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Truncated => "truncated",
+            Self::StepsExhausted => "steps_exhausted",
+            Self::Interrupted => "user-interrupt",
+            Self::GatewayUnreachable => "gateway_unreachable",
+            Self::StreamInterrupted => "stream_interrupted",
+            Self::GatewayRejected => "gateway_rejected",
+            Self::ContextOverflow => "context_overflow",
+            Self::ProtocolError => "protocol_error",
+        }
+    }
+
+    /// 能否原样重发续跑：8011 诸类——已完成的步骤都在历史里，工具调用要等流正常
+    /// 结束才执行，失败那步没有任何副作用。8010 超限/协议错重发只会得到同样结果
+    pub fn resumable(self) -> bool {
+        matches!(
+            self,
+            Self::GatewayUnreachable | Self::StreamInterrupted | Self::GatewayRejected
+        )
+    }
+
+    /// 由模型请求错误归类
+    fn of_error(e: &bbrt_aigw::AigwError) -> Self {
+        use bbrt_aigw::AigwError;
+        match e {
+            AigwError::Unavailable(_) | AigwError::HeadTimeout { .. } => Self::GatewayUnreachable,
+            AigwError::StreamInterrupted(_) => Self::StreamInterrupted,
+            AigwError::HttpStatus { .. } => Self::GatewayRejected,
+            AigwError::Protocol(_) | AigwError::Serialization(_) => Self::ProtocolError,
+        }
+    }
+}
+
+/// 续跑被拒的原因（session.resume）
+#[derive(Debug, thiserror::Error)]
+pub enum ResumeError {
+    #[error("上一回合已正常结束，无需续跑")]
+    NotResumable,
+}
+
 /// 一轮 turn 的产物（manager 记账用）
 #[derive(Debug, Default)]
 pub struct TurnReport {
@@ -466,6 +547,10 @@ pub struct TurnReport {
     /// 并往流尾发提示卡（回复「继续」接续；历史/工具结果全保留，新回合
     /// 步数从零计）。paused 自此无主循环生产者（字段保留防 mock/旧镜像）
     pub steps_exhausted: bool,
+    /// 停止原因（2026-12-02；用户中断/步数耗尽两个旗标优先，见 finish_turn）
+    pub stop: TurnStop,
+    /// 本回合模型请求瞬时失败后的自动重试总次数（不含首发）
+    pub retries: u32,
 }
 
 impl SessionRunner {
@@ -501,6 +586,8 @@ impl SessionRunner {
             skills_snapshot: None,
             image_cache: crate::attachments::ImageCache::default(),
             vision_unsupported: false,
+            last_thinking: None,
+            retry_policy: bbrt_aigw::RetryPolicy::default(),
         }
     }
 
@@ -574,6 +661,8 @@ impl SessionRunner {
         let mut report = TurnReport::default();
         // 耗时留痕基准（首字延迟排查，见 ③ 处的 [timing] 行）
         let turn_started = std::time::Instant::now();
+        // 思考档位随回合记忆：session.resume 续跑沿用
+        self.last_thinking = thinking;
         // 中断旗标只作用于当轮：新一轮用户输入前清零，否则中断过的会话下一轮秒断
         self.interrupted.store(false, Ordering::Relaxed);
         self.state = state::accept_user_message(self.state).unwrap_or(SessionState::Running);
@@ -644,7 +733,21 @@ impl SessionRunner {
             }
         }
 
-        loop {
+        self.run_steps(deps, &mut report, turn_started, thinking);
+        self.finish_turn(deps, &mut report);
+        report
+    }
+    /// 回合步进循环（2026-12-02 自 run_turn_with 抽出：正常回合与 [`Self::resume_turn`]
+    /// 续跑共用——续跑不追加用户消息，历史原样进入同一循环）。退出=回合结束，
+    /// 原因记在 report（见 [`TurnStop`]）
+    fn run_steps(
+        &mut self,
+        deps: &LoopDeps,
+        report: &mut TurnReport,
+        turn_started: std::time::Instant,
+        thinking: Option<bbrt_protocol::ThinkingLevel>,
+    ) {
+        'turn: loop {
             if report.steps >= MAX_STEPS {
                 // 步数上限=防失控兜底（2026-12-01 软化：不再 paused 卡死——
                 // 收口 idle+流尾提示卡，回复「继续」接续；WAL 落 turn.limit
@@ -695,15 +798,17 @@ impl SessionRunner {
                         });
                     }
                     Err(_) => {
-                        emit(deps, &self.session_id, |id| SessionEvent::Error {
-                            session_id: id,
-                            code: 8010,
-                            message: "压缩后仍超上下文上限".into(),
-                            fatal: true,
-                        });
-                        wal_turn_error(deps, &self.session_id, 8010, "压缩后仍超上下文上限", true);
-                        // 2026-11-11：错误收口 idle（时间线已留 Error 卡）——旧口径
-                        // 转 paused 会卡死（resume 通道已随「停止」口径移除），用户无法重试
+                        // 上下文超限：不可续跑（重发只会再超限）。收口 idle、错误卡带
+                        // 回合级信息（2026-11-11 起不转 paused：resume 通道已移除）
+                        self.fail_turn(
+                            deps,
+                            report,
+                            8010,
+                            "压缩后仍超上下文上限".into(),
+                            TurnStop::ContextOverflow,
+                            true,
+                            report.steps as u32,
+                        );
                         break;
                     }
                 }
@@ -784,169 +889,177 @@ impl SessionRunner {
                 ),
             };
 
-            // ③ 流式消费（delta 即时外发；错误→8011 语义暂停）
+            // ③ 请求 + 流式消费（delta 即时外发）。
             // 耗时留痕（2026-11-26 首字延迟排查）：stderr 由宿主汇入 bbrt.log。
             // 两段=「回合开始→请求发出」（发消息后的本地准备；这里不该再藏任何
             // 模型调用——曾有的专家选角/任务分解前置判定已退役）与「请求发出→
             // 首个增量」（网关+上游首字，含重试退避；带图降级重试计入本段）
+            let mut req_sent_at = std::time::Instant::now();
             eprintln!(
                 "[timing] session={} step={} 请求发出：回合开始后 {}ms",
                 self.session_id,
                 report.steps,
                 turn_started.elapsed().as_millis()
             );
-            let req_sent_at = std::time::Instant::now();
-            let mut first_delta_logged = false;
-            let stream = match deps.model.chat(&req) {
-                Ok(s) => Ok(s),
-                Err(e)
-                    if has_images
-                        && !self.vision_unsupported
-                        && matches!(e, bbrt_aigw::AigwError::HttpStatus { .. }) =>
-                {
-                    // 视觉降级（2026-11-26）：带图请求被网关拒绝 → 改发路径清单重试
-                    // 一次；重试成功才标记「当前模型不支持视觉」（限流等瞬时错误
-                    // 重试仍失败 → 原样报错，不误标）。标记后本会话图片只发路径，
-                    // 切换模型时清除
-                    let fallback = to_chat_messages(
-                        &assembled,
-                        &crate::attachments::VisionState {
-                            cache: &self.image_cache,
-                            unsupported: false,
-                            with_images: false,
-                        },
-                    );
-                    let mut retry = req.clone();
-                    retry.messages = fallback;
-                    match deps.model.chat(&retry) {
-                        Ok(s) => {
-                            self.vision_unsupported = true;
-                            Ok(s)
-                        }
-                        Err(_) => Err(e),
-                    }
+            // 瞬时失败回合内重发（2026-12-02 回合韧性）：网关不可达/断流/5xx 按退避
+            // 重发同一请求——工具调用要等流正常结束才执行，失败那步没有任何副作用；
+            // 已向界面流出半截内容的发 stream.retry{reset} 让前端丢弃后接新内容。
+            // 重试策略归会话层（chat_once 单次尝试）而非网关客户端：可见、可被用户
+            // 中断、计数准确。此前这里一次失败即收口 idle，用户只见「它自己停了」
+            // ——真机 WAL 实证长回合中途停止全是 8011。
+            let retry_started = req_sent_at;
+            let mut step_retries: u32 = 0;
+            let (text, thinking, tool_calls, finish, usage, cached_tokens, model_name) = 'attempt: loop {
+                // produced=本次尝试已向界面流出过内容（重试需让前端丢弃半截段）
+                let mut produced = false;
+                let mut first_delta_logged = false;
+                if step_retries > 0 {
+                    req_sent_at = std::time::Instant::now();
                 }
-                Err(e) => Err(e),
-            };
-            let stream = match stream {
-                Ok(s) => s,
-                Err(e) => {
-                    emit(deps, &self.session_id, |id| SessionEvent::Error {
-                        session_id: id,
-                        code: 8011,
-                        message: format!("模型不可用: {e}"),
-                        fatal: false,
-                    });
-                    wal_turn_error(
-                        deps,
-                        &self.session_id,
-                        8011,
-                        &format!("模型不可用: {e}"),
-                        false,
-                    );
-                    // 模型失败收口 idle：时间线留错误卡，会话可换模型/重发即重试
-                    break;
-                }
-            };
-            let mut text = String::new();
-            let mut thinking = String::new();
-            let mut tool_calls: Vec<ToolCallMsg> = vec![];
-            let mut finish = FinishReason::Stop;
-            let mut usage = (0u64, 0u64);
-            // D36：上游缓存命中/实际模型名（最后一次 Done 为准；None=未知）
-            let mut cached_tokens: Option<u64> = None;
-            let mut model_name: Option<String> = None;
-            let mut stream_failed: Option<String> = None;
-            for ev in stream {
-                match ev {
-                    Ok(StreamEvent::TextDelta { text: t }) => {
-                        if !first_delta_logged {
-                            first_delta_logged = true;
-                            log_first_delta(&self.session_id, report.steps, req_sent_at, "text");
-                        }
-                        text.push_str(&t);
-                        let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) as u32;
-                        emit(deps, &self.session_id, |id| SessionEvent::StreamDelta {
-                            session_id: id,
-                            delta: t,
-                            seq,
-                            channel: StreamChannel::Text,
-                        });
-                    }
-                    // 思考增量（2026-11-11）：只外发不并入正文——前端思考折叠卡消费；
-                    // 全文积累随步落 WAL（D33 思考回放：session.history 重开还原过程区）
-                    Ok(StreamEvent::ReasoningDelta { text: t }) => {
-                        if !first_delta_logged {
-                            first_delta_logged = true;
-                            log_first_delta(
-                                &self.session_id,
-                                report.steps,
-                                req_sent_at,
-                                "reasoning",
-                            );
-                        }
-                        thinking.push_str(&t);
-                        let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) as u32;
-                        emit(deps, &self.session_id, |id| SessionEvent::StreamDelta {
-                            session_id: id,
-                            delta: t,
-                            seq,
-                            channel: StreamChannel::Reasoning,
-                        });
-                    }
-                    Ok(StreamEvent::ToolCallBegin { id, name, .. }) => {
-                        tool_calls.push(ToolCallMsg {
-                            id,
-                            name,
-                            arguments: String::new(),
-                        });
-                    }
-                    Ok(StreamEvent::ToolCallDelta { index, args_delta }) => {
-                        if let Some(tc) = tool_calls.get_mut(index) {
-                            tc.arguments.push_str(&args_delta);
-                        }
-                    }
-                    Ok(StreamEvent::Done {
-                        finish: f,
-                        usage: u,
-                        model: m,
-                    }) => {
-                        finish = f;
-                        usage = (u.prompt_tokens as u64, u.completion_tokens as u64);
-                        cached_tokens = u.cached_tokens.map(|v| v as u64);
-                        if m.is_some() {
-                            model_name = m;
-                        }
-                    }
-                    // 网关心跳（2026-12-02）：无内容；循环末尾的中断旗检查随之在
-                    // 等上游首字的间隙也拿到检查点
-                    Ok(StreamEvent::KeepAlive) => {}
+                let stream = match self.request_once(deps, &req, has_images, &assembled) {
+                    Ok(s) => s,
                     Err(e) => {
-                        stream_failed = Some(e.to_string());
+                        if !self.retry_or_fail(
+                            deps,
+                            report,
+                            retry_started,
+                            &mut step_retries,
+                            e,
+                            produced,
+                        ) {
+                            break 'turn;
+                        }
+                        continue 'attempt;
+                    }
+                };
+                let mut text = String::new();
+                let mut thinking = String::new();
+                let mut tool_calls: Vec<ToolCallMsg> = vec![];
+                let mut finish = FinishReason::Stop;
+                let mut usage = (0u64, 0u64);
+                // D36：上游缓存命中/实际模型名（最后一次 Done 为准；None=未知）
+                let mut cached_tokens: Option<u64> = None;
+                let mut model_name: Option<String> = None;
+                let mut stream_failed: Option<bbrt_aigw::AigwError> = None;
+                for ev in stream {
+                    match ev {
+                        Ok(StreamEvent::TextDelta { text: t }) => {
+                            if !first_delta_logged {
+                                first_delta_logged = true;
+                                log_first_delta(
+                                    &self.session_id,
+                                    report.steps,
+                                    req_sent_at,
+                                    "text",
+                                );
+                            }
+                            text.push_str(&t);
+                            produced = true;
+                            let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                            emit(deps, &self.session_id, |id| SessionEvent::StreamDelta {
+                                session_id: id,
+                                delta: t,
+                                seq,
+                                channel: StreamChannel::Text,
+                            });
+                        }
+                        // 思考增量（2026-11-11）：只外发不并入正文——前端思考折叠卡消费；
+                        // 全文积累随步落 WAL（D33 思考回放：session.history 重开还原过程区）
+                        Ok(StreamEvent::ReasoningDelta { text: t }) => {
+                            if !first_delta_logged {
+                                first_delta_logged = true;
+                                log_first_delta(
+                                    &self.session_id,
+                                    report.steps,
+                                    req_sent_at,
+                                    "reasoning",
+                                );
+                            }
+                            thinking.push_str(&t);
+                            produced = true;
+                            let seq = self.delta_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                            emit(deps, &self.session_id, |id| SessionEvent::StreamDelta {
+                                session_id: id,
+                                delta: t,
+                                seq,
+                                channel: StreamChannel::Reasoning,
+                            });
+                        }
+                        Ok(StreamEvent::ToolCallBegin { id, name, .. }) => {
+                            tool_calls.push(ToolCallMsg {
+                                id,
+                                name,
+                                arguments: String::new(),
+                            });
+                            produced = true;
+                        }
+                        Ok(StreamEvent::ToolCallDelta { index, args_delta }) => {
+                            if let Some(tc) = tool_calls.get_mut(index) {
+                                tc.arguments.push_str(&args_delta);
+                            }
+                        }
+                        Ok(StreamEvent::Done {
+                            finish: f,
+                            usage: u,
+                            model: m,
+                        }) => {
+                            finish = f;
+                            usage = (u.prompt_tokens as u64, u.completion_tokens as u64);
+                            cached_tokens = u.cached_tokens.map(|v| v as u64);
+                            if m.is_some() {
+                                model_name = m;
+                            }
+                        }
+                        // 网关心跳（2026-12-02）：无内容；循环末尾的中断旗检查随之在
+                        // 等上游首字的间隙也拿到检查点
+                        Ok(StreamEvent::KeepAlive) => {}
+                        Err(e) => {
+                            stream_failed = Some(e);
+                            break;
+                        }
+                    }
+                    if self.interrupted.load(Ordering::Relaxed) {
                         break;
                     }
                 }
+                // 用户中断流：保留已产出内容按既有口径收口（部分回复入历史）。
+                // 记旗使收口 reason=user-interrupt（此前流内中断后 ④ 分支直接 break
+                // 不记旗，对外 reason 落成 "stop"，与「停止」语义不符）
                 if self.interrupted.load(Ordering::Relaxed) {
-                    break;
+                    report.interrupted = true;
+                    break (
+                        text,
+                        thinking,
+                        tool_calls,
+                        finish,
+                        usage,
+                        cached_tokens,
+                        model_name,
+                    );
                 }
-            }
-            if let Some(detail) = stream_failed {
-                emit(deps, &self.session_id, |id| SessionEvent::Error {
-                    session_id: id,
-                    code: 8011,
-                    message: format!("流中断（{detail}），已产出内容不重放（08 §4.6）"),
-                    fatal: false,
-                });
-                wal_turn_error(
-                    deps,
-                    &self.session_id,
-                    8011,
-                    &format!("流中断（{detail}），已产出内容不重放（08 §4.6）"),
-                    false,
+                if let Some(e) = stream_failed {
+                    if !self.retry_or_fail(
+                        deps,
+                        report,
+                        retry_started,
+                        &mut step_retries,
+                        e,
+                        produced,
+                    ) {
+                        break 'turn;
+                    }
+                    continue 'attempt;
+                }
+                break (
+                    text,
+                    thinking,
+                    tool_calls,
+                    finish,
+                    usage,
+                    cached_tokens,
+                    model_name,
                 );
-                // 同 8011：错误收口 idle 可重试（旧 paused 卡死）
-                break;
-            }
+            };
             report.usage_in += usage.0;
             report.usage_out += usage.1;
             emit(deps, &self.session_id, |id| SessionEvent::StreamDone {
@@ -1005,11 +1118,15 @@ impl SessionRunner {
                     .collect(),
             });
 
-            // ④ 无工具调用 → 本轮完成
+            // ④ 无工具调用 → 本轮完成。输出被长度上限截断单列（2026-12-02 前
+            //    finish=length 按正常完成静默收口，用户看到半句话以为模型自己停了）
             if finish != FinishReason::ToolCalls
                 || tool_calls.is_empty()
                 || self.interrupted.load(Ordering::Relaxed)
             {
+                if finish == FinishReason::Length && !self.interrupted.load(Ordering::Relaxed) {
+                    report.stop = TurnStop::Truncated;
+                }
                 break;
             }
 
@@ -1152,13 +1269,212 @@ impl SessionRunner {
                 break;
             }
         }
+    }
 
+    /// 单次模型请求（含视觉降级重试）；失败交调用方裁决重试
+    fn request_once(
+        &mut self,
+        deps: &LoopDeps,
+        req: &ChatRequest,
+        has_images: bool,
+        assembled: &bbrt_context::Assembled,
+    ) -> Result<bbrt_aigw::Stream, bbrt_aigw::AigwError> {
+        let e = match deps.model.chat_once(req) {
+            Ok(s) => return Ok(s),
+            Err(e) => e,
+        };
+        if !(has_images
+            && !self.vision_unsupported
+            && matches!(e, bbrt_aigw::AigwError::HttpStatus { .. }))
+        {
+            return Err(e);
+        }
+        // 视觉降级（2026-11-26）：带图请求被网关拒绝 → 改发路径清单重试一次；
+        // 重试成功才标记「当前模型不支持视觉」（限流等瞬时错误重试仍失败 →
+        // 原样报错，不误标）。标记后本会话图片只发路径，切换模型时清除
+        let fallback = to_chat_messages(
+            assembled,
+            &crate::attachments::VisionState {
+                cache: &self.image_cache,
+                unsupported: false,
+                with_images: false,
+            },
+        );
+        let mut retry = req.clone();
+        retry.messages = fallback;
+        match deps.model.chat_once(&retry) {
+            Ok(s) => {
+                self.vision_unsupported = true;
+                Ok(s)
+            }
+            Err(_) => Err(e),
+        }
+    }
+
+    /// 一步模型请求失败后的裁决：瞬时失败且预算内 → 发 stream.retry、可中断地
+    /// 退避，返回 true 让调用方重发同一请求；否则落终止性错误（8011 带回合级
+    /// 信息）返回 false（调用方结束回合）。用户在退避等待期中断 → 按「用户中断」
+    /// 收口（不出错误卡），同样返回 false。等响应头超时不重发：单次等待已耗尽预算
+    fn retry_or_fail(
+        &mut self,
+        deps: &LoopDeps,
+        report: &mut TurnReport,
+        started: std::time::Instant,
+        step_retries: &mut u32,
+        e: bbrt_aigw::AigwError,
+        produced: bool,
+    ) -> bool {
+        // 错误卡文案：请求阶段=模型不可用；流阶段（错误本身已说明「模型响应流中断
+        // （具体形态）」）直接用错误原文
+        let message = if matches!(e, bbrt_aigw::AigwError::StreamInterrupted(_)) {
+            e.to_string()
+        } else {
+            format!("模型不可用: {e}")
+        };
+        if self.interrupted.load(Ordering::Relaxed) {
+            report.interrupted = true;
+            return false;
+        }
+        let transient = e.is_transient() && !matches!(e, bbrt_aigw::AigwError::HeadTimeout { .. });
+        let delay = self.retry_policy.next_delay(started, *step_retries);
+        let Some(delay) = delay.filter(|_| transient) else {
+            self.fail_turn(
+                deps,
+                report,
+                8011,
+                message,
+                TurnStop::of_error(&e),
+                false,
+                report.steps.saturating_sub(1) as u32,
+            );
+            return false;
+        };
+        *step_retries += 1;
+        report.retries += 1;
+        eprintln!(
+            "[timing] session={} step={} 模型请求瞬时失败，约 {}ms 后重试（第 {}/{} 次）：{e}",
+            self.session_id,
+            report.steps,
+            delay.as_millis(),
+            step_retries,
+            self.retry_policy.max_retries()
+        );
+        emit(deps, &self.session_id, |id| SessionEvent::StreamRetry {
+            session_id: id,
+            attempt: *step_retries,
+            max_attempts: self.retry_policy.max_retries(),
+            reason: message,
+            reset: produced,
+        });
+        if self.sleep_interruptible(delay) {
+            report.interrupted = true;
+            return false;
+        }
+        true
+    }
+
+    /// 可被用户中断的退避等待；返回 true=等待期间被中断
+    fn sleep_interruptible(&self, d: Duration) -> bool {
+        let deadline = std::time::Instant::now() + d;
+        loop {
+            if self.interrupted.load(Ordering::Relaxed) {
+                return true;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(RETRY_POLL.min(deadline - now));
+        }
+    }
+
+    /// 回合终止性错误收口（8010/8011）：错误事件携带回合级信息（直播）+ WAL
+    /// turn.error 同载荷（重开回放同源）+ 停止原因。历史保持完整——8011 诸类
+    /// 可经 session.resume 原样重发续跑
+    #[allow(clippy::too_many_arguments)]
+    fn fail_turn(
+        &mut self,
+        deps: &LoopDeps,
+        report: &mut TurnReport,
+        code: u32,
+        message: String,
+        stop: TurnStop,
+        fatal: bool,
+        completed_steps: u32,
+    ) {
+        let turn = bbrt_protocol::TurnEndInfo {
+            reason: stop.as_str().to_string(),
+            steps: completed_steps,
+            attempts: report.retries,
+            resumable: stop.resumable(),
+        };
+        emit(deps, &self.session_id, |id| SessionEvent::Error {
+            session_id: id,
+            code,
+            message: message.clone(),
+            fatal,
+            turn: Some(turn.clone()),
+        });
+        wal_turn_error(deps, &self.session_id, code, &message, fatal, Some(&turn));
+        report.stop = stop;
+    }
+
+    /// 能否原样重发续跑（session.resume 的判定）：历史末轮是用户输入或工具结果
+    /// （即轮到模型说话）——回合因 8011 中断时恰是此形态；回合正常完成后末轮是
+    /// assistant。结构性判定而非记旗：会话重启从 WAL 恢复后同样成立
+    pub fn can_resume(&self) -> bool {
+        matches!(
+            self.history.last(),
+            Some(Round::User { .. }) | Some(Round::Tool { .. })
+        )
+    }
+
+    /// 续跑上一回合（session.resume；2026-12-02）：不追加用户消息，历史原样重发。
+    /// 已完成的步骤/工具结果全在 history 里；失败那步没有任何副作用（工具调用
+    /// 要等流正常结束才执行）。步数从零计（与回「继续」接续同口径），思考档位
+    /// 沿用上一回合
+    pub fn resume_turn(&mut self, deps: &LoopDeps) -> Result<TurnReport, ResumeError> {
+        if !self.can_resume() {
+            return Err(ResumeError::NotResumable);
+        }
+        let mut report = TurnReport::default();
+        let turn_started = std::time::Instant::now();
+        self.interrupted.store(false, Ordering::Relaxed);
+        self.state = state::accept_user_message(self.state).unwrap_or(SessionState::Running);
+        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+            session_id: id,
+            state: "running".into(),
+            reason: "resume".into(),
+        });
+        // WAL 回合边界（turn.start 带 resumed：排障/回放能区分续跑与新消息；
+        // 无 user.text 行——历史里本就有上一回合的用户输入）
+        deps.wal.append(
+            &self.session_id,
+            "turn.start",
+            &serde_json::json!({ "resumed": true }).to_string(),
+        );
+        self.run_steps(deps, &mut report, turn_started, self.last_thinking);
+        self.finish_turn(deps, &mut report);
+        Ok(report)
+    }
+    /// 回合收尾：状态迁移 + WAL turn.end（含停止原因）+ 状态事件。所有退出路径
+    /// （完成/截断/步数耗尽/中断/各类错误）经此收口
+    fn finish_turn(&mut self, deps: &LoopDeps, report: &mut TurnReport) {
         // 收尾状态：用户中断 → idle（可继续）；内部限制/错误 → paused；
         // 步数收口（2026-12-01 软化）→ idle（回「继续」接续）
         self.state = if report.paused && !report.interrupted {
             state::pause(self.state).unwrap_or(SessionState::Paused)
         } else {
             state::complete_round(self.state).unwrap_or(SessionState::Idle)
+        };
+        // 停止原因终值：用户中断/步数耗尽两个旗标优先，其余取循环内记下的
+        // TurnStop（完成/截断/各类失败）
+        let stop = if report.interrupted {
+            TurnStop::Interrupted
+        } else if report.steps_exhausted {
+            TurnStop::StepsExhausted
+        } else {
+            report.stop
         };
         // 步数收口落 WAL（turn.limit 行）：重开回放还原提示卡（用户重进会话
         // 能看到上轮为何停在半路）；recover() 忽略该行（UI 提示，不进模型上下文）
@@ -1169,14 +1485,26 @@ impl SessionRunner {
                 &serde_json::json!({ "steps": report.steps }).to_string(),
             );
         }
+        report.stop = stop;
+        // 输出截断落 WAL（turn.truncated 行，与 turn.limit 同构）：重开回放还原提示
+        if stop == TurnStop::Truncated {
+            deps.wal.append(&self.session_id, "turn.truncated", "{}");
+        }
         // 崩溃恢复契约：turn 边界（recovery 以 turn.end 关闭 in_turn 窗口——
-        // 未闭合的残留 pending_user 同样兜底入历史，用户输入不丢）
+        // 未闭合的残留 pending_user 同样兜底入历史，用户输入不丢）。
+        // reason/retries（2026-12-02）：排障时直接从 WAL 读出为何停——此前 payload
+        // 只有步数与旗标，模型自停/截断/8010/8011 无法区分
         deps.wal.append(
             &self.session_id,
             "turn.end",
             &format!(
-                "{{\"steps\":{},\"paused\":{},\"interrupted\":{},\"steps_exhausted\":{}}}",
-                report.steps, report.paused, report.interrupted, report.steps_exhausted
+                "{{\"steps\":{},\"paused\":{},\"interrupted\":{},\"steps_exhausted\":{},\"reason\":\"{}\",\"retries\":{}}}",
+                report.steps,
+                report.paused,
+                report.interrupted,
+                report.steps_exhausted,
+                stop.as_str(),
+                report.retries
             ),
         );
         emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
@@ -1186,17 +1514,16 @@ impl SessionRunner {
             } else {
                 "idle".into()
             },
-            reason: if report.interrupted {
+            reason: if stop == TurnStop::Interrupted {
                 "user-interrupt".into()
-            } else if report.steps_exhausted {
+            } else if stop == TurnStop::StepsExhausted {
                 "steps_exhausted".into()
             } else if report.paused {
                 "limit_or_interrupt".into()
             } else {
-                "stop".into()
+                stop.as_str().into()
             },
         });
-        report
     }
 
     /// 工具执行统一入口（hybrid）：run_command 走 execute_or_handoff——
@@ -2255,12 +2582,22 @@ fn emit(deps: &LoopDeps, session_id: &str, f: impl FnOnce(String) -> SessionEven
 /// 与 emit 的实时 NTF 并行——错误卡重开回放保留（session.history 投影
 /// HistoryItem::Error），用户重进会话能看到 agent 为何没回复；
 /// recover() 重放忽略该行（错误给用户看，不进模型上下文）。
-fn wal_turn_error(deps: &LoopDeps, session_id: &str, code: u32, message: &str, fatal: bool) {
-    deps.wal.append(
-        session_id,
-        "turn.error",
-        &serde_json::json!({ "code": code, "message": message, "fatal": fatal }).to_string(),
-    );
+#[allow(clippy::too_many_arguments)]
+fn wal_turn_error(
+    deps: &LoopDeps,
+    session_id: &str,
+    code: u32,
+    message: &str,
+    fatal: bool,
+    turn: Option<&bbrt_protocol::TurnEndInfo>,
+) {
+    // 回合级信息随行落盘（2026-12-02）：重开回放时错误卡升级为回合级收尾卡
+    let mut payload = serde_json::json!({ "code": code, "message": message, "fatal": fatal });
+    if let Some(turn) = turn {
+        payload["turn"] = serde_json::to_value(turn).unwrap_or(serde_json::Value::Null);
+    }
+    deps.wal
+        .append(session_id, "turn.error", &payload.to_string());
 }
 
 // ---------------------------------------------------------------------------

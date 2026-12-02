@@ -41,6 +41,7 @@ fn main() {
                 message: e.to_string(),
                 fatal: true,
                 session_id: None,
+                turn: None,
             },
         ) {
             let mut out = std::io::stdout().lock();
@@ -337,6 +338,7 @@ fn dispatch(
                 message: "payload 解析失败".into(),
                 fatal: false,
                 session_id: None,
+                turn: None,
             });
         }
     };
@@ -422,6 +424,7 @@ fn dispatch(
                             ),
                             fatal: false,
                             session_id: Some(session_id.clone()),
+                            turn: None,
                         },
                     );
                 }
@@ -451,6 +454,7 @@ fn dispatch(
                     message: e.to_string(),
                     fatal: false,
                     session_id: Some(session_id),
+                    turn: None,
                 }),
             }
         }
@@ -597,6 +601,7 @@ fn dispatch(
                     message: format!("会话不存在: {session_id}"),
                     fatal: false,
                     session_id: Some(session_id.clone()),
+                    turn: None,
                 }),
                 Ok(_) => Some(RuntimeToHost::SessionRenamed {
                     session_id,
@@ -612,6 +617,7 @@ fn dispatch(
                     message: e.to_string(),
                     fatal: false,
                     session_id: Some(session_id),
+                    turn: None,
                 }),
             },
             Err(_) => Some(RuntimeToHost::Error {
@@ -619,6 +625,7 @@ fn dispatch(
                 message: "store 锁中毒".into(),
                 fatal: false,
                 session_id: Some(session_id),
+                turn: None,
             }),
         },
         HostToRuntime::SessionEnd { session_id, .. } => {
@@ -637,20 +644,21 @@ fn dispatch(
                 message: format!("会话回合进行中，请先停止后再删除: {sid}"),
                 fatal: false,
                 session_id: Some(sid),
+                turn: None,
             }),
-            Err(bbrt_session::manager::ManagerError::NotFound(sid)) => {
-                Some(RuntimeToHost::Error {
-                    code: 8001,
-                    message: format!("会话不存在: {sid}"),
-                    fatal: false,
-                    session_id: Some(sid),
-                })
-            }
+            Err(bbrt_session::manager::ManagerError::NotFound(sid)) => Some(RuntimeToHost::Error {
+                code: 8001,
+                message: format!("会话不存在: {sid}"),
+                fatal: false,
+                session_id: Some(sid),
+                turn: None,
+            }),
             Err(e) => Some(RuntimeToHost::Error {
                 code: 9001,
                 message: e.to_string(),
                 fatal: false,
                 session_id: Some(session_id),
+                turn: None,
             }),
         },
         // 会话历史（工作台打开会话加载聊天记录）：直读 WAL——会话不须在运行态，
@@ -808,6 +816,7 @@ fn dispatch(
                     message: format!("项目登记失败（存储不可用）: {path}"),
                     fatal: false,
                     session_id: None,
+                    turn: None,
                 }),
             }
         }
@@ -924,7 +933,9 @@ fn dispatch(
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    obo.lock().ok().and_then(|c| c.get(aud, now).map(str::to_string))
+                    obo.lock()
+                        .ok()
+                        .and_then(|c| c.get(aud, now).map(str::to_string))
                 })
             };
             let cfg = wire_to_mcp_config(&server);
@@ -1051,7 +1062,11 @@ fn wire_to_mcp_config(w: &bbrt_protocol::McpServerWire) -> bbrt_mcp::McpServerCo
             env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         },
         // D38：wire.auth.audience 由宿主装配期显式填（RT 不推导）
-        McpTransportWire::Http { base_url, headers, auth } => bbrt_mcp::TransportConfig::Http {
+        McpTransportWire::Http {
+            base_url,
+            headers,
+            auth,
+        } => bbrt_mcp::TransportConfig::Http {
             base_url: base_url.clone(),
             headers: headers
                 .iter()
@@ -1208,6 +1223,7 @@ fn emit_turn_error(session_id: &str, message: &str) {
             message: message.to_string(),
             fatal: false,
             session_id: Some(session_id.to_string()),
+            turn: None,
         },
     );
     if let Ok(env) = env {
