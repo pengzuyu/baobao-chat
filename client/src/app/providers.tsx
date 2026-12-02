@@ -57,20 +57,21 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const resolved = useThemeStore((s) => s.resolved);
   const accent = useThemeStore((s) => s.accent);
   const locale = useI18nStore((s) => s.locale);
-  const mode = resolved === 'dark' ? 'dark' : 'light';
+  // resolved 即外观方案（2026-12-02 起深色有四套，不再折成 light/dark 二值；两工厂直接吃方案）
+  const scheme = resolved;
   // 系统「减少动态效果」（Windows：设置→辅助功能→视觉效果→动画效果=关）
   const reduceMotion = useReducedMotion();
 
   // D27 机制核心：--bbc-* CSS 变量随 antd 主题单源注入（残余自研 CSS 与 antd 组件同源联动）
   useEffect(() => {
     const root = document.documentElement;
-    for (const [k, v] of Object.entries(cssVarsFrom(mode, accent))) root.style.setProperty(k, v);
-  }, [mode, accent]);
+    for (const [k, v] of Object.entries(cssVarsFrom(scheme, accent))) root.style.setProperty(k, v);
+  }, [scheme, accent]);
 
   return (
     <QueryClientProvider client={queryClient}>
       <AuthCacheBoundary>
-        <ConfigProvider locale={locale === 'en' ? enUS : zhCN} theme={antdThemeFrom(mode, accent, reduceMotion)}>
+        <ConfigProvider locale={locale === 'en' ? enUS : zhCN} theme={antdThemeFrom(scheme, accent, reduceMotion)}>
           {children}
         </ConfigProvider>
       </AuthCacheBoundary>

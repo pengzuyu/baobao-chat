@@ -12,6 +12,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Button as AntdButton, Flex, Space, Tabs, Typography, theme } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import { FilePlus2, FolderPlus, Home } from 'lucide-react';
 import { fetchDoc } from '../api/kb';
 import { ArticleTree } from '../components/ArticleTree';
@@ -29,6 +30,8 @@ function docIdOf(pathname: string): string | undefined {
 
 export function KbShellPage() {
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：知识库侧栏属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const location = useLocation();
   const docId = docIdOf(location.pathname);
   const navigate = useNavigate();
@@ -97,7 +100,7 @@ export function KbShellPage() {
           flex: 'none',
           width: 244,
           borderRight: `1px solid ${token.colorBorderSecondary}`,
-          background: token.colorBgContainer,
+          background: surface.chrome,
           display: 'flex',
           flexDirection: 'column',
           minHeight: 0,

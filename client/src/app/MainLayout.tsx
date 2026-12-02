@@ -28,6 +28,8 @@ import { useImWsEvents } from '../features/im/store/wsEvents';
 import { useUnreadNotificationCount } from '../features/im/api/hooks';
 import { useConnectionStore } from '../shared/store/connection';
 import { useThemeStore, type ThemeMode } from '../shared/store/theme';
+import { SCHEMES, SCHEME_ORDER, useSurface } from '../shared/ui/themeConstants';
+import { SchemePreview } from '../shared/ui/SchemePreview';
 import { t, useI18nStore } from '../shared/i18n';
 import { Logo } from '../shared/ui/Logo';
 import { Avatar } from '../shared/ui/Avatar';
@@ -63,7 +65,8 @@ function useNavItems(): NavItem[] {
   ];
 }
 
-const THEME_LABEL: Record<ThemeMode, string> = { light: '浅色', dark: '深色', system: '跟随系统' };
+/** 主题菜单文案（外观方案名取 SCHEMES 注册表；跟随系统固定文案） */
+const themeLabel = (mode: ThemeMode): string => (mode === 'system' ? '跟随系统' : SCHEMES[mode].label);
 
 /** 连接横幅：connecting 信息 / offline 红 / degraded 黄（antd Alert banner） */
 function ConnectionBanner() {
@@ -85,6 +88,8 @@ function ConnectionBanner() {
 
 export function MainLayout() {
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：主导航栏属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const navItems = useNavItems();
   const navigate = useNavigate();
   const location = useLocation();
@@ -157,11 +162,29 @@ export function MainLayout() {
       { type: 'divider' },
       {
         key: 'theme',
-        label: `主题 · ${THEME_LABEL[themeMode]}`,
+        label: `主题 · ${themeLabel(themeMode)}`,
+        // 外观方案：浅色 + 四套深色 + 跟随系统（2026-12-02 多套深色）；每项带层次预览缩略图，
+        // 选中项打勾（与在线状态菜单同款）
         children: [
-          { key: 'theme-light', label: THEME_LABEL.light },
-          { key: 'theme-dark', label: THEME_LABEL.dark },
-          { key: 'theme-system', label: THEME_LABEL.system },
+          ...SCHEME_ORDER.map((key) => ({
+            key: `theme-${key}`,
+            label: (
+              <Flex align="center" gap={8} style={{ minWidth: 132 }}>
+                <SchemePreview scheme={key} width={40} height={26} />
+                <span>{SCHEMES[key].label}</span>
+                {themeMode === key ? <Check size={12} style={{ marginLeft: 'auto', opacity: 0.65 }} /> : null}
+              </Flex>
+            ),
+          })),
+          {
+            key: 'theme-system',
+            label: (
+              <Flex align="center" gap={8} style={{ minWidth: 132, paddingLeft: 48 }}>
+                <span>跟随系统</span>
+                {themeMode === 'system' ? <Check size={12} style={{ marginLeft: 'auto', opacity: 0.65 }} /> : null}
+              </Flex>
+            ),
+          },
         ],
       },
       // D27 修订2：主题色快切（色块行内嵌 label；点击色块即生效并收起下拉，key 'accent' 本体无动作）
@@ -237,7 +260,7 @@ export function MainLayout() {
     <Layout style={{ height: '100%', background: 'transparent' }}>
       <Layout.Sider
         width={56} /* = --bbc-nav-width（D01 §5.1 一级导航栏基线；竖排化时曾放宽到 76 致两侧留白，2026-11-16 用户拍板收窄回归） */
-        style={{ background: token.colorBgContainer, borderRight: `1px solid ${token.colorBorderSecondary}` }}
+        style={{ background: surface.chrome, borderRight: `1px solid ${token.colorBorderSecondary}` }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', height: '100%', padding: '8px 0' }}>
           <div style={{ height: 40, display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: 4 }} title={APP_NAME}>

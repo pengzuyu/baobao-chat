@@ -8,10 +8,13 @@
     <script>
       // 主题防闪烁：React 挂载前按本地偏好设定 data-theme（键 bbc-theme 与 shared/store/theme.ts 对齐；UI 偏好非业务数据）
       // 2026-11-16 用户拍板：默认主题=亮色——未显式选择时恒 light（与 theme.ts readInitialMode 同步）
+      // 2026-12-02 深色多套化：此处只推导 light/dark 二值（具体哪套深色由 theme store 落定）；
+      // 深色值集合与 themeConstants SCHEMES 的 dark 方案 + 存量旧值 'dark' 同步
       (function () {
         try {
           var m = localStorage.getItem('bbc-theme');
-          var dark = m === 'dark' ? true : m === 'system' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false;
+          var darkSchemes = ['dark', 'dusk', 'slate', 'umber', 'midnight'];
+          var dark = darkSchemes.indexOf(m) >= 0 ? true : m === 'system' ? window.matchMedia('(prefers-color-scheme: dark)').matches : false;
           document.documentElement.dataset.theme = dark ? 'dark' : 'light';
         } catch (e) {
           /* localStorage 不可用时回落默认亮色 */

@@ -6,7 +6,7 @@
 
 import { Flex, Tooltip } from 'antd';
 import { Check } from 'lucide-react';
-import { ACCENTS, type ThemeAccent } from './themeConstants';
+import { ACCENTS, isDarkScheme, type ThemeAccent } from './themeConstants';
 import { useThemeStore } from '../store/theme';
 
 /** 色块上对勾前景色（近白主色如墨黑暗档需深色对勾；--bbc-text-on-fill 的对比推导，D27 白名单） */
@@ -23,7 +23,8 @@ export function AccentSwatches({ size = 24 }: { size?: number }) {
   return (
     <Flex align="center" gap={size >= 20 ? 8 : 6} wrap="wrap">
       {(Object.keys(ACCENTS) as ThemeAccent[]).map((key) => {
-        const tone = ACCENTS[key][resolved];
+        // resolved 是外观方案（深色有四套），主色按亮/暗档位取
+        const tone = ACCENTS[key][isDarkScheme(resolved) ? 'dark' : 'light'];
         const selected = key === accent;
         return (
           <Tooltip key={key} title={ACCENTS[key].label}>

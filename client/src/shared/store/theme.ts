@@ -1,39 +1,64 @@
 /**
  * 主题全局态（D01 §12.2-5：主题属全局态，归 shared/store）：
- * - mode 三态：light / dark / system（system 跟随 OS prefers-color-scheme）
- * - resolved 为实际生效值，驱动 <html data-theme> 与 antd ConfigProvider algorithm
- * - accent 主题色（D27 修订2）：六套预置主色，与 mode 正交组合；只影响主色系
- *   （primary/hover/light 三档，见 themeConstants ACCENTS 注册表），不动灰阶/语义色；
+ * - mode：外观方案（浅色 + 四套深色，见 themeConstants SCHEMES）或 'system'（跟随 OS
+ *   prefers-color-scheme）。2026-12-02 起深色不再是一个值而是四套方案——旧存量值 'dark'
+ *   读入时映射为暮蓝 dusk（=原「深色」重分层后的样子），用户无感升级
+ * - resolved 为实际生效的方案，驱动 <html data-theme> 与 antd ConfigProvider；
+ *   data-theme 保持 light/dark 二值（只驱动只有两版的 CSS：暗色兜底/hljs/color-scheme）
+ * - 跟随系统命中深色时落到「上次手选的深色方案」（localStorage bbc-theme-dark），
+ *   未手选过=暮蓝——多套深色下的通行做法，切回系统模式不会把用户的深色偏好冲掉
+ * - accent 主题色（D27 修订2）：六套预置主色，与 scheme 正交组合；只影响主色系
+ *   （primary/hover/light/secondary 四档，见 themeConstants ACCENTS 注册表），不动灰阶/语义色；
  *   无需 html 属性/防闪烁——providers 在首帧内容前经 ConfigProvider + CSS 变量注入生效
- * - 持久化：localStorage('bbc-theme' / 'bbc-accent')。主题是 UI 偏好而非业务数据，
+ * - 持久化：localStorage('bbc-theme' / 'bbc-theme-dark' / 'bbc-accent')。主题是 UI 偏好而非业务数据，
  *   不受"业务数据禁止 localStorage（D01 §12.2-5）"红线约束；后续统一设置存储迁 Rust 层。
- * - 防闪烁：index.html 内联脚本在 React 挂载前已先行设置 data-theme。
+ * - 防闪烁：index.html 内联脚本在 React 挂载前已先行设置 data-theme（三处取值逻辑须与本文件同步）。
  */
 
 import { create } from 'zustand';
-import { ACCENTS, DEFAULT_ACCENT, type ThemeAccent } from '../ui/themeConstants';
+import {
+  ACCENTS,
+  DEFAULT_ACCENT,
+  DEFAULT_DARK_SCHEME,
+  isDarkScheme,
+  isScheme,
+  type ThemeAccent,
+  type ThemeScheme,
+} from '../ui/themeConstants';
 
-export type ThemeMode = 'light' | 'dark' | 'system';
-export type ResolvedTheme = 'light' | 'dark';
+export type ThemeMode = ThemeScheme | 'system';
+export type ResolvedTheme = ThemeScheme;
 export type { ThemeAccent };
 
 const STORAGE_KEY = 'bbc-theme';
+/** 上次手选的深色方案（跟随系统命中深色时回落到它） */
+const DARK_SCHEME_KEY = 'bbc-theme-dark';
 const ACCENT_STORAGE_KEY = 'bbc-accent';
 
-function resolveMode(mode: ThemeMode): ResolvedTheme {
-  if (mode !== 'system') return mode;
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+/** 存量值归一：'dark'（多套深色前唯一深色值）→ 暮蓝；非法值 → null */
+function normalizeScheme(v: string | null): ThemeScheme | null {
+  if (v === 'dark') return 'dusk';
+  return isScheme(v) ? v : null;
 }
 
-function applyTheme(resolved: ResolvedTheme): void {
-  document.documentElement.dataset.theme = resolved;
+function readLastDark(): ThemeScheme {
+  return normalizeScheme(localStorage.getItem(DARK_SCHEME_KEY)) ?? DEFAULT_DARK_SCHEME;
+}
+
+function resolveMode(mode: ThemeMode): ThemeScheme {
+  if (mode !== 'system') return mode;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? readLastDark() : 'light';
+}
+
+function applyTheme(resolved: ThemeScheme) {
+  document.documentElement.dataset.theme = isDarkScheme(resolved) ? 'dark' : 'light';
 }
 
 function readInitialMode(): ThemeMode {
-  const saved = localStorage.getItem(STORAGE_KEY);
+  const saved = normalizeScheme(localStorage.getItem(STORAGE_KEY));
   // 2026-11-16 用户拍板：默认主题=亮色（11-14 曾拍暗色，真机嫌暗色难看后修订）；
   // 用户显式选过则尊重其选择
-  return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'light';
+  return saved ?? (localStorage.getItem(STORAGE_KEY) === 'system' ? 'system' : 'light');
 }
 
 function readInitialAccent(): ThemeAccent {
@@ -57,6 +82,8 @@ export const useThemeStore = create<ThemeState>((set) => ({
   setMode: (mode) => {
     const resolved = resolveMode(mode);
     localStorage.setItem(STORAGE_KEY, mode);
+    // 手选某套深色=同时记为「上次深色」，供跟随系统回落
+    if (mode !== 'system' && isDarkScheme(mode)) localStorage.setItem(DARK_SCHEME_KEY, mode);
     applyTheme(resolved);
     set({ mode, resolved });
   },

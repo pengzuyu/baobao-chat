@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Dropdown, Flex, FloatButton, Modal, Tag, Typography, message, theme, type MenuProps } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import { ArrowDown, History, MessageCircle, PanelLeftOpen, PanelRightOpen, Plus, ShieldCheck } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
@@ -74,6 +75,8 @@ export function AgentWorkbenchPage() {
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：左栏/中栏头部/右坞属「框架」层，比内容区浅一档
+  const surface = useSurface();
   // 新建会话页（2026-11-23 懒创建裁决）：/agent/new 只渲染居中输入框（项目上下文
   // 经 ?workspace= 携带），不建会话；首条消息发送时才 createSession
   const isCompose = location.pathname === '/agent/new';
@@ -744,7 +747,7 @@ export function AgentWorkbenchPage() {
             padding: sessionsCollapsed ? '8px 0' : undefined,
             borderRight: `1px solid ${token.colorBorderSecondary}`,
             minHeight: 0,
-            background: token.colorBgContainer,
+            background: surface.chrome,
           }}
         >
           {sessionsCollapsed ? (
@@ -790,7 +793,7 @@ export function AgentWorkbenchPage() {
                   padding: '8px 16px',
                   borderBottom: `1px solid ${token.colorBorderSecondary}`,
                   minHeight: 52,
-                  background: token.colorBgContainer,
+                  background: surface.chrome,
                 }}
               >
                 <div
@@ -888,7 +891,7 @@ export function AgentWorkbenchPage() {
               display: 'flex',
               flexDirection: 'column',
               borderLeft: `1px solid ${token.colorBorderSecondary}`,
-              background: token.colorBgContainer,
+              background: surface.chrome,
               overflow: 'hidden',
               minHeight: 0,
             }}

@@ -16,6 +16,7 @@ import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Flex, Modal, Segmented, Space, Typography, theme } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import { ArrowLeft, AtSign, BadgeCheck, Bell, Bot, CheckCheck, Megaphone, Reply, X } from 'lucide-react';
 import { formatListTime } from '../../../shared/utils/time';
 import { Button } from '../../../shared/ui/Button';
@@ -55,6 +56,8 @@ const KIND_LABEL: Record<NotificationKind, string> = {
 
 export function NotificationCenterPage() {
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：页头属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [kind, setKind] = useState<NotificationKind | 'all'>('all');
@@ -148,7 +151,7 @@ export function NotificationCenterPage() {
         align="center"
         gap={12}
         wrap="wrap"
-        style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: token.colorBgContainer }}
+        style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: surface.chrome }}
       >
         <Button variant="text" size="small" icon={<ArrowLeft size={16} />} onClick={() => navigate(-1)} aria-label="返回" />
         <Typography.Title level={5} style={{ margin: 0, flexShrink: 0 }}>

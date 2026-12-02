@@ -27,7 +27,7 @@ body,
 }
 
 html[data-theme='dark'] {
-  background: var(--bbc-gray-1); /* 防 CSS 加载前白闪（与 index.html 内联脚本兜底配合） */
+  background: var(--bbc-bg-canvas); /* 防 CSS 加载前白闪（与 index.html 内联脚本兜底配合） */
 }
 
 body {
@@ -35,7 +35,7 @@ body {
   font-size: var(--bbc-font-14);
   line-height: var(--bbc-line-height);
   color: var(--bbc-gray-8);
-  background: var(--bbc-gray-1);
+  background: var(--bbc-bg-canvas);
   -webkit-font-smoothing: antialiased;
   transition: background-color 0.2s ease, color 0.2s ease;
 }
@@ -136,7 +136,7 @@ body {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--bbc-gray-3);
-  background: var(--bbc-gray-1);
+  background: var(--bbc-bg-chrome);
   min-height: 0;
 }
 
@@ -160,7 +160,7 @@ body {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bbc-gray-1);
+  background: var(--bbc-bg-canvas);
   min-height: 0;
 }
 
@@ -180,7 +180,7 @@ body {
   width: var(--bbc-detail-width);
   flex-shrink: 0;
   border-left: 1px solid var(--bbc-gray-3);
-  background: var(--bbc-gray-1);
+  background: var(--bbc-bg-chrome);
   overflow-y: auto;
   min-height: 0;
 }

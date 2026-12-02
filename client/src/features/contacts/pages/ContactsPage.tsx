@@ -32,6 +32,7 @@ import {
   Typography,
   theme,
 } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import type { DataNode } from 'antd/es/tree';
 import type { MenuProps } from 'antd';
 import { Building2, FolderTree, MessageCircle, Search, Users } from 'lucide-react';
@@ -64,6 +65,8 @@ export function ContactsPage() {
   const myUid = useAuthStore((s) => s.user?.uid);
   const presence = useImStore((s) => s.presence);
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：组织树栏属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [flashId, setFlashId] = useState<string | null>(null);
   const [dmBusy, setDmBusy] = useState(false);
@@ -662,7 +665,7 @@ export function ContactsPage() {
             overflow: 'auto',
             padding: '8px 6px 24px',
             borderRight: `1px solid ${token.colorBorderSecondary}`,
-            background: token.colorBgContainer,
+            background: surface.chrome,
           }}
         >
           {loading ? (

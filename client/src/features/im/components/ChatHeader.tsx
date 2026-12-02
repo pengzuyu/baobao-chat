@@ -7,6 +7,7 @@
 
 import { ArrowLeft, Bot, Info, MoreHorizontal } from 'lucide-react';
 import { Flex, Typography, theme } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import { Button } from '../../../shared/ui/Button';
 import { PRESENCE_LABEL, PresenceDot, toPresenceStatus, usePresenceColors } from '../../../shared/ui/PresenceDot';
 import { useAuthStore } from '../../auth/store/auth';
@@ -27,6 +28,8 @@ interface ChatHeaderProps {
 
 export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onToggleDetail }: ChatHeaderProps) {
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：聊天头部属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const presenceColors = usePresenceColors();
   const peerDisp = toPresenceStatus(peerStatus);
   const myUid = useAuthStore((s) => s.user?.uid);
@@ -47,7 +50,7 @@ export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onTo
         height: 52,
         padding: '0 16px',
         borderBottom: `1px solid ${token.colorBorderSecondary}`,
-        background: token.colorBgLayout,
+        background: surface.chrome,
       }}
     >
       {onBack ? (

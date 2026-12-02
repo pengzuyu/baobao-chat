@@ -2,6 +2,9 @@
  * 设计令牌（D01 §6 权威取值，全部变量化）
  * 使用方：全局样式与组件一律引用 var(--bbc-*)，禁止散落硬编码色值。
  * 主题：亮色 = :root 默认；暗色 = [data-theme='dark'] 全量映射（D01 §14 开放问题 2 已冻结）。
+ * 2026-12-02 多套外观方案（D27 §2）：data-theme 仍是 light/dark 二值（驱动本文件的暗色兜底、
+ * hljs 高亮、color-scheme），具体是哪套深色只在 theme store；本暗色块的表面/灰阶=默认深色方案
+ * 「暮蓝」的兜底值，其余深色方案的差异由 providers 经 cssVarsFrom 运行时注入（首帧只差细微色温，不闪）。
  */
 
 :root {
@@ -11,6 +14,13 @@
   --bbc-primary: #1677ff;
   --bbc-primary-hover: #4096ff;
   --bbc-primary-light: #e6f4ff; /* 己方气泡底 / 选中态浅底 */
+  --bbc-secondary: #059669; /* 主题内第二强调色（晨蓝亮档兜底；随 accent 注入覆盖） */
+
+  /* ---- 表面四层（浅色全白=保持扁平现状；与 useSurface() 同源，global.css 的布局栏/body 经此取色）---- */
+  --bbc-bg-canvas: #ffffff; /* 内容区：聊天/工作台消息流 */
+  --bbc-bg-chrome: #ffffff; /* 框架：主导航/会话列表/工作台左右栏/聊天头部 */
+  --bbc-bg-panel: #ffffff; /* 面板：输入框/卡片/对方气泡（= antd colorBgContainer） */
+  --bbc-bg-overlay: #ffffff; /* 浮层：弹窗/下拉/抽屉 */
 
   /* ---- 中性阶 10 阶（D27 全中性化去蓝调；语义：1=最浅表面 … 10=最强文字）---- */
   --bbc-gray-1: #ffffff;
@@ -110,7 +120,8 @@
 
 /*
  * 暗色主题全量映射（D01 §14 开放问题 2，2026-11 冻结；2026-11-16 D27 修订=蓝调分层黑+彩色主色，
- * 修订2=主色系 accent 化——本段主色三值为默认晨蓝暗档兜底，运行时随 bbc-accent 覆盖）：
+ * 修订2=主色系 accent 化——本段主色三值为默认晨蓝暗档兜底，运行时随 bbc-accent 覆盖；
+ * 2026-12-02=表面四层重分层：原三层明度 6%/9%/17% 肉眼难分，改 12%/15%/19%/23% 相邻差 3~4 点）：
  * 中性阶语义反转（1=最深表面 … 10=最亮文字）且整体带蓝调，
  * 浅底语义色/遮罩/阴影/shimmer 高光同步压暗。
  */
@@ -120,12 +131,19 @@
   --bbc-primary: #5b8cff; /* 默认 accent 晨蓝暗档（蓝调分层黑底上的彩色主色，Slack/Linear 风） */
   --bbc-primary-hover: #7ba3ff;
   --bbc-primary-light: #1d2739; /* 己方气泡底 / 选中态（accent 调深底一档） */
+  --bbc-secondary: #34d399; /* 主题内第二强调色（晨蓝暗档兜底） */
 
-  --bbc-gray-1: #11151d; /* 页面/卡片表面（分层蓝黑：布局 #0b0e14 上一档） */
-  --bbc-gray-2: #161b26; /* 次级表面 / 对方气泡（须与布局底拉开一档） */
-  --bbc-gray-3: #232a36; /* 分隔线/边框 */
-  --bbc-gray-4: #2c3442;
-  --bbc-gray-5: #3d4757;
+  /* 表面四层=默认深色方案「暮蓝」兜底（themeConstants SCHEMES.dusk 同值） */
+  --bbc-bg-canvas: #191d25;
+  --bbc-bg-chrome: #20252e;
+  --bbc-bg-panel: #292f3a;
+  --bbc-bg-overlay: #323947;
+
+  --bbc-gray-1: #292f3a; /* 容器表面=面板层 */
+  --bbc-gray-2: #303744; /* 次级表面 / 对方气泡（面板再上一档） */
+  --bbc-gray-3: #38404f; /* 分隔线/边框 */
+  --bbc-gray-4: #3f4756;
+  --bbc-gray-5: #4d5668;
   --bbc-gray-6: #8a93a5; /* 次要文字 */
   --bbc-gray-7: #9aa3b2;
   --bbc-gray-8: #c6ccd8; /* 正文主色 */
@@ -144,7 +162,7 @@
   --bbc-text-on-fill: #ffffff;
 
   --bbc-mask: rgba(0, 0, 0, 0.45);
-  --bbc-veil: rgba(11, 14, 20, 0.65);
+  --bbc-veil: rgba(25, 29, 37, 0.65);
   --bbc-shadow-card: 0 8px 32px rgba(0, 0, 0, 0.45);
   --bbc-shadow-pop: 0 4px 16px rgba(0, 0, 0, 0.5);
   --bbc-shimmer: rgba(255, 255, 255, 0.07);

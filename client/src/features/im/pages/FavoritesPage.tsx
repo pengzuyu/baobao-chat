@@ -14,6 +14,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Card, Col, Flex, Row, Segmented, Typography, theme } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import { ArrowLeft, Star, StarOff } from 'lucide-react';
 import { qk } from '../../../shared/api/keys';
 import { formatListTime } from '../../../shared/utils/time';
@@ -74,6 +75,8 @@ export function FavoritesPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：页头属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const [type, setType] = useState('all');
   const favQuery = useFavorites(type);
   const connStatus = useConnectionStore((s) => s.status);
@@ -124,7 +127,7 @@ export function FavoritesPage() {
         align="center"
         gap={12}
         wrap="wrap"
-        style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: token.colorBgContainer }}
+        style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: surface.chrome }}
       >
         <Button variant="text" size="small" icon={<ArrowLeft size={16} />} onClick={() => navigate('/im')} aria-label="返回消息" />
         <Flex align="center" gap={6} style={{ flexShrink: 0 }}>

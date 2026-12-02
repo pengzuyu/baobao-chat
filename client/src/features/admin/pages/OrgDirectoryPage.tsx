@@ -24,6 +24,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Button as AntdButton, Checkbox, Drawer, Flex, Input, Modal, Segmented, Select, Space, Table, Tag, Tree, Typography, theme } from 'antd';
+import { useSurface } from '../../../shared/ui/themeConstants';
 import type { ColumnsType } from 'antd/es/table';
 import type { DataNode } from 'antd/es/tree';
 import {
@@ -496,6 +497,8 @@ function RolePermDrawer({ role, onClose }: { role: { id: string; name: string } 
 
 export function OrgDirectoryPage() {
   const { token } = theme.useToken();
+  // 表面分层（2026-12-02）：部门树栏属「框架」层，比内容区浅一档
+  const surface = useSurface();
   const queryClient = useQueryClient();
   // 左栏树
   const [tree, setTree] = useState<DeptNode[] | null>(null);
@@ -1009,7 +1012,7 @@ export function OrgDirectoryPage() {
               width: '100%',
               height: '100%',
               overflowY: 'auto',
-              background: token.colorBgContainer,
+              background: surface.chrome,
               borderRight: `1px solid ${token.colorBorderSecondary}`,
               padding: '8px 0',
             }}

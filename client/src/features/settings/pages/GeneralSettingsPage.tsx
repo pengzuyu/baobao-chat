@@ -1,24 +1,64 @@
 /**
  * 设置 · 通用（D01 §4.2）：
- * - 主题三态（浅色/深色/跟随系统）+ 主题色六套（D27 修订2 accent 化）
- *   ——经 shared/store/theme 持久化（UI 偏好，localStorage bbc-theme / bbc-accent）
+ * - 外观方案：浅色 + 四套深色 + 跟随系统（2026-12-02 多套深色，取代原三态 Segmented）——
+ *   带层次预览的卡片式单选；主题色六套（D27 修订2 accent 化）与外观方案正交
+ *   ——经 shared/store/theme 持久化（UI 偏好，localStorage bbc-theme / bbc-theme-dark / bbc-accent）
  * - 语言三态真实生效（E12：zh-CN/en/system——切换即时生效，antd 内置文案联动）
- * D26-O3：主题三选卡→Segmented、语言下拉→Select、卡片壳→Card（theme-card/settings-* 退役）。
+ * D26-O3：语言下拉→Select、卡片壳→Card（theme-card/settings-* 退役）。
  */
 
 import type { ReactNode } from 'react';
-import { Card, Flex, Segmented, Select, Space, Typography } from 'antd';
-import { Languages, Monitor, Moon, Palette, Sun } from 'lucide-react';
-import { useThemeStore, type ThemeMode } from '../../../shared/store/theme';
+import { Card, Flex, Select, Space, Typography, theme } from 'antd';
+import { Languages, Monitor, Palette } from 'lucide-react';
+import { useThemeStore } from '../../../shared/store/theme';
+import { SCHEMES, SCHEME_ORDER, type ThemeScheme } from '../../../shared/ui/themeConstants';
 import { useI18nStore } from '../../../shared/i18n';
 import { AccentSwatches } from '../../../shared/ui/AccentSwatches';
+import { SchemePreview } from '../../../shared/ui/SchemePreview';
 import { WorkspaceLocationSection } from '../components/WorkspaceLocationSection';
 
-const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: ReactNode }> = [
-  { value: 'light', label: '浅色', icon: <Sun size={14} /> },
-  { value: 'dark', label: '深色', icon: <Moon size={14} /> },
-  { value: 'system', label: '跟随系统', icon: <Monitor size={14} /> },
-];
+/** 外观方案单选卡：预览缩略图 + 名称（+ 可选副文案）；选中=主色描边 */
+function SchemeOption({
+  selected,
+  onClick,
+  preview,
+  label,
+  hint,
+}: {
+  selected: boolean;
+  onClick: () => void;
+  preview: ReactNode;
+  label: string;
+  hint?: string;
+}) {
+  const { token } = theme.useToken();
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={onClick}
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 6,
+        padding: '8px 10px',
+        borderRadius: 8,
+        cursor: 'pointer',
+        background: 'transparent',
+        border: `1.5px solid ${selected ? token.colorPrimary : token.colorBorder}`,
+        color: selected ? token.colorPrimary : token.colorText,
+        fontSize: 12,
+        lineHeight: 1.4,
+        fontFamily: 'inherit',
+      }}
+    >
+      {preview}
+      <span>{label}</span>
+      {hint ? <span style={{ fontSize: 11, color: token.colorTextSecondary }}>{hint}</span> : null}
+    </button>
+  );
+}
 
 export function GeneralSettingsPage() {
   // E12：语言偏好（三态；切换即时生效——设置页与导航文案走 t()，antd 走 ConfigProvider）
@@ -36,13 +76,32 @@ export function GeneralSettingsPage() {
 
       <Card size="small" title="外观 · 主题">
         <Flex align="center" gap={12} wrap="wrap">
-          <Segmented
-            value={mode}
-            onChange={(v) => setMode(v as ThemeMode)}
-            options={THEME_OPTIONS}
-          />
+          <Flex gap={8} wrap="wrap">
+            {SCHEME_ORDER.map((key: ThemeScheme) => (
+              <SchemeOption
+                key={key}
+                selected={mode === key}
+                onClick={() => setMode(key)}
+                preview={<SchemePreview scheme={key} />}
+                label={SCHEMES[key].label}
+              />
+            ))}
+            <SchemeOption
+              selected={mode === 'system'}
+              onClick={() => setMode('system')}
+              // 跟随系统没有自己的层表：预览当前实际生效的那套，角标系统图标
+              preview={
+                <span style={{ position: 'relative', display: 'inline-block' }}>
+                  <SchemePreview scheme={resolved} />
+                  <Monitor size={12} aria-hidden style={{ position: 'absolute', right: 2, bottom: 2, color: 'var(--bbc-gray-7)' }} />
+                </span>
+              }
+              label="跟随系统"
+              hint={mode === 'system' ? `当前：${SCHEMES[resolved].label}` : undefined}
+            />
+          </Flex>
           <Typography.Text type="secondary">
-            {mode === 'system' ? `跟随系统（当前：${resolved === 'dark' ? '深色' : '浅色'}）` : mode === 'dark' ? '深色' : '浅色'}
+            内容区最暗，导航与列表稍浅，输入框与卡片再浅一档；深色方案可随时切换，跟随系统时沿用你上次手选的深色
           </Typography.Text>
         </Flex>
       </Card>
