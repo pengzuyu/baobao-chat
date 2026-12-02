@@ -2,7 +2,7 @@
 
 use bbrt_context::{
     assemble, budget_report, compact, excerpt, is_sensitive_path, AssembleParts, BudgetConfig,
-    FileMap, Round, Summarizer, ToolResultEntry,
+    FileMap, Round, Summarizer,
 };
 
 /// 固定小摘要的快模型 stub（生产实现为 aigw 适配层）
@@ -26,22 +26,33 @@ fn 全链路_预算_组装_压缩_摘录_文件map() {
             attachments: Vec::new(),
         })
         .collect();
-    let tool_results = [ToolResultEntry {
+    // 工具结果以 Round::Tool 随历史（2026-12-02 单源计量）：call_id 1 + name 3 + summary 6
+    let mut history: Vec<Round> = history;
+    history.push(Round::Tool {
         call_id: "c1".to_string(),
         name: "read_file".to_string(),
         summary: "读取配置文件".to_string(),
-        est_tokens: 300,
-    }];
+    });
 
-    // 1) 预算体检：4300 < 软上限 4725，不触发 compaction
-    let report = budget_report(&cfg, &history, &tool_results);
+    // 1) 预算体检：4010 < 软上限 4725，不触发 compaction
+    let report = budget_report(&cfg, &history);
     assert_eq!(report.t_ctx, 9_000);
-    assert_eq!(report.soft_limit, 4_725); // 75% × (3600+2700)
-    assert_eq!(report.history_est, 4_000);
-    assert_eq!(report.tool_results_est, 300);
+    assert_eq!(report.soft_limit, 4_725); // 75% × (6300+0)：历史区块含工具结果份额
+    assert_eq!(report.history_est, 4_010);
     assert!(!report.needs_compaction);
+    // 真实 usage 校准：粗估低估三成时该压缩
+    assert!(!report.needs_compaction_at(1.1));
+    let big: Vec<Round> = (0..12)
+        .map(|i| Round::User {
+            content: format!("{}t{i}", "a".repeat(1_996)),
+            attachments: Vec::new(),
+        })
+        .collect();
+    let big = budget_report(&cfg, &big); // 6000 ≥ 4725
+    assert!(big.needs_compaction);
+    assert!(!big.needs_compaction_at(0.7)); // 粗估高估四成：真实 4200 → 不压
 
-    // 2) 组装：预算内全保留（技能/项目余量让渡后历史预算 4370 ≥ 4000）
+    // 2) 组装：预算内全保留（历史预算 6300+余量 1349 ≥ 4010）
     let assembled = assemble(
         &cfg,
         AssembleParts {
@@ -50,11 +61,11 @@ fn 全链路_预算_组装_压缩_摘录_文件map() {
             project: "proj",
             memory_index: "",
             history: &history,
-            tool_results: &tool_results,
+            calibration: 1.0,
         },
     );
     assert!(!assembled.truncated);
-    assert_eq!(assembled.history.len(), 8);
+    assert_eq!(assembled.history.len(), 9);
     assert!(assembled.est_tokens <= cfg.t_ctx_tokens());
 
     // 3) 压缩：keep 最近 6 轮，归档段带标注

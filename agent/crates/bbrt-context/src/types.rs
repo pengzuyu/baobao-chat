@@ -141,21 +141,6 @@ impl Round {
     }
 }
 
-/// 工具结果条目（"工具结果"区块的最小单元）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolResultEntry {
-    /// 对应的工具调用 id
-    pub call_id: String,
-    /// 工具名
-    pub name: String,
-    /// 结果摘要文本（实际进入上下文的部分）
-    pub summary: String,
-    /// 该条目的 token 预估（调用方按携带体量给出；预算与软上限均以此为准，
-    /// 允许大于 `estimate_tokens(summary)`，例如结果原文被折叠成摘要前的体量）
-    pub est_tokens: usize,
-}
-
 /// 上下文引擎错误
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ContextError {

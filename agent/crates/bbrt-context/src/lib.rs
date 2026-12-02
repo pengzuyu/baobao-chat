@@ -2,8 +2,10 @@
 //!
 //! 职责：
 //! - token 预算与估算（§5.1：T_out/T_ctx、区块分配表、软上限；CJK 1 字 ≈ 1 token、
-//!   ASCII 4 字符 ≈ 1 token 的启发式估算）；
-//! - 上下文组装 [`assemble`]：区块截断 + 技能/项目余量按 4:3 弹性让渡，
+//!   ASCII 4 字符 ≈ 1 token 的启发式估算，压缩判定另以上游真实 usage 校准——
+//!   见 [`BudgetReport::needs_compaction_at`]；工具结果以 [`Round::Tool`] 随历史
+//!   单源计量，2026-12-02 起不再另收独立列表）；
+//! - 上下文组装 [`assemble`]：区块截断 + 技能/项目余量弹性让渡给历史，
 //!   任何区块不挤占 T_out；
 //! - compaction 状态机 [`compact`]（§5.2：keep 最近 6 轮、归档段
 //!   `[已压缩摘要，原文见本地事件镜像]` 标注、快模型失败退化截断、压缩后仍超
@@ -40,6 +42,4 @@ pub use excerpt::{
 };
 pub use file_map::{FileMap, FileMapEntry, FILE_MAP_CAPACITY};
 pub use truncate::{fit_text, fit_text_tail, TRUNCATION_MARKER};
-pub use types::{
-    AttachmentKind, AttachmentRef, ContextError, Round, ToolCallRecord, ToolResultEntry,
-};
+pub use types::{AttachmentKind, AttachmentRef, ContextError, Round, ToolCallRecord};
