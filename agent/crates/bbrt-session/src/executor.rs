@@ -128,6 +128,12 @@ pub trait ToolExecutor: Send + Sync {
     /// （model_override 或默认档），看图工具按会话路由到与主对话一致的模型。
     /// default=执行器无会话模型概念（测试桩/嵌入式）
     fn set_session_model(&self, _session_id: &str, _model: &str) {}
+    /// 断连 MCP server 清单（server 名, 来源描述）——每轮请求尾部 [Plugin status]
+    /// 段的数据源（2026-12-02 断连静默降级修复：模型知道插件断连才能如实告知
+    /// 用户，不再静默换工具+事后编造解释）。default=无 MCP 概念（测试桩/嵌入式）
+    fn mcp_disconnected(&self) -> Vec<(String, String)> {
+        vec![]
+    }
     /// 工具清单（assemble 时注入模型 tools 参数）
     fn tool_specs(&self) -> Vec<bbrt_aigw::ToolSpec>;
 }

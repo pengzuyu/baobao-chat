@@ -877,3 +877,281 @@ fn send_msg<W: Write>(w: &mut W, id: &str, msg: &HostToRuntime) {
     w.write_all(&buf).expect("写 stdin");
     w.flush().expect("flush stdin");
 }
+
+/// 读取一条完整 HTTP 请求并返回体原文（revive 上下文断言用：捕获发给网关的
+/// ChatReq；与 read_http_request_text 同骨架，留头取体）
+fn read_http_request_body(s: &mut TcpStream) -> Result<String, String> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(0) => return Err("eof".into()),
+            Ok(_) => buf.push(byte[0]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let len: usize = head
+        .lines()
+        .find(|l| {
+            l.split(':')
+                .next()
+                .map(|k| k.trim().eq_ignore_ascii_case("content-length"))
+                .unwrap_or(false)
+        })
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// 进程级端到端·重启复活不丢上下文（2026-12-02 用户报修「中断/重启后发『继续』，
+/// agent 反而去调会话历史接口找上下文」）：进程 1 跑完整回合（工具轮+正文轮，
+/// WAL 落 runtime.db）→ 直接杀进程模拟异常终止/应用重启（不走 session.end）→
+/// 进程 2 同数据目录**不发 session.start** 直接 user.message（会话不在内存 →
+/// NotFound → revive）→ 断言 session.ready{restored} 与发给网关的请求体：
+/// 上一轮 assistant 原文/用户原文/工具调用声明（toolCalls）全部在场。修复前
+/// recover() 重建的 assistant 轮恒空串——模型看不到自己说过什么，只能靠
+/// session_search/im_history 自己找补（UI 投影 wal_history 一直读原文，界面
+/// 正常掩盖了模型侧的丢失）
+#[test]
+fn e2e_revive_restores_assistant_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("foo.txt"), "hello runtime").unwrap();
+
+    // 进程 1 剧本（栈：pop 顺序与请求相反）：先工具轮再正文轮
+    let round1 = format!(
+        "{}{}{}{}",
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"read_file","arguments":""}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"foo.txt\"}"}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#
+        ),
+        sse_line("[DONE]")
+    );
+    let round2 = format!(
+        "{}{}{}",
+        sse_line(
+            r#"{"choices":[{"delta":{"content":"文件内容是 hello runtime，索引方案已给出"}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":12}}"#
+        ),
+        sse_line("[DONE]")
+    );
+    let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port1 = listener1.local_addr().unwrap().port();
+    serve_mock_gateway(listener1, Arc::new(Mutex::new(vec![round2, round1])));
+
+    // 进程 1：完整回合后杀掉（模拟异常终止）
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port1}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程（1）");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: "sess-e2e-revive".into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: "sess-e2e-revive".into(),
+            text: "读一下 foo.txt 并给出方案".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+    // 等待顺序对齐 e2e_full_runtime_process：先消费工具轮事件，再等最终收口
+    // （stream.done 每轮模型响应各发一次，先到的 finishReason=tool_calls）
+    let tc = until(&pump, "tool.call", &mut seen);
+    assert_eq!(
+        tc.payload.get("tool").and_then(|t| t.as_str()),
+        Some("read_file")
+    );
+    let tr = until(&pump, "tool.result", &mut seen);
+    assert_eq!(
+        tr.payload.get("ok").and_then(|o| o.as_bool()),
+        Some(true),
+        "读文件应成功: {}",
+        tr.payload
+    );
+    let done = until(&pump, "stream.done", &mut seen);
+    assert_eq!(
+        done.payload.get("finishReason").and_then(|f| f.as_str()),
+        Some("stop")
+    );
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        idle.payload.get("state").and_then(|s| s.as_str()),
+        Some("idle")
+    );
+    assert!(tmp.path().join("runtime.db").exists(), "WAL 应已落盘");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 网关 2（捕获请求体）+ 进程 2 剧本：纯文本收口
+    let reply = format!(
+        "{}{}{}",
+        sse_line(r#"{"choices":[{"delta":{"content":"继续完成"}}]}"#),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5}}"#
+        ),
+        sse_line("[DONE]")
+    );
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    {
+        let captured = Arc::clone(&captured);
+        let script = Arc::new(Mutex::new(vec![reply]));
+        thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Some(resp) = script.lock().unwrap().pop() else {
+                    break;
+                };
+                match read_http_request_body(&mut s) {
+                    Ok(body) => captured.lock().unwrap().push(body),
+                    Err(_) => continue,
+                }
+                write_sse(&mut s, &resp);
+            }
+        });
+    }
+
+    // 进程 2：同数据目录，不发 session.start——user.message 直接触发 revive
+    let mut child2: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port2}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程（2）");
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let pump2 = spawn_line_pump(child2.stdout.take().unwrap());
+    let mut seen2: Vec<Envelope> = vec![];
+    send_msg(
+        &mut stdin2,
+        "k-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump2, "initialize.result", &mut seen2);
+    let _ = until(&pump2, "runtime.ready", &mut seen2);
+    send_msg(
+        &mut stdin2,
+        "k-2",
+        &HostToRuntime::UserMessage {
+            session_id: "sess-e2e-revive".into(),
+            text: "继续".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+    // revive 路径证据：session.ready 带 restored=true 且重放行数 > 0
+    let ready = until(&pump2, "session.ready", &mut seen2);
+    assert!(
+        ready
+            .payload
+            .get("restored")
+            .and_then(|r| r.as_bool())
+            .unwrap_or(false),
+        "应走 revive 路径: {}",
+        ready.payload
+    );
+    assert!(
+        ready
+            .payload
+            .get("replayedEvents")
+            .and_then(|r| r.as_u64())
+            .unwrap_or(0)
+            > 0,
+        "应有重放事件: {}",
+        ready.payload
+    );
+    let done2 = until(&pump2, "stream.done", &mut seen2);
+    assert_eq!(
+        done2.payload.get("finishReason").and_then(|f| f.as_str()),
+        Some("stop")
+    );
+    let idle2 = until(&pump2, "session.state", &mut seen2);
+    assert_eq!(
+        idle2.payload.get("state").and_then(|s| s.as_str()),
+        Some("idle")
+    );
+
+    // 核心断言：进程 2 发给网关的请求体含上一轮全部上下文
+    let bodies = captured.lock().unwrap().clone();
+    assert!(!bodies.is_empty(), "网关应收到模型请求");
+    let req = bodies.last().unwrap();
+    assert!(
+        req.contains("索引方案已给出"),
+        "revive 后请求应含上一轮 assistant 原文: {req}"
+    );
+    assert!(
+        req.contains("读一下 foo.txt 并给出方案"),
+        "revive 后请求应含用户原文: {req}"
+    );
+    assert!(req.contains("继续"), "本轮输入应在场: {req}");
+    assert!(
+        req.contains("toolCalls"),
+        "assistant 轮应带工具调用声明（wire 形态对齐 live）: {req}"
+    );
+
+    let _ = child2.kill();
+    let _ = child2.wait();
+}

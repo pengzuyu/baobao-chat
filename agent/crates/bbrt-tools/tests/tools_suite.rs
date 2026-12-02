@@ -202,6 +202,40 @@ fn check_参数非法json拒绝8002() {
     }
 }
 
+/// 零参数工具的空串 arguments（模型常发 `arguments:""`；2026-12-02 Windows 真机
+/// list_plugins 被 8002 拒 + 工具卡误标中危）：空/全空白按 `{}` 放行执行，风险级
+/// 按声明 low 而非兜底 medium；非空非法 JSON 仍 8002
+#[test]
+fn 空参数按空对象_放行执行且风险级按声明() {
+    let f = Fixture::new();
+    let ex = f.executor();
+    for name in ["list_plugins", "list_projects"] {
+        for raw in ["", "  \n\t"] {
+            let mut c = call(name, serde_json::json!({}));
+            c.args_json = raw.into();
+            assert!(
+                matches!(
+                    ex.check(PermissionMode::Ask, &c),
+                    CheckOutcome::Allow { .. }
+                ),
+                "{name} 空参只读应放行"
+            );
+            assert_eq!(ex.risk_of_call(&c), "low", "{name} 空参风险级应按声明");
+            match ex.execute(PermissionMode::Ask, &c) {
+                ToolOutcome::Ok { .. } => {}
+                other => panic!("{name} 空参应执行成功: {other:?}"),
+            }
+        }
+    }
+    // 对照：非空的非法 JSON 不被当作「无参数」
+    let mut bad = call("list_plugins", serde_json::json!({}));
+    bad.args_json = "{not-json".into();
+    match ex.check(PermissionMode::Ask, &bad) {
+        CheckOutcome::Deny { code, .. } => assert_eq!(code, 8002),
+        other => panic!("{other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // read_file / list_dir
 // ---------------------------------------------------------------------------

@@ -63,6 +63,10 @@ export interface AgentCardBody {
   ended_at?: number;
   /** 本轮用户问题（落流数据字段保留；当前布局不渲染） */
   question?: string;
+  /** 本回合 LLM 调用数（2026-12-02 回合统计修正：权威口径=本回合完成的模型响应
+   *  次数，随卡落库——统计不再从 stages 反推）。缺省=旧卡/未知，统计回退 stages
+   *  推算（下界，见 agentStatsText） */
+  llm_calls?: number;
 }
 
 /** 思考卡：流式强制展开；本段思考结束自动折叠（change-my-life ThinkingCard 模式）。
@@ -222,30 +226,48 @@ export function isPlanTool(tool: string): boolean {
   return tool === 'todo';
 }
 
+/** 统计覆盖值（均可选）：权威数据源在场时给定，缺省按 stages 推算 */
+export interface AgentStatsOverrides {
+  /** 记录条数（工作台把自动轨回执也算进去，不在 stages 里） */
+  records?: number;
+  /** 本回合 LLM 调用数（权威：直播=本回合 stream.done 次数，回放=回合内
+   *  assistant.done 行数，两者在运行时同处先后发出）。给定即采用；缺省回退推算 */
+  llmCalls?: number | null;
+}
+
 /**
  * 回合统计摘要（2026-11-11 两端口径单一来源——工作台/IM 摘要条同文案）：
  * 「用时 X · N 次LLM调用 · N 次工具执行 · N 个子agent · 记录 N 条」——
- * - LLM 调用数 = thinking/conclusion 文本段与工具段交替的合并段数（文本后紧跟
- *   工具=同一次调用，工具后新文本=下一次）
+ * - LLM 调用数：权威值由调用方给定（overrides.llmCalls，见 AgentStatsOverrides）。
+ *   缺省（旧落流卡）才按 stages 推算=文本段与紧随其后的工具批次的段数：文本后的
+ *   工具并入该次调用、工具后的新文本=下一次、回合开头即工具=独立一次。
+ *   ⚠ 推算只是下界：模型无正文直调工具的步骤在线性 stages 里没有边界（一次调用
+ *   并行 3 个工具与 3 次无正文调用，条目序列完全相同）。2026-12-02 修正：此前
+ *   条件写成「前一节不是文本」——紧随工具的每个工具行都被各算一次，真实 17 次
+ *   调用的回合显示 57（≈工具数+1）
  * - 工具执行数 = 工具行（子任务行不计入，另计子 agent 数——stages 投影中
  *   其 name 前缀为「子任务」；错误行同样不计入——stagesFromStream 借工具行
  *   fail 样式进卡的「错误 N」行既非工具执行也非成功调用段，纯报错回合
  *   只留用时段，2026-11-29 修 8011 回合虚增「1 次LLM调用·1 次工具执行」）
- * - 记账行（记忆/台账工具，D42 §4.6）不计工具执行，单列「记录 N 条」；它仍是一次
- *   模型调用，LLM 调用数照常计。`records` 给定（工作台把自动轨回执也算进去）时
+ * - 记账行（记忆/台账工具，D42 §4.6）不计工具执行，单列「记录 N 条」；它仍是
+ *   模型的一次输出。`overrides.records` 给定（工作台把自动轨回执也算进去）时
  *   覆盖按行数得到的值
  * - durMs 缺省（未收口）省略用时段；仅基于 stages（landed 卡/其他端查看者可算）
  * - 计数为 0 的段不显示（2026-11-26 用户口径：没派子 agent 就不出「0 个子agent」）
  */
-export function agentStatsText(stages: AgentStage[], durMs?: number | null, records?: number): string {
-  let llmCalls = 0;
+export function agentStatsText(
+  stages: AgentStage[],
+  durMs?: number | null,
+  overrides?: AgentStatsOverrides,
+): string {
+  let inferredCalls = 0;
   let tools = 0;
   let subs = 0;
   let recordsSeen = 0;
   let prev: 'text' | 'tool' | null = null;
   for (const s of stages) {
     if (s.t === 'thinking' || s.t === 'conclusion') {
-      if (prev !== 'text') llmCalls += 1;
+      if (prev !== 'text') inferredCalls += 1;
       prev = 'text';
     } else if (s.t === 'tool') {
       const name = s.name ?? '';
@@ -255,20 +277,21 @@ export function agentStatsText(stages: AgentStage[], durMs?: number | null, reco
       } else if (name.startsWith('错误 ')) {
         // 错误行透明：不计工具也不打断文本段（与子任务行同款特判——错误行只是
         // 借工具行 fail 样式进卡，不是真实工具执行）
-      } else if (isRecordTool(name) || isPlanTool(name)) {
+      } else {
         // 记账行/计划行：不计工具执行；调用段口径与普通工具行相同。「记录」只数
         // 记忆保存（含更新）——移除、台账与计划不算记录条数
-        if (name === 'memory_save') recordsSeen += 1;
-        if (prev !== 'text') llmCalls += 1;
-        prev = 'tool';
-      } else {
-        tools += 1;
-        if (prev !== 'text') llmCalls += 1; // 无前置文本的工具批次=独立一次调用
+        if (isRecordTool(name) || isPlanTool(name)) {
+          if (name === 'memory_save') recordsSeen += 1;
+        } else {
+          tools += 1;
+        }
+        if (prev === null) inferredCalls += 1; // 回合开头即工具=独立一次调用
         prev = 'tool';
       }
     }
   }
-  const recordCount = records ?? recordsSeen;
+  const llmCalls = overrides?.llmCalls ?? inferredCalls;
+  const recordCount = overrides?.records ?? recordsSeen;
   return [
     durMs != null ? `用时 ${formatDuration(Math.round(durMs / 1000))}` : null,
     llmCalls > 0 ? `${llmCalls} 次LLM调用` : null,
@@ -316,8 +339,9 @@ export function AgentProcessCard({ body, live, startedAt, staleAfterMs, actions,
   const processStages = body.stages.filter((_, i) => i !== lastConclusionIdx);
   const lastConclusion = lastConclusionIdx >= 0 ? body.stages[lastConclusionIdx] : null;
   const durMs = body.started_at && body.ended_at ? body.ended_at - body.started_at : null;
-  // 统计：运行中不冻结用时（头部状态 chip 由 Elapsed 实时走秒）；收口后带冻结用时
-  const statsText = agentStatsText(body.stages, running ? null : durMs);
+  // 统计：运行中不冻结用时（头部状态 chip 由 Elapsed 实时走秒）；收口后带冻结用时。
+  // LLM 调用数取卡体权威值（旧卡缺省回退 stages 推算）
+  const statsText = agentStatsText(body.stages, running ? null : durMs, { llmCalls: body.llm_calls });
   const hasChildren = Array.isArray(children) ? children.length > 0 : children != null;
   const hasProcess = processStages.length > 0 || hasChildren;
   // 空终态（无过程无结论且非运行）不渲染——历史残留空卡不占位

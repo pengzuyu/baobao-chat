@@ -313,6 +313,17 @@ export function turnOpen(status: string | undefined, stream: StreamItem[] | unde
   return !!lastUser && !lastUser.turnDoneAt && hasReply;
 }
 
+/** 本回合 LLM 调用数（2026-12-02 回合统计修正）：最后一个 user 条目上的权威计数
+ *  （直播=本回合 stream.done 累加，回放=assistant.done 行数）。回合无 user 条目/
+ *  尚未产生响应 → undefined（统计回退 stages 推算）。落流卡投影与气泡实时投影共用 */
+export function roundLlmCalls(items: StreamItem[]): number | undefined {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it.kind === 'user') return it.llmCalls;
+  }
+  return undefined;
+}
+
 /** 本轮是否被用户「停止」中断（2026-12-02）：回合内带 reason 标记的「已停止」提示行
  *  （直播 stateChanged 与重开回放同构）。落流卡据此按 cancelled 收口——此前中断的
  *  回合一律落 done=「已完成」，与自己停掉的半截回答自相矛盾 */

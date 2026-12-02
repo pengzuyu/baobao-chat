@@ -337,9 +337,22 @@ impl SessionManager {
         for join in self.hub.drain_joins(session_id) {
             runner.inject_bg_join(&join.run_id, &join.name, &join.summary);
         }
+        // 会话行活动打点（2026-12-02 排序口径）：回合开始/收口各刷一次
+        // updated_at——列表查询按 updated_at 倒序，此前只在 create/restore/end/
+        // rename/mode 刷库，回合收口不落，重启后活跃会话排回旧位置
+        if let Some(store) = &self.store {
+            let _ = store.lock().unwrap().touch_session_updated(session_id);
+        }
         let report = runner.run_turn_with(text, attachments, &self.deps, thinking);
+        // 先归还 runner 再打点：run_turn_with 的最后一个动作是对外发 idle 状态事件，
+        // 宿主据此可立刻发 session.resume——收口打点若夹在「发事件」与「归还 runner」
+        // 之间（SQLite 写入毫秒级），续跑前置判定看到 runner 仍被取走 → 误报 8002
+        // 「无需续跑」（e2e_resume_after_gateway_rejection 曾 4 跑 3 败）
         *entry.state.lock().unwrap() = runner.state();
         *entry.runner.lock().unwrap() = Some(runner);
+        if let Some(store) = &self.store {
+            let _ = store.lock().unwrap().touch_session_updated(session_id);
+        }
         Ok(report)
     }
 
@@ -371,9 +384,17 @@ impl SessionManager {
         for join in self.hub.drain_joins(session_id) {
             runner.inject_bg_join(&join.run_id, &join.name, &join.summary);
         }
+        // 活动打点同 run_turn_with（2026-12-02 排序口径）：续跑也刷 updated_at
+        if let Some(store) = &self.store {
+            let _ = store.lock().unwrap().touch_session_updated(session_id);
+        }
         let result = runner.resume_turn(&self.deps);
+        // 同 run_turn_with：先归还 runner 再打点（续跑收口后宿主同样可能紧接着续跑）
         *entry.state.lock().unwrap() = runner.state();
         *entry.runner.lock().unwrap() = Some(runner);
+        if let Some(store) = &self.store {
+            let _ = store.lock().unwrap().touch_session_updated(session_id);
+        }
         result.map_err(|_| ManagerError::NotResumable(session_id.into()))
     }
 

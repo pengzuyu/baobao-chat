@@ -45,7 +45,8 @@ export async function statAttachments(paths: string[]): Promise<AttachmentMeta[]
   return rep.items;
 }
 
-/** 本地图片 asset URL（缩略图/预览渲染；需壳侧已授权——发送/粘贴路径已登记） */
+/** 本地图片 asset URL（缩略图/预览渲染；需壳侧已授权——图片进待发区时 agent_attach_stat
+ *  即登记运行时 scope，📎/拖拽/粘贴三入口同覆盖；发送时再持久登记） */
 export function assetUrl(path: string): string {
   return convertFileSrc(path);
 }

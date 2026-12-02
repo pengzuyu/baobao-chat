@@ -166,7 +166,12 @@ impl McpClient {
                     }
                     conns.insert(cfg.name.clone(), c);
                 }
-                Err(_) => continue, // 仍无令牌/不可达：保持降级，不阻断后续 server（降级语义 D11 §2.10）
+                Err(e) => {
+                    // 失败原因进 stderr（宿主汇入 bbrt.log）——此前静默 continue，
+                    // server 为什么断连日志里一片空白，真机排障只能靠猜
+                    eprintln!("[bbrt] MCP server '{}' 懒补连失败: {e}", cfg.name);
+                    continue; // 仍无令牌/不可达：保持降级，不阻断后续 server（降级语义 D11 §2.10）
+                }
             }
         }
     }

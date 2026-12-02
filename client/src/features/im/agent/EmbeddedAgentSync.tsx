@@ -25,7 +25,7 @@ import { getAgentBridge } from '../../agent/bridge';
 import type { GrantScope } from '../../agent/bridge/types';
 import { ClarifyForm, type ClarifySubmit } from '../../agent/components/ClarifyCard';
 import { useImStore } from '../store/im';
-import { agentCardRoundToken, cardStatusFor, currentRoundItems, landAgentCard, patchAgentCard, roundAttachmentsOf, roundInterrupted, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
+import { agentCardRoundToken, cardStatusFor, currentRoundItems, landAgentCard, patchAgentCard, roundAttachmentsOf, roundInterrupted, roundLlmCalls, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
 
 const TERMINAL_STATES = new Set(['error', 'ended']);
 
@@ -173,7 +173,10 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
       roundClosed,
       interrupted: roundInterrupted(currentRoundItems(stream)),
     });
-    const sig = `${stagesSignature(stages)}#${status}#${rounds}`;
+    // 本回合 LLM 调用数随卡落库（2026-12-02）：统计不再从 stages 反推。无正文直调
+    // 工具的步骤不改 stages 签名，计数须进 sig——否则每步调用后卡上的数字不动
+    const llmCalls = roundLlmCalls(stream);
+    const sig = `${stagesSignature(stages)}#${status}#${rounds}#${llmCalls ?? ''}`;
     if (sig === lastSigRef.current) return;
     lastSigRef.current = sig;
     syncLockRef.current = true;
@@ -188,6 +191,7 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
       started_at: roundStartRef.current,
       ended_at: status !== 'running' ? Date.now() : undefined,
       question: roundQuestionOf(stream),
+      llm_calls: llmCalls,
     };
     void (async () => {
       try {

@@ -453,6 +453,14 @@ pub enum HistoryItem {
         /// 本轮附件（user.text 行 attachments 投影；旧 WAL 行无此字段 → 空）
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// 本回合 LLM 调用数（2026-12-02：回合统计「N 次LLM调用」此前按 stages 的
+        /// 文本/工具交替反推——模型无正文直调工具时每个工具行被各算一次，显示值≈
+        /// 工具数。权威口径=本回合完成的模型响应次数：直播=stream.done 事件数，
+        /// 回放=回合内 assistant.done 行数——两者在同处先后发出，严格同源）。
+        /// 旧 WAL 行照常可算（按行数，不依赖行内字段）；子代理 run 级行/回合尚未
+        /// 产生响应时为 None
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        llm_calls: Option<u32>,
     },
     #[serde(rename = "assistant")]
     Assistant { text: String },

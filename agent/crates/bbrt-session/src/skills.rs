@@ -169,7 +169,10 @@ impl SkillIndex {
                 let tools = if e.allowed_tools.is_empty() {
                     String::new()
                 } else {
-                    format!("\n(Tools allowed for this skill: {})", e.allowed_tools.join(", "))
+                    format!(
+                        "\n(Tools allowed for this skill: {})",
+                        e.allowed_tools.join(", ")
+                    )
                 };
                 format!("# Skill: {} (risk: {}){tools}\n{}", e.name, e.risk, e.body)
             })
@@ -194,7 +197,10 @@ impl SkillIndex {
             let tools = if e.allowed_tools.is_empty() {
                 String::new()
             } else {
-                format!("\n(Tools allowed for this skill: {})", e.allowed_tools.join(", "))
+                format!(
+                    "\n(Tools allowed for this skill: {})",
+                    e.allowed_tools.join(", ")
+                )
             };
             format!("# Skill: {} (risk: {}){tools}\n{}", e.name, e.risk, e.body)
         })

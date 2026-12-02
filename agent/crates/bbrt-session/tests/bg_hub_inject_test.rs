@@ -207,7 +207,8 @@ fn interrupt_cancels_session_background_runs_only() {
         "本会话后台 run 应收到优雅取消"
     );
     assert!(
-        rx2.recv_timeout(std::time::Duration::from_millis(200)).is_err(),
+        rx2.recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
         "其他会话的后台 run 不受影响"
     );
     mgr.end("s-i1", "").unwrap();

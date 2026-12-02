@@ -108,6 +108,19 @@ impl Store {
         Ok(())
     }
 
+    /// 会话行活动打点（2026-12-02 排序口径）：只刷 updated_at 不动 status——
+    /// status 落库口径维持 create/restore/end 维护（运行态不写库行，崩溃后由
+    /// 启动清扫收口，不残留 running 假象）。列表查询按 updated_at 倒序，回合
+    /// 开始/收口各打一次，活跃会话重启后才与运行期动态顺序一致。
+    /// 返回受影响行数（0=会话不存在）。
+    pub fn touch_session_updated(&self, id: &str) -> Result<u32, StoreError> {
+        let n = self.conn.execute(
+            "UPDATE agent_session SET updated_at = ?2 WHERE id = ?1",
+            params![id, now_ms()],
+        )?;
+        Ok(n as u32)
+    }
+
     /// 模型选择回写（model.switch 持久化；override None=清直达引用回公司默认档）。
     /// 不触碰已退役的档位列（存量库残留 NOT NULL DEFAULT 'auto'，不写即沿用缺省）。
     pub fn update_session_model(
@@ -517,6 +530,43 @@ mod tests {
         let top = store.list_sessions(Some("idle"), 2).unwrap();
         let ids: Vec<&str> = top.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["sess-b", "sess-c"]);
+    }
+
+    /// 活动打点（2026-12-02 排序口径）：只刷 updated_at 不动 status/ended_at；
+    /// 打点后活跃会话在列表查询里上浮到最前；不存在返回 0 不报错。
+    #[test]
+    fn touch_session_updated_promotes_without_touching_status() {
+        let (_dir, store) = testutil::open_store();
+        for (id, status, updated) in [
+            ("sess-old", "idle", 1000),
+            ("sess-new", "idle", 3000),
+            ("sess-end", "ended", 2000),
+        ] {
+            let mut s = testutil::sample_session(id);
+            s.status = status.to_string();
+            s.updated_at = updated;
+            s.ended_at = if status == "ended" { Some(2000) } else { None };
+            store.insert_session(&s).unwrap();
+        }
+
+        // 老会话打点：updated_at 跳到 now，列表序从末位上浮到首位
+        assert_eq!(store.touch_session_updated("sess-old").unwrap(), 1);
+        let before = store.get_session("sess-old").unwrap().unwrap();
+        assert!(before.updated_at > 3000, "打点时间应晚于全部种子行");
+        assert_eq!(before.status, "idle", "status 不动（运行态不写库行）");
+        assert_eq!(before.ended_at, None, "ended_at 不动");
+        let all = store.list_sessions(None, 10).unwrap();
+        let ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["sess-old", "sess-new", "sess-end"]);
+
+        // ended 行打点也只动时间（收口时间保留）
+        assert_eq!(store.touch_session_updated("sess-end").unwrap(), 1);
+        let ended = store.get_session("sess-end").unwrap().unwrap();
+        assert_eq!(ended.status, "ended");
+        assert_eq!(ended.ended_at, Some(2000), "首次结束时间不被覆盖");
+
+        // 不存在：0 行受影响不报错
+        assert_eq!(store.touch_session_updated("sess-无").unwrap(), 0);
     }
 
     /// 活跃计数：终态（ended/error）不计入。

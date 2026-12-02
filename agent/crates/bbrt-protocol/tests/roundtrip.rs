@@ -278,6 +278,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
                 ts: None,
                 turn_done_at: None,
                 attachments: vec![],
+                llm_calls: None,
             }],
         },
         RuntimeToHost::SessionStateReport {
@@ -1426,6 +1427,7 @@ fn golden_session_history_messages() {
                     ts: Some(1_000),
                     turn_done_at: Some(8_000),
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::Reasoning {
                     text: "先看超时阈值再查连接池".into(),
@@ -1576,15 +1578,36 @@ fn golden_history_user_attachments() {
             ts: Some(1_000),
             turn_done_at: Some(8_000),
             attachments: vec![sample_attachment(AttachmentKind::Image)],
+            llm_calls: None,
         },
         json!({"kind":"user","text":"帮我看这张图","ts":1000,"turnDoneAt":8000,
                "attachments":[{"path":"/Users/u/Desktop/截图.png","kind":"image","name":"截图.png",
                                "size":2048,"mime":"image/png"}]}),
     );
-    // 旧 WAL 行（无 attachments 字段）→ 空
+    // 本回合 LLM 调用数（2026-12-02）：wire 名 llmCalls（变体级 camelCase 传导到字段——
+    // 字面量金样锁定，前端只认这个名字）；None 不出键（上方黄金不含即证），0 照常出
+    golden(
+        &HistoryItem::User {
+            text: "17 次调用".into(),
+            ts: Some(1_000),
+            turn_done_at: Some(8_000),
+            attachments: vec![],
+            llm_calls: Some(17),
+        },
+        json!({"kind":"user","text":"17 次调用","ts":1000,"turnDoneAt":8000,"llmCalls":17}),
+    );
     let it: HistoryItem =
         serde_json::from_str(r#"{"kind":"user","text":"旧消息","ts":1000,"turnDoneAt":8000}"#)
             .unwrap();
+    // 旧行/旧 RT：无 llmCalls 键 → None（前端回退 stages 推算）
+    assert!(matches!(
+        &it,
+        HistoryItem::User {
+            llm_calls: None,
+            ..
+        }
+    ));
+    // 旧 WAL 行（无 attachments 字段）→ 空
     assert!(matches!(
         it,
         HistoryItem::User { attachments, .. } if attachments.is_empty()

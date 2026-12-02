@@ -83,6 +83,9 @@ export type HistoryItem =
       turnDoneAt?: number;
       /** 本轮附件（user.text 行投影；旧 WAL 行缺省 undefined） */
       attachments?: AttachmentMeta[];
+      /** 本回合 LLM 调用数（回合内 assistant.done 行数；旧 WAL 行照常可算——按行数，
+       *  不依赖行内字段。与直播 stream.done 次数同源同口径） */
+      llmCalls?: number;
     }
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }

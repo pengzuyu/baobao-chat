@@ -129,11 +129,17 @@ pub fn agent_input(
     Ok(json!({ "ok": true }))
 }
 
-/// 附件待发区元数据（2026-11-26）：文件名/大小/是否图片——前端选中后逐个调用
+/// 附件待发区元数据（2026-11-26）：文件名/大小/是否图片——前端选中后逐个调用。
+/// 图片项同时加入运行时 asset scope：待发区缩略图走 asset:// 协议渲染，而此前
+/// 授权只在发送链路登记（agent_input）——📎 选择靠 dialog 插件自动入 scope 能显示，
+/// 粘贴/拖拽进来的图片发送前一律 403（2026-12-02 真机「粘贴图片显示失败」；
+/// 工作台 Composer 与 IM 机器人模式同链）。只加运行时 scope 不落盘，持久授权仍由
+/// 发送链路 grant_session 登记。全部路径校验通过后才授权（校验失败不入待发区）
 #[tauri::command(async)]
-pub fn agent_attach_stat(paths: Vec<String>) -> Result<Value, String> {
+pub fn agent_attach_stat(app: tauri::AppHandle, paths: Vec<String>) -> Result<Value, String> {
     const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
     let mut items = Vec::with_capacity(paths.len());
+    let mut image_paths: Vec<String> = Vec::new();
     for p in &paths {
         let meta = std::fs::metadata(p).map_err(|_| format!("文件不存在：{p}"))?;
         if !meta.is_file() {
@@ -149,12 +155,18 @@ pub fn agent_attach_stat(paths: Vec<String>) -> Result<Value, String> {
         } else {
             "file"
         };
+        if kind == "image" {
+            image_paths.push(p.clone());
+        }
         items.push(json!({
             "path": p,
             "name": name,
             "size": meta.len(),
             "kind": kind,
         }));
+    }
+    if !image_paths.is_empty() {
+        crate::asset_grants::allow_scope(&app, &image_paths);
     }
     Ok(json!({ "items": items }))
 }

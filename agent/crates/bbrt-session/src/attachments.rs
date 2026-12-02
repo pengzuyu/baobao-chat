@@ -560,4 +560,62 @@ mod tests {
         assert!(cache.get(&path).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// 2026-12-02 用户怀疑「文件+图片+文字一起发，agent 收不到图」：同一轮里文件项
+    /// 与图片项并存时，图像段按 kind 过滤只收图片（恰好一张）、文本段清单两者都在、
+    /// 不出现任何降级提示——文件项的存在不影响图片进入模型消息
+    #[test]
+    fn 混排附件_文件与图片同轮_图片段照常附加且清单完整() {
+        let (dir, path) = write_png("mix.png", 320, 200);
+        let mut cache = ImageCache::default();
+        let atts = vec![
+            AttachmentRef {
+                path: "/docs/spec.pdf".into(),
+                kind: AttachmentKind::File,
+                name: "spec.pdf".into(),
+                size: 2,
+                mime: None,
+            },
+            image_att(&path),
+            AttachmentRef {
+                path: "/docs/notes.txt".into(),
+                kind: AttachmentKind::File,
+                name: "notes.txt".into(),
+                size: 3,
+                mime: None,
+            },
+        ];
+        cache.preload(&atts);
+        let v = VisionState {
+            cache: &cache,
+            unsupported: false,
+            with_images: true,
+        };
+        let c = v.user_content("对照文档看图", &atts, 1);
+        assert_eq!(c.image_count(), 1, "混排里只有一张图，图像段恰好一个");
+        let text = c.text();
+        assert!(text.starts_with("对照文档看图"), "{text}");
+        assert!(
+            text.contains("[Attachment: file] /docs/spec.pdf (spec.pdf)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("[Attachment: image] {path} (shot.png)")),
+            "{text}"
+        );
+        assert!(
+            text.contains("[Attachment: file] /docs/notes.txt (notes.txt)"),
+            "{text}"
+        );
+        assert!(!text.contains("Image not available"), "{text}");
+        assert!(!text.contains("Image content"), "不应出现降级提示：{text}");
+        match &c {
+            MessageContent::Parts(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(parts[1], ContentPart::ImageUrl { .. }));
+            }
+            other => panic!("应为 Parts: {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -277,8 +277,13 @@ impl PipelineExecutor {
         Arc::clone(&self.grants)
     }
 
-    /// 解析调用参数（非法 JSON → 8002 拒绝）
+    /// 解析调用参数（非法 JSON → 8002 拒绝）。空串/全空白 = 无参数，按 `{}`：
+    /// 零参数工具（list_plugins/list_projects…）模型常发 `arguments:""`，此前被拒
+    /// 8002 且 risk_of_call 同步落兜底 medium（工具卡误标中危）
     fn parse_args(call: &ToolInvocation) -> Result<Value, ToolBlock> {
+        if call.args_json.trim().is_empty() {
+            return Ok(serde_json::json!({}));
+        }
         serde_json::from_str(&call.args_json).map_err(|e| ToolBlock {
             code: CODE_NO_PERMISSION_POINT,
             message: format!("参数不是合法 JSON: {e}"),
@@ -304,6 +309,31 @@ impl PipelineExecutor {
 // ---------------------------------------------------------------------------
 
 impl ToolExecutor for PipelineExecutor {
+    /// 断连 MCP server 清单（server 名, 来源描述）——loop_runner 每轮注入
+    /// [Plugin status] 的数据源：模型据此知道「插件在但断连、工具不可用」，
+    /// 如实告知用户而不是静默换用其他插件再编造解释（2026-12-02 真机 phebs 案）。
+    /// 纯内存读连接表（inventory），零网络
+    fn mcp_disconnected(&self) -> Vec<(String, String)> {
+        let Some(client) = &self.mcp else {
+            return vec![];
+        };
+        client
+            .inventory()
+            .into_iter()
+            .filter(|s| !s.connected)
+            .map(|s| {
+                let origin = match &s.meta {
+                    Some(m) => match (m.source.as_str(), &m.plugin_name, &m.version) {
+                        ("plugin", Some(name), Some(ver)) => format!("plugin {name} v{ver}"),
+                        (src, _, _) => src.to_string(),
+                    },
+                    None => "env boot".to_string(),
+                };
+                (s.name, format!("{origin}, {}", s.transport))
+            })
+            .collect()
+    }
+
     /// 后台 spawn run_command（统一后台任务体系）：校验/spec 组装复用同步路径
     /// （cwd 白名单/词法预检），DetachedCommand 无内建超时——长任务不设上限
     /// 仅取消（对齐委派口径）；输出捕获/截断与同步口径一致
@@ -386,7 +416,7 @@ impl ToolExecutor for PipelineExecutor {
         if !registered {
             return CheckOutcome::Deny {
                 code: CODE_NO_PERMISSION_POINT,
-                message: format!("工具 {} 未注册（8002）", call.name),
+                message: unregistered_msg(self.mcp.as_ref(), &call.name),
             };
         }
         // 参数解析（非法 JSON → 8002）
@@ -600,18 +630,25 @@ impl ToolExecutor for PipelineExecutor {
             // mcp.{server}.{tool}（D11 §2.10 dispatch_by_source：网关/外部 MCP 工具；
             // OBO 由 McpClient 令牌闭包逐请求注入；断连/未注册 → 8002 标灰语义）
             _ if call.name.starts_with("mcp.") => match &self.mcp {
-                Some(client) => match client.call(&call.name, args) {
-                    Ok(out) => Ok(ExecOutput {
-                        summary: out.text,
-                        truncated: false,
-                        exit_code: Some(i32::from(out.is_error)),
-                        duration_ms: 0,
-                    }),
-                    Err(e) => Err(ToolBlock {
-                        code: CODE_NO_PERMISSION_POINT,
-                        message: format!("MCP 调用失败（{e}）"),
-                    }),
-                },
+                Some(client) => {
+                    // 2026-12-02：MCP 调用此前恒报 0ms（duration 硬编码），UI 工具卡
+                    // 耗时完全失真——计时与内建工具同口径
+                    let started = std::time::Instant::now();
+                    let result = client.call(&call.name, args);
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    match result {
+                        Ok(out) => Ok(ExecOutput {
+                            summary: out.text,
+                            truncated: false,
+                            exit_code: Some(i32::from(out.is_error)),
+                            duration_ms,
+                        }),
+                        Err(e) => Err(ToolBlock {
+                            code: CODE_NO_PERMISSION_POINT,
+                            message: format!("MCP 调用失败（{e}）"),
+                        }),
+                    }
+                }
                 None => Err(ToolBlock {
                     code: CODE_NO_PERMISSION_POINT,
                     message: "MCP 未装配（8002）".into(),
@@ -721,6 +758,27 @@ impl ToolExecutor for PipelineExecutor {
 // ---------------------------------------------------------------------------
 // 辅助
 // ---------------------------------------------------------------------------
+
+/// 未注册工具报错文案（2026-12-02 断连静默降级修复）：`mcp.{server}.*` 前缀时
+/// 点名 server 状态——在配置表但断连 → 报「当前断连」；不在配置表 → 报「未
+/// 配置」。模型拿到真实原因可向用户如实转告，不再对不存在的工具名做自由发挥。
+/// 其余工具名维持原文案
+fn unregistered_msg(mcp: Option<&std::sync::Arc<bbrt_mcp::McpClient>>, name: &str) -> String {
+    if let Some(server) = name
+        .strip_prefix("mcp.")
+        .and_then(|rest| rest.split('.').next())
+    {
+        let in_cfg = mcp
+            .map(|c| c.inventory().iter().any(|s| s.name == server))
+            .unwrap_or(false);
+        return if in_cfg {
+            format!("工具 {name} 未注册（8002）：MCP server {server} 当前断连，其工具暂不可用")
+        } else {
+            format!("工具 {name} 未注册（8002）：MCP server {server} 未配置（未安装或已卸载）")
+        };
+    }
+    format!("工具 {name} 未注册（8002）")
+}
 
 /// 内建 + MCP 发现合并出注册表（构造期与 reload_mcp 热重建共用；D26 OQ-3）
 fn build_registry(config: &ToolsConfig) -> ToolRegistry {
@@ -932,5 +990,141 @@ mod registry_reload_tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
+    }
+}
+
+/// 8002 断连点名与 mcp_disconnected 清单（2026-12-02 断连静默降级修复）：
+/// 未注册的 mcp.{server}.* 工具按 server 在册状态区分「当前断连」与「未配置」，
+/// 模型拿到真实原因可如实告知用户；断连清单供 loop_runner 注入 [Plugin status]
+#[cfg(test)]
+mod plugin_status_tests {
+    use super::unregistered_msg;
+    use crate::config::ToolsConfig;
+    use bbrt_mcp::{McpClient, McpServerConfig, ServerMeta, TransportConfig};
+    use bbrt_sec::gate::PermissionMode;
+    use bbrt_session::executor::{CheckOutcome, ToolExecutor, ToolInvocation};
+
+    /// 带「phebs 断连 + corp 已知」配置的 client：reconfigure 不主动连接，
+    /// conns 表空 → 两 server 都 disconnected（inventory 如实反映配置表×连接态）
+    fn disconnected_client() -> std::sync::Arc<McpClient> {
+        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token());
+        client.reconfigure(vec![
+            McpServerConfig {
+                name: "phebs".into(),
+                transport: TransportConfig::Http {
+                    base_url: "http://127.0.0.1:9/mcp".into(),
+                    headers: vec![],
+                    audience: None,
+                },
+                audience: None,
+                meta: Some(ServerMeta {
+                    source: "plugin".into(),
+                    plugin_id: Some("xiaohailing_plugin_phebs".into()),
+                    plugin_name: Some("代码检索".into()),
+                    version: Some("0.3.0".into()),
+                }),
+            },
+            McpServerConfig {
+                name: "corp".into(),
+                transport: TransportConfig::Http {
+                    base_url: "http://127.0.0.1:9/mcp/corp".into(),
+                    headers: vec![],
+                    audience: None,
+                },
+                audience: None,
+                meta: Some(ServerMeta {
+                    source: "corp".into(),
+                    plugin_id: None,
+                    plugin_name: None,
+                    version: None,
+                }),
+            },
+        ]);
+        std::sync::Arc::new(client)
+    }
+
+    fn executor_with(client: std::sync::Arc<McpClient>) -> crate::PipelineExecutor {
+        let mut cfg = ToolsConfig::new(".");
+        cfg.mcp = Some(client);
+        crate::PipelineExecutor::new(cfg)
+    }
+
+    fn invocation(name: &str) -> ToolInvocation {
+        ToolInvocation {
+            call_id: "c-1".into(),
+            name: name.into(),
+            args_json: "{}".into(),
+            session_id: "s".into(),
+        }
+    }
+
+    /// 断连 server 的未注册 mcp.* 工具：文案点名「当前断连」
+    #[test]
+    fn unregistered_mcp_tool_of_disconnected_server_names_it() {
+        let ex = executor_with(disconnected_client());
+        match ToolExecutor::check(
+            &ex,
+            PermissionMode::FullAuto,
+            &invocation("mcp.phebs.list_repos"),
+        ) {
+            CheckOutcome::Deny { message, .. } => {
+                assert!(message.contains("未注册"), "{message}");
+                assert!(message.contains("phebs 当前断连"), "{message}");
+            }
+            other => panic!("未注册应 Deny：{other:?}"),
+        }
+    }
+
+    /// 不在配置表的 server：文案点名「未配置」
+    #[test]
+    fn unregistered_mcp_tool_of_unknown_server_says_unconfigured() {
+        let ex = executor_with(disconnected_client());
+        match ToolExecutor::check(
+            &ex,
+            PermissionMode::FullAuto,
+            &invocation("mcp.nosuch.tool_x"),
+        ) {
+            CheckOutcome::Deny { message, .. } => {
+                assert!(message.contains("nosuch 未配置"), "{message}");
+            }
+            other => panic!("未注册应 Deny：{other:?}"),
+        }
+    }
+
+    /// 非 mcp 前缀的未注册工具：维持原文案（不带 MCP server 状态）
+    #[test]
+    fn unregistered_plain_tool_keeps_plain_message() {
+        let msg = unregistered_msg(None, "read_filex");
+        assert_eq!(msg, "工具 read_filex 未注册（8002）");
+    }
+
+    /// mcp_disconnected 清单：断连 server 逐条（名 + 来源描述含插件名/版本/传输）
+    #[test]
+    fn mcp_disconnected_lists_servers_with_origin() {
+        let ex = executor_with(disconnected_client());
+        let list = ToolExecutor::mcp_disconnected(&ex);
+        assert_eq!(list.len(), 2, "{list:?}");
+        let phebs = list.iter().find(|(n, _)| n == "phebs").expect("phebs 在册");
+        assert!(phebs.1.contains("plugin 代码检索 v0.3.0"), "{}", phebs.1);
+        assert!(phebs.1.contains("http"), "{}", phebs.1);
+        let corp = list.iter().find(|(n, _)| n == "corp").expect("corp 在册");
+        assert!(corp.1.contains("corp"), "{}", corp.1);
+    }
+
+    /// 未装配 MCP（None）：mcp_disconnected 空、未注册 mcp 工具报「未配置」
+    #[test]
+    fn no_mcp_assembly_yields_empty_list_and_unconfigured() {
+        let ex = crate::PipelineExecutor::new(ToolsConfig::new("."));
+        assert!(ToolExecutor::mcp_disconnected(&ex).is_empty());
+        match ToolExecutor::check(
+            &ex,
+            PermissionMode::FullAuto,
+            &invocation("mcp.phebs.list_repos"),
+        ) {
+            CheckOutcome::Deny { message, .. } => {
+                assert!(message.contains("phebs 未配置"), "{message}");
+            }
+            other => panic!("未注册应 Deny：{other:?}"),
+        }
     }
 }

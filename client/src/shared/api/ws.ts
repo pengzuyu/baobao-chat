@@ -3,6 +3,8 @@
  * - 信封：请求 {v,id,type,ts,payload} / ack 成对回执 / 服务端推送
  * - 心跳：30s ping；60s 无任何下行判定半开断连
  * - 重连：指数退避 1s,2s,4s…上限 60s + 抖动；重连成功触发 resync（§4 增量同步）
+ * - 握手：15s 超时按断开处理进入退避（插件 connect 不可取消，晚到的握手作孤儿释放）；
+ *   握手按代际核对，过期握手（晚成功/晚失败）不重入状态机
  * - ack 配对：请求 10s 未收到 ack 超时重试，共 3 次后抛出（UI 转 failed 态）
  * - 未知 type：忽略并上报埋点（前向兼容，§8）
  *
@@ -84,6 +86,17 @@ class PluginTransport implements WsTransport {
     // connect resolve 即已打开；断开/错误以 'Close' tagged message 进 listener
     this.opened = true;
     this.unlisten = pws.addListener((msg) => {
+      // 插件 2.5.0 的 Rust reader 对底层读错误（TCP 重置/对端未发 close 帧即关闭/TLS 失败）
+      // 投递的是 serde 序列化的纯字符串而非 {type:'Close'}——此前被下面两个分支同时
+      // 跳过静默丢弃，断线后状态机仍以为在线，只能等 60s 心跳超时才重连
+      // （2026-12-02 真机「断线后网络恢复仍连不上」）
+      if (typeof msg === 'string') {
+        if (this.closed) return;
+        this.closed = true;
+        this.opened = false;
+        onDisconnected(1006, msg);
+        return;
+      }
       if (msg.type === 'Text') onData(msg.data);
       else if (msg.type === 'Close') {
         if (this.closed) return;
@@ -171,6 +184,9 @@ const DEAD_AFTER_MS = 60_000; // 无下行判定半开
 const ACK_TIMEOUT_MS = 10_000; // ack 超时（§2.2 规则）
 const MAX_ATTEMPTS = 3; // 超时重试次数：3 次失败转 failed
 const BACKOFF_CAP_MS = 60_000; // 退避上限
+// 握手超时：插件 connect 在 Rust 侧无超时也不可取消——黑洞网络下 TCP SYN 重传可达
+// 75s（macOS keepinit），期间 UI 一直「连接中」进不了退避重试
+const HANDSHAKE_TIMEOUT_MS = 15_000;
 
 /** 计算第 attempt 次重连延迟：1s,2s,4s…上限 60s，叠加 ±30% 抖动 */
 function backoffDelay(attempt: number): number {
@@ -196,6 +212,9 @@ export class WsClient {
   private reconnectAttempt = 0;
   private lastRecvAt = 0;
   private manualClosed = false;
+  /** 连接代际：每次 open() 递增。插件握手 promise 不可取消，settle 时核对代际——
+   *  过期的握手（晚成功/晚失败）一律丢弃，否则会顶替或踢掉后来的连接 */
+  private openGen = 0;
   private connectArgs: { url: string; token: string; deviceId: string } | null = null;
 
   /** 连接状态变化回调（connection store 绑定 → 全局横幅） */
@@ -213,6 +232,9 @@ export class WsClient {
 
   /** 建立连接：wss://host/ws/connect?token=&did=&v=1 */
   connect(url: string, token: string, deviceId: string): void {
+    // 旧连接/在途握手一并作废：旧连接存活时新握手会被 then 分支丢弃（重入不生效），
+    // 在途的旧握手晚成功又会顶替新连接——两头都错
+    this.cleanup();
     this.connectArgs = { url, token, deviceId };
     this.manualClosed = false;
     this.open();
@@ -257,6 +279,7 @@ export class WsClient {
   private open(): void {
     if (!this.connectArgs) return;
     const { url, token, deviceId } = this.connectArgs;
+    const gen = ++this.openGen;
     this.setStatus('connecting');
     const url2 = `${url}?token=${encodeURIComponent(token)}&did=${encodeURIComponent(deviceId)}&v=${PROTOCOL_VERSION}`;
     const onData = (text: string) => this.handleMessage(text);
@@ -286,27 +309,52 @@ export class WsClient {
         this.scheduleReconnect();
       }
     };
+    // 握手超时按断开处理进入退避重试；超时回调只认仍是当前代际且未登出的握手
+    const handshakeTimeout = () => {
+      if (this.manualClosed || gen !== this.openGen) return;
+      pushLog({
+        level: 'warn',
+        source: 'ws',
+        message: `WS 握手超时（${HANDSHAKE_TIMEOUT_MS / 1000}s），按断开处理`,
+        data: { attempt: this.reconnectAttempt, url: maskUrl(url) },
+      });
+      onDisconnected(1006, '握手超时');
+    };
     if (isTauri()) {
       // 插件传输（0.1.4）：Rust 侧连接绕开 WKWebView 对 tauri:// 页面的 ws:// 限制。
       // connect resolve=已打开；握手失败（网络/401 拒）走 catch，按 1006 断开处理
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        handshakeTimeout();
+      }, HANDSHAKE_TIMEOUT_MS);
       WebSocketPlugin.connect(url2)
         .then((pws) => {
-          if (this.manualClosed || this.transport !== null) {
-            pws.disconnect().catch(() => {}); // 连接返回前已登出/清理：直接丢弃
+          clearTimeout(timer);
+          // 丢弃：超时后才握手成功的孤儿 / 已登出 / 已被更新的 open() 取代 / 已有连接
+          if (timedOut || this.manualClosed || gen !== this.openGen || this.transport !== null) {
+            pws.disconnect().catch(() => {}); // Rust 侧连接已建立，必须显式释放
             return;
           }
           this.transport = new PluginTransport(pws, onData, onDisconnected);
           this.handleOpened();
         })
         .catch((err) => {
-          if (this.manualClosed) return;
+          clearTimeout(timer);
+          // 过期的失败不重入状态机：否则会 cleanup 掉后来的好连接
+          if (timedOut || this.manualClosed || gen !== this.openGen) return;
           onDisconnected(1006, String(err));
         });
     } else {
       // 浏览器 dev：原生 WebSocket（http://localhost:5173 页面无 scheme 限制）
       const ws = new WebSocket(url2);
       this.transport = new NativeTransport(ws, onData, onDisconnected);
-      ws.onopen = () => this.handleOpened();
+      // CONNECTING 态各浏览器超时口径不一，与插件路径同一上限
+      const timer = setTimeout(handshakeTimeout, HANDSHAKE_TIMEOUT_MS);
+      ws.onopen = () => {
+        clearTimeout(timer);
+        this.handleOpened();
+      };
     }
   }
 

@@ -717,14 +717,18 @@ fn consecutive_failures_no_circuit_break() {
     );
     let report = runner.run_turn("反复失败", &d, None);
     // 旧熔断在第 4 次失败即终止；现在必须远超熔断阈值、由步数上限收口
-    assert!(report.tool_calls >= 10, "tool_calls={} 应跑满步数上限而非熔断提前终止", report.tool_calls);
+    assert!(
+        report.tool_calls >= 10,
+        "tool_calls={} 应跑满步数上限而非熔断提前终止",
+        report.tool_calls
+    );
     // 2026-12-01 软化：步数收口不再 paused 卡死——收口 idle+提示卡（回「继续」接续）
     assert!(report.steps_exhausted);
     assert!(!report.paused);
-    assert!(events_of(sink.as_ref())
-        .iter()
-        .any(|e| matches!(e, SessionEvent::StateChanged { state, reason, .. }
-            if state == "idle" && reason == "steps_exhausted")));
+    assert!(events_of(sink.as_ref()).iter().any(
+        |e| matches!(e, SessionEvent::StateChanged { state, reason, .. }
+            if state == "idle" && reason == "steps_exhausted")
+    ));
     // 熔断错误不再产生
     assert!(!events_of(sink.as_ref())
         .iter()

@@ -5,7 +5,7 @@
 //! 口径：WAL 双写里的 SQLite 侧是唯一重放源（JSONL 侧仅人读镜像，
 //! D11 开放问题 6 已登记单写收敛方向）。
 
-use bbrt_context::Round;
+use bbrt_context::{Round, ToolCallRecord};
 use bbrt_protocol::{HistoryItem, Usage};
 use bbrt_store::{EventRow, Store};
 
@@ -25,7 +25,8 @@ pub struct ReplayReport {
     pub final_state: SessionState,
     /// 重建出的历史轮次（user/assistant/tool；工具事件仅以摘要重建）
     pub history: Vec<Round>,
-    /// 未决工具调用（执行中断定失败，回填理由后由调用方入 history）
+    /// 未决工具调用（执行中断定失败；recover 内已按「被中断」Tool 轮回填入
+    /// history，字段保留供上报/测试断言）
     pub in_flight_tools: Vec<InFlightTool>,
     /// 恢复期作废的未决审批 id
     pub void_permissions: Vec<String>,
@@ -71,9 +72,14 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     let events = store
         .events_after(session_id, 0, 10_000)
         .unwrap_or_default();
-    // 惰性历史：user.message 记原文；tool.call/tool.result 记摘要；assistant 以
-    // stream.done 落 presence（原文在 JSONL 镜像，摘要级重建即可续会话）
+    // 惰性历史：user.message 记原文；tool.call/tool.result 记摘要；assistant.done
+    // 行带 text 原文（D36 起写入），重建时回填——2026-12-02 修复：此前恒空串，
+    // revive 后模型看不到自己说过什么/结论是什么，只能靠 session_search/im_history
+    // 找回上下文（UI 投影 wal_history 一直读原文，界面正常掩盖了模型侧的丢失）
     let mut open_tools: Vec<InFlightTool> = vec![];
+    // 本回合 assistant 轮在 history 的下标——tool.call 回填 ToolCallRecord 的挂点
+    // （turn.start/end、session.start 复位：回合外的 tool.call 不挂，坏行防御）
+    let mut turn_assistant: Option<usize> = None;
     let mut last_seq = 0i64;
     let mut in_turn = false;
     // 待入历史的用户输入（原文, 附件）——落 Round::User 的时机在首个 assistant.done
@@ -95,10 +101,12 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
         match ev.type_.as_str() {
             "session.start" => {
                 report.final_state = SessionState::Idle;
+                turn_assistant = None;
             }
             "turn.start" => {
                 in_turn = true;
                 report.final_state = SessionState::Running;
+                turn_assistant = None;
             }
             "user.text" => {
                 // payload: {"text":"...","attachments":[...]?}（loop_runner 写入契约）；
@@ -119,7 +127,8 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                 pending_user = Some((text, attachments));
             }
             "assistant.done" => {
-                // 一轮模型输出完成（含纯文本轮）：入 assistant 轮（摘要级）
+                // 一轮模型输出完成（含纯文本轮）：入 assistant 轮，text=回复原文
+                // 回填（旧行缺字段 → 空串降级同旧口径——D36 前的 WAL 行无 text）
                 if in_turn {
                     if let Some((content, attachments)) = pending_user.take() {
                         report.history.push(Round::User {
@@ -127,27 +136,53 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                             attachments,
                         });
                     }
+                    let text = serde_json::from_str::<serde_json::Value>(&ev.payload)
+                        .ok()
+                        .and_then(|v| v.get("text").and_then(|x| x.as_str()).map(str::to_string))
+                        .unwrap_or_default();
                     report.history.push(Round::Assistant {
-                        content: String::new(),
+                        content: text,
                         tool_calls: vec![],
                     });
+                    turn_assistant = Some(report.history.len() - 1);
                 }
             }
             "tool.call" => {
-                // payload: {"call_id":"..","tool":".."}
+                // payload: {"call_id":"..","tool":"..","args":"<脱敏>"}（args=D33
+                // §3.4 补记；旧行缺 → 摘要空串）。ToolCallRecord 挂回本回合
+                // assistant 轮——revive 后 wire 形态与 live 一致（assistant 消息带
+                // tool_calls 声明，role:tool 的 tool_call_id 才有归属）；无挂点
+                // （坏行/回合外）只登记未决不入轮
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) {
+                    let call_id = v
+                        .get("call_id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = v
+                        .get("tool")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
                     open_tools.push(InFlightTool {
-                        call_id: v
-                            .get("call_id")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        name: v
-                            .get("tool")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
+                        call_id: call_id.clone(),
+                        name: name.clone(),
                     });
+                    if let Some(idx) = turn_assistant {
+                        if let Some(Round::Assistant { tool_calls, .. }) =
+                            report.history.get_mut(idx)
+                        {
+                            tool_calls.push(ToolCallRecord {
+                                id: call_id,
+                                name,
+                                args_digest: v
+                                    .get("args")
+                                    .and_then(|x| x.as_str())
+                                    .map(bbrt_sec::masking::args_digest)
+                                    .unwrap_or_default(),
+                            });
+                        }
+                    }
                 }
                 report.final_state = SessionState::Running;
             }
@@ -197,6 +232,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             }
             "turn.end" => {
                 in_turn = false;
+                turn_assistant = None;
                 if let Some((content, attachments)) = pending_user.take() {
                     report.history.push(Round::User {
                         content,
@@ -232,6 +268,18 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             report.final_state =
                 state::pause(SessionState::Running).unwrap_or(SessionState::Paused);
         }
+    }
+    // 未决工具回填（2026-12-02 与 assistant 原文回填同批）：执行中断的工具以
+    // 「被中断」Tool 轮入史，对齐 live 停止作废审批的「[被阻止 code]」形态——
+    // 模型能看到该调用未完成而非凭空缺一条结果；此前 ReplayReport 声称
+    // 「由调用方入 history 回填」但全仓无消费者。位置天然在史末（未决=最后一步），
+    // 二次 revive 重放同批 WAL 时幂等
+    for t in &report.in_flight_tools {
+        report.history.push(Round::Tool {
+            call_id: t.call_id.clone(),
+            name: t.name.clone(),
+            summary: "[被中断] 工具调用未完成（会话中断/重启），需要时请重新执行".into(),
+        });
     }
     // ⑤ 子 Agent run 收口（D16 §3.2）：进程已死，running 态 run 一律置
     // interrupted（幂等；不做 run 级断点续跑——一次性语义，可重发）
@@ -286,6 +334,7 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                         ts: turn_started_at,
                         turn_done_at: None,
                         attachments: wal_attachments(&payload),
+                        llm_calls: None,
                     });
                 }
             }
@@ -299,6 +348,16 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
             }
             // 旧 WAL 行无 text → 跳过（无法渲染的空 assistant 轮）
             "assistant.done" => {
+                // 本回合 LLM 调用数（2026-12-02）：每行=一次完成的模型响应（与直播
+                // stream.done 在同处先后发出，口径一致）。空正文的行同样计入——模型
+                // 无正文直调工具的步骤在条目投影里没有边界，前端无法从 stages 反推
+                if let Some(HistoryItem::User { llm_calls, .. }) = items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| matches!(it, HistoryItem::User { .. }))
+                {
+                    *llm_calls = Some(llm_calls.unwrap_or(0) + 1);
+                }
                 if let Some(text) = str_field("text") {
                     if !text.is_empty() {
                         items.push(HistoryItem::Assistant { text });
@@ -445,6 +504,7 @@ pub fn wal_run_history(events: &[EventRow]) -> Vec<HistoryItem> {
                             ts: None,
                             turn_done_at: None,
                             attachments: vec![],
+                            llm_calls: None,
                         });
                     }
                 }
@@ -575,6 +635,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(8_000),
                     attachments: vec![],
+                    llm_calls: Some(1),
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -683,6 +744,94 @@ mod history_tests {
         recover(&store, "sess-att")
     }
 
+    /// 2026-12-02 revive 上下文保真修复：assistant.done 行的 text 原文回填
+    /// assistant 轮（此前恒空串——重启续会话时模型看不到自己说过什么/结论，
+    /// 只能去 session_search/im_history 找回上下文；UI 投影 wal_history 一直
+    /// 读原文，界面正常掩盖了模型侧的丢失）；tool.call 回填 ToolCallRecord 挂
+    /// 本回合 assistant 轮（wire 形态对齐 live：assistant 消息带 tool_calls
+    /// 声明，role:tool 的 tool_call_id 才有归属）；旧行缺 text 字段降级空串
+    #[test]
+    fn recover_restores_assistant_text_and_tool_calls() {
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":6}"#),
+            ev(2, "user.text", r#"{"text":"帮我优化查询"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":10,"usage_out":20,"text":"我分析了执行计划，建议加索引 idx_a。"}"#,
+            ),
+            ev(
+                4,
+                "tool.call",
+                r#"{"call_id":"c1","tool":"run_command","args":"{\"command\":\"ls\"}"}"#,
+            ),
+            ev(
+                5,
+                "tool.result",
+                r#"{"call_id":"c1","ok":true,"summary":"索引已创建"}"#,
+            ),
+            ev(6, "turn.end", r#"{"steps":2}"#),
+        ]);
+        assert!(matches!(
+            rep.history.get(1),
+            Some(Round::Assistant { content, tool_calls })
+                if content == "我分析了执行计划，建议加索引 idx_a。"
+                    && tool_calls.len() == 1
+                    && tool_calls[0].id == "c1"
+                    && tool_calls[0].name == "run_command"
+                    && !tool_calls[0].args_digest.is_empty()
+        ));
+        // 旧行（缺 text 字段，D36 前 WAL）→ 空串降级，同旧口径
+        let old = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":4}"#),
+            ev(2, "user.text", r#"{"text":"旧消息"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":1,"usage_out":1}"#,
+            ),
+            ev(4, "turn.end", r#"{"steps":1}"#),
+        ]);
+        assert!(matches!(
+            old.history.get(1),
+            Some(Round::Assistant { content, .. }) if content.is_empty()
+        ));
+    }
+
+    /// 未决工具回填（同批修复）：中断时 tool.call 无配对 tool.result → 以
+    /// 「被中断」Tool 轮入史（对齐 live 停止作废审批的「[被阻止]」形态，模型
+    /// 能看到该调用未完成），未决登记保留供上报；回填不写 WAL，二次重放幂等
+    #[test]
+    fn recover_backfills_interrupted_tool_as_failed_round() {
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":4}"#),
+            ev(2, "user.text", r#"{"text":"跑个命令"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"tool_calls","usage_in":5,"usage_out":5,"text":"我来执行"}"#,
+            ),
+            ev(
+                4,
+                "tool.call",
+                r#"{"call_id":"c9","tool":"run_command","args":"{\"command\":\"sleep 5\"}"}"#,
+            ),
+            // 崩溃：无 tool.result / 无 turn.end
+        ]);
+        assert_eq!(rep.in_flight_tools.len(), 1);
+        // assistant 轮带该调用的声明；史末补「被中断」结果轮
+        assert!(matches!(
+            rep.history.get(1),
+            Some(Round::Assistant { content, tool_calls })
+                if content == "我来执行" && tool_calls.len() == 1
+        ));
+        assert!(matches!(
+            rep.history.last(),
+            Some(Round::Tool { call_id, name, summary })
+                if call_id == "c9" && name == "run_command" && summary.contains("被中断")
+        ));
+    }
+
     /// D33 思考回放：assistant.thinking → Reasoning（置于正文前，回放顺序=
     /// 直播顺序）；空思考行跳过
     #[test]
@@ -717,6 +866,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(5_000),
                     attachments: vec![],
+                    llm_calls: Some(1),
                 },
                 HistoryItem::Reasoning {
                     text: "先 grep error 再看时间线".into()
@@ -755,6 +905,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(4_000),
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::Error {
                     code: 8011,
@@ -800,6 +951,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(4_000),
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::TurnLimit { steps: 200 },
             ]
@@ -838,6 +990,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(3_000),
                     attachments: vec![],
+                    llm_calls: Some(1),
                 },
                 HistoryItem::Assistant {
                     text: "先看目录".into()
@@ -869,6 +1022,7 @@ mod history_tests {
                     ts: None,
                     turn_done_at: Some(0),
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::TurnInterrupted,
             ]
@@ -903,6 +1057,7 @@ mod history_tests {
                     ts: None,
                     turn_done_at: None,
                     attachments: vec![],
+                    llm_calls: Some(2),
                 },
                 HistoryItem::Tool {
                     call_id: "c9".into(),
@@ -939,6 +1094,7 @@ mod history_tests {
                     ts: None,
                     turn_done_at: None,
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c2".into(),
@@ -1007,6 +1163,7 @@ mod history_tests {
                     ts: None,
                     turn_done_at: None,
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -1079,6 +1236,7 @@ mod history_tests {
                     ts: Some(1_000),
                     turn_done_at: Some(4_000),
                     attachments: vec![],
+                    llm_calls: None,
                 },
                 HistoryItem::Error {
                     code: 8011,
@@ -1111,6 +1269,53 @@ mod history_tests {
         assert_eq!(
             wal_history(&[ev(1, "turn.truncated", "{}")]),
             vec![HistoryItem::TurnTruncated]
+        );
+    }
+
+    /// 本回合 LLM 调用数（2026-12-02）：按回合内 assistant.done 行数计——空正文的行
+    /// （模型无正文直调工具）同样计入，这正是前端无法从条目反推的形态；工具行多少
+    /// 不影响；换回合归零；任何 user 之前的无归属响应不计
+    #[test]
+    fn wal_history_counts_llm_calls_per_turn() {
+        let items = wal_history(&[
+            ev(1, "assistant.done", r#"{"text":"无归属"}"#),
+            ev(2, "user.text", r#"{"text":"第一回合"}"#),
+            ev(3, "assistant.done", r#"{"text":"先看看"}"#),
+            ev(4, "tool.call", r#"{"call_id":"c1","tool":"read_file"}"#),
+            ev(5, "tool.call", r#"{"call_id":"c2","tool":"grep_files"}"#),
+            ev(6, "assistant.done", r#"{"finish":"tool_calls","text":""}"#),
+            ev(7, "tool.call", r#"{"call_id":"c3","tool":"run_command"}"#),
+            ev(8, "assistant.done", r#"{"finish":"stop","text":"好了"}"#),
+            ev(9, "turn.end", r#"{"steps":3}"#),
+            ev(10, "user.text", r#"{"text":"第二回合"}"#),
+            ev(
+                11,
+                "assistant.done",
+                r#"{"finish":"stop","text":"直接回答"}"#,
+            ),
+            ev(12, "turn.end", r#"{"steps":1}"#),
+        ]);
+        let calls: Vec<Option<u32>> = items
+            .iter()
+            .filter_map(|it| match it {
+                HistoryItem::User {
+                    text, llm_calls, ..
+                } => Some((text.as_str(), *llm_calls)),
+                _ => None,
+            })
+            .map(|(t, c)| {
+                assert!(t.ends_with("回合"), "不应为无归属响应造 user 条目: {t}");
+                c
+            })
+            .collect();
+        assert_eq!(calls, vec![Some(3), Some(1)]);
+        // 空正文行（seq 6）不渲染但计数：4 行带正文 → 4 个 assistant 条目
+        assert_eq!(
+            items
+                .iter()
+                .filter(|it| matches!(it, HistoryItem::Assistant { .. }))
+                .count(),
+            4
         );
     }
 }

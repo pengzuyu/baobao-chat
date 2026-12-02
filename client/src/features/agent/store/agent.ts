@@ -41,6 +41,12 @@ export type StreamItem =
       turnDoneAt?: number;
       /** 本轮附件（2026-11-26：路径引用——气泡附件段渲染；历史回放从 WAL 同构） */
       attachments?: AttachmentPayload[];
+      /** 本回合 LLM 调用数（2026-12-02 回合统计修正：此前按 stages 的文本/工具交替
+       *  反推，模型无正文直调工具时每个工具行被各算一次，显示值≈工具数）。权威口径=
+       *  本回合完成的模型响应次数：直播每次 stream.done 累加，回放取 WAL 行内
+       *  assistant.done 条数（与 stream.done 在运行时同处先后发出）；新 user 条目
+       *  天然归零。回合尚未产生响应/外部驱动回合补行前的调用不挂账 */
+      llmCalls?: number;
       /** 本轮提问气泡的本机 clientMsgId（2026-12-01 修重复恢复）：IM 落卡回写 KV
        *  轮次记录，恢复重建用同一 id 保证幂等去重命中；WAL 回放轮不带 */
       localQId?: string;
@@ -541,7 +547,7 @@ function voidPendingGates(list: StreamItem[]): StreamItem[] {
 function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamItem {
   switch (it.kind) {
     case 'user':
-      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments };
+      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls };
     case 'assistant':
       return { kind: 'agentText', key: `h-a${i}`, text: it.text, streaming: false };
     case 'reasoning':
@@ -579,8 +585,18 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
   }
 }
 
+/** 会话行打点：刷 updatedAt 并把行提到列表头（2026-12-02 用户报障「agent 有新
+ *  消息的会话不上浮，列表不是动态排序」）。sessions 数组不变式=最近活动在前：
+ *  与桥层 listSessions 的 updated_at 倒序、createSession/pullSessions 的置顶
+ *  同口径——此前只刷时间不换位，顺序冻结在拉取时刻。调用点（发消息/回合状态
+ *  迁移/改名/切档/结束）与壳侧 updated_at 刷新时机一一对应，提位口径随之对齐。 */
 function touchSession(sessions: AgentSessionMeta[], sessionId: string, patch: Partial<AgentSessionMeta>): AgentSessionMeta[] {
-  return sessions.map((s) => (s.id === sessionId ? { ...s, ...patch, updatedAt: Date.now() } : s));
+  const idx = sessions.findIndex((s) => s.id === sessionId);
+  if (idx < 0) return sessions;
+  const touched = { ...sessions[idx], ...patch, updatedAt: Date.now() };
+  return idx === 0
+    ? [touched, ...sessions.slice(1)]
+    : [touched, ...sessions.slice(0, idx), ...sessions.slice(idx + 1)];
 }
 
 /** 追加/合并流式增量：尾部同 channel 且未闭合 → 拼接；切换 channel 时闭合上一段（如 reasoning→正文） */
@@ -606,6 +622,21 @@ function closeStreaming(items: StreamItem[]): StreamItem[] {
     const next = [...items];
     next[next.length - 1] = { ...last, streaming: false };
     return next;
+  }
+  return items;
+}
+
+/** 本回合 LLM 调用计数 +1（stream.done=一次模型响应完成）：记在最后一个 user 条目
+ *  上（回合级属性，与 turnDoneAt 同款挂法）。流里没有 user 条目（外部驱动回合、
+ *  补行尚未到达）返回原数组不挂账 */
+function bumpLlmCalls(items: StreamItem[]): StreamItem[] {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it.kind === 'user') {
+      const next = [...items];
+      next[i] = { ...it, llmCalls: (it.llmCalls ?? 0) + 1 };
+      return next;
+    }
   }
   return items;
 }
@@ -727,6 +758,9 @@ async function backfillTurnUserLine(sid: string): Promise<void> {
       ts: it.ts ?? 0,
       turnDoneAt: it.turnDoneAt,
       attachments: it.attachments,
+      // 补行前的调用次数从 WAL 快照带出（此前 stream.done 因流里没有 user 条目未挂账），
+      // 补行后的继续由 stream.done 累加
+      llmCalls: it.llmCalls,
     }));
     return { streams: { ...s.streams, [sid]: [...list.slice(0, at), ...lines, ...list.slice(at)] } };
   });
@@ -1213,7 +1247,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) => {
       switch (event.type) {
         case 'streamDone': {
-          const list = closeStreaming(s.streams[event.sessionId] ?? []);
+          const list = bumpLlmCalls(closeStreaming(s.streams[event.sessionId] ?? []));
           const prev = s.usageBySession[event.sessionId];
           // D36：cached/model 随 usage 一并替换（同一轮多步=最后一次调用为准）
           const same = prev && prev.in === event.usage.in && prev.out === event.usage.out

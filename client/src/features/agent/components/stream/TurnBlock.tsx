@@ -290,12 +290,13 @@ export const TurnBlock = memo(
     );
 
     // 统计文案单一来源：stagesFromStream + agentStatsText（与 IM 卡同算法；
-    // 收口后带冻结用时，运行中不带）
+    // 收口后带冻结用时，运行中不带）。LLM 调用数取回合 user 条目的权威计数
+    // （直播 stream.done 累加/回放 assistant.done 行数），不从 stages 反推
     const statsText = useMemo(() => {
       const { stages } = stagesFromStream(items);
       const durMs = !active && user.turnDoneAt ? user.turnDoneAt - user.ts : null;
-      return agentStatsText(stages, durMs, recordCount);
-    }, [items, active, user.turnDoneAt, user.ts, recordCount]);
+      return agentStatsText(stages, durMs, { records: recordCount, llmCalls: user.llmCalls });
+    }, [items, active, user.turnDoneAt, user.ts, recordCount, user.llmCalls]);
 
     const [expanded, setExpanded] = useState(false);
     /** 本回合「发送到聊天」已发态（2026-11-20）：成功后翻文案禁用（memo 内组件态，

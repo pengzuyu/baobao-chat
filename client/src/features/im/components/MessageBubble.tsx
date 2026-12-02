@@ -23,7 +23,7 @@ import { LoadingOutlined } from '@ant-design/icons';
 import { useAgentStore } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
 import { getAgentBridge } from '../../agent/bridge';
-import { currentRoundItems, roundInterrupted, roundQuestionOf, roundReplyRef, stagesFromStream, turnOpen } from '../agent/embedded';
+import { currentRoundItems, roundInterrupted, roundLlmCalls, roundQuestionOf, roundReplyRef, stagesFromStream, turnOpen } from '../agent/embedded';
 import { sendBotText } from '../api/im';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
@@ -1553,7 +1553,8 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
   const liveProj = useMemo<AgentCardBody | null>(() => {
     if (!live || body.status !== 'running' || !stream) return null;
     const { stages, sources, rounds } = stagesFromStream(currentRoundItems(stream));
-    return { ...body, stages, sources, rounds, question: roundQuestionOf(stream) ?? body.question };
+    // LLM 调用数取流上当前回合的权威计数（随 stream.done 递增）；尚无值时沿卡体旧值
+    return { ...body, stages, sources, rounds, question: roundQuestionOf(stream) ?? body.question, llm_calls: roundLlmCalls(stream) ?? body.llm_calls };
   }, [live, body, stream]);
   const display: AgentCardBody =
     liveProj ??
@@ -1742,7 +1743,7 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
           >
             <Lightbulb size={12} />
             <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left' }}>
-              思考过程 · {agentStatsText(display.stages, durMs)}
+              思考过程 · {agentStatsText(display.stages, durMs, { llmCalls: display.llm_calls })}
             </span>
           </Flex>
         ) : null}
