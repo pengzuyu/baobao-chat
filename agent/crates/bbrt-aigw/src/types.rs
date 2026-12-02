@@ -138,6 +138,10 @@ pub struct ChatRequest {
 /// SSE 流式产出的事件（session 侧映射 stream.delta / stream.done）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
+    /// 心跳/注释行（SSE `:` 开头；2026-12-02 网关心跳——服务端等上游首帧与流空闲
+    /// 期间每 15s 一条）。无内容：会话循环借它在等待期获得检查点（可被用户中断），
+    /// 不关心者忽略。
+    KeepAlive,
     /// 文本增量（stream.delta channel=text）。
     TextDelta { text: String },
     /// 思考增量（stream.delta channel=reasoning；SSE reasoning_content，2026-11-11）

@@ -684,6 +684,8 @@ pub(crate) fn drain(
             Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
             // 子代理思考增量不并入产物正文（2026-11-11）
             Ok(StreamEvent::ReasoningDelta { .. }) => {}
+            // 网关心跳：无内容
+            Ok(StreamEvent::KeepAlive) => {}
             Ok(StreamEvent::ToolCallBegin { id, name, .. }) => calls.push(ToolCallMsg {
                 id,
                 name,

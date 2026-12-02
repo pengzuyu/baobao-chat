@@ -2,25 +2,28 @@
 //! 手写 HTTP 响应（SSE 流 / 错误 JSON / chunked 编码），走真实 TcpStream 全链路。
 //!
 //! 覆盖场景：
-//! 1. happy path：请求断言（method/path/Bearer/body.model/stream）+ SSE 文本流 + 心跳行忽略；
+//! 1. happy path：请求断言（method/path/Bearer/body.model/stream）+ SSE 文本流 + 心跳行；
 //! 2. chunked 传输的完整工具调用流 + merge_stream_events 收尾；
 //! 3. 429 → 退避重试成功（先 429 再 200；1ms 退避）；
-//! 4. 5xx 重试耗尽（1+3 次连接）→ HttpStatus 取网关错误体 code（8051）；
+//! 4. 5xx 重试耗尽（1+5 次连接，次数硬上限）→ HttpStatus 取网关错误体 code（8051）；
 //! 5. 400 不可重试（单次连接）→ HttpStatus 取 9001；
 //! 6. 端口不可达 → Unavailable（连接失败重试耗尽）；
-//! 7. 已产出事件后服务端断连 → StreamInterrupted；
-//! 8. set_base_url 切换目标网关。
+//! 7. 已产出事件后服务端断连 → StreamInterrupted（提前关闭）；
+//! 8. set_base_url 切换目标网关；
+//! 9. 回合韧性（2026-12-02）：心跳行产出 KeepAlive；等响应头超时 → HeadTimeout 且不
+//!    立即重发；流空闲超时 → StreamInterrupted(IdleTimeout)；鉴权被拒续签一次再试
+//!    （未注入钩子=快速失败）；chat_once 单次尝试不重试；响应头到达前断连可重试。
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use bbrt_aigw::{
     merge_stream_events, AigwClient, AigwError, ChatClient, ChatMessage, ChatRequest, FinishReason,
-    MergedTurn, StreamEvent, ToolCallMsg, ToolSpec, Usage,
+    MergedTurn, StreamBreak, StreamEvent, ToolCallMsg, ToolSpec, Usage,
 };
 
 /// 每条连接的处理函数（conn_idx 从 0 起，重试会产生新连接）。
@@ -230,6 +233,8 @@ fn mock_happy_path_sse_with_request_assertions() {
     assert_eq!(
         events,
         vec![
+            // 开流心跳行对外产出 KeepAlive（2026-12-02）
+            StreamEvent::KeepAlive,
             StreamEvent::TextDelta {
                 text: "开始".to_string()
             },
@@ -346,7 +351,7 @@ fn mock_429_then_200_retries_with_backoff() {
     assert_eq!(gw.request(0), gw.request(1));
 }
 
-/// 场景 4：5xx 重试耗尽（1+3=4 条连接）→ HttpStatus{code=网关错误体 8051}。
+/// 场景 4：5xx 重试耗尽（1+5=6 条连接，次数硬上限）→ HttpStatus{code=网关错误体 8051}。
 #[test]
 fn mock_500_exhausts_retries_then_gateway_code() {
     let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
@@ -363,13 +368,18 @@ fn mock_500_exhausts_retries_then_gateway_code() {
     let err = expect_chat_err(client.chat(&sample_request()), "5xx 耗尽");
     match err {
         // detail=网关错误体原文透传（2026-11-30 起随 8011 文案可见）
-        AigwError::HttpStatus { code, detail } => {
+        AigwError::HttpStatus { code, detail, http } => {
             assert_eq!(code, 8051, "应取网关错误体 code");
+            assert_eq!(http, Some(503), "保留真实 HTTP 状态");
             assert_eq!(detail, "（供应商不可用）");
         }
         other => panic!("期望 HttpStatus，得到 {other:?}"),
     }
-    assert_eq!(gw.connection_count(), 4, "首发 1 次 + 重试 3 次");
+    assert_eq!(
+        gw.connection_count(),
+        6,
+        "首发 1 次 + 重试 5 次（次数硬上限）"
+    );
 }
 
 /// 场景 5：400 不可重试（单次连接）→ HttpStatus{code=9001}。
@@ -388,7 +398,7 @@ fn mock_400_not_retried_single_attempt() {
     let client = fast_client(&gw.base_url);
     let err = expect_chat_err(client.chat(&sample_request()), "400 不可重试");
     match err {
-        AigwError::HttpStatus { code, detail } => {
+        AigwError::HttpStatus { code, detail, .. } => {
             assert_eq!(code, 9001);
             assert_eq!(detail, "（参数非法）");
         }
@@ -407,7 +417,8 @@ fn mock_connect_refused_maps_unavailable() {
 
     let client = fast_client(&format!("http://127.0.0.1:{port}"));
     let err = expect_chat_err(client.chat(&sample_request()), "不可达");
-    assert!(matches!(err, AigwError::Unavailable), "得到 {err:?}");
+    assert!(matches!(err, AigwError::Unavailable(_)), "得到 {err:?}");
+    // 连接失败是瞬时失败：内部重试到次数硬上限才放弃（无法计数连接，只验结果形态）
 }
 
 /// 场景 7：已产出事件后服务端断连（无 [DONE]、无 finish_reason）→ StreamInterrupted。
@@ -434,8 +445,12 @@ fn mock_mid_stream_close_returns_stream_interrupted() {
         }],
         "断连前的事件应已产出"
     );
+    // 终止块未发即断连：chunk 帧读到一半遇 EOF → 提前关闭（旧实现只有笼统的「断流」）
     assert!(
-        matches!(error, Some(AigwError::StreamInterrupted)),
+        matches!(
+            error,
+            Some(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))
+        ),
         "得到 {error:?}"
     );
 }
@@ -456,10 +471,13 @@ fn mock_mid_stream_error_frame_surfaces_code_and_message() {
     let client = fast_client(&gw.base_url);
     let (events, error) = collect_events(expect_stream(client.chat(&sample_request()), "错误帧"));
     assert!(events.is_empty(), "错误帧不应产出正文事件");
-    match error {
-        Some(AigwError::HttpStatus { code, detail }) => {
-            assert_eq!(code, 8051);
-            assert_eq!(detail, "（供应商不可用（流中失败））");
+    match error.as_ref() {
+        Some(AigwError::HttpStatus { code, detail, http }) => {
+            assert_eq!(*code, 8051);
+            assert_eq!(*detail, "（供应商不可用（流中失败））");
+            // 流中错误帧发生在 200 响应内：无 HTTP 状态；8051 属瞬时，可重试
+            assert_eq!(*http, None);
+            assert!(error.as_ref().is_some_and(AigwError::is_transient));
         }
         other => panic!("期望 HttpStatus，得到 {other:?}"),
     }
@@ -501,4 +519,187 @@ fn mock_set_base_url_switches_target() {
     assert!(gw_b
         .request(0)
         .contains(&format!("Host: 127.0.0.1:{}\r\n", gw_b.port)));
+}
+
+/// 场景 9a：心跳行（`:` 注释）产出 KeepAlive——会话循环借它在等上游首字期间
+/// 获得可被用户中断的检查点；其余事件不受影响。
+#[test]
+fn mock_keepalive_lines_surface_as_events() {
+    let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
+        write_all(
+            &mut stream,
+            &sse_response(
+                ": ping\n\n: ping\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"来了\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        );
+    }));
+    let client = fast_client(&gw.base_url);
+    let (events, error) = collect_events(expect_stream(client.chat(&sample_request()), "心跳"));
+    assert!(error.is_none());
+    assert_eq!(
+        events,
+        vec![
+            StreamEvent::KeepAlive,
+            StreamEvent::KeepAlive,
+            StreamEvent::TextDelta {
+                text: "来了".to_string()
+            },
+            StreamEvent::Done {
+                finish: FinishReason::Stop,
+                usage: Usage::default(),
+                model: None,
+            },
+        ]
+    );
+}
+
+/// 场景 9b：等响应头超时 → HeadTimeout，且**不立即重发**（单次等待已耗尽预算；
+/// 旧实现把它并进「网关不可达」并归为不可重试——文案误导且无法区分慢与断）。
+#[test]
+fn mock_head_timeout_reported_and_not_retried() {
+    let gw = MockGateway::start(Arc::new(|_idx, stream| {
+        // 收下请求后挂住不回（模拟网关在等上游首字）
+        thread::sleep(Duration::from_millis(1500));
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }));
+    let client = fast_client(&gw.base_url).with_head_timeout(Duration::from_millis(300));
+    let err = expect_chat_err(client.chat(&sample_request()), "等响应头超时");
+    assert!(matches!(err, AigwError::HeadTimeout { .. }), "得到 {err:?}");
+    assert_eq!(gw.connection_count(), 1, "等响应头超时不占重试预算立即重发");
+}
+
+/// 场景 9c：响应头已到、流中途空闲超时 → StreamInterrupted(IdleTimeout)
+/// （服务端心跳缺席=对端已死；瞬时失败，归会话层重试）。
+#[test]
+fn mock_idle_timeout_mid_stream_classified() {
+    let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let frame = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"先到\"},\"finish_reason\":null}]}\n\n";
+        write_all(&mut stream, head.as_bytes());
+        write_all(
+            &mut stream,
+            format!("{:x}\r\n{}\r\n", frame.len(), frame).as_bytes(),
+        );
+        // 挂住不发终止块：客户端按流体空闲超时判定
+        thread::sleep(Duration::from_millis(1500));
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }));
+    let client = fast_client(&gw.base_url).with_io_timeout(Duration::from_millis(300));
+    let (events, error) = collect_events(expect_stream(client.chat(&sample_request()), "空闲超时"));
+    assert_eq!(
+        events,
+        vec![StreamEvent::TextDelta {
+            text: "先到".to_string()
+        }]
+    );
+    assert!(
+        matches!(
+            error,
+            Some(AigwError::StreamInterrupted(StreamBreak::IdleTimeout))
+        ),
+        "得到 {error:?}"
+    );
+}
+
+/// 场景 9d：鉴权被拒（401 + 网关错误体 1003 过期）→ 触发续签钩子一次，新票到手后
+/// 重试一次成功；未注入钩子=快速失败不重试（401 重发无意义）。
+#[test]
+fn mock_auth_rejected_renews_once_then_succeeds() {
+    let gw = MockGateway::start(Arc::new(|idx, mut stream| {
+        if idx == 0 {
+            write_all(
+                &mut stream,
+                &error_response(
+                    401,
+                    "Unauthorized",
+                    r#"{"error":{"code":1003,"message":"令牌已过期"}}"#,
+                ),
+            );
+        } else {
+            write_all(&mut stream, &sse_response("data: [DONE]\n\n"));
+        }
+    }));
+    let fresh = Arc::new(AtomicBool::new(false));
+    let token_flag = Arc::clone(&fresh);
+    let renew_flag = Arc::clone(&fresh);
+    let client = AigwClient::new(&gw.base_url, move || {
+        if token_flag.load(Ordering::SeqCst) {
+            "fresh-token".to_string()
+        } else {
+            "stale-token".to_string()
+        }
+    })
+    .with_backoff_base(Duration::from_millis(1))
+    .with_renew_hook(move || renew_flag.store(true, Ordering::SeqCst));
+    let (events, error) = collect_events(expect_stream(client.chat(&sample_request()), "续签后"));
+    assert!(error.is_none());
+    assert_eq!(events.len(), 1, "续签重试后拿到正常流");
+    assert_eq!(gw.connection_count(), 2, "被拒 1 次 + 续签后重试 1 次");
+    assert!(gw.request(0).contains("Authorization: Bearer stale-token"));
+    assert!(gw.request(1).contains("Authorization: Bearer fresh-token"));
+}
+
+/// 场景 9e：鉴权被拒且未注入续签钩子 → 立即以 HttpStatus 失败（不重试）。
+#[test]
+fn mock_auth_rejected_without_hook_fails_fast() {
+    let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
+        write_all(
+            &mut stream,
+            &error_response(
+                401,
+                "Unauthorized",
+                r#"{"error":{"code":1004,"message":"令牌无效"}}"#,
+            ),
+        );
+    }));
+    let client = fast_client(&gw.base_url);
+    let err = expect_chat_err(client.chat(&sample_request()), "鉴权被拒");
+    assert!(err.is_auth_rejected(), "得到 {err:?}");
+    assert_eq!(gw.connection_count(), 1, "鉴权失败不重试");
+}
+
+/// 场景 9f：chat_once 单次尝试——5xx 也不在客户端层重试（重试策略归会话主循环：
+/// 可见、可中断、计数准确）。
+#[test]
+fn mock_chat_once_does_not_retry() {
+    let gw = MockGateway::start(Arc::new(|_idx, mut stream| {
+        write_all(
+            &mut stream,
+            &error_response(
+                503,
+                "Service Unavailable",
+                r#"{"error":{"code":8051,"message":"供应商不可用"}}"#,
+            ),
+        );
+    }));
+    let client = fast_client(&gw.base_url);
+    let err = expect_chat_err(client.chat_once(&sample_request()), "单次尝试");
+    assert!(
+        matches!(err, AigwError::HttpStatus { code: 8051, .. }),
+        "得到 {err:?}"
+    );
+    assert_eq!(gw.connection_count(), 1);
+}
+
+/// 场景 9g：响应头到达前网关断连（如滚动发布瞬间）→ Unavailable，属瞬时失败，
+/// 辅助入口内部重试；第二次连接成功即恢复。
+#[test]
+fn mock_head_phase_close_is_transient_and_retried() {
+    let gw = MockGateway::start(Arc::new(|idx, mut stream| {
+        if idx == 0 {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        } else {
+            write_all(&mut stream, &sse_response("data: [DONE]\n\n"));
+        }
+    }));
+    let client = fast_client(&gw.base_url);
+    let (events, error) =
+        collect_events(expect_stream(client.chat(&sample_request()), "断连重试后"));
+    assert!(error.is_none());
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        gw.connection_count(),
+        2,
+        "响应头前断连 1 次 + 重试成功 1 次"
+    );
 }

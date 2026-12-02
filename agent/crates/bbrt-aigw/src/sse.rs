@@ -9,8 +9,12 @@
 //! - `[DONE]` 哨兵终止；SSE 规范语义：`:` 开头注释/心跳行忽略、一个事件内多个
 //!   `data:` 行以 `\n` 拼接（支持网关回传 pretty-printed JSON chunk）、其它字段
 //!   （event/id/retry）忽略（前向兼容）。
+//! - `:` 开头注释/心跳行产出 [`StreamEvent::KeepAlive`]（2026-12-02 网关心跳：服务端
+//!   等上游首帧/流空闲期间每 15s 一条——会话循环借它获得「等待期间可被用户中断」的
+//!   检查点；不关心者忽略即可）；
 //! - 事件产出后任何读失败/响应体结束但无 [DONE] 与 finish_reason →
-//!   [`AigwError::StreamInterrupted`]（session 按 8011 处理，本 crate 不重放）。
+//!   [`AigwError::StreamInterrupted`]（载荷区分空闲超时/连接重置/提前关闭/缺结束
+//!   标记；本 crate 不重放，重试归调用方策略）。
 //!
 //! v0.1 只取 `choices[0]`（D11 stream.delta 单通道）。
 
@@ -19,7 +23,7 @@ use std::io::Read;
 
 use serde::Deserialize;
 
-use crate::error::AigwError;
+use crate::error::{AigwError, StreamBreak};
 use crate::http::BodyReader;
 use crate::types::{FinishReason, StreamEvent, Usage};
 
@@ -198,6 +202,8 @@ impl<R: Read> SseEventIterator<R> {
                     Some(m) if !m.is_empty() => format!("（{m}）"),
                     _ => String::new(),
                 },
+                // 流中错误帧发生在 200 响应内：无 HTTP 状态可依，可重试性按 code 判
+                http: None,
             });
         }
         // D36：上游实际模型名（每个 chunk 都带；空串忽略）
@@ -289,7 +295,9 @@ impl<R: Read> SseEventIterator<R> {
             }))
         } else {
             // 响应体结束但流未正常终止（无 [DONE]、无 finish_reason）→ 断流
-            Some(Err(AigwError::StreamInterrupted))
+            Some(Err(AigwError::StreamInterrupted(
+                StreamBreak::EndedWithoutDone,
+            )))
         }
     }
 }
@@ -331,8 +339,9 @@ impl<R: Read> Iterator for SseEventIterator<R> {
                         continue;
                     }
                     if line.starts_with(':') {
-                        // 注释行 / 心跳行
-                        continue;
+                        // 注释行 / 心跳行：对外产出 KeepAlive（调用方据此在等待期
+                        // 获得检查点；无需关心者忽略）
+                        return Some(Ok(StreamEvent::KeepAlive));
                     }
                     if let Some(rest) = line.strip_prefix("data:") {
                         // SSE 规范：冒号后仅剥一个空格
@@ -401,7 +410,8 @@ mod tests {
             .collect()
     }
 
-    /// OpenAI 形态文本流：delta.content 增量、注释/心跳行忽略、[DONE] 终止、usage 汇总。
+    /// OpenAI 形态文本流：心跳行产出 KeepAlive、delta.content 增量、其余 SSE 字段
+    /// （event/id）忽略、[DONE] 终止、usage 汇总。
     #[test]
     fn parses_text_stream_with_done_and_usage() {
         let body = concat!(
@@ -423,6 +433,7 @@ mod tests {
             assert_eq!(
                 events,
                 vec![
+                    StreamEvent::KeepAlive,
                     StreamEvent::TextDelta {
                         text: "你".to_string()
                     },
@@ -599,13 +610,21 @@ mod tests {
                 text: "部分".to_string()
             })
         );
-        assert!(matches!(&events[1], Err(AigwError::StreamInterrupted)));
+        assert!(matches!(
+            &events[1],
+            Err(AigwError::StreamInterrupted(StreamBreak::EndedWithoutDone))
+        ));
         // 迭代器在错误后终止：半行残留（无 data: 前缀）不产出事件，EOF 收尾即断流错误
         let reader = BodyReader::new(ChunksReader::new(b"garbage no newline", 4));
         let mut reader = reader;
         reader.set_mode(crate::http::BodyMode::Eof);
         let mut it = SseEventIterator::new(reader);
-        assert!(matches!(it.next(), Some(Err(AigwError::StreamInterrupted))));
+        assert!(matches!(
+            it.next(),
+            Some(Err(AigwError::StreamInterrupted(
+                StreamBreak::EndedWithoutDone
+            )))
+        ));
         assert!(it.next().is_none());
     }
 

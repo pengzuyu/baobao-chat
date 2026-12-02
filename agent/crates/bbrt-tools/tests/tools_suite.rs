@@ -2101,6 +2101,7 @@ impl bbrt_aigw::ChatClient for FakeVisionModel {
             return Err(bbrt_aigw::AigwError::HttpStatus {
                 code: 400,
                 detail: "image input not supported".into(),
+                http: Some(400),
             });
         }
         Ok(Box::new(

@@ -257,9 +257,16 @@ fn log_first_delta(session_id: &str, step: usize, req_sent_at: std::time::Instan
     );
 }
 
+/// 辅助单轮调用的重试预算（压缩摘要/记忆提炼）：缺省退避节奏下 3 次尝试、等待
+/// 1s/2s 合计约 3s，与旧客户端策略等时长。**不能用主循环的 60s 预算**——这些调用
+/// 同步跑在回合线程或宿主主循环线程上（session.end 的收尾蒸馏），网关不可达时
+/// 会把会话收口拖住半分钟并阻塞全部消息处理。
+pub(crate) const AUX_RETRY_BUDGET: Duration = Duration::from_secs(5);
+
 /// 默认档单轮调用共用壳（system+user → 流式汇总全文）；
 /// compaction 摘要与 W3 记忆提炼共用（2026-11-26 单档化：内部辅助
-/// 调用固定走公司默认档 DEFAULT_MODEL_ALIAS——原固定快档 bbc-fast）
+/// 调用固定走公司默认档 DEFAULT_MODEL_ALIAS——原固定快档 bbc-fast）。
+/// 瞬时失败（不可达/5xx/断流）按 [`AUX_RETRY_BUDGET`] 小预算重试；鉴权/协议错不重试
 pub(crate) fn chat_text(
     client: &dyn ChatClient,
     system: &str,
@@ -284,20 +291,45 @@ pub(crate) fn chat_text(
         tools: vec![],
         thinking: None,
     };
+    let policy = bbrt_aigw::RetryPolicy::default().with_budget(AUX_RETRY_BUDGET);
+    let started = std::time::Instant::now();
+    let mut retries_used = 0u32;
+    loop {
+        match chat_text_once(client, &req) {
+            Ok(out) if !out.trim().is_empty() => return Ok(out),
+            Ok(_) => return Err("空回复".into()),
+            Err(e) => {
+                // 等响应头超时：单次等待已耗尽预算，不再重试；鉴权/协议错同
+                let transient =
+                    e.is_transient() && !matches!(e, bbrt_aigw::AigwError::HeadTimeout { .. });
+                let Some(delay) = policy.next_delay(started, retries_used) else {
+                    return Err(e.to_string());
+                };
+                if !transient {
+                    return Err(e.to_string());
+                }
+                retries_used += 1;
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+
+/// chat_text 的单次尝试（无重试；空回复由调用方判定）
+fn chat_text_once(
+    client: &dyn ChatClient,
+    req: &ChatRequest,
+) -> Result<String, bbrt_aigw::AigwError> {
     let mut out = String::new();
-    let iter = client.chat(&req).map_err(|e| e.to_string())?;
+    let iter = client.chat_once(req)?;
     for ev in iter {
         match ev {
             Ok(StreamEvent::TextDelta { text }) => out.push_str(&text),
             Ok(_) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e),
         }
     }
-    if out.trim().is_empty() {
-        Err("空回复".into())
-    } else {
-        Ok(out)
-    }
+    Ok(out)
 }
 
 /// 会话运行器（单会话；由 SessionManager 构造）
@@ -886,6 +918,9 @@ impl SessionRunner {
                             model_name = m;
                         }
                     }
+                    // 网关心跳（2026-12-02）：无内容；循环末尾的中断旗检查随之在
+                    // 等上游首字的间隙也拿到检查点
+                    Ok(StreamEvent::KeepAlive) => {}
                     Err(e) => {
                         stream_failed = Some(e.to_string());
                         break;

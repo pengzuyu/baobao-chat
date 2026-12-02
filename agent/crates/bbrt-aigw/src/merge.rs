@@ -40,6 +40,8 @@ pub fn merge_stream_events(events: Vec<StreamEvent>) -> MergedTurn {
             StreamEvent::TextDelta { text: delta } => text.push_str(&delta),
             // 思考增量不并入正文（merge 只收最终产物；思考增量在流式层即时外发）
             StreamEvent::ReasoningDelta { .. } => {}
+            // 心跳无内容
+            StreamEvent::KeepAlive => {}
             StreamEvent::ToolCallBegin { index, id, name } => {
                 ensure_slot(&mut slots, index);
                 slots[index] = (id, name, String::new());

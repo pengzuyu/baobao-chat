@@ -7,15 +7,29 @@
 //! - 三种 body 读法：`Content-Length` 定长 / `Transfer-Encoding: chunked`（手写解码，
 //!   支持跨读块边界、chunk 扩展、trailer 节）/ 读到连接关闭（EOF）。
 //!
-//! 错误映射：IO 失败（含 60s 读超时）与"声明长度未读完即断开"→ [`AigwError::StreamInterrupted`]；
-//! 帧格式违规（非法 chunk 大小等）→ [`AigwError::Protocol`]。`client.rs` 在"响应头阶段"
-//! 会把 StreamInterrupted 归并为 Unavailable（网关不可达语义）。
+//! 错误映射：IO 失败（含读超时）与"声明长度未读完即断开"→ [`AigwError::StreamInterrupted`]
+//! （载荷区分空闲超时/连接重置/提前关闭）；帧格式违规（非法 chunk 大小等）→
+//! [`AigwError::Protocol`]。`client.rs` 在"响应头阶段"把空闲超时映射为
+//! [`AigwError::HeadTimeout`]、其余断连归并为 [`AigwError::Unavailable`]。
 
 use std::io::{self, Read};
+use std::net::TcpStream;
 
-use crate::error::AigwError;
+use crate::error::{AigwError, StreamBreak};
 
-/// 读写超时（套接字级，硬约束：60s）。
+/// TCP 连接超时（握手）。此前不设、走 OS 缺省（macOS 约 75s）——目标不通时失败进
+/// 重试过慢。
+pub(crate) const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 等响应头上限。旧值与流体共用 60s——服务端无 TTFB 超时、收到上游首帧才写响应头，
+/// 上游首字慢或候选逐个降级累计超过 60s，客户端就把「慢」判成「网关不可达」并终止
+/// 回合（2026-12-02 长回合中途夭折事故的机制）。现对齐并略高于服务端对上游的单次
+/// 请求超时（provider.go 300s）：服务端先超时报错，客户端不会抢先放弃。
+pub(crate) const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(330);
+
+/// 流体空闲超时（响应头之后、两次读之间）。服务端等首帧/流空闲期间每 15s 发一条
+/// SSE 心跳，60s 无数据=连续 4 次心跳缺席，判定对端已死——它是存活检测，不再是
+/// 首字计时器。
 pub(crate) const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 解析后的 base_url。
@@ -154,6 +168,14 @@ pub(crate) struct BodyReader<R: Read> {
     chunk_state: ChunkState,
 }
 
+impl BodyReader<TcpStream> {
+    /// 切换底层套接字读超时：响应头阶段用长超时（HEAD_TIMEOUT），头部读完切回
+    /// 流体空闲超时（IO_TIMEOUT）。
+    pub fn set_read_timeout(&mut self, d: std::time::Duration) {
+        let _ = self.inner.set_read_timeout(Some(d));
+    }
+}
+
 impl<R: Read> BodyReader<R> {
     /// 初始为 Eof 模式（读响应头阶段模式无意义，头部读完务必 `set_mode`）。
     pub fn new(inner: R) -> Self {
@@ -189,9 +211,17 @@ impl<R: Read> BodyReader<R> {
                     self.buf.extend_from_slice(&tmp[..n]);
                     return Ok(true);
                 }
-                // EINTR 重试；其余 IO 错误（含读超时 WouldBlock/TimedOut）→ 断流
+                // EINTR 重试；其余 IO 错误按形态归入断流（读超时 WouldBlock/TimedOut=
+                // 空闲超时；其余=连接被重置/中止）
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(AigwError::StreamInterrupted),
+                Err(e) => {
+                    return Err(AigwError::StreamInterrupted(match e.kind() {
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                            StreamBreak::IdleTimeout
+                        }
+                        _ => StreamBreak::ConnectionReset,
+                    }))
+                }
             }
         }
     }
@@ -217,7 +247,9 @@ impl<R: Read> BodyReader<R> {
                 if remaining == 0 {
                     return Ok(None);
                 }
-                let b = self.next_raw_byte()?.ok_or(AigwError::StreamInterrupted)?;
+                let b = self
+                    .next_raw_byte()?
+                    .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
                 if let BodyMode::Length { remaining } = &mut self.mode {
                     *remaining -= 1;
                 }
@@ -229,22 +261,28 @@ impl<R: Read> BodyReader<R> {
                     ChunkState::InData(n) => {
                         if n == 0 {
                             // 上一块数据已读完：吃掉块尾 CRLF（宽容处理，读到行尾即可）
-                            self.read_raw_line()?.ok_or(AigwError::StreamInterrupted)?;
+                            self.read_raw_line()?
+                                .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
                             self.chunk_state = ChunkState::AtHeader;
                         } else {
-                            let b = self.next_raw_byte()?.ok_or(AigwError::StreamInterrupted)?;
+                            let b = self
+                                .next_raw_byte()?
+                                .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
                             self.chunk_state = ChunkState::InData(n - 1);
                             return Ok(Some(b));
                         }
                     }
                     ChunkState::AtHeader => {
-                        let line = self.read_raw_line()?.ok_or(AigwError::StreamInterrupted)?;
+                        let line = self
+                            .read_raw_line()?
+                            .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
                         let size = parse_chunk_size(&line)?;
                         if size == 0 {
                             // 终止块：trailer 节以空行结束
                             loop {
-                                let trailer =
-                                    self.read_raw_line()?.ok_or(AigwError::StreamInterrupted)?;
+                                let trailer = self.read_raw_line()?.ok_or(
+                                    AigwError::StreamInterrupted(StreamBreak::ClosedEarly),
+                                )?;
                                 if trailer.trim().is_empty() {
                                     break;
                                 }
@@ -276,7 +314,7 @@ impl<R: Read> BodyReader<R> {
                         return Ok(None);
                     }
                     // 帧中途断开
-                    return Err(AigwError::StreamInterrupted);
+                    return Err(AigwError::StreamInterrupted(StreamBreak::ClosedEarly));
                 }
             }
         }
@@ -330,9 +368,11 @@ fn parse_chunk_size(line: &str) -> Result<usize, AigwError> {
 pub(crate) fn read_response_head<R: Read>(
     reader: &mut BodyReader<R>,
 ) -> Result<ResponseHead, AigwError> {
+    // 状态行之前即 EOF：对端收到请求后未回任何字节就断开（滚动发布/过载摘除）——
+    // 属瞬时断连而非协议违规，由 client.rs 归并「网关不可达」并可重试
     let status_line = reader
         .read_raw_line()?
-        .ok_or_else(|| AigwError::Protocol("响应提前结束：无状态行".to_string()))?;
+        .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
     let mut parts = status_line.trim_end().splitn(3, ' ');
     let version = parts.next().unwrap_or_default();
     if !version.starts_with("HTTP/") {
@@ -348,7 +388,7 @@ pub(crate) fn read_response_head<R: Read>(
     loop {
         let line = reader
             .read_raw_line()?
-            .ok_or_else(|| AigwError::Protocol("响应头提前结束".to_string()))?;
+            .ok_or(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
@@ -505,7 +545,7 @@ mod tests {
         short.set_mode(BodyMode::Length { remaining: 5 });
         assert!(matches!(
             short.read_line(),
-            Err(AigwError::StreamInterrupted)
+            Err(AigwError::StreamInterrupted(StreamBreak::ClosedEarly))
         ));
     }
 
