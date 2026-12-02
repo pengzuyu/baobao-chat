@@ -153,19 +153,41 @@ fn run() -> Result<(), String> {
     // 共用同一 AigwClient 单例）
     let obo_for_model = Arc::clone(&obo);
     let static_token = token.clone();
-    let model = Arc::new(AigwClient::new(&gateway, move || {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // D38 单票制：aigw 票受众=bbc-aigw；static_token 仅开发态兜底（拍板 6：
-        // 正式链路换票失败不回落主 access，缓存空=AigwClient 侧 401 降级）
-        obo_for_model
-            .lock()
-            .ok()
-            .and_then(|c| c.get(AUD_AIGW, now).map(str::to_string))
-            .unwrap_or_else(|| static_token.clone())
-    }));
+    let model = Arc::new(
+        AigwClient::new(&gateway, move || {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            // D38 单票制：aigw 票受众=bbc-aigw；static_token 仅开发态兜底（拍板 6：
+            // 正式链路换票失败不回落主 access，缓存空=AigwClient 侧 401 降级）
+            obo_for_model
+                .lock()
+                .ok()
+                .and_then(|c| c.get(AUD_AIGW, now).map(str::to_string))
+                .unwrap_or_else(|| static_token.clone())
+        })
+        // 鉴权被拒先续签一次、拿到新票再重试（2026-12-02 回合韧性）：向宿主发 obo.renew，
+        // 宿主回 obo.token 更新缓存后上面的 token 闭包取到新值。未登录/续签失败时宿主
+        // 不回票——网关客户端等新票超时后不按旧票重试（必再 401），直接如实报鉴权失败。
+        // 此前票据被服务端提前吊销/换钥时只能等看护线程的到期窗口，期间每个回合都 401
+        .with_renew_hook(|| {
+            static RENEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = RENEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("[bbrt] 模型通道鉴权被拒，向宿主请求续签（第 {n} 次）");
+            // Insufficient=手上的票不够用（被拒），区别于看护线程的 Expiring；宿主对两种
+            // 原因同为整代重签
+            if let Ok(env) = Envelope::wrap(
+                1,
+                format!("r-obo-auth-{n}"),
+                &RuntimeToHost::OboRenew {
+                    reason: bbrt_protocol::RenewReason::Insufficient,
+                },
+            ) {
+                write_env(&env);
+            }
+        }),
+    );
     let tools = Arc::new(bbrt_tools::PipelineExecutor::new(bbrt_tools::ToolsConfig {
         // 策略必须显式 Some：None 会被 gate ①按"策略缺失=最严档 Ask"压回
         // （09 §7.4），会话模式全失效（full-auto 仍全量审批的根因）。桌面单机
@@ -601,9 +623,7 @@ fn dispatch(
                 Err(bbrt_session::manager::ManagerError::NotFound(_)) => {
                     match revive_session(store, mgr, &session_id) {
                         Ok(true) => {}
-                        Ok(false) => {
-                            return resume_err(8001, "会话不存在（库中无行）".to_string())
-                        }
+                        Ok(false) => return resume_err(8001, "会话不存在（库中无行）".to_string()),
                         Err(e) => return resume_err(8001, e),
                     }
                     if !matches!(mgr.can_resume(&session_id), Ok(true)) {

@@ -321,7 +321,8 @@ fn e2e_full_runtime_process() {
 fn e2e_resume_after_gateway_rejection() {
     let tmp = tempfile::tempdir().unwrap();
 
-    // 响应剧本（栈：pop 顺序与请求相反）：第 1 次请求 401，续跑那次 200
+    // 响应剧本（栈：pop 顺序与请求相反）：首发 401 → runtime 向宿主请求续签（本用例的
+    // 测试宿主不回票）→ 不按旧票重试、回合以鉴权失败中断；续跑那次 200
     let body = format!(
         "{}{}",
         sse_line(r#"{"choices":[{"delta":{"content":"续上了"},"finish_reason":"stop"}]}"#),
@@ -417,8 +418,14 @@ fn e2e_resume_after_gateway_rejection() {
         },
     );
 
-    // ④ 中断：错误事件带回合级信息，状态 reason=gateway_rejected
+    // ④ 中断：首发被拒后 runtime 先向宿主发 obo.renew（途经信封被收集），续签无果
+    //    不重试 → 错误事件带回合级信息，状态 reason=gateway_rejected
     let err = until(&pump, "error", &mut seen);
+    assert!(
+        seen.iter().any(|e| e.msg_type == "obo.renew"),
+        "鉴权被拒应先向宿主请求续签：{:?}",
+        seen.iter().map(|e| e.msg_type.as_str()).collect::<Vec<_>>()
+    );
     assert_eq!(err.payload.get("code").and_then(|c| c.as_u64()), Some(8011));
     let turn = err.payload.get("turn").expect("错误事件应带回合级信息");
     assert_eq!(
@@ -476,6 +483,209 @@ fn e2e_resume_after_gateway_rejection() {
     assert_eq!(
         err2.payload.get("code").and_then(|c| c.as_u64()),
         Some(8002)
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 读取一条完整 HTTP 请求并返回头部原文（鉴权头断言用；body 读掉丢弃）
+fn read_http_request_text(s: &mut TcpStream) -> Result<String, String> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(0) => return Err("eof".into()),
+            Ok(_) => buf.push(byte[0]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).to_string();
+    let len: usize = head
+        .lines()
+        .find(|l| {
+            l.split(':')
+                .next()
+                .map(|k| k.trim().eq_ignore_ascii_case("content-length"))
+                .unwrap_or(false)
+        })
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(head)
+}
+
+/// 进程级端到端·鉴权被拒续签一次（2026-12-02 回合韧性）：首发 401 → runtime 向宿主发
+/// obo.renew → 宿主回 obo.token（新票）→ runtime 以新票重试一次成功。覆盖客户端续签
+/// 钩子→宿主往返→票缓存更新→重试全链路；此前票据被提前吊销/换钥只能等看护线程的
+/// 到期窗口，期间每个回合都 401。
+#[test]
+fn e2e_auth_rejected_renews_once_then_succeeds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // 每次请求的 Authorization 头（断言首发旧票、重试新票）
+    let auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    {
+        let auths = Arc::clone(&auths);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Ok(text) = read_http_request_text(&mut s) else {
+                    continue;
+                };
+                let bearer = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let n = {
+                    let mut a = auths.lock().unwrap();
+                    a.push(bearer);
+                    a.len()
+                };
+                let (status, ctype, body) = if n == 1 {
+                    (
+                        401u16,
+                        "application/json",
+                        r#"{"error":{"code":1003,"message":"令牌已过期"}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        200u16,
+                        "text/event-stream",
+                        format!(
+                            "{}{}",
+                            sse_line(
+                                r#"{"choices":[{"delta":{"content":"新票通过"},"finish_reason":"stop"}]}"#
+                            ),
+                            sse_line("[DONE]")
+                        ),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+                let _ = s.flush();
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    let sid = "sess-e2e-renew";
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: sid.into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: sid.into(),
+            text: "说点什么".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+
+    // 扮演宿主：收到 runtime 的续签请求即回新票；随后正文应到达
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        + 3600;
+    let mut delta: Option<Envelope> = None;
+    for _ in 0..16 {
+        let env = pump.next_envelope("等续签请求/正文");
+        match env.msg_type.as_str() {
+            "obo.renew" => send_msg(
+                &mut stdin,
+                "h-renew",
+                &HostToRuntime::OboToken {
+                    tokens: vec![bbrt_protocol::OboTokenEntry {
+                        audience: bbrt_protocol::AUD_AIGW.into(),
+                        token: "fresh-ticket".into(),
+                        exp,
+                        scopes: vec![],
+                    }],
+                },
+            ),
+            "stream.delta" => {
+                delta = Some(env);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let delta = delta.expect("续签后应收到正文");
+    assert_eq!(
+        delta.payload.get("delta").and_then(|d| d.as_str()),
+        Some("新票通过")
+    );
+    let _ = until(&pump, "stream.done", &mut seen);
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("completed"))
+    );
+    // 首发旧票、重试新票，恰好两次请求；全程无错误事件
+    let auths = auths.lock().unwrap();
+    assert_eq!(auths.len(), 2, "首发 + 续签后重试一次：{auths:?}");
+    assert!(auths[0].contains("e2e-token"), "{}", auths[0]);
+    assert!(auths[1].contains("fresh-ticket"), "{}", auths[1]);
+    assert!(
+        !seen.iter().any(|e| e.msg_type == "error"),
+        "续签成功不应出错误事件"
     );
 
     let _ = child.kill();

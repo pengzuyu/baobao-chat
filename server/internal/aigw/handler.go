@@ -6,6 +6,7 @@ package aigw
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -89,6 +90,21 @@ func uidOf(c *Claims) string {
 	return c.Subject
 }
 
+// authFailure 验票失败的错误码与文案（2026-12-02：此前 errx.From(裸 error) 把所有
+// 验票错误映射成兜底 9004「服务内部错误」——客户端卡片只见「code=9004（鉴权失败）」，
+// 既分不清过期还是无效，客户端也无从据码触发续签）。与 httpx.Auth / WS rejectAuth
+// 同口径：过期 1003，其余无效 1004；errx 包装过的保留原码原文
+func authFailure(err error) (errx.Code, string) {
+	var e *errx.E
+	if errors.As(err, &e) {
+		return e.Code, e.Msg
+	}
+	if errors.Is(err, authjwt.ErrExpired) {
+		return errx.CodeAuthTokenExpired, "鉴权失败（令牌已过期）"
+	}
+	return errx.CodeAuthTokenRevoked, "鉴权失败（令牌无效）"
+}
+
 // writeErr OpenAI 风格错误体 + 本篇 8xxx code（§6.2）
 func writeErr(w http.ResponseWriter, status int, code int, msg string, retryAfter int) {
 	w.Header().Set("Content-Type", "application/json")
@@ -105,7 +121,8 @@ func writeErr(w http.ResponseWriter, status int, code int, msg string, retryAfte
 func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 	who, err := g.auth(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, int(errx.From(err).Code), "鉴权失败", 0)
+		code, msg := authFailure(err)
+		writeErr(w, http.StatusUnauthorized, int(code), msg, 0)
 		return
 	}
 	if gerr := g.oboGate(who); gerr != nil {
@@ -230,7 +247,8 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 func (g *Gateway) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	who, err := g.auth(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, int(errx.From(err).Code), "鉴权失败", 0)
+		code, msg := authFailure(err)
+		writeErr(w, http.StatusUnauthorized, int(code), msg, 0)
 		return
 	}
 	if gerr := g.oboGate(who); gerr != nil {
@@ -299,7 +317,8 @@ func (u *UsageOpenAI) Total() int {
 func (g *Gateway) HandleRerank(w http.ResponseWriter, r *http.Request) {
 	who, err := g.auth(r)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, int(errx.From(err).Code), "鉴权失败", 0)
+		code, msg := authFailure(err)
+		writeErr(w, http.StatusUnauthorized, int(code), msg, 0)
 		return
 	}
 	if gerr := g.oboGate(who); gerr != nil {

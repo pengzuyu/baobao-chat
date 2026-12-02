@@ -67,8 +67,10 @@ pub struct AigwClient {
     io_timeout: Duration,
 }
 
-/// 续签后等新票落地的时间上限（token 闭包取到不同值即提前结束轮询）
-const RENEW_WAIT: Duration = Duration::from_secs(5);
+/// 续签后等新票落地的时间上限（token 闭包取到不同值即提前结束轮询）：宿主续签=
+/// 一次服务端换票调用，内网通常亚秒级。超时=宿主无法续签（未登录/服务端拒绝），
+/// 不按旧票重试（必再 401），直接如实报鉴权失败；等太久只会把 401 卡片推迟
+const RENEW_WAIT: Duration = Duration::from_secs(2);
 /// 续签轮询间隔
 const RENEW_POLL: Duration = Duration::from_millis(250);
 
