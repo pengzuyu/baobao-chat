@@ -41,6 +41,7 @@ import { Button } from '../../../shared/ui/Button';
 import { formatListTime } from '../../../shared/utils/time';
 import { displayPath } from '../utils/displayPath';
 import { embeddedSessionIds } from '../../im/agent/embedded';
+import { useAgentStore } from '../store/agent';
 
 /** 项目分组折叠态持久化（2026-11-25 用户报修：重开工作台/重启应用全量重置为展开）。
  *  值=折叠表 {项目路径: 是否收起}（与组件 collapsed state 同构），未记录=默认展开——
@@ -72,8 +73,9 @@ function persistProjectFolds(collapsed: Record<string, boolean>): void {
   }
 }
 
-/** 状态点形态（D08 §3.1：●运行 / ◐等待审批 / ○暂停 / ✕错误 / ▪已结束）→ antd Badge 状态 */
-function statusBadge(status: AgentSessionMeta['status']): 'success' | 'processing' | 'error' | 'warning' | 'default' {
+/** 状态点形态（D08 §3.1：●运行 / ◐等待审批 / ○暂停 / ✕错误 / ▪已结束）→ antd Badge 状态。
+ *  纯协议态映射；「回答完毕未读」不是协议态，由 SessionRowLabel 单独以 --bbc-secondary 渲染 */
+function statusBadge(status: AgentSessionMeta['status']): 'processing' | 'error' | 'warning' | 'default' {
   switch (status) {
     case 'running':
     case 'subagent_fanout':
@@ -88,12 +90,9 @@ function statusBadge(status: AgentSessionMeta['status']): 'success' | 'processin
   }
 }
 
-/** 状态 chip 色（原 agent-status-chip--* 口径） */
+/** 状态 chip 色（原 agent-status-chip--* 口径；只对出文字的态调用） */
 function statusTagColor(status: AgentSessionMeta['status']): string | undefined {
   switch (status) {
-    case 'running':
-    case 'subagent_fanout':
-      return 'success';
     case 'waiting_permission':
     case 'waiting_clarify':
       return 'warning';
@@ -101,6 +100,18 @@ function statusTagColor(status: AgentSessionMeta['status']): string | undefined 
       return 'error';
     default:
       return undefined; // paused/ended 默认灰
+  }
+}
+
+/** 状态 chip 文案；空串=不出 chip。2026-12-02 用户口径：运行/子任务并行不出文字
+ *  （呼吸点已代表正在运行），需要用户介入的态（需要审批/等你回答）才在原位出文字提醒 */
+function statusTagText(status: AgentSessionMeta['status']): string {
+  switch (status) {
+    case 'running':
+    case 'subagent_fanout':
+      return '';
+    default:
+      return SESSION_STATUS_LABELS[status];
   }
 }
 
@@ -187,16 +198,22 @@ function MarqueeTitle({ text }: { text: string }) {
  *  重命名=行内编辑（Enter 提交/Esc 取消/失焦提交，限长 60 对齐 RT rename 截断）；
  *  删除只触发回调，危险确认弹窗在页面层。origin=无 workspace 时的来源文案。
  *  2026-11-27 用户拍板：空闲不显状态（点/chip/悬停提示都不出「空闲」字样，行归纯标题+时间），
- *  其余状态（运行/等待/暂停/错误/已结束）照常显示 */
+ *  其余状态（运行/等待/暂停/错误/已结束）照常显示。
+ *  2026-12-02 用户口径：运行/子任务并行只留呼吸点（主色，随主题色变）、不出「运行中」文字；
+ *  回合在没在看的会话里收口（unread）→ idle 态换成主题内第二强调色点（--bbc-secondary，
+ *  同样随主题色变），悬停提示带「有新回复」；需要审批/等你回答才出文字 chip */
 function SessionRowLabel({
   s,
   embedded,
+  unread,
   origin,
   onRename,
   onDelete,
 }: {
   s: AgentSessionMeta;
   embedded: boolean;
+  /** 回合已收口但用户未打开过（store unreadBySession；打开即清） */
+  unread: boolean;
   origin: string;
   onRename: (id: string, title: string) => void;
   onDelete: (id: string) => void;
@@ -214,7 +231,11 @@ function SessionRowLabel({
 
   // 空闲=无状态展示（2026-11-27 拍板）：点/chip/悬停提示里的「空闲」全部不出
   const hasStatus = s.status !== 'idle';
-  const statusText = hasStatus ? SESSION_STATUS_LABELS[s.status] : '';
+  // 未读是 idle 的子态：出第二强调色点不出 chip；非 idle 时以状态为准（unread 不参与）
+  const showUnread = !hasStatus && unread;
+  const showDot = hasStatus || showUnread;
+  // 运行/子任务并行=空串（呼吸点已代表正在运行，不出文字）
+  const statusText = hasStatus ? statusTagText(s.status) : '';
 
   if (editing) {
     return (
@@ -248,18 +269,22 @@ function SessionRowLabel({
   return (
     <span
       style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', gap: 8, minWidth: 0, width: '100%', lineHeight: 1.4 }}
-      title={`${s.title}${statusText ? ` · ${statusText}` : ''} · ${s.workspace ? displayPath(s.workspace) : origin}`}
+      title={`${s.title}${statusText ? ` · ${statusText}` : ''}${showUnread ? ' · 有新回复' : ''} · ${s.workspace ? displayPath(s.workspace) : origin}`}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >
-      {hasStatus ? <Badge status={statusBadge(s.status)} /> : null}
+      {/* 未读点走 --bbc-secondary（随 accent 注入，Badge 非预设色→内联 background）；
+          其余态走 antd 预设 status（processing=colorInfo=主色呼吸，同样随 accent） */}
+      {showDot ? (
+        showUnread ? <Badge color="var(--bbc-secondary)" /> : <Badge status={statusBadge(s.status)} />
+      ) : null}
       {embedded ? (
         <span title="来自聊天会话（IM @Agent）" style={{ color: token.colorPrimary, display: 'inline-flex', flexShrink: 0 }}>
           <Bot size={11} aria-hidden />
         </span>
       ) : null}
       <MarqueeTitle text={s.title} />
-      {hasStatus ? (
+      {statusText ? (
         <Tag color={statusTagColor(s.status)} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}>
           {statusText}
         </Tag>
@@ -342,6 +367,10 @@ export const AgentSessionList = memo(function AgentSessionList({
   onCollapse,
 }: AgentSessionListProps) {
   const { token } = theme.useToken();
+
+  // 未读表（2026-12-02）：store 会话级映射，整表订阅（引用稳定——只在收口登记/打开清除/
+  // 删除时换引用，不会随 delta 抖动；memo 跳过重渲的前提不受影响）
+  const unreadBySession = useAgentStore((s) => s.unreadBySession);
 
   // embedded 会话集合（💬 来源徽标的映射兜底；挂载时读一次——映射只在 IM 侧写入。
   // 权威判定已改会话行 form（2026-12-01），此集合仅兜老壳/老协议行）
@@ -475,6 +504,7 @@ export const AgentSessionList = memo(function AgentSessionList({
         <SessionRowLabel
           s={s}
           embedded={isEmbeddedSession(s, embeddedIds)}
+          unread={unreadBySession[s.id] !== undefined}
           origin={origin ?? '日常对话（无工作目录）'}
           onRename={onRenameSession}
           onDelete={onDeleteSession}
@@ -567,6 +597,7 @@ export const AgentSessionList = memo(function AgentSessionList({
                 <SessionRowLabel
                   s={s}
                   embedded={isEmbeddedSession(s, embeddedIds)}
+                  unread={unreadBySession[s.id] !== undefined}
                   origin="IM 来源 · 无工作目录"
                   onRename={onRenameSession}
                   onDelete={onDeleteSession}

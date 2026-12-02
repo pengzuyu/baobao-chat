@@ -395,7 +395,7 @@ export interface AgentBridge {
 export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = {
   idle: '空闲',
   running: '运行中',
-  waiting_permission: '等待审批',
+  waiting_permission: '需要审批',
   waiting_clarify: '等你回答',
   subagent_fanout: '子任务并行',
   paused: '已暂停',

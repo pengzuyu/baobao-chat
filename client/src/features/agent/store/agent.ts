@@ -170,6 +170,13 @@ interface AgentState {
   /** 新建会话失败提示（bbrt 缺失/超时/超限；下次成功即清） */
   createError: string | null;
   activeSessionId: string | null;
+  /** 用户此刻正在工作台看的会话（2026-12-02 未读判定输入）：页面挂载期间=activeSessionId，
+   *  卸载置 null——activeSessionId 离开工作台后仍保留上次选中值，不能单独当「在看」用
+   *  （切到 IM 页后后台回合收口，若按 activeSessionId 判会漏标）。由 AgentWorkbenchPage 维护 */
+  viewingSessionId: string | null;
+  /** sessionId → 未读时刻（2026-12-02）：回合在非 viewing 会话收口即登记；selectSession
+   *  清除；localStorage 持久化（见 UNREAD_KEY）。左栏 idle 态会话据此把状态点换为主题内第二强调色 */
+  unreadBySession: Record<string, number>;
 
   /** sessionId → 事件流（按序追加） */
   streams: Record<string, StreamItem[]>;
@@ -224,6 +231,8 @@ interface AgentState {
   // ---- 动作 ----
   init: () => Promise<void>;
   selectSession: (sessionId: string | null) => void;
+  /** 登记「正在看的会话」（工作台页面挂载 effect 调；卸载传 null） */
+  setViewingSession: (sessionId: string | null) => void;
   /** 打开会话加载历史（session.history 直读 WAL）：本进程尚无流时拉取回填
    *  （重启后/列表切回；IM embedded 会话在工作台打开即见全程聊天记录） */
   loadHistoryIfEmpty: (sessionId: string) => Promise<void>;
@@ -360,6 +369,52 @@ function persistModelContextOverrides(overrides: Record<string, number>): void {
   } catch {
     /* 持久化失败静默——仅本次会话生效 */
   }
+}
+
+/** 会话未读（2026-12-02 用户口径）：回合在用户没在看的会话里收口 → 左栏状态点换色
+ *  提示「回答完毕但未阅读」，打开该会话即清。键=sessionId → 收口时刻；
+ *  localStorage 持久化（bbc:agent-unread）——桌面端「后台跑完→关机→次日打开」是
+ *  未读的主场景，纯内存态重启即丢则失去意义。sessionId 全局唯一，切账号不会误显；
+ *  已删会话的残留条目由 init 对账剔除（见 reconcileUnread） */
+const UNREAD_KEY = 'bbc:agent-unread';
+
+function readUnread(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(UNREAD_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k && typeof v === 'number' && Number.isFinite(v) && v > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistUnread(map: Record<string, number>): void {
+  try {
+    localStorage.setItem(UNREAD_KEY, JSON.stringify(map));
+  } catch {
+    /* 持久化失败静默——仅本次会话生效 */
+  }
+}
+
+/** 未读表只保留当前列表里仍存在的会话（init 拉到列表成功后对账——拉取失败走
+ *  catch 不对账，不会因瞬时失败误清；无残留则原样返回不写盘） */
+function reconcileUnread(map: Record<string, number>, sessions: AgentSessionMeta[]): Record<string, number> {
+  const alive = new Set(sessions.map((s) => s.id));
+  let changed = false;
+  const out: Record<string, number> = {};
+  for (const [id, at] of Object.entries(map)) {
+    if (alive.has(id)) out[id] = at;
+    else changed = true;
+  }
+  if (!changed) return map;
+  persistUnread(out);
+  return out;
 }
 
 let itemSeq = 0;
@@ -654,6 +709,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   sessionsError: null,
   createError: null,
   activeSessionId: null,
+  viewingSessionId: null,
+  unreadBySession: readUnread(),
 
   streams: {},
   historyLoadedBySession: {},
@@ -710,7 +767,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set({ sessionsLoading: true, sessionsError: null });
     try {
       const sessions = await bridge.listSessions();
-      set({ sessions, sessionsLoading: false, ready: true });
+      set({ sessions, sessionsLoading: false, ready: true, unreadBySession: reconcileUnread(get().unreadBySession, sessions) });
     } catch (err) {
       set({ sessionsLoading: false, sessionsError: err instanceof Error ? err.message : '会话列表加载失败', ready: true });
     }
@@ -720,9 +777,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   selectSession: (sessionId) => {
     set({ activeSessionId: sessionId });
+    // 打开即已读：未读表摘除并落盘（无该条则不写盘）
+    if (sessionId && get().unreadBySession[sessionId] !== undefined) {
+      const next = { ...get().unreadBySession };
+      delete next[sessionId];
+      persistUnread(next);
+      set({ unreadBySession: next });
+    }
     // 打开会话即加载历史（本进程无流时；含 IM embedded 同一会话的跨端记录）
     if (sessionId) void get().loadHistoryIfEmpty(sessionId);
   },
+
+  setViewingSession: (sessionId) => set({ viewingSessionId: sessionId }),
 
   loadHistoryIfEmpty: async (sid) => {
     if (!sid || (get().streams[sid] ?? []).length > 0) return;
@@ -831,12 +897,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         runsBySession: prune(s.runsBySession),
         historyLoadedBySession: prune(s.historyLoadedBySession),
         dockActiveBySession: prune(s.dockActiveBySession),
+        unreadBySession: prune(s.unreadBySession),
         dockTabs: s.dockTabs.filter((t) => t.sessionId !== sid),
         // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
         drafts: prune(s.drafts, draftKeyForSession(sid)),
         activeSessionId: s.activeSessionId === sid ? null : s.activeSessionId,
       };
     });
+    // 未读表落盘在 set 外（prune 结果只在 store 内；无该条时写回同内容，无害）
+    persistUnread(useAgentStore.getState().unreadBySession);
   },
 
   startSession: async (mode, model) => {
@@ -1140,6 +1209,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         }
         case 'stateChanged': {
           // 状态机投影：会话列表状态点/头部徽标/输入区禁用规则共用
+          // （prev=事件前的状态，未读登记据此只认 running/子任务并行→idle 的真实收口——
+          //  新建会话 ready 镜像的 idle、revive 发消息前镜像的 idle 都不算「回答完毕」）
+          const prev = s.sessions.find((x) => x.id === event.sessionId)?.status;
           const sessions = touchSession(s.sessions, event.sessionId, { status: event.state as SessionStatus });
           // 回合收口打点：仅终态 stateChanged（回合结束必有 idle/error/ended/paused 收口，
           // 含 interrupt）——streamDone 不打（多段回合每次 LLM 调用都触发会中途冻结）；
@@ -1147,6 +1219,14 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 此时回合尚未开始）。覆盖式打最后一个 user（终值=最后收口时刻）
           const terminal = event.state === 'idle' || event.state === 'error' || event.state === 'ended' || event.state === 'paused';
           if (!terminal) return { sessions };
+          // 未读登记（2026-12-02）：回合在用户没在看的会话里收口（干净收口/步数耗尽/截断
+          // 均是「agent 停下等你看」；error/ended/paused 另有红/灰点与文字，不在此列）
+          let unreadBySession = s.unreadBySession;
+          const wasRunning = prev === 'running' || prev === 'subagent_fanout';
+          if (event.state === 'idle' && wasRunning && s.viewingSessionId !== event.sessionId) {
+            unreadBySession = { ...s.unreadBySession, [event.sessionId]: Date.now() };
+            persistUnread(unreadBySession);
+          }
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
           let streams = s.streams;
@@ -1160,7 +1240,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           }
           const list = streams[event.sessionId] ?? [];
           const last = list.length > 0 ? list[list.length - 1] : undefined;
-          return last && last.kind !== 'user' ? { sessions, streams: stampTurnDone(streams, event.sessionId) } : { sessions, streams };
+          return last && last.kind !== 'user'
+            ? { sessions, streams: stampTurnDone(streams, event.sessionId), unreadBySession }
+            : { sessions, streams, unreadBySession };
         }
         case 'toolCall': {
           const list = s.streams[event.sessionId] ?? [];

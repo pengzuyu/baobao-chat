@@ -169,6 +169,15 @@ export function AgentWorkbenchPage() {
     return () => undefined;
   }, [routeSessionId, isCompose, selectSession]);
 
+  // 未读判定输入（2026-12-02）：页面挂载期间登记「正在看的会话」——回合在此收口不标未读；
+  // 卸载置 null（activeSessionId 离开工作台后仍保留上次值，切到 IM 页后后台回合收口
+  // 若按它判会漏标）。activeSessionId 变化时旧 cleanup 先置 null 再登记新值，同一 commit 内完成
+  const setViewingSession = useAgentStore((s) => s.setViewingSession);
+  useEffect(() => {
+    setViewingSession(activeSessionId);
+    return () => setViewingSession(null);
+  }, [activeSessionId, setViewingSession]);
+
   const activeSession = useAgentStore(selectActiveSession);
   // 只订当前会话的流数组（2026-11-11 卡顿修复）：此前订阅整个 streams record，
   // 任何会话（含后台 embedded）每个 delta 都整页重渲；selector 现仅取本会话数组
