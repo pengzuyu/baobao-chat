@@ -5,6 +5,7 @@
 package aigw
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -162,20 +164,60 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 
 	// 供应商链（§4.4：逐候选降级——以「首帧产出或错误」为选定依据：StreamChat 异步，
 	// 连接失败/上游 5xx 在首帧前经 Err+close 暴露，此时切下一候选；全尽 8051(503)。
-	// 候选命中后将具体模型名注入请求。TTFB 无超时（上游 hang=请求挂起，客户端超时兜底；
-	// per-candidate TTFB 超时阶段二，19 篇 §4.2 熔断配套）
+	// 候选命中后将具体模型名注入请求。
+	// 2026-12-02 回合韧性（见 sse.go）：候选级 TTFB 超时取消并降级；首帧等待超过
+	// 宽限期即先写响应头 + 心跳保活；宽限期内的失败照旧 HTTP 4xx/5xx + JSON，
+	// 响应头已发之后才发生的失败以流中错误帧收束
+	out := &sseWriter{
+		w:         w,
+		requestId: r.Header.Get("Idempotency-Key"),
+		every:     sseHeartbeat,
+	}
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	lead := time.AfterFunc(sseLead, func() {
+		select {
+		case <-stopHeartbeat:
+			return // handler 已走快失败路径返回（或客户端断开）：不再碰响应头
+		default:
+		}
+		if out.start() {
+			go out.heartbeat(stopHeartbeat)
+		}
+	})
+	defer lead.Stop()
+
 	var res *ProviderResult
 	var replay string
 	hasReplay := false
+	var release context.CancelFunc
 	for _, c := range candidates {
 		creq := req
 		if c.Model != "" {
 			creq.Model = c.Model
 		}
-		r2 := c.Provider.StreamChat(r.Context(), &creq)
-		f, ok := <-r2.Frames // 阻塞至首帧/关闭（goroutine 内先置 Err 再 close，happens-before）
+		cctx, cancel := context.WithCancel(r.Context())
+		r2 := c.Provider.StreamChat(cctx, &creq)
+		var (
+			f  string
+			ok bool
+		)
+		select {
+		case f, ok = <-r2.Frames: // 阻塞至首帧/关闭（goroutine 内先置 Err 再 close，happens-before）
+		case <-time.After(candTTFB):
+			// 候选 hang 住：取消其上游请求并降级（drain 防其 goroutine 阻塞在已满的帧缓冲上）
+			cancel()
+			go drain(r2.Frames)
+			log.Printf("[aigw] 候选首字超时降级 provider=%d model=%s ttfb=%s", c.Provider.ID(), creq.Model, candTTFB)
+			continue
+		case <-r.Context().Done():
+			// 客户端已断开：无需再选
+			cancel()
+			return
+		}
 		dim.Provider = c.Provider.ID()
 		if !ok && r2.Err != nil {
+			cancel()
 			log.Printf("[aigw] 候选降级 provider=%d model=%s err=%v", c.Provider.ID(), creq.Model, r2.Err)
 			continue // 本候选失败 → 降级下一候选
 		}
@@ -183,21 +225,22 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 		if ok {
 			replay, hasReplay = f, true
 		}
+		// 选定候选：其上游请求随本 handler 结束/客户端断开而取消
+		release = cancel
 		break
 	}
-	if res == nil {
+	if res == nil && !out.hasStarted() {
 		writeErr(w, http.StatusServiceUnavailable, 8051, "供应商不可用（全部候选失败）", 0)
 		return
 	}
-	// SSE 回传（§6.2：透传帧 → X-BBC-Usage 终帧 → [DONE]）
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-BBC-Request-Id", r.Header.Get("Idempotency-Key"))
-	w.WriteHeader(http.StatusOK)
+	if release != nil {
+		defer release()
+	}
+	lead.Stop()
+	out.start()
 
 	var usage *UsageOpenAI
-	failed := false
+	failed := res == nil
 	emit := func(frame string) {
 		if frame == "[DONE]" {
 			return // 终止符由网关统一补发
@@ -205,24 +248,23 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 		if u := usageOfFrame(frame); u != nil {
 			usage = u
 		}
-		fmt.Fprintf(w, "data: %s\n\n", frame)
-		if flusher != nil {
-			flusher.Flush()
+		out.frame(frame)
+	}
+	if failed {
+		// 响应头已发（慢路径）才轮到这里：以错误帧收束（调用方按 8051 语义处理）
+		out.errorFrame(8051, "供应商不可用（全部候选失败）")
+	} else {
+		if hasReplay {
+			emit(replay) // 选定候选时已取出的首帧
 		}
-	}
-	if hasReplay {
-		emit(replay) // 选定候选时已取出的首帧
-	}
-	for frame := range res.Frames {
-		emit(frame)
-	}
-	if res.Err != nil {
-		// 流中失败：状态码已 200 不可改——以错误帧收束（调用方按断流/8051 语义处理）
-		failed = true
-		errFrame, _ := json.Marshal(map[string]any{
-			"error": map[string]any{"code": 8051, "message": res.Err.Error(), "type": "bbc_ai_gateway"},
-		})
-		fmt.Fprintf(w, "data: %s\n\n", errFrame)
+		for frame := range res.Frames {
+			emit(frame)
+		}
+		if res.Err != nil {
+			// 流中失败：状态码已 200 不可改——以错误帧收束（调用方按断流/8051 语义处理）
+			failed = true
+			out.errorFrame(8051, res.Err.Error())
+		}
 	}
 	if usage == nil {
 		usage = &UsageOpenAI{PromptTokens: estimateTokens(req.Messages), CompletionTokens: 0}
@@ -234,10 +276,7 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 		"completion_tokens": usage.CompletionTokens,
 		"tier":              tierLabel(req.Model),
 	})
-	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", usageFrame)
-	if flusher != nil {
-		flusher.Flush()
-	}
+	out.raw(fmt.Sprintf("data: %s\n\ndata: [DONE]\n\n", usageFrame))
 	// 计量开票 + 配额回填
 	g.meter.Invoice(dim, int64(usage.PromptTokens), int64(usage.CompletionTokens), failed)
 	g.quota.Add(quotaKey, int64(usage.Total()))
