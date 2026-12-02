@@ -9,6 +9,8 @@
 //!
 //! 环境变量（宿主拉起时注入）：
 //! - BBC_RT_DATA_DIR   数据目录（默认 {TMPDIR}/bbrt）
+//! - BBC_RT_MACHINE_DIR 机器级目录（规范目录 {appData}/agent-runtime：bbrt.log 与根
+//!   工作空间地址索引所在；只进 [Environment] 宿主目录行，无默认）
 //! - BBC_RT_GATEWAY    AI 网关 base（默认 http://127.0.0.1:8080，与服务端
 //!                     config.go HTTPAddr 同源；宿主拉起时恒被注入覆盖）
 //! - BBC_RT_TOKEN      网关令牌（v0.1 静态；OBO 通道阶段二接 hostapi::OboCache）

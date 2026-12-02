@@ -885,6 +885,10 @@ impl AgentHost {
         child
             .env("BBC_RT_DATA_DIR", user_dir)
             .env("BBC_RT_DEFAULT_WORKSPACE", &workspace)
+            // 机器级目录（2026-12-02）：bbrt.log/地址索引所在，RT 只拿去拼 [Environment]
+            // 的宿主目录行——agent 被问「日志/数据在哪」时直接报实际路径，不必去读
+            // appData 下的地址索引（那是工作区外读，自主档会弹审批卡）
+            .env("BBC_RT_MACHINE_DIR", &self.data_dir)
             .env("BBC_RT_GATEWAY", &self.gateway)
             // 公司域 MCP 网关（D18 §3.5：agent 经 im_history 自读会话上下文等
             // 公司域能力；命名 corp → 工具命名空间 mcp.corp.*）

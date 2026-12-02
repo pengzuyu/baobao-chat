@@ -13,8 +13,15 @@
 //! PATH 目录下可执行文件的 stat，不 spawn 进程、不取版本号（十几个
 //! stat 为微秒级）。会话复活重建提示词时重探测取当前机器状态，换机
 //! 自动跟随新环境，属预期行为。
+//!
+//! 2026-12-02 增量·宿主目录行：路径同样是运行时事实——根工作空间启动向导可
+//! 自选、设置页可整体迁移，用户数据根再按 u-{uid} 分区，机器级目录（bbrt.log
+//! 所在）更在 appData 下。静态文案（技能/文档）只能写平台默认值，照着答必错；
+//! 让 agent 自己探要读 appData 下的地址索引（工作区外读，自主档弹审批卡）。故
+//! 由宿主把实际值经 env 注入（BBC_RT_DATA_DIR / BBC_RT_MACHINE_DIR），此处原样
+//! 进稳定前缀（切用户=重启 RT，OnceLock 不会串账号）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// PATH 上探测的常用工具链（有则列出；缺失不提，agent 用到时由
@@ -42,7 +49,25 @@ pub(crate) fn env_note() -> &'static str {
     ENV_NOTE.get_or_init(build_env_note).as_str()
 }
 
+/// 宿主注入的用户数据根（与 bbrt/src/main.rs 的 data_dir 同一个 env：runtime.db/
+/// agent/memory/ eco/ schedules/ workspace/ 全在其下）
+const ENV_DATA_DIR: &str = "BBC_RT_DATA_DIR";
+
+/// 宿主注入的机器级目录（规范目录 {appData}/agent-runtime：bbrt.log 与根工作空间
+/// 地址索引 workspace-root.json 所在；裸跑/测试无此 env=不出目录行）
+const ENV_MACHINE_DIR: &str = "BBC_RT_MACHINE_DIR";
+
 fn build_env_note() -> String {
+    let host = build_host_note();
+    let paths = paths_note(
+        env_path(ENV_DATA_DIR).as_deref(),
+        env_path(ENV_MACHINE_DIR).as_deref(),
+    );
+    format!("{host}{paths}")
+}
+
+/// Host 行：OS/架构/实际解释 shell/PATH 工具
+fn build_host_note() -> String {
     let os_label = match std::env::consts::OS {
         "macos" => "macOS",
         "windows" => "Windows",
@@ -71,6 +96,43 @@ fn build_env_note() -> String {
          {tools_line} — this PATH is authoritative for commands; tools that exist only in the \
          user's own shell config may be unreachable here."
     )
+}
+
+/// 宿主目录 env 取值（空串视为未注入——与壳侧 BBC_RT_DEFAULT_WORKSPACE 的口径一致）
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// 宿主目录行（环境段第二行；两个 env 都缺=空串，环境段与增量前逐字节一致）。
+/// 只给本机实际值，不写三平台默认规则（其中 2/3 对当前机器无用）；「默认
+/// ~/.baobaochat、可迁移」一句是纠偏——被问「数据目录/会话/日志在哪」时报实际
+/// 路径，不凭常识报默认值。工作空间完整路径 [Project] 行已有，这里只列目录名
+fn paths_note(data_dir: Option<&Path>, machine_dir: Option<&Path>) -> String {
+    let data = data_dir.map(|d| {
+        format!(
+            "data root {} — holds everything user-owned: runtime.db (sessions and transcripts), \
+             agent/memory/ (long-term memory), eco/ (skills, plugins, experts, personal MCP), \
+             schedules/, workspace/. It sits under the workspace root chosen at setup (default \
+             ~/.baobaochat; relocatable in Settings), so report these actual paths rather than a \
+             platform default",
+            d.display()
+        )
+    });
+    let machine = machine_dir.map(|m| {
+        format!(
+            "machine dir {} — bbrt.log (runtime log) and workspace-root.json (records where the \
+             data root currently is)",
+            m.display()
+        )
+    });
+    let parts: Vec<String> = [data, machine].into_iter().flatten().collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\nPaths on this machine — {}.", parts.join("; "))
+    }
 }
 
 /// PATH 逐目录 stat 探测（unix 校验可执行位；探测开销=工具数×PATH 目录数的 stat，
@@ -164,6 +226,71 @@ mod tests {
     #[test]
     fn env_note_cached() {
         assert!(std::ptr::eq(env_note(), env_note()));
+    }
+
+    /// 宿主目录行三形态：双 env 全量 / 仅数据根 / 仅机器级目录；两缺=空串
+    /// （环境段与增量前逐字节一致——裸跑/测试进程形态）
+    #[test]
+    fn paths_note_shapes() {
+        let data = Path::new("/home/u/.baobaochat/u-abc");
+        let machine = Path::new("/home/u/Library/Application Support/app/agent-runtime");
+
+        let both = paths_note(Some(data), Some(machine));
+        assert!(both.starts_with(&format!(
+            "\nPaths on this machine — data root {} — holds everything user-owned: ",
+            data.display()
+        )));
+        // 会话库/记忆/生态/调度/工作区五个落盘点齐全（被问「XX 存在哪」时的直接答案）
+        for needle in [
+            "runtime.db (sessions and transcripts)",
+            "agent/memory/ (long-term memory)",
+            "eco/ (skills, plugins, experts, personal MCP)",
+            "schedules/, workspace/",
+        ] {
+            assert!(both.contains(needle), "缺 {needle}: {both}");
+        }
+        // 纠偏句：数据根可迁移，报实际值不报默认值
+        assert!(both.contains("default ~/.baobaochat; relocatable in Settings"));
+        assert!(both.contains("rather than a platform default"));
+        assert!(both.contains(&format!(
+            "; machine dir {} — bbrt.log (runtime log) and workspace-root.json",
+            machine.display()
+        )));
+
+        let only_data = paths_note(Some(data), None);
+        assert!(only_data.contains("data root") && !only_data.contains("machine dir"));
+        assert!(only_data.ends_with("rather than a platform default."));
+
+        let only_machine = paths_note(None, Some(machine));
+        assert!(only_machine.starts_with(&format!(
+            "\nPaths on this machine — machine dir {}",
+            machine.display()
+        )));
+        assert!(only_machine.ends_with("currently is)."));
+
+        assert_eq!(paths_note(None, None), "");
+    }
+
+    /// 衔接契约：Host 行以 "unreachable here." 收口、目录行以单个换行起头且自身
+    /// 不含空行段头——拼接后 [Environment] 仍是单段（system_prompt_base 的「环境段
+    /// 是基底最后一段」断言依赖此，有目录行时同样成立）
+    #[test]
+    fn host_and_paths_join_into_single_section() {
+        let host = build_host_note();
+        assert!(host.starts_with("\n\n[Environment] Host: "));
+        assert!(host.ends_with("unreachable here."));
+
+        let joined = format!(
+            "{host}{}",
+            paths_note(Some(Path::new("/d")), Some(Path::new("/m")))
+        );
+        assert!(joined.contains("unreachable here.\nPaths on this machine — "));
+        assert_eq!(
+            joined.matches("\n\n[").count(),
+            1,
+            "段内不得再起段头: {joined}"
+        );
+        assert!(joined.trim_end().ends_with("currently is)."));
     }
 
     /// 探测结果子集性：返回项必在探测清单内且按清单顺序（依赖真实 PATH，
