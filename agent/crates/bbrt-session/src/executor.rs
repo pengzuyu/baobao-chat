@@ -14,6 +14,12 @@ pub struct ToolInvocation {
     pub args_json: String,
     /// 触发会话（审计/journal 关联）
     pub session_id: String,
+    /// 取消令牌（2026-12-03 停止立即生效）：用户「停止」置位的中断旗——长阻塞
+    /// 执行（run_command 子进程等待等）期间分片轮询此旗，置位即终止执行提前
+    /// 返回；None=调用方无取消语义（测试桩/专家执行体）。主回合传
+    /// SessionRunner.interrupted（与 manager.interrupt_flag 同一 Arc），子 agent
+    /// 传自身 cancelled 旗（hub Cancel 消息经 drain 泵置位）
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// 审批卡预览（D11 §4 permission.request.preview）
@@ -128,12 +134,6 @@ pub trait ToolExecutor: Send + Sync {
     /// （model_override 或默认档），看图工具按会话路由到与主对话一致的模型。
     /// default=执行器无会话模型概念（测试桩/嵌入式）
     fn set_session_model(&self, _session_id: &str, _model: &str) {}
-    /// 断连 MCP server 清单（server 名, 来源描述）——每轮请求尾部 [Plugin status]
-    /// 段的数据源（2026-12-02 断连静默降级修复：模型知道插件断连才能如实告知
-    /// 用户，不再静默换工具+事后编造解释）。default=无 MCP 概念（测试桩/嵌入式）
-    fn mcp_disconnected(&self) -> Vec<(String, String)> {
-        vec![]
-    }
     /// 工具清单（assemble 时注入模型 tools 参数）
     fn tool_specs(&self) -> Vec<bbrt_aigw::ToolSpec>;
 }

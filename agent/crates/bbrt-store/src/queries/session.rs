@@ -337,6 +337,42 @@ impl Store {
         tx.commit()?;
         Ok(audit_path)
     }
+
+    /// 消息回退（2026-12-03 session.rollback）：物理删除 `seq >= before_seq` 的
+    /// 事件行，及其引用的本会话 run 子表行（子 agent 过程流随所属回合一并清除）。
+    /// FTS 由 008_event_fts.sql 的 AFTER DELETE 触发器自动同步；recover/wal_history
+    /// 等读路径均为从 0 全量重放，删除后天然一致。返回删除的事件行数
+    /// （0=回退点起无事件——调用方据此判「目标不存在」）。
+    /// seq 复用窗口：删除后 next_event_seq=max+1 回落——manager 层回退前置
+    /// cancel_session 缓解被取消后台任务的晚写；与 session.delete 同口径取舍
+    pub fn rollback_events_from(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+    ) -> Result<usize, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let run_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT run_id FROM agent_event
+                 WHERE session_id = ?1 AND seq >= ?2 AND run_id != ''",
+            )?;
+            let rows =
+                stmt.query_map(params![session_id, before_seq], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let deleted = tx.execute(
+            "DELETE FROM agent_event WHERE session_id = ?1 AND seq >= ?2",
+            params![session_id, before_seq],
+        )?;
+        for id in &run_ids {
+            tx.execute(
+                "DELETE FROM agent_run WHERE id = ?1 AND session_id = ?2",
+                params![id, session_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
 }
 
 /// session.list 协议行（D19；agent_session JOIN agent_workspace 投影，
@@ -388,6 +424,118 @@ mod tests {
         // 邻居完好（行与事件俱在）
         assert!(store.get_session("sess-d2").unwrap().is_some());
         assert_eq!(store.events_after("sess-d2", 0, 100).unwrap().len(), 1);
+    }
+
+    /// 消息回退（2026-12-03 session.rollback）：物理删除 `seq >= before_seq`
+    /// 尾部事件——返回删除行数；保留区间与邻居会话不受波及；FTS 由触发器
+    /// 同步（被删文本不再命中）；删除后 next_event_seq 回落到 max+1（新回合
+    /// 从空档处续写，无 Incremental 游标消费方故安全）
+    #[test]
+    fn rollback_events_deletes_tail_and_syncs_fts() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-rb1");
+        store
+            .append_event("sess-rb1", 1, "turn.start", "{}")
+            .unwrap();
+        store
+            .append_event("sess-rb1", 2, "user.text", r#"{"text":"量子纠缠唯一词"}"#)
+            .unwrap();
+        store
+            .append_event("sess-rb1", 3, "assistant.done", r#"{"text":"回退靶文本"}"#)
+            .unwrap();
+        store
+            .append_event("sess-rb1", 4, "tool.call", r#"{"tool":"grep_files"}"#)
+            .unwrap();
+        store
+            .append_event("sess-rb1", 5, "turn.end", "{}")
+            .unwrap();
+        // 邻居：另一会话自己的事件，回退不得波及
+        testutil::seed_session(&store, "sess-rb2");
+        store.append_event("sess-rb2", 1, "turn.start", "{}").unwrap();
+
+        let fts_hits = |q: &str| -> usize {
+            store
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM agent_event_fts WHERE agent_event_fts MATCH ?1",
+                    [q],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap() as usize
+        };
+        assert_eq!(fts_hits("回退靶文本"), 1);
+
+        // 从 seq 3 起回退：删 3 行（assistant.done/tool.call/turn.end）
+        assert_eq!(store.rollback_events_from("sess-rb1", 3).unwrap(), 3);
+        let left = store.events_after("sess-rb1", 0, 100).unwrap();
+        assert_eq!(left.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+        // FTS 触发器同步：被删文本不再命中，保留文本照常命中
+        assert_eq!(fts_hits("回退靶文本"), 0);
+        assert_eq!(fts_hits("量子纠缠唯一词"), 1);
+        // seq 回落：下一事件从 3 续写
+        assert_eq!(store.next_event_seq("sess-rb1").unwrap(), 3);
+        // 邻居完好
+        assert_eq!(store.events_after("sess-rb2", 0, 100).unwrap().len(), 1);
+        // 回退点超界（无任何事件）：0 行，不报错
+        assert_eq!(store.rollback_events_from("sess-rb1", 99).unwrap(), 0);
+    }
+
+    /// 消息回退的 run 子表清理：被删事件行引用的 run（本会话归属）随删；
+    /// 回退点之前事件的 run 与其它会话的 run 保留
+    #[test]
+    fn rollback_events_cleans_referenced_runs_only() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-rb1");
+        let run_row = |id: &str, session: &str| crate::RunRow {
+            id: id.to_string(),
+            session_id: session.to_string(),
+            root_session_id: session.to_string(),
+            parent_run_id: String::new(),
+            parent_call_id: String::new(),
+            kind: "probe".to_string(),
+            def_ref: "builtin.probe".to_string(),
+            status: "running".to_string(), // insert_run 强制 running，此值不落库
+            eta_hint_ms: 0,
+            eta_actual_ms: 0,
+            summary: String::new(),
+            actor: String::new(),
+            created_at: 0,
+            started_at: 0,
+            ended_at: None,
+        };
+        // 保留 run：事件在回退点之前（seq 2）
+        store.insert_run(&run_row("agent-keep", "sess-rb1")).unwrap();
+        store
+            .append_event_with_run("sess-rb1", 1, "turn.start", "{}", "")
+            .unwrap();
+        store
+            .append_event_with_run("sess-rb1", 2, "subagent.spawn", "{}", "agent-keep")
+            .unwrap();
+        // 回退靶 run：事件在回退点及其后（seq 3/4）
+        store.insert_run(&run_row("agent-drop", "sess-rb1")).unwrap();
+        store
+            .append_event_with_run("sess-rb1", 3, "subagent.trace", "{}", "agent-drop")
+            .unwrap();
+        store
+            .append_event_with_run("sess-rb1", 4, "subagent.input", "{}", "agent-drop")
+            .unwrap();
+        // 其它会话的 run：不随本会话回退清除
+        testutil::seed_session(&store, "sess-rb2");
+        store.insert_run(&run_row("agent-other", "sess-rb2")).unwrap();
+
+        assert_eq!(store.rollback_events_from("sess-rb1", 3).unwrap(), 2);
+        assert!(
+            store.run_by_id("agent-drop").unwrap().is_none(),
+            "被删事件引用的 run 应随删"
+        );
+        assert!(
+            store.run_by_id("agent-keep").unwrap().is_some(),
+            "回退点之前的 run 保留"
+        );
+        assert!(
+            store.run_by_id("agent-other").unwrap().is_some(),
+            "其它会话的 run 保留"
+        );
     }
 
     /// 重命名：正常改名 / 截断超长 / 空白拒绝 / 不存在返回 0（2026-11-11）

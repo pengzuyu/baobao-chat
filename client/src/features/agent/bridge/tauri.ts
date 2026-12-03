@@ -23,6 +23,7 @@
  *
  * 事件 payload 字段（宿主透传 stdio 协议镜像 + 宿主补充）：
  * - `stream.delta` { session_id, delta, seq, channel } / `stream.done` { session_id, finish_reason, usage{in,out,cached_tokens?,model?} }
+ * - `stream.retry` { session_id, attempt, max_attempts, reason, reset } / `compaction.event` { session_id, phase, freed_tokens, degraded }
  * - `session.state` { session_id, state, reason } / `session.ended` { session_id, summary }
  * - `tool.call` { session_id, call_id, tool, args, risk, parallel, source }
  * - `tool.result` { session_id, call_id, ok, summary, truncated, exit_code, duration_ms, blocked }
@@ -264,6 +265,12 @@ export class TauriAgentBridge implements AgentBridge {
     return rep.items ?? [];
   }
 
+  async rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<void> {
+    // RT session.rollback 回执透传（session.rollback.result；错误码 8002/8003/8001
+    // 由壳 request 通道 reject）
+    await invoke('session_rollback', { sessionId, userIndex, expectText });
+  }
+
   async emergencyStop(): Promise<void> {
     await invoke('agent_emergency_stop');
   }
@@ -361,6 +368,16 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         maxAttempts: num(raw.max_attempts),
         reason: str(raw.reason),
         reset: raw.reset === true,
+      };
+    // 上下文压缩过程（2026-12-03）：压缩是步间同步调用（25-85s 静默），直播期间
+    // 让用户看见「正在压缩」——此前该事件无 case 被静默丢弃，界面完全静止
+    case 'compaction.event':
+      return {
+        type: 'compactionEvent',
+        sessionId: sid,
+        phase: raw.phase === 'done' ? 'done' : 'start',
+        freedTokens: num(raw.freed_tokens),
+        degraded: raw.degraded === true,
       };
     case 'error': {
       const t = raw.turn as Partial<TurnEndInfo> | undefined;

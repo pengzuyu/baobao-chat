@@ -56,6 +56,8 @@ pub enum ManagerError {
     Busy(String),
     #[error("会话 {0} 上一回合已正常结束，无需续跑")]
     NotResumable(String),
+    #[error("回退目标不存在或消息已变化，请刷新后重试: {0}")]
+    Mismatch(String),
     #[error("存储错误: {0}")]
     Store(String),
 }
@@ -613,6 +615,72 @@ impl SessionManager {
             }
             None => Err(ManagerError::NotFound(session_id.into())),
         }
+    }
+
+    /// 消息回退（2026-12-03 工作台消息编辑重发）：删除第 user_index 条（0 起，
+    /// 按 WAL user.text 行计）用户消息**及其后全部事件**，内存历史按 WAL 重建
+    /// ——只回退对话历史，agent 已修改的文件不动。约束与 session.delete 同构：
+    /// 回合进行中（runner 被回合线程借走）拒绝 Busy；目标序数越界或原文校验
+    /// 不符（expect_text≠WAL 行 text，防前端流/WAL 漂移误删）回 Mismatch；
+    /// 会话不存在回 NotFound。删除前对本会话后台 run 收口（被取消任务的
+    /// 毫秒级晚写窗口与 session.delete 同口径取舍）。解析/删除/重放在同一
+    /// store 锁内完成：resolve 用的 events 快照即删除依据，无中间漂移
+    pub fn rollback_to_user(
+        &self,
+        session_id: &str,
+        user_index: usize,
+        expect_text: &str,
+    ) -> Result<(), ManagerError> {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| ManagerError::NotFound(session_id.into()))?;
+        if entry.runner.lock().unwrap().is_none() {
+            return Err(ManagerError::Busy(session_id.into()));
+        }
+        let Some(store) = &self.store else {
+            return Err(ManagerError::Store("无持久层，无法回退".into()));
+        };
+        self.hub.cancel_session(session_id);
+        let rebuilt = {
+            let store = store.lock().unwrap();
+            let events = store
+                .events_after(session_id, 0, 10_000)
+                .unwrap_or_default();
+            let target = events
+                .iter()
+                .filter(|e| e.type_ == "user.text")
+                .nth(user_index)
+                .ok_or_else(|| ManagerError::Mismatch(session_id.into()))?;
+            let text = serde_json::from_str::<serde_json::Value>(&target.payload)
+                .ok()
+                .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            if text != expect_text {
+                return Err(ManagerError::Mismatch(session_id.into()));
+            }
+            // 回退点前移到所属回合的 turn.start 行（WAL 写序 turn.start 先于
+            // user.text）——只删 user.text 起会残留孤儿 turn.start 行
+            let before_seq = events
+                .iter()
+                .filter(|e| e.seq <= target.seq && e.type_ == "turn.start")
+                .map(|e| e.seq)
+                .max()
+                .unwrap_or(target.seq);
+            store
+                .rollback_events_from(session_id, before_seq)
+                .map_err(|e| ManagerError::Store(e.to_string()))?;
+            crate::recovery::recover(&store, session_id)
+        };
+        // 内存历史重建（runner 在位=空闲态；下一回合按重建后历史组装请求）。
+        // 重建丢内存压缩态（与重启复活同口径：模型上下文从 WAL 全量重建）
+        if let Some(runner) = entry.runner.lock().unwrap().as_mut() {
+            runner.restore_history(rebuilt.history);
+        }
+        Ok(())
     }
 
     /// run 清单（D16 §3.1：runs.list REQ 数据源；None=全部会话）。

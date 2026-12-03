@@ -17,6 +17,7 @@
 //! 原「每条消息先跑一次隐藏模型调用判定要不要拆」的前置 planner 已退役：
 //! 判定藏在主请求之前，用户只见「正在处理」，首字平白多等一次完整往返。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bbrt_aigw::{ChatClient, ChatMessage, ChatRequest, FinishReason, StreamEvent, ToolCallMsg};
@@ -228,29 +229,18 @@ pub fn run_probe(
         .collect::<Vec<_>>();
     let mut history: Vec<Round> = vec![];
     let mut steps = 0usize;
-    let mut cancelled = false;
+    // 取消旗（2026-12-03 停止立即生效）：hub Cancel 消息置位——旗共享给
+    // 流收集（逐事件泵通道，模型流中途即断）与工具调用（run_command 分片
+    // 轮询即杀），不再只在步界消费
+    let cancelled = Arc::new(AtomicBool::new(false));
+    // 流期间泵出的补充指令（drain 里通道直收避免丢），步界按先后入史
+    let mut pending_inputs: Vec<String> = vec![];
     let result = loop {
         // 补充指令 drain（每步轮询；注入为 user 轮——下一模型轮即见）
+        let mut texts = std::mem::take(&mut pending_inputs);
         while let Ok(msg) = input_rx.try_recv() {
             match msg {
-                BgHostMsg::Input { text } => {
-                    wal.append_run(
-                        session_id,
-                        run_id,
-                        "subagent.input",
-                        &serde_json::json!({ "run_id": run_id, "text": text }).to_string(),
-                    );
-                    history.push(Round::User {
-                        content: format!("[主 Agent 补充指令] {text}"),
-                        attachments: Vec::new(),
-                    });
-                    sink.emit(SessionEvent::SubagentProbeEvt {
-                        session_id: session_id.to_string(),
-                        sub_id: run_id.to_string(),
-                        phase: "delta".into(),
-                        summary: Some(format!("收到补充指令：{}", truncate_chars(&text, 40))),
-                    });
-                }
+                BgHostMsg::Input { text } => texts.push(text),
                 BgHostMsg::Cancel { .. } => {
                     wal.append_run(
                         session_id,
@@ -258,11 +248,29 @@ pub fn run_probe(
                         "subagent.cancel",
                         &serde_json::json!({ "run_id": run_id }).to_string(),
                     );
-                    cancelled = true;
+                    cancelled.store(true, Ordering::Relaxed);
                 }
             }
         }
-        if cancelled {
+        for text in texts {
+            wal.append_run(
+                session_id,
+                run_id,
+                "subagent.input",
+                &serde_json::json!({ "run_id": run_id, "text": text }).to_string(),
+            );
+            history.push(Round::User {
+                content: format!("[主 Agent 补充指令] {text}"),
+                attachments: Vec::new(),
+            });
+            sink.emit(SessionEvent::SubagentProbeEvt {
+                session_id: session_id.to_string(),
+                sub_id: run_id.to_string(),
+                phase: "delta".into(),
+                summary: Some(format!("收到补充指令：{}", truncate_chars(&text, 40))),
+            });
+        }
+        if cancelled.load(Ordering::Relaxed) {
             break ProbeResult {
                 run_id: run_id.to_string(),
                 ok: false,
@@ -293,7 +301,22 @@ pub fn run_probe(
                 summary: "模型通道失败".into(),
             };
         };
-        let (text, tool_calls, finish) = drain(stream);
+        let (text, tool_calls, finish) = drain(
+            stream,
+            Some(DrainCancel {
+                flag: &cancelled,
+                rx: &input_rx,
+                pending_inputs: &mut pending_inputs,
+            }),
+        );
+        // 流中取消：保留已产出内容，同取消口径收口（本轮不再执行工具）
+        if cancelled.load(Ordering::Relaxed) {
+            break ProbeResult {
+                run_id: run_id.to_string(),
+                ok: false,
+                summary: format!("已按指令取消，部分结果：{}", last_text(&history)),
+            };
+        }
         // 过程明细外发（D33 §3.2）：每模型轮整段文本一条 trace（正文进侧栏
         // run 流；reasoning 现状丢弃不外发，登记阶段二）
         if !text.is_empty() {
@@ -334,6 +357,8 @@ pub fn run_probe(
                 name: tc.name.clone(),
                 args_json: tc.arguments.clone(),
                 session_id: session_id.to_string(),
+                // 取消令牌：子任务里的 run_command 等长阻塞执行随「停止」即杀
+                cancel: Some(Arc::clone(&cancelled)),
             };
             let risk = match ctx.tools.risk_of_call(&call) {
                 "low" => bbrt_protocol::RiskLevel::Low,
@@ -395,7 +420,7 @@ pub fn run_probe(
     wal.run_end(
         run_id,
         &RunEnd {
-            status: if cancelled {
+            status: if cancelled.load(Ordering::Relaxed) {
                 "cancelled"
             } else if result.ok {
                 "done"
@@ -677,14 +702,37 @@ fn last_text(history: &[Round]) -> String {
         .unwrap_or_default()
 }
 
-/// 流收集（单轮：文本 + 工具调用 + finish）
+/// 流收集的取消上下文（2026-12-03 停止立即生效）：逐事件泵宿主通道——
+/// Cancel 置旗即断流（此前 Cancel 只在步界 try_recv 消费，子 agent 在模型
+/// 流中途要点完本轮才响应）；泵出的 Input 攒入 pending_inputs，调用方在
+/// 步界注入（通道不能 peek，直收防丢）
+pub(crate) struct DrainCancel<'a> {
+    pub flag: &'a AtomicBool,
+    pub rx: &'a std::sync::mpsc::Receiver<BgHostMsg>,
+    pub pending_inputs: &'a mut Vec<String>,
+}
+
+/// 流收集（单轮：文本 + 工具调用 + finish）。cancel 在手时每事件间查取消旗
+/// 与宿主通道，置位即提前收口
 pub(crate) fn drain(
     stream: Box<dyn Iterator<Item = Result<StreamEvent, bbrt_aigw::AigwError>> + Send>,
+    mut cancel: Option<DrainCancel<'_>>,
 ) -> (String, Vec<ToolCallMsg>, FinishReason) {
     let mut text = String::new();
     let mut calls = vec![];
     let mut finish = FinishReason::Stop;
     for ev in stream {
+        if let Some(c) = cancel.as_mut() {
+            while let Ok(msg) = c.rx.try_recv() {
+                match msg {
+                    BgHostMsg::Input { text: t } => c.pending_inputs.push(t),
+                    BgHostMsg::Cancel { .. } => c.flag.store(true, Ordering::Relaxed),
+                }
+            }
+            if c.flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
         match ev {
             Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
             // 子代理思考增量不并入产物正文（2026-11-11）
@@ -810,5 +858,70 @@ mod tests {
         let mixed = format!("{}{}", "abc".repeat(3000), long);
         let out2 = clamp_summary(&mixed);
         assert!(out2.contains('…') || estimate_tokens(&mixed) <= PROBE_SUMMARY_TOKENS);
+    }
+
+    /// 流收集中断（2026-12-03 停止立即生效）：宿主 Cancel 经 drain 逐事件泵
+    /// 通道置旗即断流——此前 Cancel 只在步界消费，模型流中途要点完本轮才响应；
+    /// 泵出的 Input 攒 pending_inputs 不丢
+    #[test]
+    fn drain_breaks_promptly_on_cancel_and_pumps_inputs() {
+        use std::sync::mpsc::{channel, Receiver};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // 假流：每 20ms 一个 KeepAlive，永不 Done
+        struct SlowStream(std::time::Instant);
+        impl Iterator for SlowStream {
+            type Item = Result<StreamEvent, bbrt_aigw::AigwError>;
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.0.elapsed() > Duration::from_secs(30) {
+                    return Some(Ok(StreamEvent::Done {
+                        finish: FinishReason::Stop,
+                        usage: Default::default(),
+                        model: None,
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                Some(Ok(StreamEvent::KeepAlive))
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx): (_, Receiver<BgHostMsg>) = channel();
+        let mut pending: Vec<String> = vec![];
+        let setter = {
+            let cancelled = Arc::clone(&cancelled);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                let _ = tx.send(BgHostMsg::Input {
+                    text: "补充指令".into(),
+                });
+                let _ = tx.send(BgHostMsg::Cancel { graceful: true });
+                std::thread::sleep(Duration::from_millis(50));
+                cancelled.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let (text, calls, _finish) = drain(
+            Box::new(SlowStream(Instant::now())),
+            Some(DrainCancel {
+                flag: &cancelled,
+                rx: &rx,
+                pending_inputs: &mut pending,
+            }),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "取消后应立即断流，实际 {elapsed:?}"
+        );
+        assert_eq!(
+            pending,
+            vec!["补充指令".to_string()],
+            "泵出的补充指令应攒下"
+        );
+        assert!(text.is_empty() && calls.is_empty());
+        setter.join().unwrap();
     }
 }

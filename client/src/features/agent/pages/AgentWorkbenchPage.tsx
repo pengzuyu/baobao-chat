@@ -20,7 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Dropdown, Flex, FloatButton, Modal, Tag, Typography, message, theme, type MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Plus, ShieldCheck } from 'lucide-react';
+import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Pencil, Plus, ShieldCheck, X } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
@@ -137,6 +137,11 @@ export function AgentWorkbenchPage() {
   const workspaces = useAgentStore((s) => s.workspaces);
   const registerProject = useAgentStore((s) => s.registerProject);
   const sendText = useAgentStore((s) => s.sendText);
+  // 消息编辑重发（2026-12-03）：编辑目标 + 三动作（回填/取消/编辑发送）
+  const editTarget = useAgentStore((s) => s.editTarget);
+  const startEditMessage = useAgentStore((s) => s.startEditMessage);
+  const cancelEditMessage = useAgentStore((s) => s.cancelEditMessage);
+  const submitEdit = useAgentStore((s) => s.submitEdit);
   const respondPermission = useAgentStore((s) => s.respondPermission);
   const stopActive = useAgentStore((s) => s.stopActive);
   const setMode = useAgentStore((s) => s.setMode);
@@ -607,6 +612,16 @@ export function AgentWorkbenchPage() {
 
   // ---- 会话流渲染（D33 平铺流：AgentStreamView 分组分发；active=末回合运行中）----
   const turnActive = status !== undefined && TURN_ACTIVE_STATUSES.has(status);
+  // 消息编辑（2026-12-03）：回填输入框（store 整份替换草稿+登记编辑目标）；
+  // 回合运行中不可编辑（编辑发送会回退历史，须先停止）
+  const editingHere = !!activeSessionId && editTarget?.sessionId === activeSessionId;
+  const handleEditMessage = useCallback(
+    (user: Extract<StreamItem, { kind: 'user' }>) => {
+      if (!activeSessionId) return;
+      startEditMessage(activeSessionId, user);
+    },
+    [activeSessionId, startEditMessage],
+  );
   // 回到底部浮标：离底即常显；三态=离底新增计数 Badge/回合运行中红点/回底。
   // 样式=水平居中吸输入框上缘 + 扁平方形（用户口径 2026-11-18，非聊天页右下圆钮）。
   // 门控弹层在位时 bottom 随垫高上移（浮标不叠进弹层）
@@ -656,6 +671,9 @@ export function AgentWorkbenchPage() {
             active={turnActive}
             onShareTurn={embeddedConvId ? shareTurnToConv : undefined}
             onRetry={turnActive ? undefined : handleRetryTurn}
+            onEditMessage={handleEditMessage}
+            canEditMessages={!turnActive}
+            editingUserKey={editingHere ? editTarget?.userKey : undefined}
           />
         </div>
       </div>
@@ -676,15 +694,47 @@ export function AgentWorkbenchPage() {
     disabledHint: composerState.hint,
     canStop,
     // 发送即强制吸底（2026-12-01 用户口径：用户新发消息一定拉到最底——覆盖上滚
-    // 浏览历史中发送的场景；先行翻 stick 标志，提问行落流后 RO/轮询跟随自然接管）
+    // 浏览历史中发送的场景；先行翻 stick 标志，提问行落流后 RO/轮询跟随自然接管）。
+    // 编辑态（2026-12-03）发送=回退目标消息及其后全部回答再按新文本重发；
+    // 返回 false 时 Composer 快照还原草稿
     onSend: (text: string, attachments: AttachmentPayload[]) => {
       stickBottomRef.current = true;
       setAtBottom(true);
       setAwayCount(0);
       pinBottom();
+      if (editingHere) return submitEdit(activeSessionId ?? '', text, attachments);
       void sendText(text, attachments);
     },
     onStop: stopActive,
+    notice: editingHere ? (
+      <Flex
+        align="center"
+        gap={6}
+        style={{
+          marginBottom: 6,
+          padding: '5px 10px',
+          borderRadius: 8,
+          border: `1px solid ${token.colorPrimaryBorder}`,
+          background: `color-mix(in srgb, ${token.colorPrimary} 8%, transparent)`,
+          fontSize: 12,
+          color: token.colorPrimary,
+        }}
+      >
+        <Pencil size={12} aria-hidden />
+        <span style={{ flex: 1, minWidth: 0 }}>
+          正在编辑历史消息：发送后将替换该消息，并移除其后的全部回答（已改动的文件不回退）
+        </span>
+        <Button
+          variant="text"
+          size="small"
+          icon={<X size={12} aria-hidden />}
+          onClick={cancelEditMessage}
+          title="取消编辑（保留原消息与其回答）"
+        >
+          取消
+        </Button>
+      </Flex>
+    ) : undefined,
     commands: pluginCommands,
     statusInfo: (
       <ContextUsageMeter

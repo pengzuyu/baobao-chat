@@ -310,7 +310,8 @@ fn wal_attachments(payload: &serde_json::Value) -> Vec<bbrt_protocol::Attachment
 /// turn.start/end 行的 created_at 配对盖 user 条目 ts/turnDoneAt——折叠统计行
 /// 冻结用时回放还原；assistant.thinking → Reasoning（D33 思考回放批次）；
 /// turn.error → Error（2026-11-23：错误卡重开保留）；turn.limit → TurnLimit
-/// （2026-12-01 步数收口软化：提示卡重开保留）。
+/// （2026-12-01 步数收口软化：提示卡重开保留）；compaction.done → Compaction
+/// （2026-12-03：压缩灰条重开保留）。
 pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
     let mut items: Vec<HistoryItem> = Vec::new();
     let mut turn_started_at: Option<i64> = None;
@@ -393,6 +394,19 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     steps: payload.get("steps").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 });
             }
+            // 上下文压缩完成（2026-12-03）：重开回放「已压缩」灰条——压缩过程在
+            // 直播是瞬态条（compaction.event start→done 原位替换），凭此行重开可见
+            // 该回合压缩过上下文与释放量；文案在前端单源
+            "compaction.done" => items.push(HistoryItem::Compaction {
+                freed_tokens: payload
+                    .get("freed_tokens")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                degraded: payload
+                    .get("degraded")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+            }),
             "tool.call" => items.push(HistoryItem::Tool {
                 call_id: str_field("call_id").unwrap_or_default(),
                 tool: str_field("tool").unwrap_or_default(),
@@ -960,6 +974,48 @@ mod history_tests {
         assert_eq!(
             wal_history(&[ev(1, "turn.limit", r#"{}"#)]),
             vec![HistoryItem::TurnLimit { steps: 0 }]
+        );
+    }
+
+    /// 2026-12-03 压缩灰条：compaction.done → Compaction——重开回放还原「已压缩」
+    /// 灰条（直播是 compaction.event 瞬态条，start 不落盘）；recover() 不认此行
+    /// 不进模型上下文；旧行缺字段降级 0/false
+    #[test]
+    fn wal_history_projects_compaction() {
+        let events = vec![
+            ev_at(1, 1_000, "turn.start", r#"{}"#),
+            ev(2, "user.text", r#"{"text":"跑个长任务"}"#),
+            ev(3, "compaction.done", r#"{"freed_tokens":12300,"degraded":false}"#),
+            ev_at(
+                4,
+                4_000,
+                "turn.end",
+                r#"{"steps":30,"paused":false,"interrupted":false,"steps_exhausted":false,"reason":"completed"}"#,
+            ),
+        ];
+        assert_eq!(
+            wal_history(&events),
+            vec![
+                HistoryItem::User {
+                    text: "跑个长任务".into(),
+                    ts: Some(1_000),
+                    turn_done_at: Some(4_000),
+                    attachments: vec![],
+                    llm_calls: None,
+                },
+                HistoryItem::Compaction {
+                    freed_tokens: 12_300,
+                    degraded: false,
+                },
+            ]
+        );
+        // 旧行缺字段 → 0/false 降级不 panic
+        assert_eq!(
+            wal_history(&[ev(1, "compaction.done", r#"{}"#)]),
+            vec![HistoryItem::Compaction {
+                freed_tokens: 0,
+                degraded: false,
+            }]
         );
     }
 

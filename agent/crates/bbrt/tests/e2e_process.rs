@@ -1346,3 +1346,216 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     let _ = child3.kill();
     let _ = child3.wait();
 }
+
+/// 进程级端到端·消息回退（2026-12-03 工作台消息编辑重发）：两轮问答 →
+/// session.rollback 删第 0 条用户消息及其后全部事件 → session.history 断言
+/// 已截断（items 空）→ 新 user.message 后网关请求体断言：本轮输入在场、
+/// 被回退的用户消息与回答**均不在场**（模型上下文确已回退，仅对话历史回退、
+/// 文件不动）
+#[test]
+fn e2e_rollback_truncates_history_and_context() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("foo.txt"), "hello runtime").unwrap();
+
+    // 网关剧本（栈：pop 顺序与请求相反）+ 请求体捕获。三轮纯文本：前两轮
+    // 是被回退的问答，第三轮是回退后重问
+    let mk_round = |answer: &str| {
+        format!(
+            "{}{}{}",
+            sse_line(format!(r#"{{"choices":[{{"delta":{{"content":"{answer}"}}}}]}}"#).as_str()),
+            sse_line(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":12}}"#
+            ),
+            sse_line("[DONE]")
+        )
+    };
+    let script = Arc::new(Mutex::new(vec![
+        mk_round("第三轮回答"),
+        mk_round("第二轮回答内容"),
+        mk_round("第一轮回答内容"),
+    ]));
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let script = Arc::clone(&script);
+        let captured = Arc::clone(&captured);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Some(resp) = script.lock().unwrap().pop() else {
+                    break;
+                };
+                match read_http_request_body(&mut s) {
+                    Ok(body) => captured.lock().unwrap().push(body),
+                    Err(_) => continue,
+                }
+                write_sse(&mut s, &resp);
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: "sess-e2e-rb".into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+
+    // 两轮问答，各自等收口（stream.done + state(idle)）
+    for (id, q) in [
+        ("h-3", "第一问：读一下 foo.txt"),
+        ("h-4", "第二问：继续深入"),
+    ] {
+        send_msg(
+            &mut stdin,
+            id,
+            &HostToRuntime::UserMessage {
+                session_id: "sess-e2e-rb".into(),
+                text: q.into(),
+                attachments: vec![],
+                slash: None,
+                thinking: None,
+            },
+        );
+        let done = until(&pump, "stream.done", &mut seen);
+        assert_eq!(
+            done.payload.get("finishReason").and_then(|f| f.as_str()),
+            Some("stop")
+        );
+        let idle = until(&pump, "session.state", &mut seen);
+        assert_eq!(
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            Some("idle")
+        );
+    }
+    // 基线：第二轮请求含前两轮全部交换（上下文正常累积）
+    {
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "两轮各一次模型请求");
+        assert!(
+            bodies[1].contains("第一问"),
+            "第二轮请求应含第一问: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].contains("第一轮回答内容"),
+            "第二轮请求应含第一轮回答: {}",
+            bodies[1]
+        );
+    }
+
+    // 回退第 0 条用户消息及其后全部
+    send_msg(
+        &mut stdin,
+        "h-5",
+        &HostToRuntime::SessionRollback {
+            session_id: "sess-e2e-rb".into(),
+            user_index: 0,
+            expect_text: "第一问：读一下 foo.txt".into(),
+        },
+    );
+    let rb = until(&pump, "session.rollback.result", &mut seen);
+    assert_eq!(
+        rb.payload.get("sessionId").and_then(|s| s.as_str()),
+        Some("sess-e2e-rb")
+    );
+
+    // 历史投影已截断：items 为空
+    send_msg(
+        &mut stdin,
+        "h-6",
+        &HostToRuntime::SessionHistory {
+            session_id: "sess-e2e-rb".into(),
+        },
+    );
+    let hist = until(&pump, "session.history.result", &mut seen);
+    assert!(
+        hist.payload
+            .get("items")
+            .and_then(|i| i.as_array())
+            .is_some_and(|a| a.is_empty()),
+        "回退后历史应为空: {}",
+        hist.payload
+    );
+
+    // 回退后重问：请求体不含被回退交换
+    send_msg(
+        &mut stdin,
+        "h-7",
+        &HostToRuntime::UserMessage {
+            session_id: "sess-e2e-rb".into(),
+            text: "重问：读一下 foo.txt".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+    let done = until(&pump, "stream.done", &mut seen);
+    assert_eq!(
+        done.payload.get("finishReason").and_then(|f| f.as_str()),
+        Some("stop")
+    );
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        idle.payload.get("state").and_then(|s| s.as_str()),
+        Some("idle")
+    );
+    {
+        let bodies = captured.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 3, "回退后重问应再发一次请求");
+        let req = &bodies[2];
+        assert!(req.contains("重问"), "本轮输入应在场: {req}");
+        assert!(!req.contains("第一问"), "被回退的用户消息不得在场: {req}");
+        assert!(!req.contains("第二问"), "被回退的第二问不得在场: {req}");
+        assert!(
+            !req.contains("第一轮回答内容"),
+            "被回退的回答不得在场: {req}"
+        );
+        assert!(
+            !req.contains("第二轮回答内容"),
+            "被回退的第二轮回答不得在场: {req}"
+        );
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

@@ -17,9 +17,9 @@
  * - memo 逐条引用比较（appendDelta 保旧条目引用稳定是前提，2026-11-11 卡顿口径延续）
  */
 
-import { memo, useMemo, useState, type ReactNode } from 'react';
-import { Button, Spin, Typography, theme } from 'antd';
-import { AlertCircle, CheckCircle2, ChevronRight, CircleStop, RotateCcw, Send } from 'lucide-react';
+import { memo, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Button, Spin, Tooltip, Typography, theme } from 'antd';
+import { AlertCircle, Check, CheckCircle2, ChevronRight, CircleStop, Copy, RotateCcw, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
 import { agentStatsText, Elapsed, isPlanTool, isRecordTool } from '../../../../shared/components/AgentProcessCard';
 import { stagesFromStream } from '../../../im/agent/embedded';
@@ -302,6 +302,19 @@ export const TurnBlock = memo(
     /** 本回合「发送到聊天」已发态（2026-11-20）：成功后翻文案禁用（memo 内组件态，
      *  props 引用稳定时保留；切会话重挂即复位=可再发一条） */
     const [shared, setShared] = useState(false);
+    /** 最终回答悬停复制（2026-12-03 消息复制）：悬停最终正文显示右上角浮动复制钮，
+     *  拷最终正文 markdown 原文（MdCode 代码块同款 1.5s 已复制反馈态） */
+    const [answerHover, setAnswerHover] = useState(false);
+    const [answerCopied, setAnswerCopied] = useState(false);
+    const answerCopyTimer = useRef<number | null>(null);
+    const copyAnswer = () => {
+      if (!lastAnswer) return;
+      void navigator.clipboard.writeText(lastAnswer.text).then(() => {
+        setAnswerCopied(true);
+        if (answerCopyTimer.current !== null) window.clearTimeout(answerCopyTimer.current);
+        answerCopyTimer.current = window.setTimeout(() => setAnswerCopied(false), 1500);
+      });
+    };
     const showProcess = active || expanded || hasBlocking;
     // 运行计时锚点=回合起点 user.ts（store 持久，切会话/切页面重挂不归零；
     // 旧行缺 ts=0 兜底挂载时刻，每回合只算一次防父级重渲漂移）
@@ -361,9 +374,44 @@ export const TurnBlock = memo(
             {renderStreamItems(processItems, onRespond, undefined, onRetry)}
           </div>
         ) : null}
-        {/* 最终正文：常开 + 流式光标 */}
+        {/* 最终正文：常开 + 流式光标；悬停右上角浮动复制钮（2026-12-03，流式未完不显示） */}
         {lastAnswer ? (
-          <div style={{ position: 'relative', minWidth: 0 }}>
+          <div
+            data-testid="agent-answer-wrap"
+            style={{ position: 'relative', minWidth: 0 }}
+            onMouseEnter={() => setAnswerHover(true)}
+            onMouseLeave={() => setAnswerHover(false)}
+          >
+            {!lastAnswer.streaming && (answerHover || answerCopied) ? (
+              <Tooltip title={answerCopied ? '已复制' : '复制回答'} mouseEnterDelay={0.3}>
+                <button
+                  type="button"
+                  aria-label={answerCopied ? '已复制' : '复制回答'}
+                  data-testid="agent-answer-copy"
+                  onClick={copyAnswer}
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 0,
+                    transform: 'translateY(-100%)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    width: 24,
+                    height: 24,
+                    padding: 0,
+                    border: 'none',
+                    borderRadius: 6,
+                    background: 'transparent',
+                    cursor: 'pointer',
+                    color: answerCopied ? token.colorSuccess : token.colorTextTertiary,
+                    zIndex: 2,
+                  }}
+                >
+                  {answerCopied ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                </button>
+              </Tooltip>
+            ) : null}
             <MarkdownText text={lastAnswer.text} />
             {active && lastAnswer.streaming ? (
               <span

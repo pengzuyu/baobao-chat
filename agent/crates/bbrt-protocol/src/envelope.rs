@@ -494,6 +494,14 @@ pub enum HistoryItem {
     /// 用户能看到上轮为何停在半路；文案在前端单源）
     #[serde(rename = "turnInterrupted")]
     TurnInterrupted,
+    /// 上下文压缩完成（compaction.done WAL 行投影；2026-12-03：压缩此前完全
+    /// 无 UI——直播靠 compaction.event 瞬态条，重开凭此行还原「已压缩」灰条；
+    /// recover 不认此行不进模型上下文；文案在前端单源；旧 WAL 行无此类型）
+    #[serde(rename = "compaction", rename_all = "camelCase")]
+    Compaction {
+        freed_tokens: u64,
+        degraded: bool,
+    },
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
     Tool {
@@ -787,6 +795,20 @@ pub enum HostToRuntime {
     /// 授权/审计索引/沙箱违规/run 子表 + 审计 JSONL 文件），不可恢复
     #[serde(rename = "session.delete", rename_all = "camelCase")]
     SessionDelete { session_id: String },
+
+    /// 消息回退（2026-12-03 工作台消息编辑重发；REQ→session.rollback.result）。
+    /// 删除第 user_index 条（0 起，按 WAL user.text 行计数）用户消息**及其后全部
+    /// 事件**（物理删除，FTS/run 子表随之清理），内存历史按 WAL 重建——只回退
+    /// 对话历史，不动 agent 已修改的文件。expect_text=被回退消息的原文（前端
+    /// 从流条目携带）——不符回 8003（防流/WAL 漂移误删）。回合进行中拒绝 8002
+    #[serde(rename = "session.rollback", rename_all = "camelCase")]
+    SessionRollback {
+        session_id: String,
+        /// 目标用户消息序数（0 起，按 WAL user.text 行计）
+        user_index: usize,
+        /// 目标消息原文校验（不符 8003）
+        expect_text: String,
+    },
 
     /// agent 票发放/续签（NTF；D38 §3.5 票据代——全受众同批下发，齐进齐出；
     /// token 仅此通道，不过 WebView/不下发子进程）
@@ -1247,6 +1269,11 @@ pub enum RuntimeToHost {
     /// session.delete 回执（会话不存在回 Error 8001、回合进行中回 8002）
     #[serde(rename = "session.deleted", rename_all = "camelCase")]
     SessionDeleted { session_id: String },
+
+    /// session.rollback 回执（2026-12-03 消息回退；目标不存在/文本不符回 8003、
+    /// 回合进行中回 8002、会话不存在回 8001）
+    #[serde(rename = "session.rollback.result", rename_all = "camelCase")]
+    SessionRollbackResult { session_id: String },
 
     /// session.history 回执（seq 升序；空=无历史或会话不存在）。
     /// D36：lastUsage=WAL 最后一条 assistant.done 的用量（重启后输入框状态条恢复；

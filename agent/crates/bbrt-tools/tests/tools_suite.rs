@@ -99,6 +99,7 @@ fn call(name: &str, args: serde_json::Value) -> ToolInvocation {
         name: name.into(),
         args_json: serde_json::to_string(&args).unwrap(),
         session_id: "sess-test".into(),
+        cancel: None,
     }
 }
 
@@ -477,7 +478,11 @@ fn grep_files_正则命中带行号() {
     let f = Fixture::new();
     fs::create_dir_all(f.ws.path().join("deep").join("deeper")).unwrap();
     fs::write(f.ws.path().join("top.md"), "nothing here\n").unwrap();
-    fs::write(f.ws.path().join("deep").join("m1.rs"), "fn needle() {}\nother\n").unwrap();
+    fs::write(
+        f.ws.path().join("deep").join("m1.rs"),
+        "fn needle() {}\nother\n",
+    )
+    .unwrap();
     fs::write(
         f.ws.path().join("deep").join("deeper").join("m2.rs"),
         "x\nneedle_found\nneedle_again\n",
@@ -490,7 +495,10 @@ fn grep_files_正则命中带行号() {
     ));
     assert!(!truncated);
     // 行号格式 path:line:text；正则词尾匹配全中
-    assert!(summary.contains("m1.rs:1:fn needle() {}"), "命中行格式: {summary}");
+    assert!(
+        summary.contains("m1.rs:1:fn needle() {}"),
+        "命中行格式: {summary}"
+    );
     assert!(summary.contains("m2.rs:2:needle_found"));
     assert!(summary.contains("m2.rs:3:needle_again"));
     assert!(!summary.contains("top.md"), "未命中文件不应出现");
@@ -667,7 +675,10 @@ fn grep_files_多字节截断不panic() {
         PermissionMode::Ask,
         &call("grep_files", serde_json::json!({"pattern": "needle"})),
     ));
-    assert!(summary.contains("a2a-doc.md"), "命中文件应在结果中: {summary}");
+    assert!(
+        summary.contains("a2a-doc.md"),
+        "命中文件应在结果中: {summary}"
+    );
     assert!(!summary.contains('\u{FFFD}'), "不得切半字符: {summary}");
     let first = summary.lines().next().unwrap_or("");
     let body = first.rsplit(':').next().unwrap_or("");
@@ -1164,7 +1175,10 @@ fn run_command_git_只读子命令ask直执行() {
         ),
     ));
     assert_eq!(exit_code, Some(0), "git 输出: {summary}");
-    assert!(summary.contains("?? README.md"), "porcelain 输出: {summary}");
+    assert!(
+        summary.contains("?? README.md"),
+        "porcelain 输出: {summary}"
+    );
     assert!(summary.contains("## "), "分支头行: {summary}");
 }
 
@@ -1326,6 +1340,7 @@ fn mcp_dispatch_degrades_to_8002() {
         name: "mcp.fake.echo".into(),
         args_json: "{}".into(),
         session_id: "s".into(),
+        cancel: None,
     };
     match ex.execute(bbrt_sec::gate::PermissionMode::Ask, &c) {
         ToolOutcome::Blocked { code, .. } => assert_eq!(code, 8002),
@@ -1343,6 +1358,7 @@ fn call_in(name: &str, args: serde_json::Value, session: &str) -> ToolInvocation
         name: name.into(),
         args_json: serde_json::to_string(&args).unwrap(),
         session_id: session.into(),
+        cancel: None,
     }
 }
 
@@ -1747,7 +1763,11 @@ fn agents_md_whitelist_resolves_per_session_workspace() {
     let ex = PipelineExecutor::new(Arc::new(cfg));
 
     // ① 项目会话：白名单命中 → WhitelistCommand（risk=low）
-    let c = call_in("run_command", serde_json::json!({"command": "cargo test --lib"}), "sess-a");
+    let c = call_in(
+        "run_command",
+        serde_json::json!({"command": "cargo test --lib"}),
+        "sess-a",
+    );
     assert_eq!(ex.risk_of_call(&c), "low", "白名单命中应为 low");
     // ask 档确认卡走白名单通道（区别于任意命令文案）
     match ex.check(PermissionMode::Ask, &c) {
@@ -1762,9 +1782,17 @@ fn agents_md_whitelist_resolves_per_session_workspace() {
         serde_json::json!({"command": "cargo test && ls /"}),
         "sess-a",
     );
-    assert_eq!(ex.risk_of_call(&compound), "medium", "复合形态应守卫回任意命令");
+    assert_eq!(
+        ex.risk_of_call(&compound),
+        "medium",
+        "复合形态应守卫回任意命令"
+    );
     // ③ 只读命令不依赖白名单（P1 分类器优先）：ls 仍 low
-    let ls = call_in("run_command", serde_json::json!({"command": "ls -la"}), "sess-a");
+    let ls = call_in(
+        "run_command",
+        serde_json::json!({"command": "ls -la"}),
+        "sess-a",
+    );
     assert_eq!(ex.risk_of_call(&ls), "low", "只读分类器应先行");
     // ④ 日常会话无 AGENTS.md：cargo test 不误命中（任意命令档）
     let daily_call = call_in(
@@ -1772,7 +1800,11 @@ fn agents_md_whitelist_resolves_per_session_workspace() {
         serde_json::json!({"command": "cargo test --lib"}),
         "sess-daily",
     );
-    assert_eq!(ex.risk_of_call(&daily_call), "medium", "日常会话不应命中项目白名单");
+    assert_eq!(
+        ex.risk_of_call(&daily_call),
+        "medium",
+        "日常会话不应命中项目白名单"
+    );
 }
 
 /// AGENTS.md 编辑后（mtime 变化）会话内即时生效：新增条目马上命中
@@ -1790,7 +1822,11 @@ fn agents_md_whitelist_reloads_on_change() {
     reg.set("sess-a", Some(proj.path().to_path_buf()));
     cfg.session_workspaces = Some(reg);
     let ex = PipelineExecutor::new(Arc::new(cfg));
-    let go = call_in("run_command", serde_json::json!({"command": "go vet ./..."}), "sess-a");
+    let go = call_in(
+        "run_command",
+        serde_json::json!({"command": "go vet ./..."}),
+        "sess-a",
+    );
     assert_eq!(ex.risk_of_call(&go), "medium", "未声明前不应命中");
     // mtime 粒度秒级——确保 mtime 变化再重写（有的文件系统 mtime 精度 1s）
     std::thread::sleep(std::time::Duration::from_millis(1100));

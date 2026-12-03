@@ -2848,3 +2848,282 @@ fn todo_empty_list_clears_plan() {
     assert!(seen[2].last().unwrap().1.contains("计划已清空"));
     assert!(!report.plan_nudged);
 }
+
+/// 主循环构造的工具调用携带会话中断旗（2026-12-03 停止立即生效）：
+/// 执行层（pipeline run_command 分片轮询）靠 invocation.cancel 感知「停止」
+/// ——旗没传到位=取消语义整链失效。断言捕获到的令牌与 manager.interrupt
+/// 置位的是同一面旗（置位后捕获侧读到 true）
+#[test]
+fn tool_invocations_carry_session_interrupt_flag() {
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: Some("run_command".into()),
+    });
+    let tools = Arc::new(CancelProbeTools::default());
+    let d = LoopDeps {
+        model,
+        tools: tools.clone(),
+        memory: None,
+        wal: Arc::new(NoopEventLog),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        budget: BudgetConfig::default(),
+    };
+    let mgr = Arc::new(SessionManager::new(d, None));
+    mgr.start(
+        "s-flag".into(),
+        StartParams {
+            workspace: "/w".into(),
+            mode: PermissionMode::Ask,
+            model_override: None,
+            title: "t".into(),
+            restored: None,
+            unattended: false,
+            scene: Default::default(),
+        },
+    )
+    .unwrap();
+    let turn_mgr = Arc::clone(&mgr);
+    let turn = std::thread::spawn(move || turn_mgr.run_turn("s-flag", "跑个命令", None).unwrap());
+    // 等工具被调到一次（令牌已捕获）
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while tools.captured.lock().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "3s 内未捕获工具调用");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let flag = tools.captured.lock().unwrap().clone().expect("已捕获");
+    assert!(
+        flag.is_some(),
+        "主循环工具调用必须携带取消令牌（执行层靠它停止即杀）"
+    );
+    // 停止后：捕获到的令牌被置位=与 manager.interrupt 同一 Arc
+    mgr.interrupt("s-flag").unwrap();
+    let flag = flag.expect("Some 已断言");
+    turn.join().unwrap();
+    assert!(
+        flag.load(std::sync::atomic::Ordering::Relaxed),
+        "captured 令牌应与 manager.interrupt_flag 同源（interrupt 后读到置位）"
+    );
+}
+
+/// 捕获取消令牌的工具桩：execute 记下 invocation.cancel 供断言
+#[derive(Default)]
+struct CancelProbeTools {
+    captured: Mutex<Option<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>>,
+}
+impl ToolExecutor for CancelProbeTools {
+    fn check(&self, _mode: PermissionMode, _call: &ToolInvocation) -> CheckOutcome {
+        CheckOutcome::Allow {
+            source: "matrix".into(),
+        }
+    }
+    fn execute(&self, _mode: PermissionMode, call: &ToolInvocation) -> ToolOutcome {
+        *self.captured.lock().unwrap() = Some(call.cancel.clone());
+        // 模拟在途执行（令牌置位后由 pipeline 负责杀——本桩只验证传导）
+        ToolOutcome::Ok {
+            summary: "ok".into(),
+            truncated: false,
+            exit_code: Some(0),
+            duration_ms: 1,
+        }
+    }
+    fn record_grant(
+        &self,
+        _m: PermissionMode,
+        _c: &ToolInvocation,
+        _s: GrantScope,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "run_command".into(),
+            description: "跑命令".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+        }]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 消息回退（2026-12-03 session.rollback：工作台消息编辑重发）
+// ---------------------------------------------------------------------------
+
+/// manager 级回退闭环（真实 Store 同挂 deps.wal 与 manager 持久层，bin 同款装配）：
+/// 两回合后回退到第 0 条用户消息——WAL 物理截断到回合前、内存历史重建，
+/// 随后第三回合正常跑（runner 在位=空闲态可回退）
+#[test]
+fn rollback_to_user_truncates_wal_and_allows_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        bbrt_store::Store::open(&dir.path().join("runtime.db")).unwrap(),
+    ));
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: None,
+    });
+    let tools = Arc::new(FakeTools {
+        confirm: false,
+        executed: Mutex::new(vec![]),
+        fail: false,
+    });
+    let wal: Arc<dyn EventLog> = store.clone();
+    let mgr = Arc::new(SessionManager::new(
+        LoopDeps {
+            model,
+            tools,
+            memory: None,
+            wal,
+            sink: sink.clone(),
+            skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+            budget: BudgetConfig::default(),
+        },
+        Some(store.clone()),
+    ));
+    mgr.start(
+        "s-rb".into(),
+        StartParams {
+            workspace: dir.path().display().to_string(),
+            mode: PermissionMode::Ask,
+            model_override: None,
+            title: "t".into(),
+            restored: None,
+            unattended: false,
+            scene: Scene::default(),
+        },
+    )
+    .unwrap();
+    mgr.run_turn("s-rb", "第一个问题", None).unwrap();
+    mgr.run_turn("s-rb", "第二个问题", None).unwrap();
+    let user_texts = |store: &Arc<Mutex<bbrt_store::Store>>| -> Vec<String> {
+        let store = store.lock().unwrap();
+        store
+            .events_after("s-rb", 0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.type_ == "user.text")
+            .map(|e| {
+                serde_json::from_str::<serde_json::Value>(&e.payload).unwrap()["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        user_texts(&store),
+        vec!["第一个问题".to_string(), "第二个问题".to_string()]
+    );
+
+    // 回退第 0 条：两条 user.text 及其后全部事件删除（含 session.start 保留）
+    mgr.rollback_to_user("s-rb", 0, "第一个问题").unwrap();
+    {
+        let store = store.lock().unwrap();
+        let left = store.events_after("s-rb", 0, 10_000).unwrap();
+        assert!(
+            left.iter().all(|e| e.type_ == "session.start"),
+            "回退后应只剩 session.start 起点行，实际: {:?}",
+            left.iter().map(|e| e.type_.clone()).collect::<Vec<_>>()
+        );
+    }
+    assert!(user_texts(&store).is_empty());
+
+    // 重建后的内存历史可继续正常回合（第三回合照常落 WAL）
+    mgr.run_turn("s-rb", "第三个问题", None).unwrap();
+    assert_eq!(user_texts(&store), vec!["第三个问题".to_string()]);
+}
+
+/// 回退守门：回合进行中拒绝 Busy；序数越界/原文不符拒绝 Mismatch；
+/// 未知会话拒绝 NotFound——三者都不动 WAL
+#[test]
+fn rollback_guards_busy_mismatch_notfound() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        bbrt_store::Store::open(&dir.path().join("runtime.db")).unwrap(),
+    ));
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: Some("run_command".into()),
+    });
+    // confirm=true → 阻塞在等审批（runner 被取走的窗口）
+    let tools = Arc::new(FakeTools {
+        confirm: true,
+        executed: Mutex::new(vec![]),
+        fail: false,
+    });
+    let wal: Arc<dyn EventLog> = store.clone();
+    let mgr = Arc::new(SessionManager::new(
+        LoopDeps {
+            model,
+            tools: tools.clone(),
+            memory: None,
+            wal,
+            sink: sink.clone(),
+            skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+            budget: BudgetConfig::default(),
+        },
+        Some(store.clone()),
+    ));
+    mgr.start(
+        "s-rg".into(),
+        StartParams {
+            workspace: dir.path().display().to_string(),
+            mode: PermissionMode::Ask,
+            model_override: None,
+            title: "t".into(),
+            restored: None,
+            unattended: false,
+            scene: Scene::default(),
+        },
+    )
+    .unwrap();
+    let turn_mgr = Arc::clone(&mgr);
+    let turn = std::thread::spawn(move || turn_mgr.run_turn("s-rg", "跑个命令", None).unwrap());
+    // 等审批卡出现（=runner 已被取走）
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !events_of(sink.as_ref())
+        .iter()
+        .any(|e| matches!(e, SessionEvent::PermissionRequest { .. }))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "3s 内未出现审批卡，turn 未进入等待"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let err = mgr.rollback_to_user("s-rg", 0, "跑个命令").unwrap_err();
+    assert!(matches!(err, bbrt_session::manager::ManagerError::Busy(_)));
+    // 等审批不超时（2026-11-25 拍板），join 前先 interrupt 作废未决审批收口
+    // （与真实「停止→回退」用户流程同构）
+    mgr.interrupt("s-rg").unwrap();
+    turn.join().unwrap();
+
+    // 空闲后：序数越界与原文不符 → Mismatch；未知会话 → NotFound；WAL 未动
+    let err = mgr.rollback_to_user("s-rg", 5, "跑个命令").unwrap_err();
+    assert!(matches!(
+        err,
+        bbrt_session::manager::ManagerError::Mismatch(_)
+    ));
+    let err = mgr.rollback_to_user("s-rg", 0, "不是原文").unwrap_err();
+    assert!(matches!(
+        err,
+        bbrt_session::manager::ManagerError::Mismatch(_)
+    ));
+    let err = mgr.rollback_to_user("s-无", 0, "x").unwrap_err();
+    assert!(matches!(
+        err,
+        bbrt_session::manager::ManagerError::NotFound(_)
+    ));
+    let n_user = {
+        let store = store.lock().unwrap();
+        store
+            .events_after("s-rg", 0, 10_000)
+            .unwrap()
+            .iter()
+            .filter(|e| e.type_ == "user.text")
+            .count()
+    };
+    assert_eq!(n_user, 1, "守门失败路径不得动 WAL");
+}

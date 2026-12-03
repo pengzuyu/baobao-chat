@@ -367,6 +367,12 @@ export class MockAgentBridge implements AgentBridge {
     return { items: [] };
   }
 
+  async rollbackMessage(_sessionId: string, _userIndex: number, _expectText: string): Promise<void> {
+    // mock 无 WAL：回退的本地流截断由 store submitEdit 完成（真实链路 RT 物理删
+    // WAL + 重建内存历史，回执即刷新信号）——此处仅模拟一次同步回执延迟
+    await delay(80);
+  }
+
   async loadRunHistory(_runId: string): Promise<HistoryItem[]> {
     // D33：mock 剧本 trace 不落 WAL——回放返回空（侧栏直播期可见）
     return [];

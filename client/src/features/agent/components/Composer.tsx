@@ -66,11 +66,13 @@ interface ComposerProps {
   modelPicker?: ReactNode;
   /** 运行态状态条（D36：上下文消耗/占比/缓存命中；页面注入 ContextUsageMeter） */
   statusInfo?: ReactNode;
+  /** 顶部提示条（输入框上方、附件区之下；2026-12-03「正在编辑历史消息」回退语义提示） */
+  notice?: ReactNode;
   /** 插件斜杠命令表（D22/L5；空表=功能关闭零成本） */
   commands?: PluginCommand[];
 }
 
-export function Composer({ draftKey, disabled, disabledHint, centered = false, autoFocus = false, canStop, onSend, onStop, modePicker, modelPicker, statusInfo, commands = [] }: ComposerProps) {
+export function Composer({ draftKey, disabled, disabledHint, centered = false, autoFocus = false, canStop, onSend, onStop, modePicker, modelPicker, statusInfo, notice, commands = [] }: ComposerProps) {
   const { token } = theme.useToken();
   // 文字/附件待发区=受控草稿（store 按上下文键保存）；只订阅本键，其它上下文的草稿
   // 变化不波及本实例
@@ -304,6 +306,7 @@ export function Composer({ draftKey, disabled, disabledHint, centered = false, a
           ))}
         </div>
       ) : null}
+      {notice}
       <Input.TextArea
         ref={taRef}
         value={text}

@@ -1,5 +1,5 @@
-//! 流收集槽位语义（2026-12-02 并行 tool_call 错配修复）与 [Plugin status]
-//! 健康注入的端到端用例（bbrt-session 侧）。
+//! 流收集槽位语义（2026-12-02 并行 tool_call 错配修复）的端到端用例
+//! （bbrt-session 侧）。
 //!
 //! 背景：D11 起实时收集是「ToolCallBegin 按到达顺序 push + ToolCallDelta 按
 //! index 取条目」——两规则不对称：上游 Begin 不按 index 序到达时参数写错
@@ -7,8 +7,8 @@
 //! 合法 JSON / missing query」）。单调用（index 恒 0）两写法等价，并行批次
 //! 才有分歧。修复对齐 merge_stream_events 落历史路径的槽位语义。
 //!
-//! 健康注入：断连 MCP server 非空时每轮请求尾部追加 [Plugin status] system
-//! 段（模型据此如实告知用户，不再静默换工具）；空清单零注入。
+//! 插件断连主动通知（[Plugin status] 每轮注入）2026-12-03 已整段退役：断连
+//! 感知走调用时 8002 点名报错（用例见 bbrt-tools pipeline.rs plugin_status_tests）。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,7 +32,7 @@ impl SessionSink for CollectSink {
 }
 
 /// 剧本模型：第 0 轮发「乱序 Begin + 交错 Delta」的并行双调用流，其余轮纯文本
-/// 收尾。请求消息序列存档（健康注入断言用）
+/// 收尾。请求消息序列存档
 struct SlotModel {
     calls: AtomicUsize,
     seen_requests: Mutex<Vec<Vec<ChatMessage>>>,
@@ -158,7 +158,6 @@ impl ChatClient for OrphanModel {
 /// 工具执行记录（name, args_json）
 struct RecordingTools {
     executed: Mutex<Vec<(String, String)>>,
-    disconnected: Vec<(String, String)>,
 }
 impl ToolExecutor for RecordingTools {
     fn check(&self, _mode: PermissionMode, _call: &ToolInvocation) -> CheckOutcome {
@@ -200,9 +199,6 @@ impl ToolExecutor for RecordingTools {
             },
         ]
     }
-    fn mcp_disconnected(&self) -> Vec<(String, String)> {
-        self.disconnected.clone()
-    }
 }
 
 fn deps<M: ChatClient + 'static>(
@@ -232,7 +228,6 @@ fn parallel_tool_calls_pair_args_by_index() {
     });
     let tools = Arc::new(RecordingTools {
         executed: Mutex::new(vec![]),
-        disconnected: vec![],
     });
     let d = deps(model, tools.clone(), sink);
 
@@ -267,7 +262,6 @@ fn orphan_delta_is_kept() {
     });
     let tools = Arc::new(RecordingTools {
         executed: Mutex::new(vec![]),
-        disconnected: vec![],
     });
     let d = deps(model, tools.clone(), sink);
 
@@ -287,11 +281,11 @@ fn orphan_delta_is_kept() {
     assert_eq!(report.tool_calls, 1, "孤儿调用计一次");
 }
 
-/// 健康注入：断连清单非空 → 每轮请求尾部带 [Plugin status] system 段；
-/// 对照（空清单）→ 无该段
+/// [Plugin status] 注入退役（2026-12-03 用户拍板）：任何请求尾部都不再出现
+/// 该段——断连感知走调用时 8002 点名（bbrt-tools pipeline.rs plugin_status_tests）
 #[test]
-fn plugin_status_injected_when_disconnected() {
-    // 有断连：断言注入
+fn plugin_status_injection_retired() {
+    // 有断连（fake 已不再暴露断连清单，构造纯工具桩）：
     let sink = Arc::new(CollectSink::default());
     let model = Arc::new(SlotModel {
         calls: AtomicUsize::new(0),
@@ -299,7 +293,6 @@ fn plugin_status_injected_when_disconnected() {
     });
     let tools = Arc::new(RecordingTools {
         executed: Mutex::new(vec![]),
-        disconnected: vec![("phebs".into(), "plugin 代码检索 v0.3.0, http".into())],
     });
     let d = deps(model.clone(), tools, sink);
     let mut runner = SessionRunner::new(
@@ -310,41 +303,11 @@ fn plugin_status_injected_when_disconnected() {
     );
     runner.run_turn("并行查两个", &d, None);
 
+    // [Plugin status] 主动注入已退役（2026-12-03）：请求尾部不应再出现该段
     let requests = model.seen_requests.lock().unwrap().clone();
     assert!(!requests.is_empty(), "至少发出一轮请求");
-    for messages in &requests {
-        let last = messages.last().expect("消息序列非空");
-        assert_eq!(last.role, "system", "每轮尾部应是 system 段：{messages:?}");
-        let text = match &last.content {
-            bbrt_aigw::MessageContent::Text(t) => t.clone(),
-            _ => String::new(),
-        };
-        assert!(text.contains("[Plugin status]"), "{text}");
-        assert!(text.contains("phebs"), "{text}");
-        assert!(text.contains("disconnected"), "{text}");
-    }
-
-    // 对照：无断连 → 零注入
-    let sink2 = Arc::new(CollectSink::default());
-    let model2 = Arc::new(SlotModel {
-        calls: AtomicUsize::new(0),
-        seen_requests: Mutex::new(vec![]),
-    });
-    let tools2 = Arc::new(RecordingTools {
-        executed: Mutex::new(vec![]),
-        disconnected: vec![],
-    });
-    let d2 = deps(model2.clone(), tools2, sink2);
-    let mut runner2 = SessionRunner::new(
-        "s-status-2".into(),
-        "/tmp/ws".into(),
-        PermissionMode::Ask,
-        None,
-    );
-    runner2.run_turn("并行查两个", &d2, None);
-    let requests2 = model2.seen_requests.lock().unwrap().clone();
-    let has_status = requests2.iter().flatten().any(|m| {
+    let has_status = requests.iter().flatten().any(|m| {
         matches!(&m.content, bbrt_aigw::MessageContent::Text(t) if t.contains("[Plugin status]"))
     });
-    assert!(!has_status, "健康时不应注入：{requests2:?}");
+    assert!(!has_status, "退役后不应再注入：{requests:?}");
 }

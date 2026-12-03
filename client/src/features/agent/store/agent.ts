@@ -25,6 +25,7 @@ import type {
 import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
 import type { AttachmentPayload, TurnEndInfo } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
+import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
 import type { StripItem } from '../../../shared/attachments/components';
 
@@ -216,6 +217,20 @@ interface AgentState {
   patchDraft: (key: string, patch: Partial<ComposerDraft> | ((prev: ComposerDraft) => Partial<ComposerDraft>)) => void;
   /** 整份摘除（发送成功=草稿已消费；删除会话连带清理） */
   clearDraft: (key: string) => void;
+
+  /** 消息编辑态（2026-12-03 工作台消息编辑重发）：被编辑用户条目定位 + 原文校验
+   *  （提交时经 RT session.rollback 回退该条及其后全部回答再按新文本重发）。
+   *  null=非编辑态；切会话保留（提示条只在匹配会话渲染） */
+  editTarget: { sessionId: string; userKey: string; text: string } | null;
+  /** 进入编辑态：消息文本+附件整份回填输入框（原草稿清空后填充） */
+  startEditMessage: (sessionId: string, item: { key: string; text: string; attachments?: AttachmentPayload[] }) => void;
+  /** 取消编辑态（提示条「取消」；编辑发送成功同样清场） */
+  cancelEditMessage: () => void;
+  /** 编辑重发：RT 回退目标消息及其后全部（物理删 WAL+重建内存历史，回执即刷新
+   *  信号）→ 本地流同步截断 → embedded 会话清理 IM 侧被回退轮的旧气泡/旧卡 →
+   *  按原来源重发（原为 IM 提问走 sendTextTo 重落气泡/卡，否则 sendText）。
+   *  返回 false=回退失败（编辑态已清，草稿由 Composer 快照还原） */
+  submitEdit: (sessionId: string, text: string, attachments: AttachmentPayload[]) => Promise<boolean>;
 
   /** 思考强度档位（2026-11-11 zcode 同款三档；全局用户选择，随每条消息下发）。
    *  2026-11-26 起本地持久化——选择即记住，重开沿用 */
@@ -522,6 +537,18 @@ const TRUNCATED_HINT = '回复达到输出长度上限被截断，可回复「�
  *  看着像正常说完，没有任何「被你停掉」的标记） */
 const INTERRUPTED_HINT = '已停止：你手动中断了本轮，可继续追问';
 
+/** 上下文压缩提示文案（单源：直播 compactionEvent 瞬态条与重开回放 compaction 行
+ *  共用——2026-12-03：压缩是步间同步调用（25-85s 静默），此前完全无 UI，界面静止
+ *  =「回答像断掉」观感的主构成）。degraded=摘要失败降级为截断 */
+const COMPACTING_HINT = '正在压缩上下文…';
+
+function compactionHint(freedTokens: number, degraded: boolean): string {
+  if (degraded) return '上下文压缩失败，已降级为截断保留最近轮次';
+  if (freedTokens >= 1000) return `已压缩上下文，释放约 ${Math.round(freedTokens / 100) / 10}k tokens`;
+  if (freedTokens > 0) return `已压缩上下文，释放约 ${freedTokens} tokens`;
+  return '已压缩上下文';
+}
+
 /** 未决门控作废（2026-12-02 用户报修「审批/提问弹窗在停止后没有一起关闭」）：
  *  回合收口后不可能再有未决审批/提问——运行时的等待循环必先作废（cancelled）。
  *  三道保证里的前两道在此：点「停止」本地先行（运行时要等 1s 轮询才回传 cancelled，
@@ -563,6 +590,9 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
     case 'turnInterrupted':
       // 用户中断提示（2026-12-02）：重开回放与直播同文案（INTERRUPTED_HINT 单源）
       return { kind: 'system', key: `h-i${i}`, text: INTERRUPTED_HINT, reason: 'user-interrupt' };
+    case 'compaction':
+      // 压缩完成灰条（2026-12-03）：重开回放与直播 done 同文案（compactionHint 单源）
+      return { kind: 'system', key: `h-c${i}`, text: compactionHint(it.freedTokens, it.degraded) };
     case 'tool':
       return {
         kind: 'tool',
@@ -791,6 +821,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   dockActiveBySession: {},
   dockCollapsed: readDockCollapsed(),
   drafts: {},
+  editTarget: null,
 
   workspaces: [],
   workspacesLoading: false,
@@ -967,6 +998,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         dockTabs: s.dockTabs.filter((t) => t.sessionId !== sid),
         // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
         drafts: prune(s.drafts, draftKeyForSession(sid)),
+        // 消息编辑态指向被删会话时一并清（2026-12-03）
+        editTarget: s.editTarget?.sessionId === sid ? null : s.editTarget,
         activeSessionId: s.activeSessionId === sid ? null : s.activeSessionId,
       };
     });
@@ -1021,6 +1054,72 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       throw err;
     }
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
+  },
+
+  startEditMessage: (sid, item) => {
+    const key = draftKeyForSession(sid);
+    // 整份替换（清空后填充）：文字+附件都以被编辑消息为准，原草稿作废；
+    // mode 草稿（新建页随行档位）不属于本键，原样保留
+    set((s) => ({
+      drafts: { ...s.drafts, [key]: { text: item.text, attachments: item.attachments ?? [], mode: s.drafts[key]?.mode } },
+      editTarget: { sessionId: sid, userKey: item.key, text: item.text },
+    }));
+  },
+
+  cancelEditMessage: () => set({ editTarget: null }),
+
+  submitEdit: async (sid, text, attachments) => {
+    const target = get().editTarget;
+    if (!target || target.sessionId !== sid) return false;
+    const items = get().streams[sid] ?? [];
+    const idx = items.findIndex((it) => it.kind === 'user' && it.key === target.userKey);
+    if (idx < 0) {
+      // 目标条目已不在（其它操作清过流）：退出编辑态，按普通发送处理
+      set({ editTarget: null });
+      return false;
+    }
+    const targetItem = items[idx];
+    if (targetItem.kind !== 'user') return false;
+    // WAL 侧定位：第 ordinal 条 user.text（流与 WAL 1:1，expectText 校验兜漂移）
+    const ordinal = items.filter((it) => it.kind === 'user').findIndex((it) => it.key === target.userKey);
+    try {
+      // RT 物理删 WAL（含其后全部回答）+ 重建内存历史；命令同步回路，回执即刷新信号
+      await bridge.rollbackMessage(sid, ordinal, target.text);
+    } catch (err) {
+      // 回退失败（回合进行中 8002/消息已变化 8003 等）：编辑态清场，提示行走
+      // resumeTurn 同款系统行；草稿由 Composer 快照还原
+      const message = err instanceof Error ? err.message : String(err);
+      set((s) => ({
+        editTarget: null,
+        streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'system' as const, key: nextKey('sys'), text: `回退失败：${message}` }] },
+      }));
+      return false;
+    }
+    // 本地流截断（与 WAL 物理删除同界：目标条目及其后全部移除）
+    set((s) => ({
+      streams: { ...s.streams, [sid]: (s.streams[sid] ?? []).slice(0, idx) },
+    }));
+    // embedded 会话：IM 侧同步清理被回退轮的提问气泡/agent 卡（本机 KV+local 消息）。
+    // 重落判据=原消息来自 IM（live origin，或历史回放丢了 origin 但本机轮次记录可按
+    // ts 匹配——纯工作台轮 KV 无记录不落）
+    let viaIm = targetItem.origin === 'im';
+    const convId = get().sessions.find((m) => m.id === sid)?.convId ?? (await convIdOfSession(sid));
+    if (convId) {
+      viaIm = viaIm || (await hasAgentRoundAt(convId, targetItem.ts, splitQuoteBlock(targetItem.text).question));
+      await removeAgentRoundsFrom(convId, targetItem.ts);
+    } else {
+      viaIm = false;
+    }
+    set({ editTarget: null });
+    if (viaIm) {
+      // 按 IM 通道重发：全新 localQId=新提问气泡/落卡的幂等键（经 EmbeddedAgentSync
+      // 既有闸门照常落回聊天页）
+      const localQId = `local-q-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
+      await get().sendTextTo(sid, text, attachments, localQId);
+    } else {
+      await get().sendText(text, attachments);
+    }
+    return true;
   },
 
   respondPermission: (requestId, decision, scope, editedArgs) => {
@@ -1285,6 +1384,33 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             text: `模型请求瞬时失败，正在自动重试（第 ${event.attempt}/${event.maxAttempts} 次）：${event.reason}`,
           };
           return { streams: { ...s.streams, [event.sessionId]: [...base, item] } };
+        }
+        // 上下文压缩过程（2026-12-03）：压缩是步间同步调用，此前事件被桥层静默丢弃、
+        // 界面静止 25-85s=「回答像断掉」。start 插瞬态条；done 原位替换为结果灰条
+        // （找不到瞬态条=start 丢失/旧运行时不发，直接落结果条兜底）
+        case 'compactionEvent': {
+          const cur = s.streams[event.sessionId] ?? [];
+          const hint = compactionHint(event.freedTokens, event.degraded);
+          if (event.phase === 'start') {
+            const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: COMPACTING_HINT };
+            return { streams: { ...s.streams, [event.sessionId]: [...cur, item] } };
+          }
+          const list = [...cur];
+          let idx = -1;
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            const it = list[i];
+            if (it.kind === 'system' && it.text === COMPACTING_HINT) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx >= 0) {
+            const found = list[idx];
+            if (found.kind === 'system') list[idx] = { ...found, text: hint };
+          } else {
+            list.push({ kind: 'system', key: nextKey('sys'), text: hint });
+          }
+          return { streams: { ...s.streams, [event.sessionId]: list } };
         }
         case 'stateChanged': {
           // 状态机投影：会话列表状态点/头部徽标/输入区禁用规则共用

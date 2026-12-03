@@ -27,6 +27,26 @@ pub fn session_history(host: Host, session_id: String) -> Result<Value, String> 
     host.request("session.history", json!({ "sessionId": session_id }))
 }
 
+/// 消息回退（2026-12-03 工作台消息编辑重发）：删第 user_index 条（0 起，
+/// 按 WAL user.text 行计）用户消息及其后全部事件；expect_text=被回退消息
+/// 原文校验（不符 RT 回 8003 防漂移误删）。回合进行中回 8002
+#[tauri::command(async)]
+pub fn session_rollback(
+    host: Host,
+    session_id: String,
+    user_index: usize,
+    expect_text: String,
+) -> Result<Value, String> {
+    host.request(
+        "session.rollback",
+        json!({
+            "sessionId": session_id,
+            "userIndex": user_index,
+            "expectText": expect_text,
+        }),
+    )
+}
+
 /// run 历史（D33：RT run.history 直读 WAL 透传——子 agent 侧栏过程回放，
 /// agent_event 按 run_id 过滤投影：spawn→User / trace→Assistant·Tool）
 #[tauri::command(async)]

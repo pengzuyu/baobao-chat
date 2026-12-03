@@ -674,7 +674,7 @@ pub fn run_expert(
                 summary: "模型通道失败".into(),
             };
         };
-        let (text, tool_calls, finish) = drain(stream);
+        let (text, tool_calls, finish) = drain(stream, None);
         history.push(Round::Assistant {
             content: text.clone(),
             tool_calls: tool_calls
@@ -700,6 +700,7 @@ pub fn run_expert(
                 name: tc.name.clone(),
                 args_json: tc.arguments.clone(),
                 session_id: session_id.to_string(),
+                cancel: None, // 专家执行体无生产调用方（D16 拍板），暂无取消语义
             };
             let summary = match ctx.tools.execute(ctx.mode, &call) {
                 ToolOutcome::Ok { summary, .. } => summary,

@@ -482,6 +482,33 @@ export async function convIdOfSession(sessionId: string): Promise<string | null>
   return Object.entries(map).find(([, sid]) => sid === sessionId)?.[0] ?? null;
 }
 
+/** 被回退轮清理（2026-12-03 工作台消息编辑重发）：删除轮起点 ts >= fromTs 的
+ *  本机轮次记录与对应 local 消息（提问气泡 qId + 过程卡 clientMsgId）——
+ *  工作台回退某条用户消息及其后全部回答时，IM 侧旧问答随之消失（记录 ts=
+ *  卡片 started_at，恒晚于提问发出，fromTs=被回退消息 ts 即可全数覆盖） */
+export async function removeAgentRoundsFrom(convId: string, fromTs: number): Promise<void> {
+  const records = await loadAgentRounds(convId);
+  const drop = records.filter((r) => r.ts >= fromTs);
+  if (drop.length === 0) return;
+  const im = useImStore.getState();
+  for (const r of drop) {
+    if (r.qId) im.removeLocalMessage(convId, r.qId);
+    im.removeLocalMessage(convId, r.clientMsgId);
+  }
+  await saveAgentRounds(convId, records.filter((r) => r.ts < fromTs));
+}
+
+/** 本机轮次记录匹配（2026-12-03 重落判据）：目标消息附近是否存在提问全文一致的
+ *  轮——历史回放条目丢 origin 后判定「该轮原本来自 IM」的兜底依据（纯工作台轮
+ *  KV 无记录不命中）。窗口 [ts-1s, ts+60s]：记录 ts=卡片 started_at（晚于提问
+ *  发出数十毫秒级）；question 为空串（纯指令轮）时只按时间窗判定 */
+export async function hasAgentRoundAt(convId: string, ts: number, question: string): Promise<boolean> {
+  const records = await loadAgentRounds(convId);
+  return records.some(
+    (r) => r.ts >= ts - 1000 && r.ts <= ts + 60_000 && (question === '' || r.question === question),
+  );
+}
+
 /** 全部 embedded sessionId 集合（工作台日常区 💬 来源徽标用；挂载时读一次） */
 export async function embeddedSessionIds(): Promise<Set<string>> {
   const map = (await localMetaGet<Record<string, string>>(MAP_KEY)) ?? {};

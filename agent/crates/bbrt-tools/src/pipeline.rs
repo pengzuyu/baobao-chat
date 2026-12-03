@@ -22,13 +22,15 @@
 use std::sync::Arc;
 
 use bbrt_sec::danger_rules::DangerRuleSet;
-use bbrt_sec::errors::{CODE_NO_PERMISSION_POINT, CODE_TOOL_PANIC};
+use bbrt_sec::errors::{
+    CODE_NO_PERMISSION_POINT, CODE_RESOURCE_LIMIT, CODE_TIMEOUT, CODE_TOOL_PANIC,
+};
 use bbrt_sec::gate::{
     classify_action, permission_gate, AllowSource, Decision, GateCtx, ToolCall as GateCall,
 };
 use bbrt_sec::masking::mask;
 use bbrt_sec::memory::{Grant, GrantScope, GrantStore};
-use bbrt_sec::sandbox::launcher::MemoryViolationSink;
+use bbrt_sec::sandbox::launcher::{ExitResult, MemoryViolationSink};
 use bbrt_session::{CheckOutcome, ToolExecutor, ToolInvocation, ToolOutcome, ToolPreview};
 use serde_json::Value;
 
@@ -305,35 +307,105 @@ impl PipelineExecutor {
 }
 
 // ---------------------------------------------------------------------------
+// run_command 取消语义（2026-12-03 停止立即生效）
+// ---------------------------------------------------------------------------
+
+/// 取消令牌置位判定（hybrid 同步等待与可取消同步执行两路共用）
+fn cancel_requested(call: &ToolInvocation) -> bool {
+    call.cancel
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// 用户停止的命令终止：SIGINT → 3s 宽限 → SIGKILL（对齐 loop_runner 后台
+/// 收割线程口径），收割返回——部分输出如实回传
+fn terminate_detached(mut det: bbrt_sec::sandbox::DetachedCommand) -> ExitResult {
+    const SIGINT: i32 = 2;
+    const SIGKILL: i32 = 9;
+    det.signal_group(SIGINT);
+    let grace = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if matches!(det.try_wait(), Ok(Some(_)) | Err(_)) {
+            break;
+        }
+        if std::time::Instant::now() >= grace {
+            // SIGKILL 后 finish() 的 wait 立即返回
+            det.signal_group(SIGKILL);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    det.finish()
+}
+
+/// 停止终止的结果摘要（ Blocked 文本）：带运行时长与部分输出，历史/回放
+/// 如实呈现；回合收尾由 loop_runner 按中断旗收口（reason=user-interrupt）
+fn user_cancel_summary(r: &ExitResult) -> String {
+    format!(
+        "[用户停止] 命令已终止（已运行 {}s）\n{}",
+        r.duration_ms / 1000,
+        mask(&builtin::cmd::exit_summary(r))
+    )
+}
+
+/// run_command 可取消同步执行（子 agent 路径：tools.execute 直达这里）：
+/// DetachedCommand 分片轮询（100ms）——超时口径对齐同步 launcher
+/// （DEFAULT_TIMEOUT_SECS→8023）、资源超限→8022、用户停止→8002 提前收口
+fn run_command_cancellable(
+    env: &ExecEnv,
+    args: &Value,
+    call: &ToolInvocation,
+) -> Result<ExecOutput, ToolBlock> {
+    const SIGKILL: i32 = 9;
+    let cmd_text = builtin::cmd::command_text(args)
+        .ok_or_else(|| builtin::deny(8002, "run_command 缺少 command/cmd 参数"))?;
+    let spec = builtin::cmd::prepare_run_spec(env, args, &cmd_text)?;
+    let opts = builtin::cmd::base_run_opts(env);
+    let mut det = bbrt_sec::sandbox::DetachedCommand::spawn(&spec, &opts)
+        .map_err(|e| builtin::deny(8020, format!("命令启动失败：{e}")))?;
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(opts.timeout_secs.max(1));
+    loop {
+        match det.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {}
+        }
+        if cancel_requested(call) {
+            let r = terminate_detached(det);
+            return Err(builtin::deny(8002, user_cancel_summary(&r)));
+        }
+        if std::time::Instant::now() >= deadline {
+            let r = {
+                det.signal_group(SIGKILL);
+                det.finish()
+            };
+            return Err(builtin::deny(
+                CODE_TIMEOUT,
+                format!("命令超时被终止（8023）：{}ms", r.duration_ms),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let r = det.finish();
+    if r.resource_killed {
+        return Err(builtin::deny(
+            CODE_RESOURCE_LIMIT,
+            format!("进程资源超限被终止（8022）：{}ms", r.duration_ms),
+        ));
+    }
+    Ok(ExecOutput {
+        summary: builtin::cmd::exit_summary(&r),
+        truncated: r.truncated,
+        exit_code: r.exit_code,
+        duration_ms: r.duration_ms as u64,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // ToolExecutor 实现（bbrt-session executor.rs 契约）
 // ---------------------------------------------------------------------------
 
 impl ToolExecutor for PipelineExecutor {
-    /// 断连 MCP server 清单（server 名, 来源描述）——loop_runner 每轮注入
-    /// [Plugin status] 的数据源：模型据此知道「插件在但断连、工具不可用」，
-    /// 如实告知用户而不是静默换用其他插件再编造解释（2026-12-02 真机 phebs 案）。
-    /// 纯内存读连接表（inventory），零网络
-    fn mcp_disconnected(&self) -> Vec<(String, String)> {
-        let Some(client) = &self.mcp else {
-            return vec![];
-        };
-        client
-            .inventory()
-            .into_iter()
-            .filter(|s| !s.connected)
-            .map(|s| {
-                let origin = match &s.meta {
-                    Some(m) => match (m.source.as_str(), &m.plugin_name, &m.version) {
-                        ("plugin", Some(name), Some(ver)) => format!("plugin {name} v{ver}"),
-                        (src, _, _) => src.to_string(),
-                    },
-                    None => "env boot".to_string(),
-                };
-                (s.name, format!("{origin}, {}", s.transport))
-            })
-            .collect()
-    }
-
     /// 后台 spawn run_command（统一后台任务体系）：校验/spec 组装复用同步路径
     /// （cwd 白名单/词法预检），DetachedCommand 无内建超时——长任务不设上限
     /// 仅取消（对齐委派口径）；输出捕获/截断与同步口径一致
@@ -380,6 +452,16 @@ impl ToolExecutor for PipelineExecutor {
             match det.try_wait() {
                 Ok(Some(_)) | Err(_) => break,
                 Ok(None) => {}
+            }
+            // 用户停止（2026-12-03 停止立即生效）：此前轮询只看转后台死线，
+            // 中断旗置了也没人查——点停止后回合线程在这里干等命令跑完/等满
+            // 300s。现在置位即杀子进程提前收口
+            if cancel_requested(call) {
+                let r = terminate_detached(det);
+                return bbrt_session::CommandHandoff::Done(ToolOutcome::Blocked {
+                    code: CODE_NO_PERMISSION_POINT,
+                    summary: user_cancel_summary(&r),
+                });
             }
             if std::time::Instant::now() >= deadline {
                 return bbrt_session::CommandHandoff::StillRunning(det);
@@ -574,113 +656,126 @@ impl ToolExecutor for PipelineExecutor {
         // builtin 实现 panic（现场：search_files 行截断落在多字节字符中间）裸穿会
         // 杀掉会话循环线程——tool.result/turn.end 永不发出，UI 永久「执行中」且
         // 「停止」旗标无人读取＝无法停止。panic 就地转工具错误，本轮继续收口。
-        let result: Result<ExecOutput, ToolBlock> = match std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| match call.name.as_str() {
-            "read_file" => builtin::fs::read_file(&env, &args),
-            "list_dir" => builtin::fs::list_dir(&env, &args),
-            "write_file" => builtin::fs::write_file(&env, &args),
-            "edit_file" => builtin::fs::edit_file(&env, &args),
-            "glob_files" => builtin::search::glob_files(&env, &args),
-            "grep_files" => builtin::search::grep_files(&env, &args),
-            "run_command" => builtin::cmd::run(&env, &args),
-            "vision_analyze" => builtin::vision::analyze(
-                &env,
-                &args,
-                self.config.model.as_ref(),
-                &self.session_model_of(&call.session_id),
-            ),
-            "http_fetch" => builtin::http::fetch(&env, &args),
-            "memory_save" => {
-                let ws = self.session_ws_path(&call.session_id);
-                builtin::memory::save(&env, &args, &call.session_id, ws.as_deref())
-            }
-            // D23/M2：公共层更正（全局，无会话工作区参与）
-            "memory_forget" => builtin::memory::forget(&env, &args, &call.session_id),
-            // D23/M2：项目记忆正文按需拉取（touch last_used）
-            "memory_read" => {
-                let ws = self.session_ws_path(&call.session_id);
-                builtin::memory::read(&env, &args, &call.session_id, ws.as_deref())
-            }
-            // 2026-12-02 记录闭环：项目进度台账增量合并（日常会话无工作目录→拒绝）
-            "progress_update" => {
-                let ws = self.session_ws_path(&call.session_id);
-                builtin::memory::progress_update(&env, &args, &call.session_id, ws.as_deref())
-            }
-            // D33 §3.1：技能显式加载（结果=SKILL.md 正文，天然注入下轮上下文；
-            // 未装配索引/未命中走 Ok 降级引导，见 builtin/skill.rs）
-            "skill" => builtin::skill::load(self.config.skills.as_ref(), &args),
-            // D22/D26 自省面：已装插件（盘上现扫：启停/版本/技能/命令/专家名）与
-            // MCP server 清单（inventory 内存快照）按插件 ID 合并
-            "list_plugins" => builtin::plugins::list_plugins(
-                self.mcp.as_ref(),
-                self.config.skills.as_ref(),
-                self.config.plugins_dir.as_deref(),
-                &args,
-            ),
-            // 任务感知工作台：工作台登记项目清单（本机登记表实时查询）
-            "list_projects" => builtin::projects::list(self.config.store.as_ref(), &args),
-            // 采纳已登记项目为会话工作根：校验通过后改会话工作区登记表，
-            // 下个工具调用起 session_env 自动路由到项目目录
-            "use_project" => builtin::projects::use_project(
-                self.config.store.as_ref(),
-                self.config.session_workspaces.as_ref(),
-                &call.session_id,
-                &args,
-            ),
-            // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
-            "session_search" => builtin::sessions::search(
-                self.config.store.as_ref(),
-                &call.session_id,
-                &args,
-            ),
-            // mcp.{server}.{tool}（D11 §2.10 dispatch_by_source：网关/外部 MCP 工具；
-            // OBO 由 McpClient 令牌闭包逐请求注入；断连/未注册 → 8002 标灰语义）
-            _ if call.name.starts_with("mcp.") => match &self.mcp {
-                Some(client) => {
-                    // 2026-12-02：MCP 调用此前恒报 0ms（duration 硬编码），UI 工具卡
-                    // 耗时完全失真——计时与内建工具同口径
-                    let started = std::time::Instant::now();
-                    let result = client.call(&call.name, args);
-                    let duration_ms = started.elapsed().as_millis() as u64;
-                    match result {
-                        Ok(out) => Ok(ExecOutput {
-                            summary: out.text,
-                            truncated: false,
-                            exit_code: Some(i32::from(out.is_error)),
-                            duration_ms,
-                        }),
-                        Err(e) => Err(ToolBlock {
-                            code: CODE_NO_PERMISSION_POINT,
-                            message: format!("MCP 调用失败（{e}）"),
-                        }),
+        let result: Result<ExecOutput, ToolBlock> =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match call.name.as_str() {
+                    "read_file" => builtin::fs::read_file(&env, &args),
+                    "list_dir" => builtin::fs::list_dir(&env, &args),
+                    "write_file" => builtin::fs::write_file(&env, &args),
+                    "edit_file" => builtin::fs::edit_file(&env, &args),
+                    "glob_files" => builtin::search::glob_files(&env, &args),
+                    "grep_files" => builtin::search::grep_files(&env, &args),
+                    "run_command" => match &call.cancel {
+                        // 取消令牌在手（子 agent 工具路径直达这里）：DetachedCommand
+                        // 分片轮询——「停止」即杀子进程，超时口径对齐同步 launcher
+                        // （DEFAULT_TIMEOUT_SECS→8023）。无令牌回落阻塞 launcher
+                        // （专家执行体/测试桩，行为不变）
+                        Some(_) => run_command_cancellable(&env, &args, call),
+                        None => builtin::cmd::run(&env, &args),
+                    },
+                    "vision_analyze" => builtin::vision::analyze(
+                        &env,
+                        &args,
+                        self.config.model.as_ref(),
+                        &self.session_model_of(&call.session_id),
+                    ),
+                    "http_fetch" => builtin::http::fetch(&env, &args),
+                    "memory_save" => {
+                        let ws = self.session_ws_path(&call.session_id);
+                        builtin::memory::save(&env, &args, &call.session_id, ws.as_deref())
                     }
+                    // D23/M2：公共层更正（全局，无会话工作区参与）
+                    "memory_forget" => builtin::memory::forget(&env, &args, &call.session_id),
+                    // D23/M2：项目记忆正文按需拉取（touch last_used）
+                    "memory_read" => {
+                        let ws = self.session_ws_path(&call.session_id);
+                        builtin::memory::read(&env, &args, &call.session_id, ws.as_deref())
+                    }
+                    // 2026-12-02 记录闭环：项目进度台账增量合并（日常会话无工作目录→拒绝）
+                    "progress_update" => {
+                        let ws = self.session_ws_path(&call.session_id);
+                        builtin::memory::progress_update(
+                            &env,
+                            &args,
+                            &call.session_id,
+                            ws.as_deref(),
+                        )
+                    }
+                    // D33 §3.1：技能显式加载（结果=SKILL.md 正文，天然注入下轮上下文；
+                    // 未装配索引/未命中走 Ok 降级引导，见 builtin/skill.rs）
+                    "skill" => builtin::skill::load(self.config.skills.as_ref(), &args),
+                    // D22/D26 自省面：已装插件（盘上现扫：启停/版本/技能/命令/专家名）与
+                    // MCP server 清单（inventory 内存快照）按插件 ID 合并
+                    "list_plugins" => builtin::plugins::list_plugins(
+                        self.mcp.as_ref(),
+                        self.config.skills.as_ref(),
+                        self.config.plugins_dir.as_deref(),
+                        &args,
+                    ),
+                    // 任务感知工作台：工作台登记项目清单（本机登记表实时查询）
+                    "list_projects" => builtin::projects::list(self.config.store.as_ref(), &args),
+                    // 采纳已登记项目为会话工作根：校验通过后改会话工作区登记表，
+                    // 下个工具调用起 session_env 自动路由到项目目录
+                    "use_project" => builtin::projects::use_project(
+                        self.config.store.as_ref(),
+                        self.config.session_workspaces.as_ref(),
+                        &call.session_id,
+                        &args,
+                    ),
+                    // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
+                    "session_search" => builtin::sessions::search(
+                        self.config.store.as_ref(),
+                        &call.session_id,
+                        &args,
+                    ),
+                    // mcp.{server}.{tool}（D11 §2.10 dispatch_by_source：网关/外部 MCP 工具；
+                    // OBO 由 McpClient 令牌闭包逐请求注入；断连/未注册 → 8002 标灰语义）
+                    _ if call.name.starts_with("mcp.") => match &self.mcp {
+                        Some(client) => {
+                            // 2026-12-02：MCP 调用此前恒报 0ms（duration 硬编码），UI 工具卡
+                            // 耗时完全失真——计时与内建工具同口径
+                            let started = std::time::Instant::now();
+                            let result = client.call(&call.name, args);
+                            let duration_ms = started.elapsed().as_millis() as u64;
+                            match result {
+                                Ok(out) => Ok(ExecOutput {
+                                    summary: out.text,
+                                    truncated: false,
+                                    exit_code: Some(i32::from(out.is_error)),
+                                    duration_ms,
+                                }),
+                                Err(e) => Err(ToolBlock {
+                                    code: CODE_NO_PERMISSION_POINT,
+                                    message: format!("MCP 调用失败（{e}）"),
+                                }),
+                            }
+                        }
+                        None => Err(ToolBlock {
+                            code: CODE_NO_PERMISSION_POINT,
+                            message: "MCP 未装配（8002）".into(),
+                        }),
+                    },
+                    _ => Err(ToolBlock {
+                        code: CODE_NO_PERMISSION_POINT,
+                        message: format!("工具 {} 未注册（8002）", call.name),
+                    }),
                 }
-                None => Err(ToolBlock {
-                    code: CODE_NO_PERMISSION_POINT,
-                    message: "MCP 未装配（8002）".into(),
-                }),
-            },
-            _ => Err(ToolBlock {
-                code: CODE_NO_PERMISSION_POINT,
-                message: format!("工具 {} 未注册（8002）", call.name),
-            }),
-            }),
-        ) {
-            Ok(r) => r,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "未知 panic".into());
-                // 宿主把 stderr 汇入 bbrt.log——留现场第一手 panic 原文便于归因
-                eprintln!("[tools] 工具 {} panic（8027）: {msg}", call.name);
-                Err(ToolBlock {
-                    code: CODE_TOOL_PANIC,
-                    message: format!("工具 {} 内部崩溃（8027）: {msg}", call.name),
-                })
-            }
-        };
+            })) {
+                Ok(r) => r,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "未知 panic".into());
+                    // 宿主把 stderr 汇入 bbrt.log——留现场第一手 panic 原文便于归因
+                    eprintln!("[tools] 工具 {} panic（8027）: {msg}", call.name);
+                    Err(ToolBlock {
+                        code: CODE_TOOL_PANIC,
+                        message: format!("工具 {} 内部崩溃（8027）: {msg}", call.name),
+                    })
+                }
+            };
         match result {
             // ⑦ 结果脱敏（先打码再回填上下文/UI；09 §7.2）
             Ok(out) => ToolOutcome::Ok {
@@ -968,10 +1063,7 @@ mod registry_reload_tests {
         let ex = crate::PipelineExecutor::new(cfg);
         ex.reload_mcp();
         assert!(
-            ex.registry()
-                .names()
-                .iter()
-                .all(|n| !n.starts_with("mcp.")),
+            ex.registry().names().iter().all(|n| !n.starts_with("mcp.")),
             "空连接表不应有 mcp.* 工具"
         );
     }
@@ -991,17 +1083,26 @@ mod registry_reload_tests {
         let cfg = ToolsConfig::new(".");
         let reg = build_registry(&cfg);
         let via_new = crate::PipelineExecutor::new(ToolsConfig::new("."));
-        let mut a = reg.names().into_iter().map(str::to_string).collect::<Vec<_>>();
-        let mut b = via_new.registry().names().into_iter().map(str::to_string).collect::<Vec<_>>();
+        let mut a = reg
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut b = via_new
+            .registry()
+            .names()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
     }
 }
 
-/// 8002 断连点名与 mcp_disconnected 清单（2026-12-02 断连静默降级修复）：
-/// 未注册的 mcp.{server}.* 工具按 server 在册状态区分「当前断连」与「未配置」，
-/// 模型拿到真实原因可如实告知用户；断连清单供 loop_runner 注入 [Plugin status]
+/// 8002 断连点名（2026-12-02 断连静默降级修复）：未注册的 mcp.{server}.* 工具
+/// 按 server 在册状态区分「当前断连」与「未配置」，模型调用拿到真实原因可如实
+/// 应对（2026-12-03 [Plugin status] 主动注入退役，此为断连感知唯一通道）
 #[cfg(test)]
 mod plugin_status_tests {
     use super::unregistered_msg;
@@ -1061,6 +1162,7 @@ mod plugin_status_tests {
             name: name.into(),
             args_json: "{}".into(),
             session_id: "s".into(),
+            cancel: None,
         }
     }
 
@@ -1104,24 +1206,10 @@ mod plugin_status_tests {
         assert_eq!(msg, "工具 read_filex 未注册（8002）");
     }
 
-    /// mcp_disconnected 清单：断连 server 逐条（名 + 来源描述含插件名/版本/传输）
+    /// 未装配 MCP（None）：未注册 mcp 工具报「未配置」（无 MCP 概念非「断连」）
     #[test]
-    fn mcp_disconnected_lists_servers_with_origin() {
-        let ex = executor_with(disconnected_client());
-        let list = ToolExecutor::mcp_disconnected(&ex);
-        assert_eq!(list.len(), 2, "{list:?}");
-        let phebs = list.iter().find(|(n, _)| n == "phebs").expect("phebs 在册");
-        assert!(phebs.1.contains("plugin 代码检索 v0.3.0"), "{}", phebs.1);
-        assert!(phebs.1.contains("http"), "{}", phebs.1);
-        let corp = list.iter().find(|(n, _)| n == "corp").expect("corp 在册");
-        assert!(corp.1.contains("corp"), "{}", corp.1);
-    }
-
-    /// 未装配 MCP（None）：mcp_disconnected 空、未注册 mcp 工具报「未配置」
-    #[test]
-    fn no_mcp_assembly_yields_empty_list_and_unconfigured() {
+    fn no_mcp_assembly_says_unconfigured() {
         let ex = crate::PipelineExecutor::new(ToolsConfig::new("."));
-        assert!(ToolExecutor::mcp_disconnected(&ex).is_empty());
         match ToolExecutor::check(
             &ex,
             PermissionMode::FullAuto,
@@ -1131,6 +1219,105 @@ mod plugin_status_tests {
                 assert!(message.contains("phebs 未配置"), "{message}");
             }
             other => panic!("未注册应 Deny：{other:?}"),
+        }
+    }
+}
+
+/// run_command 取消语义（2026-12-03 停止立即生效）：取消令牌置位后两路执行
+/// （hybrid 同步等待 / 可取消同步执行）都立即终止子进程返回——此前「停止」
+/// 只置旗无人查，回合线程干等命令跑完或等满 300s 转后台窗
+#[cfg(test)]
+mod run_command_cancel_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn executor() -> crate::PipelineExecutor {
+        crate::PipelineExecutor::new(ToolsConfig::new("."))
+    }
+
+    fn sleep_call(secs: u32) -> ToolInvocation {
+        ToolInvocation {
+            call_id: "c-cancel".into(),
+            name: "run_command".into(),
+            args_json: serde_json::json!({ "command": format!("sleep {secs}") }).to_string(),
+            session_id: "s".into(),
+            cancel: Some(std::sync::Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    /// 延迟置旗线程（300ms 后模拟用户点停止）
+    fn setter_after(flag: &std::sync::Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        let flag = std::sync::Arc::clone(flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            flag.store(true, Ordering::Relaxed);
+        })
+    }
+
+    /// hybrid 同步等待：置位即杀——不等命令跑完、不等满转后台死线
+    #[test]
+    fn handoff_cancel_kills_child_and_returns_promptly() {
+        let ex = executor();
+        let call = sleep_call(30);
+        let setter = setter_after(call.cancel.as_ref().expect("夹具自带令牌"));
+        let started = Instant::now();
+        match ToolExecutor::execute_or_handoff(
+            &ex,
+            bbrt_sec::gate::PermissionMode::FullAuto,
+            &call,
+            300,
+        ) {
+            bbrt_session::CommandHandoff::Done(ToolOutcome::Blocked { code, summary }) => {
+                assert_eq!(code, CODE_NO_PERMISSION_POINT);
+                assert!(summary.contains("[用户停止]"), "{summary}");
+            }
+            other => panic!(
+                "置旗后应 Blocked 收口（is_done={}）",
+                matches!(other, bbrt_session::CommandHandoff::Done(_))
+            ),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "应在 SIGINT 宽限期内返回，实际 {elapsed:?}"
+        );
+        setter.join().unwrap();
+    }
+
+    /// 可取消同步执行（子 agent 路径 tools.execute）：同口径提前收口
+    #[test]
+    fn execute_cancel_kills_child_and_returns_promptly() {
+        let ex = executor();
+        let call = sleep_call(30);
+        let setter = setter_after(call.cancel.as_ref().expect("夹具自带令牌"));
+        let started = Instant::now();
+        match ToolExecutor::execute(&ex, bbrt_sec::gate::PermissionMode::FullAuto, &call) {
+            ToolOutcome::Blocked { code, summary } => {
+                assert_eq!(code, CODE_NO_PERMISSION_POINT);
+                assert!(summary.contains("[用户停止]"), "{summary}");
+            }
+            other => panic!("置旗后应 Blocked 收口：{other:?}"),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "应在 SIGINT 宽限期内返回，实际 {elapsed:?}"
+        );
+        setter.join().unwrap();
+    }
+
+    /// 无令牌维持旧行为（专家执行体/测试桩语义不变）：阻塞到命令完成
+    #[test]
+    fn no_token_falls_back_to_blocking_launcher() {
+        let ex = executor();
+        let mut call = sleep_call(0);
+        call.cancel = None;
+        match ToolExecutor::execute(&ex, bbrt_sec::gate::PermissionMode::FullAuto, &call) {
+            ToolOutcome::Ok {
+                exit_code: Some(0), ..
+            } => {}
+            other => panic!("无令牌同步路径应 Ok：{other:?}"),
         }
     }
 }

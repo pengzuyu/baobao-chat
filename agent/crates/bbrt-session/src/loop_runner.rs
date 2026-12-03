@@ -941,6 +941,19 @@ impl SessionRunner {
                             freed_tokens,
                             degraded: degraded_to_truncation,
                         });
+                        // 压缩完成落 WAL（2026-12-03）：compaction.done 行供
+                        // session.history 重开回放还原「已压缩」灰条——直播的压缩
+                        // 过程条是瞬态（start 不落盘），重开后凭此行可见该轮压缩过
+                        // 上下文与释放量。recover 不认此行（过程信息不进模型上下文）
+                        deps.wal.append(
+                            &self.session_id,
+                            "compaction.done",
+                            &serde_json::json!({
+                                "freed_tokens": freed_tokens,
+                                "degraded": degraded_to_truncation,
+                            })
+                            .to_string(),
+                        );
                         // 压缩后复检：判定仍为 true = 本次无收效（compact 已把保留窗口之外
                         // 全部换成摘要，仍越线只可能是窗口本身超线）。留痕供排障——
                         // 此前压缩发生在 [timing] 请求发出之前，日志里完全看不见
@@ -1033,33 +1046,12 @@ impl SessionRunner {
                 unsupported: self.vision_unsupported,
                 with_images: !self.vision_unsupported,
             };
-            let mut messages = to_chat_messages(&assembled, &vision);
-            // [Plugin status]（2026-12-02 断连静默降级修复）：存在断连 MCP server
-            // 时在请求尾部注入动态段——模型知道「插件在但断连、工具不可用」就能
-            // 如实告知用户并把替代选择权交给用户，不再静默换用其他插件的工具、
-            // 被质疑后编造机制解释（真机 phebs 断连→模型摸 ragflow 工具案）。
-            // 不进 system 稳定前缀（连接态每轮可变——放尾部，前缀缓存逐字复用
-            // 不受影响）；全连接健康=零注入零成本
-            let disconnected = deps.tools.mcp_disconnected();
-            if !disconnected.is_empty() {
-                let lines: Vec<String> = disconnected
-                    .iter()
-                    .map(|(name, origin)| format!("- {name} ({origin}): disconnected"))
-                    .collect();
-                messages.push(ChatMessage {
-                    role: "system".into(),
-                    content: bbrt_aigw::MessageContent::Text(format!(
-                        "[Plugin status] The MCP servers below are disconnected; their \
-                         mcp.<server>.* tools are unavailable this turn. Tell the user \
-                         about it and let them decide (check the plugin, retry later, or \
-                         use another plugin) instead of silently substituting a tool \
-                         from another plugin.\n{}",
-                        lines.join("\n")
-                    )),
-                    tool_calls: vec![],
-                    tool_call_id: None,
-                });
-            }
+            let messages = to_chat_messages(&assembled, &vision);
+            // 插件断连主动通知（2026-12-02 [Plugin status] 每轮注入）已整段退役
+            // （2026-12-03 用户拍板：机制太重，长任务每步复读断连通知挤占正事）；
+            // 断连感知走调用时反馈——未注册 mcp.{server}.* 按 8002 文案点名
+            // 「当前断连」（pipeline.rs 未注册工具报错文案），模型拿到真实原因
+            // 自行应对
             // 19 篇 §3.2 + 0023 引用扩展：override 直达引用优先（p:<id>:<model>，
             // 网关校验归属/清单），缺省回落公司默认档
             let model_name = self.current_model();
@@ -1406,6 +1398,9 @@ impl SessionRunner {
                     name: tc.name.clone(),
                     args_json: tc.arguments.clone(),
                     session_id: self.session_id.clone(),
+                    // 取消令牌：执行层长阻塞等待（run_command 子进程）期间分片
+                    // 轮询——「停止」即杀子进程提前收口，不等命令自己跑完
+                    cancel: Some(Arc::clone(&self.interrupted)),
                 };
                 let (masked, _) = bbrt_sec::masking::mask_and_digest(&call.args_json);
                 // P0 显示层对齐：风险级按 gate 逐调用分类（命令内容），旧静态表退役

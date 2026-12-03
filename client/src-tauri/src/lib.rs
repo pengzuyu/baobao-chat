@@ -297,6 +297,7 @@ pub fn run() {
             open_devtools,
             agent_commands::session_list,
             agent_commands::session_history,
+            agent_commands::session_rollback,
             agent_commands::run_history,
             agent_commands::agent_start_session,
             agent_commands::agent_input,

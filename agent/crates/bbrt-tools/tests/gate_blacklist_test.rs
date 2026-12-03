@@ -18,6 +18,7 @@ fn call(name: &str, args: serde_json::Value) -> ToolInvocation {
         name: name.into(),
         args_json: serde_json::to_string(&args).unwrap(),
         session_id: "sess-test".into(),
+        cancel: None,
     }
 }
 

@@ -121,6 +121,12 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
         HostToRuntime::RunHistory {
             run_id: "r-9".into(),
         },
+        // 2026-12-03 消息回退（工作台消息编辑重发）
+        HostToRuntime::SessionRollback {
+            session_id: "sess-1".into(),
+            user_index: 2,
+            expect_text: "修复登录超时 bug".into(),
+        },
     ]
 }
 
@@ -347,6 +353,10 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         RuntimeToHost::MemoryForgetResult {
             removed: vec!["[画像] 用户叫小红".into()],
         },
+        // 2026-12-03 消息回退回执（错误走 Error{8001/8002/8003}）
+        RuntimeToHost::SessionRollbackResult {
+            session_id: "sess-1".into(),
+        },
     ]
 }
 
@@ -376,8 +386,8 @@ fn roundtrip_all_host_to_runtime() {
     let all = all_host_to_runtime();
     assert_eq!(
         all.len(),
-        18,
-        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode（委派 delegate.* 已随委派域退役，run.cancel 取代）"
+        19,
+        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback（委派 delegate.* 已随委派域退役，run.cancel 取代）"
     );
     for msg in &all {
         roundtrip(msg);
@@ -389,8 +399,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        33,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像"
+        34,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result"
     );
     for msg in &all {
         roundtrip(msg);
@@ -1478,6 +1488,34 @@ fn golden_session_history_messages() {
     golden(
         &HistoryItem::TurnInterrupted,
         json!({"kind":"turnInterrupted"}),
+    );
+    // 2026-12-03 压缩完成回放条目（compaction.done 行投影；文案在前端单源）
+    golden(
+        &HistoryItem::Compaction {
+            freed_tokens: 12_300,
+            degraded: false,
+        },
+        json!({"kind":"compaction","freedTokens":12300,"degraded":false}),
+    );
+}
+
+#[test]
+fn golden_session_rollback() {
+    // 2026-12-03 消息回退（工作台消息编辑重发）：删第 user_index 条用户消息及其后全部
+    golden(
+        &HostToRuntime::SessionRollback {
+            session_id: "sess-1".into(),
+            user_index: 2,
+            expect_text: "修复登录超时 bug".into(),
+        },
+        json!({"type":"session.rollback","sessionId":"sess-1","userIndex":2,
+               "expectText":"修复登录超时 bug"}),
+    );
+    golden(
+        &RuntimeToHost::SessionRollbackResult {
+            session_id: "sess-1".into(),
+        },
+        json!({"type":"session.rollback.result","sessionId":"sess-1"}),
     );
 }
 

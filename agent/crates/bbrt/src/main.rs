@@ -738,6 +738,45 @@ fn dispatch(
                 turn: None,
             }),
         },
+        // 消息回退（2026-12-03 工作台消息编辑重发）：回合进行中拒绝 8002（同
+        // session.delete 口径——硬删会丢未收口的轮）；目标不存在/原文校验不符
+        // 8003（防前端流/WAL 漂移误删）；会话不存在 8001。成功回执即前端刷新
+        // 信号（命令同步回路，前端凭回执截断本地流）
+        HostToRuntime::SessionRollback {
+            session_id,
+            user_index,
+            expect_text,
+        } => match mgr.rollback_to_user(&session_id, user_index, &expect_text) {
+            Ok(()) => Some(RuntimeToHost::SessionRollbackResult { session_id }),
+            Err(bbrt_session::manager::ManagerError::Busy(sid)) => Some(RuntimeToHost::Error {
+                code: 8002,
+                message: format!("会话回合进行中，请先停止后再回退: {sid}"),
+                fatal: false,
+                session_id: Some(sid),
+                turn: None,
+            }),
+            Err(bbrt_session::manager::ManagerError::NotFound(sid)) => Some(RuntimeToHost::Error {
+                code: 8001,
+                message: format!("会话不存在: {sid}"),
+                fatal: false,
+                session_id: Some(sid),
+                turn: None,
+            }),
+            Err(bbrt_session::manager::ManagerError::Mismatch(sid)) => Some(RuntimeToHost::Error {
+                code: 8003,
+                message: format!("回退目标不存在或消息已变化，请刷新后重试: {sid}"),
+                fatal: false,
+                session_id: Some(sid),
+                turn: None,
+            }),
+            Err(e) => Some(RuntimeToHost::Error {
+                code: 9001,
+                message: e.to_string(),
+                fatal: false,
+                session_id: Some(session_id),
+                turn: None,
+            }),
+        },
         // 会话历史（工作台打开会话加载聊天记录）：直读 WAL——会话不须在运行态，
         // 历史/结束会话同样可查（与 rename 直落库同口径）
         HostToRuntime::SessionHistory { session_id } => {

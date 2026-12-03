@@ -99,6 +99,9 @@ export type HistoryItem =
   /** 回合被用户「停止」中断（turn.end 行 interrupted 旗投影；2026-12-02：此前中断的
    *  半截回复重开按正常完成静默呈现——重开回放还原「已停止」提示，旧 WAL 行无此类型） */
   | { kind: 'turnInterrupted' }
+  /** 上下文压缩完成（compaction.done 行投影；2026-12-03：压缩此前完全无 UI——
+   *  直播靠 compactionEvent 瞬态条，重开凭此行还原「已压缩」灰条，旧 WAL 行无此类型） */
+  | { kind: 'compaction'; freedTokens: number; degraded: boolean }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**
@@ -232,6 +235,10 @@ export type AgentEvent =
   /** 回合内自动重试（stream.retry UNT；2026-12-02）：某步模型请求瞬时失败后会话循环
    *  退避重发同一请求。reset=true=失败那次已流出半截内容，须丢弃本步尾部文本段 */
   | { type: 'streamRetry'; sessionId: string; attempt: number; maxAttempts: number; reason: string; reset: boolean }
+  /** 上下文压缩过程（compaction.event UNT；2026-12-03）：压缩是步间同步调用（此前
+   *  25-85s 界面完全静止=「像断掉」观感的主构成）。start=开始压缩（插瞬态条），
+   *  done=完成（原位替换为「已压缩 · 释放 N」灰条；degraded=摘要失败降级为截断） */
+  | { type: 'compactionEvent'; sessionId: string; phase: 'start' | 'done'; freedTokens: number; degraded: boolean }
   /** 协议级错误（error NTF：8011 模型不可用/流中断、8010 超限等；sessionId 可空=全局错误）；
    *  turn=错误终止了回合时的回合级信息（非回合级错误缺省） */
   | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }
@@ -365,6 +372,11 @@ export interface AgentBridge {
   /** 会话历史（session.history 直读 WAL：打开会话加载聊天记录；空=无历史；
    *  D36：附最后一条 assistant.done 用量（重启后状态条恢复）） */
   loadHistory(sessionId: string): Promise<HistoryLoadResult>;
+  /** 消息回退（session.rollback，2026-12-03 工作台消息编辑重发）：删第 userIndex 条
+   *  （0 起，按 WAL user.text 行计）用户消息及其后全部事件（对话历史回退，文件不动）；
+   *  expectText=被回退消息原文校验（不符 RT 回 8003 防漂移误删）；
+   *  回合进行中回 8002 */
+  rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<void>;
   /** run 历史（D33 run.history：子 agent 侧栏过程回放——spawn→User/trace→Assistant·Tool；空=无过程行） */
   loadRunHistory(runId: string): Promise<HistoryItem[]>;
   /** 全局紧急停止（agent_emergency_stop：杀进程组 + 未决审批作废，INT-AG-12） */

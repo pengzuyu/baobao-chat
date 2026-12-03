@@ -42,9 +42,16 @@ export interface AgentStreamViewProps {
   /** 回合续跑入口（2026-12-02）：仅工作台主时间线传入，只挂到末回合的收尾卡
    *  （右栏子 agent 流不传） */
   onRetry?: () => void;
+  /** 消息编辑入口（2026-12-03 消息编辑重发）：仅工作台主时间线传入——悬停用户
+   *  气泡显示编辑图标，点击回填输入框，发送时回退该消息及其后全部回答 */
+  onEditMessage?: (user: UserItem) => void;
+  /** 回合运行中=false——须先停止才可编辑（编辑发送会回退历史） */
+  canEditMessages?: boolean;
+  /** 当前编辑态指向的用户条目 key（该气泡操作条常显+编辑钮高亮） */
+  editingUserKey?: string;
 }
 
-export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry }: AgentStreamViewProps) {
+export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry, onEditMessage, canEditMessages = false, editingUserKey }: AgentStreamViewProps) {
   const { head, turns } = useMemo(() => groupTurns(items), [items]);
   return (
     <>
@@ -52,7 +59,14 @@ export function AgentStreamView({ items, onRespond, active = false, onShareTurn,
       {head.length > 0 ? <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>{renderStreamItems(head, onRespond)}</div> : null}
       {turns.map((t, i) => (
         <Fragment key={t.user.key}>
-          <UserBlock text={t.user.text} attachments={t.user.attachments} />
+          <UserBlock
+            text={t.user.text}
+            attachments={t.user.attachments}
+            item={t.user}
+            onEditMessage={onEditMessage}
+            canEdit={canEditMessages}
+            editing={editingUserKey === t.user.key}
+          />
           <TurnBlock
             user={t.user}
             items={t.items}
