@@ -32,7 +32,8 @@ import {
   memberRemove,
   memberRole,
 } from '../api/im';
-import { downloadUrl, fetchConvFiles, getDownloadTicket, type MyFileItem } from '../api/files';
+import { fetchConvFiles, type MyFileItem } from '../api/files';
+import { downloadPctText, openFile, revealLabel, useFileCopy } from '../utils/fileDownload';
 import { PersonPickerModal } from './PersonPicker';
 import { useImStore } from '../store/im';
 import { formatMuteUntil } from '../pages/systemMessageRegistry';
@@ -663,10 +664,8 @@ function MembersTab({
 /* ── 群文件 tab（D03 §3.6；GET /files/convs/{id} 成员可见 + 票据下载） ── */
 
 function ConvFilesTab({ convId }: { convId: string }) {
-  const { token } = theme.useToken();
   const [items, setItems] = useState<MyFileItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [downloading, setDownloading] = useState<string | null>(null);
   const navigate = useNavigate();
   const setPendingLocate = useImStore((s) => s.setPendingLocate);
 
@@ -691,20 +690,6 @@ function ConvFilesTab({ convId }: { convId: string }) {
     void reload();
   }, [reload]);
 
-  /** 下载 = 取一次性票据（120s）→ 打开绝对地址（服务端流式回放） */
-  const download = async (f: MyFileItem) => {
-    setDownloading(f.id);
-    setError(null);
-    try {
-      const ticket = await getDownloadTicket(f.id);
-      window.open(downloadUrl(ticket.url), '_blank');
-    } catch (e) {
-      setError(e && typeof e === 'object' && 'code' in e ? getErrorText((e as { code: number }).code) : '下载失败');
-    } finally {
-      setDownloading(null);
-    }
-  };
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {error ? <Alert type="error" showIcon message={error} /> : null}
@@ -719,47 +704,59 @@ function ConvFilesTab({ convId }: { convId: string }) {
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column' }} data-testid="conv-files-list">
           {items.map((f, idx) => (
-            <div
-              key={f.id}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '8px 4px',
-                borderBottom: idx === items.length - 1 ? 'none' : `1px solid ${token.colorBorderSecondary}`,
-              }}
-            >
-              <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-                <span style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 4 }}>
-                  <FileText size={13} /> {f.name}
-                </span>
-                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                  {formatBytes(f.size)} · {formatMuteUntil(f.createdAt)}
-                </Typography.Text>
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' }}>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  disabled={!f.msgSeq || f.recalled}
-                  title={f.recalled ? '消息已撤回，无法定位' : f.msgSeq ? '定位到消息' : '未关联消息'}
-                  onClick={() => locate(f)}
-                >
-                  定位
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  disabled={downloading === f.id}
-                  onClick={() => void download(f)}
-                >
-                  {downloading === f.id ? '取票据…' : '下载'}
-                </Button>
-              </div>
-            </div>
+            <ConvFileRow key={f.id} f={f} last={idx === items.length - 1} onLocate={() => locate(f)} />
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** 群文件行：下载/定位走统一入口（2026-12-03 取代 window.open——桌面壳对新窗口一律丢弃）；
+ *  已知本机副本（自己发的/下载过的）按钮变「在 Finder 中显示」，下载中显百分比 */
+function ConvFileRow({ f, last, onLocate }: { f: MyFileItem; last: boolean; onLocate: () => void }) {
+  const { token } = theme.useToken();
+  const { path, downloading } = useFileCopy(f.id);
+  const act = async () => {
+    if (downloading) return;
+    try {
+      await openFile(f.id, f.name);
+    } catch {
+      /* 错误提示在 openFile 内已处理 */
+    }
+  };
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        padding: '8px 4px',
+        borderBottom: last ? 'none' : `1px solid ${token.colorBorderSecondary}`,
+      }}
+    >
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+        <span style={{ fontSize: 13, display: 'flex', alignItems: 'center', gap: 4 }}>
+          <FileText size={13} /> {f.name}
+        </span>
+        <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+          {formatBytes(f.size)} · {formatMuteUntil(f.createdAt)}
+        </Typography.Text>
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, justifyContent: 'flex-end' }}>
+        <Button
+          variant="secondary"
+          size="small"
+          disabled={!f.msgSeq || f.recalled}
+          title={f.recalled ? '消息已撤回，无法定位' : f.msgSeq ? '定位到消息' : '未关联消息'}
+          onClick={onLocate}
+        >
+          定位
+        </Button>
+        <Button variant="secondary" size="small" disabled={!!downloading} onClick={() => void act()} data-testid="conv-file-download">
+          {downloading ? downloadPctText(downloading) : path ? revealLabel() : '下载'}
+        </Button>
+      </div>
     </div>
   );
 }

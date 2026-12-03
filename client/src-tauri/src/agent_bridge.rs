@@ -213,7 +213,7 @@ impl Shared {
                 Ok(t) => t,
                 Err(e) => {
                     // D38 拍板 6：降级为不发票（旧「回落主 access」是凭证外泄通道，已删）
-                    eprintln!("[bbc-bridge] agent 票续签失败，降级不发票（调用将 401）: {e}");
+                    crate::hlog!("[bbc-bridge] agent 票续签失败，降级不发票（调用将 401）: {e}");
                     return;
                 }
             };
@@ -664,11 +664,11 @@ impl AgentHost {
         match self.shared.issue_agent_tickets(&access) {
             Ok((tokens, _exp)) => {
                 if let Err(e) = self.fire("obo.token", json!({ "tokens": tokens })) {
-                    eprintln!("[bbc-bridge] agent 票下发失败（RT 未起？ready 重推兜底）: {e}");
+                    crate::hlog!("[bbc-bridge] agent 票下发失败（RT 未起？ready 重推兜底）: {e}");
                 }
             }
             Err(e) => {
-                eprintln!("[bbc-bridge] agent 票换签失败，降级不发票（调用将 401）: {e}");
+                crate::hlog!("[bbc-bridge] agent 票换签失败，降级不发票（调用将 401）: {e}");
             }
         }
     }
@@ -697,7 +697,7 @@ impl AgentHost {
             return Ok(()); // 未变不重推
         }
         if let Err(e) = self.push_mcp_assembly() {
-            eprintln!("[bbc-bridge] 用户变更装配重推失败（降级）: {e}");
+            crate::hlog!("[bbc-bridge] 用户变更装配重推失败（降级）: {e}");
         }
         Ok(())
     }
@@ -787,7 +787,7 @@ impl AgentHost {
                 // env 已注入，插件级/个人级必须经 mcp.config——RT 重启不丢）。
                 // 失败仅告警不阻断（插件/个人降级标灰，corp 链路不受影响）
                 if let Err(e) = self.push_mcp_assembly_inner() {
-                    eprintln!("[bbc-bridge] MCP 装配推送失败（降级）: {e}");
+                    crate::hlog!("[bbc-bridge] MCP 装配推送失败（降级）: {e}");
                 }
                 Ok(())
             }
@@ -955,7 +955,7 @@ impl AgentHost {
                                 json!({ "sessionId": sid, "delta": text, "seq": seq, "channel": ch }),
                             ));
                         }
-                        eprintln!("[pump] flush {flushed}"); // TEMP 排错（验收后移除）
+                        eprintln!("[pump] flush {flushed}"); // TEMP 排错（验收后移除；高频，不进 bbrt.log）
                         last_flush = std::time::Instant::now();
                     }
                 };
@@ -965,14 +965,14 @@ impl AgentHost {
                 // D40 代际自检：本泵服务的 RT 已被杀停替换即退出（防旧用户尾部事件
                 // 写进新用户的缓存/界面，也防 EOF 收尾清掉新 RT 的句柄）
                 if !shared.is_current_gen(gen) {
-                    eprintln!("[pump] EXIT stale-gen {gen}"); // TEMP 排错（验收后移除）
+                    crate::hlog!("[pump] EXIT stale-gen {gen}"); // TEMP 排错（验收后移除）
                     return;
                 }
                 let line = match line {
                     Ok(l) => l,
                     Err(e) => {
                         // TEMP 排错（泵静默死亡排查，验收后移除）：读错误此前静默 break
-                        eprintln!("[pump] EXIT read-err {e}");
+                        crate::hlog!("[pump] EXIT read-err {e}");
                         break;
                     }
                 };
@@ -985,6 +985,7 @@ impl AgentHost {
                 };
                 let msg_type = env["type"].as_str().unwrap_or("").to_string();
                 // TEMP 排错：泵逐事件日志（非 delta）——泵若卡死/死亡此处停止打印
+                // （高频，不进 bbrt.log，仅 dev stderr）
                 if !msg_type.is_empty() && msg_type != "stream.delta" {
                     eprintln!("[pump] evt {msg_type}");
                 }
@@ -1027,7 +1028,7 @@ impl AgentHost {
                 shared.apply_session_event(&msg_type, &env["payload"]);
                 emit(normalize_event(&msg_type, env["payload"].clone()));
             }
-            eprintln!("[pump] EXIT eof（bbrt stdout 关闭）"); // TEMP 排错
+            crate::hlog!("[pump] EXIT eof（bbrt stdout 关闭）"); // TEMP 排错
             if !shared.is_current_gen(gen) {
                 return; // 已被新一代替换：收尾交给新泵/切换方
             }
@@ -1456,7 +1457,7 @@ fn collect_audiences(servers: &[Value]) -> Vec<(String, Vec<String>)> {
                 .as_str()
                 .or_else(|| srv["name"].as_str())
                 .unwrap_or("?");
-            eprintln!(
+            crate::hlog!(
                 "[bbc-bridge] 受众 '{aud}' 非法（{who}）：服务端仅签 http(s):// URL 与保留名 bbc-corp/bbc-aigw，已从换票清单剔除（该目的地调用将 401，不影响其它受众）"
             );
             continue;
@@ -1541,7 +1542,9 @@ fn assemble_mcp_servers(
         let config = crate::plugin_commands::read_plugin_config(&base, &user.0);
         for (name, def) in servers {
             if taken.contains(name) {
-                eprintln!("[bbc-bridge] 插件 {id} MCP server 名 '{name}' 与系统级/先到冲突，跳过");
+                crate::hlog!(
+                    "[bbc-bridge] 插件 {id} MCP server 名 '{name}' 与系统级/先到冲突，跳过"
+                );
                 continue;
             }
             match mcp_server_wire(name, def, &root, user, &config) {
@@ -1573,7 +1576,7 @@ fn assemble_mcp_servers(
                     }
                     out.push(w);
                 }
-                None => eprintln!(
+                None => crate::hlog!(
                     "[bbc-bridge] 插件 {id} MCP server '{name}' 定义非法（缺 command/url），跳过"
                 ),
             }
@@ -1595,7 +1598,7 @@ fn append_personal(
     // 钥匙串账号带 uid 前缀（D40）：secret 合并按当前用户查
     for (name, def) in crate::mcp_commands::read_personal_servers(data_dir, &user.0) {
         if taken.contains(&name) {
-            eprintln!("[bbc-bridge] 个人 MCP server 名 '{name}' 与系统级/插件级冲突，跳过");
+            crate::hlog!("[bbc-bridge] 个人 MCP server 名 '{name}' 与系统级/插件级冲突，跳过");
             continue;
         }
         match mcp_server_wire(&name, &def, "", user, &serde_json::Map::new()) {
@@ -1605,7 +1608,9 @@ fn append_personal(
                 out.push(w);
             }
             None => {
-                eprintln!("[bbc-bridge] 个人 MCP server '{name}' 定义非法（缺 command/url），跳过")
+                crate::hlog!(
+                    "[bbc-bridge] 个人 MCP server '{name}' 定义非法（缺 command/url），跳过"
+                )
             }
         }
     }
@@ -1718,7 +1723,7 @@ pub(crate) fn mcp_server_wire(
     // D38 拍板 8：stdio 永不需要令牌——声明统一身份直接拒装（发布校验双保险，
     // 装配器为最后一道）
     if def.get("command").is_some() && def.get("x-bbc-auth").is_some() {
-        eprintln!(
+        crate::hlog!(
             "[bbc-bridge] MCP server '{name}' 为 stdio 形态却声明 x-bbc-auth（D38：stdio 永不需要令牌），拒装"
         );
         return None;

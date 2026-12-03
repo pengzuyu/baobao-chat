@@ -76,6 +76,9 @@ export interface AgentRoundRecord {
   body: AgentCardBody;
   /** 轮起点 ts（本轮最后一条 user 的 ts） */
   ts: number;
+  /** 时间线锚点（2026-12-03）：提问气泡与卡落下时流内最大已确认 seq——恢复重建按
+   *  原位落在它与下一条之间（此前本机消息恒置底）。升级前的记录无此值 → 恢复时按 ts 补锚 */
+  anchorSeq?: number;
 }
 
 const ROUNDS_KEY_PREFIX = 'agent_rounds:';
@@ -203,6 +206,7 @@ function roundRecordsToMessages(records: AgentRoundRecord[], convId: string, myU
         status: 1,
         ts: r.ts,
         localState: 'local',
+        ...(r.anchorSeq !== undefined ? { localAnchorSeq: r.anchorSeq } : {}),
       });
     }
     msgs.push({
@@ -217,6 +221,7 @@ function roundRecordsToMessages(records: AgentRoundRecord[], convId: string, myU
       status: 1,
       ts: r.ts,
       localState: 'local',
+      ...(r.anchorSeq !== undefined ? { localAnchorSeq: r.anchorSeq } : {}),
     });
   }
   return msgs;
@@ -240,6 +245,7 @@ export async function restoreAgentRounds(convId: string, myUid: string): Promise
  * msg.send——落 im store 本地消息 + KV 轮次记录。幂等：同 token 重落回原卡。
  * @param clientMsgId 轮 token（agentCardRoundToken：轮内稳定/跨轮唯一）
  * @param question 本轮提问全文（注册表与 KV 记录；纯指令轮传空串）
+ * @param qId 本轮提问气泡的本机 id——卡与提问同锚成组落位，锚点随卡入 KV
  */
 export async function landAgentCard(
   convId: string,
@@ -252,12 +258,21 @@ export async function landAgentCard(
 ): Promise<void> {
   registerRoundQuestion(clientMsgId, question);
   registerRoundReply(clientMsgId, reply);
-  useImStore.getState().upsertLocalAgentCard(convId, clientMsgId, body);
+  const anchorSeq = useImStore.getState().upsertLocalAgentCard(convId, clientMsgId, body, qId);
   const records = await loadAgentRounds(convId);
   if (records.some((r) => r.clientMsgId === clientMsgId)) return;
   await saveAgentRounds(convId, [
     ...records,
-    { clientMsgId, question, body, ts: body.started_at ?? Date.now(), attachments, ...(reply ? { reply } : {}), ...(qId ? { qId } : {}) },
+    {
+      clientMsgId,
+      question,
+      body,
+      ts: body.started_at ?? Date.now(),
+      attachments,
+      ...(reply ? { reply } : {}),
+      ...(qId ? { qId } : {}),
+      ...(anchorSeq !== undefined ? { anchorSeq } : {}),
+    },
   ]);
 }
 

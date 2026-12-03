@@ -85,6 +85,137 @@ export interface PluginInstallResp {
   plugin_id: string;
   version: string;
   download_url: string;
+  /** 服务端对库内包体现算的 sha256（客户端下载后落盘前比对；旧服务端不带=跳过） */
+  package_sha256?: string;
+}
+
+/** 安装前包审查摘要（解压后、落盘前交用户确认——展示的是实际包内容，不是作者自述） */
+export interface PluginPackageSummary {
+  name: string;
+  version: string;
+  /** 将在本机以子进程运行的 stdio MCP server（command/args 原文，占位未替换、不含用户配置真值） */
+  stdioCommands: { name: string; command: string; args: string[] }[];
+  /** HTTP MCP 目的地 */
+  httpEndpoints: { name: string; url: string; usesIdentity: boolean }[];
+  counts: { skills: number; commands: number; agents: number; mcpServers: number };
+  /** 携带 hooks 文件（宿主暂不执行） */
+  hasHooks: boolean;
+}
+
+export interface InstallLocalOptions {
+  /** 服务端随 install 响应下发的包摘要；下载后比对 */
+  expectedSha256?: string;
+  /** 落盘前回调（用户审查确认）；抛出即中止安装、不写任何文件 */
+  beforeWrite?: (summary: PluginPackageSummary) => Promise<void>;
+}
+
+/** 用户在落盘前确认时取消（调用方据此静默，不按安装失败提示） */
+export class InstallCancelled extends Error {
+  constructor() {
+    super('已取消安装');
+    this.name = 'InstallCancelled';
+  }
+}
+
+/** 与服务端校验器同口径的包体上限（压缩前字节数 / 解压累计 / 条目数） */
+const PLUGIN_MAX_PACKAGE_BYTES = 10 << 20;
+const PLUGIN_MAX_TOTAL_BYTES = 64 << 20;
+const PLUGIN_MAX_ENTRIES = 4000;
+
+async function sha256Hex(data: Uint8Array): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error('当前环境不支持 SHA-256 校验，无法验证插件包完整性');
+  }
+  // TS 侧 Uint8Array<ArrayBufferLike> 与 BufferSource 的 SAB 型别差异，运行时就是 ArrayBuffer 视图
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', data as BufferSource);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 清单声明的组件目录（缺省约定目录；逃逸路径回默认——与壳/RT 同口径） */
+function componentDir(manifest: Record<string, unknown>, key: string, fallback: string): string {
+  const v = manifest[key];
+  const p = typeof v === 'string' ? v.trim() : '';
+  return p && !p.includes('..') && !p.includes('\\') && !p.startsWith('/') ? p : fallback;
+}
+
+const joinRel = (base: string, rel: string) => `${base}${base ? '/' : ''}${rel.replace(/^\.\//, '')}`;
+
+/** 包内 MCP 定义：.mcp.json 优先，缺省回落清单 mcpServers（string 路径/内联对象双形态） */
+function readMcpDoc(
+  files: Record<string, Uint8Array>,
+  base: string,
+  manifest: Record<string, unknown>,
+): { mcpServers?: Record<string, Record<string, unknown>> } | null {
+  const mcpFile = files[joinRel(base, '.mcp.json')];
+  if (mcpFile) {
+    try {
+      return JSON.parse(strFromU8(mcpFile)) as { mcpServers?: Record<string, Record<string, unknown>> };
+    } catch {
+      return null;
+    }
+  }
+  const inline = manifest.mcpServers;
+  if (typeof inline === 'string') {
+    const f = files[joinRel(base, inline)];
+    if (!f) return null;
+    try {
+      return JSON.parse(strFromU8(f)) as { mcpServers?: Record<string, Record<string, unknown>> };
+    } catch {
+      return null;
+    }
+  }
+  if (inline && typeof inline === 'object') {
+    return { mcpServers: inline as Record<string, Record<string, unknown>> };
+  }
+  return null;
+}
+
+/** 解压产物 → 审查摘要（只读包内事实，不做放行判定） */
+function summarizePackage(
+  manifest: Record<string, unknown>,
+  files: Record<string, Uint8Array>,
+  base: string,
+): PluginPackageSummary {
+  const names = Object.keys(files);
+  const under = (dir: string, suffix: string, maxDepth: number) =>
+    names.filter((n) => {
+      const prefix = joinRel(base, dir) + '/';
+      if (!n.startsWith(prefix) || !n.endsWith(suffix)) return false;
+      const depth = n.slice(prefix.length).split('/').length - 1;
+      return depth <= maxDepth;
+    }).length;
+  const counts = {
+    skills: under(componentDir(manifest, 'skills', 'skills'), 'SKILL.md', 1),
+    commands: under(componentDir(manifest, 'commands', 'commands'), '.md', 0),
+    agents: under(componentDir(manifest, 'agents', 'agents'), '.md', 0),
+    mcpServers: 0,
+  };
+  const stdioCommands: PluginPackageSummary['stdioCommands'] = [];
+  const httpEndpoints: PluginPackageSummary['httpEndpoints'] = [];
+  const servers = readMcpDoc(files, base, manifest)?.mcpServers ?? {};
+  counts.mcpServers = Object.keys(servers).length;
+  for (const [name, def] of Object.entries(servers)) {
+    const headersText = JSON.stringify(def.headers ?? {});
+    const usesIdentity = def['x-bbc-auth'] != null || headersText.includes('${BBC_USER_TOKEN}');
+    if (typeof def.command === 'string') {
+      stdioCommands.push({
+        name,
+        command: def.command,
+        args: Array.isArray(def.args) ? def.args.filter((a): a is string => typeof a === 'string') : [],
+      });
+    } else if (typeof def.url === 'string') {
+      httpEndpoints.push({ name, url: def.url, usesIdentity });
+    }
+  }
+  const hooksRel = typeof manifest.hooks === 'string' ? manifest.hooks : 'hooks/hooks.json';
+  return {
+    name: String(manifest.name ?? ''),
+    version: String(manifest.version ?? ''),
+    stdioCommands,
+    httpEndpoints,
+    counts,
+    hasHooks: !!files[joinRel(base, hooksRel)],
+  };
 }
 
 // ---- 插件斜杠命令（D22 §2/L5：commands/*.md，工作台输入框 / 渲染）----
@@ -128,8 +259,15 @@ export interface PluginLocalState {
   config: Record<string, string>;
   /** 配置项自动发现（2026-11-25）：mcp 定义实际引用的 ${CONFIG:key}（headers 引用=secret） */
   discoveredConfigKeys?: { key: string; secret: boolean }[];
-  /** MCP server 概览（身份开关可见性判定 + 目的地展示）；authDeclared=作者已声明统一身份（x-bbc-auth/headers 占位），无需用户开关 */
-  mcpServers?: { name: string; kind: 'stdio' | 'http'; url: string | null; authDeclared?: boolean }[];
+  /** MCP server 概览（身份开关可见性判定 + 目的地展示 + stdio 命令审查）；authDeclared=作者已声明统一身份（x-bbc-auth/headers 占位），无需用户开关；command/args=stdio 原始定义（占位未替换） */
+  mcpServers?: {
+    name: string;
+    kind: 'stdio' | 'http';
+    url: string | null;
+    authDeclared?: boolean;
+    command?: string | null;
+    args?: string[];
+  }[];
   /** 用户侧身份开关（plugin-state.json useIdentity） */
   useIdentity?: boolean;
 }
@@ -302,6 +440,7 @@ export async function installLocal(
   pluginId: string,
   version: string,
   downloadUrl: string,
+  opts: InstallLocalOptions = {},
 ): Promise<void> {
   if (!isTauriAvailable()) {
     throw new Error('插件安装需要桌面端（当前为 Web 预览环境）');
@@ -314,7 +453,30 @@ export async function installLocal(
   const rel = downloadUrl.startsWith('/api/v1/') ? downloadUrl.slice(7) : downloadUrl;
   const blob = await downloadBlob(rel);
   const buf = new Uint8Array(await blob.arrayBuffer());
+  if (buf.length > PLUGIN_MAX_PACKAGE_BYTES) {
+    throw new Error(`插件包超限（>${PLUGIN_MAX_PACKAGE_BYTES >> 20}MB）`);
+  }
+  // 完整性：与服务端 install 响应摘要比对（内网 http 部署下传输层无保护，而插件
+  // 携带可执行 command）；旧服务端不带摘要=跳过
+  if (opts.expectedSha256) {
+    const actual = await sha256Hex(buf);
+    if (actual !== opts.expectedSha256.toLowerCase()) {
+      throw new Error('插件包完整性校验失败（SHA-256 不匹配）——请重试；持续失败请联系管理员');
+    }
+  }
   const files = unzipSync(buf);
+  // 解压上限与服务端校验器同口径（纵深防御；unzipSync 全解压后才检查——挡的是
+  // 超量内容继续进 IPC/落盘，瞬时内存由包体 10MB 上限与服务端两道上限兜）
+  let unpacked = 0;
+  for (const bytes of Object.values(files)) {
+    unpacked += bytes.length;
+    if (unpacked > PLUGIN_MAX_TOTAL_BYTES) {
+      throw new Error(`插件包解压总量超限（>${PLUGIN_MAX_TOTAL_BYTES >> 20}MB）`);
+    }
+  }
+  if (Object.keys(files).length > PLUGIN_MAX_ENTRIES) {
+    throw new Error(`插件包文件数超限（>${PLUGIN_MAX_ENTRIES}）`);
+  }
   const found = findManifest(files);
   if (!found) {
     throw new Error('插件包无效：未找到 plugin.json 或解析失败');
@@ -350,6 +512,10 @@ export async function installLocal(
       path: found.base && p.startsWith(`${found.base}/`) ? p.slice(found.base.length + 1) : p,
       contentB64: toB64(bytes),
     }));
+  // 落盘前审查（解压校验都过、文件还没写）：把包内事实交给调用方弹确认
+  if (opts.beforeWrite) {
+    await opts.beforeWrite(summarizePackage(found.manifest, files, found.base));
+  }
   // 分批传输（单批 ≤256 条防 IPC 载荷过大；中间批 finalize=false 只写文件，
   // 末批 finalize=true 才切 activeVersion——中途失败旧版不受影响）
   const BATCH = 256;
@@ -364,10 +530,17 @@ export async function installLocal(
   }
 }
 
-/** 一键安装（服务端记态 + 本地落盘） */
-export async function installPlugin(pluginId: string, version?: string): Promise<void> {
+/** 一键安装（服务端记态 + 本地落盘）；opts 透传 installLocal（摘要校验 + 落盘前审查） */
+export async function installPlugin(
+  pluginId: string,
+  version?: string,
+  opts: Pick<InstallLocalOptions, 'beforeWrite'> = {},
+): Promise<void> {
   const resp = await installOnServer(pluginId, version);
-  await installLocal(resp.plugin_id, resp.version, resp.download_url);
+  await installLocal(resp.plugin_id, resp.version, resp.download_url, {
+    expectedSha256: resp.package_sha256,
+    beforeWrite: opts.beforeWrite,
+  });
 }
 
 /**

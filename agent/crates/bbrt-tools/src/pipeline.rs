@@ -609,8 +609,14 @@ impl ToolExecutor for PipelineExecutor {
             // D33 §3.1：技能显式加载（结果=SKILL.md 正文，天然注入下轮上下文；
             // 未装配索引/未命中走 Ok 降级引导，见 builtin/skill.rs）
             "skill" => builtin::skill::load(self.config.skills.as_ref(), &args),
-            // D22/D26 自省面：已装插件与 MCP server 清单（inventory 内存快照）
-            "list_plugins" => builtin::plugins::list_plugins(self.mcp.as_ref(), &args),
+            // D22/D26 自省面：已装插件（盘上现扫：启停/版本/技能/命令/专家名）与
+            // MCP server 清单（inventory 内存快照）按插件 ID 合并
+            "list_plugins" => builtin::plugins::list_plugins(
+                self.mcp.as_ref(),
+                self.config.skills.as_ref(),
+                self.config.plugins_dir.as_deref(),
+                &args,
+            ),
             // 任务感知工作台：工作台登记项目清单（本机登记表实时查询）
             "list_projects" => builtin::projects::list(self.config.store.as_ref(), &args),
             // 采纳已登记项目为会话工作根：校验通过后改会话工作区登记表，

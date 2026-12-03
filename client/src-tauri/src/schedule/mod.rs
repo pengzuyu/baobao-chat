@@ -1134,7 +1134,7 @@ pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
     match spawned {
         Ok(_) => true,
         Err(e) => {
-            eprintln!("[bbc-schedule] 调度线程启动失败: {e}");
+            crate::hlog!("[bbc-schedule] 调度线程启动失败: {e}");
             rt.set_engine_running(false);
             false
         }

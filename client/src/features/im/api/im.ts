@@ -51,7 +51,12 @@ export async function fetchPresences(): Promise<Record<string, string>> {
   return Object.fromEntries(data.items.map((it) => [it.uid, it.status]));
 }
 
-/** 会话消息流（API-IM-04：after/before 补洞 + cursor 翻页；骨架阶段拉最新一页） */
+/** 首屏页条数（打开会话拉最新 N 条；本地缓存占位取同条数，页到达前后不跳变） */
+export const MESSAGE_PAGE = 50;
+/** 上翻一页条数 */
+export const OLDER_PAGE = 20;
+
+/** 会话消息流（API-IM-04：order=-seq 取最新一页；更早的消息由触顶上翻按页追加） */
 export async function fetchMessages(convId: string): Promise<Paged<Message>> {
   if (USE_MOCK) {
     await delay(300);
@@ -59,9 +64,9 @@ export async function fetchMessages(convId: string): Promise<Paged<Message>> {
     return { items, hasMore: false };
   }
   const data = await http.get<{ items: Message[]; next_cursor?: string; has_more: boolean }>(
-    `/convs/${encodeURIComponent(convId)}/messages?order=-seq&limit=50`,
+    `/convs/${encodeURIComponent(convId)}/messages?order=-seq&limit=${MESSAGE_PAGE}`,
   );
-  // 服务端按 -seq 返回，端内统一升序渲染（会话内显示顺序以 seq 为准，14 篇 §4.3）
+  // 服务端已升序返回；端内再排一次兜底（会话内显示顺序以 seq 为准，14 篇 §4.3）
   return { items: [...data.items].sort((a, b) => a.seq - b.seq), nextCursor: data.next_cursor, hasMore: data.has_more };
 }
 
@@ -254,13 +259,44 @@ export async function forwardMessages(
   };
 }
 
-/** 历史上翻（API-IM-04 before 区间；分页加载更早消息） */
-export async function fetchMessagesBefore(convId: string, before: number, limit = 20): Promise<Message[]> {
+/** 区间取页（服务端 ListMessages：`after < seq < before` 升序取前 limit 条；after/before
+ *  为 0 表示不限） */
+async function fetchMessageRange(convId: string, after: number, before: number, limit: number): Promise<Message[]> {
+  const qs = new URLSearchParams({ before: String(before), limit: String(limit), order: 'seq' });
+  if (after > 0) qs.set('after', String(after));
+  const data = await http.get<{ items: Message[] }>(`/convs/${encodeURIComponent(convId)}/messages?${qs.toString()}`);
+  return data.items;
+}
+
+/** 历史上翻（API-IM-04）：取**紧邻** before 的一页，升序返回；不足 limit 条=已到会话起点。
+ *
+ * 服务端 before 区间是「`seq < before` 升序取前 N」——取的是区间内**最早**的 N 条，直接
+ * `before=N&limit=L` 拿到的是会话开头而不是紧邻的一页（长会话上翻：加载出最早的几条、
+ * 中间段永远补不上，再触顶即误判「没有更多」）。会话内 seq 由服务端行锁连续分配
+ * （AllocSeq），故以 after 收窄窗口：`(before-limit-1, before)` 恰含 limit 个 seq 位
+ * （before-limit .. before-1），区间升序取前 limit 条即紧邻 before 的整页。窗口内遇 seq
+ * 空洞（分配后写入失败）会取不满——此时该窗口内已无更多消息，上界移到窗口下界继续
+ * 向下补齐，直到取满或触及会话起点：返回条数不足 limit 即真的到底 */
+export async function fetchMessagesBefore(convId: string, before: number, limit = OLDER_PAGE): Promise<Message[]> {
   if (USE_MOCK) return [];
-  const data = await http.get<{ items: Message[] }>(
-    `/convs/${encodeURIComponent(convId)}/messages?before=${before}&limit=${limit}`,
-  );
-  return [...data.items].sort((a, b) => a.seq - b.seq);
+  const out: Message[] = [];
+  let upper = before; // 下一窗口上界（不含）：此前的消息尚未取到
+  // 轮数上限=防御（服务端未按区间过滤时不至于空转）；seq 连续分配下一两轮即出
+  for (let round = 0; out.length < limit && upper > 1 && round < 10; round++) {
+    const rem = limit - out.length;
+    const after = upper - rem - 1;
+    // after≤0：before 以下全部消息不足一页，一次取尽即到会话起点
+    if (after <= 0) {
+      out.push(...(await fetchMessageRange(convId, 0, upper, limit)));
+      break;
+    }
+    const page = await fetchMessageRange(convId, after, upper, rem);
+    out.push(...page);
+    if (page.length > 0 && Math.min(...page.map((m) => m.seq)) >= upper) break; // 服务端返回区间外消息：不空转
+    // 没取满=窗口内已无更多消息（空洞，或已触及起点）：上界移到窗口下界
+    if (page.length < rem) upper = after + 1;
+  }
+  return out.sort((a, b) => a.seq - b.seq);
 }
 
 /**

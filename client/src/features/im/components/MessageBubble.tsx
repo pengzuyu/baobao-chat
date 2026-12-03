@@ -18,7 +18,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Flex, Image, Popover, Tag, Typography, message as antdMessage, theme } from 'antd';
+import { Flex, Image, Popover, Progress, Tag, Typography, message as antdMessage, theme } from 'antd';
 import { LoadingOutlined } from '@ant-design/icons';
 import { useAgentStore } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
@@ -34,6 +34,7 @@ import {
   CheckCheck,
   ChevronDown,
   FileText,
+  FolderOpen,
   Image as ImageIcon,
   Lightbulb,
   ListOrdered,
@@ -70,6 +71,7 @@ import type {
   SystemBody,
 } from '../model/types';
 import { RichContent } from './RichContent';
+import { downloadPctText, openFile, revealLabel, useFileCopy } from '../utils/fileDownload';
 
 const { Text } = Typography;
 
@@ -420,27 +422,45 @@ function onFileDragOut(fileId: string): void {
   void fileId;
 }
 
-/** 文件卡片（D06 阶段一真实化）：名/大小人性化(B/KB/MB)/ext 图标 + ⤓ 票据下载 + 拖出（INT-IM-25） */
+/**
+ * 文件卡片（D06 阶段一真实化）：名/大小人性化(B/KB/MB)/ext 图标 + 动作——已知本机副本
+ * （自己发出的文件/下载过的文件）=在文件管理器中定位，否则下载到用户工作空间 downloads/
+ * （2026-12-03 取代 window.open 票据下载：桌面壳对新窗口一律丢弃，此前点下载毫无反应）；
+ * 下载中原按钮位置显示百分比+底部进度条。拖出（INT-IM-25）仍是占位
+ */
 function FileCard({ body }: { body: FileMessageBody }) {
   const { token } = theme.useToken();
-  const [downloading, setDownloading] = useState(false);
-  const doDownload = () => {
-    if (downloading) return;
-    setDownloading(true);
-    // 票据 120s 一次性：取票即开（window.open 新窗直下；4014 由服务端 envelope 返回）
-    void getDownloadTicket(body.file_id)
-      .then((t) => {
-        window.open(downloadUrl(t.url), '_blank');
-      })
-      .catch(() => undefined)
-      .finally(() => setDownloading(false));
+  const { path, downloading } = useFileCopy(body.file_id);
+  /** 取票/发起命令的瞬时忙态（下载本体由 downloading 表达） */
+  const [busy, setBusy] = useState(false);
+  const act = async () => {
+    if (downloading || busy) return;
+    setBusy(true);
+    try {
+      await openFile(body.file_id, body.name ?? 'download');
+    } finally {
+      setBusy(false);
+    }
   };
+  const percent = downloading?.total && downloading.total > 0 ? Math.min(99, Math.floor((downloading.received / downloading.total) * 100)) : 0;
   return (
     <div
       data-testid="file-card"
       draggable
-      title="点击 ⤓ 下载；可拖出到桌面/文件夹（拖出=下载）"
-      style={{ display: 'flex', gap: 12, alignItems: 'center', minWidth: 200, padding: '4px 8px', cursor: 'grab' }}
+      title={downloading ? '下载中…' : path ? revealLabel() : '点击下载到工作空间 downloads/'}
+      style={{
+        position: 'relative',
+        display: 'flex',
+        gap: 12,
+        alignItems: 'center',
+        minWidth: 200,
+        padding: '4px 8px',
+        cursor: downloading ? 'default' : 'pointer',
+      }}
+      onClick={(e) => {
+        e.stopPropagation(); // 与混排文件卡同口径：点卡即动作，不触发消息行点击（多选切换）
+        void act();
+      }}
       onDragStart={(e) => {
         // 拖出（INT-IM-25）：dataTransfer 携带文件标识（自描述 JSON + 纯文本名兜底）
         e.dataTransfer.effectAllowed = 'copy';
@@ -478,18 +498,37 @@ function FileCard({ body }: { body: FileMessageBody }) {
           {body.ext ? ` · ${body.ext.toUpperCase()}` : ''}
         </Text>
       </div>
-      <Button
-        variant="text"
-        size="small"
-        data-testid="file-card-download"
-        title="下载"
-        style={{ marginInlineStart: 'auto', color: token.colorTextSecondary }}
-        icon={<ArrowDownToLine size={15} />}
-        onClick={(e) => {
-          e.stopPropagation();
-          doDownload();
-        }}
-      />
+      {downloading ? (
+        <Text
+          type="secondary"
+          data-testid="file-card-pct"
+          style={{ marginInlineStart: 'auto', fontSize: 11, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}
+        >
+          {downloadPctText(downloading)}
+        </Text>
+      ) : (
+        <Button
+          variant="text"
+          size="small"
+          data-testid="file-card-download"
+          title={path ? revealLabel() : '下载'}
+          style={{ marginInlineStart: 'auto', color: token.colorTextSecondary }}
+          icon={path ? <FolderOpen size={15} /> : <ArrowDownToLine size={15} />}
+          onClick={(e) => {
+            e.stopPropagation();
+            void act();
+          }}
+        />
+      )}
+      {downloading ? (
+        <Progress
+          percent={percent}
+          status="active"
+          showInfo={false}
+          size={['100%', 3]}
+          style={{ position: 'absolute', left: 0, bottom: 0, margin: 0 }}
+        />
+      ) : null}
     </div>
   );
 }

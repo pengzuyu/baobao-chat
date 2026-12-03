@@ -5,7 +5,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -169,6 +172,11 @@ func TestValidatePluginPackage_Rejects(t *testing.T) {
 			m["hooks/hooks.json"] = "{bad"
 			return m
 		}(), "hooks"},
+		// 宿主无 hooks 执行器：仅 hooks 不能单独成包（带其他组件的包仍可携带）
+		{"仅hooks", map[string]string{
+			".bbc-plugin/plugin.json": `{"name":"hooks-only","version":"0.0.1","description":"d"}`,
+			"hooks/hooks.json":        `{"hooks":{"PreToolUse":[]}}`,
+		}, "hooks 暂不支持执行"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -181,6 +189,37 @@ func TestValidatePluginPackage_Rejects(t *testing.T) {
 			}
 		})
 	}
+}
+
+// zip bomb：单条目各限 10MB 拦不住高压缩比多条目——累计解压量与条目数两道上限
+func TestValidatePluginPackage_ZipBomb(t *testing.T) {
+	const manifest = `{"name":"bomb-x","version":"0.0.1","description":"d"}`
+	t.Run("累计解压超限", func(t *testing.T) {
+		// 9 × 8MB 同一字节（deflate 后每条仅几 KB，压缩前包远小于 10MB 上限）
+		files := map[string]string{".bbc-plugin/plugin.json": manifest, "skills/s/SKILL.md": "x"}
+		blob := strings.Repeat("a", 8<<20)
+		for i := 0; i < 9; i++ {
+			files[fmt.Sprintf("big/%d.bin", i)] = blob
+		}
+		pkg := zipOf(t, files)
+		if len(pkg) >= PluginMaxPackageBytes {
+			t.Fatalf("测试前提：压缩包应远小于包体上限，got %d", len(pkg))
+		}
+		_, err := validatePluginPackage(pkg)
+		if err == nil || !strings.Contains(err.Error(), "解压总量超限") {
+			t.Fatalf("zip bomb 应被拒: %v", err)
+		}
+	})
+	t.Run("条目数超限", func(t *testing.T) {
+		files := map[string]string{".bbc-plugin/plugin.json": manifest, "skills/s/SKILL.md": "x"}
+		for i := 0; i <= PluginMaxEntries; i++ {
+			files[fmt.Sprintf("many/%d.txt", i)] = "x"
+		}
+		_, err := validatePluginPackage(zipOf(t, files))
+		if err == nil || !strings.Contains(err.Error(), "文件数超限") {
+			t.Fatalf("条目超限应被拒: %v", err)
+		}
+	})
 }
 
 func TestValidatePluginPackage_ZipSlip(t *testing.T) {
@@ -414,10 +453,13 @@ func TestPluginLifecycle(t *testing.T) {
 		t.Fatal("用户 8 不应有安装态")
 	}
 
-	// 下载闭环：包体一致
+	// 下载闭环：包体一致；安装响应摘要 = 下载包体的 sha256（客户端落盘前比对）
 	got, ver, err := svc.DownloadPlugin(ctx, 1, "7", "deploy-helper", "")
 	if err != nil || ver != "1.2.0" || !bytes.Equal(got, pkg) {
 		t.Fatalf("下载闭环错: %v", err)
+	}
+	if sum := sha256.Sum256(got); ins.PackageSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("package_sha256 应为下载包体摘要: got %q", ins.PackageSHA256)
 	}
 
 	// 新版本 → hasUpdate

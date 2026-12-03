@@ -20,7 +20,7 @@ import {
   type StoredMessage,
 } from '../../../shared/api/localdb';
 import type { Message } from '../model/types';
-import { fetchMessages } from './im';
+import { fetchMessages, MESSAGE_PAGE } from './im';
 import { useImStore } from '../store/im';
 
 /** 同步去重：同一时刻只跑一轮 */
@@ -85,9 +85,11 @@ export async function hydrateLocal(): Promise<number> {
   return rows.length;
 }
 
-/** 打开会话时：本地缓存先上屏（零网络），服务端数据到达后 replace 合并 */
+/** 打开会话时：本地缓存先上屏（零网络），服务端数据到达后 replace 合并。
+ *  只取首屏页同条数的最新缓存（此前取 200 条）——占位与服务端最新页窗口一致，页到达
+ *  前后不跳变；更早的历史统一走触顶上翻按页加载（2026-12-03 分页加载） */
 export async function hydrateConv(convId: string): Promise<void> {
-  const cached = await localGetMessages(convId);
+  const cached = await localGetMessages(convId, MESSAGE_PAGE);
   if (cached.length === 0) return;
   const store = useImStore.getState();
   // 仅当端内尚无该会话数据（首开）时注入缓存，避免覆盖实时流
@@ -126,10 +128,11 @@ export async function runSync(): Promise<void> {
     const store = useImStore.getState();
     for (const item of data.convs) {
       if (item.gap) {
-        // 缺口：直接全量拉最新页（补洞翻页由端内上滑承担，D03 §9）
+        // 缺口：直接全量拉最新页兜底（补洞翻页由端内上滑承担，D03 §9）。窗口作废——
+        // 已上翻的页与最新页之间有缺口补不上，只留最新页重新往上翻
         try {
           const page = await fetchMessages(item.convId);
-          store.replaceMessages(item.convId, page.items);
+          store.replaceMessages(item.convId, page.items, { resetWindow: true });
           for (const m of page.items) persistMessage(m);
         } catch {
           /* 离线：保留缓存态，下次 sync 再补 */

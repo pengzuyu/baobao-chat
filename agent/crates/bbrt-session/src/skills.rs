@@ -36,13 +36,20 @@ pub struct SkillEntry {
 pub struct SkillIndex {
     /// 按目录名字典序（扫描确定性；命中顺序稳定）
     pub entries: Vec<SkillEntry>,
+    /// 内容代际：tools.reload 重扫后目录文本真变才 +1（`replaced_by`）。会话级
+    /// 目录快照（loop_runner skills_snapshot）据此判断是否重渲染——升级插件后
+    /// 老会话能看到新增/删除的技能，而无关的 reload（纯 MCP 配置改动、个人
+    /// server 增删）不打掉活跃会话的缓存前缀
+    pub generation: u64,
 }
 
 /// 单轮最多注入技能数（防撑爆 skills 预算；10 篇 §4.6"按需注入"）
 const MAX_INJECT: usize = 3;
 
-/// 技能索引区上限（未命中技能一行一条供模型知晓存在；D22 §2.1）
-const MAX_INDEX_LINES: usize = 12;
+/// 技能目录区上限（全量技能一行一条；D22 §2.1）。此前 12——装了几个插件后
+/// 第 13 条起对模型不可见，新增技能恰好排在后面等于白加；目录行进稳定前缀
+/// 走缓存，放宽成本可控，超出部分落一行溢出提示
+const MAX_INDEX_LINES: usize = 50;
 
 /// 索引区 description 截断（字符）
 const INDEX_DESC_MAX: usize = 40;
@@ -67,7 +74,10 @@ impl SkillIndex {
                 Some(parse_skill(dir, &text))
             })
             .collect();
-        Self { entries }
+        Self {
+            entries,
+            generation: 0,
+        }
     }
 
     /// 多根扫描合并（D22 §5.3/L3：生态技能根 + 各启用插件的版本目录 skills 根）。
@@ -88,11 +98,26 @@ impl SkillIndex {
         merged
     }
 
+    /// tools.reload 的替换口径：以 `next` 为新索引，**目录文本**（会话快照所
+    /// 见）变了才代际 +1。只看目录文本不看 entries——正文改了但 name/description
+    /// 没变时目录无需重渲染（`skill` 工具按 live 索引取的已是新正文），版本
+    /// 目录路径变化（1.0.0→1.1.0）同理
+    pub fn replaced_by(&self, mut next: SkillIndex) -> SkillIndex {
+        next.generation = if next.render_catalog() == self.render_catalog() {
+            self.generation
+        } else {
+            self.generation + 1
+        };
+        next
+    }
+
     /// 技能目录区文本（D33 §3.1：全量技能一行一条 `name：description`，引导
     /// 模型显式调用 `skill` 工具加载——隐式触发词注入退役；空索引=空串。
-    /// **无 description 只列名**——不取 body 开头当描述（未加载不漏正文）
+    /// **无 description 只列名**——不取 body 开头当描述（未加载不漏正文）。
+    /// 超 `MAX_INDEX_LINES` 的部分落一行溢出提示（skill 工具未命中时回全量名单）
     pub fn render_catalog(&self) -> String {
-        let lines: Vec<String> = self
+        let total = self.entries.len();
+        let mut lines: Vec<String> = self
             .entries
             .iter()
             .take(MAX_INDEX_LINES)
@@ -105,6 +130,12 @@ impl SkillIndex {
                 }
             })
             .collect();
+        if total > MAX_INDEX_LINES {
+            lines.push(format!(
+                "- … and {} more (call the skill tool with any name to get the full list)",
+                total - MAX_INDEX_LINES
+            ));
+        }
         if lines.is_empty() {
             String::new()
         } else {
@@ -452,6 +483,67 @@ mod tests {
         let idx2 = SkillIndex::scan(&eco);
         let all: Vec<&SkillEntry> = idx2.entries.iter().collect();
         assert_eq!(idx2.render_index(&all), "");
+        let _ = std::fs::remove_dir_all(&eco);
+    }
+
+    /// 代际（tools.reload 替换口径）：目录文本不变则代际不变——哪怕版本目录
+    /// 路径变了（插件升级、内容同）、或只改了正文；新增/删除/改描述才 +1
+    #[test]
+    fn replaced_by_bumps_only_when_catalog_text_changes() {
+        let v1 = temp_eco("gen-v1");
+        let v2 = temp_eco("gen-v2");
+        let v3 = temp_eco("gen-v3");
+        write_skill(&v1, "a", "---\nname: A\ndescription: 甲\n---\n旧正文。");
+        write_skill(&v2, "a", "---\nname: A\ndescription: 甲\n---\n新正文。");
+        write_skill(&v3, "a", "---\nname: A\ndescription: 甲\n---\n新正文。");
+        write_skill(&v3, "b", "---\nname: B\ndescription: 乙\n---\n乙正文。");
+        let cur = SkillIndex::scan(&v1).replaced_by(SkillIndex::scan(&v1));
+        assert_eq!(cur.generation, 0, "同内容重扫：不变");
+
+        let upgraded = cur.replaced_by(SkillIndex::scan(&v2));
+        assert_eq!(
+            upgraded.generation, 0,
+            "换版本目录+改正文、目录文本同：不变"
+        );
+        assert!(
+            upgraded.render_entry("A").unwrap().contains("新正文。"),
+            "正文取新索引"
+        );
+
+        let added = upgraded.replaced_by(SkillIndex::scan(&v3));
+        assert_eq!(added.generation, 1, "新增技能：+1");
+
+        let same_again = added.replaced_by(SkillIndex::scan(&v3));
+        assert_eq!(same_again.generation, 1, "再扫同内容：不变");
+
+        let removed = same_again.replaced_by(SkillIndex::scan(&temp_eco("gen-empty")));
+        assert_eq!(removed.generation, 2, "删除技能：+1");
+        for d in [&v1, &v2, &v3] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// 目录区上限 50：超出部分不逐条列，落一行溢出提示；总量与全量名单仍可经
+    /// skill 工具未命中回执取得
+    #[test]
+    fn render_catalog_caps_lines_with_overflow_hint() {
+        let eco = temp_eco("catalog-cap");
+        for i in 0..60 {
+            write_skill(
+                &eco,
+                &format!("s{i:02}"),
+                &format!("---\nname: skill-{i:02}\ndescription: d{i}\n---\n正文。"),
+            );
+        }
+        let idx = SkillIndex::scan(&eco);
+        assert_eq!(idx.len(), 60);
+        let text = idx.render_catalog();
+        let body_lines = text.lines().skip(1).count();
+        assert_eq!(body_lines, MAX_INDEX_LINES + 1, "50 条 + 1 行溢出提示");
+        assert!(text.contains("… and 10 more"), "溢出行报剩余数");
+        assert!(text.contains("skill-49"));
+        assert!(!text.contains("skill-50"), "第 51 条起不逐条列");
+        assert_eq!(idx.names().len(), 60, "全量名单不受上限影响");
         let _ = std::fs::remove_dir_all(&eco);
     }
 }

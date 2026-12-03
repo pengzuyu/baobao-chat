@@ -34,6 +34,14 @@ const PluginMaxPackageBytes = 10 << 20
 // PluginMaxReadmeBytes README.md 上限（D39 拍板 3：超限拒不截断）
 const PluginMaxReadmeBytes = 64 << 10
 
+// PluginMaxTotalBytes / PluginMaxEntries 解压累计上限（zip bomb 防线）：单条目
+// 各限 10MB 不够——压缩比 1000:1 的包能解出 GB 级且全部载入内存 map；个人上传
+// 对所有登录用户开放，没有这两道上限等于一个登录态就能打满服务端内存
+const (
+	PluginMaxTotalBytes = 64 << 20
+	PluginMaxEntries    = 4000
+)
+
 // PluginComponents 组件统计（manifest 快照）
 type PluginComponents struct {
 	Skills     int  `json:"skills"`
@@ -133,9 +141,13 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		return nil, errx.New(errx.CodeBadRequest, "zip 解析失败: "+err.Error())
 	}
 	files := map[string][]byte{} // 清洗后名 → 内容（小文件全载，包 ≤10MB）
+	total := 0
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if len(files) >= PluginMaxEntries {
+			return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包内文件数超限（>%d）", PluginMaxEntries))
 		}
 		name := path.Clean(f.Name)
 		if strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") || name == ".." ||
@@ -153,6 +165,10 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		rc.Close()
 		if rerr != nil {
 			return nil, errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
+		}
+		total += len(data)
+		if total > PluginMaxTotalBytes {
+			return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包内解压总量超限（>%dMB）", PluginMaxTotalBytes>>20))
 		}
 		files[name] = data
 	}
@@ -403,9 +419,10 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		}
 	}
 
-	// 至少携带一类组件（空插件拒绝）
-	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents == 0 && !m.Components.Hooks {
-		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家/hooks 至少其一）")
+	// 至少携带一类可执行组件（空插件拒绝）。hooks 不算：宿主侧没有 hooks 执行器
+	// （文件只做 JSON 合法性校验），仅 hooks 的包能发布但装了什么都不会发生
+	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents == 0 {
+		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家至少其一；hooks 暂不支持执行，不能单独成包）")
 	}
 
 	// README 提取（D39 §3.2）：包根优先 → 命中的清单目录内次之；命中即止

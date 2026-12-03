@@ -80,7 +80,7 @@ pub fn keyring_self_check() -> bool {
     })()
     .unwrap_or(false);
     if !ok {
-        eprintln!(
+        crate::hlog!(
             "[bbc-keyring] 警告：系统钥匙串不可用或为内存 mock（keyring 未启用本平台原生 feature）\
              ——refresh token 与插件/MCP 密钥不会持久化，重启需重新登录"
         );

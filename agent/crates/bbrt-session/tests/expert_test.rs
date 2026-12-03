@@ -176,6 +176,7 @@ fn skill_index() -> SkillIndex {
             body: "评审基线：圈复杂度>15 阻断。".into(),
             dir: "/tmp/skills/review".into(),
         }],
+        ..Default::default()
     }
 }
 

@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  Alert, Card, Drawer, Flex, Form, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
+  Alert, Card, Checkbox, Drawer, Flex, Form, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
 } from 'antd';
 import type { UploadFile } from 'antd';
 import {
@@ -22,9 +22,9 @@ import { SkeletonList } from '../../../shared/ui/Skeleton';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
-  installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity, uninstallPlugin,
+  InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity, uninstallOnServer, uninstallPlugin,
   uploadMyPlugin, writePluginConfig,
-  type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginVersion,
+  type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
 import { pathsToFiles } from '../../../shared/attachments';
@@ -59,15 +59,16 @@ function fmtDate(ms: number): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench }[] {
-  const out: { label: string; icon: typeof Wrench }[] = [];
+function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench; title?: string }[] {
+  const out: { label: string; icon: typeof Wrench; title?: string }[] = [];
   const c = e.manifest?.components;
   if (!c) return out;
   if (c.mcpServers > 0) out.push({ label: `工具×${c.mcpServers}`, icon: Wrench });
   if (c.skills > 0) out.push({ label: `技能×${c.skills}`, icon: Sparkles });
   if (c.commands > 0) out.push({ label: `命令×${c.commands}`, icon: Terminal });
   if (c.agents > 0) out.push({ label: `专家×${c.agents}`, icon: Bot });
-  if (c.hooks) out.push({ label: 'hooks', icon: Puzzle });
+  // 宿主没有 hooks 执行器：包内 hooks 文件只做 JSON 校验、不会运行——如实标注
+  if (c.hooks) out.push({ label: 'hooks（暂不生效）', icon: Puzzle, title: '包内携带 hooks 文件，但当前宿主不支持执行 hooks' });
   return out;
 }
 
@@ -77,12 +78,97 @@ function BadgeTags({ e }: { e: PluginEntry }) {
   return (
     <Space size={4} wrap style={{ marginTop: 4 }}>
       {badges.map((b) => (
-        <Tag key={b.label} icon={<b.icon size={11} aria-hidden />}>
+        <Tag key={b.label} icon={<b.icon size={11} aria-hidden />} title={b.title}>
           {b.label}
         </Tag>
       ))}
     </Space>
   );
+}
+
+/** 组件一行（安装确认/成功提示共用） */
+function componentLine(s: PluginPackageSummary): string {
+  const parts: string[] = [];
+  if (s.counts.skills > 0) parts.push(`技能×${s.counts.skills}`);
+  if (s.counts.mcpServers > 0) parts.push(`工具×${s.counts.mcpServers}`);
+  if (s.counts.commands > 0) parts.push(`命令×${s.counts.commands}`);
+  if (s.counts.agents > 0) parts.push(`专家×${s.counts.agents}`);
+  return parts.join(' · ') || '无组件';
+}
+
+/**
+ * 落盘前审查确认（始终弹）：展示的是解压后的包内事实——stdio 命令取包内原文，
+ * 身份/网络声明取服务端清单快照。此前确认弹窗只在作者自述 usesIdentity/netAllow
+ * 时才弹，纯 stdio 插件点「安装」直接装；而 netAllow 由作者自填，等于确认的
+ * 触发条件由插件作者控制。取消=reject(InstallCancelled)，不写任何文件
+ */
+function confirmInstall(e: PluginEntry, s: PluginPackageSummary): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const audiences = e.manifest?.authAudiences ?? [];
+    const net = e.manifest?.netAllow?.length ? e.manifest.netAllow.join('、') : '';
+    const usesIdentity = !!e.manifest?.usesIdentity || s.httpEndpoints.some((h) => h.usesIdentity);
+    Modal.confirm({
+      title: `${e.installed ? '更新' : '安装'} ${e.name}？`,
+      width: 560,
+      content: (
+        <div>
+          <div>
+            {s.name} v{s.version}：{componentLine(s)}
+          </div>
+          {s.stdioCommands.length ? (
+            <div style={{ marginTop: 8 }}>
+              <ShieldAlert size={13} aria-hidden /> 该插件将在本机以子进程运行以下命令（与你当前的系统用户同权限）：
+              <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                {s.stdioCommands.map((c) => (
+                  <li key={c.name}>
+                    <Typography.Text code>{[c.command, ...c.args].join(' ')}</Typography.Text>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {s.httpEndpoints.length ? (
+            <div style={{ marginTop: 8 }}>
+              将访问网络目的地：
+              <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                {s.httpEndpoints.map((h) => (
+                  <li key={h.name}>
+                    <Typography.Text code>{h.url}</Typography.Text>
+                    {h.usesIdentity ? '（以你的身份调用）' : ''}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {usesIdentity ? (
+            <div style={{ marginTop: 8 }}>
+              ⚠️ 该插件将以你的身份调用系统（自动注入登录凭证）
+              {audiences.length ? <span>；目的地：{audiences.join('、')}</span> : null}
+            </div>
+          ) : null}
+          {net ? <div style={{ marginTop: 8 }}>{net}</div> : null}
+          {s.hasHooks ? (
+            <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+              包内携带 hooks 文件，当前宿主不支持执行 hooks（不会运行）
+            </Typography.Text>
+          ) : null}
+        </div>
+      ),
+      okText: '确认安装',
+      cancelText: '取消',
+      onOk: () => resolve(),
+      onCancel: () => reject(new InstallCancelled()),
+    });
+  });
+}
+
+/** 成功提示按包内事实说生效时机（此前固定写「进行中会话下轮生效」，对技能不成立） */
+function installDoneMessage(e: PluginEntry, s: PluginPackageSummary | null, wasInstalled: boolean): string {
+  const parts: string[] = [];
+  if (s?.counts.mcpServers) parts.push('工具面下一轮对话可用');
+  if (s?.counts.skills) parts.push('技能目录已刷新，进行中的会话下一步即可见');
+  if (s?.counts.commands) parts.push('斜杠命令重新进入工作台后可用');
+  return `${e.name} ${wasInstalled ? '已更新' : '已安装'}（${parts.join('；') || '即时生效'}）`;
 }
 
 export function PluginPage() {
@@ -171,53 +257,59 @@ export function PluginPage() {
   /** 「仅本机」标签：已安装页、服务端记录加载成功却查无此条（对 Agent 生效，但此前页面不可见） */
   const isLocalOnly = (pluginId: string) => tab === 'installed' && serverOk && !serverKnown(pluginId);
   // 已安装页=服务端记录 ∪ 本机目录：「仅本机」补卡片（可见、可禁用、可卸载）
+  // 更新判定并入本机对账：服务端 has_update 只看它记的安装版本，而记录在本地落盘
+  // **之前**写（installPlugin 先 installOnServer 后 installLocal）——升级落盘失败、
+  // 或换台机器跑旧版，服务端都记成新版 → has_update=false、本机仍是旧版 →「更新」
+  // 按钮消失卡死在旧版。本机 activeVersion ≠ 服务端当前版即显示更新（仅对可装的
+  // published 条目——下架的点了服务端也拒）
+  const reconcile = useCallback(
+    (e: PluginEntry): PluginEntry => {
+      const lp = localById.get(e.plugin_id);
+      if (!lp || !e.current_version || e.status === 'delisted' || e.status === 'local') return e;
+      return lp.activeVersion !== e.current_version && !e.has_update ? { ...e, has_update: true } : e;
+    },
+    [localById],
+  );
   const shown = useMemo(() => {
     if (!entries) return null;
-    if (tab !== 'installed') return entries;
+    if (tab !== 'installed') return entries.map(reconcile);
     const known = new Set(entries.map((e) => e.plugin_id));
-    return [...entries, ...localPlugins.filter((p) => !known.has(p.pluginId)).map(localToEntry)];
-  }, [entries, localPlugins, tab]);
+    return [...entries, ...localPlugins.filter((p) => !known.has(p.pluginId)).map(localToEntry)].map(reconcile);
+  }, [entries, localPlugins, tab, reconcile]);
   // 抽屉当前插件在本机确有安装（activeVersion 空=卸载保留配置的骨架目录）
   const localInstalled = !!local?.activeVersion;
 
   const doInstall = (e: PluginEntry) => {
-    // 权限确认（D22 §6.3：身份使用显著提示；force 免确认由服务端策略面控制，此处统一提示）
-    const usesIdentity = e.manifest?.usesIdentity;
-    // D38：统一身份明示目的地（受众=生态应用端点）——「将以你的身份访问 X」
-    const audiences = e.manifest?.authAudiences ?? [];
-    const net = e.manifest?.netAllow?.length ? `将访问：${e.manifest.netAllow.join('、')}` : '';
-    const proceed = () => {
-      setBusyId(e.plugin_id);
-      setNotice('');
-      return installPlugin(e.plugin_id, e.installed && e.has_update ? e.current_version : undefined)
-        .then(() => {
-          setNotice(`${e.name} 已安装（即时生效——工具与技能已装配，进行中会话下轮生效）`);
-          reload();
-        })
-        .catch((err) => setError(`安装失败：${err instanceof Error ? err.message : '未知错误'}`))
-        .finally(() => setBusyId(null));
-    };
-    if (usesIdentity || net) {
-      Modal.confirm({
-        title: `安装 ${e.name}？`,
-        content: (
-          <div>
-            {usesIdentity ? (
-              <div>
-                ⚠️ 该插件将以你的身份调用系统（自动注入登录凭证）
-                {audiences.length ? <div style={{ marginTop: 4 }}>目的地：{audiences.join('、')}</div> : null}
-              </div>
-            ) : null}
-            {net ? <div>{net}</div> : null}
-          </div>
-        ),
-        okText: '安装',
-        cancelText: '取消',
-        onOk: proceed,
-      });
-      return;
-    }
-    void proceed();
+    setBusyId(e.plugin_id);
+    setNotice('');
+    // 审查在解压校验之后、落盘之前（confirmInstall 展示包内事实）；摘要留到成功提示用
+    let summarySeen: PluginPackageSummary | null = null;
+    const wasInstalled = !!e.installed;
+    return installPlugin(e.plugin_id, e.installed && e.has_update ? e.current_version : undefined, {
+      beforeWrite: (summary) => {
+        summarySeen = summary;
+        return confirmInstall(e, summary);
+      },
+    })
+      .then(() => {
+        setNotice(installDoneMessage(e, summarySeen, wasInstalled));
+        reload();
+      })
+      .catch((err) => {
+        if (err instanceof InstallCancelled) {
+          // 用户取消：不按失败提示。服务端安装记录在 installOnServer 里已先写——
+          // 首次安装的取消要撤回，否则留下「已安装但本机未装」的怪条目；此前已装
+          // 旧版的不动（记录本就存在）。撤回失败（如 force 拒卸载）忽略，下次 reload 对账
+          if (!wasInstalled) {
+            void uninstallOnServer(e.plugin_id)
+              .catch(() => undefined)
+              .finally(() => reload());
+          }
+          return;
+        }
+        setError(`安装失败：${err instanceof Error ? err.message : '未知错误'}`);
+      })
+      .finally(() => setBusyId(null));
   };
 
   const doUpload = () => {
@@ -236,16 +328,37 @@ export function PluginPage() {
   };
 
   const doUninstall = (e: PluginEntry) => {
+    // force 策略服务端拒绝卸载（plugin.go），而 uninstallPlugin 先删本地再调服务端——
+    // 此前 force 插件点卸载会本地已删、服务端报错，落成「本机未装」。入口先拦
+    if (e.policy === 1) {
+      void message.warning('企业已推送的插件不可卸载——请联系管理员调整策略');
+      return;
+    }
+    let purge = false;
     Modal.confirm({
       title: `卸载 ${e.name}？`,
-      content: '本地文件与配置（默认保留）将移除，能力即时失效',
+      width: 480,
+      content: (
+        <div>
+          <div>本地文件将移除，能力即时失效。</div>
+          <Checkbox
+            defaultChecked={false}
+            onChange={(ev) => {
+              purge = ev.target.checked;
+            }}
+            style={{ marginTop: 8 }}
+          >
+            同时清除已保存的配置与凭证（不勾选则重装时沿用）
+          </Checkbox>
+        </div>
+      ),
       okText: '卸载',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: () =>
-        uninstallPlugin(e.plugin_id, true, serverKnown(e.plugin_id))
+        uninstallPlugin(e.plugin_id, !purge, serverKnown(e.plugin_id))
           .then(() => {
-            setNotice(`${e.name} 已卸载`);
+            setNotice(`${e.name} 已卸载${purge ? '（配置与凭证已清除）' : ''}`);
             reload();
           })
           .catch((err) => setError(`卸载失败：${err instanceof Error ? err.message : '未知错误'}`)),
@@ -316,6 +429,11 @@ export function PluginPage() {
   // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）
   const identityTargets = useMemo(
     () => (local?.mcpServers ?? []).filter((sv) => sv.kind === 'http').map((sv) => sv.url ?? ''),
+    [local],
+  );
+  // 本机以子进程运行的 stdio server（原始定义；用户据此审查插件在本机跑什么）
+  const stdioServers = useMemo(
+    () => (local?.mcpServers ?? []).filter((sv) => sv.kind === 'stdio' && !!sv.command),
     [local],
   );
 
@@ -593,7 +711,8 @@ export function PluginPage() {
                   {e.installed ? (
                     <Button
                       variant="secondary"
-                      disabled={busyId === e.plugin_id}
+                      disabled={busyId === e.plugin_id || e.policy === 1}
+                      title={e.policy === 1 ? '企业已推送的插件不可卸载' : undefined}
                       onClick={(ev) => {
                         ev.stopPropagation();
                         doUninstall(e);
@@ -683,6 +802,20 @@ export function PluginPage() {
                       {local.versions.length > 1 ? `，共 ${local.versions.length} 版` : ''}）
                     </span>
                   </Space>
+                  {stdioServers.length ? (
+                    <div style={{ marginTop: 8 }}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        本机以子进程运行（当前系统用户权限）：
+                      </Typography.Text>
+                      <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                        {stdioServers.map((sv) => (
+                          <li key={sv.name}>
+                            <Typography.Text code>{[sv.command ?? '', ...(sv.args ?? [])].join(' ')}</Typography.Text>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}

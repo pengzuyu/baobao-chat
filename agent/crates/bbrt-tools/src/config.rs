@@ -65,6 +65,10 @@ pub struct ToolsConfig {
     /// tools.reload 热重扫共用同一实例）。None=未装配（单测/嵌入式）→ skill
     /// 工具降级返回不可用提示
     pub skills: Option<Arc<Mutex<bbrt_session::skills::SkillIndex>>>,
+    /// 本机插件根 `{dataDir}/eco/plugins`（list_plugins 的数据源：执行时现扫
+    /// plugin-state.json + 清单 + 组件目录，只列名字）。None=未装配（单测/
+    /// 嵌入式）→ 只剩 MCP inventory 一条通道（纯 skill/commands 插件不可见）
+    pub plugins_dir: Option<PathBuf>,
     /// Runtime 本地库句柄（任务感知工作台：list_projects / use_project /
     /// session_search 的数据源——项目登记表与会话事件索引都在这里；逐查询取锁）。
     /// None=未装配（单测/嵌入式）→ 三个工具降级返回不可用提示
@@ -98,6 +102,7 @@ impl ToolsConfig {
             session_workspaces: None,
             default_workspace: None,
             skills: None,
+            plugins_dir: None,
             store: None,
             model: None,
         }
@@ -147,6 +152,7 @@ impl Default for ToolsConfig {
             session_workspaces: None,
             default_workspace: None,
             skills: None,
+            plugins_dir: None,
             store: None,
             model: None,
         }

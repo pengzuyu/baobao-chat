@@ -28,6 +28,7 @@ pub mod expert;
 pub mod loop_runner;
 pub mod manager;
 pub mod plan;
+pub mod plugins;
 pub mod recovery;
 pub mod skills;
 pub mod state;
@@ -56,6 +57,7 @@ pub use manager::{
     register_workspace, ManagerError, RestoredSummary, SessionManager, SessionWorkspaces,
     StartParams,
 };
+pub use plugins::PluginInfo;
 pub use recovery::{recover, InFlightTool, ReplayReport};
 pub use skills::{SkillEntry, SkillIndex};
 pub use state::{

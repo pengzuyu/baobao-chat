@@ -279,18 +279,18 @@ pub fn start(app: AppHandle, hub: Arc<ExtHub>, data_dir: PathBuf) {
         }
     }
     let Some(server) = server else {
-        eprintln!(
+        crate::hlog!(
             "[bbc-ext] 外部接入面端口 {base}~{} 全部占用，未启动",
             base + 9
         );
         return;
     };
     if bound != base {
-        eprintln!("[bbc-ext] 端口 {base} 被占用，回落 {bound}");
+        crate::hlog!("[bbc-ext] 端口 {base} 被占用，回落 {bound}");
     }
     hub.port.store(bound, std::sync::atomic::Ordering::SeqCst);
     write_status_file(&data_dir, bound);
-    eprintln!("[bbc-ext] 外部智能体接入面在线: http://127.0.0.1:{bound}/");
+    crate::hlog!("[bbc-ext] 外部智能体接入面在线: http://127.0.0.1:{bound}/");
     hub.online.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::spawn(move || {
         for request in server.incoming_requests() {

@@ -11,6 +11,7 @@ import { wsClient } from '../../../shared/api/ws';
 import { ApiError } from '../../../shared/api/http';
 import { sendTextMessage, updateConvState as apiUpdateConvState } from '../api/im';
 import { uploadFileSmart, type UploadResult } from '../api/files';
+import { rememberLocalCopy } from '../utils/fileDownload';
 import { sendKindOf, sendStandaloneMessage } from '../utils/sendAttachment';
 import { systemMessageText } from '../pages/systemMessageRegistry';
 // 本地持久化（写穿/outbox）——与 ../api/local 互引为运行时环（函数体引用，模块初始化无环序依赖）
@@ -44,10 +45,15 @@ interface ImState {
 
   /** 消息流端内投影：convId → 升序消息（含本端 sending/failed 与纯本地 'local'） */
   messagesByConv: Record<string, Message[] | undefined>;
-  /** Query 拉取成功后整体写入（替换式，保留本端未决消息） */
-  replaceMessages: (convId: string, items: Message[]) => void;
+  /** 首屏页（服务端最新 N 条）写入：同 seq 以服务端为真值覆盖本地过期态；已上翻加载的
+   *  更早区间保留（此前替换式——重连/切回会话重拉即把上翻的页截掉）；本地缓存占位
+   *  随页到达让位。resetWindow=窗口作废只留最新页（增量同步缺口兜底） */
+  replaceMessages: (convId: string, items: Message[], opts?: { resetWindow?: boolean }) => void;
   /** 上翻加载更早：prepend（INT-IM-13；去重按 seq） */
   prependMessages: (convId: string, items: Message[]) => void;
+  /** 上翻已加载区间的下界（convId → 最小 seq；无=只加载过首屏页）：replaceMessages
+   *  据此区分「服务端分页确认过的更早页」与「本地缓存灌入的占位」（2026-12-03） */
+  olderFloor: Record<string, number | undefined>;
 
   /** 对方已读游标：convId → peer read_seq（msg.receipt 推送维护，✓✓ 渲染依据） */
   peerReadSeq: Record<string, number>;
@@ -129,7 +135,10 @@ interface ImState {
   appendLocalQuestion: (convId: string, text: string, segs?: ContentSeg[], reply?: ReplyDigest) => string;
   /** 回收本地提问气泡（Agent 受理失败）：按文本匹配移除最近的本地 text 消息 */
   dropLocalQuestion: (convId: string, text: string) => void;
-  upsertLocalAgentCard: (convId: string, clientMsgId: string, body: MessageBody) => void;
+  /** 本地 Agent 卡落卡。qId=本轮提问气泡 id——卡与提问同锚成组落位（中间不被后来的
+   *  消息插开），无提问气泡（纯指令轮）取流尾。返回卡的时间线锚点（随卡入 KV 轮次
+   *  记录，重启恢复按原位落；旧卡无锚点返回 undefined） */
+  upsertLocalAgentCard: (convId: string, clientMsgId: string, body: MessageBody, qId?: string) => number | undefined;
   patchLocalAgentCard: (convId: string, clientMsgId: string, body: MessageBody) => void;
   /** EmbeddedAgentSync 挂载恢复：KV 轮次记录重建为本地消息灌回（幂等） */
   restoreLocalMessages: (convId: string, msgs: Message[]) => void;
@@ -183,16 +192,47 @@ function nextLocalSeq(): number {
   return localSeq;
 }
 
-/** 会话内消息排序（D03 INT-IM-01"临时负序置底"）：
+/** 会话内消息排序（D03 INT-IM-01"临时负序置底"；2026-12-03 改三类键）：
  * - 已确认消息按 seq 升序（上旧下新；负临时序在纯升序下会排到最顶，须压底）
- * - 本端未决（sending/failed）恒在已确认之后（置底）；未决之间后发的更靠下（临时序越负越新） */
+ * - 纯本地消息（localState='local'：机器人提问气泡/Agent 卡）按时间线锚点定位——落在
+ *   anchorSeq 与 anchorSeq+1 之间。此前并入「未决置底」，后发的消息 seq 再大也排到它上面
+ * - 本端未决（sending/failed）恒在已确认之后（置底）
+ * - 同键的本地消息之间后发的更靠下（临时序越负越新） */
+function sortKey(m: Message): number {
+  if (m.seq > 0) return m.seq;
+  if (m.localState === 'local') return m.localAnchorSeq === undefined ? Number.MAX_SAFE_INTEGER : m.localAnchorSeq + 0.5;
+  return Number.POSITIVE_INFINITY;
+}
+
 function sortMessages(list: Message[]): Message[] {
   return [...list].sort((a, b) => {
-    const aPending = a.localState && a.localState !== 'sent' ? 1 : 0;
-    const bPending = b.localState && b.localState !== 'sent' ? 1 : 0;
-    if (aPending !== bPending) return aPending - bPending;
-    if (aPending === 1) return b.seq - a.seq;
-    return a.seq - b.seq;
+    const ka = sortKey(a);
+    const kb = sortKey(b);
+    if (ka !== kb) return ka - kb;
+    return b.seq - a.seq;
+  });
+}
+
+/** 流内最大已确认 seq（无=0）：纯本地消息落下时的时间线锚点 */
+function tailConfirmedSeq(list: Message[]): number {
+  let mx = 0;
+  for (const m of list) if (m.seq > mx) mx = m.seq;
+  return mx;
+}
+
+/** 升级前落的本机消息（无时间线锚点）补锚（幂等；流内已有已确认消息才有参照）：
+ *  取 ts 不晚于它的最后一条已确认消息为锚；早于全部已加载消息则挂在最早已加载消息
+ *  之前（上翻加载后自然归位）。参照缺位（流尚未加载）保持置底，待首屏页到达再补 */
+function anchorLegacyLocal(list: Message[]): Message[] {
+  if (!list.some((m) => m.localState === 'local' && m.localAnchorSeq === undefined)) return list;
+  const confirmed = list.filter((m) => m.seq > 0).sort((a, b) => a.seq - b.seq);
+  if (confirmed.length === 0) return list;
+  const floor = Math.max(confirmed[0].seq - 1, 0);
+  return list.map((m) => {
+    if (m.localState !== 'local' || m.localAnchorSeq !== undefined) return m;
+    let anchor = 0;
+    for (const c of confirmed) if (c.ts <= m.ts) anchor = c.seq;
+    return { ...m, localAnchorSeq: Math.max(anchor, floor) };
   });
 }
 
@@ -216,6 +256,8 @@ interface UploadTask {
   standalone: boolean;
   width?: number;
   height?: number;
+  /** 来源本机路径（拖入/对话框选择才有）：上传成功即登记本机副本 */
+  localPath?: string;
 }
 const uploadTasks = new Map<string, UploadTask>();
 const taskKey = (cMid: string, idx: number) => `${cMid}:${idx}`;
@@ -293,20 +335,40 @@ export const useImStore = create<ImState>((set, get) => ({
   setActiveConv: (convId) => set({ activeConvId: convId }),
 
   messagesByConv: {},
-  replaceMessages: (convId, items) =>
+  olderFloor: {},
+  replaceMessages: (convId, items, opts) =>
     set((s) => {
-      // 保留本端未决消息（sending/failed）与服务端数据合并
-      const localPending = (s.messagesByConv[convId] ?? []).filter((m) => m.localState && m.localState !== 'sent');
-      return { messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...items, ...localPending]) } };
+      const page = items.filter((m) => m.seq > 0);
+      // 首屏页下界；页外更早的消息只留「服务端分页确认过的区间」[olderFloor, 下界)——
+      // 本地缓存灌入的占位（未经过上翻加载）一律让位，防过期快照（离线期间的撤回态）残留
+      const floor = page.length > 0 ? Math.min(...page.map((m) => m.seq)) : Number.MAX_SAFE_INTEGER;
+      const olderFrom = opts?.resetWindow ? undefined : s.olderFloor[convId];
+      const cur = s.messagesByConv[convId] ?? [];
+      const keep = cur.filter(
+        (m) =>
+          (m.seq > 0 && m.seq < floor && olderFrom !== undefined && m.seq >= olderFrom) ||
+          (!!m.localState && m.localState !== 'sent'),
+      );
+      return {
+        // 先补锚再排序：旧记录补上锚点前被视作置底，排完再补会留在底部直到下次重排
+        messagesByConv: { ...s.messagesByConv, [convId]: sortMessages(anchorLegacyLocal([...page, ...keep])) },
+        ...(opts?.resetWindow ? { olderFloor: { ...s.olderFloor, [convId]: undefined } } : null),
+      };
     }),
 
   prependMessages: (convId, items) =>
     set((s) => {
       const cur = s.messagesByConv[convId] ?? [];
       const known = new Set(cur.map((m) => m.seq));
-      const fresh = items.filter((m) => !known.has(m.seq));
+      const fresh = items.filter((m) => m.seq > 0 && !known.has(m.seq));
       if (fresh.length === 0) return s;
-      return { messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...cur, ...fresh]) } };
+      return {
+        messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...cur, ...fresh]) },
+        olderFloor: {
+          ...s.olderFloor,
+          [convId]: Math.min(s.olderFloor[convId] ?? Infinity, ...fresh.map((m) => m.seq)),
+        },
+      };
     }),
 
   drafts: {},
@@ -711,6 +773,7 @@ export const useImStore = create<ImState>((set, get) => ({
           standalone: false,
           width: s.width,
           height: s.height,
+          ...(s.localPath ? { localPath: s.localPath } : {}),
         });
       }
       // 串行链先占位（混排先于大件发送），闸门就绪才真正发送；outbox 在发送时刻入队
@@ -773,6 +836,7 @@ export const useImStore = create<ImState>((set, get) => ({
         standalone: true,
         width: b.width,
         height: b.height,
+        ...(b.localPath ? { localPath: b.localPath } : {}),
       };
       uploadTasks.set(taskKey(cMid, 0), task);
       const gate = makeGate();
@@ -911,14 +975,14 @@ export const useImStore = create<ImState>((set, get) => ({
 
   /** ── 纯本地消息（localState='local'，2026-11-25）：IM 内嵌 Agent 提问气泡与
    *  过程卡仅本机可见，永不发送——不走 outbox/本地消息表/会话摘要（对方/群友
-   *  无感知），复用负序置底排序与 replaceMessages 保留分支两份现有保护 ── */
+   *  无感知），复用负序临时键与 replaceMessages 保留分支两份现有保护 ── */
 
   /** 提问气泡：普通本人消息样式上屏（不落服务端）。segs=携带 path 的混排段
    *  （2026-12-01 机器人模式与普通对话同款图文混排渲染；纯文字不带 segs 走旧形态）；
    *  reply=引用来源（2026-12-01：机器人模式引用提问保持引用条，点击定位原消息——
    *  ext.reply_digest 复用服务端回复快照渲染链路） */
   appendLocalQuestion: (convId, text, segs, reply) => {
-    const { myUid } = get();
+    const { myUid, messagesByConv } = get();
     const optimistic: Message = {
       msgId: '',
       convId,
@@ -932,6 +996,8 @@ export const useImStore = create<ImState>((set, get) => ({
       status: 1,
       ts: Date.now(),
       localState: 'local',
+      // 锚在提问时刻的流尾（之后到达的消息排在它下面，不再恒置底）
+      localAnchorSeq: tailConfirmedSeq(messagesByConv[convId] ?? []),
     };
     set((s) => ({
       // 不 touchConv：会话列表摘要不出现 agent 交互内容（列表预览只反映双方共同可见的消息）
@@ -954,12 +1020,19 @@ export const useImStore = create<ImState>((set, get) => ({
   },
 
   /** 本地 agent 卡落卡：按 clientMsgId 幂等（轮内重落回原卡，跨轮唯一） */
-  upsertLocalAgentCard: (convId, clientMsgId, body) => {
+  upsertLocalAgentCard: (convId, clientMsgId, body, qId) => {
     const seq = nextLocalSeq();
     const ts = Date.now();
+    let anchor: number | undefined;
     set((s) => {
       const list = s.messagesByConv[convId] ?? [];
-      if (list.some((m) => m.clientMsgId === clientMsgId)) return s;
+      const hit = list.find((m) => m.clientMsgId === clientMsgId);
+      if (hit) {
+        anchor = hit.localAnchorSeq;
+        return s;
+      }
+      const q = qId ? list.find((m) => m.clientMsgId === qId) : undefined;
+      anchor = q?.localAnchorSeq ?? tailConfirmedSeq(list);
       const card: Message = {
         msgId: '',
         convId,
@@ -972,9 +1045,11 @@ export const useImStore = create<ImState>((set, get) => ({
         status: 1,
         ts,
         localState: 'local',
+        localAnchorSeq: anchor,
       };
       return { messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...list, card]) } };
     });
+    return anchor;
   },
 
   /** 本地 agent 卡就地更新 body（不重排——body 变化不影响排序不变量） */
@@ -994,15 +1069,19 @@ export const useImStore = create<ImState>((set, get) => ({
   },
 
   /** 恢复本地 agent 轮次（EmbeddedAgentSync 挂载时灌回）：已存在的 clientMsgId
-   *  跳过（幂等）；其余按传入顺序重新分配负序——越后越负=越靠底，保证恢复段
-   *  内部时序正确且整体排在新交互之前 */
+   *  跳过（幂等）；其余按传入顺序重新分配负序——越后越负=越靠下，保证恢复段
+   *  内部时序正确。时间线锚点随记录透传（记录带锚=按原位落；升级前的旧记录无锚
+   *  → 流内已有已确认消息则按 ts 补锚，否则暂置底待首屏页到达再补） */
   restoreLocalMessages: (convId, msgs) => {
     const list = get().messagesByConv[convId] ?? [];
     const known = new Set(list.map((m) => m.clientMsgId));
     const fresh = msgs.filter((m) => !known.has(m.clientMsgId)).map((m) => ({ ...m, seq: nextLocalSeq() }));
     if (fresh.length === 0) return;
     set((s) => ({
-      messagesByConv: { ...s.messagesByConv, [convId]: sortMessages([...(s.messagesByConv[convId] ?? []), ...fresh]) },
+      messagesByConv: {
+        ...s.messagesByConv,
+        [convId]: sortMessages(anchorLegacyLocal([...(s.messagesByConv[convId] ?? []), ...fresh])),
+      },
     }));
   },
 
@@ -1200,6 +1279,9 @@ async function runUpload(set: SetFn, get: GetFn, task: UploadTask): Promise<void
   patch({ failed: false, progress: 0 });
   try {
     const up = await uploadFileSmart(task.file, task.convId, (pct) => patch({ progress: pct }));
+    // 来源是本机文件（拖入/对话框选择）：登记 file_id→原路径，气泡文件卡显示定位而非下载
+    // （2026-12-03；秒传命中同一 file_id 也成立——同内容本就有副本）
+    rememberLocalCopy(up.id, task.localPath);
     if (task.standalone) {
       fillBodyFileId(set, get, task.convId, task.clientMsgId, up);
       sendGates.get(taskKey(task.clientMsgId, 0))?.resolve(true);

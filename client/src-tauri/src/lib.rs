@@ -10,7 +10,9 @@ pub mod agent_commands;
 pub mod asset_grants;
 pub mod auth_commands;
 pub mod brand;
+pub mod downloads;
 pub mod ext_agent;
+pub mod host_log;
 pub mod mcp_commands;
 pub mod plugin_commands;
 pub mod schedule;
@@ -162,7 +164,7 @@ pub fn run() {
         // 链改经 Rust 侧连接——前端 ws.ts 按 Tauri 宿主判定走插件
         .plugin(tauri_plugin_websocket::init());
     if updater_pubkey.is_empty() {
-        eprintln!(
+        crate::hlog!(
             "[bbc] updater 未配置签名公钥（tauri.conf.json plugins.updater.pubkey），自动更新禁用；\
              npm run tauri signer generate 生成密钥后填入启用（16 篇 §5.1）"
         );
@@ -174,7 +176,7 @@ pub fn run() {
             // TEMP 排错仪表（2026-11-11 泵静默死亡排查，验收后移除）：任意线程 panic
             // 落 stderr（tauri dev 日志）——事件泵线程 panic 后进程不死但事件全断
             std::panic::set_hook(Box::new(|info| {
-                eprintln!("[bbc-panic] {info}");
+                crate::hlog!("[bbc-panic] {info}");
             }));
             // 钥匙串后端自检（2026-11-27）：keyring 未开平台 feature 时是内存 mock，密钥
             // 静默不持久化。后台线程做一次往返探测（钥匙串 IO 不占主线程），mock 则告警
@@ -215,7 +217,7 @@ pub fn run() {
                                     .emit("oidc://confirm-req", serde_json::json!({ "req": req }));
                             }
                         } else {
-                            eprintln!("[bbc-deeplink] 未识别的 {}:// 路径: {u}", brand::SCHEME);
+                            crate::hlog!("[bbc-deeplink] 未识别的 {}:// 路径: {u}", brand::SCHEME);
                         }
                     }
                 };
@@ -236,6 +238,9 @@ pub fn run() {
                 .map_err(|e| format!("app_data_dir 不可用: {e}"))?
                 .join("agent-runtime");
             let _ = std::fs::create_dir_all(&data_dir);
+            // 壳侧告警落盘（此前全走 eprintln——装包版 stderr 不落文件，装配降级
+            // 原因无处可看）：此后 hlog! 追加到与 RT 同一个 bbrt.log，带 [host] 前缀
+            host_log::init(data_dir.clone());
             // 外部智能体接入面（D30 批1）：ExtHub 先建——emit 闭包 fan-out
             // （WebView + ExtHub.dispatch 任务状态机）+ 命令层防环查询共用
             let hub = Arc::new(ext_agent::ExtHub::new());
@@ -277,7 +282,7 @@ pub fn run() {
             }
             // 调度线程：抢到单实例锁才跑（双开时只有首个实例执行任务）
             if !schedule::start(schedule_rt.clone(), host.clone()) {
-                eprintln!("[bbc-schedule] 另一个实例持有调度锁，本实例不跑定时任务");
+                crate::hlog!("[bbc-schedule] 另一个实例持有调度锁，本实例不跑定时任务");
             }
             app.manage(schedule_rt);
             ext_agent::start(app.handle().clone(), hub, data_dir);
@@ -314,6 +319,12 @@ pub fn run() {
             agent_commands::agent_asset_revoke_session,
             agent_commands::sys_reveal_path,
             agent_commands::sys_grant_asset_paths,
+            // 聊天文件下载落盘 + 本机副本登记（2026-12-03）
+            downloads::sys_downloads_dir,
+            downloads::sys_download_file,
+            downloads::sys_file_copies_get,
+            downloads::sys_file_copy_put,
+            downloads::sys_file_copy_forget,
             agent_commands::memory_list,
             agent_commands::memory_delete,
             agent_commands::memory_forget,

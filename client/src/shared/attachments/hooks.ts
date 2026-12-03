@@ -3,8 +3,8 @@
  * - useFileDrop：Tauri 原生拖拽（窗口 dragDropEnabled 缺省 true，WebView 的
  *   HTML5 onDrop 不触发——必须走 getCurrentWebview().onDragDropEvent）；
  *   hover 高亮用 enter/leave 计数（over 事件高频，不驱动 React 状态）。
- * - useImagePaste：粘贴事件里取剪贴板图片（原始 File），调用方自行分流——
- *   agent 走壳命令落盘（agent_paste_image），IM 进待发区（2026-11-30）。
+ * - usePastedFiles：粘贴事件里取剪贴板文件（原始 File，任意类型），调用方自行分流——
+ *   agent 走壳命令落盘，IM 进混排编辑器（2026-11-30 待发区起，2026-12-03 放宽类型）。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -64,11 +64,14 @@ export function useFileDrop(enabled: boolean, onPaths: (paths: string[]) => void
   return dragOver;
 }
 
-/** 粘贴图片 → onImagePaste（原始 File，保 mime/文件名；调用方自行分流：
- *  agent 落盘路径引用 / IM 待发区直收 File——2026-11-30 待发区改造） */
-export function useImagePaste(enabled: boolean, onImagePaste: (file: File) => void): void {
-  const cbRef = useRef(onImagePaste);
-  cbRef.current = onImagePaste;
+/** 剪贴板文件 → onFile（原始 File，保 mime/文件名；调用方自行分流：agent 落盘路径
+ *  引用 / IM 混排编辑器直收 File）。
+ *  2026-12-03 从「只认 image/*」放宽到任意类型：此前非图片文件粘贴不拦截，而 WebKit 的
+ *  默认粘贴对文件什么都不插入（WKWebView 实测：items 只给 {kind:"file",type}、字节可读、
+ *  text/plain 为空），用户看到的是「粘了没反应」。纯文本粘贴不拦，原样交给输入框 */
+export function usePastedFiles(enabled: boolean, onFile: (file: File) => void): void {
+  const cbRef = useRef(onFile);
+  cbRef.current = onFile;
 
   useEffect(() => {
     if (!enabled) return;
@@ -76,7 +79,7 @@ export function useImagePaste(enabled: boolean, onImagePaste: (file: File) => vo
       const items = e.clipboardData?.items;
       if (!items) return;
       for (const item of items) {
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
+        if (item.kind === 'file') {
           const f = item.getAsFile();
           if (!f) continue;
           e.preventDefault();

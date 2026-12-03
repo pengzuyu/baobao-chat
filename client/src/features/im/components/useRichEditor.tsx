@@ -27,6 +27,9 @@ import { FileCardSeg, InlineImageSeg } from './RichContent';
 export interface RichAtt {
   key: string;
   file?: File;
+  /** file 的来源本机路径（拖入/对话框选择才有）：上传成功后登记 file_id→此路径，
+   *  气泡文件卡据此显示定位而非下载（2026-12-03）；仅随发送计划回传，不进消息体 */
+  localPath?: string;
   /** 本机绝对路径（机器人模式附件；与 file 互斥） */
   path?: string;
   kind: 'img' | 'file';
@@ -167,11 +170,12 @@ export function useRichEditor(onRemoved?: (key: string) => void) {
   };
 
   /** 在光标处插入附件节点（光标不在编辑器内则追加末尾）；返回 key */
-  const insertFile = (file: File, kind: 'img' | 'file'): string => {
+  const insertFile = (file: File, kind: 'img' | 'file', localPath?: string): string => {
     const key = `k${++seqRef.current}`;
     const a: RichAtt = {
       key,
       file,
+      ...(localPath ? { localPath } : {}),
       kind,
       name: file.name,
       size: file.size,
@@ -415,15 +419,15 @@ export function useRichEditor(onRemoved?: (key: string) => void) {
         const a = attsRef.current[key];
         if (a && a.file) {
           if (a.standalone) {
-            bigs.push({ file: a.file, ext: a.ext, width: a.width, height: a.height });
+            bigs.push({ file: a.file, ext: a.ext, width: a.width, height: a.height, ...(a.localPath ? { localPath: a.localPath } : {}) });
           } else if (a.kind === 'img') {
             const segIdx = segs.length;
             segs.push({ t: 'img', file_id: '', name: a.name, contentType: a.contentType, width: a.width, height: a.height });
-            smalls.push({ file: a.file, segIdx, kind: 'img', ext: a.ext, width: a.width, height: a.height });
+            smalls.push({ file: a.file, segIdx, kind: 'img', ext: a.ext, width: a.width, height: a.height, ...(a.localPath ? { localPath: a.localPath } : {}) });
           } else {
             const segIdx = segs.length;
             segs.push({ t: 'file', file_id: '', name: a.name, size: a.size, ext: a.ext });
-            smalls.push({ file: a.file, segIdx, kind: 'file', ext: a.ext });
+            smalls.push({ file: a.file, segIdx, kind: 'file', ext: a.ext, ...(a.localPath ? { localPath: a.localPath } : {}) });
           }
         }
         return; // 卡片子树不深入

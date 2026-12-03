@@ -7,7 +7,9 @@
  *   卡片合成一条 segs 消息（useRichEditor + RichContent 同款组件），点发送即收集
  *   计划交 store 乐观上屏（转圈+上传进度在气泡上），输入框立即清空可继续下一条；
  *   机器人模式附件保持零痕迹——路径引用（选择/拖拽 stat、粘贴落盘）随提问交本机
- *   Agent 不上传，本机提问气泡以携带 path 的 segs 同款混排渲染（RichContent）
+ *   Agent 不上传，本机提问气泡以携带 path 的 segs 同款混排渲染（RichContent）。
+ *   粘贴文件任意类型都收（2026-12-03）；拖入/对话框选择的文件带来源路径，上传成功
+ *   登记本机副本（卡片显示定位而非下载）
  * - 引用回复条（INT-IM-04）；编辑态（INT-IM-02，混排消息不可编辑——Edit 仅文本）
  * - 正在输入（INT-IM-11）；@提及（INT-IM-24，投影坐标定位）；草稿（INT-IM-10）
  * - 禁言态 → antd Alert；工具条 → Button(text/icon)+Tooltip；@/斜杠面板自绘内联
@@ -19,8 +21,10 @@ import { Alert, Flex, Popover, Tooltip, Typography, message, theme } from 'antd'
 import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
 import {
   MAX_ATTACHMENTS,
-  pathsToFiles,
+  MAX_FILE_MB,
   pickAttachmentPaths,
+  readPathFiles,
+  savePastedFile,
   savePastedImage,
   statAttachments,
 } from '../../../shared/attachments';
@@ -32,6 +36,7 @@ import { sendTyping } from '../api/im';
 import { downloadUrl, getDownloadTicket } from '../api/files';
 import { MAX_SEND_FILE_BYTES } from '../utils/sendAttachment';
 import { parseRichPasteHtml } from '../utils/richClipboard';
+import { isTauriHost } from '../utils/fileDownload';
 import type { ContentSeg, Message, RichSendPlan } from '../model/types';
 import { useRichEditor } from './useRichEditor';
 import { EmojiPicker } from './EmojiPicker';
@@ -61,6 +66,14 @@ function pasteExtOf(mime: string): string {
     'image/bmp': 'bmp',
   };
   return table[mime] ?? 'png';
+}
+
+/** 粘贴图片命名：截图类（WebKit 统一叫 image.png）用「截图-时间戳」；从 Finder 拷贝的图片
+ *  文件保留原名（2026-12-03，此前一律改名截图-*，原文件名丢失） */
+function pastedImageName(f: File): string {
+  const n = f.name?.trim() ?? '';
+  if (n && !/^image\.\w+$/i.test(n)) return n;
+  return `截图-${pasteStamp()}.${pasteExtOf(f.type)}`;
 }
 
 /** 粘贴截图时间戳（yyyyMMdd-HHmmss，本地时区） */
@@ -190,26 +203,28 @@ export function MessageInput({
       message.error(e instanceof Error ? e.message : String(e));
     }
   };
-  const insertRichFiles = (list: File[]) => {
-    for (const f of list) {
+  /** paths=与 list 逐项对应的来源本机路径（拖入/对话框选择才有）——上传成功后登记
+   *  本机副本，气泡文件卡显示定位而非下载；剪贴板粘贴没有路径 */
+  const insertRichFiles = (list: File[], paths?: Array<string | undefined>) => {
+    list.forEach((f, i) => {
       if (f.size <= 0) {
         message.warning(`「${f.name}」是空文件，已跳过`);
-        continue;
+        return;
       }
       if (f.size > MAX_SEND_FILE_BYTES) {
         message.warning(`「${f.name}」超过 3GB 上限，未添加`);
-        continue;
+        return;
       }
       if (rich.attsList().length >= MAX_ATTACHMENTS) {
         message.warning(`附件过多（最多 ${MAX_ATTACHMENTS} 个）`);
-        break;
+        return;
       }
-      rich.insertFile(f, f.type.startsWith('image/') ? 'img' : 'file');
-    }
+      rich.insertFile(f, f.type.startsWith('image/') ? 'img' : 'file', paths?.[i]);
+    });
     onRichInput();
   };
   // 粘贴统一走编辑器自身 onPaste（两模式同款入口；机器人模式图片分支落盘转路径引用，
-  // 见 onRichPaste）——document 级 useImagePaste 监听随 textarea 退役
+  // 见 onRichPaste）——document 级粘贴监听（shared usePastedFiles）随 textarea 退役
   // 桌面端整窗拖拽（2026-11-27）：机器人模式附件转路径引用卡片；普通模式全量插入
   // 编辑器（光标处/末尾，混排节点）——原「取首个进弹层」随 FileSendPreview 退役
   const dragOver = useFileDrop(true, (paths) => {
@@ -217,8 +232,8 @@ export function MessageInput({
       void addAgentPaths(paths);
       return;
     }
-    void pathsToFiles(paths)
-      .then((files) => insertRichFiles(files))
+    void readPathFiles(paths)
+      .then((list) => insertRichFiles(list.map((x) => x.file), list.map((x) => x.path)))
       .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
   });
   // 会话切换/卸载：清混排编辑器（含附件节点 root 卸载与 objectURL 释放）
@@ -360,9 +375,13 @@ export function MessageInput({
     onRichInput();
   };
 
-  /** 编辑器粘贴：图片→光标处插入混排节点（截图友好命名；机器人模式先落盘转路径
-   *  引用——零痕迹，不走内存 File 上传链路）；自家混排 HTML（复制重现标记）按段还原；
-   *  文本→强制平文本插入（防富文本 HTML 污染 DOM 结构——混排 DOM 只允许文字节点/
+  /** 编辑器粘贴（2026-12-03 放宽到任意类型文件）：此前只认 image/*，其余类型既不拦截
+   * 也不提示——而 WebKit 的默认粘贴对文件什么都不插入（WKWebView 实测），用户看到的是
+   * 「粘了没反应」。剪贴板不暴露原路径（types=["Files"]、text/plain 为空），所以：
+   *  - 机器人模式：字节落盘 inbox/（savePastedFile）→ 路径引用卡片，零痕迹口径不变；
+   *  - 普通模式：当内存 File 插卡（发送时上传；无本机路径可登记）；
+   *  图片保留原文件名（截图类仍叫 截图-时间戳）。自家混排 HTML（复制重现标记）按段还原；
+   *  纯文本→强制平文本插入（防富文本 HTML 污染 DOM 结构——混排 DOM 只允许文字节点/
    *  BR/附件节点三种） */
   const onRichPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
     const cd = e.clipboardData;
@@ -374,23 +393,25 @@ export function MessageInput({
       void applyRichPasteItems(html);
       return;
     }
+    const files: File[] = [];
     for (const item of Array.from(cd.items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (!f) continue;
-        e.preventDefault();
-        if (agentMode) {
-          // 零痕迹：截图落盘（agent_paste_image）→ 路径引用卡片
-          void f
-            .arrayBuffer()
-            .then((buf) => savePastedImage(new Uint8Array(buf)))
+      if (item.kind !== 'file') continue;
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      if (agentMode) {
+        for (const f of files) {
+          // 零痕迹：字节落盘 → 路径引用卡片（附件上限与发送链路同口径：100MB）
+          void savePastedFile(f, MAX_FILE_MB * 1024 * 1024)
             .then((path) => addAgentPaths([path]))
             .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
-          return;
         }
-        insertRichFiles([new File([f], `截图-${pasteStamp()}.${pasteExtOf(f.type)}`, { type: f.type || 'image/png' })]);
         return;
       }
+      insertRichFiles(files.map((f) => (f.type.startsWith('image/') ? new File([f], pastedImageName(f), { type: f.type || 'image/png' }) : f)));
+      return;
     }
     const text = cd.getData('text/plain');
     if (text) {
@@ -797,13 +818,24 @@ export function MessageInput({
                 });
                 return;
               }
-              fileInputRef.current?.click();
+              // 桌面壳走原生对话框拿路径：选中的本机文件上传后可登记 file_id→原路径
+              // （气泡文件卡显示定位而非下载，2026-12-03）；<input type=file> 拿不到路径，
+              // 只留给纯浏览器 dev
+              if (!isTauriHost()) {
+                fileInputRef.current?.click();
+                return;
+              }
+              void pickAttachmentPaths('选择要发送的文件')
+                .then((paths) => (paths.length > 0 ? readPathFiles(paths) : []))
+                .then((list) => insertRichFiles(list.map((x) => x.file), list.map((x) => x.path)))
+                .catch((e: unknown) => message.error(e instanceof Error ? e.message : String(e)));
             }}
           >
             <Paperclip size={17} />
           </Button>
         </Tooltip>
-        {/* 附件选择（D06）：多选插入混排编辑器（2026-11-30 混排改造）；value 置空允许重选同一文件 */}
+        {/* 附件选择（D06）：多选插入混排编辑器（2026-11-30 混排改造）；value 置空允许重选同一文件。
+            2026-12-03 起仅纯浏览器 dev 走此入口——桌面壳走上方原生对话框（拿得到路径） */}
         <input
           ref={fileInputRef}
           type="file"

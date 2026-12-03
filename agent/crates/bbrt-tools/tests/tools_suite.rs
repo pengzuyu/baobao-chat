@@ -236,6 +236,49 @@ fn 空参数按空对象_放行执行且风险级按声明() {
     }
 }
 
+/// list_plugins 经执行器带本机插件根（接线：config.plugins_dir → 管线 → builtin）：
+/// 盘上现扫的纯 skill/commands 插件可见（此前只读 MCP inventory 时完全不可见）。
+/// 更细的合并/遮蔽/声明未加载断言见 builtin/plugins.rs 单测
+#[test]
+fn list_plugins_经执行器现扫插件根() {
+    let ws = tempfile::tempdir().unwrap();
+    let plugins = ws.path().join("eco/plugins");
+    let base = plugins.join("doc-helper/1.0.0");
+    for (rel, text) in [
+        (
+            "skills/format/SKILL.md",
+            "---\nname: format-docs\ndescription: d\n---\n正文",
+        ),
+        ("commands/lint.md", "---\nname: lint\n---\n模板"),
+    ] {
+        let p = base.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    std::fs::write(
+        plugins.join("doc-helper/plugin-state.json"),
+        r#"{"activeVersion":"1.0.0","enabled":true}"#,
+    )
+    .unwrap();
+    let mut cfg = ToolsConfig::new(ws.path());
+    cfg.policy = Some(ToolPolicy::default());
+    cfg.plugins_dir = Some(plugins);
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+    let (summary, _, exit_code, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call("list_plugins", serde_json::json!({})),
+    ));
+    assert_eq!(exit_code, None, "{summary}");
+    assert_eq!(
+        summary,
+        "Plugins: 1\n\
+         - doc-helper v1.0.0 [enabled]\n  \
+         skills: format-docs\n  \
+         commands: /lint\n\
+         load a skill by name with the skill tool; commands are typed by the user as /name."
+    );
+}
+
 // ---------------------------------------------------------------------------
 // read_file / list_dir
 // ---------------------------------------------------------------------------

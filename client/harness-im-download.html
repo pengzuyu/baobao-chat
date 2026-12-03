@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：聊天文件下载/本机副本/粘贴任意类型文件</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f5f5f5; }
+      .panel { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; max-width: 760px; }
+      #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #111; color: #0f0; padding: 10px; border-radius: 6px; max-height: 420px; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/harness-im-download.tsx"></script>
+  </body>
+</html>

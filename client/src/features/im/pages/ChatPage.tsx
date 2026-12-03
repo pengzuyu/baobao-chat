@@ -29,6 +29,8 @@ import {
   recallMessage,
   sendFileMessage,
   setReaction,
+  MESSAGE_PAGE,
+  OLDER_PAGE,
   type SearchHit,
 } from '../api/im';
 import { uploadFileSmart } from '../api/files';
@@ -484,16 +486,17 @@ export function ChatPage() {
     };
   }, [agentRunning, pinBottom]);
 
-  /** 首屏即判历史尽头：初始页不足一页（50 条）= 更早已无记录——短会话不必等触顶
-   *  尝试才知道到底（2026-11-12 用户口径：到底即顶部居中提示）。已翻过页
+  /** 首屏即判历史尽头：初始页不足一页（MESSAGE_PAGE 条）= 更早已无记录——短会话不必等
+   *  触顶尝试才知道到底（2026-11-12 用户口径：到底即顶部居中提示）。已翻过页
    *  （oldestSeqRef 有锚）则不重置——避免会话数据刷新把已判定的尽头翻回去 */
   useEffect(() => {
     if (msgQuery.data && oldestSeqRef.current === null) {
-      setHasOlder(msgQuery.data.items.length >= 50);
+      setHasOlder(msgQuery.data.items.length >= MESSAGE_PAGE);
     }
   }, [msgQuery.data]);
 
-  /** 触顶加载更早（INT-IM-13：上滑翻页 prepend；滚动触顶 40px 静默触发） */
+  /** 触顶加载更早（INT-IM-13：上滑翻页 prepend；滚动触顶 40px 静默触发）。
+   *  fetchMessagesBefore 取紧邻当前最早一条的一页；不足一页=到会话起点 */
   const loadOlder = useCallback(() => {
     const el = streamRef.current;
     if (!el || !convId || !hasOlder || loadingOlderRef.current) return;
@@ -503,11 +506,10 @@ export function ChatPage() {
     if (oldestSeqRef.current === oldest.seq) return; // 同锚点已试过，无更多
     loadingOlderRef.current = true;
     const prevHeight = el.scrollHeight;
-    void fetchMessagesBefore(convId, oldest.seq, 20)
+    void fetchMessagesBefore(convId, oldest.seq, OLDER_PAGE)
       .then((items) => {
-        if (items.length === 0) setHasOlder(false);
+        if (items.length < OLDER_PAGE) setHasOlder(false);
         useImStore.getState().prependMessages(convId, items);
-        if (items.length < 20) setHasOlder(false);
         oldestSeqRef.current = oldest.seq;
         // 保持视口锚定在原顶部（prepend 后回滚高度差）
         requestAnimationFrame(() => {

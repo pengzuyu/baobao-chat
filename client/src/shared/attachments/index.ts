@@ -4,7 +4,7 @@
  * - 类型：AttachmentMeta（壳侧 agent_attach_stat 产出）/ PendingAttachment（待发区）；
  * - bridge：文件选择（plugin-dialog 多选）/ 粘贴图片落盘 / 元数据 / Finder 定位；
  * - hooks：useFileDrop（Tauri 原生拖拽事件——窗口 dragDropEnabled 缺省 true，
- *   HTML5 onDrop 不触发，必须走 onDragDropEvent）+ useImagePaste（剪贴板图片）。
+ *   HTML5 onDrop 不触发，必须走 onDragDropEvent）+ usePastedFiles（剪贴板文件，任意类型）。
  * - 拖拽接入两分层（2026-11-27 收敛）：只要路径 → useFileDrop 一行；
  *   要字节/File → useFileDrop + pathsToFiles 两行。
  *
@@ -33,8 +33,8 @@ export const MAX_ATTACHMENTS = 20;
 export const MAX_FILE_MB = 100;
 
 /** 文件选择对话框（多选；返回本机绝对路径） */
-export async function pickAttachmentPaths(): Promise<string[]> {
-  const picked = await open({ multiple: true, title: '选择要发送给 Agent 的文件' });
+export async function pickAttachmentPaths(title = '选择要发送给 Agent 的文件'): Promise<string[]> {
+  const picked = await open({ multiple: true, title });
   if (!picked) return [];
   return Array.isArray(picked) ? picked : [picked];
 }
@@ -71,13 +71,22 @@ export function assetUrlSafe(path: string): string {
  * 原生路径不经此。
  */
 export async function pathsToFiles(paths: string[]): Promise<File[]> {
+  return (await readPathFiles(paths)).map((x) => x.file);
+}
+
+/**
+ * 同上，但每个 File 带来源路径（2026-12-03）：调用方若要「上传成功后登记本机副本」
+ * （file_id→原路径，文件卡片据此显示定位而非下载）用此版——拖入/经对话框选择的本机
+ * 文件才有路径，<input type=file> 与剪贴板粘贴拿不到。
+ */
+export async function readPathFiles(paths: string[]): Promise<Array<{ file: File; path: string }>> {
   await invoke('sys_grant_asset_paths', { paths });
-  const out: File[] = [];
+  const out: Array<{ file: File; path: string }> = [];
   for (const p of paths) {
     const name = p.split(/[\\/]/).pop() || p;
     const res = await fetch(convertFileSrc(p));
     if (!res.ok) throw new Error(`读取拖入文件失败：HTTP ${res.status}（${name}）`);
-    out.push(new File([await res.blob()], name));
+    out.push({ file: new File([await res.blob()], name), path: p });
   }
   return out;
 }
@@ -96,6 +105,29 @@ export async function savePastedImage(bytes: Uint8Array): Promise<string> {
   const b64 = btoa(binary);
   const rep = await invoke<{ path: string }>('agent_paste_image', { dataBase64: b64 });
   return rep.path;
+}
+
+/**
+ * 剪贴板文件落盘（2026-12-03，工作台 Composer 与聊天页机器人模式共用）：剪贴板不暴露
+ * 原路径（WKWebView 实测 types=["Files"]、text/plain 为空），只能把字节落到用户自己的
+ * 工作空间 inbox/ 后按路径引用——零痕迹口径不变。图片沿用 agent_paste_image（嗅探格式、
+ * paste-<ts> 命名）；嗅探不认的图片格式（bmp/heic/svg…）与其它类型走 agent_save_attachment
+ * 保留原文件名。空文件/超限外抛给调用方提示
+ */
+export async function savePastedFile(file: File, maxBytes: number): Promise<string> {
+  if (file.size <= 0) throw new Error(`「${file.name || '粘贴内容'}」是空文件`);
+  if (file.size > maxBytes) {
+    throw new Error(`「${file.name || '粘贴内容'}」超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (file.type.startsWith('image/')) {
+    try {
+      return await savePastedImage(bytes);
+    } catch {
+      /* 非 png/jpeg/gif/webp 的图片格式：按普通文件落盘保留原名 */
+    }
+  }
+  return saveAttachmentBytes(bytes, file.name || `粘贴文件-${Date.now()}`);
 }
 
 /** IM 引用附件预取落盘（2026-12-01「图+小文件预取」拍板）：下载字节写入用户

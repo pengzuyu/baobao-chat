@@ -26,12 +26,13 @@ import { useImeGuard } from '../../../shared/hooks/useImeGuard';
 import { renderCommand, type PluginCommand } from '../../eco/api/plugins';
 import {
   MAX_ATTACHMENTS,
+  MAX_FILE_MB,
   pickAttachmentPaths,
-  savePastedImage,
+  savePastedFile,
   statAttachments,
 } from '../../../shared/attachments';
 import { AttachmentStrip, type StripItem } from '../../../shared/attachments/components';
-import { useFileDrop, useImagePaste } from '../../../shared/attachments/hooks';
+import { useFileDrop, usePastedFiles } from '../../../shared/attachments/hooks';
 import type { AttachmentPayload } from '../bridge/types';
 import { useAgentStore } from '../store/agent';
 
@@ -99,12 +100,12 @@ export function Composer({ draftKey, disabled, disabledHint, centered = false, a
       antdMessage.error(e instanceof Error ? e.message : String(e));
     }
   };
-  // 原生拖拽（窗口 dragDropEnabled=true，HTML5 onDrop 不触发）与剪贴板图片
+  // 原生拖拽（窗口 dragDropEnabled=true，HTML5 onDrop 不触发）与剪贴板文件
   const dragOver = useFileDrop(!disabled, (paths) => void addPaths(paths));
-  useImagePaste(!disabled, (file) => {
-    void file
-      .arrayBuffer()
-      .then((buf) => savePastedImage(new Uint8Array(buf)))
+  // 粘贴任意类型文件（2026-12-03 从「只认图片」放宽——此前非图片文件粘贴无任何反应）：
+  // 剪贴板不暴露原路径，字节落盘 inbox/ 后按路径引用；图片沿用嗅探命名，其它类型保留原名
+  usePastedFiles(!disabled, (file) => {
+    void savePastedFile(file, MAX_FILE_MB * 1024 * 1024)
       .then((path) => addPaths([path]))
       .catch((e: unknown) => antdMessage.error(e instanceof Error ? e.message : String(e)));
   });

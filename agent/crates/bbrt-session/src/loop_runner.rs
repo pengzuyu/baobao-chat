@@ -393,6 +393,10 @@ pub struct SessionRunner {
     memory_snapshot: Option<String>,
     /// 技能目录会话级快照（同上：原每 step 重渲染，技能装卸会中途打断前缀）
     skills_snapshot: Option<String>,
+    /// 渲染 skills_snapshot 时的索引代际（SkillIndex::generation）：tools.reload
+    /// 后目录文本真变才不等→重渲染。此前首渲染后整会话定格，升级插件后老会话
+    /// 看不到新增技能（用户刚升级完回到原会话试新功能，等于「升级没生效」）
+    skills_gen: u64,
     /// 附件图片数据缓存（2026-11-26 视觉通道）：path → data URL。用户轮入历史时
     /// 预载定格——同一轮每步组装字节一致（prompt cache 前缀稳定），文件中途被
     /// 改写不影响本轮；图像数据不进 WAL，重启续会话后按路径重新读盘
@@ -686,6 +690,7 @@ impl SessionRunner {
             scene: Scene::default(),
             memory_snapshot: None,
             skills_snapshot: None,
+            skills_gen: 0,
             image_cache: crate::attachments::ImageCache::default(),
             vision_unsupported: false,
             last_thinking: None,
@@ -982,13 +987,16 @@ impl SessionRunner {
             // 空索引=空段零成本。工具面收紧（allowedTools 并集）随显式调用阶段二
             // 重接线——本轮恒不限制。
             // 前缀稳定（2026-11-23 快照化）：首个 step 渲染定格，整会话复用——
-            // 技能装卸中途变化同样会打断缓存前缀
-            if self.skills_snapshot.is_none() {
-                let text = {
-                    let idx = deps.skills.lock().unwrap_or_else(|p| p.into_inner());
-                    idx.render_catalog()
-                };
-                self.skills_snapshot = Some(text);
+            // 技能装卸中途变化同样会打断缓存前缀。例外=索引代际变化（tools.reload
+            // 后目录文本真变，SkillIndex::replaced_by 口径）：升级/装卸插件让老会话
+            // 的目录跟上，代价是该会话缓存前缀失效一次（低频事件）；无关 reload
+            // （纯 MCP 配置改动）代际不变、不打缓存
+            {
+                let idx = deps.skills.lock().unwrap_or_else(|p| p.into_inner());
+                if self.skills_snapshot.is_none() || self.skills_gen != idx.generation {
+                    self.skills_snapshot = Some(idx.render_catalog());
+                    self.skills_gen = idx.generation;
+                }
             }
             let skills_text = self.skills_snapshot.clone().unwrap_or_default();
             let allowed_tools: Option<Vec<String>> = None;

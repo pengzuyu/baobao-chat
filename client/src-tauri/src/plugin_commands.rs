@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
@@ -85,10 +85,73 @@ fn read_state(root: &PathBuf) -> Value {
     }
 }
 
+/// 原子落盘：先写同目录临时文件再 rename 覆盖。此前 state/config 直接覆盖写——
+/// 恰在写入瞬间崩溃留下半截 JSON，`read_state` 回退空对象，插件显示为未安装
+/// （版本目录都还在）；rename 在同一卷上是原子的，最坏只多一个 .tmp
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
 fn write_state(root: &PathBuf, state: &Value) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("目录创建失败: {e}"))?;
     let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(root.join("plugin-state.json"), body).map_err(|e| format!("state 写入失败: {e}"))
+    write_atomic(&root.join("plugin-state.json"), body.as_bytes())
+        .map_err(|e| format!("state 写入失败: {e}"))
+}
+
+/// 激活成功后清理非 active 的版本目录（历史版本 + 中途失败留下的半成品）。
+/// 没有回滚入口，旧目录留存只占磁盘，半成品还会被 `installed_versions` 数进
+/// 「共 N 版」；config.json 与 state 在插件根不受影响。失败只告警（下次升级再清）
+fn gc_stale_versions(root: &Path, active: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(rd) = fs::read_dir(root) else {
+        return removed;
+    };
+    for entry in rd.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if name == active || !valid_version(name) {
+            continue;
+        }
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => removed.push(name.to_string()),
+            Err(e) => crate::hlog!("[bbc-plugin] 旧版本目录清理失败 {dir:?}: {e}"),
+        }
+    }
+    removed
+}
+
+/// 删除某插件全部 secret 的钥匙串条目（卸载不保留配置时调用）。键名取
+/// config.json 中空串值的键（= 钥匙串占位形态）；无条目视为已清
+fn purge_plugin_secrets(uid: &str, plugin_id: &str, root: &Path) -> usize {
+    let cfg = fs::read_to_string(root.join("config.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let Some(map) = cfg.as_ref().and_then(Value::as_object) else {
+        return 0;
+    };
+    let mut n = 0;
+    for (k, v) in map {
+        if v.as_str() != Some("") {
+            continue;
+        }
+        let Ok(entry) = keyring_entry(uid, plugin_id, k) else {
+            continue;
+        };
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => n += 1,
+            Err(e) => crate::hlog!("[bbc-plugin] 卸载清凭证失败（{plugin_id}/{k}）: {e}"),
+        }
+    }
+    n
 }
 
 /// 写入一个版本的全部文件并激活（D22 §5.2 安装/更新：先落版本目录、
@@ -149,15 +212,24 @@ pub fn plugin_write_files(
             state["enabled"] = json!(true);
         }
         write_state(&root, &state)?;
+        let stale = gc_stale_versions(&root, &version);
+        if !stale.is_empty() {
+            crate::hlog!(
+                "[bbc-plugin] {plugin_id} 激活 v{version}，已清理旧版本目录: {}",
+                stale.join(", ")
+            );
+        }
         sync_plugin_experts(&root, &plugin_id);
         if let Err(e) = host.push_mcp_assembly() {
-            eprintln!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
+            crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
         }
     }
     Ok(())
 }
 
-/// 卸载：删插件整目录（keep_config=true 保留 config.json 与 state 骨架）
+/// 卸载：删插件整目录（keep_config=true 保留 config.json 与 state 骨架；
+/// false 连钥匙串里的 secret 一并清除——此前无论哪种都不删，用户没有途径
+/// 清掉一个已存的第三方 token）
 #[tauri::command(async)]
 pub fn plugin_remove_local(host: Host, plugin_id: String, keep_config: bool) -> Result<(), String> {
     let root = plugin_root(&host, &plugin_id)?;
@@ -167,6 +239,7 @@ pub fn plugin_remove_local(host: Host, plugin_id: String, keep_config: bool) -> 
     let config = if keep_config {
         fs::read_to_string(root.join("config.json")).ok()
     } else {
+        purge_plugin_secrets(&host.current_user().0, &plugin_id, &root);
         None
     };
     fs::remove_dir_all(&root).map_err(|e| format!("目录删除失败: {e}"))?;
@@ -176,7 +249,7 @@ pub fn plugin_remove_local(host: Host, plugin_id: String, keep_config: bool) -> 
     }
     remove_plugin_experts(&host, &plugin_id);
     if let Err(e) = host.push_mcp_assembly() {
-        eprintln!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
+        crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
     Ok(())
 }
@@ -197,7 +270,7 @@ pub fn plugin_set_enabled(host: Host, plugin_id: String, enabled: bool) -> Resul
         remove_plugin_experts(&host, &plugin_id);
     }
     if let Err(e) = host.push_mcp_assembly() {
-        eprintln!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
+        crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
     Ok(())
 }
@@ -325,9 +398,16 @@ fn non_empty(v: Option<&Value>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 组件目录：清单声明路径优先，缺省约定目录（同 Go 校验器 join 口径）
+/// 组件目录：清单声明路径优先，缺省约定目录（同 Go 校验器 join 口径；
+/// 计数与装配四处——skills 根/commands/experts——共用，此前装配侧硬编码默认
+/// 目录，声明了自定义路径的插件计数对、装配不认）。
+/// 声明须为包内相对路径：含 `..`、反斜杠或以 `/` 开头一律回默认目录——发布
+/// 校验按包内路径匹配会拒掉这类声明，此处是装配侧最后一道（直接 join 逃出
+/// 版本目录就会读到别处）
 fn component_dir(raw: &Value, key: &str, default: &str) -> String {
-    non_empty(raw.get(key)).unwrap_or_else(|| default.to_string())
+    non_empty(raw.get(key))
+        .filter(|p| !p.contains("..") && !p.contains('\\') && !p.starts_with('/'))
+        .unwrap_or_else(|| default.to_string())
 }
 
 /// bbc.config 条目的 key
@@ -472,7 +552,10 @@ fn read_local_readme(ver_dir: &std::path::Path) -> Option<String> {
 /// mcp 定义扫描（配置项自动发现 + server 概览）：
 /// - `${CONFIG:key}` 占位递归收集；出现在 headers → secret=true（值进请求头），
 ///   其余（env/args/url）secret=false；同名取并集
-/// - server 概览：name/kind/url（stdio 缺 url——command 不是网络目的地）
+/// - server 概览：name/kind/url（stdio 缺 url——command 不是网络目的地）/
+///   stdio 的 command+args（原始定义，含 `${CONFIG:key}` 占位不含真值——用户
+///   据此审查插件将在本机执行什么；env 不列：作者硬编码的值无审查价值，
+///   用户配置的值另在配置表单）；身份声明态
 fn discover_config_keys(doc: &Value) -> (Value, Value) {
     let mut keys: Vec<Value> = Vec::new();
     let mut servers: Vec<Value> = Vec::new();
@@ -481,6 +564,17 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
     };
     for (name, def) in map {
         let kind = if def.get("url").is_some() { "http" } else { "stdio" };
+        let command = def.get("command").and_then(Value::as_str).map(str::to_string);
+        let args: Vec<String> = def
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         // 身份已声明（装配层恒注入统一身份，无需用户开关）：显式 x-bbc-auth
         // 或 headers 含 ${BBC_USER_TOKEN} 占位（配置值引用经装配归一的等价形态
         // 同样算——装配后 headers 落盘态由 discover 复扫，此处看作者原始声明）
@@ -497,6 +591,8 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
             "kind": kind,
             "url": def.get("url").cloned().unwrap_or(Value::Null),
             "authDeclared": auth_declared,
+            "command": command,
+            "args": args,
         }));
         // headers 值先收（secret=true），其余值后收（secret=false）——同名 headers 优先
         for (secret, node) in [
@@ -552,7 +648,7 @@ pub fn plugin_set_use_identity(host: Host, plugin_id: String, enabled: bool) -> 
     state["useIdentity"] = json!(enabled);
     write_state(&root, &state)?;
     if let Err(e) = host.push_mcp_assembly() {
-        eprintln!("[bbc-plugin] 身份开关装配重推失败（降级，重启会话后生效）: {e}");
+        crate::hlog!("[bbc-plugin] 身份开关装配重推失败（降级，重启会话后生效）: {e}");
     }
     Ok(())
 }
@@ -596,7 +692,9 @@ pub fn read_plugin_config(root: &std::path::Path, uid: &str) -> serde_json::Map<
 }
 
 /// 写用户配置（D22 §6.1/L4：secret_keys 分流钥匙串——config.json 只存空串
-/// 占位，真值不落盘；非 secret 直写 config.json）
+/// 占位，真值不落盘；非 secret 直写 config.json）。
+/// secret 提交空串=撤销：删钥匙串条目并移除占位键（表单回显的是真值，「不动」
+/// 即非空重写，不会误删）
 #[tauri::command(async)]
 pub fn plugin_write_config(
     host: Host,
@@ -613,22 +711,46 @@ pub fn plugin_write_config(
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .unwrap_or(json!({}));
     let obj = merged.as_object_mut().ok_or("config.json 损坏")?;
-    for (k, v) in values {
-        if secrets.contains(&k) && !v.is_empty() {
-            // secret：真值入钥匙串，config.json 空串占位（真值不落盘）
-            keyring_entry(&uid, &plugin_id, &k)?
-                .set_password(&v)
-                .map_err(|e| format!("钥匙串写入失败（{k}）: {e}"))?;
-            obj.insert(k, json!(""));
-        } else {
-            obj.insert(k, json!(v));
-        }
-    }
+    merge_config(obj, &values, &secrets, &uid, &plugin_id)?;
     let body = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    fs::write(root.join("config.json"), body).map_err(|e| format!("config 写入失败: {e}"))?;
+    write_atomic(&root.join("config.json"), body.as_bytes())
+        .map_err(|e| format!("config 写入失败: {e}"))?;
     // 配置变更 → 装配重推（CONFIG:* 已静态进 wire）
     if let Err(e) = host.push_mcp_assembly() {
-        eprintln!("[bbc-plugin] 配置变更装配重推失败（降级，重启会话后生效）: {e}");
+        crate::hlog!("[bbc-plugin] 配置变更装配重推失败（降级，重启会话后生效）: {e}");
+    }
+    Ok(())
+}
+
+/// 配置合并（纯逻辑：`plugin_write_config` 的执行体）。secret 提交空串=撤销——
+/// 此前空串被当占位写回 config.json，读取时又从钥匙串取回旧值：用户以为删了
+/// 实际没删，装配继续注入旧 token。无条目视为已清（同 auth_clear_login 口径）
+fn merge_config(
+    obj: &mut serde_json::Map<String, Value>,
+    values: &HashMap<String, String>,
+    secrets: &[String],
+    uid: &str,
+    plugin_id: &str,
+) -> Result<(), String> {
+    for (k, v) in values {
+        if secrets.contains(k) {
+            if v.is_empty() {
+                let entry = keyring_entry(uid, plugin_id, k)?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(e) => return Err(format!("钥匙串删除失败（{k}）: {e}")),
+                }
+                obj.remove(k);
+            } else {
+                // secret：真值入钥匙串，config.json 空串占位（真值不落盘）
+                keyring_entry(uid, plugin_id, k)?
+                    .set_password(v)
+                    .map_err(|e| format!("钥匙串写入失败（{k}）: {e}"))?;
+                obj.insert(k.clone(), json!(""));
+            }
+        } else {
+            obj.insert(k.clone(), json!(v));
+        }
     }
     Ok(())
 }
@@ -658,14 +780,22 @@ fn fm_get<'a>(kvs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 /// 命令清单（已启用插件 activeVersion 的 commands/*.md：name/description/
-/// 模板正文——前端 `/` 渲染 $ARGUMENTS/$1..$9）。非 Tauri 宿主返回空。
+/// 模板正文——前端 `/` 渲染 $ARGUMENTS/$1..$9）。非 Tauri 宿主返回空
 #[tauri::command(async)]
 pub fn plugin_commands_list(host: Host) -> Result<Value, String> {
     let plugins_dir = host.user_data_dir()?.join("eco/plugins");
-    let Ok(rd) = fs::read_dir(&plugins_dir) else {
-        return Ok(json!([]));
+    Ok(Value::Array(collect_commands(&plugins_dir)))
+}
+
+/// 命令收集（纯函数：`plugin_commands_list` 的执行体）。目录取清单声明（缺省
+/// `commands`）；同名命令先到先得（插件 id 字典序）——对齐 skills 的去重口径，
+/// 否则 `/` 菜单出现两条同名、渲染谁取决于查找顺序
+fn collect_commands(plugins_dir: &Path) -> Vec<Value> {
+    let Ok(rd) = fs::read_dir(plugins_dir) else {
+        return vec![];
     };
     let mut out = vec![];
+    let mut taken: Vec<String> = vec![];
     let mut ids: Vec<String> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
@@ -686,7 +816,9 @@ pub fn plugin_commands_list(host: Host) -> Result<Value, String> {
         let Some(ver) = sv.get("activeVersion").and_then(Value::as_str) else {
             continue;
         };
-        let cmd_dir = base.join(ver).join("commands");
+        let ver_dir = base.join(ver);
+        let raw = read_plugin_json(&ver_dir).unwrap_or(Value::Null);
+        let cmd_dir = ver_dir.join(component_dir(&raw, "commands", "commands"));
         let Ok(files) = fs::read_dir(&cmd_dir) else {
             continue;
         };
@@ -707,6 +839,11 @@ pub fn plugin_commands_list(host: Host) -> Result<Value, String> {
             if name.is_empty() || name.contains(char::is_whitespace) {
                 continue; // 命令名须单词（/name args 解析依赖）
             }
+            if taken.contains(&name) {
+                crate::hlog!("[bbc-plugin] 命令 /{name} 已由先到插件提供，{id} 的同名命令跳过");
+                continue;
+            }
+            taken.push(name.clone());
             out.push(json!({
                 "pluginId": id,
                 "name": name,
@@ -715,7 +852,7 @@ pub fn plugin_commands_list(host: Host) -> Result<Value, String> {
             }));
         }
     }
-    Ok(Value::Array(out))
+    out
 }
 
 /// 专家翻译（D22 §2/L5）：agents/*.md（Claude frontmatter：name/description/
@@ -762,7 +899,9 @@ fn sync_plugin_experts(root: &std::path::Path, plugin_id: &str) {
     let Some(ver) = sv.get("activeVersion").and_then(Value::as_str) else {
         return;
     };
-    let agents_dir = root.join(ver).join("agents");
+    let ver_dir = root.join(ver);
+    let raw = read_plugin_json(&ver_dir).unwrap_or(Value::Null);
+    let agents_dir = ver_dir.join(component_dir(&raw, "agents", "agents"));
     let Ok(files) = fs::read_dir(&agents_dir) else {
         return;
     };
@@ -780,7 +919,15 @@ fn sync_plugin_experts(root: &std::path::Path, plugin_id: &str) {
         let name = fm_get(&kvs, "name")
             .map(str::to_string)
             .unwrap_or_else(|| fname.trim_end_matches(".md").to_string());
-        if name.is_empty() {
+        // name 进 id 也进文件名（plugin_{id}_{name}.yaml）：空/空白/路径分隔符/
+        // `..` 一律跳过——后者能把翻译文件写到 experts 目录之外
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+        {
+            crate::hlog!("[bbc-plugin] 专家 name 非法已跳过（{plugin_id}/{fname}）: {name:?}");
             continue;
         }
         // tools 分拣（宽松分隔：逗号/空格）
@@ -801,20 +948,26 @@ fn sync_plugin_experts(root: &std::path::Path, plugin_id: &str) {
             }
         }
         let display = fm_get(&kvs, "description").unwrap_or(&name).to_string();
-        // persona 块标量：正文按两空格缩进（expert.rs take_block 按 dedent 处理）
+        // persona 块标量：正文按两空格缩进（expert.rs take_block 按 dedent 处理）；
+        // tab 在 YAML 块标量里非法，换成四个空格
         let persona_block: String = body
             .lines()
-            .map(|ln| format!("  {ln}"))
+            .map(|ln| format!("  {}", ln.replace('\t', "    ")))
             .collect::<Vec<_>>()
             .join("\n");
+        // display/id 走双引号转义：裸标量含 `: `、`#`、首字符 [{"'&*!|>%@ 等会被
+        // 解析成结构或报错，该专家整条被 ExpertIndex 跳过
         let yaml = format!(
-            "id: plugin.{plugin_id}.{name}\ntype: local\nversion: {ver}\ndisplay: {display}\nicon: plug\npersona: |\n{persona_block}\ntools:\n  builtin: [{}]\n  apps: []\n  mcp: [{}]\n",
+            "id: {}\ntype: local\nversion: {}\ndisplay: {}\nicon: plug\npersona: |\n{persona_block}\ntools:\n  builtin: [{}]\n  mcp: [{}]\n",
+            yaml_str(&format!("plugin.{plugin_id}.{name}")),
+            yaml_str(ver),
+            yaml_str(&display),
             builtin.join(", "),
             mcp.join(", "),
         );
         let dest = experts_dir.join(format!("{prefix}{name}.yaml"));
         if let Err(e) = fs::write(&dest, &yaml) {
-            eprintln!("[bbc-plugin] 专家翻译写入失败 {dest:?}: {e}");
+            crate::hlog!("[bbc-plugin] 专家翻译写入失败 {dest:?}: {e}");
         }
     }
 }
@@ -836,6 +989,23 @@ fn remove_plugin_experts(host: &Host, plugin_id: &str) {
             }
         }
     }
+}
+
+/// YAML 双引号标量（JSON 转义是 YAML 双引号转义的合法子集；控制字符用 \xXX）
+fn yaml_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -956,5 +1126,199 @@ mod tests {
         assert!(list[1]["manifest"].get("risk").is_none());
         assert!(list[1]["manifest"].get("authAudiences").is_none());
         let _ = fs::remove_dir_all(&plugins);
+    }
+
+    /// 组件目录声明须为包内相对路径：`..`/反斜杠/绝对路径回默认目录
+    #[test]
+    fn 组件目录_逃逸声明回默认() {
+        let d = |v: &str| component_dir(&json!({ "commands": v }), "commands", "commands");
+        assert_eq!(d("./my-cmds"), "./my-cmds");
+        assert_eq!(d("../elsewhere"), "commands");
+        assert_eq!(d("/abs/cmds"), "commands");
+        assert_eq!(d("a\\..\\b"), "commands");
+        assert_eq!(d(""), "commands");
+        assert_eq!(component_dir(&json!({}), "skills", "skills"), "skills");
+    }
+
+    /// 升级激活后清理：非 active 的合法版本目录（历史版本/半成品）删除，
+    /// 非版本目录与插件根文件不动
+    #[test]
+    fn 清理旧版本_只留active() {
+        let root = scratch("gc");
+        put(&root.join("1.0.0/.mcp.json"), "{}");
+        put(&root.join("1.1.0/.mcp.json"), "{}");
+        put(&root.join("9.9.9/half.md"), "x"); // 中途失败的半成品
+        put(&root.join("notes/keep.txt"), "x"); // 非版本目录名：不动
+        put(&root.join("config.json"), r#"{"k":"v"}"#);
+        let mut removed = gc_stale_versions(&root, "1.1.0");
+        removed.sort();
+        assert_eq!(removed, ["1.0.0", "9.9.9"]);
+        assert!(root.join("1.1.0").is_dir());
+        assert!(root.join("notes").is_dir());
+        assert!(root.join("config.json").is_file());
+        assert!(!root.join("1.0.0").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 原子写：覆盖旧内容、不残留 .tmp
+    #[test]
+    fn 原子写_覆盖无残留() {
+        let dir = scratch("atomic");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugin-state.json");
+        write_atomic(&path, b"{\"a\":1}").unwrap();
+        write_atomic(&path, b"{\"a\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert!(!dir.join("plugin-state.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// YAML 双引号标量：引号/反斜杠/换行/制表/控制字符转义，普通字符（含冒号井号）原样
+    #[test]
+    fn yaml标量_转义() {
+        assert_eq!(yaml_str("a: b # c"), "\"a: b # c\"");
+        assert_eq!(yaml_str("say \"hi\"\\"), "\"say \\\"hi\\\"\\\\\"");
+        assert_eq!(yaml_str("x\ny\tz"), "\"x\\ny\\tz\"");
+        assert_eq!(yaml_str("\u{1}"), "\"\\x01\"");
+    }
+
+    /// 命令收集：目录取清单声明；同名先到先得（插件 id 字典序）
+    #[test]
+    fn 命令收集_自定义路径与同名去重() {
+        let plugins = scratch("cmds");
+        put(
+            &plugins.join("a/1.0.0/.bbc-plugin/plugin.json"),
+            r#"{"name":"a","version":"1.0.0","commands":"./my-cmds"}"#,
+        );
+        put(
+            &plugins.join("a/1.0.0/my-cmds/deploy.md"),
+            "---\nname: deploy\ndescription: a 部署\n---\nA",
+        );
+        put(
+            &plugins.join("a/1.0.0/my-cmds/shared.md"),
+            "---\nname: shared\n---\nA-shared",
+        );
+        put(
+            &plugins.join("a/1.0.0/commands/ignored.md"),
+            "---\nname: ignored\n---\n-",
+        ); // 默认目录不认
+        put(
+            &plugins.join("a/plugin-state.json"),
+            r#"{"activeVersion":"1.0.0"}"#,
+        );
+        put(
+            &plugins.join("b/1.0.0/.bbc-plugin/plugin.json"),
+            r#"{"name":"b","version":"1.0.0"}"#,
+        );
+        put(
+            &plugins.join("b/1.0.0/commands/shared.md"),
+            "---\nname: shared\n---\nB-shared",
+        );
+        put(
+            &plugins.join("b/1.0.0/commands/other.md"),
+            "---\nname: other\n---\nB",
+        );
+        put(
+            &plugins.join("b/plugin-state.json"),
+            r#"{"activeVersion":"1.0.0"}"#,
+        );
+        let list = collect_commands(&plugins);
+        let got: Vec<(&str, &str)> = list
+            .iter()
+            .map(|c| (c["pluginId"].as_str().unwrap(), c["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(got, [("a", "deploy"), ("a", "shared"), ("b", "other")]);
+        assert_eq!(list[1]["template"], "A-shared", "同名取先到插件");
+        let _ = fs::remove_dir_all(&plugins);
+    }
+
+    /// 专家翻译：目录取清单声明；非法 name 跳过；display/id 双引号转义；tab 换空格
+    #[test]
+    fn 专家翻译_自定义路径与非法名与转义() {
+        let root = scratch("experts/eco/plugins/demo");
+        put(
+            &root.join("2.0.0/.bbc-plugin/plugin.json"),
+            r#"{"name":"demo","version":"2.0.0","agents":"./my-agents"}"#,
+        );
+        put(
+            &root.join("2.0.0/my-agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: '审查: 严格 # 模式'\ntools: read_file, mcp.x.y\n---\n第一行\n\t缩进行\n",
+        );
+        put(
+            &root.join("2.0.0/my-agents/evil.md"),
+            "---\nname: ../escape\n---\nX",
+        ); // 路径分隔：跳过
+        put(
+            &root.join("2.0.0/my-agents/spaced.md"),
+            "---\nname: two words\n---\nX",
+        ); // 空白：跳过
+        put(
+            &root.join("2.0.0/agents/ignored.md"),
+            "---\nname: ignored\n---\nX",
+        ); // 默认目录不认
+        put(
+            &root.join("plugin-state.json"),
+            r#"{"activeVersion":"2.0.0"}"#,
+        );
+        // scratch 会先清空目标路径——须在 sync 之前取
+        let experts = scratch("experts/eco/experts");
+        sync_plugin_experts(&root, "demo");
+        let mut files: Vec<String> = fs::read_dir(&experts)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_str().unwrap().to_string())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["plugin_demo_reviewer.yaml"]);
+        let yaml = fs::read_to_string(experts.join("plugin_demo_reviewer.yaml")).unwrap();
+        assert!(yaml.contains("id: \"plugin.demo.reviewer\"\n"));
+        assert!(yaml.contains("display: \"'审查: 严格 # 模式'\"\n"));
+        assert!(
+            yaml.contains("  第一行\n      缩进行\n"),
+            "tab 换空格且保持缩进"
+        );
+        assert!(yaml.contains("  mcp: [mcp.x.y]"));
+        let _ = fs::remove_dir_all(scratch("experts"));
+    }
+
+    /// 配置合并：secret 空串=撤销（移除占位键；无钥匙串条目视为已清）；非 secret 直写
+    #[test]
+    fn 配置合并_secret空串撤销() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("api_key".into(), json!(""));
+        obj.insert("base_url".into(), json!("old"));
+        let mut values = HashMap::new();
+        values.insert("api_key".to_string(), String::new());
+        values.insert("base_url".to_string(), "new".to_string());
+        let secrets = vec!["api_key".to_string()];
+        merge_config(&mut obj, &values, &secrets, "u-test", "cfg-test").unwrap();
+        assert!(obj.get("api_key").is_none(), "占位键移除");
+        assert_eq!(obj["base_url"], "new");
+        // 不在 secrets 的键即便空串也直写（普通配置允许清空）
+        let mut values2 = HashMap::new();
+        values2.insert("note".to_string(), String::new());
+        merge_config(&mut obj, &values2, &[], "u-test", "cfg-test").unwrap();
+        assert_eq!(obj["note"], "");
+    }
+
+    /// server 概览带 stdio 的 command/args 原文（占位保留、无真值）；HTTP 无 command
+    #[test]
+    fn 配置发现_stdio命令进概览() {
+        let doc = json!({"mcpServers": {
+            "tool": {"command": "node", "args": ["${PLUGIN_ROOT}/s.js", "--token", "${CONFIG:api_key}"], "env": {"SECRET": "x"}},
+            "web": {"url": "https://w.example.com/mcp"}
+        }});
+        let (_, servers) = discover_config_keys(&doc);
+        let servers = servers.as_array().unwrap();
+        let s = |n: &str| servers.iter().find(|s| s["name"] == n).unwrap().clone();
+        let tool = s("tool");
+        assert_eq!(tool["command"], "node");
+        assert_eq!(
+            tool["args"],
+            json!(["${PLUGIN_ROOT}/s.js", "--token", "${CONFIG:api_key}"])
+        );
+        assert!(tool.get("env").is_none(), "env 不进概览");
+        let web = s("web");
+        assert!(web["command"].is_null());
+        assert_eq!(web["args"], json!([]));
     }
 }

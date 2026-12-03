@@ -1,21 +1,21 @@
 /**
  * 设置 · 传输（D01 §4.2 / D06 传输管理器 / D13 接线）：
- * - 下载目录：设备偏好（shared/store/transfer 持久化）——Tauri 宿主经
- *   plugin-dialog 目录选择器更改；浏览器 dev 环境降级为文本输入。
- *   消费方：Rust 传输引擎落盘通道（02 篇，阶段二——当前 window.open 浏览器
- *   下载走系统目录，目录值先随配置就位，登记）。
+ * - 下载目录：2026-12-03 起跟随当前账号的工作空间（<根工作空间>/u-{uid}/workspace/downloads，
+ *   按账号隔离、迁移工作空间时一并搬走）——本页只展示壳侧解析出的实际位置并可打开；要改
+ *   位置去「通用」里迁移工作空间根。原「默认下载目录」设备级选项（~/Downloads/<APP_NAME>，
+ *   tauri-plugin-dialog 选目录）与之冲突且从未被消费，已退役。
  * - 上/下载限速：Select 挂 onChange 真下发到 transfer store（持久化）；
  *   分块节流实现随 Rust 传输引擎（fetch/XHR 无原生限速，登记）。
  * D26-O3：卡片壳→Card、行→List.Item、目录输入→Input（settings- 系自研类与 doc-link-btn 退役）。
  */
 
-import { useState, type ReactNode } from 'react';
-import { Card, Input, List, Select, Typography } from 'antd';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Card, List, Select, Typography } from 'antd';
 import { FolderOpen } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { Button } from '../../../shared/ui/Button';
-import { open } from '@tauri-apps/plugin-dialog';
+import { revealPath } from '../../../shared/attachments';
 import { useTransferStore, type SpeedLimit } from '../../../shared/store/transfer';
-import { APP_NAME } from '../../../shared/brand';
 
 const LIMIT_OPTIONS = [
   { value: 'none', label: '不限速' },
@@ -31,55 +31,55 @@ function isTauri(): boolean {
 
 export function TransferSettingsPage() {
   const pref = useTransferStore((s) => s.pref);
-  const setDownloadDir = useTransferStore((s) => s.setDownloadDir);
   const setUpLimit = useTransferStore((s) => s.setUpLimit);
   const setDownLimit = useTransferStore((s) => s.setDownLimit);
-  // 浏览器降级：文本编辑态
-  const [dirInput, setDirInput] = useState('');
+  // 下载目录实际位置：壳侧按当前登录用户解析（未登录/纯浏览器为空，行内降级为说明文字）
+  const [dlDir, setDlDir] = useState('');
+  const [dlErr, setDlErr] = useState('');
+  useEffect(() => {
+    if (!isTauri()) return;
+    let alive = true;
+    invoke<{ path: string }>('sys_downloads_dir')
+      .then((rep) => {
+        if (alive) setDlDir(rep.path);
+      })
+      .catch((e: unknown) => {
+        if (alive) setDlErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
-  const pickDir = async () => {
-    if (!isTauri()) return; // 浏览器环境走文本输入分支
-    try {
-      const dir = await open({ directory: true, title: '选择默认下载目录' });
-      if (typeof dir === 'string' && dir) setDownloadDir(dir);
-    } catch {
-      // 用户取消/插件异常：静默
-    }
-  };
+  const dirDesc = dlErr
+    ? `当前不可用：${dlErr}`
+    : dlDir
+      ? '聊天里下载的文件保存到这里——跟随当前账号的工作空间（按账号隔离；要改位置请在「通用」里迁移工作空间）'
+      : isTauri()
+        ? '登录后可查看（跟随当前账号的工作空间）'
+        : '桌面壳功能：下载位置跟随当前账号的工作空间';
 
-  const shownDir = pref.downloadDir || `~/Downloads/${APP_NAME}`;
-
-  const dirControl: ReactNode = isTauri() ? (
+  const dirControl: ReactNode = dlDir ? (
     <Button
       variant="secondary"
       size="small"
       icon={<FolderOpen size={12} />}
-      onClick={() => void pickDir()}
+      onClick={() => void revealPath(dlDir).catch(() => undefined)}
       data-testid="transfer-dir-pick"
-      title={shownDir}
+      title={`${dlDir}（点击打开）`}
     >
-      {shownDir}
+      {dlDir}
     </Button>
   ) : (
-    <Input
-      size="small"
-      style={{ width: 220 }}
-      placeholder={`~/Downloads/${APP_NAME}`}
-      value={dirInput || pref.downloadDir}
-      onChange={(e) => setDirInput(e.target.value)}
-      onBlur={() => dirInput && setDownloadDir(dirInput.trim())}
-      onPressEnter={() => dirInput && setDownloadDir(dirInput.trim())}
-      data-testid="transfer-dir-input"
-    />
+    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      —
+    </Typography.Text>
   );
-
   const rows: Array<{ key: string; name: string; desc: string; control: ReactNode }> = [
     {
       key: 'dir',
-      name: '默认下载目录',
-      desc: pref.downloadDir
-        ? '接收文件与图片的落盘位置（Rust 传输引擎落盘通道随阶段二消费此配置）'
-        : '未设置——当前沿用系统下载目录；Tauri 宿主可点选自定义',
+      name: '下载目录',
+      desc: dirDesc,
       control: dirControl,
     },
     {

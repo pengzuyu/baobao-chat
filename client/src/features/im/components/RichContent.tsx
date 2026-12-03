@@ -7,7 +7,8 @@
  *   点击 antd Image 灯箱；票据拉流失败显错误态（可重试）；compose 模式直用本地
  *   objectURL（未上传）+ 上传进度遮罩；
  * - FileCardSeg：文件按扩展名分族换图标/配色（文档/表格/演示/代码/压缩包/音视频/其他），
- *   bubble 模式=票据下载卡；compose 模式=无下载（进度条/失败态）。
+ *   bubble 模式=按「本机副本」定动作（已知且仍在 → 在文件管理器中定位；否则下载到
+ *   用户工作空间 downloads/，2026-12-03）；compose 模式=无动作（进度条/失败态）。
  * 输入框侧（MessageInput 混排编辑器）经 createRoot 把 compose 模式组件挂进
  * contenteditable——与气泡逐字节同款样式（用户拍板「输入框和气泡展示方式一样」）。
  */
@@ -21,6 +22,7 @@ import {
   Copy,
   File,
   FileArchive,
+  FolderOpen,
   FileAudio,
   FileBarChart,
   FileCode,
@@ -30,11 +32,11 @@ import {
   RotateCcw,
   type LucideIcon,
 } from 'lucide-react';
-import { ApiError } from '../../../shared/api/http';
 import { assetUrlSafe, revealPath } from '../../../shared/attachments';
 import { downloadUrl, getDownloadTicket } from '../api/files';
-import type { ContentSeg, ImgSeg, UploadSeg } from '../model/types';
+import type { ContentSeg, FileSeg, ImgSeg, UploadSeg } from '../model/types';
 import { copyImageFromSrc } from '../utils/richClipboard';
+import { downloadPctText, openFile, revealLabel, useFileCopy, type DownloadProgress } from '../utils/fileDownload';
 import { formatBytes } from '../../../shared/utils/format';
 
 const { Text } = Typography;
@@ -318,11 +320,16 @@ interface FileCardSegProps {
   name?: string;
   size?: number;
   ext?: string;
-  /** bubble=点卡下载（onOpen 注入）；compose=进度/失败态（无下载） */
+  /** bubble=点卡执行动作（onOpen 注入）；compose=进度/失败态（无动作） */
   mode?: 'bubble' | 'compose';
   progress?: number;
   failed?: boolean;
-  /** bubble 模式点卡动作（取票下载，由 RichContent 注入） */
+  /** bubble 模式卡片动作：download=下载到用户工作空间；locate=已知本机副本，在文件管理器中定位
+   *  （2026-12-03：自己发出的文件/下载过的文件不再出下载箭头） */
+  action?: 'download' | 'locate';
+  /** 下载进行中（bubble）：百分比+进度条替代动作图标，点卡不重复触发 */
+  downloading?: DownloadProgress;
+  /** bubble 模式点卡动作（由 RichContent 注入） */
   onOpen?: () => void;
   /** compose 点击 × 移除（bubble 无） */
   onRemove?: () => void;
@@ -335,18 +342,38 @@ interface FileCardSegProps {
   uploading?: boolean;
 }
 
-export function FileCardSeg({ name, size, ext, mode = 'bubble', progress, failed, onOpen, onRemove, onRetry, standalone, uploading: uploadingProp }: FileCardSegProps) {
+export function FileCardSeg({
+  name,
+  size,
+  ext,
+  mode = 'bubble',
+  progress,
+  failed,
+  action = 'download',
+  downloading,
+  onOpen,
+  onRemove,
+  onRetry,
+  standalone,
+  uploading: uploadingProp,
+}: FileCardSegProps) {
   const { token } = theme.useToken();
   const kind = fileKindOf(ext);
   const Icon = kind.icon;
   // 上传态由显式 uploading 标志驱动（progress 初值 0 不能当「上传中」——否则待发卡片
   // 误显进度条且 standalone 角标被挡）
   const uploading = mode === 'compose' && !failed && uploadingProp === true;
+  const isDownloading = mode === 'bubble' && !!downloading;
+  // 下载进度条：已知长度按比例（封顶 99）；未知长度走 antd 活动态
+  const dlPercent = downloading?.total && downloading.total > 0 ? Math.min(99, Math.floor((downloading.received / downloading.total) * 100)) : 0;
+  const cardTitle =
+    mode !== 'bubble' ? undefined : isDownloading ? '下载中…' : action === 'locate' ? revealLabel() : '点击下载到工作空间 downloads/';
   return (
     <Flex
       align="center"
       gap={8}
-      data-testid={`rich-file-card${failed ? '-failed' : ''}${standalone ? '-standalone' : ''}`}
+      data-testid={`rich-file-card${failed ? '-failed' : ''}${standalone ? '-standalone' : ''}${isDownloading ? '-downloading' : ''}`}
+      title={cardTitle}
       style={{
         position: 'relative',
         padding: '6px 10px',
@@ -356,11 +383,11 @@ export function FileCardSeg({ name, size, ext, mode = 'bubble', progress, failed
         minWidth: 190,
         maxWidth: 260,
         overflow: 'hidden',
-        cursor: mode === 'bubble' ? 'pointer' : 'default',
+        cursor: mode === 'bubble' && !isDownloading ? 'pointer' : 'default',
       }}
       onClick={(e) => {
         e.stopPropagation();
-        if (mode === 'bubble') onOpen?.();
+        if (mode === 'bubble' && !isDownloading) onOpen?.();
       }}
     >
       <Flex
@@ -381,7 +408,16 @@ export function FileCardSeg({ name, size, ext, mode = 'bubble', progress, failed
         </Text>
       </div>
       {mode === 'bubble' ? (
-        <ArrowDownToLine size={14} style={{ flexShrink: 0, color: token.colorTextTertiary }} />
+        isDownloading ? (
+          // 进度态：动作图标换百分比（未知长度显已收字节数）
+          <Text type="secondary" data-testid="rich-file-pct" style={{ fontSize: 11, flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+            {downloadPctText(downloading!)}
+          </Text>
+        ) : action === 'locate' ? (
+          <FolderOpen size={14} style={{ flexShrink: 0, color: token.colorTextTertiary }} />
+        ) : (
+          <ArrowDownToLine size={14} style={{ flexShrink: 0, color: token.colorTextTertiary }} />
+        )
       ) : null}
       {/* 大附件角标：提示该文件不内联合成、将紧随混排消息单独发送 */}
       {mode === 'compose' && standalone && !uploading ? (
@@ -405,6 +441,15 @@ export function FileCardSeg({ name, size, ext, mode = 'bubble', progress, failed
       {uploading ? (
         <Progress
           percent={progress ?? 0}
+          showInfo={false}
+          size={['100%', 3]}
+          style={{ position: 'absolute', left: 0, bottom: 0, margin: 0 }}
+        />
+      ) : null}
+      {isDownloading ? (
+        <Progress
+          percent={dlPercent}
+          status="active"
           showInfo={false}
           size={['100%', 3]}
           style={{ position: 'absolute', left: 0, bottom: 0, margin: 0 }}
@@ -497,13 +542,6 @@ export function RichContent({
   onUploadRetry?: (idx: number) => void;
   onUploadRemove?: (idx: number) => void;
 }) {
-  const download = (fileId: string) => {
-    void getDownloadTicket(fileId)
-      .then((t) => window.open(downloadUrl(t.url), '_blank'))
-      .catch((e: unknown) => {
-        if (e instanceof ApiError) e.claim();
-      });
-  };
   return (
     <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} data-testid="rich-content">
       {segs.map((seg, i) => {
@@ -525,6 +563,7 @@ export function RichContent({
                 size={seg.size}
                 ext={seg.ext}
                 mode="bubble"
+                action="locate"
                 onOpen={() => void revealPath(seg.path!).catch(() => undefined)}
               />
             </span>
@@ -569,12 +608,26 @@ export function RichContent({
               <InlineImageSeg seg={seg} />
             </span>
           );
-        return (
-          <span key={i} style={{ display: 'inline-block', verticalAlign: 'middle', margin: '2px 4px 2px 0' }}>
-            <FileCardSeg name={seg.name} size={seg.size} ext={seg.ext} onOpen={() => download(seg.file_id)} />
-          </span>
-        );
+        return <FileSegView key={i} seg={seg} />;
       })}
+    </span>
+  );
+}
+
+/** 气泡文件卡（服务端 file_id）：动作按本机副本而定——已知且文件仍在=在文件管理器中定位，
+ *  否则下载到用户工作空间（2026-12-03 取代 window.open：桌面壳对新窗口一律丢弃） */
+function FileSegView({ seg }: { seg: FileSeg }) {
+  const { path, downloading } = useFileCopy(seg.file_id);
+  return (
+    <span style={{ display: 'inline-block', verticalAlign: 'middle', margin: '2px 4px 2px 0' }}>
+      <FileCardSeg
+        name={seg.name}
+        size={seg.size}
+        ext={seg.ext}
+        action={path ? 'locate' : 'download'}
+        downloading={downloading}
+        onOpen={() => void openFile(seg.file_id, seg.name)}
+      />
     </span>
   );
 }

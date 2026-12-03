@@ -262,6 +262,7 @@ fn pick_tools_not_narrowed_by_skill_declarations() {
                 dir: "/tmp/skills/audit".into(),
             },
         ],
+        ..Default::default()
     };
     let model = Arc::new(ToolsCaptureModel(
         std::sync::Mutex::new(vec![]),
@@ -304,6 +305,7 @@ fn pick_tools_keeps_full_when_undeclared() {
             body: "不限工具".into(),
             dir: "/tmp/skills/free".into(),
         }],
+        ..Default::default()
     };
     let model = Arc::new(ToolsCaptureModel(
         std::sync::Mutex::new(vec![]),
@@ -325,6 +327,61 @@ fn pick_tools_keeps_full_when_undeclared() {
         None,
     );
     runner.run_turn("自由发挥", &deps, None);
-    let seen = model.0.lock().unwrap().clone();
+    let seen = model.0.lock().unwrap();
     assert!(seen.iter().all(|n| n.len() == 3), "未声明不收紧: {seen:?}");
+}
+
+/// 目录快照按索引代际失效（2026-12-02）：tools.reload 替换索引时目录文本真变
+/// （插件升级新增技能）→ 老会话下一轮目录跟上；无关 reload（目录文本不变，
+/// 如纯 MCP 配置改动）→ 目录字节一致、缓存前缀不打断
+#[test]
+fn skill_snapshot_refreshes_only_when_generation_bumps() {
+    let eco = eco_with_skill();
+    let captured = Arc::new(Mutex::new(vec![]));
+    let skills = Arc::new(Mutex::new(SkillIndex::scan(&eco)));
+    let deps = LoopDeps {
+        model: Arc::new(CaptureModel(captured.clone(), AtomicUsize::new(0))),
+        tools: Arc::new(NoopTools),
+        memory: None,
+        wal: Arc::new(NoopEventLog),
+        sink: Arc::new(CollectSink(Mutex::new(vec![]))),
+        skills: skills.clone(),
+        budget: BudgetConfig::default(),
+    };
+    let mut runner = SessionRunner::new("s-gen".into(), "/ws".into(), PermissionMode::Ask, None);
+    let system_of = |turn: usize| captured.lock().unwrap()[turn].clone();
+
+    runner.run_turn("一", &deps, None);
+    let s1 = system_of(0);
+    assert!(s1.contains("报销助手"));
+
+    // 无关 reload：同内容重扫，代际不变 → 目录字节一致
+    if let Ok(mut idx) = skills.lock() {
+        let next = SkillIndex::scan(&eco);
+        *idx = idx.replaced_by(next);
+    }
+    runner.run_turn("二", &deps, None);
+    assert_eq!(system_of(1), s1, "代际不变：目录不重渲染");
+
+    // 插件升级：新增一条技能 → 代际 +1 → 老会话目录跟上
+    let deploy = eco.join("deploy");
+    std::fs::create_dir_all(&deploy).unwrap();
+    std::fs::write(
+        deploy.join("SKILL.md"),
+        "---\nname: 发布助手\ndescription: 发布流程\n---\n发布正文。",
+    )
+    .unwrap();
+    if let Ok(mut idx) = skills.lock() {
+        let next = SkillIndex::scan(&eco);
+        *idx = idx.replaced_by(next);
+    }
+    runner.run_turn("三", &deps, None);
+    let s3 = system_of(2);
+    assert!(s3.contains("发布助手"), "代际 +1：目录重渲染含新技能");
+    assert_ne!(s3, s1);
+
+    // 之后稳定：再一轮字节一致
+    runner.run_turn("四", &deps, None);
+    assert_eq!(system_of(3), s3);
+    let _ = std::fs::remove_dir_all(&eco);
 }

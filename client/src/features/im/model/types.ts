@@ -86,6 +86,10 @@ export interface RichSendSmall {
   ext?: string;
   width?: number;
   height?: number;
+  /** 来源本机路径（拖入/对话框选择才有；<input type=file> 与剪贴板粘贴拿不到）。
+   *  上传成功后登记 file_id→此路径（本机副本），气泡文件卡据此显示定位而非下载
+   *  （2026-12-03）；永不随消息发送到服务端 */
+  localPath?: string;
 }
 
 /** 发送计划·独立大件（>8MB 拆为独立消息紧随其后，2026-12-01 折中方案） */
@@ -94,6 +98,8 @@ export interface RichSendBig {
   ext?: string;
   width?: number;
   height?: number;
+  /** 来源本机路径（语义同 RichSendSmall.localPath） */
+  localPath?: string;
 }
 
 /** 混排发送计划（点击发送即时收集；上传/发送编排全在 store.sendRich） */
@@ -187,6 +193,10 @@ export interface Message {
   ts: number;
   /** 仅本端消息：sending/sent/failed（乐观更新） */
   localState?: MsgLocalState;
+  /** 纯本地消息（localState='local'：机器人提问气泡/Agent 卡）的时间线锚点（2026-12-03
+   *  修「机器人消息恒置底，后发的消息全排到它上面」）：落下时流内最大已确认 seq——排序
+   *  视作落在它与下一条之间。缺省=升级前落的旧消息（置底，流就绪后按 ts 补锚） */
+  localAnchorSeq?: number;
   /** 附件上传进度段（2026-12-01 乐观先行；仅本端 sending 期携带，转正即剥离） */
   uploads?: UploadSeg[];
 }

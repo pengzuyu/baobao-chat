@@ -1155,3 +1155,194 @@ fn e2e_revive_restores_assistant_context() {
     let _ = child2.kill();
     let _ = child2.wait();
 }
+
+/// 重启后对「未装载」会话切模型（2026-12-03 真机报修「切换模型不起作用」）：
+/// RT 会话表只在 session.start 时装载——应用重启后前端打开旧会话只读历史投影
+/// （session.history），不发 session.start，RT 侧并无该会话。user.message /
+/// session.resume 对 NotFound 都走 revive_session 自愈；model.switch 此前是裸的
+/// `let _ = mgr.switch_model(..)`：NotFound 被吞、不发事件、不落库——界面 chip
+/// 永不更新，而同一会话发消息却正常（自愈路径掩盖了缺口）。剧本：进程 1 建会话
+/// （不跑回合）后杀掉 → 进程 2 同数据目录、不发 session.start 直接 model.switch
+/// → 应走 revive 并收到 model.switched 携带目标引用；再重启经 session.list 核对
+/// 已落库（前端 chip 的兜底数据源=会话行 modelOverride）
+#[test]
+fn e2e_model_switch_on_unloaded_session_revives() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 本用例不发消息，网关应零请求：空剧本
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_mock_gateway(listener, Arc::new(Mutex::new(vec![])));
+    let sid = "sess-e2e-ms";
+    let target = "p:1:glm-5.3";
+
+    // 进程 1：建会话（公司默认档，不跑回合）后杀掉
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程（1）");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    send_msg(
+        &mut stdin,
+        "m-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "m-2",
+        &HostToRuntime::SessionStart {
+            session_id: sid.into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: Some("旧会话".into()),
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    assert!(tmp.path().join("runtime.db").exists(), "库应已落盘");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 进程 2：同数据目录，不发 session.start——直接 model.switch（前端打开旧会话
+    // 后切模型的真实时序：此前只发过 session.list / session.history）
+    let mut child2: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程（2）");
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let pump2 = spawn_line_pump(child2.stdout.take().unwrap());
+    let mut seen2: Vec<Envelope> = vec![];
+    send_msg(
+        &mut stdin2,
+        "n-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump2, "initialize.result", &mut seen2);
+    let _ = until(&pump2, "runtime.ready", &mut seen2);
+    send_msg(
+        &mut stdin2,
+        "n-2",
+        &HostToRuntime::ModelSwitch {
+            session_id: Some(sid.into()),
+            model: Some(target.into()),
+            reason: Some("user".into()),
+        },
+    );
+    // 核心断言：应收到 model.switched 携带目标引用（修复前：等不到——NotFound 被吞）
+    let switched = until(&pump2, "model.switched", &mut seen2);
+    assert_eq!(
+        switched.payload.get("sessionId").and_then(|s| s.as_str()),
+        Some(sid)
+    );
+    assert_eq!(
+        switched.payload.get("model").and_then(|m| m.as_str()),
+        Some(target),
+        "应携带目标直达引用: {}",
+        switched.payload
+    );
+    // revive 路径证据：切换前先收到 restored=true 的 session.ready
+    let ready = seen2
+        .iter()
+        .find(|e| e.msg_type == "session.ready")
+        .unwrap_or_else(|| {
+            panic!(
+                "未装载会话切模型应先走 revive（session.ready）: {:?}",
+                seen2.iter().map(|e| e.msg_type.clone()).collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        ready
+            .payload
+            .get("restored")
+            .and_then(|r| r.as_bool())
+            .unwrap_or(false),
+        "session.ready 应带 restored=true: {}",
+        ready.payload
+    );
+    drop(stdin2);
+    let _ = child2.kill();
+    let _ = child2.wait();
+
+    // 进程 3：再重启经 session.list 核对已落库（前端 chip 兜底读会话行 modelOverride）
+    let mut child3: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程（3）");
+    let mut stdin3 = child3.stdin.take().unwrap();
+    let pump3 = spawn_line_pump(child3.stdout.take().unwrap());
+    let mut seen3: Vec<Envelope> = vec![];
+    send_msg(
+        &mut stdin3,
+        "o-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump3, "initialize.result", &mut seen3);
+    let _ = until(&pump3, "runtime.ready", &mut seen3);
+    send_msg(
+        &mut stdin3,
+        "o-2",
+        &HostToRuntime::SessionList { limit: None },
+    );
+    let listed = until(&pump3, "session.listed", &mut seen3);
+    let row = listed
+        .payload
+        .get("items")
+        .and_then(|i| i.as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(sid))
+        })
+        .unwrap_or_else(|| panic!("清单应含该会话: {}", listed.payload));
+    assert_eq!(
+        row.get("modelOverride").and_then(|m| m.as_str()),
+        Some(target),
+        "切换应落库 agent_session.model_override: {row}"
+    );
+    drop(stdin3);
+    let _ = child3.kill();
+    let _ = child3.wait();
+}

@@ -207,6 +207,8 @@ fn run() -> Result<(), String> {
         session_workspaces: Some(session_workspaces.clone()),
         // D33 §3.1：skill 工具与组装/tools.reload 热重扫共用同一索引实例
         skills: Some(skills_index.clone()),
+        // list_plugins 自省面：本机插件根（执行时现扫启停/版本/技能/命令/专家名）
+        plugins_dir: Some(data_dir.join("eco/plugins")),
         // 任务感知工作台：list_projects / use_project / session_search 的数据源
         // （项目登记表 + 会话事件索引，本机 runtime.db）
         store: Some(store.clone()),
@@ -947,11 +949,38 @@ fn dispatch(
             // model.switched 产生方（D11 §4）：空闲会话切换；turn 中跳过。
             // model=直达引用（0023）透传；缺省=清 override 回公司默认档
             // （2026-11-26 单档化：档位参数退役，旧宿主多带的档位字段被忽略）
-            let _ = mgr.switch_model(
-                session_id.as_deref(),
-                model.as_deref(),
-                reason.as_deref().unwrap_or("user"),
-            );
+            let reason = reason.as_deref().unwrap_or("user");
+            // 会话复活口径同 user.message / session.resume（2026-12-03 真机报修
+            // 「切换模型不起作用」）：应用重启后前端打开旧会话只读历史投影
+            // （session.history），不发 session.start——RT 会话表里并无该会话。此前
+            // 裸 `let _ =` 把 NotFound 吞掉：不发事件、不落库（写库在 sessions.get
+            // 之后，走不到），chip 永不更新；而同一会话发消息走 revive 自愈，把缺口
+            // 盖成了「只有切模型不灵」。单会话 NotFound → 从库行还原后重试；广播
+            // （session_id None）只遍历已装载会话，无此问题
+            let first = mgr.switch_model(session_id.as_deref(), model.as_deref(), reason);
+            if let (Some(sid), Err(bbrt_session::manager::ManagerError::NotFound(_))) =
+                (session_id.as_deref(), &first)
+            {
+                let revive_err = |code: u32, message: String| {
+                    Some(RuntimeToHost::Error {
+                        code,
+                        message,
+                        fatal: false,
+                        session_id: Some(sid.to_string()),
+                        turn: None,
+                    })
+                };
+                match revive_session(store, mgr, sid) {
+                    Ok(true) => {
+                        let _ = mgr.switch_model(Some(sid), model.as_deref(), reason);
+                    }
+                    // 库中无行=真未知会话：此前静默，现如实上报（口径同 session.resume）
+                    Ok(false) => {
+                        return revive_err(8001, "切换模型失败：会话不存在（库中无行）".into())
+                    }
+                    Err(e) => return revive_err(8001, format!("切换模型失败：{e}")),
+                }
+            }
             None
         }
         // 取消后台 run（run.cancel：terminal 后台命令/探查/专家在跑任务统一入口）
@@ -975,7 +1004,9 @@ fn dispatch(
         // （D26 OQ-3 收口：插件 agents/*.md 翻译落盘后即时生效，不再需要重启）
         HostToRuntime::ToolsReload { .. } => {
             if let Ok(mut idx) = skills.lock() {
-                *idx = bbrt_session::SkillIndex::scan_roots(&skill_roots(data_dir));
+                // 代际口径（replaced_by）：目录文本真变才 +1，会话快照据此重渲染
+                let next = bbrt_session::SkillIndex::scan_roots(&skill_roots(data_dir));
+                *idx = idx.replaced_by(next);
             }
             if let Ok(mut idx) = experts.lock() {
                 *idx = bbrt_session::expert::ExpertIndex::scan(&data_dir.join("eco/experts"));
@@ -1119,7 +1150,15 @@ fn skill_roots(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         if !enabled || ver.is_empty() {
             continue;
         }
-        let skills = base.join(ver).join("skills");
+        let ver_dir = base.join(ver);
+        // 清单声明的 skills 目录优先（声明了自定义路径的插件发布校验能过、装上
+        // 后技能却静默不生效）；净化口径与 list_plugins 现扫同源
+        let declared = bbrt_session::plugins::component_dir(
+            bbrt_session::plugins::read_manifest(&ver_dir).as_ref(),
+            "skills",
+            "skills",
+        );
+        let skills = ver_dir.join(declared);
         if skills.is_dir() {
             roots.push(skills);
         }
@@ -1411,5 +1450,60 @@ mod tests {
             bbrt_mcp::TransportConfig::Http { base_url, .. }
                 if base_url == "https://mcp.example.com/mcp",
         ));
+    }
+
+    fn put(path: &std::path::Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "bbrt-skillroots-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// 技能根集合：启用插件按清单声明的目录入根，扫得到技能；禁用插件不入
+    #[test]
+    fn skill_roots_follow_manifest_skills_dir() {
+        let data = scratch("roots");
+        let base = data.join("eco/plugins/demo");
+        put(
+            &base.join("1.0.0/.bbc-plugin/plugin.json"),
+            r#"{"name":"demo","skills":"./my-skills"}"#,
+        );
+        put(
+            &base.join("1.0.0/my-skills/helper/SKILL.md"),
+            "---\nname: 自定义路径技能\ndescription: d\n---\n正文。",
+        );
+        put(
+            &base.join("plugin-state.json"),
+            r#"{"activeVersion":"1.0.0","enabled":true}"#,
+        );
+        let off = data.join("eco/plugins/off");
+        put(
+            &off.join("1.0.0/skills/x/SKILL.md"),
+            "---\nname: 被禁用\n---\n-",
+        );
+        put(
+            &off.join("plugin-state.json"),
+            r#"{"activeVersion":"1.0.0","enabled":false}"#,
+        );
+        let roots = skill_roots(&data);
+        assert!(
+            roots.contains(&base.join("1.0.0/my-skills")),
+            "声明目录入根: {roots:?}"
+        );
+        assert!(!roots.iter().any(|r| r.starts_with(&off)), "禁用插件不入根");
+        let idx = bbrt_session::SkillIndex::scan_roots(&roots);
+        assert!(idx.render_entry("自定义路径技能").is_some());
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

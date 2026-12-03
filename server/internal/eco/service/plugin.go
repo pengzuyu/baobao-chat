@@ -3,6 +3,8 @@ package ecoservice
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -59,11 +61,15 @@ type PluginVersionDTO struct {
 	CreatedAt int64  `json:"created_at"`
 }
 
-// PluginInstallResp 安装响应（download_url 供客户端直接拉包）
+// PluginInstallResp 安装响应（download_url 供客户端直接拉包；package_sha256
+// =服务端对库内包体现算的摘要，客户端下载后落盘前比对——内网 http 部署下传输层
+// 无保护，而插件携带可执行 command。不落表：哈希只需与下载内容一致，现算免掉
+// 迁移与存量回填；防「服务端自身被替换包」要签名，另议）
 type PluginInstallResp struct {
-	PluginID    string `json:"plugin_id"`
-	Version     string `json:"version"`
-	DownloadURL string `json:"download_url"`
+	PluginID      string `json:"plugin_id"`
+	Version       string `json:"version"`
+	DownloadURL   string `json:"download_url"`
+	PackageSHA256 string `json:"package_sha256"`
 }
 
 // pluginSvcOK 服务装配守卫（nil=插件面 9004，同 apps/skills 口径）
@@ -403,18 +409,22 @@ func (s *Service) InstallPlugin(ctx context.Context, tenantID int64, userID stri
 			version = vers[0].Version
 		}
 	}
-	if _, verr := repo.GetVersion(ctx, tenantID, p.ID, version); verr != nil {
+	// GetVersion 含包体（两实现同口径）——摘要直接对它算，不再二次读包
+	ver, verr := repo.GetVersion(ctx, tenantID, p.ID, version)
+	if verr != nil {
 		return nil, errx.New(errx.CodeNotFound, "版本不存在: "+version)
 	}
+	sum := sha256.Sum256(ver.Package)
 	if err := repo.UpsertPluginInstall(ctx, ecorepo.PluginInstall{
 		TenantID: tenantID, PkgID: p.ID, UserID: userID, Version: version,
 	}); err != nil {
 		return nil, errx.From(err)
 	}
 	return &PluginInstallResp{
-		PluginID:    p.PluginID,
-		Version:     version,
-		DownloadURL: "/api/v1/eco/plugins/" + p.PluginID + "/download?version=" + version,
+		PluginID:      p.PluginID,
+		Version:       version,
+		DownloadURL:   "/api/v1/eco/plugins/" + p.PluginID + "/download?version=" + version,
+		PackageSHA256: hex.EncodeToString(sum[:]),
 	}, nil
 }
 
