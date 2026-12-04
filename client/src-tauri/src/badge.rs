@@ -135,8 +135,8 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT,
-        COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+        COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Shell::ITaskbarList3;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -156,7 +156,7 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
     };
     let hwnd = HWND(raw.0);
     // 失焦复核：前台窗口不是本窗（含最小化态）才闪，避免已在前台时闪栏
-    let flash = flash && GetForegroundWindow() != hwnd;
+    let flash = flash && unsafe { GetForegroundWindow() } != hwnd;
 
     // COM apartment：主线程已被 tao 以 STA 初始化时同模式重入拿 S_FALSE。两模式都失败
     // （极罕见）则直接放弃——角标非关键路径
@@ -195,7 +195,7 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
             uCount: 0,
             dwTimeout: 0,
         };
-        unsafe { FlashWindowEx(&info) };
+        let _ = unsafe { FlashWindowEx(&info) };
     }
     if owns_init {
         unsafe { CoUninitialize() };
@@ -208,7 +208,7 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
 /// RGBA → 32bpp HICON（DIBSection 顶行优先 BGRA + 1bpp 全 0 掩码；掩码 0=不透明，
 /// 可见性由颜色位图自身 alpha 承载）
 #[cfg(target_os = "windows")]
-fn icon_from_rgba(rgba: &[u8]) -> Result<HICON, String> {
+fn icon_from_rgba(rgba: &[u8]) -> Result<windows::Win32::UI::WindowsAndMessaging::HICON, String> {
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER,
         DIB_RGB_COLORS,
@@ -237,7 +237,7 @@ fn icon_from_rgba(rgba: &[u8]) -> Result<HICON, String> {
         .map_err(|e| format!("CreateDIBSection: {e}"))?;
     if bits.is_null() {
         unsafe {
-            let _ = DeleteObject(hbm_color);
+            let _ = DeleteObject(hbm_color.into());
         }
         return Err("CreateDIBSection 返回空指针".into());
     }
@@ -254,8 +254,9 @@ fn icon_from_rgba(rgba: &[u8]) -> Result<HICON, String> {
     };
     let hicon = unsafe { CreateIconIndirect(&info) };
     unsafe {
-        let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
+        // HBITMAP → HGDIOBJ（DeleteObject 收宽类型句柄）
+        let _ = DeleteObject(hbm_color.into());
+        let _ = DeleteObject(hbm_mask.into());
     }
     hicon.map_err(|e| format!("CreateIconIndirect: {e}"))
 }
