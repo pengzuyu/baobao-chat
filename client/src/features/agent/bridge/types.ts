@@ -213,13 +213,35 @@ export interface TurnUsage {
   model?: string;
 }
 
+/** 会话累计模型用量（2026-12-03）：assistant.done 行累计（与直播 stream.done 同源同数）。
+ *  口径=带 usage_in 的行计 calls/in；带 cached 的行另计缓存三桶——cachedIn=缓存桶内行的
+ *  in 合计（「缓存」会话平均命中率的分母只含可比步，上游未回缓存不臆造 0%） */
+export interface UsageTotals {
+  in: number;
+  cached: number;
+  cachedIn: number;
+  calls: number;
+  cachedCalls: number;
+  model?: string;
+}
+
 /**
  * 会话历史查询结果（D36）：items=历史条目；usage=WAL 最后一条 assistant.done 的用量
- * （重启后输入框状态条恢复用；旧会话/无记录时缺省）
+ * （重启后输入框状态条恢复用）；totals=会话累计用量（2026-12-03，「缓存」会话平均
+ * 重启恢复的数据源）；旧会话/无记录时 usage/totals 缺省
  */
 export interface HistoryLoadResult {
   items: HistoryItem[];
   usage?: TurnUsage;
+  totals?: UsageTotals;
+}
+
+/** 消息回退回执载荷（2026-12-03 session.rollback.result 增）：回退后剩余 WAL 投影的
+ *  用量——调用方（submitEdit）用它覆盖本地最近一次用量与会话累计表，被删回合的量
+ *  不再残留失真 */
+export interface RollbackUsage {
+  usage?: TurnUsage;
+  totals?: UsageTotals;
 }
 
 /**
@@ -376,7 +398,7 @@ export interface AgentBridge {
    *  （0 起，按 WAL user.text 行计）用户消息及其后全部事件（对话历史回退，文件不动）；
    *  expectText=被回退消息原文校验（不符 RT 回 8003 防漂移误删）；
    *  回合进行中回 8002 */
-  rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<void>;
+  rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<RollbackUsage | undefined>;
   /** run 历史（D33 run.history：子 agent 侧栏过程回放——spawn→User/trace→Assistant·Tool；空=无过程行） */
   loadRunHistory(runId: string): Promise<HistoryItem[]>;
   /** 全局紧急停止（agent_emergency_stop：杀进程组 + 未决审批作废，INT-AG-12） */

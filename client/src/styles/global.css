@@ -1178,3 +1178,25 @@ body.bbc-col-resizing {
   max-width: none;
   max-height: none;
 }
+
+/* ─── 2026-12-03：D44 左栏项目层级——树形引导线 + 会话行缩进（AgentSessionList）───
+   会话行（.bbc-agent-session-row）缩进让线 24px（!important 压 rc-menu 的 inline
+   paddingLeft）；引导线挂在含该标记类的行上（:has——加载更多/提示行不画），x=17px
+   竖线位（原 42px/48px 对齐已退役的字母块中心——2026-12-03 二次收口「会话行前空白
+   太多」，线位收紧到左缘近旁、缩进比分区项只深一级 12→24）。改缩进须同步这里的
+   两个常量。
+   itemMarginBlock 2 造成的行间空隙用 ±2px 外延桥接成连续竖线；
+   日常/任务区平铺行不在 ul.ant-menu-sub 内，天然不受影响 */
+.bbc-agent-menu ul.ant-menu-sub > li.ant-menu-item {
+  position: relative;
+  padding-left: 24px !important;
+}
+.bbc-agent-menu ul.ant-menu-sub > li.ant-menu-item:has(.bbc-agent-session-row)::before {
+  content: '';
+  position: absolute;
+  left: 17px;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  background: var(--bbc-gray-3);
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：左栏消息徽标常驻未读 + 任务栏角标接线</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+        document.title = 'ERR:' + String(e.message || e.error).slice(0, 80);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <style>
+      html, body, #root { height: 100%; margin: 0; }
+      body { font-family: system-ui, sans-serif; background: #f5f5f5; }
+      #log { position: fixed; right: 12px; bottom: 12px; z-index: 9999; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: rgba(17, 17, 17, 0.92); color: #0f0; padding: 10px; border-radius: 6px; max-width: 46vw; max-height: 46vh; overflow: auto; margin: 0; pointer-events: none; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <pre id="log"></pre>
+    <script type="module" src="/src/harness-unread-badge.tsx"></script>
+  </body>
+</html>

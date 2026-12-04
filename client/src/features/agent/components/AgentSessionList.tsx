@@ -2,26 +2,21 @@
  * 工作台左栏：项目/日常对话/任务三分区（2026-11-11 在 D19 两分区上增任务区，ZCode 同款形态）：
  * - 项目区：登记表（workspace.list）∪ 会话中出现的目录兜底；项目行（仅名称，
  *   不带会话数——2026-11-20 用户口径；路径不占行内位、hover title 查看全路径）
- *   可折叠内嵌该项目会话；行内动作=新会话/移除登记
+ *   可折叠内嵌该项目会话
  * - 日常对话区：workspace='' 且 IM 来源（embeddedIds 命中，💬 徽标，标题=「与xxx的对话」/
  *   「xxx · 群聊」）的会话平铺；2026-11-17 收窄——工作台建的空目录会话改落任务区
  * - 任务区：任务会话（workspace='' 非 IM 来源——含任务区「+」新建与历史数据）平铺
  *   （2026-11-19：**run 记录整块移出左栏**——子 agent 过程归右栏内容坞，按主会话
  *   归属/隔离；左栏只留会话本身）
  * - 顶部双入口：[+ 新建任务会话（任务区头）] [打开项目目录（项目区头，plugin-dialog 目录选择）]
- * - 会话项（2026-11-24 单行化）：状态点 + 跑马灯标题（超宽悬停滚动——同日二修「不是
- *   超宽就滚，鼠标放上去才滚」）+ 状态 chip + 行末相对时间——悬停时时间位切换为
- *   重命名/删除 动作（行内编辑改名、删除弹危险确认）
+ * - 会话项：状态点 + 跑马灯标题（超宽悬停滚动）+ 状态 chip + 行末相对时间
  * - 六态由父层推导后传入（loading/empty/error/offline 走 StateView）
  * D26-O4：列表体→antd Menu（分组标签=分区头、SubMenu=项目分组、选中态=活跃会话），
- * 状态点→Badge、chip→Tag、失败条→Alert、底部链接内联化（agent-session-item/agent-proj-*
- * /agent-task-item/agent-sublink 等自研样式退役）。
- * 行高（2026-11-24 单行化改版）：此前双行 label（标题+时间上下两行）撑高整列表
- * （用户报修「列表高度太大」）——时间挪行末、悬停让位动作钮后单行化；同日二修
- * 「40px 还是太高」：Menu token 会话项/加载更多/提示行收 28 定高 + 行距
- * itemMarginBlock 2（antd 默认 4，40+4×2 实际行距 48）；项目行（SubMenu 标题）
- * 单独 32（global.css .bbc-agent-menu 差分——600 字重项目名+行内双钮略高留呼吸）；
- * 各 label 统一 inline-flex + verticalAlign:middle + lineHeight 1.4 自管行高。
+ * 状态点→Badge、chip→Tag、失败条→Alert、底部链接内联化。
+ * 行高（2026-11-24 单行化改版）：此前双行 label 撑高整列表——时间挪行末、悬停让位
+ * 动作钮后单行化；「40px 还是太高」：Menu token 会话项/加载更多/提示行收 28 定高 +
+ * 行距 itemMarginBlock 2；项目行（SubMenu 标题）单独 32（global.css .bbc-agent-menu
+ * 差分）；各 label 统一 inline-flex + verticalAlign:middle + lineHeight 1.4 自管行高。
  * 会话折叠（2026-11-19 用户口径，历史会话长期占位）：项目分组/任务区默认只列最近
  * INITIAL_SESSION_LIMIT(5) 条，其余收成「加载更多（还有 N 条）」，每次点击再放
  * LOAD_MORE_STEP(10) 条；项目分组收起→展开重置回 5 条，左栏整体收起会卸载本组件、
@@ -29,19 +24,37 @@
  * 项目分组展开/收起态持久化（2026-11-25 用户口径「重开工作台不应默认全展开」）：
  * localStorage bbc:agent-sessions:collapsed-groups（key=项目路径，未记录=默认展开），
  * 重开/重启恢复上次状态。
+ * D44（2026-12-03）项目层级与右键菜单重设计（设计稿 docs/detail/D44）：
+ * - 三层视觉分层（「项目与会话一眼分不清」报修）：分区头 11px tertiary 不变；项目行=
+ *   13px/600 项目名 + 行右常驻动作（2026-12-03 用户走查拍板：字母块不显示、「+」回
+ *   名称右侧——顺序 名称→+→⋯→折叠/展开箭头；原「+ 在行左」与 monogram 字母块退役）；
+ *   会话行=12px 次级色阶（选中 colorPrimary）+ 树形引导线（global.css 对
+ *   .bbc-agent-session-row 挂 ::before，段间空隙 ±2px 外延桥接 itemMarginBlock）
+ * - 动作菜单化：右键行 / 常驻 ⋯ 打开同一份菜单（RowContextMenu——骨架提炼自 IM
+ *   MsgContextMenu：portal+翻转+Esc/空白/滚动关闭）；会话菜单=打开/重命名/复制会话 ID/
+ *   在访达·资源管理器中显示工作目录（无目录 disabled）/会话详情/删除（danger）；
+ *   项目菜单=访达打开/在本项目新建会话/复制项目路径/项目详情/移除登记（danger，仅
+ *   登记行）。删除/移除登记只存在于菜单（危险确认仍在页面层）；原项目行常显
+ *   「打开目录/删除登记」钮与会话行悬停「重命名/删除」双钮退役；重命名经
+ *   renameRequest {id,nonce} 信号拉起行内编辑（Enter 提交/Esc 取消/失焦提交不变）
+ * - 详情弹窗（Modal+Descriptions，零协议新增）：会话=ID/标题/状态/场景/工作目录/
+ *   权限档位/模型/创建·最近活动·结束/摘要；项目=名称/路径/登记状态/Git 仓库/信任/
+ *   会话数（信息弹窗允许，项目行仍不出）/登记时间/最近打开
  */
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Alert, Badge, ConfigProvider, Flex, Input, Menu, Tag, Typography, theme } from 'antd';
+import { Alert, Badge, ConfigProvider, Descriptions, Flex, Input, Menu, message, Modal, Tag, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bot, ChevronDown, FolderOpen, ListTodo, MessageSquare, PanelLeftClose, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { AgentSessionMeta, AgentWorkspaceInfo } from '../bridge/types';
-import { SESSION_STATUS_LABELS } from '../bridge/types';
+import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS } from '../bridge/types';
 import { Button } from '../../../shared/ui/Button';
-import { formatListTime } from '../../../shared/utils/time';
+import { revealPath } from '../../../shared/attachments';
+import { formatFullTime, formatListTime } from '../../../shared/utils/time';
 import { displayPath } from '../utils/displayPath';
 import { embeddedSessionIds } from '../../im/agent/embedded';
 import { useAgentStore } from '../store/agent';
+import { RowContextMenu, type RowMenuAnchor } from './RowContextMenu';
 
 /** 项目分组折叠态持久化（2026-11-25 用户报修：重开工作台/重启应用全量重置为展开）。
  *  值=折叠表 {项目路径: 是否收起}（与组件 collapsed state 同构），未记录=默认展开——
@@ -114,6 +127,42 @@ function statusTagText(status: AgentSessionMeta['status']): string {
       return SESSION_STATUS_LABELS[status];
   }
 }
+
+/** 剪贴板复制（D44 菜单/详情弹窗共用）：成功 toast 可定制，失败如实报因 */
+function copyToClipboard(text: string, okTip: string): void {
+  navigator.clipboard
+    .writeText(text)
+    .then(() => message.success(okTip))
+    .catch((err: unknown) => message.error(`复制失败：${err instanceof Error ? err.message : String(err)}`));
+}
+
+/** 菜单/弹窗通用小复制钮 */
+function CopyButton({ text, okTip }: { text: string; okTip: string }) {
+  return (
+    <Button
+      variant="text"
+      size="small"
+      icon={<Copy size={12} aria-hidden />}
+      title="复制"
+      style={{ width: 18, height: 18, minWidth: 18, padding: 0, marginInlineStart: 4 }}
+      onClick={() => copyToClipboard(text, okTip)}
+    />
+  );
+}
+
+/** 菜单项 label（图标 + 文案；data-action 锚点随 label 走，走查/真机回归用） */
+function MenuLabel({ icon, label, action }: { icon: ReactNode; label: string; action: string }) {
+  return (
+    <span data-testid="row-context-menu-item" data-action={action} style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+      {icon}
+      {label}
+    </span>
+  );
+}
+
+/** 行内动作钮统一几何（常驻：+ 18×18 / ⋯ 18×18——18px 令字母块中心收敛在 42px，
+ *  与引导线/缩进的 global.css 常量配套；改按钮尺寸须同步 CSS 两处常量） */
+const ROW_BTN_STYLE: React.CSSProperties = { width: 18, height: 18, minWidth: 18, padding: 0 };
 
 /** 超宽标题悬停滚动（2026-11-24 用户口径二修「不是超宽就滚，鼠标放上去才滚」）：
  *  悬停且溢出才滚动——WAAPI transform（GPU 合成零重排），移出即 cancel 回起点；
@@ -193,35 +242,60 @@ function MarqueeTitle({ text }: { text: string }) {
   );
 }
 
-/** 会话行 label（2026-11-24 单行化）：状态点 + 💬来源标 + 跑马灯标题 + 状态 chip +
- *  行末时间（悬停切换为 重命名/删除 动作位——WeChat 同款位复用，不额外占宽）。
- *  重命名=行内编辑（Enter 提交/Esc 取消/失焦提交，限长 60 对齐 RT rename 截断）；
- *  删除只触发回调，危险确认弹窗在页面层。origin=无 workspace 时的来源文案。
+/** 重命名请求信号（D44：菜单「重命名」拉起行内编辑）：{id, nonce}——nonce 递增
+ *  保证同一会话连改两次也能再触发 effect；目标行监听本信号开编辑态 */
+interface RenameRequest {
+  id: string;
+  nonce: number;
+}
+
+/** 会话行 label（D44 改版）：状态点 + 💬来源标 + 跑马灯标题 + 状态 chip + 行末时间 +
+ *  常驻 ⋯（右键/⋯ 同一份菜单）。12px 次级色阶（选中 colorPrimary）——项目/会话三层
+ *  分层的会话档；挂 .bbc-agent-session-row 类=global.css 树形引导线的挂点。
+ *  重命名=行内编辑（Enter 提交/Esc 取消/失焦提交，限长 60 对齐 RT rename 截断），
+ *  经 renameRequest 信号拉起；删除/复制/详情等全在右键菜单。
+ *  origin=无 workspace 时的来源文案。
  *  2026-11-27 用户拍板：空闲不显状态（点/chip/悬停提示都不出「空闲」字样，行归纯标题+时间），
  *  其余状态（运行/等待/暂停/错误/已结束）照常显示。
  *  2026-12-02 用户口径：运行/子任务并行只留呼吸点（主色，随主题色变）、不出「运行中」文字；
  *  回合在没在看的会话里收口（unread）→ idle 态换成主题内第二强调色点（--bbc-secondary，
- *  同样随主题色变），悬停提示带「有新回复」；需要审批/等你回答才出文字 chip */
+ *  同样随主题色变），悬停提示带「有新回复」；需要审批/等你回答才出文字 chip；
+ *  原悬停「重命名/删除」双钮退役（2026-12-03 D44：进菜单，行归纯展示+常驻 ⋯） */
 function SessionRowLabel({
   s,
   embedded,
   unread,
   origin,
+  active,
+  renameRequest,
   onRename,
-  onDelete,
+  onOpenMenu,
 }: {
   s: AgentSessionMeta;
   embedded: boolean;
   /** 回合已收口但用户未打开过（store unreadBySession；打开即清） */
   unread: boolean;
   origin: string;
+  /** 是否当前打开的会话（inline 色阶需自判选中态——label 根 span 的 inline color
+   *  会盖过 antd 选中色） */
+  active: boolean;
+  renameRequest: RenameRequest | null;
   onRename: (id: string, title: string) => void;
-  onDelete: (id: string) => void;
+  onOpenMenu: (anchor: RowMenuAnchor) => void;
 }) {
   const { token } = theme.useToken();
-  const [hover, setHover] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+
+  // 菜单「重命名」→ 拉起本行编辑态（deps 只挂信号对象——s.title 入 deps 会在
+  // 改名落库后误再拉开一次）
+  useEffect(() => {
+    if (renameRequest && renameRequest.id === s.id) {
+      setDraft(s.title);
+      setEditing(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renameRequest]);
 
   const commit = () => {
     const t = draft.trim();
@@ -268,10 +342,24 @@ function SessionRowLabel({
   }
   return (
     <span
-      style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', gap: 8, minWidth: 0, width: '100%', lineHeight: 1.4 }}
+      className="bbc-agent-session-row"
+      style={{
+        display: 'inline-flex',
+        verticalAlign: 'middle',
+        alignItems: 'center',
+        gap: 8,
+        minWidth: 0,
+        width: '100%',
+        lineHeight: 1.4,
+        fontSize: 12,
+        color: active ? token.colorPrimary : token.colorTextSecondary,
+      }}
       title={`${s.title}${statusText ? ` · ${statusText}` : ''}${showUnread ? ' · 有新回复' : ''} · ${s.workspace ? displayPath(s.workspace) : origin}`}
-      onMouseEnter={() => setHover(true)}
-      onMouseLeave={() => setHover(false)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onOpenMenu({ x: e.clientX, y: e.clientY });
+      }}
     >
       {/* 未读点走 --bbc-secondary（随 accent 注入，Badge 非预设色→内联 background）；
           其余态走 antd 预设 status（processing=colorInfo=主色呼吸，同样随 accent） */}
@@ -289,25 +377,22 @@ function SessionRowLabel({
           {statusText}
         </Tag>
       ) : null}
-      {hover ? (
-        <span style={{ display: 'inline-flex', gap: 2, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-          <Button
-            variant="text"
-            size="small"
-            icon={<Pencil size={12} aria-hidden />}
-            title="重命名"
-            onClick={() => {
-              setDraft(s.title);
-              setEditing(true);
-            }}
-          />
-          <Button variant="text" size="small" danger icon={<Trash2 size={12} aria-hidden />} title="删除会话（不可恢复）" onClick={() => onDelete(s.id)} />
-        </span>
-      ) : (
-        <Typography.Text type="secondary" style={{ fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}>
-          {formatListTime(s.updatedAt)}
-        </Typography.Text>
-      )}
+      <Typography.Text type="secondary" style={{ fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}>
+        {formatListTime(s.updatedAt)}
+      </Typography.Text>
+      {/* 常驻 ⋯（D44 用户拍板不走 hover 显隐）：与右键同一份菜单 */}
+      <Button
+        variant="text"
+        size="small"
+        icon={<MoreHorizontal size={12} aria-hidden />}
+        title="会话操作（右键同款菜单）"
+        style={{ ...ROW_BTN_STYLE, flexShrink: 0, color: token.colorTextTertiary }}
+        onClick={(e) => {
+          e.stopPropagation();
+          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          onOpenMenu({ x: r.left, y: r.bottom + 2 });
+        }}
+      />
     </span>
   );
 }
@@ -326,6 +411,90 @@ const INITIAL_SESSION_LIMIT = 5;
 const LOAD_MORE_STEP = 10;
 /** 任务区折叠计数的 storage key（项目分组用 proj:<path>） */
 const TASKS_GROUP_KEY = 'tasks';
+
+/** 右键/⋯ 菜单目标（D44）：行级二选一，锚点=光标或按钮视口坐标 */
+type CtxTarget =
+  | { kind: 'session'; s: AgentSessionMeta; scene: string; anchor: RowMenuAnchor }
+  | { kind: 'project'; g: ProjectGroup; anchor: RowMenuAnchor };
+
+/** 详情弹窗目标：会话详情带场景文案（开菜单时由分区推导），项目详情随组 */
+type InfoTarget = { kind: 'session'; s: AgentSessionMeta; scene: string } | { kind: 'project'; g: ProjectGroup } | null;
+
+/** 会话详情弹窗（D44 §6.1）：字段全部来自 AgentSessionMeta，零协议新增 */
+function SessionInfoModal({ target, onClose }: { target: InfoTarget; onClose: () => void }) {
+  const s = target?.kind === 'session' ? target.s : null;
+  const scene = target?.kind === 'session' ? target.scene : '';
+  return (
+    <Modal open={!!s} title="会话详情" onCancel={onClose} footer={null} width={520} destroyOnClose>
+      {s ? (
+        <Descriptions column={1} size="small" style={{ marginBlockStart: 8 }} items={[
+          {
+            key: 'id',
+            label: '会话 ID',
+            children: (
+              <span style={{ wordBreak: 'break-all' }}>
+                {s.id}
+                <CopyButton text={s.id} okTip="已复制会话 ID" />
+              </span>
+            ),
+          },
+          { key: 'title', label: '标题', children: s.title },
+          { key: 'status', label: '状态', children: SESSION_STATUS_LABELS[s.status] },
+          { key: 'scene', label: '场景', children: scene },
+          {
+            key: 'ws',
+            label: '工作目录',
+            children: s.workspace ? (
+              <span title={s.workspace}>
+                {displayPath(s.workspace)}
+                <CopyButton text={s.workspace} okTip="已复制工作目录路径" />
+              </span>
+            ) : (
+              '无'
+            ),
+          },
+          { key: 'mode', label: '权限档位', children: AGENT_MODE_OPTIONS.find((o) => o.value === s.mode)?.label ?? s.mode },
+          { key: 'model', label: '模型', children: s.modelOverride || '默认档' },
+          { key: 'created', label: '创建时间', children: formatFullTime(s.createdAt) },
+          { key: 'updated', label: '最近活动', children: formatFullTime(s.updatedAt) },
+          { key: 'ended', label: '结束时间', children: s.endedAt ? formatFullTime(s.endedAt) : '—' },
+          ...(s.summary ? [{ key: 'summary', label: '摘要', children: s.summary }] : []),
+        ]} />
+      ) : null}
+    </Modal>
+  );
+}
+
+/** 项目详情弹窗（D44 §6.2）：登记表行带 isRepo/trusted/时间；兜底行如实标「未知」 */
+function ProjectInfoModal({ target, workspaces, onClose }: { target: InfoTarget; workspaces: AgentWorkspaceInfo[]; onClose: () => void }) {
+  const g = target?.kind === 'project' ? target.g : null;
+  const ws = g ? workspaces.find((w) => w.path === g.path) : undefined;
+  return (
+    <Modal open={!!g} title="项目详情" onCancel={onClose} footer={null} width={520} destroyOnClose>
+      {g ? (
+        <Descriptions column={1} size="small" style={{ marginBlockStart: 8 }} items={[
+          { key: 'name', label: '名称', children: g.name },
+          {
+            key: 'path',
+            label: '路径',
+            children: (
+              <span title={g.path} style={{ wordBreak: 'break-all' }}>
+                {displayPath(g.path)}
+                <CopyButton text={g.path} okTip="已复制项目路径" />
+              </span>
+            ),
+          },
+          { key: 'reg', label: '登记状态', children: g.id ? '已登记' : '未登记（来自会话目录兜底）' },
+          { key: 'repo', label: 'Git 仓库', children: ws ? (ws.isRepo ? '是' : '否') : '未知' },
+          { key: 'trust', label: '已信任', children: ws ? (ws.trusted ? '是' : '否') : '未知' },
+          { key: 'count', label: '会话数', children: `${g.sessions.length} 条` },
+          { key: 'created', label: '登记时间', children: ws ? formatFullTime(ws.createdAt) : '未知' },
+          { key: 'opened', label: '最近打开', children: ws ? formatFullTime(ws.lastOpenedAt) : '未知' },
+        ]} />
+      ) : null}
+    </Modal>
+  );
+}
 
 interface AgentSessionListProps {
   sessions: AgentSessionMeta[];
@@ -385,6 +554,12 @@ export const AgentSessionList = memo(function AgentSessionList({
     };
   }, []);
 
+  // D44：右键/⋯ 菜单与详情弹窗的局部态（低频用户动作，置列表层——触发时整列表
+  // 重渲一次可接受，memo 前提=props 引用稳定不受影响）
+  const [ctx, setCtx] = useState<CtxTarget | null>(null);
+  const [info, setInfo] = useState<InfoTarget>(null);
+  const [renameRequest, setRenameRequest] = useState<RenameRequest | null>(null);
+
   // 项目分组：登记表 ∪ 会话出现的路径（登记表顺序优先=最近打开在前）
   const { projectGroups, dailySessions } = useMemo(() => {
     const daily: AgentSessionMeta[] = [];
@@ -437,6 +612,9 @@ export const AgentSessionList = memo(function AgentSessionList({
   const activeIn = (g: ProjectGroup) => g.sessions.some((s) => s.id === activeId);
   const isOpen = (g: ProjectGroup) => (collapsed[g.path] === undefined ? true : !collapsed[g.path]);
 
+  /** 详情弹窗的场景文案（D44 §6.1）：有工作目录=项目；否则按 IM 来源二分 */
+  const sceneOf = (s: AgentSessionMeta) => (s.workspace ? '项目会话' : isEmbeddedSession(s, embeddedIds) ? 'IM 日常对话' : '任务会话');
+
   /** 分区头（Menu group 标签）：图标 + 标题 + 尾部动作（inline-flex 自管行高——
    *  24px 动作钮须脱离 group 标题 22px 行高，见文件头「行高」注） */
   const sectionHead = (icon: ReactNode, title: string, extra?: ReactNode, after?: ReactNode) => (
@@ -467,12 +645,15 @@ export const AgentSessionList = memo(function AgentSessionList({
       <Button variant="text" size="small" icon={<Plus size={12} aria-hidden />} title={title} onClick={onClick} />
     ) : null;
 
-  /** 分区空态提示行（disabled 项承载次要文字） */
+  /** 分区空态提示行（2026-12-03 用户口径：不用 disabled 承载——悬停不出禁用光标；
+   *  窄栏单行省略改折行，提示读全。点击无动作（onMenuClick default 忽略） */
   const hintItem = (key: string, text: string): NonNullable<MenuProps['items']>[number] => ({
     key,
-    disabled: true,
     label: (
-      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      <Typography.Text
+        type="secondary"
+        style={{ fontSize: 12, display: 'block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.5 }}
+      >
         {text}
       </Typography.Text>
     ),
@@ -506,14 +687,102 @@ export const AgentSessionList = memo(function AgentSessionList({
           embedded={isEmbeddedSession(s, embeddedIds)}
           unread={unreadBySession[s.id] !== undefined}
           origin={origin ?? '日常对话（无工作目录）'}
+          active={s.id === activeId}
+          renameRequest={renameRequest}
           onRename={onRenameSession}
-          onDelete={onDeleteSession}
+          onOpenMenu={(anchor) => setCtx({ kind: 'session', s, scene: sceneOf(s), anchor })}
         />
       ),
     }));
     const remaining = list.length - shown.length;
     if (remaining > 0) children.push(moreItem(groupKey, remaining));
     return children;
+  };
+
+  /** 右键菜单 label（图标 + 文案 + data-action 锚点） */
+  const menuLabel = (icon: ReactNode, label: string, action: string) => <MenuLabel icon={icon} label={label} action={action} />;
+
+  /** 会话右键/⋯ 菜单（项目组/日常/任务三处通用；D44 §5.1） */
+  const sessionMenuItems = (s: AgentSessionMeta): MenuProps['items'] => [
+    { key: 'sm:open', label: menuLabel(<ExternalLink size={13} aria-hidden />, '打开会话', 'open') },
+    { key: 'sm:rename', label: menuLabel(<Pencil size={13} aria-hidden />, '重命名', 'rename') },
+    { key: 'sm:copyid', label: menuLabel(<Copy size={13} aria-hidden />, '复制会话 ID', 'copy-id') },
+    {
+      key: 'sm:reveal',
+      disabled: !s.workspace,
+      label: menuLabel(<FolderOpen size={13} aria-hidden />, s.workspace ? '在访达/资源管理器中显示工作目录' : '无工作目录', 'reveal'),
+    },
+    { key: 'sm:info', label: menuLabel(<Info size={13} aria-hidden />, '会话详情', 'info') },
+    { type: 'divider' as const },
+    { key: 'sm:delete', danger: true, label: menuLabel(<Trash2 size={13} aria-hidden />, '删除会话', 'delete') },
+  ];
+
+  /** 项目右键/⋯ 菜单（D44 §5.2）：移除登记仅登记行渲染（兜底行无 id 无从移除） */
+  const projectMenuItems = (g: ProjectGroup): MenuProps['items'] => [
+    { key: 'pm:reveal', label: menuLabel(<Folder size={13} aria-hidden />, '在访达/资源管理器中打开', 'reveal') },
+    { key: 'pm:new', label: menuLabel(<Plus size={13} aria-hidden />, '在本项目新建会话', 'new-session') },
+    { key: 'pm:copypath', label: menuLabel(<Copy size={13} aria-hidden />, '复制项目路径', 'copy-path') },
+    { key: 'pm:info', label: menuLabel(<Info size={13} aria-hidden />, '项目详情', 'info') },
+    { type: 'divider' as const },
+    ...(g.id ? [{ key: 'pm:forget', danger: true as const, label: menuLabel(<Trash2 size={13} aria-hidden />, '移除项目登记', 'forget') }] : []),
+  ];
+
+  /** 菜单动作分派（D44 §4 INT-44-4..14）：先关菜单再执行（RowContextMenu 关闭语义
+   *  独立，此处主动收起）；删除/移除登记只调页面层回调（危险确认在页面层） */
+  const onCtxMenuClick: MenuProps['onClick'] = ({ key }) => {
+    const t = ctx;
+    setCtx(null);
+    if (!t) return;
+    if (t.kind === 'session') {
+      const s = t.s;
+      switch (key) {
+        case 'sm:open':
+          onSelect(s.id);
+          break;
+        case 'sm:rename':
+          setRenameRequest((prev) => ({ id: s.id, nonce: (prev?.nonce ?? 0) + 1 }));
+          break;
+        case 'sm:copyid':
+          copyToClipboard(s.id, '已复制会话 ID');
+          break;
+        case 'sm:reveal':
+          void revealPath(s.workspace).catch((err: unknown) =>
+            message.error(`打开工作目录失败（目录可能已被移动或删除）：${err instanceof Error ? err.message : String(err)}`),
+          );
+          break;
+        case 'sm:info':
+          setInfo({ kind: 'session', s, scene: t.scene });
+          break;
+        case 'sm:delete':
+          onDeleteSession(s.id);
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+    const g = t.g;
+    switch (key) {
+      case 'pm:reveal':
+        void revealPath(g.path).catch((err: unknown) =>
+          message.error(`打开项目目录失败（目录可能已被移动或删除）：${err instanceof Error ? err.message : String(err)}`),
+        );
+        break;
+      case 'pm:new':
+        onNewProjectSession(g.path);
+        break;
+      case 'pm:copypath':
+        copyToClipboard(g.path, '已复制项目路径');
+        break;
+      case 'pm:info':
+        setInfo({ kind: 'project', g });
+        break;
+      case 'pm:forget':
+        if (g.id) onForgetProject(g.id);
+        break;
+      default:
+        break;
+    }
   };
 
   const items: MenuProps['items'] = [
@@ -524,64 +793,72 @@ export const AgentSessionList = memo(function AgentSessionList({
       children:
         projectGroups.length === 0
           ? [hintItem('hint:no-proj', '还没有项目——点「打开项目」选一个代码目录')]
-          : projectGroups.map((g) => ({
-              key: projKey(g.path),
-              title: g.path,
-              label: (
-                // 路径不占行内位（hover title 查看全路径）；paddingInlineEnd 让出
-                // antd 折叠箭头占位（绝对定位 insetInlineEnd 16px + 宽 10px），防与行尾动作钮重叠
-                <span
-                  style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', gap: 6, minWidth: 0, width: '100%', paddingInlineEnd: 30, lineHeight: 1.4 }}
-                  title={displayPath(g.path)}
-                >
+          : projectGroups.map((g) => {
+              return {
+                key: projKey(g.path),
+                title: g.path,
+                label: (
+                  // 路径不占行内位（hover title 查看全路径）；paddingInlineEnd 让出
+                  // antd 折叠箭头占位（绝对定位 insetInlineEnd 16px + 宽 10px），16=⋯右缘
+                  // 距箭头盒左缘 ~6px 视觉缝，+ ⋯ 箭头三图标收成一簇（2026-12-03 用户走查「分太开」）。
+                  // 行右动作顺序（2026-12-03 用户拍板，回退 D44「+ 在行左」与字母块）：
+                  // 名称 → + → ⋯ → 折叠/展开箭头（antd 箭头恒最右）
                   <span
-                    style={{
-                      fontWeight: 600,
-                      flex: '0 1 auto',
-                      minWidth: 0,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      color: activeIn(g) ? token.colorPrimary : undefined,
+                    className="bbc-agent-project-row"
+                    style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', gap: 2, minWidth: 0, width: '100%', paddingInlineEnd: 16, lineHeight: 1.4 }}
+                    title={displayPath(g.path)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setCtx({ kind: 'project', g, anchor: { x: e.clientX, y: e.clientY } });
                     }}
                   >
-                    {g.name}
-                  </span>
-                  <span style={{ flex: 1 }} />
-                  {/* 行内动作：新会话/移除登记（原 hover 显隐，改常显小图标钮）；
-                      会话数不显示在项目行（2026-11-20 用户口径） */}
-                  <span style={{ display: 'inline-flex', gap: 2, flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 13,
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        color: activeIn(g) ? token.colorPrimary : token.colorText,
+                      }}
+                    >
+                      {g.name}
+                    </span>
                     <Button
                       variant="text"
                       size="small"
                       icon={<Plus size={12} aria-hidden />}
                       title="在本项目新建会话"
+                      style={{ ...ROW_BTN_STYLE, flexShrink: 0 }}
                       onClick={(e) => {
                         e.stopPropagation();
                         onNewProjectSession(g.path);
                       }}
                     />
-                    {g.id ? (
-                      <Button
-                        variant="text"
-                        size="small"
-                        danger
-                        icon={<Trash2 size={12} aria-hidden />}
-                        title="移除项目登记（不影响会话与记忆）"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onForgetProject(g.id as string);
-                        }}
-                      />
-                    ) : null}
+                    {/* 行右常驻 ⋯：与右键同一份菜单（发现性通道） */}
+                    <Button
+                      variant="text"
+                      size="small"
+                      icon={<MoreHorizontal size={12} aria-hidden />}
+                      title="项目操作（右键同款菜单）"
+                      style={{ ...ROW_BTN_STYLE, flexShrink: 0, color: token.colorTextTertiary }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                        setCtx({ kind: 'project', g, anchor: { x: r.left, y: r.bottom + 2 } });
+                      }}
+                    />
                   </span>
-                </span>
-              ),
-              children:
-                g.sessions.length === 0
-                  ? [hintItem(`hint:${g.path}`, '暂无会话——点项目行上的 + 新建')]
-                  : foldedSessionItems(projKey(g.path), g.sessions),
-            })),
+                ),
+                children:
+                  g.sessions.length === 0
+                    ? [hintItem(`hint:${g.path}`, '暂无会话——点项目行上的 + 新建')]
+                    : foldedSessionItems(projKey(g.path), g.sessions),
+              };
+            }),
     },
     {
       key: 'grp:daily',
@@ -599,8 +876,10 @@ export const AgentSessionList = memo(function AgentSessionList({
                   embedded={isEmbeddedSession(s, embeddedIds)}
                   unread={unreadBySession[s.id] !== undefined}
                   origin="IM 来源 · 无工作目录"
+                  active={s.id === activeId}
+                  renameRequest={renameRequest}
                   onRename={onRenameSession}
-                  onDelete={onDeleteSession}
+                  onOpenMenu={(anchor) => setCtx({ kind: 'session', s, scene: sceneOf(s), anchor })}
                 />
               ),
             })),
@@ -611,10 +890,9 @@ export const AgentSessionList = memo(function AgentSessionList({
       label: sectionHead(<ListTodo size={12} aria-hidden />, '任务', headAct('新建任务会话', onNewTask)),
       // 任务会话（+ 新建即落此区）；子 agent run 记录不在左栏（右栏内容坞按会话归属展示）
       // 2026-11-19：超过 5 条折叠，点「加载更多」逐次展开
-      children:
-        taskSessions.length === 0
-          ? [hintItem('hint:no-task', '点右上 + 新建任务会话；子任务过程点子任务卡「查看过程」在右栏查看')]
-          : foldedSessionItems(TASKS_GROUP_KEY, taskSessions, '任务会话 · 无工作目录'),
+      // 空态无提示行（2026-12-03 用户拍板去掉「点右上 + 新建…子任务过程…」提示——
+      // 组头「任务」与 + 新建入口自解释，空谈子任务查看方式反而是噪音）
+      children: taskSessions.length === 0 ? [] : foldedSessionItems(TASKS_GROUP_KEY, taskSessions, '任务会话 · 无工作目录'),
     },
   ];
 
@@ -655,7 +933,6 @@ export const AgentSessionList = memo(function AgentSessionList({
     // 分组标签/提示行不响应
   };
 
-
   return (
     <>
       <Flex align="center" justify="space-between" style={{ padding: '8px 12px', borderBottom: `1px solid ${token.colorBorderSecondary}` }}>
@@ -688,6 +965,7 @@ export const AgentSessionList = memo(function AgentSessionList({
             // 子项缩进（2026-11-20 用户口径「项目里的会话离左边太远」）：rc-menu inline 模式
             // 每层缩进 = level × inlineIndent，默认 24——项目分组下的会话是二级（level 1）
             // 即 24px，观感离左缘过远；一级项恒为 0 不受影响，收 12 对齐 zcode 树形缩进
+            // （D44 后项目子菜单行另有引导线对齐缩进，见 global.css：48px !important 覆盖）
             inlineIndent={12}
             items={items}
             selectedKeys={activeId ? [sessionKey(activeId)] : []}
@@ -697,6 +975,15 @@ export const AgentSessionList = memo(function AgentSessionList({
           />
         </ConfigProvider>
       </div>
+      {/* D44：右键/⋯ 菜单（portal）+ 会话/项目详情弹窗（组件内自治，非页面层） */}
+      <RowContextMenu
+        anchor={ctx?.anchor ?? null}
+        items={ctx ? (ctx.kind === 'session' ? sessionMenuItems(ctx.s) : projectMenuItems(ctx.g)) : []}
+        onMenuClick={onCtxMenuClick}
+        onClose={() => setCtx(null)}
+      />
+      <SessionInfoModal target={info} onClose={() => setInfo(null)} />
+      <ProjectInfoModal target={info} workspaces={workspaces} onClose={() => setInfo(null)} />
       {/* 底部横条整条退役（2026-11-25 用户口径：宿主桥徽标与「Agent 设置」按钮均不展示——设置入口在域二级导航 /agent/settings */}
     </>
   );

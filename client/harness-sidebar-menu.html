@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：左栏项目层级与右键菜单（D44）</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+        document.title = 'ERR:' + String(e.message || e.error).slice(0, 80);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <style>
+      html, body, #root { height: 100%; }
+      body { font-family: system-ui, sans-serif; margin: 0; }
+      .scene-bar { display: flex; gap: 8px; align-items: center; padding: 6px 12px; font-size: 12px; border-bottom: 1px solid #ddd; background: #fafafa; flex-wrap: wrap; }
+      .scene-bar button { font-size: 12px; padding: 2px 8px; cursor: pointer; }
+      .scene-bar button[data-on='1'] { background: #1677ff; color: #fff; border-color: #1677ff; }
+      #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #111; color: #0f0; padding: 8px 12px; max-height: 220px; overflow: auto; margin: 0; }
+      #stage { flex: 1; min-height: 0; display: flex; }
+      #stage .side { width: 300px; border-right: 1px solid #ddd; display: flex; flex-direction: column; background: var(--bbc-bg-chrome, #fff); }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/harness-sidebar-menu.tsx"></script>
+  </body>
+</html>

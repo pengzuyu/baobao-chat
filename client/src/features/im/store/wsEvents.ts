@@ -9,6 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { wsClient } from '../../../shared/api/ws';
 import { qk } from '../../../shared/api/keys';
 import { fetchPresences, mapMsgNew } from '../api/im';
+import { useConversations } from '../api/hooks';
 import type {
   ConvStatePushPayload,
   ConvUpdatedPushPayload,
@@ -29,6 +30,16 @@ export function useImWsEvents(): void {
   useEffect(() => {
     if (presenceQuery.data) useImStore.getState().applyPresences(presenceQuery.data);
   }, [presenceQuery.data]);
+
+  // 会话列表常驻灌水（2026-12-03 徽标报修）：此前 convs 只在 ChatPage 挂载时拉取，
+  // 用户停在别的页面（Agent 工作台等）时 store.convs 为空——msg.new → appendIncoming
+  // 的 s.convs.map 找不到会话，unreadBadge 永远加不上去，左栏「消息」徽标恒 0。
+  // 上移到主布局后任意页面收到推送都能正确累计；与 ChatPage 同 queryKey 共享缓存
+  // （无重复请求），ChatPage 的灌水保留（幂等）
+  const convsQuery = useConversations('all');
+  useEffect(() => {
+    if (convsQuery.data) useImStore.getState().setConvs(convsQuery.data.items);
+  }, [convsQuery.data]);
 
   useEffect(() => {
     const invalidateConvs = () => void queryClient.invalidateQueries({ queryKey: ['im', 'convs'] });

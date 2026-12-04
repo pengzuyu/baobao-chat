@@ -19,6 +19,7 @@ import type {
   GrantScope,
   HistoryItem,
   HistoryLoadResult,
+  RollbackUsage,
   RunInfo,
   PermissionMode,
   PermissionPreview,
@@ -367,10 +368,12 @@ export class MockAgentBridge implements AgentBridge {
     return { items: [] };
   }
 
-  async rollbackMessage(_sessionId: string, _userIndex: number, _expectText: string): Promise<void> {
+  async rollbackMessage(_sessionId: string, _userIndex: number, _expectText: string): Promise<RollbackUsage | undefined> {
     // mock 无 WAL：回退的本地流截断由 store submitEdit 完成（真实链路 RT 物理删
-    // WAL + 重建内存历史，回执即刷新信号）——此处仅模拟一次同步回执延迟
+    // WAL + 重建内存历史，回执即刷新信号）——此处仅模拟一次同步回执延迟；
+    // 返回 undefined=无用量回执（store 保留现值，真实链路回执带剩余用量覆盖）
     await delay(80);
+    return undefined;
   }
 
   async loadRunHistory(_runId: string): Promise<HistoryItem[]> {

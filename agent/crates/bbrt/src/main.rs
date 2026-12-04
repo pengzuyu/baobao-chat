@@ -747,7 +747,11 @@ fn dispatch(
             user_index,
             expect_text,
         } => match mgr.rollback_to_user(&session_id, user_index, &expect_text) {
-            Ok(()) => Some(RuntimeToHost::SessionRollbackResult { session_id }),
+            Ok(outcome) => Some(RuntimeToHost::SessionRollbackResult {
+                last_usage: outcome.last_usage,
+                session_usage: Some(outcome.session_usage),
+                session_id,
+            }),
             Err(bbrt_session::manager::ManagerError::Busy(sid)) => Some(RuntimeToHost::Error {
                 code: 8002,
                 message: format!("会话回合进行中，请先停止后再回退: {sid}"),
@@ -787,6 +791,7 @@ fn dispatch(
             Some(RuntimeToHost::SessionHistoryResult {
                 items: bbrt_session::recovery::wal_history(&events),
                 last_usage: bbrt_session::recovery::wal_last_usage(&events),
+                session_usage: Some(bbrt_session::recovery::wal_usage_totals(&events)),
                 session_id,
             })
         }

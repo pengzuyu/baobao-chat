@@ -88,8 +88,8 @@ export const PermissionSettled = memo(function PermissionSettled({ item }: { ite
   );
 });
 
-/** 风险等级 → antd Tag 色（原 agent-risk--low/mid/high：绿/橙/红） */
-function riskTagColor(risk: string): 'success' | 'warning' | 'error' {
+/** 风险等级 → antd Tag 色（原 agent-risk--low/mid/high：绿/橙/红；GateDock 标题栏共用） */
+export function riskTagColor(risk: string): 'success' | 'warning' | 'error' {
   if (risk === 'low') return 'success';
   if (risk === 'mid') return 'warning';
   return 'error';

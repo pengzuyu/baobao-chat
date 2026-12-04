@@ -213,8 +213,14 @@ export const useAuthStore = create<AuthState>((set) => ({
     //    账号记忆保留——下次登录页仍可选、可重新勾回）；遮罩时限内等壳清完再走 ③
     if (isTauriHost()) {
       void authAccountsClearAuto().catch(() => undefined);
+      // 应用图标角标一并清零（2026-12-03）：壳侧角标状态不随 WebView reload 清零，
+      // 登出后停登录页时任务栏/dock 不应残留上一账号的未读数
       await settleWithin(
-        Promise.allSettled([invoke('auth_clear_token'), invoke('auth_clear_login')]),
+        Promise.allSettled([
+          invoke('auth_clear_token'),
+          invoke('auth_clear_login'),
+          invoke('win_set_badge', { count: 0 }),
+        ]),
         remain,
       );
     }

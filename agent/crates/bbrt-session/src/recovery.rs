@@ -6,7 +6,7 @@
 //! D11 开放问题 6 已登记单写收敛方向）。
 
 use bbrt_context::{Round, ToolCallRecord};
-use bbrt_protocol::{HistoryItem, Usage};
+use bbrt_protocol::{HistoryItem, Usage, UsageTotals};
 use bbrt_store::{EventRow, Store};
 
 use crate::events::SessionEvent;
@@ -483,6 +483,45 @@ pub fn wal_last_usage(events: &[EventRow]) -> Option<Usage> {
         });
     }
     None
+}
+
+/// WAL → 会话累计模型用量（2026-12-03：session.history.sessionUsage，输入框状态条
+/// 「缓存」改会话平均口径的数据源）。与 wal_last_usage 同数据源：assistant.done 行
+/// 带 usage_in 计 calls/in；带 cached_tokens 另计缓存三桶（cachedIn=缓存桶内行的 in
+/// 合计，平均分母只含可比步）；model=最后一个非空。旧行缺 usage 整行跳过
+pub fn wal_usage_totals(events: &[EventRow]) -> UsageTotals {
+    let mut totals = UsageTotals {
+        in_tokens: 0,
+        cached_tokens: 0,
+        cached_in_tokens: 0,
+        calls: 0,
+        cached_calls: 0,
+        model: None,
+    };
+    for ev in events {
+        if ev.type_ != "assistant.done" {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&ev.payload) else {
+            continue; // 坏行跳过（不影响历史加载）
+        };
+        let Some(in_tokens) = payload.get("usage_in").and_then(|x| x.as_u64()) else {
+            continue; // 旧行缺 usage → 整行不进累计
+        };
+        totals.calls += 1;
+        totals.in_tokens += in_tokens;
+        if let Some(cached) = payload.get("cached_tokens").and_then(|x| x.as_u64()) {
+            totals.cached_calls += 1;
+            totals.cached_tokens += cached;
+            totals.cached_in_tokens += in_tokens;
+        }
+        if let Some(m) = payload.get("model").and_then(|x| x.as_str()) {
+            if !m.is_empty() {
+                totals.model = Some(m.to_string());
+            }
+        }
+    }
+    totals
 }
 
 /// WAL → run 历史条目（D33 §3.3 run.history 回执投影，侧栏子 agent 过程回放）。
@@ -1262,6 +1301,53 @@ mod history_tests {
         assert_eq!(old.in_tokens, 10);
         assert_eq!(old.cached_tokens, None);
         assert_eq!(old.model, None);
+    }
+
+    /// 2026-12-03 会话累计用量（「缓存」会话平均口径）：带 usage_in 的行计
+    /// calls/in；带 cached_tokens 的行另计缓存三桶（cachedIn=这些行的 in 合计）；
+    /// 旧行缺 usage 整行跳过；model 取最后一个非空
+    #[test]
+    fn wal_usage_totals_accumulates_assistant_done() {
+        let events = vec![
+            ev(
+                1,
+                "assistant.done",
+                r#"{"finish":"tool_calls","usage_in":100,"usage_out":2,"text":""}"#,
+            ),
+            // 中断零用量行：calls/in 照计（in=0 不影响比率）
+            ev(
+                2,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":0,"usage_out":0,"text":"半"}"#,
+            ),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":1200,"usage_out":300,"cached_tokens":900,"model":"glm-a","text":"a"}"#,
+            ),
+            // 上游未回 cached：进 calls/in 不进缓存桶
+            ev(
+                4,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":800,"usage_out":50,"model":"glm-b","text":"b"}"#,
+            ),
+            // 旧行缺 usage：整行跳过
+            ev(5, "assistant.done", r#"{"finish":"stop","text":"old"}"#),
+        ];
+        let t = wal_usage_totals(&events);
+        assert_eq!(t.calls, 4);
+        // 中断零用量行的 in=0 也计入合计（100+0+1200+800）
+        assert_eq!(t.in_tokens, 2_100);
+        assert_eq!(t.cached_calls, 1);
+        assert_eq!(t.cached_tokens, 900);
+        assert_eq!(t.cached_in_tokens, 1200);
+        assert_eq!(t.model.as_deref(), Some("glm-b"));
+
+        // 空会话=零值 totals（前端 cachedCalls=0 → 显示「缓存 —」）
+        let empty = wal_usage_totals(&[]);
+        assert_eq!(empty.calls, 0);
+        assert_eq!(empty.cached_calls, 0);
+        assert_eq!(empty.model, None);
     }
 
     /// 2026-12-02 回合生命周期：turn.error 带 turn 回合级信息 → 历史错误卡携带

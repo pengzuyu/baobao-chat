@@ -56,7 +56,7 @@ export function OidcConfirmCard({ reqId, onClose }: { reqId: string; onClose: ()
     return () => clearInterval(t);
   }, [phase]);
 
-  // 授权完成 10s 后自动关闭卡片
+  // 授权完成 3s 后自动关闭卡片
   useEffect(() => {
     if (phase !== 'done') return;
     const t = setInterval(() => setCloseIn((v) => Math.max(0, v - 1)), 1000);
@@ -72,7 +72,7 @@ export function OidcConfirmCard({ reqId, onClose }: { reqId: string; onClose: ()
     setSubmitting(true);
     try {
       await apiOidcConfirm(reqId, info.covered_by_grant ? '' : info.code);
-      setCloseIn(10);
+      setCloseIn(3);
       setPhase('done');
     } catch (e) {
       if (e instanceof ApiError) {

@@ -19,7 +19,8 @@
  * 输出区连续同卡，独立灰块（monoBlockStyle）退役。
  *
  * 2026-11-25 弹窗化（用户口径推翻 11-18 内嵌）：未决审批/提问控件移出输出流，
- * 由 GateDock 浮于输入框上方（本卡头行只保留「等待审批/等待回答」状态+提示行）；
+ * 由 GateDock 承载（2026-12-03 起占位在消息流下方、可折叠；此前浮于输入框上方；
+ * 本卡头行只保留「等待审批/等待回答」状态+提示行）；
  * 落定后流内只保留终态结果（gateSettledRow：审批决定/所选答案）。
  */
 
@@ -181,7 +182,7 @@ function DiffBody({ oldText, newText }: { oldText?: string; newText?: string }) 
 export interface ToolBlockProps {
   item: ToolItem;
   /** 配对挂载的门控审批（renderStreamItems 按 requestId 前缀配对）——头行状态
-   *  与落定终态详情用；未决控件由 GateDock 弹层渲染（2026-11-25 弹窗化） */
+   *  与落定终态详情用；未决控件由 GateDock 门控对话框渲染（2026-11-25 弹窗化） */
   permission?: PermissionItem;
   /** 配对挂载的澄清提问（ask_user 工具卡）——同上，控件在 GateDock */
   clarify?: ClarifyItem;
@@ -364,9 +365,10 @@ export const ToolBlock = memo(function ToolBlock({ item, permission, clarify }: 
       {open ? (
         <div style={{ borderTop: `1px solid ${token.colorBorderSecondary}`, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
           {gatePending ? (
-            /* 弹窗化：控件在输入框上方 GateDock；流内只留指引行 */
+            /* 弹窗化：控件在消息流下方的门控对话框（GateDock，2026-12-03 占位化）；
+               流内只留指引行 */
             <Typography.Text type="secondary" style={{ fontSize: 12, padding: '8px 10px' }}>
-              {permPending ? '等待审批——请在输入框上方的弹窗中操作' : '等待回答——请在输入框上方的弹窗中作答'}
+              {permPending ? '等待审批——请在下方对话框中操作' : '等待回答——请在下方对话框中作答'}
             </Typography.Text>
           ) : (
             <>

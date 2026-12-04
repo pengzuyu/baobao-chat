@@ -285,6 +285,25 @@ pub struct Usage {
     pub model: Option<String>,
 }
 
+/// 会话累计模型用量（2026-12-03：输入框状态条「缓存」改会话平均命中率的数据源）。
+/// 口径=WAL assistant.done 行累计（与直播 stream.done 事件同源同数）：带 usage_in
+/// 的行计 calls/in；带 cached_tokens 的行另计缓存三桶——cachedIn=缓存桶内行的 in
+/// 合计（平均命中率分母只含可比步，上游未回缓存的步不进分子分母，不臆造 0%）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    #[serde(rename = "in")]
+    pub in_tokens: u64,
+    #[serde(rename = "cached")]
+    pub cached_tokens: u64,
+    #[serde(rename = "cachedIn")]
+    pub cached_in_tokens: u64,
+    pub calls: u32,
+    #[serde(rename = "cachedCalls")]
+    pub cached_calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
 /// 子 Agent 汇总结果（summary ≤2k tokens，不回传原文，D11 §7）
 /// 线路契约 camel：嵌套 struct 的 rename_all 不随枚举变体传导，必须自带
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1273,7 +1292,15 @@ pub enum RuntimeToHost {
     /// session.rollback 回执（2026-12-03 消息回退；目标不存在/文本不符回 8003、
     /// 回合进行中回 8002、会话不存在回 8001）
     #[serde(rename = "session.rollback.result", rename_all = "camelCase")]
-    SessionRollbackResult { session_id: String },
+    SessionRollbackResult {
+        session_id: String,
+        /// 回退后剩余 WAL 投影的用量（2026-12-03：前端用回执覆盖本地最近一次
+        /// 用量与会话累计表——被删回合的量不再残留失真；失败路径无回执）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_usage: Option<UsageTotals>,
+    },
 
     /// session.history 回执（seq 升序；空=无历史或会话不存在）。
     /// D36：lastUsage=WAL 最后一条 assistant.done 的用量（重启后输入框状态条恢复；
@@ -1285,6 +1312,10 @@ pub enum RuntimeToHost {
         items: Vec<HistoryItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_usage: Option<Usage>,
+        /// 会话累计模型用量（2026-12-03：重启后「缓存」会话平均恢复的数据源；
+        /// assistant.done 行累计，与 last_usage 同一数据源同一次遍历产出）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_usage: Option<UsageTotals>,
     },
 
     /// run.history 回执（D33；空=run 不存在或无过程行）

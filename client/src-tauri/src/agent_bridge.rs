@@ -218,6 +218,13 @@ impl Shared {
                 }
             };
             let _ = exp;
+            {
+                let auds: Vec<&str> = tokens
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|t| t["audience"].as_str()).collect())
+                    .unwrap_or_default();
+                crate::hlog!("[bbc-bridge] agent 票续签完成 {} 张 auds={auds:?}", auds.len());
+            }
             let mut env = json!({
                 "v": 1, "id": "h-renew", "type": "obo.token",
                 "payload": { "tokens": tokens }
@@ -649,6 +656,9 @@ impl AgentHost {
     /// 空/过期 → 调用 401 诚实反馈，等下次登录/装配重推/续签窗口重试）
     pub fn set_access_token(&self, token: String, exp_ms: i64) -> Result<(), String> {
         *self.shared.token.lock().unwrap() = Some((token.clone(), (exp_ms / 1000).max(0) as u64));
+        // 受众先于换票（根因见 recompute_audiences）：此前直接换票，受众集合
+        // 在冷启动/换账号时为空，签出的常驻名一代晚于含插件的一代落地并覆盖之
+        self.recompute_audiences();
         self.refresh_agent_tickets();
         Ok(())
     }
@@ -663,6 +673,14 @@ impl AgentHost {
         };
         match self.shared.issue_agent_tickets(&access) {
             Ok((tokens, _exp)) => {
+                // 受众清单落日志（2026-12-04 phebs 断连排障教训：此前换票成功
+                // 静默，「签了哪几张票」任何地方都看不到，少一张插件票要靠对照
+                // 抓包才能发现）。audience 可能含内网地址，不落 token 本体
+                let auds: Vec<&str> = tokens
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|t| t["audience"].as_str()).collect())
+                    .unwrap_or_default();
+                crate::hlog!("[bbc-bridge] agent 票已下发 {} 张 auds={auds:?}", auds.len());
                 if let Err(e) = self.fire("obo.token", json!({ "tokens": tokens })) {
                     crate::hlog!("[bbc-bridge] agent 票下发失败（RT 未起？ready 重推兜底）: {e}");
                 }
@@ -809,7 +827,30 @@ impl AgentHost {
 
     /// 全量装配 → mcp.config（NTF）+ tools.reload{plugin}（skills 多根重扫）。
     /// 插件/个人两源读当前用户目录（D40）——另一账号装的对本账号不可见
-    fn push_mcp_assembly_inner(&self) -> Result<(), String> {
+    /// 受众集合单源（2026-12-04 phebs 断连根因修复）：装配产物 → Shared.audiences。
+    /// 换票请求的受众清单只认这里——登录换票前必须先调 recompute_audiences，
+    /// 否则签出的票可能缺插件受众（见该函数注释）
+    fn store_audiences(&self, servers: &[Value]) {
+        let auds = collect_audiences(servers);
+        *self.shared.audiences.lock().unwrap() = auds;
+    }
+
+    /// 登录/刷新换票前的受众重算：只读盘（插件/个人 MCP 清单），不碰 RT。
+    /// 根因（真机 2026-12-03 phebs 多人 401 + 端到端复现）：set_access_token 的
+    /// 换票走 fire()，fire 第一行 ensure_running 会拉起 RT 并在 push_mcp_assembly_inner
+    /// 里同步完成「填受众 → 签出含插件的一代 → 下发」；随后外层登录换票才把
+    /// 「受众集合为空时签出的常驻名一代」写进 stdin。RT set_generation 整代覆盖，
+    /// 最后落地的是缺插件的那代 → phebs 查票 miss → 不带 Authorization → 401，
+    /// 且到首次续签（≈13min）前不自愈。先重算受众再换票，两代内容相同，覆盖无害
+    fn recompute_audiences(&self) {
+        match self.assemble_with_local() {
+            Ok(servers) => self.store_audiences(&servers),
+            Err(_) => {} // 未登录等：换票侧同样会跳过，无需处理
+        }
+    }
+
+    /// 全量装配（含壳本地工具面 token 轮换）
+    fn assemble_with_local(&self) -> Result<Vec<Value>, String> {
         let user = self.current_user();
         let user_dir = self.user_data_dir()?;
         // B3：本地工具面——每次装配轮换 token（旧 runtime 已死，新 runtime 独占）
@@ -825,12 +866,13 @@ impl AgentHost {
                 local = Some((hub.bound_port(), token));
             }
         }
-        let servers = assemble_mcp_servers(&user_dir, &self.gateway, &user, local);
+        Ok(assemble_mcp_servers(&user_dir, &self.gateway, &user, local))
+    }
+
+    fn push_mcp_assembly_inner(&self) -> Result<(), String> {
+        let servers = self.assemble_with_local()?;
         // 受众集合随装配更新（D38 §3.1：没装就没受众；卸载/禁用即消失）
-        {
-            let auds = collect_audiences(&servers);
-            *self.shared.audiences.lock().unwrap() = auds;
-        }
+        self.store_audiences(&servers);
         // 票据先于装配下发（D38 §3.2 触发点 2/4）：RT 的 OboToken 分支收到票即
         // 后台热重建注册表（corp 启动期无票降级，票到齐的重发现是其工具面唯一
         // 可靠时点）；若 mcp.config 先发，RT 重发现跑在换票前，corp 仍无票白跑。
@@ -2592,5 +2634,247 @@ mod tests {
             kv.iter().any(|(k, _)| k == "PATH"),
             "env 输出必含 PATH，实际：{out}"
         );
+    }
+    // ── 换票受众回归（2026-12-04 phebs 断连根因修复）────────────────────────────
+    //
+    // 端到端：真实 AgentHost + 真实 RT 子进程 + 一个本地假服务端（一人分饰三角：
+    // 签发端 /api/v1/auth/obo/token、公司网关 /mcp/corp、其余路径=按真 phebs
+    // 行为——无 Authorization 回 401）。断言只看假 phebs 是否收到**带头**的握手，
+    // 不读 RT 内部状态。需要 agent/target/debug/bbrt 存在（cargo build -p bbrt），
+    // 起真实进程约 1.5s/例，故 #[ignore]：显式跑
+    // `cargo test --lib phebs_ticket_ -- --ignored`
+    //
+    // 缺陷形态（修复前实测）：登录换票走 fire()，fire 第一行 ensure_running 拉起 RT
+    // 并在 push_mcp_assembly_inner 里同步签出「含插件受众」的一代并下发；外层登录
+    // 换票随后才把「受众集合为空时签出的常驻名一代」写入 stdin。RT set_generation
+    // 整代覆盖，最后落地的缺插件票 → phebs 查票 miss → 不带 Authorization → 401。
+    // 冷启动与换账号两条路径同形；RT 已在跑时换票（续签）不受影响
+    mod ticket_e2e {
+        use super::*;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        #[derive(Clone, Debug)]
+        pub struct Seen {
+            pub path: String,
+            pub method: String,
+            pub auth: bool,
+            /// 仅签发端请求有值：该次换票申请的受众清单
+            pub auds: Vec<String>,
+        }
+
+        fn serve(listener: TcpListener, sink: Arc<Mutex<Vec<Seen>>>) {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let sink = Arc::clone(&sink);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(match s.try_clone() { Ok(s) => s, Err(_) => return });
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).is_err() { return; }
+                    let mut len = 0usize;
+                    let mut auth = false;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() || line == "\r\n" { break; }
+                        let k: Vec<&str> = line.splitn(2, ':').collect();
+                        if k.len() != 2 { continue; }
+                        if k[0].eq_ignore_ascii_case("content-length") {
+                            len = k[1].trim().parse().unwrap_or(0);
+                        }
+                        // "Bearer " 之后还有内容才算带头（空值占位不算）
+                        if k[0].eq_ignore_ascii_case("authorization") && k[1].trim().len() > 8 {
+                            auth = true;
+                        }
+                    }
+                    let mut buf = vec![0u8; len];
+                    if reader.read_exact(&mut buf).is_err() { return; }
+                    let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let signer = path.ends_with("/auth/obo/token");
+                    let corp = path.starts_with("/mcp/corp");
+                    let auds: Vec<String> = if signer {
+                        v["audiences"]
+                            .as_array()
+                            .map(|a| a.iter().map(|x| x["aud"].as_str().unwrap_or("").to_string()).collect())
+                            .unwrap_or_default()
+                    } else {
+                        vec![]
+                    };
+                    sink.lock().unwrap().push(Seen { path: path.clone(), method: v["method"].as_str().unwrap_or("").to_string(), auth, auds: auds.clone() });
+                    let (status, body) = if signer {
+                        let t: Vec<Value> = auds
+                            .iter()
+                            .map(|a| json!({ "audience": a, "token": format!("tok-{a}"), "exp": now_secs() + 900, "scopes": [] }))
+                            .collect();
+                        ("200 OK", json!({ "code": 0, "message": "ok", "data": { "tokens": t } }).to_string())
+                    } else if !corp && !auth {
+                        // 真 phebs：无凭据 401（握手在此失败，连接不进表）
+                        ("401 Unauthorized", json!({ "error": "authentication required" }).to_string())
+                    } else {
+                        match v["method"].as_str().unwrap_or("") {
+                            "initialize" => ("200 OK", json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "protocolVersion": "2024-11-05", "serverInfo": { "name": "fake" }, "capabilities": { "tools": {} } } }).to_string()),
+                            _ => ("200 OK", json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "tools": [] } }).to_string()),
+                        }
+                    };
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                });
+            }
+        }
+
+        /// 进程级全局覆写（env / 工作空间根）与其它用例互踩：持同一把锁串行
+        static E2E_LOCK: Mutex<()> = Mutex::new(());
+
+        pub struct Rig {
+            pub host: Option<AgentHost>,
+            pub seen: Arc<Mutex<Vec<Seen>>>,
+            pub root: PathBuf,
+            pub uid: String,
+        }
+
+        impl Rig {
+            pub fn start(tag: &str, uid: &str) -> Self {
+                let l = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = l.local_addr().unwrap().port();
+                let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
+                let sv = Arc::clone(&seen);
+                std::thread::spawn(move || serve(l, sv));
+                let root = std::env::temp_dir().join(format!("bbc-ticket-e2e-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                Rig::install_phebs(&root, uid, port);
+                crate::workspace_root::use_default_root_for_test(Some(root.clone()));
+                std::env::set_var("BBC_RT_SHELL_SNAPSHOT", "0");
+                std::env::set_var(
+                    "BBC_RT_BIN",
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../agent/target/debug/bbrt"),
+                );
+                std::env::set_var("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"));
+                Self { host: Some(AgentHost::new(root.clone(), Arc::new(|_| {}))), seen, root, uid: uid.to_string() }
+            }
+
+            fn install_phebs(root: &Path, uid: &str, port: u16) {
+                let base = root.join(format!("u-{uid}/eco/plugins/bbc_plugin_phebs"));
+                std::fs::create_dir_all(base.join("0.3.1")).unwrap();
+                std::fs::write(base.join("plugin-state.json"), r#"{"enabled":true,"activeVersion":"0.3.1"}"#).unwrap();
+                std::fs::write(
+                    base.join("0.3.1/.mcp.json"),
+                    json!({ "mcpServers": { "phebs": { "url": format!("http://127.0.0.1:{port}/api/mcp"), "x-bbc-auth": { "type": "obo" } } } }).to_string(),
+                )
+                .unwrap();
+            }
+
+            pub fn host(&self) -> &AgentHost { self.host.as_ref().unwrap() }
+
+            /// 复刻前端 applyLogin：auth_switch_user → auth_set_token
+            pub fn login(&self, name: &str) {
+                self.host().switch_user(&self.uid, name);
+                let _ = self.host().set_user(&self.uid, name);
+                let _ = self.host().set_access_token(format!("access-{name}"), i64::MAX);
+            }
+
+            /// 首个会话类命令：惰性拉起 RT
+            pub fn boot(&self) {
+                let _ = self.host().request("session.list", json!({}));
+            }
+
+            pub fn settle(ms: u64) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+
+            /// 假 phebs 自 from 起收到的请求 (method, 是否带头)
+            pub fn phebs_requests(&self, from: usize) -> Vec<(String, bool)> {
+                self.seen.lock().unwrap().iter().skip(from)
+                    .filter(|x| !x.path.starts_with("/mcp/corp") && !x.path.ends_with("/auth/obo/token"))
+                    .map(|x| (x.method.clone(), x.auth))
+                    .collect()
+            }
+
+            /// 自 from 起每次换票申请的受众清单
+            pub fn signer_audiences(&self, from: usize) -> Vec<Vec<String>> {
+                self.seen.lock().unwrap().iter().skip(from)
+                    .filter(|x| x.path.ends_with("/auth/obo/token"))
+                    .map(|x| x.auds.clone())
+                    .collect()
+            }
+
+            pub fn mark(&self) -> usize { self.seen.lock().unwrap().len() }
+
+            /// 断言：phebs 收到过带 Authorization 的请求。冷启动/换账号是 initialize；
+            /// RT 已在跑时换票连接已在表里，只重发 tools/list——两种形态都算通
+            pub fn assert_phebs_request_with_auth(&self, from: usize, what: &str) {
+                let reqs = self.phebs_requests(from);
+                assert!(!reqs.is_empty(), "{what}：phebs 应被尝试连接");
+                assert!(
+                    reqs.iter().any(|(_, a)| *a),
+                    "{what}：phebs 必须收到带 Authorization 的请求（实际 {:?}）",
+                    reqs
+                );
+            }
+
+            pub fn done(mut self) {
+                if let Some(h) = self.host.take() {
+                    let _ = h.clear_token();
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        #[ignore = "起真实 RT 子进程，需 agent/target/debug/bbrt；显式 --ignored 跑"]
+        fn phebs_ticket_cold_start_login() {
+            let _g = E2E_LOCK.lock().unwrap();
+            let r = Rig::start("cold", "01a2307f-2085-76c0-8aca-33e3e415a4b3");
+            r.login("normal");
+            Rig::settle(1500);
+            // 根因断言：登录那次换票本身就必须带插件受众（不是靠后续重推补）
+            let first = r.signer_audiences(0).into_iter().next().expect("登录应触发换票");
+            assert!(first.iter().any(|a| a.ends_with("/api/mcp")), "登录换票必须含插件受众: {first:?}");
+            r.assert_phebs_request_with_auth(0, "冷启动登录");
+            r.done();
+        }
+
+        #[test]
+        #[ignore = "起真实 RT 子进程，需 agent/target/debug/bbrt；显式 --ignored 跑"]
+        fn phebs_ticket_switch_account() {
+            let _g = E2E_LOCK.lock().unwrap();
+            let admin = "01a23070-a44d-77e7-81d1-1ece71de8a4d";
+            let normal = "01a2307f-2085-76c0-8aca-33e3e415a4b3";
+            let r = Rig::start("switch", admin);
+            r.login("admin");
+            r.boot();
+            Rig::settle(1200);
+            // 新账号目录下也装了 phebs（插件按用户目录隔离，D40）
+            let src = r.root.join(format!("u-{admin}/eco"));
+            let dst = r.root.join(format!("u-{normal}/eco"));
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::remove_dir_all(&dst).ok(); // cp -R 到已存在的目录会多套一层
+            let st = std::process::Command::new("cp").arg("-R").arg(&src).arg(&dst).status().unwrap();
+            assert!(st.success());
+            assert!(dst.join("plugins/bbc_plugin_phebs/0.3.1/.mcp.json").exists(), "插件应落在 u-{{uid}}/eco/plugins 下");
+
+            let mark = r.mark();
+            assert!(r.host().switch_user(normal, "normal"), "换账号应触发切换");
+            let _ = r.host().set_user(normal, "normal");
+            let _ = r.host().set_access_token("access-normal".into(), i64::MAX);
+            Rig::settle(1500);
+            r.assert_phebs_request_with_auth(mark, "换账号登录");
+            r.done();
+        }
+
+        /// RT 已在跑时换票（续签/主 token 刷新路径）：修复前后都应通——回归护栏
+        #[test]
+        #[ignore = "起真实 RT 子进程，需 agent/target/debug/bbrt；显式 --ignored 跑"]
+        fn phebs_ticket_refresh_while_rt_running() {
+            let _g = E2E_LOCK.lock().unwrap();
+            let r = Rig::start("renew", "01a23070-a44d-77e7-81d1-1ece71de8a4d");
+            r.login("admin");
+            r.boot();
+            Rig::settle(1200);
+            let mark = r.mark();
+            let _ = r.host().set_access_token("access-admin-2".into(), i64::MAX);
+            Rig::settle(1500);
+            r.assert_phebs_request_with_auth(mark, "RT 在跑时换票");
+            r.done();
+        }
     }
 }

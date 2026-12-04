@@ -69,6 +69,15 @@ pub struct RestoredSummary {
     pub replayed_events: u32,
 }
 
+/// 消息回退产物（2026-12-03 增）：回退后剩余 WAL 投影的用量，随
+/// session.rollback.result 回执上行——前端用回执覆盖本地最近一次用量与
+/// 会话累计表，被删回合的量不再残留失真
+#[derive(Debug)]
+pub struct RollbackOutcome {
+    pub last_usage: Option<bbrt_protocol::Usage>,
+    pub session_usage: bbrt_protocol::UsageTotals,
+}
+
 /// 会话启动参数（宿主 session.start 载荷子集）
 pub struct StartParams {
     pub workspace: String,
@@ -630,7 +639,7 @@ impl SessionManager {
         session_id: &str,
         user_index: usize,
         expect_text: &str,
-    ) -> Result<(), ManagerError> {
+    ) -> Result<RollbackOutcome, ManagerError> {
         let entry = self
             .sessions
             .lock()
@@ -645,7 +654,7 @@ impl SessionManager {
             return Err(ManagerError::Store("无持久层，无法回退".into()));
         };
         self.hub.cancel_session(session_id);
-        let rebuilt = {
+        let (rebuilt, outcome) = {
             let store = store.lock().unwrap();
             let events = store
                 .events_after(session_id, 0, 10_000)
@@ -673,14 +682,26 @@ impl SessionManager {
             store
                 .rollback_events_from(session_id, before_seq)
                 .map_err(|e| ManagerError::Store(e.to_string()))?;
-            crate::recovery::recover(&store, session_id)
+            // 回退后剩余用量（同一内存切片按 seq 过滤=删后投影，零额外查询）：
+            // 随回执上行给前端覆盖本地用量表
+            let remaining: Vec<bbrt_store::EventRow> = events
+                .iter()
+                .filter(|e| e.seq < before_seq)
+                .cloned()
+                .collect();
+            let outcome = RollbackOutcome {
+                last_usage: crate::recovery::wal_last_usage(&remaining),
+                session_usage: crate::recovery::wal_usage_totals(&remaining),
+            };
+            let rebuilt = crate::recovery::recover(&store, session_id);
+            (rebuilt, outcome)
         };
         // 内存历史重建（runner 在位=空闲态；下一回合按重建后历史组装请求）。
         // 重建丢内存压缩态（与重启复活同口径：模型上下文从 WAL 全量重建）
         if let Some(runner) = entry.runner.lock().unwrap().as_mut() {
             runner.restore_history(rebuilt.history);
         }
-        Ok(())
+        Ok(outcome)
     }
 
     /// run 清单（D16 §3.1：runs.list REQ 数据源；None=全部会话）。

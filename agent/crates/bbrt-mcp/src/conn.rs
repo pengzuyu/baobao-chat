@@ -34,12 +34,26 @@ impl McpConnection {
                 base_url,
                 headers,
                 audience,
-            } => Box::new(HttpTransport::new(
-                base_url,
-                headers.clone(),
-                audience.clone(),
-                tokens,
-            )?),
+            } => {
+                // 声明了统一身份却查不到票 → 本次握手将匿名发出、被 401（2026-12-04
+                // phebs 断连排障教训：此前全程静默，「没带票」与「带票被拒」在服务端
+                // 报错逐字节相同，客户端也无任何痕迹）。每连接一条，不随请求刷屏
+                if let Some(aud) = audience {
+                    let has = tokens(aud).map_or(false, |t| !t.is_empty());
+                    if !has {
+                        eprintln!(
+                            "[bbrt] MCP server '{}' 受众查票未命中（将匿名握手，服务端会 401）: {aud}",
+                            cfg.name
+                        );
+                    }
+                }
+                Box::new(HttpTransport::new(
+                    base_url,
+                    headers.clone(),
+                    audience.clone(),
+                    tokens,
+                )?)
+            }
         };
         let result = transport.request(
             "initialize",

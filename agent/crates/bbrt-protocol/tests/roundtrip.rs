@@ -11,7 +11,8 @@ use bbrt_protocol::{
     HistoryItem, HostToRuntime, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope,
     ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason,
     ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, SubagentPhase,
-    SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason, Usage, PROTOCOL_VERSION,
+    SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason, Usage, UsageTotals,
+    PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -356,6 +357,8 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         // 2026-12-03 消息回退回执（错误走 Error{8001/8002/8003}）
         RuntimeToHost::SessionRollbackResult {
             session_id: "sess-1".into(),
+            last_usage: None,
+            session_usage: None,
         },
     ]
 }
@@ -959,8 +962,17 @@ fn golden_stream_done_cached_and_model() {
                 cached_tokens: Some(8),
                 model: Some("gpt-4o".into()),
             }),
+            session_usage: Some(UsageTotals {
+                in_tokens: 2010,
+                cached_tokens: 908,
+                cached_in_tokens: 1010,
+                calls: 2,
+                cached_calls: 1,
+                model: Some("gpt-4o".into()),
+            }),
         },
-        json!({"type":"session.history.result","sessionId":"s","items":[],"lastUsage":{"in":10,"out":2,"cached_tokens":8,"model":"gpt-4o"}}),
+        json!({"type":"session.history.result","sessionId":"s","items":[],"lastUsage":{"in":10,"out":2,"cached_tokens":8,"model":"gpt-4o"},
+               "sessionUsage":{"in":2010,"cached":908,"cachedIn":1010,"calls":2,"cachedCalls":1,"model":"gpt-4o"}}),
     );
 }
 
@@ -1460,6 +1472,7 @@ fn golden_session_history_messages() {
                 },
             ],
             last_usage: None,
+            session_usage: None,
         },
         json!({
             "type":"session.history.result",
@@ -1514,8 +1527,33 @@ fn golden_session_rollback() {
     golden(
         &RuntimeToHost::SessionRollbackResult {
             session_id: "sess-1".into(),
+            last_usage: None,
+            session_usage: None,
         },
         json!({"type":"session.rollback.result","sessionId":"sess-1"}),
+    );
+    // 2026-12-03 增：回执带回退后剩余用量（前端覆盖本地用量表，防被删回合残留失真）
+    golden(
+        &RuntimeToHost::SessionRollbackResult {
+            session_id: "sess-1".into(),
+            last_usage: Some(Usage {
+                in_tokens: 800,
+                out_tokens: 50,
+                cached_tokens: None,
+                model: Some("glm-b".into()),
+            }),
+            session_usage: Some(UsageTotals {
+                in_tokens: 2100,
+                cached_tokens: 900,
+                cached_in_tokens: 1200,
+                calls: 4,
+                cached_calls: 1,
+                model: Some("glm-b".into()),
+            }),
+        },
+        json!({"type":"session.rollback.result","sessionId":"sess-1",
+               "lastUsage":{"in":800,"out":50,"model":"glm-b"},
+               "sessionUsage":{"in":2100,"cached":900,"cachedIn":1200,"calls":4,"cachedCalls":1,"model":"glm-b"}}),
     );
 }
 

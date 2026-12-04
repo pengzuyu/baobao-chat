@@ -1,7 +1,8 @@
 /**
  * 回合容器（D33 §3.5 zcode 式平铺流）：
- * - 运行中：过程条目平铺全显示（思考/工具/技能/审批/子任务/中间正文），正文流式光标收尾；
- *   左下角实时总时长走秒（2026-11-24，锚 user.ts 重挂不归零）
+ * - 运行中：过程条目按发生顺序平铺全显示（思考/工具/技能/审批/子任务/正文）——
+ *   2026-12-03 正文不再拎底替代：每步正文留在原位逐步下铺，当前（最后一段）正文
+ *   带流式光标；左下角实时总时长走秒（2026-11-24，锚 user.ts 重挂不归零）
  * - 首段等待（无过程无正文）：TypingState 打点+已用时（同锚点）
  * - 收口：过程完整折叠为一行统计（✓ 用时 · N次LLM调用 · N次工具 · N个子agent——
  *   复用 stagesFromStream+agentStatsText 两端口径单一来源），正文常开；点击折叠行展开
@@ -27,7 +28,7 @@ import type { TurnEndInfo } from '../../bridge/types';
 import { useAgentStore, type StreamItem } from '../../store/agent';
 import { ToolBlock } from './ToolBlock';
 import { SkillCard } from './SkillCard';
-import { ReasoningBlock } from './ReasoningBlock';
+import { ReasoningBlock } from '../../../../shared/components/ReasoningBlock';
 import { PermissionCard, type PermissionDecision } from '../PermissionCard';
 import { ClarifyCard, type ClarifySubmit } from '../ClarifyCard';
 import { SubagentCard } from '../SubagentCard';
@@ -147,6 +148,32 @@ export function MidText({ children }: { children: ReactNode }) {
   );
 }
 
+/** 运行中就地的「当前正文」（2026-12-03 正文按序下铺）：完整回答样式+流式光标，
+ *  渲染在顺序位置而非拎到回合底——它大概率就是本回合最终回答，收口切底部时
+ *  样式零跳变；此前的正文段仍走 MidText 弱化。收口后由折叠行+底部最终回答接管 */
+function AnswerInPlace({ text, streaming }: { text: string; streaming: boolean }) {
+  const { token } = theme.useToken();
+  return (
+    <div style={{ minWidth: 0 }}>
+      <MarkdownText text={text} />
+      {streaming ? (
+        <span
+          aria-hidden
+          style={{
+            display: 'inline-block',
+            width: 7,
+            height: 15,
+            marginLeft: 2,
+            verticalAlign: 'text-bottom',
+            background: token.colorPrimary,
+            animation: 'agc-pulse 0.9s steps(2) infinite',
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /** 澄清作答默认回调（模块级引用稳定——ToolBlock memo 不因 inline 闭包失效） */
 const defaultRespondClarify = (questionId: string, s: ClarifySubmit) => {
   void useAgentStore.getState().respondClarify(questionId, s.answers, s.freeText || undefined);
@@ -159,14 +186,17 @@ const defaultRespondClarify = (questionId: string, s: ClarifySubmit) => {
  *  门控请求后到），先扫一遍建 callId 映射把 permission/clarify 挂到
  *  对应工具卡；配对成功的独立门控条目消融（不渲染——避免同命令双卡），
  *  配对失败（时序异常防御）回落原独立卡
- *  2026-11-25 弹窗化：未决审批/提问控件一律不在流内渲染（GateDock 浮于
- *  输入框上方）；流内仅保留已落定终态——配对成功挂工具卡 settledRow，
+ *  2026-11-25 弹窗化：未决审批/提问控件一律不在流内渲染（GateDock 承载，
+ *  2026-12-03 起占位在消息流下方）；流内仅保留已落定终态——配对成功挂工具卡 settledRow，
  *  未配对已决（时序异常防御）回落独立终态卡 */
 export function renderStreamItems(
   items: StreamItem[],
   onRespond: (d: PermissionDecision) => void,
   onRespondClarify: (questionId: string, s: ClarifySubmit) => void = defaultRespondClarify,
   onRetry?: () => void,
+  /** 运行中「当前正文」条目 key（2026-12-03 正文按序下铺）：命中者用完整回答样式
+   *  就地渲染（带流式光标），其余正文走 MidText 弱化；缺省=全部弱化（收口路径） */
+  answerKey?: string,
 ): ReactNode[] {
   const permByCallId = new Map<string, Extract<StreamItem, { kind: 'permission' }>>();
   const clarifyByCallId = new Map<string, Extract<StreamItem, { kind: 'clarify' }>>();
@@ -194,7 +224,9 @@ export function renderStreamItems(
           />
         );
       case 'agentText':
-        return (
+        return item.key === answerKey ? (
+          <AnswerInPlace key={item.key} text={item.text} streaming={item.streaming} />
+        ) : (
           <MidText key={item.key}>
             <MarkdownText text={item.text} />
           </MidText>
@@ -263,9 +295,11 @@ export const TurnBlock = memo(
     }
     const tailItems = items.slice(tailStart);
     // 记账条目与计划条目抽出过程区（D42 §4.6/§4.8）：记账回合末归并成一行，计划由
-    // 回合内常驻的计划块展示（运行中也一样——都不在过程里逐张展开）
+    // 回合内常驻的计划块展示（运行中也一样——都不在过程里逐张展开）。
+    // 运行中最后一条正文不切出（2026-12-03 正文按序下铺：留在顺序位置，AnswerInPlace
+    // 就地渲染）；收口后才切出落块底（最终回答常开，过程折叠）——现状不变
     const processItems = items.filter(
-      (it, i) => i !== lastAnswerIdx && i < tailStart && !isRecordItem(it) && !isPlanItem(it),
+      (it, i) => i < tailStart && !isRecordItem(it) && !isPlanItem(it) && (active || i !== lastAnswerIdx),
     );
     const recordItems = useMemo(() => items.filter(isRecordItem), [items]);
     const planItems = useMemo(() => items.filter(isPlanItem), [items]);
@@ -371,11 +405,12 @@ export const TurnBlock = memo(
         ) : null}
         {showProcess && processItems.length > 0 ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
-            {renderStreamItems(processItems, onRespond, undefined, onRetry)}
+            {renderStreamItems(processItems, onRespond, undefined, onRetry, active && lastAnswer ? lastAnswer.key : undefined)}
           </div>
         ) : null}
-        {/* 最终正文：常开 + 流式光标；悬停右上角浮动复制钮（2026-12-03，流式未完不显示） */}
-        {lastAnswer ? (
+        {/* 最终正文：常开 + 流式光标；悬停右上角浮动复制钮（2026-12-03，流式未完不显示）。
+            仅收口后渲染——运行中当前正文已就地按序渲染（AnswerInPlace），不再重复拎底 */}
+        {!active && lastAnswer ? (
           <div
             data-testid="agent-answer-wrap"
             style={{ position: 'relative', minWidth: 0 }}
@@ -392,8 +427,7 @@ export const TurnBlock = memo(
                   style={{
                     position: 'absolute',
                     right: 0,
-                    top: 0,
-                    transform: 'translateY(-100%)',
+                    top: 'calc(100% + 2px)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',

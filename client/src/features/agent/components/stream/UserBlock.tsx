@@ -115,8 +115,8 @@ export const UserBlock = memo(function UserBlock({
           <div
             style={{
               position: 'absolute',
-              right: 'calc(100% + 6px)',
-              top: 2,
+              right: 0,
+              top: 'calc(100% + 2px)',
               display: 'flex',
               alignItems: 'center',
               gap: 2,

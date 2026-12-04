@@ -1,7 +1,8 @@
 /**
  * PAG-01/02/03 Agent 工作台（/agent[/s/:sessionId]，D08 §3.1/§3.3）：
  * - 左：会话列表（窄栏 + 新建 + 二级导航入口；2026-11-19 起 run 记录不再进左栏）
- * - 中：会话视图（头部 + 会话流 + 输入区；停止唯一入口=发送旁）；头部右上角=会话
+ * - 中：会话视图（头部 + 会话流 + 输入区；停止入口=发送旁，等待审批/提问期间
+ *   Composer 不渲染、停止在门控对话框标题栏——GateDock 2026-12-03）；头部右上角=会话
  *   动态入口（D43 2026-12-02）：计划（当前目标）/子任务的摘要 chip，有内容才出现，
  *   不随流滚动、不占内容区高度；原头部「历史子任务」下拉并入其子任务分区；
  *   /agent/new=新建会话页（2026-11-23 懒创建裁决：点 + 只进页不建会话，首条
@@ -129,6 +130,7 @@ export function AgentWorkbenchPage() {
   const selectSession = useAgentStore((s) => s.selectSession);
   const modelBySession = useAgentStore((s) => s.modelBySession);
   const usageBySession = useAgentStore((s) => s.usageBySession);
+  const usageTotalsBySession = useAgentStore((s) => s.usageTotalsBySession);
   const runsBySession = useAgentStore((s) => s.runsBySession);
   const loadRuns = useAgentStore((s) => s.loadRuns);
   const dockTabsAll = useAgentStore((s) => s.dockTabs);
@@ -348,17 +350,26 @@ export function AgentWorkbenchPage() {
     const content = streamContentRef.current;
     if (!el || !content) return;
     let raf = 0;
-    const ro = new ResizeObserver(() => {
+    const ro = new ResizeObserver((entries) => {
       if (!stickBottomRef.current) return;
-      // 吸底写滚动经 rAF（2026-11-11 卡顿修复）：读 scrollHeight/写 scrollTop 同帧
-      // 内直执=强制同步 layout，每 delta 一次在长 DOM 上主线程敏感；rAF 让读写
-      // 落到帧边界，同帧多次触发合并为末次值
+      // 容器自身尺寸变化（2026-12-03 门控对话框占位化）：门控对话框出现/折叠/展开、
+      // 输入区出没、窗口缩放都会改滚动区高度——变矮时 scrollTop 不会自己跟到底
+      // （变高浏览器自动夹到最大值），同步贴底不等 rAF，免得露一帧「没贴住」；
+      // 观察容器而非对话框=一处覆盖全部来源。低频事件，无主线程顾虑
+      if (entries.some((e) => e.target === el)) {
+        pinBottom();
+        return;
+      }
+      // 内容增高 → 吸底写滚动经 rAF（2026-11-11 卡顿修复）：读 scrollHeight/写
+      // scrollTop 同帧内直执=强制同步 layout，每 delta 一次在长 DOM 上主线程敏感；
+      // rAF 让读写落到帧边界，同帧多次触发合并为末次值
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         if (stickBottomRef.current) pinBottom();
       });
     });
     ro.observe(content);
+    ro.observe(el);
     return () => {
       ro.disconnect();
       cancelAnimationFrame(raf);
@@ -486,13 +497,21 @@ export function AgentWorkbenchPage() {
     [respondPermission],
   );
 
-  // ---- 门控弹层（2026-11-25 弹窗化：未决审批/提问浮于输入框上方，流内只留结果）----
+  // ---- 门控对话框（2026-12-03 占位化，取代 2026-11-25「浮于输入框上方的悬浮卡」：
+  //      未决审批/提问在消息流下方占位渲染、可折叠，消息滚动区恒在对话框上方；
+  //      门控期间 Composer 整条不渲染——高度让给 agent 输出，停止入口平移到对话框
+  //      标题栏；流内只留落定结果）----
   /** 当前会话全部未决门控条目（顺序保持流内出现序；常态至多 1 项） */
   const pendingGates = useMemo<GateItem[]>(
     () =>
       items.filter((it): it is GateItem => (it.kind === 'permission' && it.outcome === null) || (it.kind === 'clarify' && it.answer === null)),
     [items],
   );
+  /** 门控期间=当前会话有未决审批/提问。Composer 隐藏与对话框显示同以此为准（不用
+   *  会话状态判：点「停止」后对话框即刻作废消失，而状态要等运行时回传 idle 才变——
+   *  按状态判会出现「对话框已关、输入框没回来、停止入口随对话框一起没了」的空窗；
+   *  同源判据下停止一点击输入框即回来（禁用态带停止），随 idle 恢复可输入） */
+  const gatesPending = pendingGates.length > 0;
   /** 澄清作答（与 TurnBlock defaultRespondClarify 同款：直调 store，引用稳定） */
   const handleGateClarify = useCallback((questionId: string, s: ClarifySubmit) => {
     void useAgentStore.getState().respondClarify(questionId, s.answers, s.freeText || undefined);
@@ -503,23 +522,6 @@ export function AgentWorkbenchPage() {
     const sid = useAgentStore.getState().activeSessionId;
     if (sid) useAgentStore.getState().resumeTurn(sid);
   }, []);
-  /** 弹层实测高度 → 垫高流内容层 padding（底部保持：吸底下最新输出顶到弹层上方
-   *  不被遮挡；padding 变化经既有内容层 RO 自然触发跟底）。dock 空时渲染 null
-   *  （ref 置空），出现/消失（布尔依赖）与流区分支重建时重挂重测 */
-  const gateDockInnerRef = useRef<HTMLDivElement | null>(null);
-  const [gatePad, setGatePad] = useState(0);
-  const gateDockMounted = pendingGates.length > 0;
-  useEffect(() => {
-    const el = gateDockInnerRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') {
-      setGatePad(0);
-      return;
-    }
-    const ro = new ResizeObserver(() => setGatePad(el.getBoundingClientRect().height));
-    ro.observe(el);
-    setGatePad(el.getBoundingClientRect().height);
-    return () => ro.disconnect();
-  }, [streamState, gateDockMounted]);
 
   /** 会话重命名（2026-11-24 行内编辑提交；store 落库+列表同步，失败 toast） */
   const handleRenameSession = useCallback((id: string, title: string) => {
@@ -557,8 +559,9 @@ export function AgentWorkbenchPage() {
   );
 
   const status = activeSession?.status;
-  // 停止=中断当前轮（2026-11-11）：有在跑的流/工具才显示（唯一入口=发送旁
-  // Composer，2026-11-18 头部重复按钮退役）；paused=内部自动暂停
+  // 停止=中断当前轮（2026-11-11）：有在跑的流/工具才显示（入口=发送旁
+  // Composer，2026-11-18 头部重复按钮退役；门控期间 Composer 不渲染，入口在
+  // GateDock 标题栏）；paused=内部自动暂停
   // （步数超限 2026-12-01 软化后主循环已无生产者，仅 mock/旧镜像残留），
   // 无流可断，只能「结束」；全局杀进程兜底=⌘⇧.
   const canStop = status === 'running' || status === 'waiting_permission' || status === 'waiting_clarify' || status === 'subagent_fanout';
@@ -624,7 +627,8 @@ export function AgentWorkbenchPage() {
   );
   // 回到底部浮标：离底即常显；三态=离底新增计数 Badge/回合运行中红点/回底。
   // 样式=水平居中吸输入框上缘 + 扁平方形（用户口径 2026-11-18，非聊天页右下圆钮）。
-  // 门控弹层在位时 bottom 随垫高上移（浮标不叠进弹层）
+  // 定位祖先=消息滚动区：门控对话框在位时贴对话框上沿（对话框占位不浮盖，无需再随
+  // 弹层高度上移）
   const scrollFab = !atBottom ? (
     <FloatButton
       shape="square"
@@ -649,37 +653,48 @@ export function AgentWorkbenchPage() {
         setAwayCount(0);
         pinBottom();
       }}
-      style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 12 + (gatePad > 0 ? gatePad + 8 : 0), zIndex: 10 }}
+      style={{ position: 'absolute', left: '50%', transform: 'translateX(-50%)', bottom: 12, zIndex: 10 }}
     />
   ) : null;
   const streamNode = (
-    // 相对定位包裹层（聊天页 messageStream-wrap 同构）：浮标/门控弹层以此为定位
-    // 祖先，恒浮于输入框正上方；ok 与 degraded/offline 两分支共用（内联于 streamNode）
-    <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }} ref={streamRef} onScroll={onStreamScroll} onWheel={noteUserGesture} onTouchMove={noteUserGesture}>
-        {/* 内容层：padding/gap 自滚动容器移入（RO 观察本层高度，运行提示挂载等
-            非 items 驱动的高度变化也能触发吸底）；底部 padding 28=2026-12-01 用户
-            口径「输入框与消息间隔弄大一点」（原 16）；门控弹层在位时底部再垫高
-            （bottom 保持：吸底下最新输出顶到弹层上方不被遮挡） */}
+    // 两层包裹（2026-12-03 门控占位化）：
+    // - 外层=消息区总高（container-type:size 给 GateDock 的 cqh 限高当参照——本层
+    //   尺寸由父 flex 决定不依赖内容，size containment 无副作用）
+    // - 内层=消息滚动区（相对定位，浮标以此为定位祖先贴流区底部=对话框上沿；
+    //   无对话框时即输入框上沿）；门控对话框是其兄弟节点，占位不浮盖
+    // ok 与 degraded/offline 两分支共用（内联于 streamNode）
+    <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', containerType: 'size' }}>
+      <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         <div
-          ref={streamContentRef}
-          style={{ padding: gatePad > 0 ? `16px 16px ${28 + gatePad + 8}px` : '16px 16px 28px', display: 'flex', flexDirection: 'column', gap: 14 }}
+          data-testid="agent-stream"
+          style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}
+          ref={streamRef}
+          onScroll={onStreamScroll}
+          onWheel={noteUserGesture}
+          onTouchMove={noteUserGesture}
         >
-          <AgentStreamView
-            items={items}
-            onRespond={handleRespond}
-            active={turnActive}
-            onShareTurn={embeddedConvId ? shareTurnToConv : undefined}
-            onRetry={turnActive ? undefined : handleRetryTurn}
-            onEditMessage={handleEditMessage}
-            canEditMessages={!turnActive}
-            editingUserKey={editingHere ? editTarget?.userKey : undefined}
-          />
+          {/* 内容层：padding/gap 自滚动容器移入（RO 观察本层高度，运行提示挂载等
+              非 items 驱动的高度变化也能触发吸底）；底部 padding 28=2026-12-01 用户
+              口径「输入框与消息间隔弄大一点」（原 16） */}
+          <div ref={streamContentRef} style={{ padding: '16px 16px 28px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <AgentStreamView
+              items={items}
+              onRespond={handleRespond}
+              active={turnActive}
+              onShareTurn={embeddedConvId ? shareTurnToConv : undefined}
+              onRetry={turnActive ? undefined : handleRetryTurn}
+              onEditMessage={handleEditMessage}
+              canEditMessages={!turnActive}
+              editingUserKey={editingHere ? editTarget?.userKey : undefined}
+            />
+          </div>
         </div>
+        {scrollFab}
       </div>
-      {scrollFab}
-      {/* 门控弹层（2026-11-25）：未决审批/提问浮于输入框上方；流内只留落定结果 */}
-      <GateDock items={pendingGates} onRespond={handleRespond} onClarify={handleGateClarify} dockRef={gateDockInnerRef} />
+      {/* 门控对话框：未决审批/提问占位在消息流下方（可折叠，标题栏带停止）；
+          门控期间 Composer 不渲染——二者同一判据 gatesPending，输入区被对话框替换。
+          对话框出没/折叠引起的流区高度变化由上面的内容层 RO 同例观察滚动容器贴底 */}
+      <GateDock items={pendingGates} onRespond={handleRespond} onClarify={handleGateClarify} onStop={stopActive} />
     </div>
   );
 
@@ -739,6 +754,7 @@ export function AgentWorkbenchPage() {
     statusInfo: (
       <ContextUsageMeter
         usage={activeSessionId ? usageBySession[activeSessionId] : undefined}
+        totals={activeSessionId ? usageTotalsBySession[activeSessionId] : undefined}
         modelHint={modelChoice === DEFAULT_MODEL_KEY ? undefined : modelChoice}
       />
     ),
@@ -900,7 +916,7 @@ export function AgentWorkbenchPage() {
                       />
                     </Badge>
                   ) : null}
-                  {/* 「结束」已移除（2026-11-11 会话不死裁决）；「停止」唯一入口在
+                  {/* 「结束」已移除（2026-11-11 会话不死裁决）；「停止」入口在
                       发送旁（2026-11-18 走查：头部与 Composer 重复展示退役） */}
                 </Flex>
               </header>
@@ -923,7 +939,10 @@ export function AgentWorkbenchPage() {
                     </StateView>
                   )}
 
-                  <Composer {...composerProps} />
+                  {/* 门控期间（有未决审批/提问）Composer 整条不渲染（2026-12-03 用户
+                      口径：输入区全部去掉，高度让给 agent 输出；停止入口在对话框
+                      标题栏）。卸载不丢草稿——草稿按会话键存 store */}
+                  {gatesPending ? null : <Composer {...composerProps} />}
                 </>
               )}
             </>

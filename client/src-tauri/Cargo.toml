@@ -1,6 +1,6 @@
 [package]
 name = "baobaochat-client"
-version = "0.1.22"
+version = "0.1.23"
 description = "BaobaoChat 客户端（Tauri 2 壳）"
 authors = ["BaobaoChat"]
 edition = "2021"
@@ -67,9 +67,22 @@ tiny_http = "0.12"
 # 提供方；缺库的平台删掉该段即回落 mock（启动期 keyring_self_check 会打告警）
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# dock 图标未读角标（badge.rs，2026-12-03）：版本对齐依赖树既有（tauri→objc2 链）
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile"] }
+objc2-foundation = { version = "0.3", features = ["NSString"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+# 任务栏图标未读角标（badge.rs，2026-12-03）：SetOverlayIcon + FlashWindowEx；
+# 版本对齐依赖树既有（tauri→windows 0.62），features 只开 badge 用到的头
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }

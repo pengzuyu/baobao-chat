@@ -51,7 +51,7 @@ import type {AgentBridge,
   RiskLevel,
   RunInfo,
   SessionStatus,
-  TurnUsage, TurnEndInfo} from './types';
+  TurnUsage, TurnEndInfo, UsageTotals, RollbackUsage} from './types';
 
 /** wire usage（snake_case）→ TurnUsage（D36：cached_tokens/model 可选，缺省=未知） */
 function mapTurnUsage(raw: { in?: number; out?: number; cached_tokens?: number; model?: string } | undefined): TurnUsage | undefined {
@@ -60,6 +60,21 @@ function mapTurnUsage(raw: { in?: number; out?: number; cached_tokens?: number; 
   if (typeof raw.cached_tokens === 'number') usage.cached = raw.cached_tokens;
   if (typeof raw.model === 'string' && raw.model) usage.model = raw.model;
   return usage;
+}
+
+/** wire usageTotals → UsageTotals（2026-12-03：会话累计用量，「缓存」会话平均口径；
+ *  字段缺省按 0 计——旧行为兼容） */
+function mapUsageTotals(raw: { in?: number; cached?: number; cachedIn?: number; calls?: number; cachedCalls?: number; model?: string } | undefined): UsageTotals | undefined {
+  if (!raw) return undefined;
+  const totals: UsageTotals = {
+    in: num(raw.in),
+    cached: num(raw.cached),
+    cachedIn: num(raw.cachedIn),
+    calls: num(raw.calls),
+    cachedCalls: num(raw.cachedCalls),
+  };
+  if (typeof raw.model === 'string' && raw.model) totals.model = raw.model;
+  return totals;
 }
 
 /** Tauri WebView 注入标记：存在才启用真实桥（否则 getAgentBridge() 回落 mock） */
@@ -251,12 +266,14 @@ export class TauriAgentBridge implements AgentBridge {
 
   async loadHistory(sessionId: string): Promise<HistoryLoadResult> {
     // RT session.history.result 原样透传（camelCase；items 缺省 []）；
-    // D36：lastUsage=WAL 最后一条 assistant.done 用量（重启后状态条恢复）
+    // D36：lastUsage=WAL 最后一条 assistant.done 用量（重启后状态条恢复）；
+    // 2026-12-03：sessionUsage=会话累计用量（「缓存」会话平均重启恢复）
     const rep = await invoke<{
       items?: HistoryItem[];
       lastUsage?: { in?: number; out?: number; cached_tokens?: number; model?: string };
+      sessionUsage?: { in?: number; cached?: number; cachedIn?: number; calls?: number; cachedCalls?: number; model?: string };
     }>('session_history', { sessionId });
-    return { items: rep.items ?? [], usage: mapTurnUsage(rep.lastUsage) };
+    return { items: rep.items ?? [], usage: mapTurnUsage(rep.lastUsage), totals: mapUsageTotals(rep.sessionUsage) };
   }
 
   async loadRunHistory(runId: string): Promise<HistoryItem[]> {
@@ -265,10 +282,14 @@ export class TauriAgentBridge implements AgentBridge {
     return rep.items ?? [];
   }
 
-  async rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<void> {
+  async rollbackMessage(sessionId: string, userIndex: number, expectText: string): Promise<RollbackUsage | undefined> {
     // RT session.rollback 回执透传（session.rollback.result；错误码 8002/8003/8001
-    // 由壳 request 通道 reject）
-    await invoke('session_rollback', { sessionId, userIndex, expectText });
+    // 由壳 request 通道 reject）。2026-12-03 增：回执带剩余用量，调用方覆盖本地用量表
+    const rep = await invoke<{
+      lastUsage?: { in?: number; out?: number; cached_tokens?: number; model?: string };
+      sessionUsage?: { in?: number; cached?: number; cachedIn?: number; calls?: number; cachedCalls?: number; model?: string };
+    }>('session_rollback', { sessionId, userIndex, expectText });
+    return { usage: mapTurnUsage(rep.lastUsage), totals: mapUsageTotals(rep.sessionUsage) };
   }
 
   async emergencyStop(): Promise<void> {

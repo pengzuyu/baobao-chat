@@ -14,7 +14,7 @@ pub use envelope::{
     PermissionMode, Preview, ProtocolError, RenewReason, ResolvedDecision, RiskLevel,
     RuntimeToHost, SessionListItem, SessionState, StreamChannel, SubagentPhase, SubagentResult,
     SubagentTraceItem, ThinkingLevel, ToolSource, ToolsReloadReason, TurnEndInfo, Usage,
-    WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
+    UsageTotals, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
 };
 // CodecError 定义于 codec 模块（envelope 内不再重复导出）
 pub use codec::CodecError;

@@ -15,10 +15,11 @@
 import { useEffect, useMemo } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
+import { invoke } from '@tauri-apps/api/core';
 import { Alert, Badge, ConfigProvider, Dropdown, Flex, Layout, Menu, message, theme, type MenuProps } from 'antd';
 import { Bell, Bot, BookUser, BrainCircuit, Check, Gauge, Mail, MessageCircle } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useAuthStore } from '../features/auth/store/auth';
+import { isTauriHost, useAuthStore } from '../features/auth/store/auth';
 import { useImStore } from '../features/im/store/im';
 import { wsClient } from '../shared/api/ws';
 import { qk } from '../shared/api/keys';
@@ -101,6 +102,14 @@ export function MainLayout() {
   const setThemeMode = useThemeStore((s) => s.setMode);
   // 总未读徽标：来自 IM store（99+ 封顶，D01 §8 红点规则）
   const totalUnread = useImStore((s) => s.convs.reduce((sum, c) => sum + (c.my?.unreadBadge ?? 0), 0));
+  // 应用图标角标（2026-12-03）：任务栏/dock 图标叠未读数（壳 win_set_badge，与左栏徽标
+  // 同源；壳内幂等，重复值零副作用）。纯浏览器形态无壳跳过。MainLayout 仅登录态渲染，
+  // 登录后挂载首次调用即校准上次登出的残留角标
+  const isTauri = isTauriHost();
+  useEffect(() => {
+    if (!isTauri) return;
+    void invoke('win_set_badge', { count: totalUnread }).catch(() => undefined);
+  }, [isTauri, totalUnread]);
   // 通知中心未读红点（全局中心自身的数据源；IM 内铃铛同源）
   const notifUnread = useUnreadNotificationCount();
   const isAdmin = useMemo(() => (user?.perms ?? []).some((p) => p.startsWith('admin')), [user]);

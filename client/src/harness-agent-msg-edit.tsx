@@ -65,6 +65,7 @@ let rollbackCalls = 0;
 // 前端截断本地流同口径）；其余走 mock 剧本
 getAgentBridge().rollbackMessage = async () => {
   rollbackCalls += 1;
+  return undefined; // 无用量回执（真实链路带剩余 WAL 投影；store 保留现值）
 };
 
 const dom = {

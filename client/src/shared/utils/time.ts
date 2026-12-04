@@ -23,6 +23,12 @@ export function dayKey(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/** 完整时间戳（详情弹窗等需要精确到秒的场景，D44 §6）：YYYY-MM-DD HH:mm:ss */
+export function formatFullTime(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /** 消息流日期分隔条文案 */
 export function formatDayDivider(ts: number): string {
   const d = new Date(ts);

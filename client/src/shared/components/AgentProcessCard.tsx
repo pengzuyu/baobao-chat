@@ -5,17 +5,21 @@
  *   （运行中·实时走秒/已完成/失败/已中断）；运行中边框主色高亮）
  * - 卡内「过程折叠区块」：摘要条（思考中/已深度思考 + 用时·N次LLM调用·N次工具执行·
  *   N个子agent）= 整块折叠开关——思考小卡×N/工具/中间正文全收此块
- * - 最终结论在卡内、过程块下方常开（markdown+流式光标）；actions 卡尾
+ *   （2026-12-03 思考小卡与工作台统一为单行 ticker ReasoningBlock）
+ * - 运行中：过程区默认展开，正文（结论段）按发生顺序就地渲染带流式光标——
+ *   2026-12-03 与工作台对齐，不再「最后一条拎到卡底被新正文反复替代」；
+ *   收口后过程折叠、最终结论在过程块下方常开；actions 卡尾
  * - 工作台（TurnBubble children=富交互明细）与 IM 落流卡（缺省 stages 投影）
  *   共用本组件，调整一处两端同步
  * D26 全量收口（2026-11-14）：agc-* 自研类退役——antd Collapse/Tag/Spin/Button +
  * theme.useToken() 内联；行为（折叠语义/流式光标/孤儿降级/统计口径）零改动。
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Collapse, Spin, Tag, Typography, theme } from 'antd';
-import { Bot, ChevronRight, ChevronUp, Code2, Lightbulb, Terminal } from 'lucide-react';
+import { Bot, ChevronRight, ChevronUp, Code2, Terminal } from 'lucide-react';
 import { MarkdownText } from './MarkdownText';
+import { ReasoningBlock } from './ReasoningBlock';
 
 /** 落流卡 stages 条目（D18 §4.1；服务端不透明透传，此为客户端投影类型） */
 export interface AgentStage {
@@ -69,54 +73,10 @@ export interface AgentCardBody {
   llm_calls?: number;
 }
 
-/** 思考卡：流式强制展开；本段思考结束自动折叠（change-my-life ThinkingCard 模式）。
- *  折叠态随卸载重置：外层（IM 迷你卡/过程区摘要条）折叠即卸载本卡，再展开
- *  重挂回初始态——已完成=折叠（省空间，2026-11-11 用户口径），仍在流式=展开。
- *  2026-11-11 导出共享：工作台回合气泡过程区同款复用（每段思考一张折叠小卡） */
-export function ThinkingCollapse({ text, streaming }: { text: string; streaming: boolean }) {
-  const { token } = theme.useToken();
-  const [expanded, setExpanded] = useState(streaming);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    setExpanded(streaming); // 思考结束自动收起；新一轮思考展开
-  }, [streaming]);
-  useEffect(() => {
-    if (!expanded || !streaming) return;
-    const el = bodyRef.current;
-    if (!el) return;
-    // 流式跟底经 rAF（2026-11-11 卡顿修复）：每 delta 直读 scrollHeight+写
-    // scrollTop=强制同步 layout；rAF 落到帧边界，同帧多次 text 更新合并
-    const raf = requestAnimationFrame(() => {
-      el.scrollTop = el.scrollHeight;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [text, expanded, streaming]);
-  return (
-    <Collapse
-      ghost
-      size="small"
-      activeKey={expanded ? ['t'] : []}
-      onChange={() => setExpanded((v) => !v)}
-      style={{ background: token.colorFillQuaternary, borderRadius: token.borderRadius, margin: '4px 0' }}
-      items={[
-        {
-          key: 't',
-          label: (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: streaming ? token.colorPrimary : token.colorTextSecondary }}>
-              <Lightbulb size={13} />
-              {streaming ? '思考中...' : '思考过程'}
-            </span>
-          ),
-          children: (
-            <div ref={bodyRef} style={{ maxHeight: 300, overflowY: 'auto' }}>
-              <pre style={{ margin: 0, fontSize: 12, lineHeight: 1.6, whiteSpace: 'pre-wrap', color: token.colorTextSecondary }}>{text}</pre>
-            </div>
-          ),
-        },
-      ]}
-    />
-  );
-}
+/** 思考卡（2026-12-03 退役）：原「流式整段展开、段末自动折叠」与工作台分叉，
+ *  用户拍板两端统一为「流式单行 ticker、完毕折叠」——IM 卡改用 shared ReasoningBlock
+ *  （同目录），本函数删除。 */
+
 
 /** 工具行（2026-11-12 终端行口径）：run_command 显示「终端」+ 命令（单行截断），
  *  其他工具=name+关键参数；展开体=命令条+结果区同一连续整体（2026-11-25 整卡化，
@@ -336,7 +296,9 @@ export function AgentProcessCard({ body, live, startedAt, staleAfterMs, actions,
   const showProcess = running || expanded || forceExpand === true;
 
   const lastConclusionIdx = body.stages.map((x) => x.t).lastIndexOf('conclusion');
-  const processStages = body.stages.filter((_, i) => i !== lastConclusionIdx);
+  // 运行中最后结论不切出（2026-12-03 与工作台同口径：正文按序下铺在 stages 原位，
+  // 不再「底部一条被新正文反复替代」）；收口后才切出折叠区、常开在卡底——现状不变
+  const processStages = running ? body.stages : body.stages.filter((_, i) => i !== lastConclusionIdx);
   const lastConclusion = lastConclusionIdx >= 0 ? body.stages[lastConclusionIdx] : null;
   const durMs = body.started_at && body.ended_at ? body.ended_at - body.started_at : null;
   // 统计：运行中不冻结用时（头部状态 chip 由 Elapsed 实时走秒）；收口后带冻结用时。
@@ -457,14 +419,29 @@ export function AgentProcessCard({ body, live, startedAt, staleAfterMs, actions,
                 {children ??
                   processStages.map((s, j) =>
                     s.t === 'thinking' ? (
-                      // streaming 用投影透传的精确旗标（本轮思考已收尾即折叠，不再
-                      // 启发式撑到下一阶段——2026-11-11 用户口径：一轮思考完就收）
-                      <ThinkingCollapse key={j} text={s.digest ?? ''} streaming={running && s.streaming === true} />
+                      // streaming 用投影透传的精确旗标（本轮思考已收尾即折叠——
+                      // 2026-12-03 起与工作台同款：流式只显单行 ticker，完毕折叠）
+                      <ReasoningBlock key={j} text={s.digest ?? ''} streaming={running && s.streaming === true} />
                     ) : s.t === 'tool' ? (
                       <ToolRow key={j} s={s} />
                     ) : (
                       <div key={j} style={{ margin: '6px 0' }}>
                         <MarkdownText text={s.md ?? ''} />
+                        {/* 流式光标挂就地渲染的末段结论（stages 最后一条且运行中） */}
+                        {running && s === body.stages[body.stages.length - 1] ? (
+                          <span
+                            aria-hidden
+                            style={{
+                              display: 'inline-block',
+                              width: 7,
+                              height: 15,
+                              marginLeft: 2,
+                              verticalAlign: 'text-bottom',
+                              background: token.colorPrimary,
+                              animation: 'agc-pulse 0.9s steps(2) infinite',
+                            }}
+                          />
+                        ) : null}
                       </div>
                     ),
                   )}
@@ -472,24 +449,11 @@ export function AgentProcessCard({ body, live, startedAt, staleAfterMs, actions,
             ) : null}
           </div>
         ) : null}
-        {/* 最终结论：卡内过程块下方常开（流式光标只挂末段结论） */}
-        {lastConclusion ? (
+        {/* 最终结论：卡内过程块下方常开——仅收口后（running 时已就地按序渲染，
+            不再重复拎底）；stale 孤儿卡按非运行处理，结论落此 */}
+        {!running && lastConclusion ? (
           <div style={{ position: 'relative' }}>
             <MarkdownText text={lastConclusion.md ?? ''} />
-            {running && lastConclusionIdx === body.stages.length - 1 ? (
-              <span
-                aria-hidden
-                style={{
-                  display: 'inline-block',
-                  width: 7,
-                  height: 15,
-                  marginLeft: 2,
-                  verticalAlign: 'text-bottom',
-                  background: token.colorPrimary,
-                  animation: 'agc-pulse 0.9s steps(2) infinite',
-                }}
-              />
-            ) : null}
           </div>
         ) : null}
       </div>

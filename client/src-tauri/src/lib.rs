@@ -9,6 +9,7 @@ pub mod agent_bridge;
 pub mod agent_commands;
 pub mod asset_grants;
 pub mod auth_commands;
+pub mod badge;
 pub mod brand;
 pub mod downloads;
 pub mod ext_agent;
@@ -295,6 +296,7 @@ pub fn run() {
             http_get_stub,
             win_minimize,
             open_devtools,
+            badge::win_set_badge,
             agent_commands::session_list,
             agent_commands::session_history,
             agent_commands::session_rollback,

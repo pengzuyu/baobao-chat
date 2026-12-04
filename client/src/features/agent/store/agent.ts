@@ -23,7 +23,7 @@ import type {
   TurnUsage,
 } from '../bridge/types';
 import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
-import type { AttachmentPayload, TurnEndInfo } from '../bridge/types';
+import type { AttachmentPayload, TurnEndInfo, UsageTotals, RollbackUsage } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
@@ -198,6 +198,10 @@ interface AgentState {
   modelBySession: Record<string, string>;
   /** sessionId → 最近一轮 LLM 用量（stream.done；D36 增 cached/model——输入框状态条） */
   usageBySession: Record<string, TurnUsage>;
+  /** sessionId → 会话累计模型用量（2026-12-03：stream.done 逐步累加，重开从
+   *  session.history.sessionUsage 起底，编辑回退用 rollback 回执覆盖——「缓存」
+   *  会话平均命中率的数据源；与 WAL assistant.done 行同源同数） */
+  usageTotalsBySession: Record<string, UsageTotals>;
   /** sessionId → run 记录（D16 §3.1 runs.list；子任务生命周期事件触发刷新） */
   runsBySession: Record<string, RunInfo[]>;
   /** D33 §3.2/§3.3：runId → 子 agent 过程流（subagentSpawn 播种 user 条目 +
@@ -812,6 +816,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   historyLoadedBySession: {},
   modelBySession: {},
   usageBySession: {},
+  usageTotalsBySession: {},
   runsBySession: {},
   thinkLevel: initialModelPref.think,
   modelPref: initialModelPref.model,
@@ -899,7 +904,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       return;
     }
     // 拉取期间可能已有新事件（乐观上屏/直播）→ 仅在仍为空时回填；
-    // D36：WAL 最后一条用量一并回填（重启后输入框状态条恢复）
+    // D36：WAL 最后一条用量一并回填（重启后输入框状态条恢复）；
+    // 2026-12-03：会话累计用量同源回填（「缓存」会话平均重启恢复）
     set((s) => ({
       historyLoadedBySession: { ...s.historyLoadedBySession, [sid]: true },
       ...((s.streams[sid] ?? []).length > 0
@@ -907,6 +913,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         : {
             streams: { ...s.streams, [sid]: res.items.map((it, i) => historyToStreamItem(sid, it, i)) },
             ...(res.usage ? { usageBySession: { ...s.usageBySession, [sid]: res.usage } } : {}),
+            ...(res.totals ? { usageTotalsBySession: { ...s.usageTotalsBySession, [sid]: res.totals } } : {}),
           }),
     }));
   },
@@ -991,6 +998,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         streams: prune(s.streams),
         modelBySession: prune(s.modelBySession),
         usageBySession: prune(s.usageBySession),
+        usageTotalsBySession: prune(s.usageTotalsBySession),
         runsBySession: prune(s.runsBySession),
         historyLoadedBySession: prune(s.historyLoadedBySession),
         dockActiveBySession: prune(s.dockActiveBySession),
@@ -1082,9 +1090,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (targetItem.kind !== 'user') return false;
     // WAL 侧定位：第 ordinal 条 user.text（流与 WAL 1:1，expectText 校验兜漂移）
     const ordinal = items.filter((it) => it.kind === 'user').findIndex((it) => it.key === target.userKey);
+    let rollbackUsage: RollbackUsage | undefined;
     try {
       // RT 物理删 WAL（含其后全部回答）+ 重建内存历史；命令同步回路，回执即刷新信号
-      await bridge.rollbackMessage(sid, ordinal, target.text);
+      rollbackUsage = await bridge.rollbackMessage(sid, ordinal, target.text);
     } catch (err) {
       // 回退失败（回合进行中 8002/消息已变化 8003 等）：编辑态清场，提示行走
       // resumeTurn 同款系统行；草稿由 Composer 快照还原
@@ -1099,6 +1108,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) => ({
       streams: { ...s.streams, [sid]: (s.streams[sid] ?? []).slice(0, idx) },
     }));
+    // 用量对齐（2026-12-03）：回执带剩余 WAL 投影——覆盖最近一次用量与会话累计表，
+    // 被删回合的量不再残留；字段缺席=删后无用量行（同步删除本地条目）；
+    // mock 桥无回执（整体 undefined）保留现值
+    if (rollbackUsage) {
+      set((s) => {
+        const usageBySession = { ...s.usageBySession };
+        if (rollbackUsage.usage) usageBySession[sid] = rollbackUsage.usage;
+        else delete usageBySession[sid];
+        const usageTotalsBySession = { ...s.usageTotalsBySession };
+        if (rollbackUsage.totals) usageTotalsBySession[sid] = rollbackUsage.totals;
+        else delete usageTotalsBySession[sid];
+        return { usageBySession, usageTotalsBySession };
+      });
+    }
     // embedded 会话：IM 侧同步清理被回退轮的提问气泡/agent 卡（本机 KV+local 消息）。
     // 重落判据=原消息来自 IM（live origin，或历史回放丢了 origin 但本机轮次记录可按
     // ts 匹配——纯工作台轮 KV 无记录不落）
@@ -1351,9 +1374,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // D36：cached/model 随 usage 一并替换（同一轮多步=最后一次调用为准）
           const same = prev && prev.in === event.usage.in && prev.out === event.usage.out
             && prev.cached === event.usage.cached && prev.model === event.usage.model;
+          // 会话累计同步累加（2026-12-03）：每条 stream.done ↔ 一条 assistant.done
+          // WAL 行（同源同数，llm_calls 同口径）；带 cached 的步进缓存三桶——
+          // cachedIn=这些步的 in 合计，「缓存」会话平均分母只含可比步
+          const pt = s.usageTotalsBySession[event.sessionId];
+          const u = event.usage;
+          const hasCached = typeof u.cached === 'number';
+          const totals: UsageTotals = {
+            in: (pt?.in ?? 0) + u.in,
+            cached: (pt?.cached ?? 0) + (hasCached ? u.cached! : 0),
+            cachedIn: (pt?.cachedIn ?? 0) + (hasCached ? u.in : 0),
+            calls: (pt?.calls ?? 0) + 1,
+            cachedCalls: (pt?.cachedCalls ?? 0) + (hasCached ? 1 : 0),
+            model: u.model ?? pt?.model,
+          };
           return {
             streams: { ...s.streams, [event.sessionId]: list },
             usageBySession: same ? s.usageBySession : { ...s.usageBySession, [event.sessionId]: event.usage },
+            usageTotalsBySession: { ...s.usageTotalsBySession, [event.sessionId]: totals },
           };
         }
         case 'error': {

@@ -3017,7 +3017,11 @@ fn rollback_to_user_truncates_wal_and_allows_next_turn() {
     );
 
     // 回退第 0 条：两条 user.text 及其后全部事件删除（含 session.start 保留）
-    mgr.rollback_to_user("s-rb", 0, "第一个问题").unwrap();
+    let outcome = mgr.rollback_to_user("s-rb", 0, "第一个问题").unwrap();
+    // 回执带剩余用量投影（2026-12-03）：全删后应为零值 totals（前端据此覆盖本地表）
+    assert_eq!(outcome.session_usage.calls, 0);
+    assert_eq!(outcome.session_usage.in_tokens, 0);
+    assert_eq!(outcome.last_usage, None);
     {
         let store = store.lock().unwrap();
         let left = store.events_after("s-rb", 0, 10_000).unwrap();
