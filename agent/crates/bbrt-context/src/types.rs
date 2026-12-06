@@ -10,7 +10,12 @@ use thiserror::Error;
 
 use crate::budget::estimate_tokens;
 
-/// 工具调用展示摘要（进入上下文的精简形态；完整 args 不回上下文）
+/// 工具调用记录（assistant 轮携带；进上下文的回放形态）
+///
+/// 2026-12-05 起分两份：`arguments` 是模型给出的原始参数 JSON 串，随历史原样
+/// 回传——模型每一步都看得到自己之前读了哪个文件、跑了什么命令；`args_digest`
+/// 只是展示/摘要用的摘要串，不进请求。此前只有 digest、回传时 arguments 落
+/// 空串，模型只能从工具结果反推自己调过什么。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallRecord {
@@ -20,6 +25,10 @@ pub struct ToolCallRecord {
     pub name: String,
     /// 展示用参数摘要（如折叠后的 JSON 片段）
     pub args_digest: String,
+    /// 模型给出的原始参数 JSON 串（回传用）。空串=来源没有可回放的参数
+    /// （D33 前的旧 WAL 行）；回传层落 "{}" 占位
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub arguments: String,
 }
 
 /// 用户轮附件类型（与协议 `Attachment.kind` 同构）
@@ -93,8 +102,15 @@ pub enum Round {
     Assistant {
         /// 文本内容
         content: String,
-        /// 本轮发起的工具调用（展示摘要形态）
+        /// 本轮发起的工具调用（含回传用的原始参数）
         tool_calls: Vec<ToolCallRecord>,
+        /// 本轮的思考内容（2026-12-05 回传）：上游在响应增量里给的 reasoning
+        /// 原文，随 assistant 消息原样回传——GLM 系交错思考要求工具结果连同
+        /// reasoning_content 一并返回，不回传则工具循环里模型没有思考通道
+        /// （真机实证：紧跟工具结果的步骤只有 7.6% 带思考）。空串=上游没给
+        /// （关思考的轮次/纯文本模型）。原样存、原样回，不截断不改写
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        thinking: String,
     },
     /// 工具执行结果轮（回填给模型的摘要形态）
     Tool {
@@ -121,14 +137,19 @@ impl Round {
             Round::Assistant {
                 content,
                 tool_calls,
+                thinking,
             } => {
+                // 回传形态的口径：content + 思考 + 每个调用的 id/name/原始参数
+                // （args_digest 不进请求，不计）——思考是随请求真实发出的 token，
+                // 不计会让压缩判定与校准系数系统性偏低
                 estimate_tokens(content)
+                    + estimate_tokens(thinking)
                     + tool_calls
                         .iter()
                         .map(|c| {
                             estimate_tokens(&c.id)
                                 + estimate_tokens(&c.name)
-                                + estimate_tokens(&c.args_digest)
+                                + estimate_tokens(&c.arguments)
                         })
                         .sum::<usize>()
             }
@@ -167,17 +188,19 @@ mod tests {
             attachments: Vec::new(),
         }; // 2 + 1 = 3
         assert_eq!(u.est_tokens(), 3);
-        // Assistant：content + 每个 tool_call 的 id/name/args_digest
+        // Assistant：content + 思考 + 每个 tool_call 的 id/name/原始参数
+        // （args_digest 不进请求，不计）
         let a = Round::Assistant {
             content: "abcdefgh".to_string(), // 2
             tool_calls: vec![ToolCallRecord {
                 id: "call_1".to_string(),        // 2
                 name: "read_file".to_string(),   // 3
-                args_digest: "你好".to_string(), // 2
+                args_digest: "你好".to_string(), // 展示摘要：不计
+                arguments: "你好".to_string(),   // 2
             }],
+            thinking: "先看".to_string(), // 2
         };
-        assert_eq!(a.est_tokens(), 2 + 2 + 3 + 2);
-        // Tool：call_id + name + summary
+        assert_eq!(a.est_tokens(), 2 + 2 + 2 + 3 + 2);
         let t = Round::Tool {
             call_id: "call_1".to_string(),
             name: "read_file".to_string(),
@@ -194,12 +217,16 @@ mod tests {
                 id: "t1".to_string(),
                 name: "read_file".to_string(),
                 args_digest: "{...}".to_string(),
+                arguments: r#"{"path":"a.rs"}"#.to_string(),
             }],
+            thinking: "想一想".to_string(),
         };
         let j = serde_json::to_string(&r).unwrap();
         assert!(j.contains(r#""type":"assistant""#));
         assert!(j.contains(r#""toolCalls""#));
         assert!(j.contains(r#""argsDigest""#));
+        assert!(j.contains(r#""arguments":"{\"path\":\"a.rs\"}""#));
+        assert!(j.contains(r#""thinking":"想一想""#));
         let back: Round = serde_json::from_str(&j).unwrap();
         assert_eq!(back, r);
 
@@ -211,5 +238,28 @@ mod tests {
         let j = serde_json::to_string(&t).unwrap();
         assert!(j.contains(r#""callId":"c1""#));
         assert_eq!(serde_json::from_str::<Round>(&j).unwrap(), t);
+    }
+
+    /// 2026-12-05 之前落盘的轮次没有 thinking/arguments 两个字段：反序列化按
+    /// 空串兼容；空串序列化时省略（无思考/无参数的轮次线上形态不变）
+    #[test]
+    fn serde_旧轮次缺新字段按空串兼容() {
+        let old = r#"{"type":"assistant","content":"好的","toolCalls":[{"id":"c1","name":"read_file","argsDigest":"abcd"}]}"#;
+        let r: Round = serde_json::from_str(old).unwrap();
+        match &r {
+            Round::Assistant {
+                content,
+                tool_calls,
+                thinking,
+            } => {
+                assert_eq!(content, "好的");
+                assert!(tool_calls[0].arguments.is_empty());
+                assert!(thinking.is_empty());
+            }
+            _ => panic!("应为 assistant 轮"),
+        }
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(!j.contains("thinking"), "空思考应省略: {j}");
+        assert!(!j.contains("arguments"), "空参数应省略: {j}");
     }
 }

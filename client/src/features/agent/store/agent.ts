@@ -28,6 +28,7 @@ import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
 import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
 import type { StripItem } from '../../../shared/attachments/components';
+import { directRefModel, resolveContextWindow, upstreamModel } from '../../../shared/utils/modelContext';
 
 /** 会话流条目（UI 投影模型；stream.delta 增量拼进 agentText/reasoning 尾项） */
 export type StreamItem =
@@ -400,6 +401,35 @@ function persistModelContextOverrides(overrides: Record<string, number>): void {
   } catch {
     /* 持久化失败静默——仅本次会话生效 */
   }
+}
+
+/** 已通报 runtime 的窗口（session → source:model@tokens）：同一值不重复发 */
+const contextWindowSent = new Map<string, string>();
+
+/**
+ * 会话模型上下文窗口通报 runtime（2026-12-05）：压缩阈值按模型真实窗口走，窗口值
+ * 与用量条同源（桌面端上下文注册表：本机覆盖 > 内置预设）。
+ * - 会话当前模型是直达引用 → 按引用里的模型名解析（source=ref，对之后的请求恒成立）；
+ * - 否则只能用上游回报过的实际模型名（source=upstream）。该回报名是否出自当前模型
+ *   由 runtime 裁决：回合中不能切模型，stream.done 当下必是；读历史拿到的可能属于
+ *   切模型之前的上一个模型，runtime 不采。
+ * 同一会话同一值只发一次；本机覆盖变更时整表作废（见 setModelContextOverride）
+ */
+function syncContextWindow(sid: string, input: { modelOverride?: string; upstreamModel?: string }): void {
+  const refModel = directRefModel(input.modelOverride);
+  const model = refModel ?? upstreamModel(input.upstreamModel);
+  if (!model) return;
+  const source: 'ref' | 'upstream' = refModel ? 'ref' : 'upstream';
+  const resolved = resolveContextWindow(model, useAgentStore.getState().modelContextOverrides);
+  if (!resolved) return;
+  const key = `${source}:${model}@${resolved.tokens}`;
+  if (contextWindowSent.get(sid) === key) return;
+  contextWindowSent.set(sid, key);
+  void getAgentBridge()
+    .setModelContextWindow(sid, model, resolved.tokens, source)
+    .catch(() => {
+      contextWindowSent.delete(sid); // 失败下次重报
+    });
 }
 
 /** 会话未读（2026-12-02 用户口径）：回合在用户没在看的会话里收口 → 左栏状态点换色
@@ -916,6 +946,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             ...(res.totals ? { usageTotalsBySession: { ...s.usageTotalsBySession, [sid]: res.totals } } : {}),
           }),
     }));
+    // 重开旧会话：按最后一条用量的上游回报名解析并通报。此时 runtime 尚未装载该
+    // 会话（首条消息才触发复活）——通报先记在待套用表；回报名若属于切模型之前的
+    // 上一个模型，runtime 按事件先后不采
+    syncContextWindow(sid, { modelOverride: get().modelBySession[sid], upstreamModel: res.usage?.model });
   },
 
   setThinkLevel: (level) => {
@@ -938,6 +972,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       persistModelContextOverrides(next);
       return { modelContextOverrides: next };
     });
+    // 已通报的窗口作废；当前会话按新值重报（默认档会话等下一次 stream.done 带上游
+    // 回报名再报——手里的回报名未必出自当前模型）
+    contextWindowSent.clear();
+    const sid = get().activeSessionId;
+    if (sid) syncContextWindow(sid, { modelOverride: get().modelBySession[sid] });
   },
 
   createSession: async (opts) => {
@@ -969,6 +1008,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       // 新建即无历史：直接置已回填（工作台进会话首帧即居中输入框，不经加载态）
       historyLoadedBySession: { ...s.historyLoadedBySession, [meta.id]: true },
     }));
+    // 直达引用的模型窗口建会话即通报；默认档要等首个响应里的上游回报名
+    syncContextWindow(meta.id, { modelOverride: meta.modelOverride });
     return meta;
   },
 
@@ -1365,6 +1406,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       if (event.state === 'running' && !localTurns.delete(event.sessionId)) void backfillTurnUserLine(event.sessionId);
     } else if (event.type === 'error') {
       localTurns.delete(event.sessionId); // 本轮被拒不会再有 running：登记即作废
+    }
+    if (event.type === 'streamDone') {
+      // 本步响应出自当前模型（回合中切模型被 runtime 跳过）：上游回报名解析的窗口
+      // 对之后的请求成立，通报 runtime（同一值只报一次）
+      syncContextWindow(event.sessionId, {
+        modelOverride: useAgentStore.getState().modelBySession[event.sessionId],
+        upstreamModel: event.usage.model,
+      });
+    } else if (event.type === 'modelSwitched') {
+      // 切模型后旧通报作废；新模型是直达引用则当场按引用重报
+      contextWindowSent.delete(event.sessionId);
+      syncContextWindow(event.sessionId, { modelOverride: event.modelOverride ?? DEFAULT_MODEL_KEY });
     }
     set((s) => {
       switch (event.type) {

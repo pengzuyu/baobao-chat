@@ -95,6 +95,22 @@ export function presetContextWindow(modelId: string | undefined): number | undef
   return best?.tokens;
 }
 
+/** 档位别名（非真实模型名，不能用于上下文预设匹配）。2026-11-26 单档化新增 default；
+ *  fast/strong 保留以识别历史 WAL 用量行里的旧别名 */
+const TIER_ALIAS = /^bbc-(default|fast|strong|auto|embed|rerank)$/;
+
+/** 直达引用 `p:<provider>:<model>` 里的模型名；不是直达引用 → undefined */
+export function directRefModel(modelRef: string | undefined): string | undefined {
+  if (!modelRef?.startsWith('p:')) return undefined;
+  const parts = modelRef.split(':');
+  return parts.length >= 3 && parts[2] ? parts[2] : undefined;
+}
+
+/** 上游回报的实际模型名（stream.done.usage.model）；档位别名/缺失 → undefined */
+export function upstreamModel(usageModel: string | undefined): string | undefined {
+  return usageModel && !TIER_ALIAS.test(usageModel.trim().toLowerCase()) ? usageModel : undefined;
+}
+
 /** 本机覆盖归一（键统一小写；值须为正整数 tokens） */
 export function normalizeModelId(modelId: string): string {
   return modelId.trim().toLowerCase();

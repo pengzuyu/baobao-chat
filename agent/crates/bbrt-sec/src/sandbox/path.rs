@@ -2,6 +2,7 @@
 //!
 //! 职责：
 //! - 工作区白名单：允许多根 + 例外可写目录（如专用临时目录）；写越界 → 8020；
+//! - 恒可信读根（read_roots，2026-12-04）：只供读授权层判「界内」，不进写白名单；
 //! - realpath 符号链接逃逸检查：词法上在工作区内、解析后越出 → 8024
 //!   （读场景全盘可读、敏感清单拒读是 B10 的"敏感读"层语义）；
 //! - 敏感文件默认拒读（09 §7.2 拒读清单）：`.env*` / `*.pem` / `id_rsa*` /
@@ -85,7 +86,7 @@ pub enum PathError {
     },
 }
 
-/// L2 路径策略：工作区多根 + 例外目录
+/// L2 路径策略：工作区多根 + 例外目录 + 恒可信读根
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PathPolicy {
@@ -93,6 +94,13 @@ pub struct PathPolicy {
     pub workspace_roots: Vec<PathBuf>,
     /// 例外可写目录（临时目录/缓存等，写白名单=roots+exceptions）
     pub writable_exceptions: Vec<PathBuf>,
+    /// 恒可信读根（2026-12-04 拍板：可信读区=用户的工作文件）——用户工作空间 ∪
+    /// 工作台已登记项目，由 bbrt-tools pipeline 按会话装配。**只进读授权层的
+    /// 界内判定**（builtin/read_access.rs 的 inside_roots），不进写白名单：
+    /// [`PathPolicy::validate`] 的 Write 意图不看这里。与会话当前工作根无关——
+    /// 项目会话读用户工作空间、跨项目读都不弹读审批卡，但写仍只有当前根
+    #[serde(default)]
+    pub read_roots: Vec<PathBuf>,
     /// 用户显式授权可读的敏感文件（09 §7.2：按文件授权后可读，值仍打码）
     pub readable_exceptions: Vec<PathBuf>,
 }
@@ -103,11 +111,12 @@ impl PathPolicy {
         Self::default()
     }
 
-    /// 单根 + 例外可写目录的便捷构造
+    /// 单根 + 例外可写目录的便捷构造（无恒可信读根）
     pub fn with_roots(roots: Vec<PathBuf>, writable_exceptions: Vec<PathBuf>) -> Self {
         Self {
             workspace_roots: roots,
             writable_exceptions,
+            read_roots: Vec::new(),
             readable_exceptions: Vec::new(),
         }
     }
@@ -333,6 +342,28 @@ mod tests {
             policy.validate(&outside.path().join("z"), PathIntent::Write),
             Err(PathError::OutsideWorkspace { .. })
         ));
+    }
+
+    /// 恒可信读根不进写白名单（2026-12-04）：读根目录下写仍 8020；会话根照常可写；
+    /// 旧 JSON（无 readRoots 键）反序列化不报错
+    #[test]
+    fn read_roots_never_enter_write_whitelist() {
+        let ws = TempDir::new("rrws");
+        let user_ws = TempDir::new("rruser");
+        let policy = PathPolicy {
+            read_roots: vec![user_ws.path().clone()],
+            ..PathPolicy::with_roots(vec![ws.path().clone()], vec![])
+        };
+        assert!(matches!(
+            policy.validate(&user_ws.path().join("x.txt"), PathIntent::Write),
+            Err(PathError::OutsideWorkspace { .. })
+        ));
+        assert!(policy
+            .validate(&ws.path().join("y.txt"), PathIntent::Write)
+            .is_ok());
+        let legacy = r#"{"workspaceRoots":["/w"],"writableExceptions":[],"readableExceptions":[]}"#;
+        let p: PathPolicy = serde_json::from_str(legacy).unwrap();
+        assert!(p.read_roots.is_empty());
     }
 
     #[test]

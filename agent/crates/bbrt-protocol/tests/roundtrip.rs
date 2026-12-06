@@ -7,7 +7,8 @@ use std::io::Cursor;
 
 use bbrt_protocol::{
     read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption,
-    ClarifyResolution, CodecError, CompactionPhase, Decision, EndReason, Envelope, GrantScope,
+    ClarifyResolution, CodecError, CompactionPhase, ContextWindowSource, Decision, EndReason,
+    Envelope, GrantScope,
     HistoryItem, HostToRuntime, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope,
     ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason,
     ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, SubagentPhase,
@@ -117,6 +118,13 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
             session_id: Some("s1".into()),
             model: Some("p:2:deepseek-chat".into()),
             reason: Some("user".into()),
+        },
+        // 2026-12-05 模型上下文窗口通报（宿主→RT，NTF）
+        HostToRuntime::ModelContextWindow {
+            session_id: "s1".into(),
+            model: "glm-5.4".into(),
+            context_window: 1_048_576,
+            source: ContextWindowSource::Ref,
         },
         // D33 §3.3：run 历史回放
         HostToRuntime::RunHistory {
@@ -389,8 +397,8 @@ fn roundtrip_all_host_to_runtime() {
     let all = all_host_to_runtime();
     assert_eq!(
         all.len(),
-        19,
-        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback（委派 delegate.* 已随委派域退役，run.cancel 取代）"
+        20,
+        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback + 2026-12-05 model.context_window（委派 delegate.* 已随委派域退役，run.cancel 取代）"
     );
     for msg in &all {
         roundtrip(msg);
@@ -1854,4 +1862,34 @@ fn golden_mcp_config_accepts_host_camelcase_wire() {
     let test_req = json!({"type":"mcp.test","server":{"name":"phebs","transport":{"kind":"http","baseUrl":"http://phebs/api/mcp"}}});
     let parsed: HostToRuntime = serde_json::from_value(test_req).expect("mcp.test 包装必须可解析");
     assert!(matches!(parsed, HostToRuntime::McpTest { .. }));
+}
+
+/// model.context_window 线格式锁定（2026-12-05）：壳侧是手拼 JSON
+/// （agent_commands.rs：sessionId/model/contextWindow/source），键名须与枚举
+/// 的 camelCase 逐字对上——带下划线的键在 serde 侧不折叠，拼错=整段静默丢弃
+#[test]
+fn golden_model_context_window() {
+    let msg = HostToRuntime::ModelContextWindow {
+        session_id: "s1".into(),
+        model: "glm-5.4".into(),
+        context_window: 1_048_576,
+        source: ContextWindowSource::Upstream,
+    };
+    golden(
+        &msg,
+        json!({"type":"model.context_window","sessionId":"s1","model":"glm-5.4","contextWindow":1048576,"source":"upstream"}),
+    );
+    let parsed: HostToRuntime = serde_json::from_value(json!({
+        "type":"model.context_window","sessionId":"s1","model":"glm-5.4","contextWindow":1048576,"source":"ref"
+    }))
+    .expect("壳侧手拼形态必须可解析");
+    assert_eq!(
+        parsed,
+        HostToRuntime::ModelContextWindow {
+            session_id: "s1".into(),
+            model: "glm-5.4".into(),
+            context_window: 1_048_576,
+            source: ContextWindowSource::Ref,
+        }
+    );
 }

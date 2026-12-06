@@ -925,6 +925,7 @@ fn summarizer_trait_object_compatible() {
             arguments: "{}".into(),
         }],
         tool_call_id: None,
+        reasoning_content: None,
     };
 }
 

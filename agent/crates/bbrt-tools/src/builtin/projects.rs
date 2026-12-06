@@ -13,6 +13,9 @@
 //!
 //! 可用范围：只对「未绑定项目的任务会话」开放——项目会话保持 D19 的项目隔离
 //! （A 项目会话不改 B 项目），IM 唤起的 embedded 会话不开放（聊天上下文含他人消息）。
+//!
+//! 读不设这层墙（2026-12-04 恒可信读区）：已登记项目对任何会话都是免审批可读，
+//! 与是否采纳无关（见 pipeline `trusted_read_roots`）；采纳只决定写落在哪个根。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,8 +38,9 @@ pub fn list_projects_def() -> ToolDef {
         name: "list_projects".into(),
         description: "List the projects registered in your workbench: name, path, whether it is \
                       a git repository, session count and last opened time. Use when the user \
-                      asks what projects they have or are working on. To read or modify files \
-                      inside one of them from a task session, call use_project with its path"
+                      asks what projects they have or are working on. Reading files in any of \
+                      them needs no approval; to modify files inside one of them from a task \
+                      session, call use_project with its path"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -53,9 +57,10 @@ pub fn use_project_def() -> ToolDef {
         description: "Switch the working root of this task session to a project registered in \
                       the workbench (call list_projects first to get exact paths). After a \
                       successful call, file tools, commands and git operate inside that project \
-                      — it can be read and written there, while paths outside it (including the \
-                      user workspace) are rejected — and memory saves go to that project's \
-                      partition. \
+                      — it can be read and written there, while writing outside it (including \
+                      the user workspace) is rejected; reading the user workspace and the \
+                      other registered projects stays allowed without approval, and memory \
+                      saves go to that project's partition. \
                       Only projects the user has already opened in the workbench can be adopted. \
                       Call it again without path to return to the default user workspace. Not \
                       available in project-bound or chat-invoked sessions"
@@ -244,9 +249,11 @@ pub(crate) fn use_project(
     registry.set(session_id, Some(PathBuf::from(&ws.path)));
     Ok(ok_output(format!(
         "Working root switched to project \"{}\" ({}). From now on file tools, commands and git \
-         operate inside this project — paths resolve there and anything outside it (including \
-         the user workspace) is rejected; memory saves go to this project's partition. Call \
-         use_project again without path to return to the default user workspace.",
+         operate inside this project — paths resolve there and writing anything outside it \
+         (including the user workspace) is rejected; reading the user workspace and the other \
+         registered projects remains allowed without approval; memory saves go to this \
+         project's partition. Call use_project again without path to return to the default \
+         user workspace.",
         ws.name, ws.path
     )))
 }

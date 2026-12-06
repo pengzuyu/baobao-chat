@@ -243,6 +243,10 @@ export class TauriAgentBridge implements AgentBridge {
     await invoke('agent_switch_model', { sessionId, model: model ?? null });
   }
 
+  async setModelContextWindow(sessionId: string, model: string, contextWindow: number, source: 'ref' | 'upstream'): Promise<void> {
+    await invoke('agent_model_context_window', { sessionId, model, contextWindow, source });
+  }
+
   async resume(sessionId: string): Promise<void> {
     await invoke('agent_resume', { sessionId });
   }

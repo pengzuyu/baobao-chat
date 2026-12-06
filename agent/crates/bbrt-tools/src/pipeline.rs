@@ -145,17 +145,16 @@ impl PipelineExecutor {
     ///   工作空间——原 8020 整体拒绝废除；沙箱根=该目录，越界仍 8020 词法+内核双拦）；
     /// - 未装配表/未登记会话 → 兜底全局 env（单测/嵌入式旧行为；子代理按主会话
     ///   路由沙箱登记阶段二）。
+    ///
+    /// 2026-12-04：已登记会话的 env 另带恒可信读根（见 [`Self::trusted_read_roots`]）
+    /// ——只影响读授权的界内判定，写白名单仍是上面的单根。
     fn session_env(&self, session_id: &str) -> ExecEnv {
         let Some(reg) = &self.config.session_workspaces else {
             return self.env.clone();
         };
         let ws = match reg.get(session_id) {
             None => return self.env.clone(),
-            Some(None) => self
-                .config
-                .default_workspace
-                .clone()
-                .unwrap_or_else(bbrt_sec::sandbox::default_user_workspace),
+            Some(None) => self.user_workspace(),
             Some(Some(ws)) => ws.clone(),
         };
         // 首用确保目录存在（用户工作区可能尚未创建；项目目录天然存在）
@@ -164,12 +163,42 @@ impl PipelineExecutor {
         let mut env = self.env.clone();
         env.workspace = real.clone();
         env.path_policy = self.policy_for(&real);
+        // 恒可信读根每次取新鲜值（用户随时登记/移除项目）：policy_for 的按根缓存
+        // 只存写白名单，读根不进缓存
+        env.path_policy.read_roots = self.trusted_read_roots();
         // 读授权句柄（2026-11-26 读审批化）：绑定该会话——附件/审批票据按会话隔离
         env.read_access = Some(Arc::new(builtin::read_access::SessionReadAccess {
             session_id: session_id.to_string(),
             access: Arc::clone(&self.read_access),
         }));
         env
+    }
+
+    /// 当前用户的默认工作空间（日常会话的沙箱根；2026-12-04 起同时是恒可信读根）
+    fn user_workspace(&self) -> std::path::PathBuf {
+        self.config
+            .default_workspace
+            .clone()
+            .unwrap_or_else(bbrt_sec::sandbox::default_user_workspace)
+    }
+
+    /// 恒可信读根（2026-12-04 用户拍板，口径按类划：可信读区=用户的工作文件，
+    /// 不含应用内部状态）：用户工作空间 ∪ 工作台已登记项目目录。
+    ///
+    /// 与会话当前工作根无关——项目会话读用户工作空间、A 项目会话读 B 项目、任务
+    /// 会话未采纳先读，都不弹读审批卡；用户数据目录下的运行库/记忆/插件与 MCP
+    /// 配置不在其中。只进读授权的界内判定（`PathPolicy::read_roots`）：写白名单仍
+    /// 只有会话当前根+例外目录，项目会话写用户工作空间照旧 8020（「写一次一个」
+    /// 不变）。登记表每次取新鲜值（与 list_projects 同口径——用户随时登记/移除
+    /// 项目）；读登记表失败=只少放行不少拦截，读根退化为仅用户工作空间。
+    fn trusted_read_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = vec![self.user_workspace()];
+        if let Some(store) = &self.config.store {
+            if let Ok(rows) = builtin::lock_store(store).list_workspaces() {
+                roots.extend(rows.into_iter().map(|w| std::path::PathBuf::from(w.path)));
+            }
+        }
+        roots
     }
 
     /// 会话执行环境 + 当前档位覆写（读审批化：full-auto 工作区外非敏感读放行的
@@ -550,7 +579,7 @@ impl ToolExecutor for PipelineExecutor {
                                     )
                                 } else {
                                     format!(
-                                        "Agent 想读取工作区外的文件（{}）——不在当前工作区内",
+                                        "Agent 想读取工作区外的文件（{}）——不在当前工作区、用户工作空间和已登记项目内",
                                         path.display()
                                     )
                                 },

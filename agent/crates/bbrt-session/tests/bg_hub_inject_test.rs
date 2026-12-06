@@ -97,7 +97,9 @@ fn deps(model: Arc<CaptureModel>, sink: Arc<CollectSink>) -> LoopDeps {
 }
 
 /// park→drain→inject_bg_join→下一轮组装：后台完成的内部子 agent 摘要以
-/// subagent.join 轮次进入模型消息（tool_call_id=name:run_id、content=摘要）
+/// subagent.join 轮次进入模型消息（tool_call_id=裸 run_id、content=摘要）。
+/// 归属 id 2026-12-05 起不带工具名前缀：须与 assistant.tool_calls[].id 逐字
+/// 相等，严格上游才认（旧写法「name:run_id」当时被网关整段丢弃、上游没见过）
 #[test]
 fn hub_park_drain_inject_feeds_model_next_turn() {
     let sink = Arc::new(CollectSink::default());
@@ -131,9 +133,7 @@ fn hub_park_drain_inject_feeds_model_next_turn() {
     let seen = model.seen.lock().unwrap().clone();
     let injected = seen.iter().any(|msgs| {
         msgs.iter().any(|m| {
-            m.tool_call_id
-                .as_deref()
-                .is_some_and(|t| t.starts_with("subagent.join:agent-9f1e2d3c"))
+            m.tool_call_id.as_deref() == Some("agent-9f1e2d3c")
                 && m.content.text().contains("定位到 3 处")
         })
     });

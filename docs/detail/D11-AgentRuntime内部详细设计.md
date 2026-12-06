@@ -351,6 +351,11 @@ estimate()：启发式（CJK 1字≈1token / ASCII 4字符≈1token）+ 每模�
 弹性规则：技能/项目块未用满时，余量让渡给历史+工具结果（按 4:3）；任何区块不得挤占 T_out
 ```
 
+> **2026-12-05 修订（窗口来源与回放计量）**
+> - `W` 不再恒取默认 128k，改由**宿主通报**（NTF `model.context_window`，2026-12-05 用户拍板「按模型本身窗口、用 client 预设」）：前端按桌面端上下文注册表解析会话当前模型的真实窗口（`shared/utils/modelContext.ts`：本机覆盖 > 内置预设，与用量条同源，单一事实源），经壳 `agent_model_context_window` 原样转发；runtime 以它为 `W`，**不封顶**——标称 1M 窗口的 glm-5.4 软上限 ≈ 49.5 万 token（此前恒按 128k，6 万即压缩=真实窗口的 6%）。宿主没通报的回落 128k。触发点：建会话/切模型回执（会话模型是直达引用时按引用里的模型名，`source=ref`）、每次 `stream.done`（默认档只能用上游回报的实际模型名，`source=upstream`）、打开旧会话读历史（runtime 尚未装载→先进待套用表，装载时套用）、本机覆盖变更。**采信规则**：`ref` 恒采信；`upstream` 只在「最近一次响应出自当前模型」时采信（runtime 内存标记：切模型清、每步响应置；复活/回退会话由 WAL 里最后一条 `assistant.done` 与 `model.switched` 的先后重算）——切过模型还没收到响应时宿主手里是上一个模型的回文名，窗口对新模型不成立。采信结果落 WAL 行 `model.window`（`applied`=live/start/rejected）供排障。
+> - assistant 轮的估算计入**思考全文**与工具调用的**原始参数**（`arguments`）——二者都随请求真实回传，不计会让压缩判定与校准系数系统性偏低；`args_digest` 只是展示摘要，不进请求、不计。
+> - **回放形态**（修「模型看不到自己的历史」）：assistant 消息带 `reasoning_content`（上游给过的思考原文，逐字节不改）与 `tool_calls[].arguments` 原文；tool 消息的 `tool_call_id` 是裸调用 id，须与 `tool_calls[].id` 逐字相等（严格上游校验）。此前思考不入史、arguments 回放为空串、归属 id 带「工具名:」前缀。主循环、探查子 agent、专家执行体同口径；重启恢复出的轮次带思考（`assistant.thinking` 行）与脱敏后的参数（坏行落 `{}`）。v1 不清理旧轮思考（同 hermes），上下文涨幅真机量过后再定清理策略（并入 compaction 分级改造）。
+
 ### 5.2 compaction 算法伪码
 
 ```

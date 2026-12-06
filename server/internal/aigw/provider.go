@@ -13,22 +13,70 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 // ChatMessage OpenAI 兼容消息（透传形态；网关只读不组装，§1.2-6）
 type ChatMessage struct {
-	Role       string         `json:"role"`
-	Content    any            `json:"content"` // string 或分段数组（透传）
-	ToolCalls  []ToolCallMsg  `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	Name       string         `json:"name,omitempty"`
-	Raw        map[string]any `json:"-"`
+	Role       string        `json:"role"`
+	Content    any           `json:"content"` // string 或分段数组（透传）
+	ToolCalls  []ToolCallMsg `json:"tool_calls,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+	Name       string        `json:"name,omitempty"`
+	// 思考内容（2026-12-05）：assistant 消息携带时原样透传上游——GLM 系交错思考
+	// 要求工具结果连同 reasoning_content 一并回传，DeepSeek/Qwen/Kimi 同类要求。
+	// 指针：区分「没带」与「带了空串」，不替调用方改写
+	ReasoningContent *string        `json:"reasoning_content,omitempty"`
+	Raw              map[string]any `json:"-"`
+}
+
+// UnmarshalJSON 兼容两种入站键名（2026-12-05 接缝修复）。
+//
+// Runtime（D11 §2.7，bbrt-aigw ChatMessage）发的是 camelCase：`toolCalls` /
+// `toolCallId`；本结构体标签是 OpenAI 的 snake_case。encoding/json 的键匹配只
+// 忽略大小写、不忽略下划线——camelCase 键此前整体落空：上游收到的 assistant
+// 消息没有 tool_calls、tool 消息没有 tool_call_id，模型每一步看到的「自己的
+// 历史」是一串空 assistant 消息与无归属的工具结果（两半各自测试都绿：服务端
+// 测试手写的是 snake_case，Runtime 测试的假网关读原始请求体）。标准键在场时
+// 以标准键为准。
+func (m *ChatMessage) UnmarshalJSON(b []byte) error {
+	type plain ChatMessage // 影子类型：不带方法，按 snake_case 标签解码
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		return err
+	}
+	alias := func(snake, camel string, dst any) error {
+		if _, ok := keys[snake]; ok {
+			return nil
+		}
+		raw, ok := keys[camel]
+		if !ok {
+			return nil
+		}
+		return json.Unmarshal(raw, dst)
+	}
+	if err := alias("tool_calls", "toolCalls", &p.ToolCalls); err != nil {
+		return err
+	}
+	if err := alias("tool_call_id", "toolCallId", &p.ToolCallID); err != nil {
+		return err
+	}
+	if err := alias("reasoning_content", "reasoningContent", &p.ReasoningContent); err != nil {
+		return err
+	}
+	*m = ChatMessage(p)
+	return nil
 }
 
 // ToolCallMsg 工具调用（assistant 消息内）
@@ -40,6 +88,36 @@ type ToolCallMsg struct {
 		Arguments string `json:"arguments"`
 	} `json:"function"`
 	Index *int `json:"index,omitempty"` // 流式增量槽位
+}
+
+// UnmarshalJSON 兼容扁平形态（2026-12-05 接缝修复）：Runtime 历史回放的
+// toolCalls 是 `{id,name,arguments}`（name/arguments 与 id 同级），OpenAI 形态
+// 是 `{id,type,function:{name,arguments}}`。只按 OpenAI 形态解码时扁平键落空，
+// 发往上游的调用成了 `function:{name:"",arguments:""}`——模型看不到自己之前
+// 读了哪个文件、跑了什么命令。扁平键在场时补进 function 壳；type 缺省补
+// "function"。
+func (t *ToolCallMsg) UnmarshalJSON(b []byte) error {
+	type plain ToolCallMsg
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	var flat struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	if err := json.Unmarshal(b, &flat); err != nil {
+		return err
+	}
+	if flat.Name != "" || flat.Arguments != "" {
+		p.Function.Name = flat.Name
+		p.Function.Arguments = flat.Arguments
+	}
+	if p.Type == "" && (p.ID != "" || p.Function.Name != "") {
+		p.Type = "function"
+	}
+	*t = ToolCallMsg(p)
+	return nil
 }
 
 // ChatRequest 入口请求（OpenAI 兼容子集）
@@ -318,6 +396,12 @@ type OpenAICompatProvider struct {
 	NameOf string
 	Cfg    OpenAICompatConfig
 	Client *http.Client
+	// 各模型对 assistant.reasoning_content 的处理方式（2026-12-05 自适应，见
+	// StreamChat）："strip"=上游不认该字段，发往前去掉；"pad"=上游要求每条
+	// assistant 消息都带，缺的补一个空格。由上游的 400 现场学得，不按供应商名
+	// 写死——同一聚合供应商下 GLM 来者不拒、OpenAI 拒收、DeepSeek 缺了就 400，
+	// 三种脾气按模型各记各的。Reload 重建实例即清空（代价=多一次探路往返）
+	reasoningMode sync.Map
 }
 
 // ID 供应商标识
@@ -329,6 +413,120 @@ func (p *OpenAICompatProvider) Name() string { return p.NameOf }
 // Kind 适配类型
 func (p *OpenAICompatProvider) Kind() string { return "openai_compatible" }
 
+// hasReasoningContent 是否有 assistant 消息带思考内容
+func hasReasoningContent(msgs []ChatMessage) bool {
+	for _, m := range msgs {
+		if m.ReasoningContent != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutReasoning 去掉全部 reasoning_content 的请求副本（本就没带=原样返回）
+func withoutReasoning(req *ChatRequest) *ChatRequest {
+	if !hasReasoningContent(req.Messages) {
+		return req
+	}
+	out := *req
+	out.Messages = make([]ChatMessage, len(req.Messages))
+	copy(out.Messages, req.Messages)
+	for i := range out.Messages {
+		out.Messages[i].ReasoningContent = nil
+	}
+	return &out
+}
+
+// padReasoning 给每条没带 reasoning_content 的 assistant 消息补一个空格的请求
+// 副本（严格上游——如 DeepSeek 新模型带工具时——要求每条 assistant 消息都带该
+// 字段，缺了 400；空格占位是各家都收的形态，空串会被部分上游拒）
+func padReasoning(req *ChatRequest) *ChatRequest {
+	pad := " "
+	out := *req
+	out.Messages = make([]ChatMessage, len(req.Messages))
+	copy(out.Messages, req.Messages)
+	for i := range out.Messages {
+		if out.Messages[i].Role == "assistant" && out.Messages[i].ReasoningContent == nil {
+			out.Messages[i].ReasoningContent = &pad
+		}
+	}
+	return &out
+}
+
+// applyReasoningMode 按处理方式改写请求（见 OpenAICompatProvider.reasoningMode）
+func applyReasoningMode(req *ChatRequest, mode string) *ChatRequest {
+	switch mode {
+	case "strip":
+		return withoutReasoning(req)
+	case "pad":
+		return padReasoning(req)
+	}
+	return req
+}
+
+// reasoningCandidates 上游因 reasoning_content 拒收时的依次尝试顺序：先试「不认
+// 该字段→去掉」（请求本就没带时无从去掉，跳过），再试「要求该字段→补占位」
+func reasoningCandidates(req *ChatRequest) []string {
+	candidates := []string{}
+	if hasReasoningContent(req.Messages) {
+		candidates = append(candidates, "strip")
+	}
+	return append(candidates, "pad")
+}
+
+// mentionsReasoning 上游错误体是否指向 reasoning_content 字段
+func mentionsReasoning(body []byte) bool {
+	return strings.Contains(strings.ToLower(string(body)), "reasoning_content")
+}
+
+// upstreamBody 发往上游的请求体（模型取候选注入后的具体名；tools 归一化见
+// normalizeToolsForUpstream）
+func upstreamBody(req *ChatRequest) map[string]any {
+	body := map[string]any{"model": req.Model, "messages": req.Messages, "stream": true}
+	if req.Thinking != nil {
+		body["thinking"] = req.Thinking // 思考开关透传（2026-11-11）
+	}
+	if len(req.Tools) > 0 {
+		body["tools"] = normalizeToolsForUpstream(req.Tools)
+	}
+	if req.Temperature != nil {
+		body["temperature"] = *req.Temperature
+	}
+	if req.MaxTokens != nil {
+		body["max_tokens"] = *req.MaxTokens
+	}
+	return body
+}
+
+// normalizeToolCallIDs 工具结果归属 id 归一（2026-12-05）：tool_call_id 必须与
+// 某条 assistant.tool_calls[].id 逐字相等，严格上游（OpenAI 系）不匹配即 400。
+// Runtime 旧版把归属写成「工具名:调用 id」——当时网关把整个字段丢弃、上游
+// 从没见过，字段恢复透传后这种带前缀的 id 会原样到上游。前缀形式不在已声明
+// 集合、去掉前缀/后缀后在 → 改写成裸 id；标准形态不动
+func normalizeToolCallIDs(msgs []ChatMessage) {
+	declared := map[string]bool{}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			if tc.ID != "" {
+				declared[tc.ID] = true
+			}
+		}
+	}
+	for i := range msgs {
+		id := msgs[i].ToolCallID
+		colon := strings.Index(id, ":")
+		if id == "" || colon < 0 || declared[id] {
+			continue
+		}
+		for _, part := range []string{id[colon+1:], id[:colon]} {
+			if declared[part] {
+				msgs[i].ToolCallID = part
+				break
+			}
+		}
+	}
+}
+
 // StreamChat 透传（流式逐帧回传；非流式转单帧）。req.model 为上游具体模型名
 // （表驱动候选清单内模型 / env 装配默认模型，均由 handler 随候选注入请求体），直接透传上游。
 func (p *OpenAICompatProvider) StreamChat(ctx context.Context, req *ChatRequest) *ProviderResult {
@@ -336,40 +534,74 @@ func (p *OpenAICompatProvider) StreamChat(ctx context.Context, req *ChatRequest)
 	res := &ProviderResult{Frames: frames}
 	go func() {
 		defer close(frames)
-		body := map[string]any{"model": req.Model, "messages": req.Messages, "stream": true}
-		if req.Thinking != nil {
-			body["thinking"] = req.Thinking // 思考开关透传（2026-11-11）
+		// 已学到该模型的思考字段处理方式：直接按方式改写，不再每步多一次探路往返
+		if mode, _ := p.reasoningMode.Load(req.Model); mode != nil {
+			req = applyReasoningMode(req, mode.(string))
 		}
-		if len(req.Tools) > 0 {
-			body["tools"] = normalizeToolsForUpstream(req.Tools)
-		}
-		if req.Temperature != nil {
-			body["temperature"] = *req.Temperature
-		}
-		if req.MaxTokens != nil {
-			body["max_tokens"] = *req.MaxTokens
-		}
-		buf, _ := jsonMarshal(body)
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(p.Cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(buf))
-		if err != nil {
-			res.Err = err
-			return
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		httpReq.Header.Set("Accept", "text/event-stream")
-		httpReq.Header.Set("Authorization", "Bearer "+p.Cfg.APIKey)
 		client := p.Client
 		if client == nil {
 			client = &http.Client{Timeout: 300 * time.Second}
 		}
-		resp, err := client.Do(httpReq)
+		post := func(payload []byte) (*http.Response, error) {
+			httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(p.Cfg.BaseURL, "/")+"/chat/completions", bytes.NewReader(payload))
+			if err != nil {
+				return nil, err
+			}
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Accept", "text/event-stream")
+			httpReq.Header.Set("Authorization", "Bearer "+p.Cfg.APIKey)
+			return client.Do(httpReq)
+		}
+		buf, _ := jsonMarshal(upstreamBody(req))
+		resp, err := post(buf)
 		if err != nil {
 			res.Err = err
 			return
 		}
+		// 思考内容回传的自适应（2026-12-05）：各家 OpenAI 兼容上游对
+		// assistant.reasoning_content 的要求不一样，且方向相反——GLM/DeepSeek/
+		// Qwen/Kimi 要（交错思考的连续性所在）；OpenAI 官方系按未声明字段 400；
+		// DeepSeek 新模型带工具时反过来要求每条 assistant 消息都带、缺了 400。
+		// 网关不按供应商名写死（聚合供应商下一个入口多种脾气），而是看上游的
+		// 400 现场学：错误体指向该字段时先试「去掉」、再试「补占位」，试通的方式
+		// 按模型记住。思考回传是增强项，不能让上游的脾气让整段请求不可用
+		// errBody：探路时已读走的上游错误体（下面的非 200 分支复用，不因提前关闭
+		// body 丢掉上游原话）
+		var errBody []byte
+		if resp.StatusCode == http.StatusBadRequest {
+			errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			resp.Body.Close()
+			if mentionsReasoning(errBody) {
+				for _, mode := range reasoningCandidates(req) {
+					log.Printf("[aigw] 上游因 reasoning_content 拒收，按「%s」重试 provider=%d model=%s err=%.160s", mode, p.IDOf, req.Model, string(errBody))
+					retry, _ := jsonMarshal(upstreamBody(applyReasoningMode(req, mode)))
+					r, e := post(retry)
+					if e != nil {
+						res.Err = e
+						return
+					}
+					resp = r
+					if resp.StatusCode != http.StatusBadRequest {
+						// 不再是 400：方式学到了；后续按最新响应处理（成功，或非 400
+						// 的失败由下方读新响应体）
+						p.reasoningMode.Store(req.Model, mode)
+						errBody = nil
+						break
+					}
+					errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+					resp.Body.Close()
+					if !mentionsReasoning(errBody) {
+						break // 与思考字段无关的 400：交回原流程报错
+					}
+				}
+			}
+		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			b := errBody
+			if b == nil {
+				b, _ = io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			}
 			res.Err = fmt.Errorf("上游 %d: %s", resp.StatusCode, string(b))
 			return
 		}

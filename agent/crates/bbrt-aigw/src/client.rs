@@ -321,6 +321,7 @@ mod tests {
                 content: "hi".into(),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             }],
             tools: vec![],
             thinking: None,

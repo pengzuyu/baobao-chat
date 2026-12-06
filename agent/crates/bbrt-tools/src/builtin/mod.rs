@@ -52,7 +52,8 @@ pub(crate) struct ExecEnv {
     /// 工作区根（规范路径；命令 cwd 默认值）。D19：会话路由后=该项目目录；
     /// 日常会话的 workspace 类工具在 pipeline 层先拦（8020 专用文案）
     pub workspace: PathBuf,
-    /// 路径策略（工作区根 + 例外可写；敏感拒读 8026/越界 8020/软链逃逸 8024）
+    /// 路径策略（工作区根 + 例外可写；敏感拒读 8026/越界 8020/软链逃逸 8024；
+    /// read_roots=恒可信读根，2026-12-04——只供读授权判界内，不进写白名单）
     pub path_policy: PathPolicy,
     /// 网络出站白名单（8025）
     pub net_policy: NetPolicy,
@@ -64,7 +65,8 @@ pub(crate) struct ExecEnv {
     pub journal_hook: Option<JournalHook>,
     /// violation 出口
     pub sink: Arc<dyn ViolationSink>,
-    /// 读授权句柄（2026-11-26 读审批化：工作区外读需审批/附件自动授权/敏感红卡）。
+    /// 读授权句柄（2026-11-26 读审批化：工作区外读需审批/附件自动授权/敏感红卡；
+    /// 界内=工作区根 ∪ 例外目录 ∪ path_policy.read_roots）。
     /// None=未装配（全局兜底 env——读工作区外一律按未授权拦截，与单测/嵌入式旧行为）
     pub read_access: Option<Arc<read_access::SessionReadAccess>>,
     /// 会话当前是否 full-auto（execute 时由 pipeline 按 mode 覆写；工作区外

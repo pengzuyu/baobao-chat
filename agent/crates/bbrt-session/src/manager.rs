@@ -106,9 +106,24 @@ struct ManagedSession {
     /// 权限模式（与 runner.mode 同一 RwLock 单独存，同中断旗理由）：
     /// session.set_mode 中途切档即时生效，不依赖 runner 归还
     mode: Arc<RwLock<PermissionMode>>,
+    /// 工作窗口句柄（与 runner.context_window 同一 RwLock，同模式句柄理由）：
+    /// model.context_window 通报在回合进行中也要即时生效
+    context_window: Arc<RwLock<Option<usize>>>,
+    /// 「最近一次响应出自当前模型」标记（与 runner.model_responded 同一 Arc）：
+    /// switch_model 经它清除，不依赖 runner 归还
+    model_responded: Arc<AtomicBool>,
     state: Mutex<SessionState>,
     /// 工作区路径（手动检查点/恢复时 bin 解析 workspace 用；runner 可能被 turn 线程取走故单独存）
     workspace: String,
+}
+
+/// 宿主通报的模型窗口（待套用表条目）
+#[derive(Clone)]
+struct HostWindow {
+    window: Option<usize>,
+    /// 按会话直达引用解析（恒采信）；false=按上游回报名解析（有条件采信）
+    from_ref: bool,
+    model: String,
 }
 
 /// SessionManager：装配件（模型/工具/记忆/WAL/sink）+ 会话表 + 审批路由
@@ -117,6 +132,10 @@ pub struct SessionManager {
     /// rusqlite !Sync → Mutex 包裹跨线程共享（bin 装配构造一次）
     store: Option<Arc<Mutex<Store>>>,
     sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
+    /// 宿主通报的模型窗口待套用表：model.context_window 可能早于会话装载到达
+    /// （应用重启后前端读历史即下发，早于首条消息触发的复活）——先记在这，start
+    /// 时套用；已装载的会话直接经句柄生效
+    context_windows: Mutex<HashMap<String, HostWindow>>,
     /// 审批回执路由（session_id → runner channel sender）
     permission_tx: Mutex<HashMap<String, Sender<PermissionResponse>>>,
     /// 澄清回执路由表（D20 ask_user）
@@ -134,6 +153,7 @@ impl SessionManager {
             deps,
             store,
             sessions: Mutex::new(HashMap::new()),
+            context_windows: Mutex::new(HashMap::new()),
             permission_tx: Mutex::new(HashMap::new()),
             clarify_tx: Mutex::new(HashMap::new()),
             hub: Arc::new(crate::bg_hub::BgHub::new()),
@@ -288,6 +308,26 @@ impl SessionManager {
         let interrupt_handle = runner.interrupted.clone();
         // 模式句柄：同上（set_mode 经此改写，与 runner.mode 同一 RwLock）
         let mode_handle = runner.mode_handle();
+        // 工作窗口/已响应标记句柄：同上（model.context_window 与 switch_model 经此
+        // 改写）。宿主在本会话装载前通报的窗口在此套用，规则同 set_context_window
+        // ——按直达引用解析的恒采信；按上游回报名解析的只在「最近一次响应出自
+        // 当前模型」时采信（复活会话的事实来自 WAL 事件先后，见 recovery::recover；
+        // 新建会话没有历史响应，不会有这一来源的通报）
+        let responded = p
+            .restored
+            .as_ref()
+            .map(|rep| rep.response_under_current_model)
+            .unwrap_or(false);
+        runner.model_responded.store(responded, Ordering::Relaxed);
+        if let Some(host) = self.context_windows.lock().unwrap().get(&session_id).cloned() {
+            let applied = host.from_ref || responded;
+            if applied {
+                *runner.context_window.write().unwrap() = host.window;
+            }
+            self.log_window(&session_id, &host, if applied { "start" } else { "rejected" });
+        }
+        let window_handle = runner.context_window_handle();
+        let responded_handle = runner.model_responded_handle();
         guard.insert(
             session_id,
             Arc::new(ManagedSession {
@@ -296,11 +336,82 @@ impl SessionManager {
                 // 新一轮不受上一轮中断影响）
                 interrupt_flag: interrupt_handle.clone(),
                 mode: mode_handle.clone(),
+                context_window: window_handle,
+                model_responded: responded_handle,
                 state: Mutex::new(SessionState::Idle),
                 workspace: workspace_real.clone(),
             }),
         );
         Ok(summary)
+    }
+
+    /// model.context_window（2026-12-05；NTF）：宿主按桌面端上下文注册表（内置
+    /// 预设 + 本机覆盖）解析出的会话当前模型窗口，runtime 以它为预算公式的 W。
+    /// 已装载会话经共享句柄即时生效（回合进行中同样生效，下一步压缩判定即按新
+    /// 窗口）；未装载会话记入待套用表，装载时套用。
+    ///
+    /// 采信规则：`from_ref`=按会话直达引用里的模型名解析，对之后的请求恒成立；
+    /// 否则（按上游回报的实际模型名解析）只在「最近一次响应出自当前模型」时采信
+    /// ——切过模型还没收到响应时，宿主手里的是上一个模型的回报名，解析出的窗口
+    /// 对新模型不成立（大窗口模型切到小窗口模型时照用会让请求超限）
+    pub fn set_context_window(
+        &self,
+        session_id: &str,
+        model: &str,
+        context_window: u64,
+        from_ref: bool,
+    ) {
+        let host = HostWindow {
+            window: usize::try_from(context_window).ok().filter(|w| *w > 0),
+            from_ref,
+            model: model.to_string(),
+        };
+        self.context_windows
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), host.clone());
+        let loaded = self.sessions.lock().unwrap().get(session_id).cloned();
+        let Some(entry) = loaded else {
+            return; // 未装载：留在待套用表，start 时套用
+        };
+        let applied = from_ref || entry.model_responded.load(Ordering::Relaxed);
+        if applied {
+            *entry.context_window.write().unwrap() = host.window;
+        }
+        self.log_window(session_id, &host, if applied { "live" } else { "rejected" });
+    }
+
+    /// 窗口通报的采信结果留痕：WAL 行 model.window（recover 不认——窗口每次由
+    /// 宿主重新通报，不从 WAL 还原）+ stderr（压缩时机为何没按预期变，看这里）
+    fn log_window(&self, session_id: &str, host: &HostWindow, applied: &str) {
+        let from_ref = host.from_ref;
+        self.deps.wal.append(
+            session_id,
+            "model.window",
+            &serde_json::json!({
+                "model": host.model,
+                "context_window": host.window,
+                "source": if from_ref { "ref" } else { "upstream" },
+                "applied": applied,
+            })
+            .to_string(),
+        );
+        let shown = host
+            .window
+            .map(|w| format!("{}k", w / 1024))
+            .unwrap_or_else(|| "无效值，回落默认 128k".into());
+        match applied {
+            "rejected" => eprintln!(
+                "[budget] session={session_id} 未采信按上游回报名解析的窗口（model={} {shown}）：切过模型后还没有收到响应，该回报名属于上一个模型",
+                host.model
+            ),
+            _ => eprintln!(
+                "[budget] session={session_id} 模型 {} → 工作窗口 {shown}（来源 {}，{}生效）",
+                host.model,
+                if from_ref { "直达引用" } else { "上游回报名" },
+                if applied == "live" { "即时" } else { "会话装载时" }
+            ),
+        }
     }
 
     /// 会话工作区（bin 手动检查点/恢复解析 workspace 用）
@@ -517,6 +628,22 @@ impl SessionManager {
             runner.model_override = model_override.map(str::to_string);
             // 换模型后视觉降级标记失效（新模型可能支持图片输入，重新尝试）
             runner.reset_vision();
+            // 新模型的窗口未知：清空回落默认值、清「已响应」标记，待套用表同步
+            // 作废——等宿主按新模型重新通报（直达引用的通报随切换即到；默认档
+            // 要等下一次响应里上游回报名）
+            *runner.context_window.write().unwrap() = None;
+            runner.model_responded.store(false, Ordering::Relaxed);
+            self.context_windows
+                .lock()
+                .unwrap()
+                .insert(
+                    sid.clone(),
+                    HostWindow {
+                        window: None,
+                        from_ref: false,
+                        model: String::new(),
+                    },
+                );
             // 会话模型登记同步推给工具层（vision_analyze 看图跟随新模型）
             let effective = runner
                 .model_override
@@ -588,6 +715,7 @@ impl SessionManager {
             );
         }
         self.sessions.lock().unwrap().remove(session_id);
+        self.context_windows.lock().unwrap().remove(session_id);
         self.permission_tx.lock().unwrap().remove(session_id);
         // D19：会话工作区表同步移除（工具管线不再路由到该会话）
         self.workspaces.remove(session_id);
@@ -700,6 +828,14 @@ impl SessionManager {
         // 重建丢内存压缩态（与重启复活同口径：模型上下文从 WAL 全量重建）
         if let Some(runner) = entry.runner.lock().unwrap().as_mut() {
             runner.restore_history(rebuilt.history);
+            // 回退后「最近一次响应」可能变回上一个模型的（被回退的那轮是切模型后
+            // 唯一一次响应）：窗口采信状态按重放事实重置，免得宿主按旧回报名解析
+            // 的窗口被当成当前模型的
+            let responded = rebuilt.response_under_current_model;
+            runner.model_responded.store(responded, Ordering::Relaxed);
+            if !responded {
+                *runner.context_window.write().unwrap() = None;
+            }
         }
         Ok(outcome)
     }

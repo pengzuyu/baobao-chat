@@ -2,10 +2,12 @@
 //! 同名工具）。
 //!
 //! 图片字节经 [`bbrt_session::attachments`] 现成管线（20MB/16MP 上限 → 可选
-//! region 裁剪 → 1568 最长边缩放 → 铺白 → JPEG → data URL）后，与「看图问题」
-//! 组成单条多模态 user 消息（形态与会话附带图完全一致），发给**会话当前模型**
-//! （set_session_model 登记表路由，缺省回默认档——与主对话同脑，用户切的模型
-//! 就是看图的模型）做一次独立调用，文字描述作为工具结果回流主对话。
+//! region 裁剪 → 1568 最长边缩放 → 铺白 → JPEG → data URL）后，与主 Agent 写的
+//! **完整看图指令**（`question` 原样下发，harness 不加固定模板；留空回落全量
+//! 描述——2026-12-04 用户拍板：提示词由主模型按当时情景自己定）组成单条多模态
+//! user 消息（形态与会话附带图完全一致），发给**会话当前模型**（set_session_model
+//! 登记表路由，缺省回默认档——与主对话同脑，用户切的模型就是看图的模型）做
+//! 一次独立调用（显式关思考），回复文字作为工具结果回流主对话。
 //!
 //! 转述而非工具结果带图（native path）：工具结果通道纯文本（Round::Tool.summary
 //! 为 String），且多数模型/网关拒收 tool 角色携带图片（GLM-4.5V 直接 400）；
@@ -71,26 +73,7 @@ pub(crate) fn analyze(
         }
         .map_err(|e| deny(CODE_TOOL_ARGS, load_error_message(&path, &e)))?;
 
-        // 单条多模态 user 消息（无 system；与 VisionState::user_content 同形态，
-        // 网关原样透传 image_url 内容块）
-        let req = ChatRequest {
-            model: model.to_string(),
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: MessageContent::Parts(vec![
-                    ContentPart::Text {
-                        text: describe_prompt(&question),
-                    },
-                    ContentPart::ImageUrl {
-                        image_url: ImageUrl { url: data_url },
-                    },
-                ]),
-                tool_calls: vec![],
-                tool_call_id: None,
-            }],
-            tools: vec![],
-            thinking: None,
-        };
+        let req = vision_request(model, &describe_prompt(&question), data_url);
         // 同步阻塞收流（ChatClient 套接字超时 60s；与压缩/提炼等辅助调用同口径）
         let iter = client
             .chat(&req)
@@ -186,21 +169,51 @@ fn parse_region(args: &Value) -> Result<Option<[u32; 4]>, ToolBlock> {
     Ok(Some(out))
 }
 
-/// 看图提示词（英文——提示词体系英文化；先逐字转录可见文本再回答问题，
-/// 截图/表格/图表对转录 verbatim 要求）
+/// 看图请求：单条多模态 user 消息（指令 + 图片；无 system——与
+/// VisionState::user_content 同形态，网关原样透传 image_url 内容块）、无工具
+fn vision_request(model: &str, prompt: &str, data_url: String) -> ChatRequest {
+    ChatRequest {
+        model: model.to_string(),
+        messages: vec![ChatMessage {
+            role: "user".into(),
+            content: MessageContent::Parts(vec![
+                ContentPart::Text {
+                    text: prompt.to_string(),
+                },
+                ContentPart::ImageUrl {
+                    image_url: ImageUrl { url: data_url },
+                },
+            ]),
+            tool_calls: vec![],
+            tool_call_id: None,
+            reasoning_content: None,
+        }],
+        tools: vec![],
+        // 显式关思考（2026-12-04）：此前 None=字段不上 wire=上游默认，默认档默认
+        // 开思考——与 12-02 压缩摘要踩过的同一个坑（见 loop_runner::chat_text），
+        // 一次看图要先等整段推理。转录/问答用不上推理；网关对所有模型已在透传
+        thinking: Some(json!({ "type": "disabled" })),
+    }
+}
+
+/// question 留空时的全量描述兜底文案（先逐字转录可见文本再描述——截图/表格/
+/// 图表对转录 verbatim 要求）
+const FULL_DESCRIPTION_PROMPT: &str = "Fully describe this image for someone who cannot \
+     see it: transcribe ALL visible text verbatim (UI labels, chat messages, timestamps, \
+     table cells, chart axes), describe layout and any charts/diagrams with their data.";
+
+/// 看图指令（2026-12-04 用户拍板：由主模型自己定）：question 就是完整指令，
+/// **原样**下发——harness 不加固定前后缀。表格照片要逐格转录、报错弹窗只要
+/// 一句原文、设计稿要布局配色，只有主 Agent 知道当时要什么；原固定模板「先
+/// 全量描述再回答」（沿袭自参考项目 hermes-agent 的旧模板）让窄问题也等长
+/// 回答。怎么写指令由工具 description 约束主模型；question 留空才回落全量描述
 fn describe_prompt(question: &str) -> String {
     let q = question.trim();
-    let question_line = if q.is_empty() {
-        "(no specific question — give the full description)"
+    if q.is_empty() {
+        FULL_DESCRIPTION_PROMPT.to_string()
     } else {
-        q
-    };
-    format!(
-        "Fully describe this image for someone who cannot see it: transcribe ALL visible \
-         text verbatim (UI labels, chat messages, timestamps, table cells, chart axes), \
-         describe layout and any charts/diagrams with their data. Then answer the question \
-         below.\n\nQuestion: {question_line}"
-    )
+        q.to_string()
+    }
 }
 
 /// GLM 系视觉模型偶发把回答包在 <|begin_of_box|>...<|end_of_box|> 里，剥掉
@@ -219,10 +232,17 @@ fn strip_box_markers(s: &str) -> String {
 pub fn vision_analyze_def() -> ToolDef {
     ToolDef {
         name: "vision_analyze".into(),
-        description: "Analyze an image so you can understand its content: the image is sent \
-                      to the conversation model's vision channel, which returns a full text \
-                      description (transcribes visible text verbatim, describes layout and \
-                      charts) answering your question — the result IS the answer. Accepts a \
+        description: "Analyze an image so you can understand its content: the image and \
+                      your question are sent to the conversation model's vision channel, \
+                      and its reply comes back as this tool's result — the result IS the \
+                      answer. Your question is passed to the vision model as-is, as its \
+                      complete instruction (nothing is added), so write it as a complete \
+                      instruction for a model that cannot see the image: say exactly what \
+                      to report — for example 'quote the exact error text in the dialog', \
+                      'transcribe every row of this table into markdown', 'describe the \
+                      layout and colors' — and ask for verbatim transcription whenever you \
+                      need exact text. Leave the question empty to get a full description \
+                      instead (all visible text transcribed, layout and charts). Accepts a \
                       local path (absolute, ~/ or relative to the workspace): inbox \
                       attachments, pasted screenshots and saved images all work; optional \
                       region [x1,y1,x2,y2] crops in pixels (applied before scaling, keeps \
@@ -235,7 +255,7 @@ pub fn vision_analyze_def() -> ToolDef {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Image file path (absolute, ~/ or relative to the workspace)"},
-                "question": {"type": "string", "description": "What you want to learn from the image (sent with the image as the analysis purpose)"},
+                "question": {"type": "string", "description": "Complete instruction for the vision model — sent with the image as-is, nothing is added; empty = full description of the image"},
                 "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Optional crop [x1,y1,x2,y2] in pixels (left-top / right-bottom; applied before scaling)"}
             },
             "required": ["path", "question"]
@@ -266,11 +286,47 @@ mod tests {
         assert!(parse_region(&json!({"region": "0,0,1,1"})).is_err());
     }
 
+    /// 提示词由主模型定（2026-12-04）：question 原样下发、不加任何前后缀；
+    /// 留空才回落全量描述兜底
     #[test]
-    fn 提示词_空问题给全量描述兜底() {
-        assert!(describe_prompt("").contains("no specific question"));
-        assert!(describe_prompt("  ").contains("no specific question"));
-        assert!(describe_prompt("图里有几根柱子？").contains("图里有几根柱子？"));
+    fn 提示词_问题原样下发_空问题回落全量描述() {
+        assert_eq!(describe_prompt("引用弹窗里的报错原文"), "引用弹窗里的报错原文");
+        assert_eq!(
+            describe_prompt("  transcribe every row  "),
+            "transcribe every row"
+        );
+        assert_eq!(describe_prompt(""), FULL_DESCRIPTION_PROMPT);
+        assert_eq!(describe_prompt("   "), FULL_DESCRIPTION_PROMPT);
+        assert!(FULL_DESCRIPTION_PROMPT.contains("transcribe ALL visible text verbatim"));
+    }
+
+    /// 看图请求形态：单条多模态 user 消息（指令原文 + 图片）、无工具、显式关思考
+    /// （此前 None=字段不上 wire=上游默认开思考）
+    #[test]
+    fn 看图请求_单条多模态消息_无工具_显式关思考() {
+        let req = vision_request(
+            "p:9:glm-4.5v",
+            "什么颜色？",
+            "data:image/jpeg;base64,AAA".into(),
+        );
+        assert_eq!(req.model, "p:9:glm-4.5v");
+        assert!(req.tools.is_empty());
+        assert_eq!(req.thinking, Some(json!({ "type": "disabled" })));
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, "user");
+        assert!(req.messages[0].tool_calls.is_empty());
+        let MessageContent::Parts(parts) = &req.messages[0].content else {
+            panic!("应为 Parts: {:?}", req.messages[0].content);
+        };
+        assert!(matches!(
+            &parts[0],
+            ContentPart::Text { text } if text == "什么颜色？"
+        ));
+        assert!(matches!(
+            &parts[1],
+            ContentPart::ImageUrl { image_url }
+                if image_url.url == "data:image/jpeg;base64,AAA"
+        ));
     }
 
     #[test]

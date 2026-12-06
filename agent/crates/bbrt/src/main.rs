@@ -985,6 +985,24 @@ fn dispatch(
                 .collect();
             Some(RuntimeToHost::SessionListed { items })
         }
+        // 模型上下文窗口通报（2026-12-05；NTF 无回执）：宿主按桌面端上下文注册表
+        // 解析出的会话当前模型窗口，runtime 据此定预算 W（压缩时机跟模型真实窗口
+        // 走）。⚠本 match 末尾有通配臂——漏接的 NTF 会被静默忽略，压缩阈值悄悄
+        // 回落默认 128k 且无任何报错
+        HostToRuntime::ModelContextWindow {
+            session_id,
+            model,
+            context_window,
+            source,
+        } => {
+            mgr.set_context_window(
+                &session_id,
+                &model,
+                context_window,
+                source == bbrt_protocol::ContextWindowSource::Ref,
+            );
+            None
+        }
         HostToRuntime::ModelSwitch {
             session_id,
             model,

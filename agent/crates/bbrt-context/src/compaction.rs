@@ -117,10 +117,18 @@ fn render_rounds(rounds: &[Round]) -> String {
             Round::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 let mut s = format!("[assistant] {content}");
                 for c in tool_calls {
-                    s.push_str(&format!("\n[tool_call] {} ({})", c.name, c.args_digest));
+                    // 优先原始参数（2026-12-05 起回放形态带全量参数）：摘要器看得到
+                    // 实际读了哪个文件、跑了什么命令；旧轮次无参数时回落展示摘要
+                    let args = if c.arguments.is_empty() {
+                        &c.args_digest
+                    } else {
+                        &c.arguments
+                    };
+                    s.push_str(&format!("\n[tool_call] {} ({})", c.name, args));
                 }
                 s
             }
@@ -281,8 +289,10 @@ mod tests {
                 tool_calls: vec![crate::types::ToolCallRecord {
                     id: "t1".to_string(),
                     name: "bash".to_string(),
-                    args_digest: "tail -n 100".to_string(),
+                    args_digest: "摘要".to_string(),
+                    arguments: "tail -n 100".to_string(),
                 }],
+                thinking: String::new(),
             },
             Round::Tool {
                 call_id: "t1".to_string(),
@@ -295,5 +305,17 @@ mod tests {
         assert!(text.contains("[assistant] 好的"));
         assert!(text.contains("[tool_call] bash (tail -n 100)"));
         assert!(text.contains("[tool:bash#t1] exit 0"));
+        // 旧轮次（无原始参数）回落展示摘要
+        let legacy = vec![Round::Assistant {
+            content: String::new(),
+            tool_calls: vec![crate::types::ToolCallRecord {
+                id: "t2".to_string(),
+                name: "grep_files".to_string(),
+                args_digest: "pattern=foo".to_string(),
+                arguments: String::new(),
+            }],
+            thinking: String::new(),
+        }];
+        assert!(render_rounds(&legacy).contains("[tool_call] grep_files (pattern=foo)"));
     }
 }

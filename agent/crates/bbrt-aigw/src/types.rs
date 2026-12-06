@@ -24,6 +24,18 @@ pub struct ChatMessage {
     /// tool 消息对应的调用 id；None 时序列化时省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// assistant 消息的思考内容（2026-12-05 回传）：上游在响应增量里给的
+    /// `reasoning_content` 原样随历史回传——GLM 系交错思考要求工具结果连同
+    /// reasoning_content 一并返回，否则工具循环里模型没有思考通道。键名显式
+    /// snake_case：与 `image_url` 同类，是上游模型侧的拼写，不走本 crate 的
+    /// camelCase 嵌套约定（网关按 `reasoning_content` 识别并透传）。None=上游
+    /// 没给过，序列化时省略。
+    #[serde(
+        rename = "reasoning_content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning_content: Option<String>,
 }
 
 /// 消息内容（2026-11-26）：纯文本 or 分段数组（OpenAI 兼容多模态形态）。
@@ -220,6 +232,7 @@ mod tests {
                     content: "你是编码助手".into(),
                     tool_calls: vec![],
                     tool_call_id: None,
+                    reasoning_content: None,
                 },
                 ChatMessage {
                     role: "assistant".to_string(),
@@ -230,12 +243,14 @@ mod tests {
                         arguments: r#"{"path":"a.rs"}"#.to_string(),
                     }],
                     tool_call_id: None,
+                    reasoning_content: None,
                 },
                 ChatMessage {
                     role: "tool".to_string(),
                     content: "文件内容…".into(),
                     tool_calls: vec![],
                     tool_call_id: Some("call-1".to_string()),
+                    reasoning_content: None,
                 },
             ],
             tools: vec![ToolSpec {
@@ -279,6 +294,7 @@ mod tests {
                 content: "hi".into(),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             }],
             tools: vec![],
             thinking: None,
@@ -324,6 +340,7 @@ mod tests {
             ]),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         // 多模态 wire 形态：type 用 snake_case（image_url），与 OpenAI/智谱兼容层一致
@@ -352,5 +369,43 @@ mod tests {
             thinking: None,
         });
         assert!(body.contains(r#""type":"image_url""#), "body={body}");
+    }
+
+    /// 2026-12-05 思考回传：assistant 消息带 reasoning_content 的线上形态——键名是
+    /// 上游侧的 snake_case（不走本 crate 的 camelCase 嵌套约定，网关按此识别），
+    /// None 时字段不出现（无思考的历史消息线上字节不变）
+    #[test]
+    fn message_reasoning_content_wire_name_and_roundtrip() {
+        let msg = ChatMessage {
+            role: "assistant".to_string(),
+            content: "".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            reasoning_content: Some("先读文件".to_string()),
+        };
+        let j = serde_json::to_string(&msg).unwrap();
+        assert!(j.contains(r#""reasoning_content":"先读文件""#), "j={j}");
+        assert!(!j.contains("reasoningContent"), "键名不应被 camelCase 改写: {j}");
+        let back: ChatMessage = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, msg);
+
+        let none = ChatMessage {
+            reasoning_content: None,
+            ..msg.clone()
+        };
+        let j2 = serde_json::to_string(&none).unwrap();
+        assert!(!j2.contains("reasoning_content"), "None 不应上 wire: {j2}");
+        // 缺字段容错
+        let m: ChatMessage =
+            serde_json::from_str(r#"{"role":"assistant","content":"x"}"#).unwrap();
+        assert!(m.reasoning_content.is_none());
+        // wire 体同样带（经 AigwClient 发出的就是它）
+        let body = wire_body(&ChatRequest {
+            model: "bbc-default".to_string(),
+            messages: vec![msg],
+            tools: vec![],
+            thinking: None,
+        });
+        assert!(body.contains(r#""reasoning_content":"先读文件""#), "body={body}");
     }
 }

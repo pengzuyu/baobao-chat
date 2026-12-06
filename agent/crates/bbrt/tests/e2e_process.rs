@@ -1559,3 +1559,281 @@ fn e2e_rollback_truncates_history_and_context() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// 进程级端到端·历史回传形态（2026-12-05）：第一步上游给思考 + 工具调用 → 第二步
+/// 请求体（真实 RT 进程经 AigwClient 发出的线上字节）里 assistant 消息带
+/// reasoning_content 原文与工具调用的真实 arguments，工具结果归属 id 是裸调用 id。
+/// 此前思考不入史、arguments 回放为空串：模型每一步看到的「自己的历史」既没有
+/// 思考也没有参数（GLM 交错思考要求工具结果连同 reasoning_content 一并回传）
+#[test]
+fn e2e_history_replays_reasoning_and_tool_arguments() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("foo.txt"), "hello runtime").unwrap();
+
+    let round1 = format!(
+        "{}{}{}{}{}",
+        sse_line(
+            r#"{"choices":[{"delta":{"reasoning_content":"先读 foo.txt 再回答"}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-r1","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"foo.txt\"}"}}]}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7},"model":"glm-5.4"}"#
+        ),
+        sse_line("[DONE]")
+    );
+    // 收尾正文 ≥ 40 字：避开 D42 汇报缺失兜底追加的一轮提醒（与回传形态无关）
+    let round2 = format!(
+        "{}{}{}",
+        sse_line(
+            r#"{"choices":[{"delta":{"content":"文件 foo.txt 的内容是 hello runtime；已经读完，没有其它待办事项，本轮到此结束。"}}]}"#
+        ),
+        sse_line(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":12},"model":"glm-5.4"}"#
+        ),
+        sse_line("[DONE]")
+    );
+    let script = Arc::new(Mutex::new(vec![round2, round1]));
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    {
+        let script = Arc::clone(&script);
+        let captured = Arc::clone(&captured);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Some(resp) = script.lock().unwrap().pop() else {
+                    break;
+                };
+                match read_http_request_body(&mut s) {
+                    Ok(body) => captured.lock().unwrap().push(body),
+                    Err(_) => continue,
+                }
+                write_sse(&mut s, &resp);
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: "sess-e2e-replay".into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: "sess-e2e-replay".into(),
+            text: "读一下 foo.txt".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+    let tc = until(&pump, "tool.call", &mut seen);
+    assert_eq!(
+        tc.payload.get("tool").and_then(|t| t.as_str()),
+        Some("read_file")
+    );
+    // 此前已消费 turn 起点的 state(running)；下一条 state 即回合收口
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        idle.payload.get("state").and_then(|s| s.as_str()),
+        Some("idle")
+    );
+
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "一步工具调用 + 一步收尾，恰好两次模型请求");
+    assert!(
+        !bodies[0].contains("reasoning_content"),
+        "首个请求没有历史可回传: {}",
+        bodies[0]
+    );
+    let req = &bodies[1];
+    assert!(
+        req.contains(r#""reasoning_content":"先读 foo.txt 再回答""#),
+        "第二步请求应回传上一步思考原文: {req}"
+    );
+    assert!(
+        req.contains(r#""arguments":"{\"path\":\"foo.txt\"}""#),
+        "历史工具调用应带真实参数（此前回放为空串）: {req}"
+    );
+    assert!(
+        req.contains(r#""id":"call-r1","name":"read_file""#),
+        "工具调用声明在场: {req}"
+    );
+    assert!(
+        req.contains(r#""toolCallId":"call-r1""#),
+        "工具结果归属 id 应为裸调用 id: {req}"
+    );
+    assert!(
+        !req.contains("read_file:call-r1"),
+        "归属 id 不再带工具名前缀（须与 tool_calls[].id 逐字相等）: {req}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 进程级端到端·模型上下文窗口通报（2026-12-05）：model.context_window 是 NTF，
+/// 入口 match 末尾有通配臂——漏接会被静默吞掉（压缩阈值悄悄回落 128k、无任何
+/// 报错），只能在进程级测。断言口径=stderr 的 [budget] 留痕：按直达引用解析的
+/// 即时生效；按上游回报名解析的在会话还没响应过时不采信
+#[test]
+fn e2e_model_context_window_notification_takes_effect() {
+    let tmp = tempfile::tempdir().unwrap();
+    // 本用例不发消息，网关应零请求：空剧本
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    serve_mock_gateway(listener, Arc::new(Mutex::new(vec![])));
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
+        .env("BBC_RT_TOKEN", "e2e-token")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    // stderr 逐行转进通道（[budget] 留痕在此）
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    {
+        let stderr = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if err_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let wait_log = |needle: &str| -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match err_rx.recv_timeout(left.max(Duration::from_millis(50))) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(_) => continue,
+                Err(e) => panic!("等 stderr「{needle}」失败: {e}"),
+            }
+        }
+    };
+    let mut seen: Vec<Envelope> = vec![];
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    // 通报先于 session.start 到达：进待套用表，装载时套用
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::ModelContextWindow {
+            session_id: "sess-e2e-win".into(),
+            model: "glm-5.4".into(),
+            context_window: 1_048_576,
+            source: bbrt_protocol::ContextWindowSource::Ref,
+        },
+    );
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::SessionStart {
+            session_id: "sess-e2e-win".into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: Some("p:3:glm-5.4".into()),
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    let applied = wait_log("[budget] session=sess-e2e-win");
+    assert!(
+        applied.contains("工作窗口 1024k") && applied.contains("直达引用") && applied.contains("会话装载时生效"),
+        "装载时应套用装载前通报的窗口: {applied}"
+    );
+
+    // 已装载但还没响应过：按上游回报名解析的不采信
+    send_msg(
+        &mut stdin,
+        "h-4",
+        &HostToRuntime::ModelContextWindow {
+            session_id: "sess-e2e-win".into(),
+            model: "glm-4.7".into(),
+            context_window: 200 * 1024,
+            source: bbrt_protocol::ContextWindowSource::Upstream,
+        },
+    );
+    let rejected = wait_log("未采信");
+    assert!(
+        rejected.contains("session=sess-e2e-win") && rejected.contains("glm-4.7"),
+        "未响应过的会话不应采信上游回报名来源的窗口: {rejected}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

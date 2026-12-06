@@ -10,6 +10,12 @@
 //! - 审批记忆只到本会话（不做永久授权）；
 //! - `run_command` 只读命令（cat 等）暂不纳入（拍板：命令通道维持现状）。
 //!
+//! 2026-12-04 修订（恒可信读区，用户拍板）：「工作区内」= 会话当前工作根 ∪ 例外
+//! 可写目录 ∪ **恒可信读根**（用户工作空间 ∪ 工作台已登记项目，pipeline 在
+//! session_env 装配进 `PathPolicy::read_roots`）。可信读区按类划=用户的工作文件，
+//! 与会话当前工作根无关；应用内部状态（用户数据目录下的运行库/记忆/插件与 MCP
+//! 配置）不放开。敏感清单对可信读区同样生效；读根不进写白名单。
+//!
 //! 两个入口：
 //! - [`ReadAccess::decide`]：门控判定用（不消费票据）——pipeline::check 在
 //!   permission_gate 放行后对三个读工具追加调用；
@@ -208,7 +214,8 @@ impl ReadAccess {
         Err(deny(
             code,
             format!(
-                "{why}（{code}）: {} 不在当前工作区内且未经批准。请让用户在审批卡中批准，或请用户把文件作为附件随消息发送",
+                "{why}（{code}）: {} 不在当前工作区、用户工作空间和已登记项目内，且未经批准。\
+                 请让用户在审批卡中批准，或请用户把文件作为附件随消息发送",
                 resolved.display()
             ),
         ))
@@ -253,12 +260,15 @@ pub(crate) fn authorize_read(
     }
 }
 
-/// 工作区内判定（工作区根 ∪ 例外可写目录；canonicalize 对齐 PathPolicy 口径）
+/// 界内判定（读授权口径）：会话工作区根 ∪ 例外可写目录 ∪ 恒可信读根（2026-12-04：
+/// 用户工作空间 ∪ 已登记项目，pipeline 在 session_env 装配）。canonicalize 对齐
+/// PathPolicy 口径。写白名单不含读根（见 PathPolicy::validate）
 fn inside_roots(env: &ExecEnv, resolved: &Path) -> bool {
     env.path_policy
         .workspace_roots
         .iter()
         .chain(env.path_policy.writable_exceptions.iter())
+        .chain(env.path_policy.read_roots.iter())
         .any(|r| resolved.starts_with(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone())))
 }
 
@@ -338,6 +348,38 @@ mod tests {
         // full-auto：放行（拍板）
         env.full_auto = true;
         assert_eq!(ra.decide(&env, "s1", &f), ReadDecision::Allowed);
+    }
+
+    /// 恒可信读区（2026-12-04）：读根内的普通文件 ask 档自动放行、执行层免票据；
+    /// 敏感清单对读根同样生效
+    #[test]
+    fn 恒可信读区_读根内ask档自动放行_敏感仍红卡() {
+        let (mut env, ra, _ws) = fixture();
+        let user_ws = tempfile::tempdir().unwrap();
+        let note = user_ws.path().join("brief.md");
+        std::fs::write(&note, "x").unwrap();
+        let secret = user_ws.path().join(".env");
+        std::fs::write(&secret, "K=V").unwrap();
+        // 装配读根前：界外普通文件 ask 弹卡
+        assert!(matches!(
+            ra.decide(&env, "s1", &note),
+            ReadDecision::NeedsApproval {
+                sensitive: false,
+                ..
+            }
+        ));
+        // 装配读根后：界内自动，执行层不需票据
+        env.path_policy.read_roots = vec![user_ws.path().to_path_buf()];
+        assert_eq!(ra.decide(&env, "s1", &note), ReadDecision::Allowed);
+        assert!(ra.authorize(&env, "s1", "read_file", &note).is_ok());
+        // 读根内的敏感文件照旧红卡
+        assert!(matches!(
+            ra.decide(&env, "s1", &secret),
+            ReadDecision::NeedsApproval {
+                sensitive: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -250,6 +250,15 @@ pub enum ModelSwitchReason {
     Downgrade,
 }
 
+/// 上下文窗口的解析来源（model.context_window）：ref=按会话直达引用里的模型名
+/// 解析；upstream=按上游在 stream.done 里回报的实际模型名解析
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextWindowSource {
+    Ref,
+    Upstream,
+}
+
 /// 流式增量通道（D11 §4：text|reasoning）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -769,6 +778,25 @@ pub enum HostToRuntime {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+
+    /// 会话模型上下文窗口通报（2026-12-05；NTF 无回执）：宿主按桌面端上下文注册表
+    /// （内置预设 + 本机覆盖）解析出会话当前模型的真实窗口后下发，runtime 以它为
+    /// 预算公式的 W——压缩时机跟模型真实窗口走，而不是写死的默认 128k（glm-5.4
+    /// 标称 1M，此前也按 128k 算，压缩在真实窗口 6% 处就触发）。
+    /// 会话尚未装载（应用重启后前端读历史即下发，早于首条消息触发的复活）时先
+    /// 记在 runtime 的待套用表里，装载时套用
+    #[serde(rename = "model.context_window", rename_all = "camelCase")]
+    ModelContextWindow {
+        session_id: String,
+        /// 解析所用模型名（直达引用里的模型名，或上游回报的实际模型名；留痕用）
+        model: String,
+        /// 上下文窗口 tokens
+        context_window: u64,
+        /// ref=按会话直达引用解析，对之后的请求恒成立；upstream=按上游回报的
+        /// 实际模型名解析——只在 runtime 确认「最近一次响应出自当前模型」时采信
+        /// （切过模型还没收到响应时，这个值是旧模型的，runtime 不采）
+        source: ContextWindowSource,
     },
 
     /// run 清单查询（D16 §3.1：REQ→runs.list.result；session_id 缺省=全部会话）

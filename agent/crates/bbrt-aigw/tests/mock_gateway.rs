@@ -154,6 +154,7 @@ fn sample_request() -> ChatRequest {
             content: "读取 a.rs".into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         }],
         tools: vec![ToolSpec {
             name: "read_file".to_string(),

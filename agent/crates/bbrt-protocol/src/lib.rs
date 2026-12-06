@@ -9,9 +9,9 @@ pub mod envelope;
 pub use codec::{read_message, write_message, MAX_LINE_BYTES};
 pub use envelope::{
     Attachment, AttachmentKind, Blocked, ClarifyOption, ClarifyResolution, CompactionPhase,
-    Decision, EndReason, Envelope, GrantScope, HistoryItem, HostToRuntime, McpAuthWire,
-    McpServerWire, McpTransportWire, MemoryListItem, MemoryScope, ModelSwitchReason, OboTokenEntry,
-    PermissionMode, Preview, ProtocolError, RenewReason, ResolvedDecision, RiskLevel,
+    ContextWindowSource, Decision, EndReason, Envelope, GrantScope, HistoryItem, HostToRuntime,
+    McpAuthWire, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope, ModelSwitchReason,
+    OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason, ResolvedDecision, RiskLevel,
     RuntimeToHost, SessionListItem, SessionState, StreamChannel, SubagentPhase, SubagentResult,
     SubagentTraceItem, ThinkingLevel, ToolSource, ToolsReloadReason, TurnEndInfo, Usage,
     UsageTotals, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,

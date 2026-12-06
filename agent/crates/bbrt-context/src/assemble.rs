@@ -174,11 +174,20 @@ fn fit_round(r: &Round, max: usize) -> Round {
         Round::Assistant {
             content,
             tool_calls,
+            thinking,
         } => {
+            // 回传字段不裁剪（2026-12-05）：原始参数与思考逐字节原样——arguments
+            // 是模型自己给过的合法参数，reasoning 改写会破坏上游的交错思考约定。
+            // 两者计入固定开销，可裁的仍只有 content 与展示摘要 args_digest
             let fixed: usize = tool_calls
                 .iter()
-                .map(|c| estimate_tokens(&c.id) + estimate_tokens(&c.name))
-                .sum();
+                .map(|c| {
+                    estimate_tokens(&c.id)
+                        + estimate_tokens(&c.name)
+                        + estimate_tokens(&c.arguments)
+                })
+                .sum::<usize>()
+                + estimate_tokens(thinking);
             let free = max.saturating_sub(fixed);
             let content_est = estimate_tokens(content);
             let digest_est_total: usize = tool_calls
@@ -191,6 +200,7 @@ fn fit_round(r: &Round, max: usize) -> Round {
                 return Round::Assistant {
                     content: content.clone(),
                     tool_calls: tool_calls.clone(),
+                    thinking: thinking.clone(),
                 };
             }
             // 按占比分配：digest 取整份额，余量归 content（保证 Σ ≤ free）
@@ -207,12 +217,14 @@ fn fit_round(r: &Round, max: usize) -> Round {
                         id: c.id.clone(),
                         name: c.name.clone(),
                         args_digest: fit_text(&c.args_digest, alloc),
+                        arguments: c.arguments.clone(),
                     }
                 })
                 .collect();
             Round::Assistant {
                 content: fit_text(content, content_budget),
                 tool_calls: new_calls,
+                thinking: thinking.clone(),
             }
         }
     }

@@ -2362,6 +2362,205 @@ fn 读审批_波浪号路径展开后正确判定() {
 }
 
 // ---------------------------------------------------------------------------
+// 恒可信读区（2026-12-04 用户拍板）：用户工作空间 ∪ 工作台已登记项目，与会话
+// 当前工作根无关；未登记目录照旧弹卡；敏感清单不变；读根不进写白名单
+// ---------------------------------------------------------------------------
+
+/// 可信读区夹具：Runtime 本地库（登记项目 proj-a）+ 会话工作区表——
+/// sess-daily=日常会话（根=用户工作空间 user-ws）、sess-proj=项目会话（根=proj-a）；
+/// outside=未登记目录
+struct TrustedReadFixture {
+    f: Fixture,
+    ex: PipelineExecutor,
+    /// 库目录与项目根的父目录（保活到测试结束）
+    #[allow(dead_code)]
+    keep: (tempfile::TempDir, tempfile::TempDir),
+    store: Arc<Mutex<bbrt_store::Store>>,
+    proj: PathBuf,
+    outside: tempfile::TempDir,
+}
+
+impl TrustedReadFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("store dir");
+        let store = Arc::new(Mutex::new(
+            bbrt_store::Store::open(&dir.path().join("runtime.sqlite3")).expect("store"),
+        ));
+        let proj_root = tempfile::tempdir().expect("proj root");
+        let proj = register_project(&store, proj_root.path(), "proj-a");
+        let reg = bbrt_session::SessionWorkspaces::new();
+        reg.set("sess-daily", None);
+        reg.set("sess-proj", Some(proj.clone()));
+        let f = Fixture::build(Some(Arc::clone(&store)), Some(reg));
+        let ex = f.executor();
+        Self {
+            f,
+            ex,
+            keep: (dir, proj_root),
+            store,
+            proj,
+            outside: tempfile::tempdir().expect("outside"),
+        }
+    }
+
+    /// 用户工作空间（Fixture::build 指到 tempdir 下；首用建目录——读根按
+    /// canonicalize 比对，目录须真实存在）
+    fn user_ws(&self) -> PathBuf {
+        let p = self.f.ws.path().join("user-ws");
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+fn read_call(sid: &str, path: &Path) -> ToolInvocation {
+    call_in(
+        "read_file",
+        serde_json::json!({"path": path.to_string_lossy()}),
+        sid,
+    )
+}
+
+/// 行 1：用户工作空间恒在可信读区——项目会话读它 ask 档不弹卡；但读根不进写
+/// 白名单，项目会话写它照旧 8020
+#[test]
+fn 可信读区_项目会话读用户工作空间免审批_写仍8020() {
+    let tf = TrustedReadFixture::new();
+    let user_ws = tf.user_ws();
+    let brief = user_ws.join("brief.md");
+    fs::write(&brief, "需求说明").unwrap();
+
+    let c = read_call("sess-proj", &brief);
+    assert!(matches!(
+        tf.ex.check(PermissionMode::Ask, &c),
+        CheckOutcome::Allow { .. }
+    ));
+    let (summary, ..) = ok_of(tf.ex.execute(PermissionMode::Ask, &c));
+    assert!(summary.contains("需求说明"), "{summary}");
+
+    // 写不放开：项目会话往用户工作空间写 → 执行层 8020
+    let w = call_in(
+        "write_file",
+        serde_json::json!({"path": user_ws.join("x.txt").to_string_lossy(), "content": "x"}),
+        "sess-proj",
+    );
+    let (code, _) = blocked_code(tf.ex.execute(PermissionMode::Ask, &w));
+    assert_eq!(code, 8020);
+    assert!(!user_ws.join("x.txt").exists());
+}
+
+/// 行 2：已登记项目恒在可信读区——任务会话未采纳也能读（五个读工具同一入口）；
+/// 敏感清单对读根同样生效（红卡仅本次）；未登记目录照旧弹卡
+#[test]
+fn 可信读区_任务会话读已登记项目免审批_敏感仍红卡_未登记仍弹卡() {
+    let tf = TrustedReadFixture::new();
+    let src = tf.proj.join("main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    let secret = tf.proj.join(".env");
+    fs::write(&secret, "TOKEN=x").unwrap();
+
+    // 任务会话（根=用户工作空间）读项目文件：ask 档直接放行
+    let c = read_call("sess-daily", &src);
+    assert!(matches!(
+        tf.ex.check(PermissionMode::Ask, &c),
+        CheckOutcome::Allow { .. }
+    ));
+    let (summary, ..) = ok_of(tf.ex.execute(PermissionMode::Ask, &c));
+    assert!(summary.contains("fn main()"), "{summary}");
+    // glob_files 同一授权入口
+    let g = call_in(
+        "glob_files",
+        serde_json::json!({"path": tf.proj.to_string_lossy(), "pattern": "**/*.rs"}),
+        "sess-daily",
+    );
+    assert!(matches!(
+        tf.ex.check(PermissionMode::Ask, &g),
+        CheckOutcome::Allow { .. }
+    ));
+    ok_of(tf.ex.execute(PermissionMode::Ask, &g));
+
+    // 读根内的敏感文件：三档红卡仅本次
+    let cs = read_call("sess-daily", &secret);
+    assert_eq!(tf.ex.risk_of_call(&cs), "high");
+    for mode in [PermissionMode::Ask, PermissionMode::FullAuto] {
+        match tf.ex.check(mode, &cs) {
+            CheckOutcome::NeedConfirm {
+                preview, options, ..
+            } => {
+                assert_eq!(preview.kind, "read-sensitive");
+                assert_eq!(options, vec!["once".to_string()]);
+            }
+            other => panic!("{mode:?} 期望 NeedConfirm，实际 {other:?}"),
+        }
+    }
+
+    // 未登记目录：照旧弹卡、执行层拦截
+    let stray = tf.outside.path().join("note.txt");
+    fs::write(&stray, "x").unwrap();
+    let co = read_call("sess-daily", &stray);
+    match tf.ex.check(PermissionMode::Ask, &co) {
+        CheckOutcome::NeedConfirm { reason, .. } => {
+            assert!(reason.contains("已登记项目"), "{reason}");
+        }
+        other => panic!("期望 NeedConfirm，实际 {other:?}"),
+    }
+    let (code, _) = blocked_code(tf.ex.execute(PermissionMode::Ask, &co));
+    assert_eq!(code, bbrt_sec::errors::CODE_SANDBOX_DENIED);
+}
+
+/// 登记表每次取新鲜值：新登记的项目立即可读、移除登记后回到弹卡；A 项目会话读
+/// B 项目同样免审批（跨项目读）
+#[test]
+fn 可信读区_登记变更即时生效_跨项目读免审批() {
+    let tf = TrustedReadFixture::new();
+    let doc = tf.outside.path().join("doc.md");
+    fs::write(&doc, "B 项目文档").unwrap();
+    // 登记前：界外
+    assert!(matches!(
+        tf.ex
+            .check(PermissionMode::Ask, &read_call("sess-daily", &doc)),
+        CheckOutcome::NeedConfirm { .. }
+    ));
+    // 登记为 proj-b：任务会话与 A 项目会话都免审批
+    let real = fs::canonicalize(tf.outside.path()).unwrap();
+    let id = "ws-proj-b";
+    tf.store
+        .lock()
+        .unwrap()
+        .upsert_workspace(&bbrt_store::Workspace {
+            id: id.into(),
+            path: real.to_string_lossy().into_owned(),
+            name: "proj-b".into(),
+            is_repo: false,
+            trusted: true,
+            extra_dirs: None,
+            last_opened_at: 2_000,
+            created_at: 2_000,
+        })
+        .unwrap();
+    for sid in ["sess-daily", "sess-proj"] {
+        assert!(
+            matches!(
+                tf.ex.check(PermissionMode::Ask, &read_call(sid, &doc)),
+                CheckOutcome::Allow { .. }
+            ),
+            "{sid}"
+        );
+    }
+    let (summary, ..) = ok_of(
+        tf.ex
+            .execute(PermissionMode::Ask, &read_call("sess-proj", &doc)),
+    );
+    assert!(summary.contains("B 项目文档"), "{summary}");
+    // 移除登记：回到界外
+    assert!(tf.store.lock().unwrap().remove_workspace(id).unwrap());
+    assert!(matches!(
+        tf.ex
+            .check(PermissionMode::Ask, &read_call("sess-proj", &doc)),
+        CheckOutcome::NeedConfirm { .. }
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // vision_analyze（2026-12-02）：转述路径看图——会话模型跟随 / region 裁剪 /
 // 读审批复用 / 模型客户端注入（假 ChatClient 捕获请求断言 wire 形态）
 // ---------------------------------------------------------------------------
@@ -2507,19 +2706,27 @@ fn vision_analyze_转述回流_请求带图与会话模型跟随_region字节同
     let req = &reqs[0];
     // 会话模型跟随：请求 model=登记值
     assert_eq!(req.model, "p:9:glm-4.5v");
-    // 单条多模态 user 消息：文本段带问题、图像段 data URL、无工具无思考
+    // 单条多模态 user 消息：文本段=主模型指令原样（2026-12-04 提示词由主模型定，
+    // harness 不加固定前后缀）、图像段 data URL、无工具、显式关思考
     assert_eq!(req.messages.len(), 1);
     assert_eq!(req.messages[0].role, "user");
     assert!(req.tools.is_empty());
-    assert!(req.thinking.is_none());
+    // 此前 None=字段不上 wire=上游默认开思考（同 12-02 压缩摘要的坑）
+    assert_eq!(
+        req.thinking,
+        Some(serde_json::json!({ "type": "disabled" }))
+    );
     let bbrt_aigw::MessageContent::Parts(parts) = &req.messages[0].content else {
         panic!("应为 Parts: {:?}", req.messages[0].content);
     };
     assert_eq!(parts.len(), 2);
-    assert!(matches!(
-        &parts[0],
-        bbrt_aigw::ContentPart::Text { text } if text.contains("什么颜色？")
-    ));
+    assert!(
+        matches!(
+            &parts[0],
+            bbrt_aigw::ContentPart::Text { text } if text == "什么颜色？"
+        ),
+        "指令应原样下发、不加前后缀: {parts:?}"
+    );
     let url = match &parts[1] {
         bbrt_aigw::ContentPart::ImageUrl { image_url } => &image_url.url,
         other => panic!("第二段应为图像: {other:?}"),
@@ -2548,6 +2755,29 @@ fn vision_analyze_未登记会话回默认档_无region读全图() {
         other => panic!("{other:?}"),
     };
     assert_eq!(data_url_dims(url), (64, 32), "小图不放大不缩放");
+}
+
+/// question 留空 → 回落全量描述兜底文案（主模型没写指令时的缺省；非空指令
+/// 原样下发的断言见 happy path）
+#[test]
+fn vision_analyze_空问题回落全量描述() {
+    let f = VisionFixture::new("full image description");
+    let png = write_test_png(&f.ws.path().join("user-ws"), "blank-q.png", 64, 32);
+    let c = vision_call(&png, "  ", None);
+    let (summary, ..) = ok_of(f.ex.execute(PermissionMode::Ask, &c));
+    assert!(summary.contains("full image description"), "{summary}");
+    let reqs = f.captured();
+    let bbrt_aigw::MessageContent::Parts(parts) = &reqs[0].messages[0].content else {
+        panic!("应为 Parts");
+    };
+    assert!(
+        matches!(
+            &parts[0],
+            bbrt_aigw::ContentPart::Text { text }
+                if text.contains("transcribe ALL visible text verbatim")
+        ),
+        "空问题应回落全量描述: {parts:?}"
+    );
 }
 
 /// 越界 region：显式报错带实际尺寸（模型可自愈），不 clamp、不发起模型调用

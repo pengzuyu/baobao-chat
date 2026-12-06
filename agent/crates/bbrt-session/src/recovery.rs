@@ -32,6 +32,11 @@ pub struct ReplayReport {
     pub void_permissions: Vec<String>,
     /// 恢复期置 interrupted 的子 Agent run 条数（D16 §3.2；会话无 run 恒 0）
     pub interrupted_runs: u32,
+    /// 最近一次模型响应是否出自当前模型（2026-12-05）：WAL 里最后一条
+    /// assistant.done 晚于最后一条 model.switched 即 true。manager 据此决定是否
+    /// 采信宿主按上游回报名解析的窗口（复活后首个请求就能按模型真实窗口判
+    /// 压缩；切过模型后重启则不采，等新模型的响应回报名）
+    pub response_under_current_model: bool,
 }
 
 impl Default for ReplayReport {
@@ -45,6 +50,7 @@ impl Default for ReplayReport {
             in_flight_tools: vec![],
             void_permissions: vec![],
             interrupted_runs: 0,
+            response_under_current_model: false,
         }
     }
 }
@@ -86,6 +92,13 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     // （或 turn.end/中断收尾），此前先挂起
     let mut pending_user: Option<(String, Vec<bbrt_context::AttachmentRef>)> = None;
     let mut pending_permission: Option<String> = None;
+    // 本步思考全文（assistant.thinking 行，置于 assistant.done 前）：挂到紧随的
+    // assistant 轮（2026-12-05 回传：重启续会话后模型仍带着工具循环里的思考）
+    let mut pending_thinking: String = String::new();
+    // 「最近一次响应出自当前模型」的判定素材：最后一条 assistant.done 与最后一条
+    // model.switched 的 seq 先后
+    let mut last_done_seq: Option<i64> = None;
+    let mut last_switch_seq: Option<i64> = None;
 
     for ev in events {
         // ① seq 连续性
@@ -107,6 +120,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                 in_turn = true;
                 report.final_state = SessionState::Running;
                 turn_assistant = None;
+                pending_thinking.clear();
             }
             "user.text" => {
                 // payload: {"text":"...","attachments":[...]?}（loop_runner 写入契约）；
@@ -126,6 +140,17 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                     .unwrap_or_default();
                 pending_user = Some((text, attachments));
             }
+            "assistant.thinking" => {
+                // payload: {"text":"..."}（loop_runner 写入契约）；回合外的行不挂
+                if in_turn {
+                    pending_thinking = serde_json::from_str::<serde_json::Value>(&ev.payload)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("text").and_then(|x| x.as_str()).map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                }
+            }
             "assistant.done" => {
                 // 一轮模型输出完成（含纯文本轮）：入 assistant 轮，text=回复原文
                 // 回填（旧行缺字段 → 空串降级同旧口径——D36 前的 WAL 行无 text）
@@ -136,16 +161,22 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                             attachments,
                         });
                     }
-                    let text = serde_json::from_str::<serde_json::Value>(&ev.payload)
-                        .ok()
+                    let parsed = serde_json::from_str::<serde_json::Value>(&ev.payload).ok();
+                    let text = parsed
+                        .as_ref()
                         .and_then(|v| v.get("text").and_then(|x| x.as_str()).map(str::to_string))
                         .unwrap_or_default();
                     report.history.push(Round::Assistant {
                         content: text,
                         tool_calls: vec![],
+                        thinking: std::mem::take(&mut pending_thinking),
                     });
                     turn_assistant = Some(report.history.len() - 1);
+                    last_done_seq = Some(ev.seq);
                 }
+            }
+            "model.switched" => {
+                last_switch_seq = Some(ev.seq);
             }
             "tool.call" => {
                 // payload: {"call_id":"..","tool":"..","args":"<脱敏>"}（args=D33
@@ -164,6 +195,14 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                         .and_then(|x| x.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    // 回传用的原始参数（2026-12-05）：WAL 存的是脱敏后的参数串，
+                    // 合法 JSON 才拿来回放（坏行/缺字段=空，回传层落 "{}" 占位）
+                    let arguments = v
+                        .get("args")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| serde_json::from_str::<serde_json::Value>(s).is_ok())
+                        .map(str::to_string)
+                        .unwrap_or_default();
                     open_tools.push(InFlightTool {
                         call_id: call_id.clone(),
                         name: name.clone(),
@@ -180,6 +219,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                                     .and_then(|x| x.as_str())
                                     .map(bbrt_sec::masking::args_digest)
                                     .unwrap_or_default(),
+                                arguments,
                             });
                         }
                     }
@@ -233,6 +273,8 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             "turn.end" => {
                 in_turn = false;
                 turn_assistant = None;
+                // 没等到 assistant.done 的半截思考不跨回合挂到下一轮
+                pending_thinking.clear();
                 if let Some((content, attachments)) = pending_user.take() {
                     report.history.push(Round::User {
                         content,
@@ -281,6 +323,8 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             summary: "[被中断] 工具调用未完成（会话中断/重启），需要时请重新执行".into(),
         });
     }
+    // 「最近一次响应出自当前模型」：有响应，且其后没有再切过模型
+    report.response_under_current_model = matches!((last_done_seq, last_switch_seq), (Some(d), s) if s.is_none_or(|s| d > s));
     // ⑤ 子 Agent run 收口（D16 §3.2）：进程已死，running 态 run 一律置
     // interrupted（幂等；不做 run 级断点续跑——一次性语义，可重发）
     report.interrupted_runs = store.interrupt_running_runs(session_id).unwrap_or(0) as u32;
@@ -827,7 +871,7 @@ mod history_tests {
         ]);
         assert!(matches!(
             rep.history.get(1),
-            Some(Round::Assistant { content, tool_calls })
+            Some(Round::Assistant { content, tool_calls, .. })
                 if content == "我分析了执行计划，建议加索引 idx_a。"
                     && tool_calls.len() == 1
                     && tool_calls[0].id == "c1"
@@ -875,7 +919,7 @@ mod history_tests {
         // assistant 轮带该调用的声明；史末补「被中断」结果轮
         assert!(matches!(
             rep.history.get(1),
-            Some(Round::Assistant { content, tool_calls })
+            Some(Round::Assistant { content, tool_calls, .. })
                 if content == "我来执行" && tool_calls.len() == 1
         ));
         assert!(matches!(
@@ -883,6 +927,89 @@ mod history_tests {
             Some(Round::Tool { call_id, name, summary })
                 if call_id == "c9" && name == "run_command" && summary.contains("被中断")
         ));
+    }
+
+    /// 回传形态的恢复（2026-12-05）：重放出的 assistant 轮带思考全文与工具调用的
+    /// 原始参数（重启续会话后模型仍带着工具循环里的思考、看得到自己调过什么）；
+    /// last_model 取最后一次响应里上游回报的模型名
+    #[test]
+    fn recover_restores_thinking_tool_arguments_and_response_flag() {
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":4}"#),
+            ev(2, "user.text", r#"{"text":"读 a.rs"}"#),
+            ev(3, "assistant.thinking", r#"{"text":"先读文件"}"#),
+            ev(
+                4,
+                "assistant.done",
+                r#"{"finish":"tool_calls","usage_in":5,"usage_out":5,"text":"我来读","model":"glm-5.4"}"#,
+            ),
+            ev(
+                5,
+                "tool.call",
+                r#"{"call_id":"c1","tool":"read_file","args":"{\"path\":\"a.rs\"}"}"#,
+            ),
+            ev(6, "tool.result", r#"{"call_id":"c1","ok":true,"summary":"内容"}"#),
+            ev(
+                7,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":9,"usage_out":2,"text":"完成","model":"glm-5.4"}"#,
+            ),
+            ev(8, "turn.end", r#"{"steps":2}"#),
+        ]);
+        assert!(matches!(
+            rep.history.get(1),
+            Some(Round::Assistant { content, tool_calls, thinking })
+                if content == "我来读"
+                    && thinking == "先读文件"
+                    && tool_calls.len() == 1
+                    && tool_calls[0].arguments == r#"{"path":"a.rs"}"#
+        ));
+        // 第二步没有思考行：不带上一步的思考
+        assert!(matches!(
+            rep.history.get(3),
+            Some(Round::Assistant { content, tool_calls, thinking })
+                if content == "完成" && thinking.is_empty() && tool_calls.is_empty()
+        ));
+        assert!(
+            rep.response_under_current_model,
+            "有响应且其后没切过模型：宿主按上游回报名解析的窗口可采信"
+        );
+
+        // 参数行不是合法 JSON：不拿来回放（回传层落 "{}" 占位）；旧行无 model
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":4}"#),
+            ev(2, "user.text", r#"{"text":"x"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"tool_calls","usage_in":1,"usage_out":1,"text":""}"#,
+            ),
+            ev(
+                4,
+                "tool.call",
+                r#"{"call_id":"c2","tool":"run_command","args":"not-json"}"#,
+            ),
+            ev(5, "tool.result", r#"{"call_id":"c2","ok":true,"summary":"ok"}"#),
+            ev(6, "turn.end", r#"{"steps":1}"#),
+        ]);
+        assert!(matches!(
+            rep.history.get(1),
+            Some(Round::Assistant { tool_calls, .. })
+                if tool_calls.len() == 1 && tool_calls[0].arguments.is_empty()
+        ));
+        // 切模型后还没收到响应就重启：回报名属于上一个模型，不可采信
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":4}"#),
+            ev(2, "user.text", r#"{"text":"x"}"#),
+            ev(3, "assistant.done", r#"{"finish":"stop","usage_in":1,"usage_out":1,"text":"好"}"#),
+            ev(4, "turn.end", r#"{"steps":1}"#),
+            ev(5, "model.switched", r#"{"model":"p:3:glm-4.5","reason":"user"}"#),
+        ]);
+        assert!(!rep.response_under_current_model);
+        let none = recover_store(&[
+            ev(1, "session.start", r#"{"workspace":""}"#),
+        ]);
+        assert!(!none.response_under_current_model, "没有任何响应");
     }
 
     /// D33 思考回放：assistant.thinking → Reasoning（置于正文前，回放顺序=

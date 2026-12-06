@@ -254,6 +254,13 @@ export class MockAgentBridge implements AgentBridge {
     return { ...meta };
   }
 
+  /** 模型窗口通报留痕（走查夹具可断言；runtime 侧不回执） */
+  readonly contextWindows: Array<{ sessionId: string; model: string; contextWindow: number; source: 'ref' | 'upstream' }> = [];
+
+  async setModelContextWindow(sessionId: string, model: string, contextWindow: number, source: 'ref' | 'upstream'): Promise<void> {
+    this.contextWindows.push({ sessionId, model, contextWindow, source });
+  }
+
   async switchModel(sessionId: string, model?: string): Promise<void> {
     await delay(120);
     const meta = this.sessions.find((s) => s.id === sessionId);

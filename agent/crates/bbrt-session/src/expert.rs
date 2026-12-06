@@ -674,7 +674,8 @@ pub fn run_expert(
                 summary: "模型通道失败".into(),
             };
         };
-        let (text, tool_calls, finish) = drain(stream, None);
+        let mut step_thinking = String::new();
+        let (text, tool_calls, finish) = drain(stream, None, &mut step_thinking);
         history.push(Round::Assistant {
             content: text.clone(),
             tool_calls: tool_calls
@@ -683,8 +684,10 @@ pub fn run_expert(
                     id: t.id.clone(),
                     name: t.name.clone(),
                     args_digest: bbrt_sec::masking::args_digest(&t.arguments),
+                    arguments: t.arguments.clone(),
                 })
                 .collect(),
+            thinking: step_thinking,
         });
         if finish != bbrt_aigw::FinishReason::ToolCalls || tool_calls.is_empty() {
             break ExpertResult {

@@ -377,6 +377,11 @@ export interface AgentBridge {
   /** 会话内切换模型（agent_switch_model：model 非空=直达引用 p:<id>:<model>；
    *  缺省=清引用回公司默认档。回执 modelSwitched 事件。2026-11-26 单档化：档位参数退役） */
   switchModel(sessionId: string, model?: string): Promise<void>;
+  /** 会话模型上下文窗口通报（2026-12-05；NTF 无回执）：把按桌面端上下文注册表
+   *  （本机覆盖 > 内置预设，与用量条同源）解析出的会话当前模型窗口下发给 runtime，
+   *  压缩阈值按它走。source：ref=按直达引用里的模型名解析（对之后的请求恒成立）/
+   *  upstream=按上游回报的实际模型名解析（runtime 只在最近一次响应出自当前模型时采信） */
+  setModelContextWindow(sessionId: string, model: string, contextWindow: number, source: 'ref' | 'upstream'): Promise<void>;
   /** 中断当前轮（agent_interrupt：LLM 流内/工具间检查点断，收口 idle 可继续追问；
    *  2026-11-11 取代旧 pause/resume 用户通道——暂停按钮已移除） */
   interrupt(sessionId: string): Promise<void>;
@@ -443,11 +448,13 @@ export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = {
   ended: '已结束',
 };
 
-/** 权限模式官方中文名与一句话说明（D13-A1 §2；full-auto 升档需二次确认） */
+/** 权限模式官方中文名与一句话说明（D13-A1 §2；full-auto 升档需二次确认）
+ *  「项目与工作空间」= 可信读区（2026-12-04）：会话工作区、用户工作空间、工作台已登记项目
+ *  ——其内读取三档都不弹卡，之外的读取才按档位审批（敏感文件除外，恒审批） */
 export const AGENT_MODE_OPTIONS: Array<{ value: PermissionMode; label: string; desc: string }> = [
   { value: 'ask', label: '变更前确认', desc: '任何变更（写文件/执行命令）前都先问你' },
-  { value: 'auto-edit', label: '自主', desc: '文件修改与命令自动执行；仅危险命令、触人操作、敏感及工作区外读取需审批' },
-  { value: 'full-auto', label: '完全控制', desc: '在自主档基础上，读取工作区外文件也不再审批；危险命令与触人操作仍需审批' },
+  { value: 'auto-edit', label: '自主', desc: '文件修改与命令自动执行；仅危险命令、触人操作、敏感及项目与工作空间之外的读取需审批' },
+  { value: 'full-auto', label: '完全控制', desc: '在自主档基础上，读取项目与工作空间之外的文件也不再审批；危险命令与触人操作仍需审批' },
 ];
 
 /** 风险级中文（工具卡/审批卡徽标） */

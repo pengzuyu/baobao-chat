@@ -3,7 +3,8 @@
 //! - read_file：`context::excerpt` 摘录（默认 400 行/32KB 先到为准、行号前缀、
 //!   offset 分页续读）。读授权走 read_access 统一入口（2026-11-26 审批化：
 //!   工作区内自动、工作区外 ask/auto-edit 弹卡、full-auto 放行、敏感红卡仅
-//!   本次、附件自动授权；执行层校验——子代理直调同样被拦）；
+//!   本次、附件自动授权；执行层校验——子代理直调同样被拦；2026-12-04 起界内
+//!   另含恒可信读根=用户工作空间 ∪ 已登记项目，见 read_access.rs）；
 //! - write_file/edit_file：工作区白名单外 8020 / 软链逃逸 8024（PathPolicy.validate
 //!   Write 意图，口径不变）；修改前先发 journal 字符串事件回调（file.changed，喂被动轨）。
 //!
@@ -261,9 +262,11 @@ pub fn read_file_def() -> ToolDef {
         name: "read_file".into(),
         description: "Read a text file: returns a numbered excerpt (default 400 lines \
                       or 32KB, whichever comes first); when truncated, continue paging with \
-                      offset/limit. Any local path works — outside the workspace an approval \
-                      card pops up (files attached by the user are pre-approved; secret/\
-                      credential-looking files always ask first)"
+                      offset/limit. Any local path works — reading needs no approval inside \
+                      the session workspace, the user workspace and the projects registered \
+                      in the workbench (list_projects); anywhere else an approval card pops \
+                      up (files attached by the user are pre-approved; secret/credential-\
+                      looking files always ask first)"
             .into(),
         input_schema: json!({
             "type": "object",

@@ -136,6 +136,9 @@ func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, 9001, "请求体非法", 0)
 		return
 	}
+	// Runtime 旧版的工具结果归属带工具名前缀：归一成裸调用 id 再上行（严格
+	// 上游要求与 assistant.tool_calls[].id 逐字相等，见 normalizeToolCallIDs）
+	normalizeToolCallIDs(req.Messages)
 	// model 解析（§3.2 引用扩展，0023；2026-11-26 对话单档化）：默认档别名
 	// bbc-default（兼容 bbc-fast/bbc-strong；表驱动路由，env/mock 兜底）或
 	// p:<id>:<model> 直达引用（公司级或本人供应商 + 清单内校验，8053/8054/8055）。

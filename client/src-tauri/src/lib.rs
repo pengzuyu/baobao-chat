@@ -304,6 +304,7 @@ pub fn run() {
             agent_commands::agent_start_session,
             agent_commands::agent_input,
             agent_commands::agent_switch_model,
+            agent_commands::agent_model_context_window,
             agent_commands::agent_set_mode,
             agent_commands::agent_interrupt,
             agent_commands::agent_resume,

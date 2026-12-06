@@ -301,6 +301,7 @@ pub fn run_probe(
                 summary: "模型通道失败".into(),
             };
         };
+        let mut step_thinking = String::new();
         let (text, tool_calls, finish) = drain(
             stream,
             Some(DrainCancel {
@@ -308,6 +309,7 @@ pub fn run_probe(
                 rx: &input_rx,
                 pending_inputs: &mut pending_inputs,
             }),
+            &mut step_thinking,
         );
         // 流中取消：保留已产出内容，同取消口径收口（本轮不再执行工具）
         if cancelled.load(Ordering::Relaxed) {
@@ -330,6 +332,7 @@ pub fn run_probe(
                 },
             );
         }
+        // 入史带思考与原始参数（2026-12-05 回传形态，与主循环同口径）
         history.push(Round::Assistant {
             content: text.clone(),
             tool_calls: tool_calls
@@ -338,8 +341,10 @@ pub fn run_probe(
                     id: t.id.clone(),
                     name: t.name.clone(),
                     args_digest: bbrt_sec::masking::args_digest(&t.arguments),
+                    arguments: t.arguments.clone(),
                 })
                 .collect(),
+            thinking: step_thinking,
         });
         if finish != FinishReason::ToolCalls || tool_calls.is_empty() {
             break ProbeResult {
@@ -712,11 +717,14 @@ pub(crate) struct DrainCancel<'a> {
     pub pending_inputs: &'a mut Vec<String>,
 }
 
-/// 流收集（单轮：文本 + 工具调用 + finish）。cancel 在手时每事件间查取消旗
-/// 与宿主通道，置位即提前收口
+/// 流收集（单轮：文本 + 思考 + 工具调用 + finish）。cancel 在手时每事件间查
+/// 取消旗与宿主通道，置位即提前收口。thinking=本步思考全文的收集口（不并入
+/// 产物正文；2026-12-05 起随 assistant 轮回传——子窗口的工具循环同样是交错
+/// 思考，不回传与主循环是同一个缺口）
 pub(crate) fn drain(
     stream: Box<dyn Iterator<Item = Result<StreamEvent, bbrt_aigw::AigwError>> + Send>,
     mut cancel: Option<DrainCancel<'_>>,
+    thinking: &mut String,
 ) -> (String, Vec<ToolCallMsg>, FinishReason) {
     let mut text = String::new();
     let mut calls = vec![];
@@ -735,8 +743,8 @@ pub(crate) fn drain(
         }
         match ev {
             Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
-            // 子代理思考增量不并入产物正文（2026-11-11）
-            Ok(StreamEvent::ReasoningDelta { .. }) => {}
+            // 思考增量不并入产物正文（2026-11-11），收集后随 assistant 轮回传
+            Ok(StreamEvent::ReasoningDelta { text: t }) => thinking.push_str(&t),
             // 网关心跳：无内容
             Ok(StreamEvent::KeepAlive) => {}
             Ok(StreamEvent::ToolCallBegin { id, name, .. }) => calls.push(ToolCallMsg {
@@ -766,12 +774,14 @@ pub(crate) fn messages_with(system: &str, history: &[Round], task: &str) -> Vec<
             content: system.into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         },
         ChatMessage {
             role: "user".into(),
             content: task.into(),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         },
     ];
     for r in history {
@@ -790,11 +800,13 @@ pub(crate) fn messages_with(system: &str, history: &[Round], task: &str) -> Vec<
                     content: text.into(),
                     tool_calls: vec![],
                     tool_call_id: None,
+                    reasoning_content: None,
                 })
             }
             Round::Assistant {
                 content,
                 tool_calls,
+                thinking,
             } => msgs.push(ChatMessage {
                 role: "assistant".into(),
                 content: content.as_str().into(),
@@ -803,20 +815,23 @@ pub(crate) fn messages_with(system: &str, history: &[Round], task: &str) -> Vec<
                     .map(|t| ToolCallMsg {
                         id: t.id.clone(),
                         name: t.name.clone(),
-                        arguments: String::new(),
+                        arguments: crate::loop_runner::replay_arguments(&t.arguments),
                     })
                     .collect(),
                 tool_call_id: None,
+                reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
             }),
+            // 归属 id = 裸调用 id（与主循环同口径，见 loop_runner::to_chat_messages）
             Round::Tool {
                 call_id,
-                name,
                 summary,
+                ..
             } => msgs.push(ChatMessage {
                 role: "tool".into(),
                 content: clamp_summary(summary).into(),
                 tool_calls: vec![],
-                tool_call_id: Some(format!("{call_id}:{name}")),
+                tool_call_id: Some(call_id.clone()),
+                reasoning_content: None,
             }),
         }
     }
@@ -910,6 +925,7 @@ mod tests {
                 rx: &rx,
                 pending_inputs: &mut pending,
             }),
+            &mut String::new(),
         );
         let elapsed = started.elapsed();
         assert!(

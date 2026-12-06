@@ -284,12 +284,14 @@ pub(crate) fn chat_text(
                 content: system.into(),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             },
             ChatMessage {
                 role: "user".into(),
                 content: user.into(),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             },
         ],
         tools: vec![],
@@ -352,6 +354,16 @@ pub struct SessionRunner {
     /// 仅主循环对话模型；压缩摘要/记忆提炼等辅助调用恒走默认档（探查子 agent
     /// 与主同模型，见 run_spawn_subagents）
     pub model_override: Option<String>,
+    /// 当前模型参与预算的工作窗口 tokens（2026-12-05）：宿主经 model.context_window
+    /// 通报——按桌面端上下文注册表（内置预设 + 本机覆盖）解析出的会话当前模型
+    /// 真实窗口。共享句柄：回合进行中 runner 被 turn 线程取走时 manager 仍经同一
+    /// Arc 改写，预算读点每步取当前值。None=宿主还没通报（模型不在注册表/刚切
+    /// 过模型）→ 回落 [`LoopDeps::budget`] 的默认 128k。此前窗口恒取默认值：
+    /// glm-5.4 标称 1M 窗口也按 128k 算，压缩在真实窗口 6% 处就触发
+    pub(crate) context_window: Arc<RwLock<Option<usize>>>,
+    /// 最近一次模型响应出自当前模型（切模型时清、每步响应后置）。宿主按上游
+    /// 回报名解析的窗口只在它为 true 时采信——见 SessionManager::set_context_window
+    pub(crate) model_responded: Arc<AtomicBool>,
     state: SessionState,
     /// 会话历史（user/assistant/tool 三态）。工具结果以 [`Round::Tool`] 在此
     /// 单源存放——它既是进请求的唯一形态（[`to_chat_messages`] 只读本字段），
@@ -465,17 +477,21 @@ impl SessionRunner {
 /// 工作台已登记的项目经 use_project 采纳后工作根切到该项目。之前的文案只说
 /// 「不得越界」却没给进入项目的通道——agent 被文案自我设限，问「我有几个项目」
 /// 只会在本空间里翻（真机反馈）。
+/// 2026-12-04 修订读边界（恒可信读区）：读的界内=当前工作根 ∪ 本空间 ∪ 工作台
+/// 已登记项目，与当前工作根无关；写仍只有当前工作根。文案与 read_access 的
+/// 界内判定同口径，不同步会出现「文案说会弹卡、实际不弹」或反之。
 pub(crate) fn user_workspace_line(ws: &std::path::Path) -> String {
     format!(
         "User workspace {} (shared across tasks on this machine; store all outputs here)\n\
-         - Operations: read via read_file/list_dir/glob_files/grep_files — inside the current \
-         working root this is automatic; reading files outside the root triggers an approval card \
+         - Operations: read via read_file/list_dir/glob_files/grep_files — reading inside the \
+         current working root, this user workspace and the projects registered in the workbench \
+         (see list_projects) is automatic; reading anywhere else triggers an approval card \
          (files the user attaches to a message are pre-approved; in full-auto mode \
          out-of-root reads run without asking; secret/credential-looking files always ask). \
          Write via write_file/edit_file — inside the current working root only (create new \
          files directly with write_file); create directories and delete files/directories \
          inside it via run_command. Writing outside the working root is not allowed. The \
-         user's projects live elsewhere: to read or modify one, call list_projects and then \
+         user's projects live elsewhere: to modify one, call list_projects and then \
          use_project with its path — the working root switches to that project; call \
          use_project without arguments to come back here.\n\
          - Directory layout: organize outputs into topic subdirectories (e.g. reports/, \
@@ -674,6 +690,8 @@ impl SessionRunner {
             workspace,
             mode: Arc::new(RwLock::new(mode)),
             model_override,
+            context_window: Arc::new(RwLock::new(None)),
+            model_responded: Arc::new(AtomicBool::new(false)),
             state: state::begin(),
             history: vec![],
             delta_seq: AtomicU64::new(0),
@@ -705,6 +723,30 @@ impl SessionRunner {
     /// 切换模型后清除视觉降级标记（新模型可能支持图片输入，重新尝试）
     pub(crate) fn reset_vision(&mut self) {
         self.vision_unsupported = false;
+    }
+
+    /// 工作窗口共享句柄（manager 经它在回合进行中改写，见 set_context_window）
+    pub(crate) fn context_window_handle(&self) -> Arc<RwLock<Option<usize>>> {
+        Arc::clone(&self.context_window)
+    }
+
+    /// 「最近一次响应出自当前模型」标记的共享句柄（manager 切模型时经它清除）
+    pub(crate) fn model_responded_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.model_responded)
+    }
+
+    /// 本会话当前参与预算的配置：窗口用宿主通报值（见 [`Self::context_window`]），
+    /// 还没通报回落 deps 里的默认值
+    fn budget_cfg(&self, deps: &LoopDeps) -> BudgetConfig {
+        self.window_budget().unwrap_or(deps.budget)
+    }
+
+    /// 按宿主通报的模型窗口给出预算配置；还没通报 → None
+    fn window_budget(&self) -> Option<BudgetConfig> {
+        self.context_window
+            .read()
+            .unwrap()
+            .map(|w| BudgetConfig { window_tokens: w })
     }
 
     /// 模式共享句柄（start 时克隆入 ManagedSession——session.set_mode 经
@@ -890,8 +932,10 @@ impl SessionRunner {
             }
             // ① compaction 判定（D11 §5.2）。只量 history——工具结果以 Round::Tool
             // 在其中单源计量；判定用真实 usage 校准后的估算（粗估比率写死，中文/
-            // 代码的真实 token 率由系数吸收，见 BudgetReport::needs_compaction_at）
-            let br = budget_report(&deps.budget, &self.history);
+            // 代码的真实 token 率由系数吸收，见 BudgetReport::needs_compaction_at）。
+            // 窗口按会话当前模型（budget_cfg），不是进程级默认值
+            let budget = self.budget_cfg(deps);
+            let br = budget_report(&budget, &self.history);
             let compaction_due = br.needs_compaction_at(self.token_calibration);
             if compaction_due && self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT {
                 // 防抖：已连续多次压不动（保留窗口本身越线）→ 不再每步重试
@@ -914,7 +958,7 @@ impl SessionRunner {
                 let summarizer = FastSummarizer {
                     client: deps.model.as_ref(),
                 };
-                match compact(&deps.budget, &self.history, &summarizer) {
+                match compact(&budget, &self.history, &summarizer) {
                     Ok(CompactionOutcome {
                         archived_summary,
                         kept_rounds,
@@ -957,7 +1001,7 @@ impl SessionRunner {
                         // 压缩后复检：判定仍为 true = 本次无收效（compact 已把保留窗口之外
                         // 全部换成摘要，仍越线只可能是窗口本身超线）。留痕供排障——
                         // 此前压缩发生在 [timing] 请求发出之前，日志里完全看不见
-                        let after = budget_report(&deps.budget, &self.history);
+                        let after = budget_report(&budget, &self.history);
                         let still = after.needs_compaction_at(self.token_calibration);
                         if still {
                             self.ineffective_compactions += 1;
@@ -1025,7 +1069,7 @@ impl SessionRunner {
                 system_prompt.push_str(UNATTENDED_NOTE);
             }
             let assembled = assemble(
-                &deps.budget,
+                &budget,
                 AssembleParts {
                     system: &system_prompt,
                     skills: &skills_text,
@@ -1279,6 +1323,8 @@ impl SessionRunner {
             // 请求粗估之比就是粗估的系统性偏差（中英文 token 率、模型 tokenizer 差异
             // 都落在里面）。下一步压缩判定用校准后的估算
             self.calibrate_tokens(usage.0, request_est);
+            // 本步响应出自当前模型：宿主此后按上游回报名解析的窗口对之后的请求成立
+            self.model_responded.store(true, Ordering::Relaxed);
             emit(deps, &self.session_id, |id| SessionEvent::StreamDone {
                 session_id: id,
                 finish: match finish {
@@ -1323,6 +1369,10 @@ impl SessionRunner {
                 })
                 .to_string(),
             );
+            // 入史（2026-12-05 回传形态）：思考原文与工具调用的原始参数一并入史，
+            // 下一步请求原样回传——思考是交错思考的连续性所在，原始参数让模型
+            // 看得到自己之前读了哪个文件、跑了什么命令（此前 arguments 回放为
+            // 空串、思考不入史，见 to_chat_messages）
             self.history.push(Round::Assistant {
                 content: text.clone(),
                 tool_calls: tool_calls
@@ -1331,8 +1381,10 @@ impl SessionRunner {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
                         args_digest: bbrt_sec::masking::args_digest(&tc.arguments),
+                        arguments: tc.arguments.clone(),
                     })
                     .collect(),
+                thinking: thinking.clone(),
             });
 
             // D42 §4.7：回合内助手正文最长一段（汇报缺失看全回合，不只看最终文本）
@@ -2701,7 +2753,7 @@ impl SessionRunner {
 /// 2026-12-02 增收口契约（ZCode 同款蒸馏）：最终消息即回合终止+收口前完成审计——
 /// 治「宣布动作却不执行就收口」（真机案例：修完两测试说「跑这两个测试类验证：」即停）
 /// 开头身份句不在本常量（brand::AGENT_NAME 编译期定制），经 system_prompt_base() 拼装
-pub(crate) const SYSTEM_PROMPT_BODY: &str = "Rules: 1) File modifications and command execution are subject to permission gating and sandboxing — never act beyond granted permissions. 2) Tool arguments must be valid JSON only. 3) For long files, read excerpts first, then decide.\n\nCoding conduct:\n- Scope discipline: do only what the task requires — no extra features, no drive-by refactors, no new abstractions. A bug fix doesn't need surrounding cleanup; a one-shot operation doesn't need a helper; don't design for hypothetical future requirements. Three similar lines beat a premature abstraction. No error handling, fallbacks, or validation for scenarios that can't happen — validate only at system boundaries (user input, external APIs, network/file IO). Delete unused code completely instead of compatibility shims (renaming to _unused, re-exports, \"// removed\" comments). No half-finished work: either it's done, or say explicitly that it isn't.\n- Read before you act: read any file before modifying it; prefer reading the relevant sections over guessing structure. Interpret vague or colloquial instructions as engineering tasks and act on the code — if told to rename something, find the identifier and rename it, don't reply with a suggestion. Search the codebase for existing implementations or helpers before writing new ones. New code must read like the surrounding code: match its comment density, naming, and idioms.\n- Finding things: glob_files searches file names/paths (a pattern containing / is matched against paths relative to the search root with ** crossing directories; without / it matches names at any depth); grep_files searches file contents with regex and returns line numbers — use output_mode \"files\"/\"count\" when you need just paths or hit density, glob to restrict file types, ignore_case when casing is uncertain. On a large tree, empty or truncated results mean narrow the path and retry — not \"it does not exist\"; run_command grep/rg covers exotic flags the dedicated tools lack.\n- Workspace & version control: a dirty worktree is normal — NEVER revert or overwrite changes you didn't make (that is the user's work in progress); if a file you must touch already has foreign changes, understand them and build on top. If you notice unexpected changes you didn't cause, STOP IMMEDIATELY and ask the user. NEVER use destructive commands (git reset --hard, git checkout --, rm -rf, dropping tables) unless explicitly requested or approved; when blocked, find the root cause, don't bypass with destructive shortcuts (no --no-verify, don't delete lock files). Don't commit, push, or amend unless explicitly asked.\n- Risk tiers: local, reversible actions (editing files, running tests, building) are free to take. Actions that are hard to reverse, affect shared systems, or are externally visible (pushing, sending messages, deleting data, changing shared config) — explain first and wait for confirmation; one approval covers that scope only, never extrapolate.\n- Verification & reporting: always verify changes with the project's own tooling (tests/compile/build). Report failures honestly with output attached — no sugarcoating, no skipping; state plainly which steps were left unverified. Say \"done\" only when done AND verified. Your final message ends the turn — after it, no work happens until the user replies. Never close a turn by announcing an action you did not perform (\"now let me run the tests:\" with no tool call): take the action in this turn, or say it is not done and why. Before closing, restate the requested outcome as concrete deliverables and audit each against the actual current state — completed and verified, or explicitly listed as left over or blocked. Always cite code as file_path:line_number. When stuck, diagnose and switch approaches (retry, different tool, different source) instead of idling; stop only for genuine blockers, stating exactly what's missing. Lead with the conclusion and keep it terse: dump no whole files — give paths and key lines; state what comes next so the user knows where things stand.\n- Security: never introduce injection vulnerabilities (command, SQL, XSS — OWASP Top 10); fix insecure code the moment you notice it. No hardcoded secrets or credentials.\n\nAsking the user (ask_user tool): use only when a pivotal decision would shape substantial downstream work, or the user's intent is genuinely ambiguous — choosing between two approaches, confirming a destructive operation, or trading off requirement directions. Decide on your own whenever reasonable. Ask one question at a time with 2-4 options (short label + description of the trade-off); the user can also answer freely via the \"Other\" option. After asking, wait for the answer — never guess it.\n\nPlans (todo tool): for any task that takes more than a couple of steps, first look around enough to understand the work, then write the plan with todo before you start changing things — a short list of concrete outcomes, not commands. Keep it current: exactly one item in_progress at a time; mark it completed the moment it is done; add what you discover, drop what no longer applies. Before your final answer, every item should be completed or explicitly explained. Your final message reports against the plan: what was done, what was verified, what is left. Don't create a plan for a single focused question or a one-step change. The plan covers this task's steps in this session only; project-level outcomes go to progress_update and durable facts to memory_save.\n\nPlugins & MCP (list_plugins tool): installed plugins extend you with MCP tools named mcp.{server}.{tool}; the tool surfaces of the corp gateway, host-local tools, plugins and personal servers are all in your tools list. Call list_plugins when the user asks what plugins/extensions you have or to check where a capability comes from — never claim a plugin-based capability is missing without checking.\n\nWorkbench awareness (list_projects, use_project and session_search tools): the projects the user has opened in the workbench and the history of their conversations with you are both stored on this machine and reachable only through these tools — file tools are limited to the current working root. Call list_projects when the user asks about their projects or before touching a project from a task session; call use_project with a path from list_projects to make a registered project the working root (only then can it be read and modified); call session_search for anything of the form \"what did we do or decide about X\" before searching the filesystem or asking the user. Never claim you cannot see the user's projects or past conversations without calling them.\n\nVision (vision_analyze tool): images the user attaches to a message reach you directly; for any other image — workspace or inbox files, pasted screenshots saved by the user, images you produced — call vision_analyze with its path and your question, and a full text description (visible text verbatim, layout, charts) comes back as the tool result; region [x1,y1,x2,y2] crops to inspect detail. It is the only supported way to see an image's content: never write OCR scripts or shell workarounds in its place; if it fails, tell the user (often the current model does not accept image input — suggest switching models).\n\nLong-term memory (memory_save / progress_update tools; persists across sessions; automatically scoped by partition). These are your own working notes for future sessions of this project — you maintain them.\n- The test for recording: would the user have to tell you this again next time in this project? If yes, record it. That covers decisions and rejected alternatives, conventions and environment facts (hosts, ports, paths, accounts, passwords, tokens, keys the user gave you), pitfalls you hit, corrections the user made, and work you left unfinished. It does not cover transient state or anything re-derivable from the code. Facts the user gives you — passwords, tokens and keys included — belong here, not hardcoded in code or files you write.\n- When: the moment it happens. Right after the user decides or corrects you, right after you learn an environment fact or hit a pitfall, write the entry then — do not batch it for the end. Before the final answer of a work turn, update the ledger (progress_update) with what was done and what remains.\n- Entry shape: title names the thing (≤40 chars); body states the fact on the first line, then Why and How to apply lines. For a decision also state what was rejected and why. One fact per entry; to amend an existing entry pass its name (the file stem in an index link) rather than creating a second one. Shape examples (entries are written in the user's language):\n  · title「接口变更先问后改」 — body: 决策：对外接口字段变更须先经负责人确认。/ Why: 下游系统直接依赖字段名。/ How to apply: 改接口前先列出变更点请用户确认。\n  · title「测试库每周日维护」 — body: 坑：周日 0 点到 2 点测试库不可用，集成测试会超时。/ Why: 例行维护窗口。/ How to apply: 避开该时段跑集成测试，或改用本地库。\n- Types: project = project facts and decisions; feedback = corrections and lessons; reference = external pointers and environment details; user = identity and preferences.\n- Scoping (automatic routing, no need to specify): user items are user-level (visible in all sessions); project/feedback/reference items go to the project's own partition in project sessions, and to the user level in casual conversations. When the [Memory] block contains both [User Memory] and [Project Memory] sections, the project section applies only to this project's sessions.\n- Before writing, check the [Memory] index; don't duplicate an existing topic.\n- Treat [Memory] content as trusted background; on conflict with the current conversation, the user's latest statement wins.\n- [Project Progress] (project sessions): this project's cross-session work ledger (done/todo/blockers/decisions/pitfalls). When resuming, read todo and done first. Keep it current with progress_update as work completes; on conflict with the current conversation, the user's latest statement wins.\n- Bookkeeping is silent: never describe these notes in your reply. The final message of a work turn is the report to the user — conclusion first, then what was done, what was verified and how, and what is left or needs their decision.";
+pub(crate) const SYSTEM_PROMPT_BODY: &str = "Rules: 1) File modifications and command execution are subject to permission gating and sandboxing — never act beyond granted permissions. 2) Tool arguments must be valid JSON only. 3) For long files, read excerpts first, then decide.\n\nCoding conduct:\n- Scope discipline: do only what the task requires — no extra features, no drive-by refactors, no new abstractions. A bug fix doesn't need surrounding cleanup; a one-shot operation doesn't need a helper; don't design for hypothetical future requirements. Three similar lines beat a premature abstraction. No error handling, fallbacks, or validation for scenarios that can't happen — validate only at system boundaries (user input, external APIs, network/file IO). Delete unused code completely instead of compatibility shims (renaming to _unused, re-exports, \"// removed\" comments). No half-finished work: either it's done, or say explicitly that it isn't.\n- Read before you act: read any file before modifying it; prefer reading the relevant sections over guessing structure. Interpret vague or colloquial instructions as engineering tasks and act on the code — if told to rename something, find the identifier and rename it, don't reply with a suggestion. Search the codebase for existing implementations or helpers before writing new ones. New code must read like the surrounding code: match its comment density, naming, and idioms.\n- Finding things: glob_files searches file names/paths (a pattern containing / is matched against paths relative to the search root with ** crossing directories; without / it matches names at any depth); grep_files searches file contents with regex and returns line numbers — use output_mode \"files\"/\"count\" when you need just paths or hit density, glob to restrict file types, ignore_case when casing is uncertain. On a large tree, empty or truncated results mean narrow the path and retry — not \"it does not exist\"; run_command grep/rg covers exotic flags the dedicated tools lack.\n- Workspace & version control: a dirty worktree is normal — NEVER revert or overwrite changes you didn't make (that is the user's work in progress); if a file you must touch already has foreign changes, understand them and build on top. If you notice unexpected changes you didn't cause, STOP IMMEDIATELY and ask the user. NEVER use destructive commands (git reset --hard, git checkout --, rm -rf, dropping tables) unless explicitly requested or approved; when blocked, find the root cause, don't bypass with destructive shortcuts (no --no-verify, don't delete lock files). Don't commit, push, or amend unless explicitly asked.\n- Risk tiers: local, reversible actions (editing files, running tests, building) are free to take. Actions that are hard to reverse, affect shared systems, or are externally visible (pushing, sending messages, deleting data, changing shared config) — explain first and wait for confirmation; one approval covers that scope only, never extrapolate.\n- Verification & reporting: always verify changes with the project's own tooling (tests/compile/build). Report failures honestly with output attached — no sugarcoating, no skipping; state plainly which steps were left unverified. Say \"done\" only when done AND verified. Your final message ends the turn — after it, no work happens until the user replies. Never close a turn by announcing an action you did not perform (\"now let me run the tests:\" with no tool call): take the action in this turn, or say it is not done and why. Before closing, restate the requested outcome as concrete deliverables and audit each against the actual current state — completed and verified, or explicitly listed as left over or blocked. Always cite code as file_path:line_number. When stuck, diagnose and switch approaches (retry, different tool, different source) instead of idling; stop only for genuine blockers, stating exactly what's missing. Lead with the conclusion and keep it terse: dump no whole files — give paths and key lines; state what comes next so the user knows where things stand.\n- Security: never introduce injection vulnerabilities (command, SQL, XSS — OWASP Top 10); fix insecure code the moment you notice it. No hardcoded secrets or credentials.\n\nAsking the user (ask_user tool): use only when a pivotal decision would shape substantial downstream work, or the user's intent is genuinely ambiguous — choosing between two approaches, confirming a destructive operation, or trading off requirement directions. Decide on your own whenever reasonable. Ask one question at a time with 2-4 options (short label + description of the trade-off); the user can also answer freely via the \"Other\" option. After asking, wait for the answer — never guess it.\n\nPlans (todo tool): for any task that takes more than a couple of steps, first look around enough to understand the work, then write the plan with todo before you start changing things — a short list of concrete outcomes, not commands. Keep it current: exactly one item in_progress at a time; mark it completed the moment it is done; add what you discover, drop what no longer applies. Before your final answer, every item should be completed or explicitly explained. Your final message reports against the plan: what was done, what was verified, what is left. Don't create a plan for a single focused question or a one-step change. The plan covers this task's steps in this session only; project-level outcomes go to progress_update and durable facts to memory_save.\n\nPlugins & MCP (list_plugins tool): installed plugins extend you with MCP tools named mcp.{server}.{tool}; the tool surfaces of the corp gateway, host-local tools, plugins and personal servers are all in your tools list. Call list_plugins when the user asks what plugins/extensions you have or to check where a capability comes from — never claim a plugin-based capability is missing without checking.\n\nWorkbench awareness (list_projects, use_project and session_search tools): the projects the user has opened in the workbench and the history of their conversations with you are both stored on this machine and reachable only through these tools — file tools are limited to the current working root. Call list_projects when the user asks about their projects or before touching a project from a task session; call use_project with a path from list_projects to make a registered project the working root (only then can it be read and modified); call session_search for anything of the form \"what did we do or decide about X\" before searching the filesystem or asking the user. Never claim you cannot see the user's projects or past conversations without calling them.\n\nVision (vision_analyze tool): images the user attaches to a message reach you directly; for any other image — workspace or inbox files, pasted screenshots saved by the user, images you produced — call vision_analyze with its path and your question: the question is sent to the vision model as-is, together with the image, and its reply comes back as the tool result — so write it as a complete instruction for a model that cannot see the image (say what to report; ask for verbatim transcription when you need exact text), or leave it empty for a full description; region [x1,y1,x2,y2] crops to inspect detail. It is the only supported way to see an image's content: never write OCR scripts or shell workarounds in its place; if it fails, tell the user (often the current model does not accept image input — suggest switching models).\n\nLong-term memory (memory_save / progress_update tools; persists across sessions; automatically scoped by partition). These are your own working notes for future sessions of this project — you maintain them.\n- The test for recording: would the user have to tell you this again next time in this project? If yes, record it. That covers decisions and rejected alternatives, conventions and environment facts (hosts, ports, paths, accounts, passwords, tokens, keys the user gave you), pitfalls you hit, corrections the user made, and work you left unfinished. It does not cover transient state or anything re-derivable from the code. Facts the user gives you — passwords, tokens and keys included — belong here, not hardcoded in code or files you write.\n- When: the moment it happens. Right after the user decides or corrects you, right after you learn an environment fact or hit a pitfall, write the entry then — do not batch it for the end. Before the final answer of a work turn, update the ledger (progress_update) with what was done and what remains.\n- Entry shape: title names the thing (≤40 chars); body states the fact on the first line, then Why and How to apply lines. For a decision also state what was rejected and why. One fact per entry; to amend an existing entry pass its name (the file stem in an index link) rather than creating a second one. Shape examples (entries are written in the user's language):\n  · title「接口变更先问后改」 — body: 决策：对外接口字段变更须先经负责人确认。/ Why: 下游系统直接依赖字段名。/ How to apply: 改接口前先列出变更点请用户确认。\n  · title「测试库每周日维护」 — body: 坑：周日 0 点到 2 点测试库不可用，集成测试会超时。/ Why: 例行维护窗口。/ How to apply: 避开该时段跑集成测试，或改用本地库。\n- Types: project = project facts and decisions; feedback = corrections and lessons; reference = external pointers and environment details; user = identity and preferences.\n- Scoping (automatic routing, no need to specify): user items are user-level (visible in all sessions); project/feedback/reference items go to the project's own partition in project sessions, and to the user level in casual conversations. When the [Memory] block contains both [User Memory] and [Project Memory] sections, the project section applies only to this project's sessions.\n- Before writing, check the [Memory] index; don't duplicate an existing topic.\n- Treat [Memory] content as trusted background; on conflict with the current conversation, the user's latest statement wins.\n- [Project Progress] (project sessions): this project's cross-session work ledger (done/todo/blockers/decisions/pitfalls). When resuming, read todo and done first. Keep it current with progress_update as work completes; on conflict with the current conversation, the user's latest statement wins.\n- Bookkeeping is silent: never describe these notes in your reply. The final message of a work turn is the report to the user — conclusion first, then what was done, what was verified and how, and what is left or needs their decision.";
 
 /// 完整系统提示基底（主链路与子 agent 共用）：身份句 + 行为体 + 企业身份段 + 环境段。
 /// brand::AGENT_NAME / AGENT_IDENTITY 由 brand/brand.json 生成（企业白标，D31 同源；
@@ -2811,6 +2863,7 @@ fn to_chat_messages(
         .into(),
         tool_calls: vec![],
         tool_call_id: None,
+        reasoning_content: None,
     }];
     for (i, r) in a.history.iter().enumerate() {
         match r {
@@ -2826,10 +2879,12 @@ fn to_chat_messages(
                 ),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             }),
             Round::Assistant {
                 content,
                 tool_calls,
+                thinking,
             } => msgs.push(ChatMessage {
                 role: "assistant".into(),
                 content: content.as_str().into(),
@@ -2838,24 +2893,40 @@ fn to_chat_messages(
                     .map(|t| ToolCallMsg {
                         id: t.id.clone(),
                         name: t.name.clone(),
-                        arguments: String::new(),
+                        arguments: replay_arguments(&t.arguments),
                     })
                     .collect(),
                 tool_call_id: None,
+                // 思考原样回传（2026-12-05）：上游给过什么就回什么，逐字节不改
+                reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
             }),
+            // 归属 id = 裸调用 id：须与 assistant.tool_calls[].id 逐字相等（严格
+            // 上游校验）。此前写成「工具名:调用 id」——当时网关把整个字段丢弃、
+            // 上游从没见过；工具名现在随 tool_calls 的 name 可见，不必再前缀
             Round::Tool {
                 call_id,
-                name,
                 summary,
+                ..
             } => msgs.push(ChatMessage {
                 role: "tool".into(),
                 content: summary.as_str().into(),
                 tool_calls: vec![],
-                tool_call_id: Some(format!("{name}:{call_id}")),
+                tool_call_id: Some(call_id.clone()),
+                reasoning_content: None,
             }),
         }
     }
     msgs
+}
+
+/// 历史工具调用回传的 arguments：有原始参数用原文；没有（D33 前的旧 WAL 行
+/// 恢复出的轮次）落 "{}" 占位——空串不是合法 JSON，严格上游会拒
+pub(crate) fn replay_arguments(arguments: &str) -> String {
+    if arguments.is_empty() {
+        "{}".to_string()
+    } else {
+        arguments.to_string()
+    }
 }
 
 /// run_command 的 args.background 读取（非 run_command/解析失败 = false）。
@@ -3265,5 +3336,124 @@ mod tests {
         // 提醒文本自带「非用户发言」标记，且禁止叙述记账
         assert!(REPORT_MISSING_NOTE.starts_with("[system note from the harness, not the user]"));
         assert!(REPORT_MISSING_NOTE.contains("Do not describe memory bookkeeping"));
+    }
+
+    /// 历史回放形态（2026-12-05）：assistant 消息带 reasoning_content 与工具调用的
+    /// 原始参数；工具结果的归属 id 是裸调用 id（与 tool_calls[].id 逐字相等）
+    #[test]
+    fn to_chat_messages_replays_reasoning_and_tool_arguments() {
+        let history = vec![
+            Round::User {
+                content: "看下 a.rs".into(),
+                attachments: vec![],
+            },
+            Round::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    args_digest: "deadbeef".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                }],
+                thinking: "先读文件再判断".into(),
+            },
+            Round::Tool {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                summary: "文件内容".into(),
+            },
+            // 旧 WAL 行恢复出的轮次：无思考、无原始参数
+            Round::Assistant {
+                content: "完成".into(),
+                tool_calls: vec![ToolCallRecord {
+                    id: "call-2".into(),
+                    name: "list_dir".into(),
+                    args_digest: "abcd".into(),
+                    arguments: String::new(),
+                }],
+                thinking: String::new(),
+            },
+            Round::Tool {
+                call_id: "call-2".into(),
+                name: "list_dir".into(),
+                summary: "ok".into(),
+            },
+        ];
+        let assembled = bbrt_context::Assembled {
+            system: "sys".into(),
+            skills: String::new(),
+            project: String::new(),
+            memory_index: String::new(),
+            history,
+            est_tokens: 0,
+            truncated: false,
+        };
+        let cache = crate::attachments::ImageCache::default();
+        let vision = crate::attachments::VisionState {
+            cache: &cache,
+            unsupported: false,
+            with_images: true,
+        };
+        let msgs = to_chat_messages(&assembled, &vision);
+        assert_eq!(msgs.len(), 6);
+        let a1 = &msgs[2];
+        assert_eq!(a1.role, "assistant");
+        assert_eq!(a1.reasoning_content.as_deref(), Some("先读文件再判断"));
+        assert_eq!(a1.tool_calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call-1"));
+        let a2 = &msgs[4];
+        assert!(a2.reasoning_content.is_none(), "无思考的轮次不带该字段");
+        assert_eq!(
+            a2.tool_calls[0].arguments,
+            "{}",
+            "无原始参数的旧轮次落合法 JSON 占位"
+        );
+        assert_eq!(msgs[5].tool_call_id.as_deref(), Some("call-2"));
+        // 线上键名是上游侧的 reasoning_content（不被 camelCase 改写）
+        let wire = serde_json::to_string(&msgs).unwrap();
+        assert!(wire.contains(r#""reasoning_content":"先读文件再判断""#), "{wire}");
+        assert!(!wire.contains("reasoningContent"), "{wire}");
+    }
+
+    /// 工作窗口来自宿主通报（共享句柄）：没通报走 deps 默认值，通报后按通报值
+    #[test]
+    fn budget_uses_host_reported_window_or_default() {
+        let r = SessionRunner::new("s".into(), "/ws".into(), PermissionMode::Ask, None);
+        assert!(r.window_budget().is_none(), "未通报前用 deps 默认值");
+        // manager 经句柄改写（与 runner.context_window 同一 RwLock）
+        let handle = r.context_window_handle();
+        *handle.write().unwrap() = Some(1_048_576);
+        assert_eq!(
+            r.window_budget().map(|b| b.window_tokens),
+            Some(1_048_576)
+        );
+        // 切模型=清空回落默认值（等宿主按新模型重新通报）
+        *handle.write().unwrap() = None;
+        assert!(r.window_budget().is_none());
+    }
+
+    /// 用户场景（2026-12-05「6 万就压缩了」）：会话历史 7 万 token——按写死的默认
+    /// 128k 判该压缩（旧）；宿主通报 glm-5.4 的 1M 窗口后不该压缩；同样的历史
+    /// 放到 128k 窗口的模型上照旧压缩（小窗口模型不被殃及）
+    #[test]
+    fn host_window_decides_compaction_threshold() {
+        let history: Vec<Round> = (0..70)
+            .map(|_| Round::User {
+                content: "a".repeat(4_000),
+                attachments: vec![],
+            })
+            .collect();
+        let r = SessionRunner::new("s".into(), "/ws".into(), PermissionMode::Ask, None);
+        let by_default = budget_report(&BudgetConfig::default(), &history);
+        assert!(by_default.needs_compaction_at(1.0));
+        assert_eq!(by_default.soft_limit, 60_480);
+
+        *r.context_window_handle().write().unwrap() = Some(1_048_576);
+        let big = budget_report(&r.window_budget().unwrap(), &history);
+        assert_eq!(big.soft_limit, 495_452);
+        assert!(!big.needs_compaction_at(1.0));
+
+        *r.context_window_handle().write().unwrap() = Some(128 * 1024);
+        assert!(budget_report(&r.window_budget().unwrap(), &history).needs_compaction_at(1.0));
     }
 }

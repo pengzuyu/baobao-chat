@@ -302,6 +302,30 @@ pub fn agent_switch_model(
     )
 }
 
+/// 会话模型上下文窗口通报（2026-12-05）：前端按桌面端上下文注册表（内置预设 +
+/// 本机覆盖，与用量条同源）解析出会话当前模型的真实窗口后下发，runtime 以它为
+/// 压缩阈值的 W——此前 runtime 恒按写死的 128k 算。NTF 无回执。
+/// source：ref=按直达引用里的模型名解析（runtime 恒采信）/ upstream=按上游回报的
+/// 实际模型名解析（runtime 只在最近一次响应出自当前模型时采信）
+#[tauri::command(async)]
+pub fn agent_model_context_window(
+    host: Host,
+    session_id: String,
+    model: String,
+    context_window: u64,
+    source: String,
+) -> Result<(), String> {
+    let source = match source.as_str() {
+        "ref" => "ref",
+        "upstream" => "upstream",
+        other => return Err(format!("source 非法（须为 ref/upstream）: {other}")),
+    };
+    host.fire(
+        "model.context_window",
+        json!({ "sessionId": session_id, "model": model, "contextWindow": context_window, "source": source }),
+    )
+}
+
 /// 权限模式切换：本地会话行 + session.set_mode 下发 runtime（中途切档即时生效；
 /// 原协议缺口=仅本地记录，门控恒按 session.start 时的模式）
 #[tauri::command(async)]
