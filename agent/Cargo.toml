@@ -22,6 +22,12 @@ base64 = "0.22"
 # grep_files 内容检索正则引擎（2026-11-27 工具面改造：search_files 拆 glob_files+grep_files）；
 # 默认特性（unicode）保留——中文/全角等字符类是搜索刚需
 regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+# TLS（D26 §5 MCP 客户端首次引入；2026-12-06 模型直连沿用同一套）：ring 后端
+# （default-features 关掉 aws-lc-rs，避开其 cmake 构建链——纯 cargo 可编）。根证书
+# =webpki Mozilla 内置集 + 系统证书库（rustls-native-certs，内网自签 https 的供应商）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+rustls-native-certs = "0.8"
 bbrt-protocol = { path = "crates/bbrt-protocol" }
 bbrt-sec = { path = "crates/bbrt-sec" }
 bbrt-memory = { path = "crates/bbrt-memory" }

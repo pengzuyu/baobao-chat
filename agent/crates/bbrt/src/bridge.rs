@@ -342,7 +342,8 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             session_id,
             phase,
             freed_tokens,
-            ..
+            degraded,
+            degraded_reason,
         } => RuntimeToHost::CompactionEvent {
             session_id: session_id.clone(),
             phase: match phase.as_str() {
@@ -351,6 +352,9 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             },
             freed_tokens: Some(*freed_tokens as u64),
             kept_rounds: Some(6),
+            // degraded 只在完成时有意义（此前被 `..` 落掉：前端读了永远拿不到）
+            degraded: (phase == "done").then_some(*degraded),
+            degraded_reason: degraded_reason.clone(),
         },
         SessionEvent::ModelSwitched {
             session_id,
@@ -362,6 +366,7 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             reason: match reason.as_str() {
                 "user" => ModelSwitchReason::User,
                 "downgrade" => ModelSwitchReason::Downgrade,
+                "stale" => ModelSwitchReason::Stale,
                 _ => ModelSwitchReason::Auto,
             },
         },
@@ -408,12 +413,14 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             message,
             fatal,
             turn,
+            detail,
         } => RuntimeToHost::Error {
             code: *code,
             message: message.clone(),
             fatal: *fatal,
             session_id: Some(session_id.clone()),
             turn: turn.clone(),
+            detail: detail.clone(),
         },
     })
 }

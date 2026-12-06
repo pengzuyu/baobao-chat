@@ -2,19 +2,21 @@
 //!
 //! 消费 `text/event-stream` 响应体，产出 [`StreamEvent`]：
 //! - OpenAI 形态 chunk：`choices[0].delta.content` → [`StreamEvent::TextDelta`]；
-//!   `delta.tool_calls[{index,id,function:{name,arguments}}]` →
+//!   `delta.tool_calls[{index,id,function:{name,arguments}}] →
 //!   [`StreamEvent::ToolCallBegin`] / [`StreamEvent::ToolCallDelta`]；
-//!   `finish_reason` 与 `usage`（可能在最后一个 chunk，也可能在独立的 usage 终帧，
-//!   docs/19 §4.1-⑦）汇总为 [`StreamEvent::Done`]（缺省 usage=0）。
+//!   `finish_reason` 与 `usage`（可能在最后一个 chunk，也可能在独立的 usage 终帧）
+//!   汇总为 [`StreamEvent::Done`]（缺省 usage=0）。
 //! - `[DONE]` 哨兵终止；SSE 规范语义：`:` 开头注释/心跳行忽略、一个事件内多个
-//!   `data:` 行以 `\n` 拼接（支持网关回传 pretty-printed JSON chunk）、其它字段
-//!   （event/id/retry）忽略（前向兼容）。
-//! - `:` 开头注释/心跳行产出 [`StreamEvent::KeepAlive`]（2026-12-02 网关心跳：服务端
-//!   等上游首帧/流空闲期间每 15s 一条——会话循环借它获得「等待期间可被用户中断」的
-//!   检查点；不关心者忽略即可）；
+//!   `data:` 行以 `\n` 拼接、其它字段（event/id/retry）忽略（前向兼容）。
+//! - `:` 开头注释行产出 [`StreamEvent::KeepAlive`]（不关心者忽略）。
+//! - 流中错误帧（`{"error":{"code":"1305","message":"…"}}`、`{"error":"…"}`、扁平
+//!   `{code,message}` 三种形态）→ 经 [`classify_stream_error`] 归类报错。2026-11-30
+//!   起识别——此前被静默吞掉，上游流中失败表现为「零正文正常收口」。
+//! - `finish_reason` 为内容过滤类（`content_filter` / 智谱 `sensitive`）→ 归
+//!   「内容被安全策略拦截」，不当协议错误。
 //! - 事件产出后任何读失败/响应体结束但无 [DONE] 与 finish_reason →
 //!   [`AigwError::StreamInterrupted`]（载荷区分空闲超时/连接重置/提前关闭/缺结束
-//!   标记；本 crate 不重放，重试归调用方策略）。
+//!   标记/本地取消；本 crate 不重放，重试归调用方策略）。
 //!
 //! v0.1 只取 `choices[0]`（D11 stream.delta 单通道）。
 
@@ -23,6 +25,7 @@ use std::io::Read;
 
 use serde::Deserialize;
 
+use crate::classify::{classify_stream_error, parse_upstream_error, ErrorKind};
 use crate::error::{AigwError, StreamBreak};
 use crate::http::BodyReader;
 use crate::types::{FinishReason, StreamEvent, Usage};
@@ -38,27 +41,20 @@ struct ChatChunkDto {
     /// usage 终帧可能在最后 chunk 内，也可能是独立的 usage 帧（无 choices）。
     #[serde(default)]
     usage: Option<UsageDto>,
-    /// 网关 usage 终帧（docs/19 §6.2）是**顶层** prompt_tokens/completion_tokens
-    /// （上游未回 usage 时含网关估算）——D36 起作为兜底解析；cached_tokens 当前网关
-    /// 不回传，预留同名字段前向兼容。
+    /// 把 usage 放在**顶层**的形态（prompt_tokens/completion_tokens；旧公司网关的
+    /// 终帧就是这样）——作为兜底解析；cached_tokens 预留同名字段前向兼容。
     #[serde(default)]
     prompt_tokens: Option<usize>,
     #[serde(default)]
     completion_tokens: Option<usize>,
     #[serde(default)]
     cached_tokens: Option<usize>,
-    /// 网关流中错误帧（docs/19 §6.2 流中失败形态 `{"error":{"code":8051,"message":…}}`）。
-    /// 2026-11-30 起识别并报错——此前无此字段被静默吞掉，上游流中失败表现为
-    /// 「零正文正常收口」，用户侧无任何提示
+    /// 流中错误帧：`{"error":{…}}` 对象或 `{"error":"…"}` 字符串
     #[serde(default)]
-    error: Option<ErrorFrameDto>,
-}
-
-/// 网关错误帧载荷（容错：code 缺省 8051、message 可空）
-#[derive(Debug, Deserialize)]
-struct ErrorFrameDto {
+    error: Option<serde_json::Value>,
+    /// 扁平错误帧：`{"code":"1305","message":"…"}`（无 error 键）
     #[serde(default)]
-    code: Option<u16>,
+    code: Option<serde_json::Value>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -133,15 +129,22 @@ impl UsageDto {
     }
 }
 
-/// finish_reason → FinishReason（v0.1 仅这三种；未知值显式报 Protocol，不做静默映射）。
+/// finish_reason → FinishReason（映射这三种；内容过滤类归「内容被安全策略
+/// 拦截」而不是协议错误；其余未知值显式报协议错误，不做静默映射）。
 fn map_finish_reason(reason: &str) -> Result<FinishReason, AigwError> {
     match reason {
         "stop" => Ok(FinishReason::Stop),
         "tool_calls" => Ok(FinishReason::ToolCalls),
         "length" => Ok(FinishReason::Length),
-        other => Err(AigwError::Protocol(format!(
-            "未知 finish_reason：{other:?}"
-        ))),
+        // OpenAI 的内容过滤 / 智谱的安全拦截
+        "content_filter" | "sensitive" => Err(AigwError::local(
+            ErrorKind::ContentBlocked,
+            "输出被供应商安全策略过滤",
+        )),
+        other => Err(AigwError::local(
+            ErrorKind::Protocol,
+            format!("未知 finish_reason：{other:?}"),
+        )),
     }
 }
 
@@ -183,8 +186,9 @@ impl<R: Read> SseEventIterator<R> {
             self.saw_done = true;
             return Ok(Vec::new());
         }
-        let chunk: ChatChunkDto = serde_json::from_str(payload)
-            .map_err(|e| AigwError::Serialization(format!("SSE chunk 解析失败：{e}")))?;
+        let chunk: ChatChunkDto = serde_json::from_str(payload).map_err(|e| {
+            AigwError::local(ErrorKind::Protocol, format!("SSE chunk 解析失败：{e}"))
+        })?;
         let ChatChunkDto {
             model,
             choices,
@@ -193,18 +197,22 @@ impl<R: Read> SseEventIterator<R> {
             completion_tokens,
             cached_tokens,
             error,
+            code,
+            message,
         } = chunk;
-        // 网关流中错误帧：透传 code+原文报错（调用方按流中断 8011 收口），不再静默吞
-        if let Some(err_frame) = error {
-            return Err(AigwError::HttpStatus {
-                code: err_frame.code.unwrap_or(8051),
-                detail: match err_frame.message {
-                    Some(m) if !m.is_empty() => format!("（{m}）"),
-                    _ => String::new(),
-                },
-                // 流中错误帧发生在 200 响应内：无 HTTP 状态可依，可重试性按 code 判
-                http: None,
-            });
+        // 流中错误帧：三种形态都交给分类器（按措辞归类、决定可否重发），不再静默吞。
+        // 扁平形态须无 choices/usage 才算——正常 chunk 不会同时带 code 与 message
+        let flat_error = error.is_none()
+            && choices.is_empty()
+            && usage.is_none()
+            && message.as_deref().is_some_and(|m| !m.trim().is_empty())
+            && code.is_some();
+        if error.is_some() || flat_error {
+            let parsed = parse_upstream_error(payload);
+            return Err(AigwError::Rejected(classify_stream_error(
+                &parsed.code,
+                &parsed.message,
+            )));
         }
         // D36：上游实际模型名（每个 chunk 都带；空串忽略）
         if let Some(m) = model {
@@ -265,8 +273,8 @@ impl<R: Read> SseEventIterator<R> {
                 cached_tokens: u.cached_tokens(),
             };
         }
-        // 网关 usage 终帧（顶层字段，上游未回 usage 时含网关估算）——兜底；
-        // cached 只在不覆盖已有值的前提下采纳（网关当前不回 cached）
+        // 把 usage 放顶层的形态（上游未回 usage 对象时的兜底）——
+        // cached 只在不覆盖已有值的前提下采纳
         if let Some(p) = prompt_tokens {
             self.usage.prompt_tokens = p;
             if let Some(c) = completion_tokens {
@@ -580,19 +588,62 @@ mod tests {
 
         let bad = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n";
         let events = run_sse(bad, 16);
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Err(AigwError::Protocol(_)))),
-            "未知 finish_reason 应报 Protocol：{events:?}"
+        assert_eq!(
+            events[0].as_ref().unwrap_err().kind(),
+            ErrorKind::ContentBlocked,
+            "内容过滤应归安全拦截：{events:?}"
+        );
+
+        let unknown = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"mystery\"}]}\n\n";
+        let events = run_sse(unknown, 16);
+        assert_eq!(
+            events[0].as_ref().unwrap_err().kind(),
+            ErrorKind::Protocol,
+            "未知 finish_reason 应报协议错误：{events:?}"
         );
     }
 
-    /// 非法 JSON 载荷 → Serialization；随后迭代终止。
+    /// 非法 JSON 载荷 → 协议类别（不重试）；随后迭代终止。
     #[test]
-    fn invalid_json_payload_is_serialization_error() {
+    fn invalid_json_payload_is_protocol_error() {
         let events = run_sse("data: {broken\n\n", 16);
-        assert!(matches!(&events[0], Err(AigwError::Serialization(_))));
+        let err = events[0].as_ref().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Protocol);
+        assert!(!err.is_retryable());
+    }
+
+    /// 流中错误帧三种形态都归类报错（不再静默吞成「零正文正常收口」）：
+    /// 嵌套对象 / 字符串 / 扁平 {code,message}
+    #[test]
+    fn stream_error_frames_are_classified() {
+        let nested = run_sse(
+            "data: {\"error\":{\"code\":\"1305\",\"message\":\"您当前使用该 API 的频率过高\"}}\n\n",
+            8,
+        );
+        let err = nested[0].as_ref().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RateLimit);
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("频率过高"), "{err}");
+
+        let flat = run_sse(
+            "data: {\"code\":\"1113\",\"message\":\"余额不足，请充值\"}\n\n",
+            8,
+        );
+        let err = flat[0].as_ref().unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Billing);
+        assert!(!err.is_retryable());
+
+        let string = run_sse("data: {\"error\":\"Invalid API key\"}\n\n", 8);
+        assert_eq!(string[0].as_ref().unwrap_err().kind(), ErrorKind::Auth);
+    }
+
+    /// 正常 chunk 不会被误判成扁平错误帧：带 choices 的 chunk 即使有 message 字段
+    /// 也是正常数据
+    #[test]
+    fn normal_chunk_is_not_mistaken_for_error_frame() {
+        let body = "data: {\"id\":\"x\",\"message\":\"ok\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let events = run_sse(body, 16);
+        assert!(events[0].is_ok(), "{events:?}");
     }
 
     /// body 结束但无 [DONE]/finish_reason（EOF 断流）→ StreamInterrupted；
@@ -700,10 +751,10 @@ mod tests {
         );
     }
 
-    /// D36：网关 usage 终帧是**顶层** prompt_tokens/completion_tokens（上游未回 usage
-    /// 时的兜底）——不得覆盖已捕获的 cached/model。
+    /// D36：把 usage 放顶层的终帧形态（上游未回 usage 对象时的兜底）——不得覆盖
+    /// 已捕获的 cached/model。
     #[test]
-    fn gateway_terminal_usage_frame_fills_top_level_tokens() {
+    fn top_level_usage_frame_fills_tokens() {
         let body = concat!(
             "data: {\"model\":\"glm-4.6\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n",
             "\n",

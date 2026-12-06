@@ -202,7 +202,8 @@ fn assemble_filters_and_builds_system() {
     assert!(dropped_names.contains(&"oa.lookup"));
     assert!(a.dropped_skills.is_empty());
 
-    assert_eq!(a.model, "bbc-default");
+    // 本地默认模型（2026-12-06 模型直连：公司默认档退役，默认=空引用）
+    assert_eq!(a.model, bbrt_session::DEFAULT_MODEL_REF);
     assert_eq!(a.max_steps, 40);
     // system：persona + 技能正文 + 约束引导 + 知识视野缺省无
     assert!(a.system_prompt.contains("资深评审员"));
@@ -268,7 +269,7 @@ fn run_expert_full_chain() {
     let seen = model.seen.lock().unwrap().clone();
     assert!(seen
         .iter()
-        .all(|(s, model_)| s.contains("资深评审员") && model_ == "bbc-default"));
+        .all(|(s, model_)| s.contains("资深评审员") && model_ == bbrt_session::DEFAULT_MODEL_REF));
     // 工具真实执行（经白名单子集）
     assert_eq!(*tools.0.lock().unwrap(), vec!["grep_files"]);
     // WAL：activate（act=expert:{persona}:{activation}）→ done

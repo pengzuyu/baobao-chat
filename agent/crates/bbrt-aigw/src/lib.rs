@@ -1,50 +1,64 @@
-//! bbrt-aigw —— Agent Runtime 的 AI 网关客户端 crate（D11 §2.7）。
+//! bbrt-aigw —— Agent Runtime 的模型客户端 crate（D11 §2.7）。
 //!
 //! # 职责
-//! - 调用 ai-gateway 的 OpenAI 兼容接口 `POST /v1/chat/completions`（docs/19 §6.2）；
-//! - SSE 流式解析 → [`StreamEvent`]（session 侧转发为 stream.delta / stream.done，D11 §4）；
-//! - 失败重试（2026-12-02 回合韧性修订）：[`AigwClient::chat`]（辅助调用）在
-//!   "连接失败 / 5xx / 429 且尚未拿到流"时按 [`RetryPolicy`] 重试（指数退避+抖动+
-//!   时间预算）；会话主循环走 [`ChatClient::chat_once`] 自管重试。已拿到流后的断流
-//!   → [`AigwError::StreamInterrupted`]（载荷区分空闲超时/连接重置/提前关闭/缺结束
-//!   标记），本 crate 不重放；鉴权被拒两入口均先续签一次再试一次；
+//! - **直连用户自配的 OpenAI 兼容供应商**（2026-12-06：服务端 AI 网关退役，公司
+//!   默认档一并退役）：`POST {baseUrl}/chat/completions`，地址与密钥按模型引用从
+//!   注册表（`model.rs`）解析；
+//! - SSE 流式解析 → [`StreamEvent`]（session 侧转发为 stream.delta / stream.done）；
+//! - 失败归类（`classify.rs`）：每次失败都带类别与「是否可重试」，会话层据此退避
+//!   重发还是立即收口，前端据类别出标题与建议动作；
+//! - 请求体形态自适应：上游以 400 点名 `thinking` / `reasoning_content` /
+//!   `stream_options` 时依次换形态重发并按（供应商, 模型）记住（[`RequestCompat`]）；
+//!   请求默认带 `stream_options.include_usage`——不带它 OpenAI 本家不在流里回用量；
+//! - 重试：[`AigwClient::chat`]（辅助调用）在「可重试类别且尚未拿到流」时按
+//!   [`RetryPolicy`] 重试（指数退避+抖动+时间预算，`Retry-After` 优先）；会话主循环
+//!   走 [`ChatClient::chat_once`] 自管重试。已拿到流后的断流 →
+//!   [`AigwError::StreamInterrupted`]，本 crate 不重放；
+//! - 测试连接（[`AigwClient::probe`]）：`GET {baseUrl}/models`，与真实调用同一套
+//!   传输、证书与分类器；
 //! - usage 计量透出（prompt/completion tokens，缺省 0）。
 //!
-//! # v0.1 明确口径（写入实现约定）
-//! - **传输：`std::net::TcpStream` 手写 HTTP/1.1**，不引入任何 HTTP 库依赖；
-//!   目标 base_url 形如 `http://127.0.0.1:8080`（本机网关/本地代理）。
-//!   **开放问题（已登记）：HTTPS 版待网关侧上 TLS 后切换 rustls，本版 `https://` 直接
-//!   报 [`AigwError::Protocol`]。**
-//! - 同步阻塞 API：`chat()` 返回逐事件产出的迭代器；超时分三段——连接 15s /
-//!   等响应头 330s（对齐服务端对上游的 300s，旧值 60s 会把「上游首字慢」误判成
-//!   「网关不可达」）/ 流体空闲 60s（服务端 SSE 心跳 15s 一次，产出
-//!   [`StreamEvent::KeepAlive`]）。
-//! - 请求嵌套 struct 序列化为 camelCase（v0.1 锁定形态，见 `types.rs` 注释与测试）。
-//! - 降档（strong→fast）归 session 决策，本 crate 仅透出错误 kind 供其映射 8011。
+//! # 实现口径
+//! - **传输：`std::net::TcpStream` 手写 HTTP/1.1**，不引入任何 HTTP 库；https 用
+//!   rustls(ring) 包在裸 TcpStream 上，根证书 = webpki Mozilla 内置集 + 系统证书库。
+//!   单请求单连接。
+//! - 同步阻塞 API：`chat()` 返回逐事件产出的迭代器。超时分段——连接（含 TLS 握手）
+//!   30s / 等响应头 330s（推理模型首字要等几分钟）/ 响应开始后空闲 180s。等待期间
+//!   每秒查一次取消旗（[`ChatClient::chat_once_cancellable`]）。
+//! - 内部类型（[`ChatMessage`] 等）是 camelCase，发往上游的线上形态是 OpenAI 官方
+//!   snake_case（见 `types.rs`）。
 //!
-//! # 模块布局（对齐 D11 §2.7）
-//! - `types.rs`  公共请求/事件类型与 wire 序列化
-//! - `error.rs`  AigwError 与网关错误体（code/message）解析
-//! - `http.rs`   手写 HTTP/1.1：请求写、响应头解析、Content-Length/chunked/EOF 三种 body 读法
-//! - `sse.rs`    SSE 行解析 → StreamEvent 迭代器
-//! - `retry.rs`  重试策略：指数退避+抖动+时间预算（可注入基数/预算）
-//! - `client.rs` [`AigwClient`] 与 [`ChatClient`] trait
-//! - `merge.rs`  [`merge_stream_events`]：流事件合并为一轮（session 收尾用）
+//! # 模块布局
+//! - `types.rs`    公共请求/事件类型与 OpenAI wire 序列化、请求形态自适应
+//! - `model.rs`    供应商注册表与模型引用解析（密钥掩码）
+//! - `classify.rs` 错误分类器（模式表含中文报错；已知错误码表）
+//! - `error.rs`    [`AigwError`] 与流中断形态
+//! - `http.rs`     手写 HTTP/1.1 + TLS：连接、请求写、响应头解析、三种 body 读法、等待控制
+//! - `sse.rs`      SSE 行解析 → StreamEvent 迭代器
+//! - `retry.rs`    重试策略：指数退避+抖动+时间预算+Retry-After
+//! - `client.rs`   [`AigwClient`] 与 [`ChatClient`] trait、测试连接
+//! - `merge.rs`    [`merge_stream_events`]：流事件合并为一轮（session 收尾用）
 
+mod classify;
 mod client;
 mod error;
 mod http;
 mod merge;
+mod model;
 mod retry;
 mod sse;
 mod types;
 
-pub use client::Stream;
-pub use client::{AigwClient, ChatClient};
-pub use error::{parse_gateway_error_body, AigwError, GatewayError, StreamBreak};
+pub use classify::{ClassifiedError, ErrorKind};
+pub use client::{AigwClient, ChatClient, ProbeError, ProbeResult, ProbeStatus, Stream};
+pub use error::{AigwError, StreamBreak};
 pub use merge::{merge_stream_events, MergedTurn};
+pub use model::{
+    is_model_ref, mask_key, new_registry, parse_model_ref, replace_registry, snapshot_registry,
+    ModelRegistry, ModelRegistryHandle, ProviderEntry, ProviderModel, ResolvedModel,
+};
 pub use retry::RetryPolicy;
 pub use types::{
-    ChatMessage, ChatRequest, ContentPart, FinishReason, ImageUrl, MessageContent, StreamEvent,
-    ToolCallMsg, ToolSpec, Usage,
+    ChatMessage, ChatRequest, ContentPart, FinishReason, ImageUrl, MessageContent, ReasoningMode,
+    RequestCompat, StreamEvent, ToolCallMsg, ToolSpec, Usage,
 };

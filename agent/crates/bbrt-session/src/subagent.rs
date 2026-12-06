@@ -294,14 +294,30 @@ pub fn run_probe(
             tools: tools.clone(),
             thinking: None,
         };
-        let Ok(stream) = ctx.model.chat(&req) else {
-            break ProbeResult {
-                run_id: run_id.to_string(),
-                ok: false,
-                summary: "模型通道失败".into(),
-            };
+        // 带取消旗 + 内部重试（2026-12-06 模型直连）：子任务是长跑，用主循环同款
+        // 预算（60s/5 次）；等首字期间点停止也能断开
+        let stream = match crate::loop_runner::open_stream_with_retry(
+            ctx.model.as_ref(),
+            &req,
+            Some(Arc::clone(&cancelled)),
+            &bbrt_aigw::RetryPolicy::default(),
+        ) {
+            Ok(stream) => stream,
+            // 取消不是失败：同取消口径收口
+            Err(e) if e.is_cancelled() || cancelled.load(Ordering::Relaxed) => {
+                break cancelled_result(run_id, &history)
+            }
+            // 失败原因如实带回（类别短语 + 上游原文，密钥已掩码）——子任务卡片可见
+            Err(e) => {
+                break ProbeResult {
+                    run_id: run_id.to_string(),
+                    ok: false,
+                    summary: format!("模型调用失败：{e}"),
+                }
+            }
         };
         let mut step_thinking = String::new();
+        let mut step_failure = None;
         let (text, tool_calls, finish) = drain(
             stream,
             Some(DrainCancel {
@@ -310,13 +326,21 @@ pub fn run_probe(
                 pending_inputs: &mut pending_inputs,
             }),
             &mut step_thinking,
+            &mut step_failure,
         );
         // 流中取消：保留已产出内容，同取消口径收口（本轮不再执行工具）
         if cancelled.load(Ordering::Relaxed) {
+            break cancelled_result(run_id, &history);
+        }
+        // 流中途出错：按失败收口（不把半截文本当成完成的结果）
+        if let Some(e) = step_failure {
+            if e.is_cancelled() {
+                break cancelled_result(run_id, &history);
+            }
             break ProbeResult {
                 run_id: run_id.to_string(),
                 ok: false,
-                summary: format!("已按指令取消，部分结果：{}", last_text(&history)),
+                summary: format!("模型调用失败：{e}"),
             };
         }
         // 过程明细外发（D33 §3.2）：每模型轮整段文本一条 trace（正文进侧栏
@@ -696,6 +720,15 @@ pub(crate) fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// 子任务按取消收口的结果（保留已产出的内容）
+fn cancelled_result(run_id: &str, history: &[Round]) -> ProbeResult {
+    ProbeResult {
+        run_id: run_id.to_string(),
+        ok: false,
+        summary: format!("已按指令取消，部分结果：{}", last_text(history)),
+    }
+}
+
 fn last_text(history: &[Round]) -> String {
     history
         .iter()
@@ -725,6 +758,7 @@ pub(crate) fn drain(
     stream: Box<dyn Iterator<Item = Result<StreamEvent, bbrt_aigw::AigwError>> + Send>,
     mut cancel: Option<DrainCancel<'_>>,
     thinking: &mut String,
+    failure: &mut Option<bbrt_aigw::AigwError>,
 ) -> (String, Vec<ToolCallMsg>, FinishReason) {
     let mut text = String::new();
     let mut calls = vec![];
@@ -745,7 +779,7 @@ pub(crate) fn drain(
             Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
             // 思考增量不并入产物正文（2026-11-11），收集后随 assistant 轮回传
             Ok(StreamEvent::ReasoningDelta { text: t }) => thinking.push_str(&t),
-            // 网关心跳：无内容
+            // 流内心跳：无内容
             Ok(StreamEvent::KeepAlive) => {}
             Ok(StreamEvent::ToolCallBegin { id, name, .. }) => calls.push(ToolCallMsg {
                 id,
@@ -758,7 +792,12 @@ pub(crate) fn drain(
                 }
             }
             Ok(StreamEvent::Done { finish: f, .. }) => finish = f,
-            Err(_) => break,
+            // 流中途出错（断流/流中错误帧/本地取消）：把原因带出去——此前静默
+            // break，半截文本被当成「正常完成」的结果
+            Err(e) => {
+                *failure = Some(e);
+                break;
+            }
         }
     }
     (text, calls, finish)
@@ -918,6 +957,7 @@ mod tests {
             })
         };
         let started = Instant::now();
+        let mut failure = None;
         let (text, calls, _finish) = drain(
             Box::new(SlowStream(Instant::now())),
             Some(DrainCancel {
@@ -926,7 +966,10 @@ mod tests {
                 pending_inputs: &mut pending,
             }),
             &mut String::new(),
+            &mut failure,
         );
+        // 取消导致的提前收口不算失败
+        assert!(failure.is_none(), "取消不应记为失败：{failure:?}");
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(10),

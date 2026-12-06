@@ -1,18 +1,24 @@
 //! 重试/退避策略（D11 §2.7 retry.rs；2026-12-02 回合韧性修订）。
 //!
-//! 旧口径（线性 500ms×n、n≤3，合计 3 秒）只够挡「连接被拒」这种瞬时失败——网关
-//! 滚动发布/上游抖动十几秒的故障窗口 3 秒内必然耗尽，整个回合随之夭折。现口径：
+//! 旧口径（线性 500ms×n、n≤3，合计 3 秒）只够挡「连接被拒」这种瞬时失败——上游
+//! 抖动十几秒的故障窗口 3 秒内必然耗尽，整个回合随之夭折。现口径：
 //! - 指数退避叠加抖动：第 n 次重试前等待上限 `base×2^(n-1)`（封顶 `max_delay`），
 //!   实际取 [上限/2, 上限] 随机——多客户端同时失败时错开重试洪峰；
 //! - **时间预算**：自首次发起累计（含各次尝试自身耗时）不超过 `budget`，另设次数
 //!   硬上限；等响应头超时这类「单次就耗尽预算」的失败自然不再重试；
-//! - 什么算可重试见 [`crate::AigwError::is_transient`]，策略本身不区分失败种类；
+//! - **Retry-After 优先**（2026-12-06）：上游带 `Retry-After` 时按它等待（封顶
+//!   [`RETRY_AFTER_CAP`]），不受退避预算约束——否则一次 60 秒的限流会被直接判死；
+//! - 什么算可重试见 [`crate::AigwError::is_retryable`]（确定性错误 0 次重试），
+//!   策略本身不区分失败种类；
 //! - 两处使用：[`crate::AigwClient::chat`]（辅助调用——压缩/蒸馏/看图等一次性请求的
 //!   内部重试）与会话主循环（[`crate::ChatClient::chat_once`] + 自管重试：可见、
 //!   可被用户中断、重试计数准确）；
 //! - 基数/预算可注入（测试加速）。
 
 use std::time::{Duration, Instant};
+
+/// `Retry-After` 等待封顶（hermes-agent 同）。
+pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(120);
 
 /// 退避策略参数。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +78,21 @@ impl RetryPolicy {
             return None;
         }
         Some(delay)
+    }
+
+    /// 已重试 `retries_used` 次后，下一次重发前的等待时长；None=不再重试
+    /// （次数到顶，或等待后累计将超预算）。上游带 `retry_after` 时优先按它等待
+    /// （封顶 [`RETRY_AFTER_CAP`]，只受次数上限约束）。
+    pub fn next_delay_for(
+        &self,
+        started: Instant,
+        retries_used: u32,
+        retry_after: Option<Duration>,
+    ) -> Option<Duration> {
+        if let Some(ra) = retry_after {
+            return (retries_used < self.max_retries).then(|| ra.min(RETRY_AFTER_CAP));
+        }
+        self.next_delay(started, retries_used)
     }
 }
 
@@ -153,23 +174,28 @@ mod tests {
         assert_eq!(policy.next_delay(started, 5), None);
     }
 
+    /// Retry-After 优先且封顶 120s；不受退避预算约束（预算耗尽/为 0 也照等），
+    /// 但仍受次数硬上限约束；没有 Retry-After 时回落指数退避
     #[test]
-    fn retryable_status_codes() {
-        assert!(crate::error::is_retryable_status(429));
-        assert!(crate::error::is_retryable_status(500));
-        assert!(crate::error::is_retryable_status(503));
-        assert!(!crate::error::is_retryable_status(400));
-        assert!(!crate::error::is_retryable_status(401));
-        assert!(!crate::error::is_retryable_status(404));
-        assert!(!crate::error::is_retryable_status(200));
-    }
-
-    /// 流中错误帧没有 HTTP 状态可依：只认 8050 限流 / 8051 供应商不可用
-    #[test]
-    fn retryable_gateway_codes() {
-        assert!(crate::error::is_retryable_gateway_code(8050));
-        assert!(crate::error::is_retryable_gateway_code(8051));
-        assert!(!crate::error::is_retryable_gateway_code(8052));
-        assert!(!crate::error::is_retryable_gateway_code(9004));
+    fn retry_after_takes_precedence_with_cap() {
+        let policy = RetryPolicy::default().with_budget(Duration::ZERO);
+        let started = Instant::now();
+        // 预算 0：普通退避一律不再重试
+        assert_eq!(policy.next_delay_for(started, 0, None), None);
+        // 上游要求等 45 秒：照等
+        assert_eq!(
+            policy.next_delay_for(started, 0, Some(Duration::from_secs(45))),
+            Some(Duration::from_secs(45))
+        );
+        // 封顶
+        assert_eq!(
+            policy.next_delay_for(started, 0, Some(Duration::from_secs(600))),
+            Some(RETRY_AFTER_CAP)
+        );
+        // 次数到顶仍停
+        assert_eq!(
+            policy.next_delay_for(started, 5, Some(Duration::from_secs(1))),
+            None
+        );
     }
 }

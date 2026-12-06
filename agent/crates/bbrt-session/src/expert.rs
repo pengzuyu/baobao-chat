@@ -100,8 +100,8 @@ pub struct ExpertManifest {
     /// 知识空间绑定（ACL 服务端兜底，本地声明透传）
     pub knowledge_spaces: Vec<String>,
     pub constraints: ExpertConstraints,
-    /// strong | fast（缺省 strong）。2026-11-26 单档化：取值已无区分——专家恒走公司
-    /// 默认档；字段保留解析仅为兼容存量清单（写了不报错、不生效）
+    /// strong | fast（缺省 strong）。2026-11-26 单档化：取值已无区分——专家恒走本地
+    /// 默认模型；字段保留解析仅为兼容存量清单（写了不报错、不生效）
     pub model_tier: String,
     /// company | personal
     pub source: String,
@@ -394,7 +394,7 @@ pub struct AssembledExpert {
     pub manifest: ExpertManifest,
     /// persona + 技能正文 + 约束引导（独立窗口 system）
     pub system_prompt: String,
-    /// 请求模型：公司默认档别名 DEFAULT_MODEL_ALIAS（单档化；原按 tier 映射 bbc-strong/bbc-fast）
+    /// 请求模型：本地默认模型引用 DEFAULT_MODEL_REF（空串；单档化，原按 tier 映射 bbc-strong/bbc-fast）
     pub model: String,
     pub max_steps: usize,
     /// 上下文预算（tokens；超限自杀返部分结果）
@@ -453,7 +453,7 @@ pub fn assemble(
     }
     AssembledExpert {
         system_prompt: build_system(m, &skill_bodies),
-        model: crate::DEFAULT_MODEL_ALIAS.to_string(),
+        model: crate::DEFAULT_MODEL_REF.to_string(),
         max_steps: m.constraints.max_steps,
         max_context_tokens: m.constraints.max_context_k * 1024,
         tool_names,
@@ -666,16 +666,29 @@ pub fn run_expert(
             tools: expert_specs(ctx.tools.as_ref(), &assembled.tool_names, ctx.unattended),
             thinking: None,
         };
-        let Ok(stream) = ctx.model.chat(&req) else {
+        // 失败原因如实带回（类别短语 + 上游原文，密钥已掩码）
+        let stream = match ctx.model.chat(&req) {
+            Ok(stream) => stream,
+            Err(e) => {
+                break ExpertResult {
+                    run_id: run_id.clone(),
+                    persona_id: persona_id.clone(),
+                    ok: false,
+                    summary: format!("模型调用失败：{e}"),
+                };
+            }
+        };
+        let mut step_thinking = String::new();
+        let mut step_failure = None;
+        let (text, tool_calls, finish) = drain(stream, None, &mut step_thinking, &mut step_failure);
+        if let Some(e) = step_failure {
             break ExpertResult {
                 run_id: run_id.clone(),
                 persona_id: persona_id.clone(),
                 ok: false,
-                summary: "模型通道失败".into(),
+                summary: format!("模型调用失败：{e}"),
             };
-        };
-        let mut step_thinking = String::new();
-        let (text, tool_calls, finish) = drain(stream, None, &mut step_thinking);
+        }
         history.push(Round::Assistant {
             content: text.clone(),
             tool_calls: tool_calls

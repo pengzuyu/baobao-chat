@@ -6,7 +6,7 @@
 //! **完整看图指令**（`question` 原样下发，harness 不加固定模板；留空回落全量
 //! 描述——2026-12-04 用户拍板：提示词由主模型按当时情景自己定）组成单条多模态
 //! user 消息（形态与会话附带图完全一致），发给**会话当前模型**（set_session_model
-//! 登记表路由，缺省回默认档——与主对话同脑，用户切的模型就是看图的模型）做
+//! 登记表路由，缺省回本地默认模型——与主对话同脑，用户切的模型就是看图的模型）做
 //! 一次独立调用（显式关思考），回复文字作为工具结果回流主对话。
 //!
 //! 转述而非工具结果带图（native path）：工具结果通道纯文本（Round::Tool.summary
@@ -90,7 +90,7 @@ pub(crate) fn analyze(
         if text.is_empty() {
             return Err(deny(
                 CODE_TOOL_ARGS,
-                "视觉模型返回空描述（模型或网关不支持图片输入时向用户说明，勿重试工作区外手段）",
+                "视觉模型返回空描述（模型不支持图片输入时向用户说明，勿重试工作区外手段）",
             ));
         }
         // 截断（超出标注——模型可带更聚焦的 question/region 二次细看）
@@ -170,7 +170,7 @@ fn parse_region(args: &Value) -> Result<Option<[u32; 4]>, ToolBlock> {
 }
 
 /// 看图请求：单条多模态 user 消息（指令 + 图片；无 system——与
-/// VisionState::user_content 同形态，网关原样透传 image_url 内容块）、无工具
+/// VisionState::user_content 同形态，image_url 内容块按 OpenAI 形态直发上游）、无工具
 fn vision_request(model: &str, prompt: &str, data_url: String) -> ChatRequest {
     ChatRequest {
         model: model.to_string(),
@@ -189,9 +189,10 @@ fn vision_request(model: &str, prompt: &str, data_url: String) -> ChatRequest {
             reasoning_content: None,
         }],
         tools: vec![],
-        // 显式关思考（2026-12-04）：此前 None=字段不上 wire=上游默认，默认档默认
-        // 开思考——与 12-02 压缩摘要踩过的同一个坑（见 loop_runner::chat_text），
-        // 一次看图要先等整段推理。转录/问答用不上推理；网关对所有模型已在透传
+        // 显式关思考（2026-12-04）：此前 None=字段不上 wire=上游默认，本地默认模型
+        // 默认开思考——与 12-02 压缩摘要踩过的同一个坑（见 loop_runner::chat_text），
+        // 一次看图要先等整段推理。转录/问答用不上推理。不认识 thinking 字段的上游
+        // 回 400 时由客户端的请求体自适应去掉该字段重发（按供应商+模型记住）
         thinking: Some(json!({ "type": "disabled" })),
     }
 }

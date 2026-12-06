@@ -131,7 +131,7 @@ pub trait ToolExecutor: Send + Sync {
     ) {
     }
     /// 会话当前模型登记（vision_analyze 用）：每轮 turn 开始/切模型时推送
-    /// （model_override 或默认档），看图工具按会话路由到与主对话一致的模型。
+    /// （model_override 或本地默认模型），看图工具按会话路由到与主对话一致的模型。
     /// default=执行器无会话模型概念（测试桩/嵌入式）
     fn set_session_model(&self, _session_id: &str, _model: &str) {}
     /// 工具清单（assemble 时注入模型 tools 参数）

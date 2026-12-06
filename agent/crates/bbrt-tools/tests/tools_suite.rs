@@ -2582,11 +2582,10 @@ impl bbrt_aigw::ChatClient for FakeVisionModel {
     > {
         self.requests.lock().unwrap().push(req.clone());
         if self.fail {
-            return Err(bbrt_aigw::AigwError::HttpStatus {
-                code: 400,
-                detail: "image input not supported".into(),
-                http: Some(400),
-            });
+            return Err(bbrt_aigw::AigwError::Rejected(
+                bbrt_aigw::ClassifiedError::http(bbrt_aigw::ErrorKind::BadRequest, 400)
+                    .with_message("image input not supported"),
+            ));
         }
         Ok(Box::new(
             vec![
@@ -2746,7 +2745,7 @@ fn vision_analyze_未登记会话回默认档_无region读全图() {
     assert!(summary.contains("full image description"), "{summary}");
     assert!(summary.contains("small.png"), "{summary}");
     let reqs = f.captured();
-    assert_eq!(reqs[0].model, bbrt_session::DEFAULT_MODEL_ALIAS);
+    assert_eq!(reqs[0].model, bbrt_session::DEFAULT_MODEL_REF);
     let bbrt_aigw::MessageContent::Parts(parts) = &reqs[0].messages[0].content else {
         panic!("应为 Parts");
     };
@@ -2807,7 +2806,7 @@ fn vision_analyze_非图片解码失败() {
     assert!(f.captured().is_empty());
 }
 
-/// 模型调用失败：错误透传（含网关原文）——常见于当前模型不支持图片输入
+/// 模型调用失败：错误透传（含上游原文）——常见于当前模型不支持图片输入
 #[test]
 fn vision_analyze_模型调用失败透传() {
     let f = VisionFixture::build("never", true);

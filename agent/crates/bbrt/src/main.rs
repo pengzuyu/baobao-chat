@@ -11,9 +11,10 @@
 //! - BBC_RT_DATA_DIR   数据目录（默认 {TMPDIR}/bbrt）
 //! - BBC_RT_MACHINE_DIR 机器级目录（规范目录 {appData}/agent-runtime：bbrt.log 与根
 //!   工作空间地址索引所在；只进 [Environment] 宿主目录行，无默认）
-//! - BBC_RT_GATEWAY    AI 网关 base（默认 http://127.0.0.1:8080，与服务端
-//!                     config.go HTTPAddr 同源；宿主拉起时恒被注入覆盖）
-//! - BBC_RT_TOKEN      网关令牌（v0.1 静态；OBO 通道阶段二接 hostapi::OboCache）
+//!
+//! 模型供应商（2026-12-06 模型直连）：地址与密钥**不走环境变量**（`ps` 可见、会落进
+//! 崩溃转储），由宿主经 stdin 通知帧 `model.providers` 整代下发，运行时只在内存
+//! 持有。原 `BBC_RT_GATEWAY` / `BBC_RT_TOKEN` 两个变量的模型用途随公司 AI 网关退役。
 
 mod bridge;
 
@@ -21,11 +22,11 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use bbrt_aigw::AigwClient;
+use bbrt_aigw::{AigwClient, ModelRegistryHandle, ProbeResult};
 use bbrt_hostapi::handshake;
 use bbrt_hostapi::{IdGen, RuntimeHandler, StdioTransport};
 use bbrt_memory::MemoryEngine;
-use bbrt_protocol::{Envelope, HostToRuntime, RuntimeToHost, AUD_AIGW, AUD_CORP};
+use bbrt_protocol::{Envelope, HostToRuntime, RuntimeToHost, AUD_CORP};
 use bbrt_session::{LoopDeps, SessionManager, StartParams};
 use bbrt_store::Store;
 
@@ -44,6 +45,7 @@ fn main() {
                 fatal: true,
                 session_id: None,
                 turn: None,
+                detail: None,
             },
         ) {
             let mut out = std::io::stdout().lock();
@@ -79,9 +81,9 @@ fn run() -> Result<(), String> {
             .to_string_lossy()
             .into_owned()
     }));
-    let gateway =
-        std::env::var("BBC_RT_GATEWAY").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
-    let token = std::env::var("BBC_RT_TOKEN").unwrap_or_default();
+    // 2026-12-06 模型直连：模型通道不再经公司 AI 网关——BBC_RT_GATEWAY/BBC_RT_TOKEN
+    // 的模型用途随网关退役，供应商地址与密钥由宿主经 model.providers 帧下发（运行时
+    // 只在内存持有，不落盘）
 
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("数据目录不可建: {e}"))?;
 
@@ -111,7 +113,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("记忆引擎打开失败: {e}"))?,
     );
 
-    // OBO 动态令牌：宿主 obo.token 写缓存，过期回退静态 BBC_RT_TOKEN（D11 §10.1）
+    // OBO 动态令牌：宿主 obo.token 写缓存（公司域 MCP/生态出口用；模型通道不用票）
     let obo = Arc::new(std::sync::Mutex::new(bbrt_hostapi::OboCache::default()));
     // MCP client（D11 §2.10 / D14 §6）：BBC_RT_MCP_SERVERS="name=cmd;name2=cmd --flag"
     // （stdio 本地 server v0.1；远程 HTTP 网关接入后扩展）。主体令牌逐请求现取
@@ -152,44 +154,12 @@ fn run() -> Result<(), String> {
     // 工具执行按会话解析沙箱根）
     let session_workspaces = bbrt_session::SessionWorkspaces::new();
     // 模型客户端先于工具管线装配（vision_analyze 看图调用与主对话/辅助调用
-    // 共用同一 AigwClient 单例）
-    let obo_for_model = Arc::clone(&obo);
-    let static_token = token.clone();
-    let model = Arc::new(
-        AigwClient::new(&gateway, move || {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            // D38 单票制：aigw 票受众=bbc-aigw；static_token 仅开发态兜底（拍板 6：
-            // 正式链路换票失败不回落主 access，缓存空=AigwClient 侧 401 降级）
-            obo_for_model
-                .lock()
-                .ok()
-                .and_then(|c| c.get(AUD_AIGW, now).map(str::to_string))
-                .unwrap_or_else(|| static_token.clone())
-        })
-        // 鉴权被拒先续签一次、拿到新票再重试（2026-12-02 回合韧性）：向宿主发 obo.renew，
-        // 宿主回 obo.token 更新缓存后上面的 token 闭包取到新值。未登录/续签失败时宿主
-        // 不回票——网关客户端等新票超时后不按旧票重试（必再 401），直接如实报鉴权失败。
-        // 此前票据被服务端提前吊销/换钥时只能等看护线程的到期窗口，期间每个回合都 401
-        .with_renew_hook(|| {
-            static RENEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = RENEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            eprintln!("[bbrt] 模型通道鉴权被拒，向宿主请求续签（第 {n} 次）");
-            // Insufficient=手上的票不够用（被拒），区别于看护线程的 Expiring；宿主对两种
-            // 原因同为整代重签
-            if let Ok(env) = Envelope::wrap(
-                1,
-                format!("r-obo-auth-{n}"),
-                &RuntimeToHost::OboRenew {
-                    reason: bbrt_protocol::RenewReason::Insufficient,
-                },
-            ) {
-                write_env(&env);
-            }
-        }),
-    );
+    // 共用同一 AigwClient 单例）。2026-12-06 模型直连：供应商注册表由宿主经
+    // model.providers 帧整代下发（与 SessionManager 共享同一句柄——错误卡定位行与
+    // 失效引用自愈要用）；运行时按模型引用解析地址与密钥，直连用户自配的 OpenAI
+    // 兼容端点。公司默认档随服务端 AI 网关退役，「默认」=本地默认模型（空引用）
+    let models: ModelRegistryHandle = bbrt_aigw::new_registry();
+    let model = Arc::new(AigwClient::new(std::sync::Arc::clone(&models)));
     let tools = Arc::new(bbrt_tools::PipelineExecutor::new(bbrt_tools::ToolsConfig {
         // 策略必须显式 Some：None 会被 gate ①按"策略缺失=最严档 Ask"压回
         // （09 §7.4），会话模式全失效（full-auto 仍全量审批的根因）。桌面单机
@@ -216,7 +186,7 @@ fn run() -> Result<(), String> {
         model: Some(model.clone()),
         ..Default::default()
     }));
-    // D23/M2：公共层压实器接线（USER.md 超 3000 字时仅软条目进公司默认档凝缩，
+    // D23/M2：公共层压实器接线（USER.md 超 3000 字时仅软条目进本地默认模型凝缩，
     // 禁止/授权硬条目引擎侧结构性隔离不进 LLM；失败保留旧视图）
     memory.set_compactor(Some(Arc::new(bbrt_session::FastCompactor::new(
         model.clone(),
@@ -238,7 +208,7 @@ fn run() -> Result<(), String> {
         seq: Mutex::new(0),
     });
     let deps = LoopDeps {
-        model,
+        model: model.clone(), // 本体留一份给 dispatch（model.probe 测试连接）
         tools: tools.clone(), // 本体留一份给 dispatch（mcp.config 后台热重建）
         memory: Some(memory.clone()),
         wal: store.clone(),
@@ -248,6 +218,7 @@ fn run() -> Result<(), String> {
     };
     let mut mgr_build = SessionManager::new(deps, Some(store.clone()));
     mgr_build.workspaces = session_workspaces;
+    mgr_build.models = Some(std::sync::Arc::clone(&models));
     let mgr = Arc::new(mgr_build);
 
     // ── stdio：StdioTransport 双工（写共用全局 stdout）──
@@ -326,6 +297,8 @@ fn run() -> Result<(), String> {
             &expert_shared,
             &tools,
             &mcp_client,
+            &model,
+            &models,
             &data_dir,
             &mut ids,
             &env,
@@ -352,6 +325,8 @@ fn dispatch(
     experts: &Arc<Mutex<bbrt_session::expert::ExpertIndex>>,
     tools: &Arc<bbrt_tools::PipelineExecutor>,
     mcp: &Arc<bbrt_mcp::McpClient>,
+    model: &Arc<AigwClient>,
+    models: &ModelRegistryHandle,
     data_dir: &std::path::Path,
     ids: &mut IdGen,
     env: &Envelope,
@@ -365,12 +340,14 @@ fn dispatch(
                 fatal: false,
                 session_id: None,
                 turn: None,
+                detail: None,
             });
         }
     };
     match msg {
         HostToRuntime::Ping => Some(RuntimeToHost::Pong),
-        // 宿主发放/续签 agent 票（NTF；D38 票据代——整代覆盖落地，模型通道自动切换）。
+        // 宿主发放/续签 agent 票（NTF；D38 票据代——整代覆盖落地，公司域 MCP 通道
+        // 自动切换；模型通道不走票，2026-12-06）。
         // 票到齐后同口径热重建注册表（后台线程，模式同 McpConfig 分支）——RT 启动期
         // 连 corp 必无票（OboCache 随进程而生，票据只能由宿主在 ready 后下发），
         // 网关全帧验票拒 → corp 降级；若仅在 McpConfig 时重发现，壳侧 mcp.config
@@ -416,7 +393,7 @@ fn dispatch(
             ..
         } => {
             // 2026-11-26 单档化：session.start 不再带档位（档位字段退役）——
-            // model=直达引用或 None（公司默认档），旧宿主多带的档位字段被忽略
+            // model=直达引用或 None（本地默认模型），旧宿主多带的档位字段被忽略
             let sec_mode = match mode {
                 bbrt_protocol::PermissionMode::Ask => bbrt_sec::gate::PermissionMode::Ask,
                 bbrt_protocol::PermissionMode::AutoEdit => bbrt_sec::gate::PermissionMode::AutoEdit,
@@ -451,6 +428,7 @@ fn dispatch(
                             fatal: false,
                             session_id: Some(session_id.clone()),
                             turn: None,
+                            detail: None,
                         },
                     );
                 }
@@ -481,6 +459,7 @@ fn dispatch(
                     fatal: false,
                     session_id: Some(session_id),
                     turn: None,
+                    detail: None,
                 }),
             }
         }
@@ -614,6 +593,7 @@ fn dispatch(
                     fatal: false,
                     session_id: Some(session_id.clone()),
                     turn: None,
+                    detail: None,
                 })
             };
             match mgr.can_resume(&session_id) {
@@ -679,6 +659,7 @@ fn dispatch(
                     fatal: false,
                     session_id: Some(session_id.clone()),
                     turn: None,
+                    detail: None,
                 }),
                 Ok(_) => Some(RuntimeToHost::SessionRenamed {
                     session_id,
@@ -695,6 +676,7 @@ fn dispatch(
                     fatal: false,
                     session_id: Some(session_id),
                     turn: None,
+                    detail: None,
                 }),
             },
             Err(_) => Some(RuntimeToHost::Error {
@@ -703,6 +685,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(session_id),
                 turn: None,
+                detail: None,
             }),
         },
         HostToRuntime::SessionEnd { session_id, .. } => {
@@ -722,6 +705,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(sid),
                 turn: None,
+                detail: None,
             }),
             Err(bbrt_session::manager::ManagerError::NotFound(sid)) => Some(RuntimeToHost::Error {
                 code: 8001,
@@ -729,6 +713,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(sid),
                 turn: None,
+                detail: None,
             }),
             Err(e) => Some(RuntimeToHost::Error {
                 code: 9001,
@@ -736,6 +721,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(session_id),
                 turn: None,
+                detail: None,
             }),
         },
         // 消息回退（2026-12-03 工作台消息编辑重发）：回合进行中拒绝 8002（同
@@ -758,6 +744,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(sid),
                 turn: None,
+                detail: None,
             }),
             Err(bbrt_session::manager::ManagerError::NotFound(sid)) => Some(RuntimeToHost::Error {
                 code: 8001,
@@ -765,6 +752,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(sid),
                 turn: None,
+                detail: None,
             }),
             Err(bbrt_session::manager::ManagerError::Mismatch(sid)) => Some(RuntimeToHost::Error {
                 code: 8003,
@@ -772,6 +760,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(sid),
                 turn: None,
+                detail: None,
             }),
             Err(e) => Some(RuntimeToHost::Error {
                 code: 9001,
@@ -779,6 +768,7 @@ fn dispatch(
                 fatal: false,
                 session_id: Some(session_id),
                 turn: None,
+                detail: None,
             }),
         },
         // 会话历史（工作台打开会话加载聊天记录）：直读 WAL——会话不须在运行态，
@@ -938,6 +928,7 @@ fn dispatch(
                     fatal: false,
                     session_id: None,
                     turn: None,
+                    detail: None,
                 }),
             }
         }
@@ -985,6 +976,73 @@ fn dispatch(
                 .collect();
             Some(RuntimeToHost::SessionListed { items })
         }
+        // 供应商清单整代下发（NTF 无回执；2026-12-06 模型直连）。⚠本 match 末尾有
+        // 通配臂——漏接的 NTF 会被静默忽略，表现为「尚未配置模型供应商」8013。
+        // 帧内容含密钥，不打日志；只记条数
+        HostToRuntime::ModelProviders {
+            providers,
+            default_model,
+        } => {
+            let registry = bbrt_aigw::ModelRegistry {
+                providers: providers
+                    .into_iter()
+                    .map(|p| bbrt_aigw::ProviderEntry {
+                        id: p.id,
+                        name: p.name,
+                        base_url: p.base_url,
+                        api_key: p.api_key,
+                        models: p
+                            .models
+                            .into_iter()
+                            .map(|m| bbrt_aigw::ProviderModel {
+                                id: m.id,
+                                label: m.label,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                default_model,
+            };
+            let valid = match registry.validate() {
+                Ok(()) => true,
+                Err(problem) => {
+                    eprintln!("[model] 宿主下发的供应商清单有问题：{problem}");
+                    false
+                }
+            };
+            let count = registry.providers.len();
+            bbrt_aigw::replace_registry(models, registry);
+            eprintln!(
+                "[model] 供应商清单已更新：{count} 个供应商{}",
+                if valid {
+                    ""
+                } else {
+                    "（存在上述问题）"
+                }
+            );
+            None
+        }
+        // 供应商测试连接（REQ→model.probe.result）。探测可能很慢（连不上要等满
+        // 30s 连接超时，地址不对还要试 /v1 候选），放后台线程——主循环被占住的话
+        // ping 回不上，宿主 5s 就判不健康。回执由该线程直写 stdout（内部自锁），
+        // id 与 reply_to 在这里先定好
+        HostToRuntime::ModelProbe { base_url, api_key } => {
+            let id = format!("r-{}", ids.next_id());
+            let reply_to = env.id.clone();
+            let model = Arc::clone(model);
+            std::thread::Builder::new()
+                .name("model-probe".into())
+                .spawn(move || {
+                    let result = model.probe(&base_url, &api_key);
+                    let msg = probe_result_message(&result);
+                    if let Ok(mut env) = Envelope::wrap(1, id, &msg) {
+                        env.reply_to = Some(reply_to);
+                        write_env(&env);
+                    }
+                })
+                .ok();
+            None
+        }
         // 模型上下文窗口通报（2026-12-05；NTF 无回执）：宿主按桌面端上下文注册表
         // 解析出的会话当前模型窗口，runtime 据此定预算 W（压缩时机跟模型真实窗口
         // 走）。⚠本 match 末尾有通配臂——漏接的 NTF 会被静默忽略，压缩阈值悄悄
@@ -1009,7 +1067,7 @@ fn dispatch(
             reason,
         } => {
             // model.switched 产生方（D11 §4）：空闲会话切换；turn 中跳过。
-            // model=直达引用（0023）透传；缺省=清 override 回公司默认档
+            // model=直达引用（0023）透传；缺省=清 override 回本地默认模型
             // （2026-11-26 单档化：档位参数退役，旧宿主多带的档位字段被忽略）
             let reason = reason.as_deref().unwrap_or("user");
             // 会话复活口径同 user.message / session.resume（2026-12-03 真机报修
@@ -1030,6 +1088,7 @@ fn dispatch(
                         fatal: false,
                         session_id: Some(sid.to_string()),
                         turn: None,
+                        detail: None,
                     })
                 };
                 match revive_session(store, mgr, sid) {
@@ -1369,6 +1428,25 @@ fn envelope_payload(env: &Envelope) -> serde_json::Value {
     v
 }
 
+/// 探测结果（客户端 crate）→ 协议回执：两套类型同构，纯搬运
+fn probe_result_message(result: &ProbeResult) -> RuntimeToHost {
+    RuntimeToHost::ModelProbeResult {
+        status: match result.status {
+            bbrt_aigw::ProbeStatus::Ok => bbrt_protocol::ProbeStatus::Ok,
+            bbrt_aigw::ProbeStatus::Rejected => bbrt_protocol::ProbeStatus::Rejected,
+            bbrt_aigw::ProbeStatus::Unverifiable => bbrt_protocol::ProbeStatus::Unverifiable,
+            bbrt_aigw::ProbeStatus::BadEndpoint => bbrt_protocol::ProbeStatus::BadEndpoint,
+        },
+        elapsed_ms: result.elapsed_ms,
+        model_count: result.model_count,
+        error: result.error.as_ref().map(|e| bbrt_protocol::ProbeError {
+            reason: e.reason.clone(),
+            message: e.message.clone(),
+        }),
+        suggested_base_url: result.suggested_base_url.clone(),
+    }
+}
+
 // ---- stdout 写（全局 stdout()，内部自锁跨线程安全）----
 
 fn write_env(env: &Envelope) {
@@ -1400,6 +1478,7 @@ fn emit_turn_error(session_id: &str, message: &str) {
             fatal: false,
             session_id: Some(session_id.to_string()),
             turn: None,
+            detail: None,
         },
     );
     if let Ok(env) = env {

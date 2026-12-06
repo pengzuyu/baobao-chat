@@ -156,6 +156,10 @@ pub trait EventLog: Send + Sync {
     fn run_snapshot(&self, _run_id: &str) -> Option<EventRunSnapshot> {
         None
     }
+    /// 会话模型引用回写 agent_session（失效引用自愈后持久化；返回是否已落库）
+    fn set_session_model(&self, _session_id: &str, _model: Option<&str>) -> bool {
+        false
+    }
 }
 
 /// run 终态快照（EventLog::run_snapshot 返回；跨 crate 不引 RunRow）
@@ -220,6 +224,11 @@ impl EventLog for std::sync::Mutex<Store> {
             }
         }
     }
+    fn set_session_model(&self, session_id: &str, model: Option<&str>) -> bool {
+        self.lock()
+            .map(|s| s.update_session_model(session_id, model).is_ok())
+            .unwrap_or(false)
+    }
     fn run_snapshot(&self, run_id: &str) -> Option<EventRunSnapshot> {
         self.lock().ok().and_then(|s| {
             s.run_by_id(run_id)
@@ -242,7 +251,7 @@ fn unix_now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-/// 摘要器（compaction 用；走公司默认档的单轮调用，见 chat_text）
+/// 摘要器（compaction 用；走本地默认模型的单轮调用，见 chat_text）
 struct FastSummarizer<'a> {
     client: &'a dyn ChatClient,
 }
@@ -263,21 +272,22 @@ fn log_first_delta(session_id: &str, step: usize, req_sent_at: std::time::Instan
 
 /// 辅助单轮调用的重试预算（压缩摘要/记忆提炼）：缺省退避节奏下 3 次尝试、等待
 /// 1s/2s 合计约 3s，与旧客户端策略等时长。**不能用主循环的 60s 预算**——这些调用
-/// 同步跑在回合线程或宿主主循环线程上（session.end 的收尾蒸馏），网关不可达时
-/// 会把会话收口拖住半分钟并阻塞全部消息处理。
+/// 同步跑在回合线程或宿主主循环线程上（session.end 的收尾蒸馏），模型服务连不上
+/// 时会把会话收口拖住半分钟并阻塞全部消息处理。
 pub(crate) const AUX_RETRY_BUDGET: Duration = Duration::from_secs(5);
 
-/// 默认档单轮调用共用壳（system+user → 流式汇总全文）；
-/// compaction 摘要与 W3 记忆提炼共用（2026-11-26 单档化：内部辅助
-/// 调用固定走公司默认档 DEFAULT_MODEL_ALIAS——原固定快档 bbc-fast）。
-/// 瞬时失败（不可达/5xx/断流）按 [`AUX_RETRY_BUDGET`] 小预算重试；鉴权/协议错不重试
+/// 本地默认模型单轮调用共用壳（system+user → 流式汇总全文）；
+/// compaction 摘要与 W3 记忆提炼共用（内部辅助调用固定走本地默认模型
+/// [`crate::DEFAULT_MODEL_REF`]）。
+/// 可重试类别（连不上/限流/5xx/断流）按 [`AUX_RETRY_BUDGET`] 小预算重试；
+/// 确定性错误（密钥/余额/参数/证书/未配置）不重试
 pub(crate) fn chat_text(
     client: &dyn ChatClient,
     system: &str,
     user: &str,
 ) -> Result<String, String> {
     let req = ChatRequest {
-        model: crate::DEFAULT_MODEL_ALIAS.to_string(),
+        model: crate::DEFAULT_MODEL_REF.to_string(),
         messages: vec![
             ChatMessage {
                 role: "system".into(),
@@ -295,28 +305,49 @@ pub(crate) fn chat_text(
             },
         ],
         tools: vec![],
-        // 显式关思考（2026-12-02）：此前 None=上游默认，默认档 glm-5.4 默认开思考。
+        // 显式关思考（2026-12-02）：此前 None=上游默认，GLM 系默认开思考。
         // 300 字要点摘要用不上推理，而真机 WAL 实测压缩一次 12~84s，直接体现为
         // 「工具执行完后很久才到下一步」——先把这个最可能的耗时项去掉。与主循环
-        // Low 档同一写法，网关对所有模型已在透传该字段
+        // Low 档同一写法；上游不认该字段时客户端会自动去掉重发
         thinking: Some(serde_json::json!({ "type": "disabled" })),
     };
-    let policy = bbrt_aigw::RetryPolicy::default().with_budget(AUX_RETRY_BUDGET);
+    let iter = open_stream_with_retry(client, &req, None, &aux_retry_policy())
+        .map_err(|e| e.to_string())?;
+    collect_text(iter)
+}
+
+/// 辅助调用的重试策略（压缩摘要/记忆提炼）：见 [`AUX_RETRY_BUDGET`]
+fn aux_retry_policy() -> bbrt_aigw::RetryPolicy {
+    bbrt_aigw::RetryPolicy::default().with_budget(AUX_RETRY_BUDGET)
+}
+
+/// 发起一次流式请求并建立流，建立失败时按 `policy` 重试**可重试类别**；确定性错误
+/// （密钥、余额、参数、地址、证书）与等响应头超时不重试——重发只会得到同样结果，
+/// 或让用户再干等一轮。`cancel` 置位即放弃（等待首字期间也能断开）。
+/// 只覆盖「建立流」阶段：流已出字后的断流不在这里重发（辅助调用直接判失败）
+pub(crate) fn open_stream_with_retry(
+    client: &dyn ChatClient,
+    req: &ChatRequest,
+    cancel: Option<std::sync::Arc<AtomicBool>>,
+    policy: &bbrt_aigw::RetryPolicy,
+) -> Result<bbrt_aigw::Stream, bbrt_aigw::AigwError> {
     let started = std::time::Instant::now();
     let mut retries_used = 0u32;
     loop {
-        match chat_text_once(client, &req) {
-            Ok(out) if !out.trim().is_empty() => return Ok(out),
-            Ok(_) => return Err("空回复".into()),
+        let cancel = cancel.clone();
+        let result = match cancel {
+            Some(flag) => client.chat_once_cancellable(req, flag),
+            None => client.chat_once(req),
+        };
+        match result {
+            Ok(iter) => return Ok(iter),
             Err(e) => {
-                // 等响应头超时：单次等待已耗尽预算，不再重试；鉴权/协议错同
-                let transient =
-                    e.is_transient() && !matches!(e, bbrt_aigw::AigwError::HeadTimeout { .. });
-                let Some(delay) = policy.next_delay(started, retries_used) else {
-                    return Err(e.to_string());
+                let Some(delay) = policy.next_delay_for(started, retries_used, e.retry_after())
+                else {
+                    return Err(e);
                 };
-                if !transient {
-                    return Err(e.to_string());
+                if !e.is_retryable() {
+                    return Err(e);
                 }
                 retries_used += 1;
                 std::thread::sleep(delay);
@@ -325,21 +356,23 @@ pub(crate) fn chat_text(
     }
 }
 
-/// chat_text 的单次尝试（无重试；空回复由调用方判定）
-fn chat_text_once(
-    client: &dyn ChatClient,
-    req: &ChatRequest,
-) -> Result<String, bbrt_aigw::AigwError> {
+/// 把一条流收敛为全文（辅助调用用；空回复按 Err 处理）
+fn collect_text(mut iter: bbrt_aigw::Stream) -> Result<String, String> {
     let mut out = String::new();
-    let iter = client.chat_once(req)?;
-    for ev in iter {
-        match ev {
-            Ok(StreamEvent::TextDelta { text }) => out.push_str(&text),
-            Ok(_) => {}
-            Err(e) => return Err(e),
+    loop {
+        match iter.next() {
+            Some(Ok(StreamEvent::TextDelta { text })) => out.push_str(&text),
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.to_string()),
+            None => {
+                return if out.trim().is_empty() {
+                    Err("空回复".into())
+                } else {
+                    Ok(out)
+                };
+            }
         }
     }
-    Ok(out)
 }
 
 /// 会话运行器（单会话；由 SessionManager 构造）
@@ -349,10 +382,10 @@ pub struct SessionRunner {
     /// 会话权限模式（共享句柄：session.set_mode 中途切档即时生效——runner 被
     /// turn 线程取走期间 manager 仍经同一 Arc 改写；读点每次取当前值）
     pub mode: Arc<RwLock<PermissionMode>>,
-    /// 会话级模型直达引用（0023：p:<provider_id>:<model>；None=公司默认档
-    /// DEFAULT_MODEL_ALIAS——2026-11-26 单档化：档位字段退役）。
-    /// 仅主循环对话模型；压缩摘要/记忆提炼等辅助调用恒走默认档（探查子 agent
-    /// 与主同模型，见 run_spawn_subagents）
+    /// 会话级模型直达引用（0023：p:<供应商ID>:<模型>；None=本地默认模型
+    /// [`crate::DEFAULT_MODEL_REF`]——2026-12-06 模型直连：公司默认档退役）。
+    /// 仅主循环对话模型；压缩摘要/记忆提炼等辅助调用恒走默认模型（探查子 agent
+    /// 与主同模型，见 run_spawn_subagents）。引用解析不到时回合开始处自愈回落
     pub model_override: Option<String>,
     /// 当前模型参与预算的工作窗口 tokens（2026-12-05）：宿主经 model.context_window
     /// 通报——按桌面端上下文注册表（内置预设 + 本机覆盖）解析出的会话当前模型
@@ -413,7 +446,7 @@ pub struct SessionRunner {
     /// 预载定格——同一轮每步组装字节一致（prompt cache 前缀稳定），文件中途被
     /// 改写不影响本轮；图像数据不进 WAL，重启续会话后按路径重新读盘
     image_cache: crate::attachments::ImageCache,
-    /// 当前模型不支持图片输入（2026-11-26）：带图请求被网关拒绝、改发路径清单
+    /// 当前模型不支持图片输入（2026-11-26）：带图请求被上游拒绝、改发路径清单
     /// 重试成功后置位，之后图片附件只以路径清单进上下文；切换模型清除
     pub(crate) vision_unsupported: bool,
     /// 上一回合的思考档位（session.resume 续跑沿用：续跑没有用户消息可带档位，
@@ -421,6 +454,10 @@ pub struct SessionRunner {
     last_thinking: Option<bbrt_protocol::ThinkingLevel>,
     /// 模型请求瞬时失败的重试策略（缺省 60s 预算 5 次；测试可注入小基数加速）
     pub retry_policy: bbrt_aigw::RetryPolicy,
+    /// 供应商注册表句柄（2026-12-06 模型直连：宿主经 model.providers 下发的清单）。
+    /// 用途——错误卡定位行（本次请求发往哪个供应商/模型/主机）、回合开始时的
+    /// 失效引用自愈。None=未装配（raw runner 测试）
+    pub models: Option<bbrt_aigw::ModelRegistryHandle>,
     /// 会话级计划清单（D42 §4.8 `todo` 工具，整表替换）：这一件事分几步、做到哪。
     /// 只在会话内，不落跨会话存储
     plan: Vec<PlanItem>,
@@ -519,12 +556,15 @@ pub enum TurnStop {
     StepsExhausted,
     /// 用户中断
     Interrupted,
-    /// 网关不可达（连接失败/等响应头超时），自动重试耗尽
-    GatewayUnreachable,
-    /// 响应流中断（已出字后断流），回合内重发耗尽
+    /// 连不上模型服务（连接失败/等响应头超时），自动重试耗尽
+    ModelUnreachable,
+    /// 响应流中断（已出字后断流/流空闲超时），回合内重发耗尽
     StreamInterrupted,
-    /// 网关/上游拒绝（鉴权、参数、档位未配置等；重发无益）
-    GatewayRejected,
+    /// 模型服务繁忙（限流/过载/服务端错误），自动重试耗尽——等一等再发有机会成功
+    ModelBusy,
+    /// 模型服务确定性拒绝（密钥无效、余额不足、模型不存在、参数被拒、地址或证书
+    /// 不对、尚未配置供应商）——重发无效
+    ModelRejected,
     /// 上下文超限（8010）
     ContextOverflow,
     /// 协议/序列化错误（非瞬时）
@@ -540,31 +580,96 @@ impl TurnStop {
             Self::Truncated => "truncated",
             Self::StepsExhausted => "steps_exhausted",
             Self::Interrupted => "user-interrupt",
-            Self::GatewayUnreachable => "gateway_unreachable",
+            // 以下三个线上标识沿用服务端网关时代的取值（旧 WAL 回放与前端映射不破）；
+            // 「网关」措辞的退役在文案层，标识本身不改
+            Self::ModelUnreachable => "gateway_unreachable",
             Self::StreamInterrupted => "stream_interrupted",
-            Self::GatewayRejected => "gateway_rejected",
+            Self::ModelBusy | Self::ModelRejected => "gateway_rejected",
             Self::ContextOverflow => "context_overflow",
             Self::ProtocolError => "protocol_error",
         }
     }
 
-    /// 能否原样重发续跑：8011 诸类——已完成的步骤都在历史里，工具调用要等流正常
-    /// 结束才执行，失败那步没有任何副作用。8010 超限/协议错重发只会得到同样结果
+    /// 能否原样重发续跑（session.resume 的入口开关）：历史完整、失败那步没有任何
+    /// 副作用（工具调用要等流正常结束才执行），重发在机械上是安全的。瞬时类等一等
+    /// 再发有机会成功；确定性拒绝（密钥、地址、未配置供应商……）此刻重发只会得到
+    /// 同样结果，但用户按错误卡的建议修好配置回来后，「重试」正是接着干的那一下
+    /// ——不保留入口就得重打问题（2026-12-02 起即如此：「重新登录后点重试」）。
+    /// 是否**建议**重试由前端按 detail.retryable 决定。8010 超限要先压缩、协议错
+    /// 重发无益，两者不续跑
     pub fn resumable(self) -> bool {
         matches!(
             self,
-            Self::GatewayUnreachable | Self::StreamInterrupted | Self::GatewayRejected
+            Self::ModelUnreachable
+                | Self::StreamInterrupted
+                | Self::ModelBusy
+                | Self::ModelRejected
         )
     }
 
     /// 由模型请求错误归类
     fn of_error(e: &bbrt_aigw::AigwError) -> Self {
-        use bbrt_aigw::AigwError;
+        use bbrt_aigw::{AigwError, ErrorKind};
         match e {
-            AigwError::Unavailable(_) | AigwError::HeadTimeout { .. } => Self::GatewayUnreachable,
+            AigwError::HeadTimeout { .. } => Self::ModelUnreachable,
             AigwError::StreamInterrupted(_) => Self::StreamInterrupted,
-            AigwError::HttpStatus { .. } => Self::GatewayRejected,
-            AigwError::Protocol(_) | AigwError::Serialization(_) => Self::ProtocolError,
+            AigwError::Rejected(c) => match c.kind {
+                ErrorKind::ConnectFailed | ErrorKind::Timeout => Self::ModelUnreachable,
+                ErrorKind::RateLimit
+                | ErrorKind::Overloaded
+                | ErrorKind::ServerError
+                | ErrorKind::StreamInterrupted
+                | ErrorKind::Unknown => Self::ModelBusy,
+                ErrorKind::ContextOverflow => Self::ContextOverflow,
+                ErrorKind::Protocol => Self::ProtocolError,
+                _ => Self::ModelRejected,
+            },
+        }
+    }
+}
+
+/// 一次模型调用失败的收口信息：错误码、停止原因、给错误卡的结构化详情。
+///
+/// 错误码：8010 上下文超限 / **8013 尚未配置供应商或模型引用失效**（2026-12-06）/
+/// 其余 8011。此前所有失败都是 8011 加一句笼统文案，密钥无效、余额不足、模型
+/// 不存在、地址填错在界面上无法区分。
+pub(crate) struct ModelFailure {
+    pub code: u32,
+    pub stop: TurnStop,
+    pub detail: bbrt_protocol::ErrorDetail,
+}
+
+impl ModelFailure {
+    /// `attempts`=本步骤已自动重试次数；`target`=本次请求发往的供应商（解析不到
+    /// 时为 None，如尚未配置供应商）
+    fn of(
+        e: &bbrt_aigw::AigwError,
+        attempts: u32,
+        target: Option<&bbrt_aigw::ResolvedModel>,
+    ) -> Self {
+        use bbrt_aigw::ErrorKind;
+        let c = e.classify();
+        let code = match c.kind {
+            ErrorKind::ContextOverflow => 8010,
+            ErrorKind::NotConfigured => 8013,
+            _ => 8011,
+        };
+        Self {
+            code,
+            stop: TurnStop::of_error(e),
+            detail: bbrt_protocol::ErrorDetail {
+                reason: c.kind.as_str().to_string(),
+                http_status: c.http,
+                upstream_code: c.upstream_code,
+                upstream_message: c.upstream_message,
+                provider_id: target.map(|t| t.provider_id.clone()),
+                provider: target.map(|t| t.provider_name.clone()),
+                model: target.map(|t| t.model.clone()),
+                host: target.map(|t| t.host()),
+                retryable: c.retryable,
+                attempts,
+                param: c.param,
+            },
         }
     }
 }
@@ -713,6 +818,7 @@ impl SessionRunner {
             vision_unsupported: false,
             last_thinking: None,
             retry_policy: bbrt_aigw::RetryPolicy::default(),
+            models: None,
             plan: vec![],
             plan_touched: false,
             token_calibration: 1.0,
@@ -784,12 +890,63 @@ pub struct LoopDeps {
 }
 
 impl SessionRunner {
-    /// 会话当前生效模型（override 直达引用优先，缺省回落公司默认档；
+    /// 会话当前生效模型（override 直达引用优先，缺省回落本地默认模型；
     /// 主循环请求与 vision_analyze 看图调用共用同一口径）
     fn current_model(&self) -> String {
         self.model_override
             .clone()
-            .unwrap_or_else(|| crate::DEFAULT_MODEL_ALIAS.to_string())
+            .unwrap_or_else(|| crate::DEFAULT_MODEL_REF.to_string())
+    }
+
+    /// 本次请求的目标供应商（错误卡定位行用）：按会话当前模型引用解析；解析不到
+    /// （尚未配置、引用失效、地址非法）返回 None
+    fn model_target(&self) -> Option<bbrt_aigw::ResolvedModel> {
+        let registry = bbrt_aigw::snapshot_registry(self.models.as_ref()?);
+        registry.resolve(&self.current_model()).ok()
+    }
+
+    /// 模型引用当前是否解析得到。注册表还没到（宿主尚未下发、清单为空）时不下
+    /// 结论——返回 true，免得把有效引用误判失效
+    fn model_resolvable(&self, model_ref: &str) -> bool {
+        let Some(handle) = self.models.as_ref() else {
+            return true;
+        };
+        let registry = bbrt_aigw::snapshot_registry(handle);
+        registry.providers.is_empty() || registry.is_resolvable(model_ref)
+    }
+
+    /// 回合开始时的失效引用自愈（2026-12-06 模型直连）：会话指定的模型已解析不到
+    /// （供应商被删、旧会话指向服务端时代的供应商）→ 回落本地默认模型，并同步
+    /// 前端与库。不自愈的话请求会以 8013 失败，用户每发一条都撞墙
+    fn heal_stale_model(&mut self, deps: &LoopDeps) {
+        let Some(stale) = self.model_override.clone() else {
+            return;
+        };
+        if self.model_resolvable(&stale) {
+            return;
+        }
+        eprintln!(
+            "[model] session={} 模型引用 {stale} 已失效，回落本地默认模型",
+            self.session_id
+        );
+        self.model_override = None;
+        self.reset_vision();
+        // 新模型的窗口未知：清空回落默认值、清「已响应」标记，待宿主重新通报
+        *self.context_window.write().unwrap() = None;
+        self.model_responded.store(false, Ordering::Relaxed);
+        let effective = self.current_model();
+        deps.tools.set_session_model(&self.session_id, &effective);
+        emit(deps, &self.session_id, |id| SessionEvent::ModelSwitched {
+            session_id: id,
+            model_override: None,
+            reason: "stale".into(),
+        });
+        deps.wal.append(
+            &self.session_id,
+            "model.switched",
+            r#"{"model":null,"reason":"stale"}"#,
+        );
+        deps.wal.set_session_model(&self.session_id, None);
     }
 
     /// 用上游回填的真实 prompt tokens 校准粗估系数（见 [`Self::token_calibration`]）。
@@ -844,6 +1001,8 @@ impl SessionRunner {
                 .register_attachments(&self.session_id, attachments);
             self.image_cache.preload(attachments);
         }
+        // 失效引用自愈（先于模型登记：回落后的默认模型才是本轮生效的）
+        self.heal_stale_model(deps);
         // 会话当前模型登记给工具层（vision_analyze 看图跟随主对话模型；
         // 切模型后下轮起生效）
         deps.tools
@@ -954,6 +1113,7 @@ impl SessionRunner {
                     phase: "start".into(),
                     freed_tokens: 0,
                     degraded: false,
+                    degraded_reason: None,
                 });
                 let summarizer = FastSummarizer {
                     client: deps.model.as_ref(),
@@ -963,6 +1123,7 @@ impl SessionRunner {
                         archived_summary,
                         kept_rounds,
                         degraded_to_truncation,
+                        degraded_reason,
                         freed_tokens,
                     }) => {
                         self.history = kept_rounds;
@@ -984,6 +1145,7 @@ impl SessionRunner {
                             phase: "done".into(),
                             freed_tokens,
                             degraded: degraded_to_truncation,
+                            degraded_reason: degraded_reason.clone(),
                         });
                         // 压缩完成落 WAL（2026-12-03）：compaction.done 行供
                         // session.history 重开回放还原「已压缩」灰条——直播的压缩
@@ -995,6 +1157,7 @@ impl SessionRunner {
                             &serde_json::json!({
                                 "freed_tokens": freed_tokens,
                                 "degraded": degraded_to_truncation,
+                                "degraded_reason": degraded_reason,
                             })
                             .to_string(),
                         );
@@ -1031,6 +1194,7 @@ impl SessionRunner {
                             TurnStop::ContextOverflow,
                             true,
                             report.steps as u32,
+                            None,
                         );
                         break;
                     }
@@ -1097,7 +1261,7 @@ impl SessionRunner {
             // 「当前断连」（pipeline.rs 未注册工具报错文案），模型拿到真实原因
             // 自行应对
             // 19 篇 §3.2 + 0023 引用扩展：override 直达引用优先（p:<id>:<model>，
-            // 网关校验归属/清单），缺省回落公司默认档
+            // 运行时按注册表解析归属），缺省回落本地默认模型
             let model_name = self.current_model();
             let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 本次请求的完整粗估（真实 usage 校准的分母）：组装五区块 + 工具 schema
@@ -1131,7 +1295,7 @@ impl SessionRunner {
             // 耗时留痕（2026-11-26 首字延迟排查）：stderr 由宿主汇入 bbrt.log。
             // 两段=「回合开始→请求发出」（发消息后的本地准备；这里不该再藏任何
             // 模型调用——曾有的专家选角/任务分解前置判定已退役）与「请求发出→
-            // 首个增量」（网关+上游首字，含重试退避；带图降级重试计入本段）
+            // 首个增量」（连接+TLS+上游首字，含重试退避；带图降级重试计入本段）
             let mut req_sent_at = std::time::Instant::now();
             eprintln!(
                 "[timing] session={} step={} 请求发出：回合开始后 {}ms",
@@ -1139,10 +1303,10 @@ impl SessionRunner {
                 report.steps,
                 turn_started.elapsed().as_millis()
             );
-            // 瞬时失败回合内重发（2026-12-02 回合韧性）：网关不可达/断流/5xx 按退避
+            // 瞬时失败回合内重发（2026-12-02 回合韧性）：连不上/断流/5xx 按退避
             // 重发同一请求——工具调用要等流正常结束才执行，失败那步没有任何副作用；
             // 已向界面流出半截内容的发 stream.retry{reset} 让前端丢弃后接新内容。
-            // 重试策略归会话层（chat_once 单次尝试）而非网关客户端：可见、可被用户
+            // 重试策略归会话层（chat_once 单次尝试）而非模型客户端：可见、可被用户
             // 中断、计数准确。此前这里一次失败即收口 idle，用户只见「它自己停了」
             // ——真机 WAL 实证长回合中途停止全是 8011。
             let retry_started = req_sent_at;
@@ -1258,8 +1422,9 @@ impl SessionRunner {
                                 model_name = m;
                             }
                         }
-                        // 网关心跳（2026-12-02）：无内容；循环末尾的中断旗检查随之在
-                        // 等上游首字的间隙也拿到检查点
+                        // 流内心跳（上游 SSE 注释行；2026-12-02 起公司网关心跳走此
+                        // 分支，网关退役后留给仍发心跳的上游）：无内容，循环末尾的
+                        // 中断旗检查随之在等上游首字的间隙也拿到检查点
                         Ok(StreamEvent::KeepAlive) => {}
                         Err(e) => {
                             stream_failed = Some(e);
@@ -1593,19 +1758,24 @@ impl SessionRunner {
         has_images: bool,
         assembled: &bbrt_context::Assembled,
     ) -> Result<bbrt_aigw::Stream, bbrt_aigw::AigwError> {
-        let e = match deps.model.chat_once(req) {
+        // 带取消旗（2026-12-06 模型直连）：等首字与流空闲期间传输层每秒查旗——
+        // 此前点停止要等上游出下一个事件才有检查点，推理模型首字迟迟不来时
+        // 最多要等到 330 秒的等首字上限
+        let e = match deps
+            .model
+            .chat_once_cancellable(req, Arc::clone(&self.interrupted))
+        {
             Ok(s) => return Ok(s),
             Err(e) => e,
         };
-        if !(has_images
-            && !self.vision_unsupported
-            && matches!(e, bbrt_aigw::AigwError::HttpStatus { .. }))
-        {
+        // 只在「请求被上游以 4xx 拒绝」时尝试视觉降级：限流/服务端错误/连不上
+        // 重试仍失败 → 原样报错，不误标「模型不支持视觉」
+        if !(has_images && !self.vision_unsupported && e.classify().is_client_rejection()) {
             return Err(e);
         }
-        // 视觉降级（2026-11-26）：带图请求被网关拒绝 → 改发路径清单重试一次；
-        // 重试成功才标记「当前模型不支持视觉」（限流等瞬时错误重试仍失败 →
-        // 原样报错，不误标）。标记后本会话图片只发路径，切换模型清除。
+        // 视觉降级（2026-11-26）：带图请求被上游拒绝 → 改发路径清单重试一次；
+        // 重试成功才标记「当前模型不支持视觉」。标记后本会话图片只发路径，
+        // 切换模型清除。
         // 2026-12-02 补日志：此前降级全程静默，真机「agent 收没收到图」无从取证
         eprintln!(
             "[vision] session={} 带图请求被拒（{e}），改发路径清单重试",
@@ -1621,7 +1791,10 @@ impl SessionRunner {
         );
         let mut retry = req.clone();
         retry.messages = fallback;
-        match deps.model.chat_once(&retry) {
+        match deps
+            .model
+            .chat_once_cancellable(&retry, Arc::clone(&self.interrupted))
+        {
             Ok(s) => {
                 self.vision_unsupported = true;
                 eprintln!(
@@ -1634,10 +1807,11 @@ impl SessionRunner {
         }
     }
 
-    /// 一步模型请求失败后的裁决：瞬时失败且预算内 → 发 stream.retry、可中断地
-    /// 退避，返回 true 让调用方重发同一请求；否则落终止性错误（8011 带回合级
-    /// 信息）返回 false（调用方结束回合）。用户在退避等待期中断 → 按「用户中断」
-    /// 收口（不出错误卡），同样返回 false。等响应头超时不重发：单次等待已耗尽预算
+    /// 一步模型请求失败后的裁决：可重试类别且预算内 → 发 stream.retry、可中断地
+    /// 退避，返回 true 让调用方重发同一请求；否则落终止性错误（8010/8011/8013，
+    /// 带回合级信息与结构化详情）返回 false（调用方结束回合）。用户在退避等待期
+    /// 中断 → 按「用户中断」收口（不出错误卡），同样返回 false。等响应头超时不
+    /// 重发：单次等待已耗尽预算
     fn retry_or_fail(
         &mut self,
         deps: &LoopDeps,
@@ -1647,28 +1821,30 @@ impl SessionRunner {
         e: bbrt_aigw::AigwError,
         produced: bool,
     ) -> bool {
-        // 错误卡文案：请求阶段=模型不可用；流阶段（错误本身已说明「模型响应流中断
-        // （具体形态）」）直接用错误原文
-        let message = if matches!(e, bbrt_aigw::AigwError::StreamInterrupted(_)) {
-            e.to_string()
-        } else {
-            format!("模型不可用: {e}")
-        };
-        if self.interrupted.load(Ordering::Relaxed) {
+        // 用户中断（含传输层按取消旗断开）：按中断收口，不出错误卡
+        if e.is_cancelled() || self.interrupted.load(Ordering::Relaxed) {
             report.interrupted = true;
             return false;
         }
-        let transient = e.is_transient() && !matches!(e, bbrt_aigw::AigwError::HeadTimeout { .. });
-        let delay = self.retry_policy.next_delay(started, *step_retries);
-        let Some(delay) = delay.filter(|_| transient) else {
+        // 错误卡文案=错误原文（类别短语 + 状态码 + 上游原文；密钥已掩码）。
+        // 结构化详情随事件与 WAL 同行，界面据它出标题、定位行与建议动作
+        let failure = ModelFailure::of(&e, *step_retries, self.model_target().as_ref());
+        let message = e.to_string();
+        // 次数/预算闸门在前（上游带 Retry-After 时按它等）；确定性错误与等响应头
+        // 超时直接收口——重发只会得到同样结果，或让用户再干等一轮
+        let delay = self
+            .retry_policy
+            .next_delay_for(started, *step_retries, e.retry_after());
+        let Some(delay) = delay.filter(|_| e.is_retryable()) else {
             self.fail_turn(
                 deps,
                 report,
-                8011,
+                failure.code,
                 message,
-                TurnStop::of_error(&e),
+                failure.stop,
                 false,
                 report.steps.saturating_sub(1) as u32,
+                Some(failure.detail),
             );
             return false;
         };
@@ -1711,9 +1887,9 @@ impl SessionRunner {
         }
     }
 
-    /// 回合终止性错误收口（8010/8011）：错误事件携带回合级信息（直播）+ WAL
-    /// turn.error 同载荷（重开回放同源）+ 停止原因。历史保持完整——8011 诸类
-    /// 可经 session.resume 原样重发续跑
+    /// 回合终止性错误收口（8010/8011/8013）：错误事件携带回合级信息与结构化详情
+    /// （直播）+ WAL turn.error 同载荷（重开回放同源）+ 停止原因。历史保持完整
+    /// ——瞬时诸类可经 session.resume 原样重发续跑
     #[allow(clippy::too_many_arguments)]
     fn fail_turn(
         &mut self,
@@ -1724,6 +1900,7 @@ impl SessionRunner {
         stop: TurnStop,
         fatal: bool,
         completed_steps: u32,
+        detail: Option<bbrt_protocol::ErrorDetail>,
     ) {
         let turn = bbrt_protocol::TurnEndInfo {
             reason: stop.as_str().to_string(),
@@ -1737,8 +1914,17 @@ impl SessionRunner {
             message: message.clone(),
             fatal,
             turn: Some(turn.clone()),
+            detail: detail.clone(),
         });
-        wal_turn_error(deps, &self.session_id, code, &message, fatal, Some(&turn));
+        wal_turn_error(
+            deps,
+            &self.session_id,
+            code,
+            &message,
+            fatal,
+            Some(&turn),
+            detail.as_ref(),
+        );
         report.stop = stop;
     }
 
@@ -1773,6 +1959,11 @@ impl SessionRunner {
             state: "running".into(),
             reason: "resume".into(),
         });
+        // 续跑同样先自愈失效引用：常见路径是「8013 → 去配置 → 回来点重试」，其间
+        // 供应商清单已换代，会话原来指向的模型可能已不在
+        self.heal_stale_model(deps);
+        deps.tools
+            .set_session_model(&self.session_id, &self.current_model());
         // WAL 回合边界（turn.start 带 resumed：排障/回放能区分续跑与新消息；
         // 无 user.text 行——历史里本就有上一回合的用户输入）
         deps.wal.append(
@@ -2282,7 +2473,7 @@ impl SessionRunner {
         let model_name = self
             .model_override
             .clone()
-            .unwrap_or_else(|| crate::DEFAULT_MODEL_ALIAS.to_string());
+            .unwrap_or_else(|| crate::DEFAULT_MODEL_REF.to_string());
         let fanout_system = if self.unattended {
             format!("{}{UNATTENDED_NOTE}", system_prompt_base())
         } else {
@@ -2904,9 +3095,7 @@ fn to_chat_messages(
             // 上游校验）。此前写成「工具名:调用 id」——当时网关把整个字段丢弃、
             // 上游从没见过；工具名现在随 tool_calls 的 name 可见，不必再前缀
             Round::Tool {
-                call_id,
-                summary,
-                ..
+                call_id, summary, ..
             } => msgs.push(ChatMessage {
                 role: "tool".into(),
                 content: summary.as_str().into(),
@@ -2962,8 +3151,8 @@ fn emit(deps: &LoopDeps, session_id: &str, f: impl FnOnce(String) -> SessionEven
     deps.sink.emit(f(session_id.to_string()));
 }
 
-/// 回合错误落 WAL（turn.error 行：8011 模型不可用/流中断、8010 超限、8021 等）。
-/// 与 emit 的实时 NTF 并行——错误卡重开回放保留（session.history 投影
+/// 回合错误落 WAL（turn.error 行：8011 模型调用失败、8010 超限、8013 未配置供应商、
+/// 8021 等）。与 emit 的实时 NTF 并行——错误卡重开回放保留（session.history 投影
 /// HistoryItem::Error），用户重进会话能看到 agent 为何没回复；
 /// recover() 重放忽略该行（错误给用户看，不进模型上下文）。
 #[allow(clippy::too_many_arguments)]
@@ -2974,18 +3163,23 @@ fn wal_turn_error(
     message: &str,
     fatal: bool,
     turn: Option<&bbrt_protocol::TurnEndInfo>,
+    detail: Option<&bbrt_protocol::ErrorDetail>,
 ) {
-    // 回合级信息随行落盘（2026-12-02）：重开回放时错误卡升级为回合级收尾卡
+    // 回合级信息与结构化详情随行落盘（2026-12-02 / 2026-12-06）：重开回放时错误卡
+    // 升级为回合级收尾卡，并带类别/上游原文/供应商与模型
     let mut payload = serde_json::json!({ "code": code, "message": message, "fatal": fatal });
     if let Some(turn) = turn {
         payload["turn"] = serde_json::to_value(turn).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(detail) = detail {
+        payload["detail"] = serde_json::to_value(detail).unwrap_or(serde_json::Value::Null);
     }
     deps.wal
         .append(session_id, "turn.error", &payload.to_string());
 }
 
 // ---------------------------------------------------------------------------
-// W3 会话结束提炼（D15 §2.2 表第 3 行；公司默认档，尽力而为）
+// W3 会话结束提炼（D15 §2.2 表第 3 行；本地默认模型，尽力而为）
 // ---------------------------------------------------------------------------
 
 /// W3 每会话最多提炼条数（防记忆膨胀）
@@ -3404,14 +3598,16 @@ mod tests {
         let a2 = &msgs[4];
         assert!(a2.reasoning_content.is_none(), "无思考的轮次不带该字段");
         assert_eq!(
-            a2.tool_calls[0].arguments,
-            "{}",
+            a2.tool_calls[0].arguments, "{}",
             "无原始参数的旧轮次落合法 JSON 占位"
         );
         assert_eq!(msgs[5].tool_call_id.as_deref(), Some("call-2"));
         // 线上键名是上游侧的 reasoning_content（不被 camelCase 改写）
         let wire = serde_json::to_string(&msgs).unwrap();
-        assert!(wire.contains(r#""reasoning_content":"先读文件再判断""#), "{wire}");
+        assert!(
+            wire.contains(r#""reasoning_content":"先读文件再判断""#),
+            "{wire}"
+        );
         assert!(!wire.contains("reasoningContent"), "{wire}");
     }
 
@@ -3423,10 +3619,7 @@ mod tests {
         // manager 经句柄改写（与 runner.context_window 同一 RwLock）
         let handle = r.context_window_handle();
         *handle.write().unwrap() = Some(1_048_576);
-        assert_eq!(
-            r.window_budget().map(|b| b.window_tokens),
-            Some(1_048_576)
-        );
+        assert_eq!(r.window_budget().map(|b| b.window_tokens), Some(1_048_576));
         // 切模型=清空回落默认值（等宿主按新模型重新通报）
         *handle.write().unwrap() = None;
         assert!(r.window_budget().is_none());
