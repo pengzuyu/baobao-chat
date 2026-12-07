@@ -190,12 +190,14 @@ impl AigwClient {
 
     /// 一次逻辑尝试：解析目标 → 按已学形态发请求 → 被上游以 400 点名字段拒绝时
     /// 换形态重发（依次：`thinking` 开→关；`reasoning_content` 保留→去掉→补占位），
-    /// 没有下一形态即按原错误收口。`attempt_no` 只进日志。
+    /// 没有下一形态即按原错误收口。`attempt_no` 只进日志：辅助调用走 `chat` 自管
+    /// 重试时带序号；会话主循环的单次尝试不带——它自管重试，次数记在它自己的
+    /// 日志里，这里写「第 1 次」五遍只会误导人。
     fn send(
         &self,
         req: &ChatRequest,
         cancel: Option<&Arc<AtomicBool>>,
-        attempt_no: u32,
+        attempt_no: Option<u32>,
     ) -> Result<Stream, AigwError> {
         let target = snapshot_registry(&self.registry)
             .resolve(&req.model)
@@ -244,7 +246,7 @@ impl AigwClient {
         base: &ParsedBaseUrl,
         body: &str,
         cancel: Option<&Arc<AtomicBool>>,
-        attempt_no: u32,
+        attempt_no: Option<u32>,
     ) -> Result<Exchange, AigwError> {
         let started = Instant::now();
         // 两条出口都要脱敏：上游错误状态是「成功返回一个被拒结果」往上传的，
@@ -259,12 +261,15 @@ impl AigwClient {
         if let Err(e) = &result {
             // 取消不是失败；其余每次尝试都留一行，事后可据日志还原故障
             if !e.is_cancelled() {
+                let attempt = match attempt_no {
+                    Some(n) => format!("第 {n} 次尝试失败"),
+                    None => "尝试失败".to_string(),
+                };
                 eprintln!(
-                    "[model] provider={} host={} model={} 第 {} 次尝试失败（{}ms）：{}",
+                    "[model] provider={} host={} model={} {attempt}（{}ms）：{}",
                     target.provider_name,
                     target.host(),
                     target.model,
-                    attempt_no,
                     started.elapsed().as_millis(),
                     e.classify()
                 );
@@ -497,7 +502,7 @@ impl ChatClient for AigwClient {
         let mut retries_used = 0u32;
         let started = Instant::now();
         loop {
-            match self.send(req, None, retries_used + 1) {
+            match self.send(req, None, Some(retries_used + 1)) {
                 Ok(iter) => return Ok(Box::new(iter)),
                 Err(e) => {
                     // 次数/预算闸门在前；确定性错误直接收口（重发只会得到同样结果）
@@ -518,7 +523,8 @@ impl ChatClient for AigwClient {
     }
 
     fn chat_once(&self, req: &ChatRequest) -> Result<Stream, AigwError> {
-        self.send(req, None, 1).map(|iter| Box::new(iter) as Stream)
+        self.send(req, None, None)
+            .map(|iter| Box::new(iter) as Stream)
     }
 
     fn chat_once_cancellable(
@@ -526,7 +532,7 @@ impl ChatClient for AigwClient {
         req: &ChatRequest,
         cancel: Arc<AtomicBool>,
     ) -> Result<Stream, AigwError> {
-        self.send(req, Some(&cancel), 1)
+        self.send(req, Some(&cancel), None)
             .map(|iter| Box::new(iter) as Stream)
     }
 }

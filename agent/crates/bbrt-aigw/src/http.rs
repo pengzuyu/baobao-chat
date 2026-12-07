@@ -334,9 +334,22 @@ fn connect_reason(e: &io::Error) -> &'static str {
     match e.kind() {
         io::ErrorKind::ConnectionRefused => "连接被拒绝（该地址上没有服务在监听）",
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "连接超时",
-        io::ErrorKind::NotFound => "域名解析失败（检查地址拼写）",
+        _ if is_lookup_failure(e) => "域名解析失败（检查地址里的主机名拼写，或本机 DNS 是否可用）",
         _ => "网络不可达",
     }
+}
+
+/// 是不是域名解析失败。不能只看 `ErrorKind`：std 把 getaddrinfo 的失败包成
+/// 「Uncategorized + `failed to lookup address information: …`」，并不是
+/// `NotFound`——只认 kind 的话这条分支永远走不到，主机名拼错的人只会看到
+/// 「网络不可达」。固定前缀之外再认几种各平台的原文，防 std 换措辞。
+fn is_lookup_failure(e: &io::Error) -> bool {
+    let msg = e.to_string();
+    msg.contains("lookup address information")
+        || msg.contains("getaddrinfo")
+        || msg.contains("nodename nor servname")
+        || msg.contains("Name or service not known")
+        || msg.contains("No such host is known")
 }
 
 /// 证书错误翻成人话——这一类用户必须知道该去修什么（换地址、装根证书），而不是
@@ -1283,6 +1296,47 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::ConnectFailed);
         assert!(err.is_retryable());
         assert!(err.to_string().contains("连接被拒绝"), "{err}");
+    }
+
+    /// 主机名拼错 → 原因要写明「域名解析失败」（而不是笼统的「网络不可达」）。
+    /// std 在 macOS 上实测给的是 `Uncategorized` + 「failed to lookup address
+    /// information: nodename nor servname provided, or not known」，不是 `NotFound`；
+    /// `Uncategorized` 在稳定版 Rust 里构造不出来，测试用 `io::Error::other` 配同样的原文
+    #[test]
+    fn connect_reason_names_lookup_failure() {
+        let lookup_errors = [
+            // macOS / BSD：std 的固定前缀 + 系统给的原因
+            io::Error::other(
+                "failed to lookup address information: nodename nor servname provided, or not known",
+            ),
+            // glibc
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "failed to lookup address information: Name or service not known",
+            ),
+            // Windows 的系统措辞单独出现也要认（防 std 换前缀）
+            io::Error::other("No such host is known. (os error 11001)"),
+        ];
+        for e in &lookup_errors {
+            let reason = connect_reason(e);
+            assert!(reason.contains("域名解析失败"), "{e} → {reason}");
+        }
+        // 别的原因不受影响
+        let unreachable = connect_reason(&io::Error::other("Network is unreachable"));
+        assert!(unreachable.contains("网络不可达"), "{unreachable}");
+        let timed_out = connect_reason(&io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        assert!(timed_out.contains("连接超时"), "{timed_out}");
+    }
+
+    /// 真去解析一个不存在的主机：无论本机解析器回什么措辞，都应落到「域名解析失败」
+    #[test]
+    fn connect_reason_on_real_lookup_failure() {
+        // .invalid 是保留顶级域（RFC 6761），永远解析不出来
+        let err = ("no-such-host.bbc-probe.invalid", 443u16)
+            .to_socket_addrs()
+            .expect_err(".invalid 域名不应解析成功");
+        let reason = connect_reason(&err);
+        assert!(reason.contains("域名解析失败"), "{err} → {reason}");
     }
 }
 #[cfg(test)]
