@@ -1,15 +1,16 @@
 /**
  * PAD-02 仪表盘（D10 阶段一务实版，路由 /admin）：
  * - 六指标卡：用户总数/在线数(hub 连接)/今日会话/今日消息/KB 文档/文件存储
- * - 今日 AI 调用卡（requests/tokens）+ 近 7 日 tokens 趋势简表
+ * （今日 AI 调用卡与近 7 日 tokens 趋势随服务端 AI 网关退役——2026-12-06 模型直连，
+ *  模型请求不再经服务端，没有计量数据）
  * - 六态：loading 指标卡骨架 / empty（无数据卡显示 —）/ error 单页重试 /
  *   offline 缓存+遮罩 / forbidden（2003 整页锁）/ degraded（指标源缺失→0 值卡注明）
  * - 统计时点标注（as_of，PAD-02"统计时点"语义）
  * D26-O2 补充：指标卡→antd Card+Statistic、面板→Card、趋势占比→Progress（自研样式退役）。
  */
 
-import { Card, Flex, Progress, Statistic, Table, Typography } from 'antd';
-import { Activity, BrainCircuit, HardDrive, MessageSquare, MessagesSquare, Users, Zap } from 'lucide-react';
+import { Card, Flex, Statistic, Typography } from 'antd';
+import { Activity, BrainCircuit, HardDrive, MessageSquare, MessagesSquare, Users } from 'lucide-react';
 import { ApiError } from '../../../shared/api/http';
 import { formatBytes } from '../../../shared/utils/format';
 import { SkeletonBlock } from '../../../shared/ui/Skeleton';
@@ -51,9 +52,6 @@ export function DashboardPage() {
     { key: 'storage', title: '文件存储', icon: HardDrive, value: d ? formatBytes(d.file_storage_bytes) : '—' },
   ];
 
-  const trend = d?.ai_tokens_trend ?? [];
-  const maxTokens = Math.max(1, ...trend.map((p) => p.total_tokens));
-
   return (
     <div data-testid="admin-dashboard">
       <Flex align="center" gap={8} style={{ marginBottom: 16 }}>
@@ -80,38 +78,7 @@ export function DashboardPage() {
               {c.hint ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>{c.hint}</Typography.Text> : null}
             </Card>
           ))}
-          <Card size="small" style={{ width: 200 }} data-testid="admin-card-ai">
-            <Flex align="center" gap={8}>
-              <Zap size={18} strokeWidth={1.8} />
-              <Statistic title="今日 AI 调用" value={fmtNum(d?.ai_today.requests)} />
-            </Flex>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {fmtNum(d?.ai_today.total_tokens)} tokens
-            </Typography.Text>
-          </Card>
         </Flex>
-
-        <Card size="small" title="近 7 日 AI tokens 趋势">
-          {trend.length === 0 ? (
-            <Typography.Text type="secondary">暂无用量数据（经网关发起 embed/chat 后计入）</Typography.Text>
-          ) : (
-            <Table
-              rowKey="date"
-              size="small"
-              dataSource={trend}
-              pagination={false}
-              columns={[
-                { title: '日期', dataIndex: 'date', width: 120 },
-                { title: 'tokens', dataIndex: 'total_tokens', width: 120, render: (v: number) => fmtNum(v) },
-                {
-                  title: '占比',
-                  key: 'bar',
-                  render: (_, p) => <Progress percent={Math.max(2, Math.round((p.total_tokens / maxTokens) * 100))} showInfo={false} size="small" />,
-                },
-              ]}
-            />
-          )}
-        </Card>
       </StateView>
     </div>
   );

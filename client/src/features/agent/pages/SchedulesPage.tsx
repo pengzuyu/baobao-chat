@@ -3,8 +3,9 @@
  * - 三种互斥调度类型：cron（5 字段）/ 一次性 / 每个工作日 HH:mm
  * - 权限模式三档（ask/auto-edit/full-auto）；ask/auto-edit 需要审批时，
  *   任务停在会话里，用户在「历史 → 去审批」打开会话内嵌审批卡处理
- * - 任务模型（2026-11-26 单档化：取代原「模型档位」下拉）：公司默认 / 公司供应商 /
- *   我的供应商 的具体模型（直达引用，落 Task.model）；新建默认带出本地常用模型
+ * - 任务模型（2026-11-26 单档化：取代原「模型档位」下拉）：默认 / 本机供应商的
+ *   具体模型（直达引用，落 Task.model）；新建默认带出本地常用模型。清单读 agent
+ *   store 单源（2026-12-06 模型直连，进页面拉一次）
  * - 任务/调度/历史全在本地（Tauri 壳），服务端只提供工作日日历的只读同步
  */
 
@@ -17,14 +18,12 @@ import { CalendarClock, Play, RefreshCw } from 'lucide-react';
 import { Button } from '../../../shared/ui/Button';
 import { AgentSubNav } from '../components/AgentSubNav';
 import { getAgentBridge } from '../bridge';
-import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
 import { useAgentStore } from '../store/agent';
 import {
   DEFAULT_MODEL_KEY,
   buildModelGroups,
   modelLabelOf,
   modelRefListed,
-  type ModelProviders,
 } from '../utils/modelPref';
 import {
   scheduleAvailable,
@@ -116,10 +115,12 @@ export function SchedulesPage() {
   const [onceAt, setOnceAt] = useState(toLocalInput(Date.now() + 3600_000));
   const [workdayTime, setWorkdayTime] = useState('09:00');
   const [mode, setMode] = useState<ScheduleMode>('ask');
-  // 任务模型：'default'=公司默认档 / 'p:<id>:<model>'=直达引用（2026-11-26 取代「模型档位」）
+  // 任务模型：'default'=默认模型 / 'p:<id>:<model>'=直达引用（2026-11-26 取代「模型档位」）
   const [modelChoice, setModelChoice] = useState<string>(DEFAULT_MODEL_KEY);
-  // 模型清单（抽屉下拉选项 + 列表展示名）；null=未加载。拉取失败静默——抽屉只剩公司默认
-  const [modelProviders, setModelProviders] = useState<ModelProviders | null>(null);
+  // 模型清单（抽屉下拉选项 + 列表展示名）：agent store 单源；undefined=未加载（下拉只剩「默认」）
+  const modelProviders = useAgentStore((s) => s.providers);
+  const defaultModel = useAgentStore((s) => s.defaultModel);
+  const loadProviders = useAgentStore((s) => s.loadProviders);
   const [formError, setFormError] = useState<string | null>(null);
   const [workspaces, setWorkspaces] = useState<{ id: string; path: string; name: string }[]>([]);
 
@@ -144,16 +145,8 @@ export function SchedulesPage() {
   }, [reload]);
 
   useEffect(() => {
-    let disposed = false;
-    void Promise.all([fetchSharedProviders(), fetchMyProviders().catch(() => [])])
-      .then(([shared, mine]) => {
-        if (!disposed) setModelProviders({ shared, mine });
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-    };
-  }, []);
+    void loadProviders();
+  }, [loadProviders]);
 
   const loadRuns = useCallback(async (taskId: string) => {
     setRunsLoading(true);
@@ -203,7 +196,7 @@ export function SchedulesPage() {
     setOnceAt(toLocalInput(Date.now() + 3600_000));
     setWorkdayTime('09:00');
     setMode('ask');
-    // 新建默认带出本地常用模型；常用值已不在当前清单（换账号/供应商被删）→ 公司默认
+    // 新建默认带出本地常用模型；常用值已不在当前清单（换账号/供应商被删）→ 默认
     const pref = useAgentStore.getState().modelPref;
     setModelChoice(modelProviders && !modelRefListed(pref, modelProviders) ? DEFAULT_MODEL_KEY : pref);
     setFormError(null);
@@ -226,7 +219,7 @@ export function SchedulesPage() {
     if (t.schedule.type === 'once') setOnceAt(toLocalInput(t.schedule.at));
     if (t.schedule.type === 'workday') setWorkdayTime(t.schedule.time);
     setMode(t.mode);
-    // 存量任务 model=null=公司默认；已失效的引用原样带回（下拉里标注「已失效」，不静默替换）
+    // 存量任务 model=null=默认模型；已失效的引用原样带回（下拉里标注「已失效」，不静默替换）
     setModelChoice(t.model ?? DEFAULT_MODEL_KEY);
     setFormError(null);
     setDrawerOpen(true);
@@ -392,7 +385,7 @@ export function SchedulesPage() {
         <Space direction="vertical" size={0}>
           <Typography.Text strong>{t.name}</Typography.Text>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {t.workspace || '日常对话'} · {t.mode} · {modelLabelOf(t.model ?? DEFAULT_MODEL_KEY, modelProviders ?? undefined)}
+            {t.workspace || '日常对话'} · {t.mode} · {modelLabelOf(t.model ?? DEFAULT_MODEL_KEY, modelProviders, defaultModel)}
           </Typography.Text>
         </Space>
       ),
@@ -449,14 +442,14 @@ export function SchedulesPage() {
     },
   ];
 
-  // 抽屉「模型」下拉：公司默认 / 公司供应商 / 我的供应商（与工作台模型面板同源）。
+  // 抽屉「模型」下拉：默认 / 我的供应商（与工作台模型面板同源）。
   // 当前值已失效时追加「已失效」项原样显示，不静默替换
   const modelOptions = useMemo(() => {
-    const [def, ...rest] = buildModelGroups(modelProviders ?? { shared: [], mine: [] });
+    const [def, ...rest] = buildModelGroups(modelProviders ?? [], defaultModel);
     const groups = [
       {
         label: def.label,
-        options: def.options.map((o) => ({ value: o.value, label: `${o.label}（${o.sub}）` })),
+        options: def.options.map((o) => ({ value: o.value, label: o.sub ? `${o.label}（${o.sub}）` : o.label })),
       },
       ...rest.map((g) => ({
         label: g.label,
@@ -470,7 +463,7 @@ export function SchedulesPage() {
       });
     }
     return groups;
-  }, [modelProviders, modelChoice]);
+  }, [modelProviders, defaultModel, modelChoice]);
 
   const runColumns: ColumnsType<ScheduleRun> = [
     { title: '计划时间', dataIndex: 'plannedAt', width: 170, render: (v: number) => fmt(v) },

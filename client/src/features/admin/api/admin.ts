@@ -3,7 +3,6 @@
  * - 仪表盘 GET /admin/dashboard（60s 轮询，PAD-02）
  * - 用户 GET /admin/users · PATCH /admin/users/{id} · POST .../disable|enable
  * - 策略 GET /admin/policies/agent · 敏感词 GET/POST /admin/policies/sensitive-words · DELETE .../{id}
- * - 用量 GET /admin/usage/summary?days=
  * - 审计 GET /admin/audit?cursor=
  * mock 桩集中本文件（默认真实 REST，显式 VITE_USE_MOCK=1 才启用——D18 翻转）。
  */
@@ -16,11 +15,7 @@ import type {
   AgentPolicySnapshot,
   AuditItem,
   CursorPage,
-  UsageSummary,
   WordPage,
-  AIProvider,
-  AIProviderInput,
-  AIRouteRule,
 } from '../model/types';
 
 const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK === '1';
@@ -35,13 +30,8 @@ export async function fetchDashboard(): Promise<AdminDashboard> {
       online_now: 12,
       sessions_today: 34,
       msgs_today: 1024,
-      ai_today: { requests: 86, total_tokens: 1_234_567 },
       kb_docs: 57,
       file_storage_bytes: 3_221_225_472,
-      ai_tokens_trend: Array.from({ length: 7 }, (_, i) => ({
-        date: new Date(Date.now() - (6 - i) * 86_400_000).toISOString().slice(0, 10),
-        total_tokens: 400_000 + Math.round(Math.sin(i) * 200_000) + 100_000,
-      })),
     };
   }
   return http.get<AdminDashboard>('/admin/dashboard');
@@ -173,36 +163,6 @@ export async function deleteWord(id: string): Promise<void> {
     return;
   }
   await http.delete<null>(`/admin/policies/sensitive-words/${encodeURIComponent(id)}`);
-}
-
-/** AI 用量汇总（?days=，默认 7 上限 30） */
-export async function fetchUsage(days = 7): Promise<UsageSummary> {
-  if (USE_MOCK) {
-    await delay(350);
-    return {
-      as_of: new Date().toISOString(),
-      days,
-      mode: 'memory',
-      daily: Array.from({ length: days }, (_, i) => ({
-        date: new Date(Date.now() - (days - 1 - i) * 86_400_000).toISOString().slice(0, 10),
-        requests: 20 + i * 3,
-        prompt_tokens: 1000 * (i + 1),
-        completion_tokens: 500 * (i + 1),
-        total_tokens: 1500 * (i + 1),
-      })),
-      by_tier: [
-        { key: 'fast', requests: 120, total_tokens: 800_000 },
-        { key: 'embed', requests: 60, total_tokens: 300_000 },
-      ],
-      by_scene: [
-        { key: 'chat', requests: 100, total_tokens: 700_000 },
-        { key: 'embed', requests: 60, total_tokens: 300_000 },
-        { key: 'kb', requests: 20, total_tokens: 100_000 },
-      ],
-      total: { date: '', requests: 180, prompt_tokens: 900_000, completion_tokens: 400_000, total_tokens: 1_100_000 },
-    };
-  }
-  return http.get<UsageSummary>(`/admin/usage/summary?days=${days}`);
 }
 
 /** 审计时间线（?cursor&limit） */
@@ -420,28 +380,9 @@ export async function batchImportUsers(deptId: string, rows: ImportInputRow[]): 
   return http.post<ImportResult>('/admin/users/import', { dept_id: deptId ? Number(deptId) : 0, rows });
 }
 
-/* ── Agent 治理（PAD-14） ── */
-
-export interface AgentUserRow {
-  user_id: string;
-  name: string;
-  requests: number;
-  tokens: number;
-  sessions: number;
-  last_hour: number;
-}
-
-export async function fetchAgentUsers(): Promise<AgentUserRow[]> {
-  if (USE_MOCK) return [];
-  const data = await http.get<{ items: AgentUserRow[] }>('/admin/agent/users');
-  return data.items;
-}
-
-export async function revokeAgentAccess(userId: string): Promise<void> {
-  if (USE_MOCK) return;
-  // 用户 id=UUIDv7 字符串（2026-11-30 切型），直传不再 Number 化
-  await http.post('/admin/agent/revoke', { user_id: userId });
-}
+/* ── Agent 治理（PAD-14） ──
+   2026-12-06 模型直连：模型请求不再经公司网关，服务端没有计量数据——「活跃 Agent
+   用户」列表与按人吊销通道随网关退役（没有数据源后恒空）；平台总闸保留（拦新票签发） */
 
 export async function agentKillswitch(on?: boolean): Promise<boolean> {
   if (USE_MOCK) return false;
@@ -578,73 +519,6 @@ export async function suggestEmpno(name: string): Promise<string> {
   if (USE_MOCK) return `suggest${Date.now() % 1000}`;
   const data = await http.get<{ empno: string }>(`/admin/users/empno-suggest?name=${encodeURIComponent(name)}`);
   return data.empno;
-}
-
-/* ── AI 供应商治理（0023 多供应商；19 篇 §6.5 v0.1 子集） ── */
-
-/** 公司级供应商列表（含停用；scope=shared 为启用中只读） */
-export async function fetchAIProviders(scope: 'corp' | 'shared' = 'corp'): Promise<AIProvider[]> {
-  if (USE_MOCK) return [];
-  const path = scope === 'corp' ? '/admin/ai/providers' : '/ai/providers/shared';
-  const data = await http.get<{ items: Array<AIProvider & { id: number | string }> }>(path);
-  // ProviderDTO.id wire 为 int64 数字（TS 口径 string）：fetch 层归一化——否则路由面板
-  // modelsOf 严格相等比对失败、模型下拉恒空（RoleDTO 字符串化先例同款问题）
-  return data.items.map((it) => ({ ...it, id: String(it.id) }));
-}
-
-/** 创建公司级供应商（密钥服务端 KMS 加密落库） */
-export async function createAIProvider(input: AIProviderInput): Promise<AIProvider> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  return http.post<AIProvider>('/admin/ai/providers', input).then((p) => ({ ...p, id: String(p.id) }));
-}
-
-/** 更新供应商（apiKey 留空=保留原密钥） */
-export async function updateAIProvider(id: string, input: AIProviderInput): Promise<AIProvider> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  return http.patch<AIProvider>(`/admin/ai/providers/${encodeURIComponent(id)}`, input).then((p) => ({ ...p, id: String(p.id) }));
-}
-
-/** 删除供应商（被默认路由引用时服务端拒绝，先改路由） */
-export async function deleteAIProvider(id: string): Promise<void> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  await http.delete(`/admin/ai/providers/${encodeURIComponent(id)}`);
-}
-
-/** 探活已建供应商（GET 上游 /models，返回可用模型 id 列表）。
- * baseUrl 可选：传入=用表单当前地址探测（库存 key）——编辑表单改了地址未保存时
- * 「测试连通」也应测新值，而非库存旧值（2026-11-30 真机事故） */
-export async function probeAIProvider(id: string, baseUrl?: string): Promise<string[]> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  const data = await http.post<{ models: string[] }>(`/admin/ai/providers/${encodeURIComponent(id)}/probe`, {
-    baseUrl: baseUrl ?? '',
-  });
-  return data.models;
-}
-
-/** 探活未落库的 base+key（创建表单"测试连通/拉取模型"） */
-export async function probeAIProviderRaw(baseUrl: string, apiKey: string): Promise<string[]> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  const data = await http.post<{ models: string[] }>('/admin/ai/providers/probe', { baseUrl, apiKey });
-  return data.models;
-}
-
-/** 当前 active 路由（default/embed/rerank） */
-export async function fetchAIRoutes(): Promise<AIRouteRule[]> {
-  if (USE_MOCK) return [];
-  const data = await http.get<{ items: Array<AIRouteRule & { candidates: Array<{ providerId: number | string; model: string; priority: number }> }> }>('/admin/ai/routes');
-  // candidates[].providerId wire 为 int64 数字（TS 口径 string）：同供应商 id 归一化
-  return data.items.map((r) => ({ ...r, candidates: r.candidates.map((c) => ({ ...c, providerId: String(c.providerId) })) }));
-}
-
-/** 整表替换路由（主备降级：candidates 按 priority 逐个尝试） */
-export async function putAIRoutes(items: AIRouteRule[]): Promise<AIRouteRule[]> {
-  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持');
-  // 出参归一化同 fetchAIRoutes；入参 providerId 转 number（服务端 int64，string 反序列化 400）
-  const data = await http.put<{ items: Array<AIRouteRule & { candidates: Array<{ providerId: number | string; model: string; priority: number }> }> }>(
-    '/admin/ai/routes',
-    { items: items.map((r) => ({ ...r, candidates: r.candidates.map((c) => ({ ...c, providerId: Number(c.providerId) })) })) },
-  );
-  return data.items.map((r) => ({ ...r, candidates: r.candidates.map((c) => ({ ...c, providerId: String(c.providerId) })) }));
 }
 
 // ── 部门成员管理（D10：user_dept 挂/卸/查）──

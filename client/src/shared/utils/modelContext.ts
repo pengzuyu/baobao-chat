@@ -102,8 +102,10 @@ const TIER_ALIAS = /^bbc-(default|fast|strong|auto|embed|rerank)$/;
 /** 直达引用 `p:<provider>:<model>` 里的模型名；不是直达引用 → undefined */
 export function directRefModel(modelRef: string | undefined): string | undefined {
   if (!modelRef?.startsWith('p:')) return undefined;
-  const parts = modelRef.split(':');
-  return parts.length >= 3 && parts[2] ? parts[2] : undefined;
+  // 模型段可含冒号（Ollama 的 qwen3:8b 等）：取前两段之后的全部
+  const rest = modelRef.slice(2);
+  const sep = rest.indexOf(':');
+  return sep > 0 && sep < rest.length - 1 ? rest.slice(sep + 1) : undefined;
 }
 
 /** 上游回报的实际模型名（stream.done.usage.model）；档位别名/缺失 → undefined */
