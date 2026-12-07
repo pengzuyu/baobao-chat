@@ -859,7 +859,7 @@ fn collect_commands(plugins_dir: &Path) -> Vec<Value> {
 /// tools/model）→ 专家 Persona Manifest 落 {dataDir}/eco/experts/
 /// plugin_{plugin_id}_{name}.yaml（走 ExpertIndex::scan 既有装配链——
 /// manifest ∩ 注册表 ∩ 租户策略交集，超集剔除标灰）。
-/// tools 分拣：`mcp.*` 进 mcp 白名单、其余进 builtin。专家恒走公司默认档
+/// tools 分拣：`mcp.*` 进 mcp 白名单、其余进 builtin。专家恒走本地默认模型
 /// （2026-11-26 单档化：frontmatter 的 model 档位声明失效，不再翻译 tier）。
 /// 单条翻译失败跳过（降级语义同生态装载）。幂等：先清本插件旧翻译再写。
 fn sync_plugin_experts(root: &std::path::Path, plugin_id: &str) {
