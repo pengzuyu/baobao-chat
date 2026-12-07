@@ -185,7 +185,13 @@ pub(crate) fn build_request_bytes(base: &ParsedBaseUrl, spec: &RequestSpec<'_>) 
         path = spec.path,
         host = base.host_header(),
     );
-    if let Some(token) = spec.bearer.filter(|t| !t.is_empty()) {
+    // 密钥原样拼进请求头：含控制字符（换行等）的值一律不发——那会拆开请求头、
+    // 把后续字节注成新请求。密钥出自用户自配，正常密钥全是可见 ASCII；混入
+    // 控制字符只会是粘贴事故，拒发后上游回 401，错误卡照常指路
+    if let Some(token) = spec
+        .bearer
+        .filter(|t| !t.is_empty() && t.bytes().all(|b| (0x21..0x7e).contains(&b)))
+    {
         head.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
     if let Some(body) = spec.body {
@@ -995,6 +1001,35 @@ mod tests {
         assert!(!text.contains("Authorization"), "{text}");
         assert!(!text.contains("Content-Length"), "{text}");
         assert!(text.contains("Host: 127.0.0.1:11434\r\n"));
+    }
+
+    /// 密钥含控制字符（换行/制表/非 ASCII）：拒发 Authorization 头——原样拼进请求
+    /// 头会拆开请求、注入后续头行；粘贴事故只应表现为 401，不该变成畸形请求
+    #[test]
+    fn build_request_refuses_bearer_with_control_chars() {
+        let base = url("https://api.openai.com/v1");
+        for bad in [
+            "sk-a\r\nX-Injected: 1",
+            "sk-a\nsk-b",
+            "sk\ta",
+            "sk\u{7f}a",
+            "sk-a\u{80}",
+            "sk a",
+        ] {
+            let text = String::from_utf8(build_request_bytes(
+                &base,
+                &RequestSpec {
+                    method: "GET",
+                    path: base.endpoint("/models"),
+                    bearer: Some(bad),
+                    accept: "application/json",
+                    body: None,
+                },
+            ))
+            .unwrap();
+            assert!(!text.contains("Authorization"), "{bad:?}: {text}");
+            assert!(!text.contains("X-Injected"), "{bad:?}: {text}");
+        }
     }
 
     #[test]
