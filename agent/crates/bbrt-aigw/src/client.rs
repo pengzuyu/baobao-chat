@@ -25,7 +25,7 @@
 //! 诊断日志：每次失败一行（供应商名/主机/模型/第几次尝试/类别与上游原文），密钥
 //! 替换为掩码。供应商配置与密钥不落盘、不进日志。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,10 @@ const WRITE_FAIL_WAIT: Duration = Duration::from_secs(3);
 /// 一次逻辑尝试里最多换几次请求形态（thinking 一步 + reasoning_content 两步 +
 /// stream_options 一步）
 const MAX_FORM_ADAPTATIONS: u32 = 4;
+
+/// 探测回执带回的模型 ID 上限：清单是给界面点选的候选，聚合类上游可能回几千个，
+/// 截断即可（`modelCount` 仍报上游真实条数）
+const PROBE_MODELS_CAP: usize = 200;
 
 /// 流迭代器类型（chat/chat_once 的 Ok 值）。
 pub type Stream = Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>;
@@ -348,10 +352,11 @@ impl AigwClient {
         let result = match parse_base_url(base_url) {
             Err(e) => probe_result(e.classify(), None),
             Ok(base) => match self.probe_once(&base, api_key) {
-                Ok(count) => ProbeResult {
+                Ok((count, models)) => ProbeResult {
                     status: ProbeStatus::Ok,
                     elapsed_ms: 0,
                     model_count: Some(count),
+                    models,
                     error: None,
                     suggested_base_url: None,
                 },
@@ -385,8 +390,12 @@ impl AigwClient {
         result
     }
 
-    /// 一次探测交换：成功返回模型清单条数，失败返回归类后的错误
-    fn probe_once(&self, base: &ParsedBaseUrl, api_key: &str) -> Result<usize, ClassifiedError> {
+    /// 一次探测交换：成功返回（上游清单条数, 模型 ID 清单），失败返回归类后的错误
+    fn probe_once(
+        &self,
+        base: &ParsedBaseUrl,
+        api_key: &str,
+    ) -> Result<(usize, Vec<String>), ClassifiedError> {
         let classified = |e: AigwError| e.classify();
         let mut conn = connect(base, self.connect_timeout, None, None).map_err(classified)?;
         conn.set_timeouts();
@@ -413,11 +422,17 @@ impl AigwClient {
                 .header("content-type")
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let count = (content_type.contains("json") || content_type.is_empty())
-                .then(|| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
-                .flatten()
-                .and_then(|v| v.get("data")?.as_array().map(|d| d.len()));
-            return count.ok_or_else(|| {
+            let listed = (content_type.contains("json") || content_type.is_empty())
+                .then(|| {
+                    serde_json::from_str::<serde_json::Value>(text.trim())
+                        .ok()
+                        .and_then(|v| {
+                            let data = v.get("data")?.as_array()?;
+                            Some((data.len(), collect_model_ids(data)))
+                        })
+                })
+                .flatten();
+            return listed.ok_or_else(|| {
                 ClassifiedError::local(
                     ErrorKind::BadEndpoint,
                     "接口返回的不是模型清单——Base URL 可能指向了网页，或该服务不提供 /models 接口（聊天接口未必不可用）",
@@ -426,6 +441,26 @@ impl AigwClient {
         }
         Err(classify_http_status(head.status, &text, None))
     }
+}
+
+/// 上游 `/models` 的 data 数组 → 模型 ID 清单：取各项 id，去重保序，封顶
+/// [`PROBE_MODELS_CAP`]。没有 id 字段的项跳过
+fn collect_model_ids(data: &[serde_json::Value]) -> Vec<String> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for id in data
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(str::trim))
+        .filter(|id| !id.is_empty())
+    {
+        if seen.insert(id) {
+            ids.push(id.to_string());
+            if ids.len() >= PROBE_MODELS_CAP {
+                break;
+            }
+        }
+    }
+    ids
 }
 
 /// 响应头阶段的读失败归类：空闲超时=上游迟迟不回响应头 → 等响应头超时；断连 →
@@ -529,9 +564,13 @@ impl ProbeStatus {
 pub struct ProbeResult {
     pub status: ProbeStatus,
     pub elapsed_ms: u64,
-    /// 有效时的模型清单条数
+    /// 有效时的上游清单条数（截断前的真实条数）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_count: Option<usize>,
+    /// 有效时的模型 ID 清单（去重保序，封顶 [`PROBE_MODELS_CAP`]）——给界面点选用：
+    /// 用户不必手抄模型 ID。清单常不全（有的上游不列全量模型），界面仍允许手填
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
     /// 非有效时的原因
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ProbeError>,
@@ -561,6 +600,7 @@ fn probe_result(c: ClassifiedError, suggested_base_url: Option<String>) -> Probe
         status,
         elapsed_ms: 0,
         model_count: None,
+        models: Vec::new(),
         error: Some(ProbeError {
             reason: c.kind.as_str().to_string(),
             message: c.to_string(),

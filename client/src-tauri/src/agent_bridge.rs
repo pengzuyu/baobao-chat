@@ -3073,6 +3073,8 @@ mod tests {
             assert_eq!(ok["type"], "model.probe.result");
             assert_eq!(ok["status"], "ok", "{ok}");
             assert_eq!(ok["modelCount"], 2, "{ok}");
+            // 清单随回执带到前端（界面点选候选；壳只搬运不改形态）
+            assert_eq!(ok["models"], json!(["test-model", "other-model"]), "{ok}");
             let bad = host
                 .probe_model(&format!("{upstream}/v1"), "sk-wrong-key-000000")
                 .unwrap();

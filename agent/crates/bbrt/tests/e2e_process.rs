@@ -2099,6 +2099,11 @@ fn e2e_model_probe_reports_status_without_blocking_main_loop() {
         ok.payload.get("modelCount").and_then(|v| v.as_u64()),
         Some(2)
     );
+    // 清单随回执带回（界面「测试连接并拉取模型」的点选候选）
+    assert_eq!(
+        ok.payload.get("models"),
+        Some(&serde_json::json!(["glm-5.4", "glm-4.7"]))
+    );
     assert!(
         ok.payload
             .get("elapsedMs")

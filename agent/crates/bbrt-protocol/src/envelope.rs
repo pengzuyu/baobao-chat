@@ -1426,6 +1426,10 @@ pub enum RuntimeToHost {
         elapsed_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_count: Option<usize>,
+        /// 有效时的模型 ID 清单（去重保序、封顶 200）——界面「测试连接并拉取模型」
+        /// 的点选候选；旧运行时不带此字段
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ProbeError>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

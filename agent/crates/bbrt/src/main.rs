@@ -1439,6 +1439,7 @@ fn probe_result_message(result: &ProbeResult) -> RuntimeToHost {
         },
         elapsed_ms: result.elapsed_ms,
         model_count: result.model_count,
+        models: result.models.clone(),
         error: result.error.as_ref().map(|e| bbrt_protocol::ProbeError {
             reason: e.reason.clone(),
             message: e.message.clone(),

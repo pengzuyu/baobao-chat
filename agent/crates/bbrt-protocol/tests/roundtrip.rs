@@ -394,6 +394,8 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             status: ProbeStatus::Ok,
             elapsed_ms: 412,
             model_count: Some(3),
+
+            models: vec!["glm-5.4".into(), "glm-4.7".into()],
             error: None,
             suggested_base_url: None,
         },
@@ -2048,17 +2050,22 @@ fn golden_model_probe_and_result() {
         status: ProbeStatus::Ok,
         elapsed_ms: 412,
         model_count: Some(3),
+
+        models: vec!["glm-5.4".into(), "glm-4.7".into()],
         error: None,
         suggested_base_url: None,
     };
     golden(
         &ok,
-        json!({"type":"model.probe.result","status":"ok","elapsedMs":412,"modelCount":3}),
+        json!({"type":"model.probe.result","status":"ok","elapsedMs":412,"modelCount":3,
+               "models":["glm-5.4","glm-4.7"]}),
     );
     let rejected = RuntimeToHost::ModelProbeResult {
         status: ProbeStatus::Rejected,
         elapsed_ms: 380,
         model_count: None,
+
+        models: vec![],
         error: Some(ProbeError {
             reason: "auth".into(),
             message: "密钥无效或无权限（HTTP 401）：无效的令牌".into(),
@@ -2074,6 +2081,8 @@ fn golden_model_probe_and_result() {
         status: ProbeStatus::BadEndpoint,
         elapsed_ms: 90,
         model_count: None,
+
+        models: vec![],
         error: Some(ProbeError {
             reason: "bad_endpoint".into(),
             message: "接口地址不对（HTTP 404）：404 page not found".into(),
@@ -2090,6 +2099,8 @@ fn golden_model_probe_and_result() {
         status: ProbeStatus::Unverifiable,
         elapsed_ms: 30_004,
         model_count: None,
+
+        models: vec![],
         error: Some(ProbeError {
             reason: "connect_failed".into(),
             message: "连不上模型服务（连接超时）".into(),

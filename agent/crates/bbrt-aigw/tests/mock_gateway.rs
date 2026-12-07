@@ -1587,6 +1587,8 @@ fn probe_ok_reports_model_count() {
     let result = client.probe(&format!("{}/v1", gw.base_url), KEY);
     assert_eq!(result.status, ProbeStatus::Ok, "{result:?}");
     assert_eq!(result.model_count, Some(3));
+    // 清单随回执带回（界面点选候选；去重保序）
+    assert_eq!(result.models, vec!["glm-5.4", "glm-4.7", "glm-4.5-air"]);
     assert!(result.error.is_none(), "{result:?}");
     assert!(result.suggested_base_url.is_none());
     assert_eq!(gw.connection_count(), 1);
