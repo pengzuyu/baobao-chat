@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +32,6 @@ import (
 	agentbackupapi "github.com/baobaochat/server/internal/agentbackup/api"
 	agentbackuprepo "github.com/baobaochat/server/internal/agentbackup/repo"
 	agentbackupservice "github.com/baobaochat/server/internal/agentbackup/service"
-	"github.com/baobaochat/server/internal/aigw"
 	"github.com/baobaochat/server/internal/auth"
 	"github.com/baobaochat/server/internal/auth/api"
 	"github.com/baobaochat/server/internal/auth/repo"
@@ -71,7 +69,6 @@ import (
 	"github.com/baobaochat/server/internal/platform/authjwt"
 	"github.com/baobaochat/server/internal/platform/config"
 	errx "github.com/baobaochat/server/internal/platform/errors"
-	"github.com/baobaochat/server/internal/platform/ids"
 	"github.com/baobaochat/server/internal/platform/eventbus"
 	"github.com/baobaochat/server/internal/platform/httpx"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
@@ -184,8 +181,9 @@ func main() {
 	}
 	agentSigner := agentjwt.NewIssuerWithKey(cfg.OIDCIssuer, agentKey)
 	agentVerifier := agentjwt.NewVerifierWithKey(cfg.OIDCIssuer, agentKey)
-	// agentKillOn 平台总闸（D9）：adminSvc 装配于后段——var 前置声明，auth/aigw
-	// 两处闭包捕获引用，adminSvc 就绪后回填即双点生效（OBO 签发 + 网关每请求）
+	// agentKillOn 平台总闸（D9）：adminSvc 装配于后段——var 前置声明，auth 闭包
+	// 捕获引用，adminSvc 就绪后回填即生效（OBO 签发处拦截；「网关每请求」那一点
+	// 随服务端 AI 网关于 2026-12-06 退役）
 	var agentKillOn func() bool
 	// oidcRevokeOnPwd 改密→OIDC 全吊销回调（D28 批3/Q3）：oidc 模块装配于后段，
 	// 与 agentKillOn 同款 var 前置+闭包回填
@@ -516,19 +514,14 @@ func main() {
 	// dl 不挂鉴权中间件——票据即凭证（120s 一次性；4014 失效/复用）
 	mux.HandleFunc("GET /api/v1/files/dl", handleFileDownload(fileSvc))
 
-	// AI 网关（docs/19 §6：OpenAI 兼容入口；独立鉴权链——JWT/OBO/开发令牌，不走 /api/v1 authed）
-	// agent 票验签（D38 批3）：aigw/corp 的 agent 票统一 ES256（aud=各自保留逻辑名）；
-	// 内部 HS256 agent 票退役——主 access（用户 WS/REST）仍走 authAPI.Verify 不变
-	aigwMod := aigw.NewModule(pgPool, func(token string) (*authjwt.Claims, error) {
-		return agentVerifier.Verify(token, agentjwt.AudAigw)
-	}, func() bool { return agentKillOn != nil && agentKillOn() })
-	mux.HandleFunc("POST /v1/chat/completions", aigwMod.Gateway.HandleChat)
-	mux.HandleFunc("POST /v1/embeddings", aigwMod.Gateway.HandleEmbeddings)
-	mux.HandleFunc("POST /v1/rerank", aigwMod.Gateway.HandleRerank) // D24：kb 检索重排档（bbc-rerank）
+	// AI 网关（docs/19 §6）已于 2026-12-06 整域退役：模型请求由客户端运行时直连用户
+	// 自配的供应商，服务端不再经手模型流量与密钥（/v1/chat/completions、/v1/embeddings、
+	// /v1/rerank 不再注册）。agent 票的 aud=bbc-aigw 常量与放行仍保留——现网旧客户端
+	// 换票时还申领它，拒签会让整批换票失败、公司 MCP 连带 401
 
 	// 知识库域（D24 两维度博客版）：公司知识库+我的笔记两维度行（grants 授权与
-	// CreateSpace 已下线）+ 摄入管线同步版（嵌入经网关 bbc-embed，AI/IM 通道）+
-	// 混合检索（向量余弦 + 关键词 ILIKE，RRF 融合，权限前置过滤）
+	// CreateSpace 已下线）+ 摄入管线同步版 + 混合检索（向量余弦 + 关键词 ILIKE，
+	// RRF 融合，权限前置过滤）。2026-12-06 模型直连后不再装配嵌入/重排（见下）
 	var kbRepo kbrepo.Repo
 	kbEnforceDims := false // 维度防护仅 pgvector 定维轨（D24 §5.3）
 	if pgPool != nil {
@@ -544,41 +537,10 @@ func main() {
 	} else {
 		kbRepo = kbrepo.NewMemory()
 	}
-	// 嵌入链路：优先 HTTP 自调本服务网关 /v1/embeddings（bbc-embed，开发令牌通道——
-	// 与真实调用方同路径：鉴权/限流/计量全过）；未配开发令牌时直调网关 Router 的
-	// mock 供应商（联调零配置兜底）。测试注入假 EmbedFn 不走网络（任务约束）
-	var kbEmbed kbservice.EmbedFn
-	var kbRerank kbservice.RerankFn // D24 N3b：仅 dev token 通道装配（直调 Router 的
-	// rerank 供应商留作装配位——表驱动配 bbc-rerank 后 dev token 链路即真实上游）
-	if devTok := os.Getenv("BBC_AIGW_DEV_TOKEN"); devTok != "" {
-		kbEmbed = kbservice.GatewayEmbedFn("http://127.0.0.1"+cfg.HTTPAddr, devTok, nil)
-		kbRerank = kbservice.GatewayRerankFn("http://127.0.0.1"+cfg.HTTPAddr, devTok, nil)
-		log.Printf("kb 嵌入链路：HTTP 网关 http://127.0.0.1%s/v1/embeddings（bbc-embed，开发令牌）；重排链路：/v1/rerank（bbc-rerank）", cfg.HTTPAddr)
-	} else if cands, ok := aigwMod.Router.Route(aigw.AliasEmbed); ok && len(cands) > 0 {
-		prov := cands[0].Provider
-		kbEmbed = func(ctx context.Context, in []string) ([][]float32, error) {
-			v, _, err := prov.Embed(ctx, cands[0].Model, in)
-			return v, err
-		}
-		if rc, ok := aigwMod.Router.Route(aigw.AliasRerank); ok && len(rc) > 0 && rc[0].Provider.Kind() != "mock" {
-			rprov := rc[0].Provider
-			kbRerank = func(ctx context.Context, q string, docs []string, topN int) ([]kbservice.RerankHit, error) {
-				hits, _, err := rprov.Rerank(ctx, rc[0].Model, q, docs, topN)
-				if err != nil {
-					return nil, err
-				}
-				out := make([]kbservice.RerankHit, 0, len(hits))
-				for _, h := range hits {
-					out = append(out, kbservice.RerankHit{Index: h.Index, Score: h.Score})
-				}
-				return out, nil
-			}
-		}
-		log.Println("kb 嵌入链路：直调网关 Router 供应商（未配 BBC_AIGW_DEV_TOKEN；表驱动路由生效后为真实上游，否则 mock 确定性向量）")
-	}
+	// 嵌入/重排链路：原经本服务 AI 网关（bbc-embed / bbc-rerank）。网关于 2026-12-06
+	// 退役后不再装配 Embedder/Reranker——摄入报「知识库嵌入未配置」，检索走关键词
+	// 一路（service 对 nil Embedder 已有降级）。测试注入假 EmbedFn 不走网络
 	kbMod := kb.NewModule(kbservice.Options{
-		Embedder:         kbEmbed,
-		Reranker:         kbRerank,
 		EnforceEmbedDims: kbEnforceDims,
 		// 作者信息批量查询（D24 榜单/概览展示名；org 域闭包——跨域不引包，
 		// 循环 GetUser：每榜 ≤10 人，量级可忽略；部门名 P1 随目录通道补）
@@ -641,7 +603,7 @@ func main() {
 	// 暴露，Runtime bbrt-mcp 连接期 initialize+tools/list 发现（mcp.corp.* 命名
 	// 空间），tools/call 携带 OBO 逐请求传播（三层身份：连接/主体/归因）；
 	// kb_query（OQ-B26 试点）+ im_send/file_upload（09 篇 §3.1 全量）；doc_read 已随 doc 域移除。
-	// 独立鉴权链（Bearer=用户 JWT/OBO，同 aigw 口径），不走 /api/v1 authed ──
+	// 独立鉴权链（Bearer=用户 JWT/OBO），不走 /api/v1 authed ──
 	mcpgwMod := mcpgw.NewModule(mcpgw.Options{
 		// agent 票验签（D38 批3）：ES256 + aud 包含 bbc-corp（保留逻辑名）
 		Verify: func(_ context.Context, token string) (*authjwt.Claims, error) {
@@ -841,32 +803,11 @@ func main() {
 	// ── 管理域（D10 阶段一务实版）──
 	// 跨域聚合闭包注入（D02 §4：admin 域不横向依赖业务包）：
 	//   org 计数/列表/状态 · hub 在线与踢线 · message 今日会话/消息 · kb 文档 · file 存储 ·
-	//   AI 用量（PG=ai_usage_hourly 聚合 / 内存=aigw Meter snapshot）· auth 吊销
+	//   auth 吊销（AI 用量聚合随服务端 AI 网关于 2026-12-06 退役——模型请求不再经服务端）
 	orgAdmin := orgMod.AdminAPI()
 	msgStats, _ := msgRepo.(messagerepo.StatsReader)    // Memory/Postgres 均实现（可选接口）
 	kbStats, _ := kbRepo.(kbrepo.DocStatsReader)        // 同上
 	fileStats, _ := fileRepo.(filerepo.FileStatsReader) // 同上
-	usageMode := "memory"
-	usageRows := func(_ context.Context, tenantID int64, days int) ([]adminapi.UsageRow, error) {
-		cutoff := time.Now().UTC().AddDate(0, 0, -(days - 1)).Truncate(24 * time.Hour)
-		rows := []adminapi.UsageRow{}
-		for dim, row := range aigwMod.Meter.Snapshot() { // 内存模式：进程内计量快照（无历史日，登记）
-			if dim.Tenant != tenantID || row.UpdatedHour.Before(cutoff) {
-				continue
-			}
-			rows = append(rows, adminapi.UsageRow{
-				Date: row.UpdatedHour.UTC().Format("2006-01-02"), Tier: dim.Tier, Scene: dim.Scene,
-				Requests: row.Requests, PromptTokens: row.Prompt,
-				CompletionTokens: row.Completion, TotalTokens: row.Prompt + row.Completion,
-			})
-		}
-		return rows, nil
-	}
-	if pgPool != nil {
-		if ur, ok := adminStore.(adminrepo.UsageReader); ok {
-			usageRows, usageMode = ur.UsageRows, "pg"
-		}
-	}
 	// 管理员白名单（BBC_ADMIN_ACCOUNTS，empno 逗号分隔）：PG 模式 scopes 不落库时的判定兜底
 	adminAccounts := []string{}
 	for _, s := range strings.Split(envOr("BBC_ADMIN_ACCOUNTS", ""), ",") {
@@ -887,8 +828,6 @@ func main() {
 		NotifyUser: func(tenantID int64, userID string, event string, payload map[string]any) {
 			hub.PushToUser(userID, gateway.NewPush(event, payload)) // perm.changed 单播（14 篇 §3.2）
 		},
-		UsageRows: usageRows,
-		UsageMode: usageMode,
 	}
 	if msgStats != nil { // 可选接口断言失败（理论不发生）时对应指标降级为 0
 		adminOpts.ConvsActiveSince = msgStats.CountActiveConvsSince
@@ -937,41 +876,8 @@ func main() {
 		}
 		return out
 	}
-	// Agent 计量聚合（PAD-14）：aigw Meter Snapshot 按（tenant,user）聚合 chat/expert 场景
-	adminOpts.AgentUsage = func(tenantID int64) []adminservice.AgentUsageRow {
-		type acc struct {
-			req, tok, last int64
-			sessions       map[string]bool
-		}
-		m := map[string]*acc{}
-		for dim, row := range aigwMod.Meter.Snapshot() {
-			if dim.Tenant != tenantID || dim.User == "" || dim.User == ids.Nil || dim.Scene == "embed" {
-				continue
-			}
-			a := m[dim.User]
-			if a == nil {
-				a = &acc{sessions: map[string]bool{}}
-				m[dim.User] = a
-			}
-			a.req += row.Requests
-			a.tok += row.Prompt + row.Completion
-			if dim.Session != "" {
-				a.sessions[dim.Session] = true
-			}
-			if h := row.UpdatedHour.UnixMilli(); h > a.last {
-				a.last = h
-			}
-		}
-		out := make([]adminservice.AgentUsageRow, 0, len(m))
-		for uid, a := range m {
-			out = append(out, adminservice.AgentUsageRow{
-				UserID: uid, Requests: a.req, Tokens: a.tok,
-				Sessions: len(a.sessions), LastHour: a.last,
-			})
-		}
-		sort.Slice(out, func(i, j int) bool { return out[i].Requests > out[j].Requests })
-		return out
-	}
+	// Agent 计量聚合（PAD-14「活跃 Agent 用户」列表）随服务端 AI 网关于 2026-12-06 退役：
+	// 数据源是网关的进程内计量快照，模型直连后恒空。
 	adminOpts.CreateUser = func(ctx context.Context, u orgapi.User) (orgapi.User, error) {
 		return orgRepo.CreateUser(ctx, u)
 	}
@@ -1027,7 +933,7 @@ func main() {
 	// 工号/邮箱预览（2026-11-26 注册表单动态展示）：预登录公开只读——姓名防抖取「将分配」
 	// 值（真实查重递增），预览不占用，注册瞬间以回执为准
 	mux.HandleFunc("GET /api/v1/auth/empno-preview", handleAuthEmpnoPreview(adminSvc.SuggestEmpno, cfg.MailDomain))
-	// D9 回填：平台总闸双点（auth OBO 签发 + aigw 每请求）
+	// D9 回填：平台总闸（auth OBO 签发处；网关每请求拦截随网关退役）
 	agentKillOn = adminSvc.AgentKillOn
 	// 管理路由守卫（RBAC 阶段二）：auth → tenant → per-route 权限点判定。
 	// 查库口径（有效权限点 = users 行内 ∪ role/user_role 聚合，03 篇 §4）——
@@ -1134,29 +1040,10 @@ func main() {
 	mux.Handle("POST /api/v1/admin/stickers/sets/{id}/items", requirePerm("admin:policy:manage")(handleStickerAddItem(stickerSvc, true)))
 	mux.Handle("PATCH /api/v1/admin/stickers/sets/{id}/status", requirePerm("admin:policy:manage")(handleStickerSetStatus(stickerSvc)))
 	mux.Handle("DELETE /api/v1/admin/stickers/sets/{id}", requirePerm("admin:policy:manage")(handleStickerRemoveSet(stickerSvc, true)))
-	// AI 供应商治理（0023 多供应商：公司级 CRUD/探活 + 默认档路由主备（2026-11-26 单档化）+ embed/rerank；19 篇 §6.5 v0.1 子集）。
-	// Registry 仅 PG 模式存在（内存模式无表驱动，路由不挂）
-	if aigwReg := aigwMod.Registry; aigwReg != nil {
-		mux.Handle("GET /api/v1/admin/ai/providers", requirePerm("admin:policy:manage")(handleAIProviderList(aigwReg, "corp")))
-		mux.Handle("POST /api/v1/admin/ai/providers", requirePerm("admin:policy:manage")(handleAIProviderCreate(aigwReg, false)))
-		mux.Handle("POST /api/v1/admin/ai/providers/probe", requirePerm("admin:policy:manage")(handleAIProviderProbeRaw()))
-		mux.Handle("PATCH /api/v1/admin/ai/providers/{id}", requirePerm("admin:policy:manage")(handleAIProviderUpdate(aigwReg, false)))
-		mux.Handle("DELETE /api/v1/admin/ai/providers/{id}", requirePerm("admin:policy:manage")(handleAIProviderDelete(aigwReg, false)))
-		mux.Handle("POST /api/v1/admin/ai/providers/{id}/probe", requirePerm("admin:policy:manage")(handleAIProviderProbeByID(aigwReg, false)))
-		mux.Handle("GET /api/v1/admin/ai/routes", requirePerm("admin:policy:manage")(handleAIRoutesGet(aigwReg)))
-		mux.Handle("PUT /api/v1/admin/ai/routes", requirePerm("admin:policy:manage")(handleAIRoutesPut(aigwReg)))
-		// 用户侧：公司级只读（模型选择器下拉）+ 个人 BYOK CRUD/探活 + 通用个人设置
-		mux.Handle("GET /api/v1/ai/providers/shared", authed(handleAIProviderList(aigwReg, "shared")))
-		mux.Handle("GET /api/v1/me/ai/providers", authed(handleAIProviderList(aigwReg, "mine")))
-		mux.Handle("POST /api/v1/me/ai/providers", authed(handleAIProviderCreate(aigwReg, true)))
-		mux.Handle("POST /api/v1/me/ai/providers/probe", authed(handleAIProviderProbeRaw()))
-		mux.Handle("PATCH /api/v1/me/ai/providers/{id}", authed(handleAIProviderUpdate(aigwReg, true)))
-		mux.Handle("DELETE /api/v1/me/ai/providers/{id}", authed(handleAIProviderDelete(aigwReg, true)))
-		mux.Handle("POST /api/v1/me/ai/providers/{id}/probe", authed(handleAIProviderProbeByID(aigwReg, true)))
-		mux.Handle("GET /api/v1/me/settings", authed(handleMeSettingsGet(pgPool)))
-		mux.Handle("PATCH /api/v1/me/settings", authed(handleMeSettingsPatch(pgPool)))
-	}
-	mux.Handle("GET /api/v1/admin/usage/summary", requirePerm("admin:usage:read")(handleAdminUsage(adminSvc)))
+	// 个人通用设置（users.settings JSONB）。2026-12-06 模型直连：AI 供应商治理与个人
+	// BYOK 的 REST 随服务端网关整域退役（/api/v1/admin/ai/*、/api/v1/me/ai/*、
+	// /api/v1/ai/providers/shared 不再注册；供应商配置只存客户端本机）
+	registerMeSettingsRoutes(mux, pgPool, authed)
 	mux.Handle("GET /api/v1/admin/audit", requirePerm("admin:audit:read")(handleAdminAudit(adminSvc)))
 	// 角色与授权（PAD-08 角色编辑器）
 	mux.Handle("GET /api/v1/admin/roles", requirePerm("admin:role:manage")(handleAdminListRoles(adminSvc)))
@@ -1174,10 +1061,10 @@ func main() {
 	// 单建用户 + 工号建议（2026-11-12 通讯录合并页：组织树上直接开人，全拼建议可改）
 	mux.Handle("POST /api/v1/admin/users", requirePerm("admin:user:manage")(handleAdminCreateUser(adminSvc)))
 	mux.Handle("GET /api/v1/admin/users/empno-suggest", requirePerm("admin:user:manage")(handleAdminSuggestEmpno(adminSvc)))
-	// Agent 治理（PAD-14）。killswitch 收紧为 platform:agent:killswitch 随平台运营
-	// 角色落地（D12 阶段二）——阶段一单租户无平台运营，暂 requireAnyAdmin，登记。
-	mux.Handle("GET /api/v1/admin/agent/users", requirePerm("admin:agent:revoke")(handleAdminAgentUsers(adminSvc)))
-	mux.Handle("POST /api/v1/admin/agent/revoke", requirePerm("admin:agent:revoke")(handleAdminAgentRevoke(adminSvc)))
+	// Agent 治理（PAD-14）：只剩平台总闸。killswitch 收紧为 platform:agent:killswitch
+	// 随平台运营角色落地（D12 阶段二）——阶段一单租户无平台运营，暂 requireAnyAdmin，登记。
+	// 「活跃 Agent 用户」列表与按人撤销通道随服务端 AI 网关于 2026-12-06 退役（数据源
+	// 是网关计量，模型直连后恒空）；要停用某人的 Agent 走用户禁用（令牌一并吊销+踢线）
 	mux.Handle("GET /api/v1/admin/agent/killswitch", requireAnyAdmin(handleAdminAgentKillswitch(adminSvc, false)))
 	mux.Handle("PUT /api/v1/admin/agent/killswitch", requireAnyAdmin(handleAdminAgentKillswitch(adminSvc, true)))
 	// 组织树（PAD-04；orgRepo 直接实现 DeptTreeReaderWriter）
@@ -3280,19 +3167,6 @@ func handleAdminDeleteWord(svc adminapi.AdminService) http.HandlerFunc {
 	}
 }
 
-// handleAdminUsage AI 用量汇总（API-ADM-21 务实版：?days=7，按日/按 tier/按 scene）
-func handleAdminUsage(svc adminapi.AdminService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		days, _ := strconv.Atoi(r.URL.Query().Get("days"))
-		resp, err := svc.UsageSummary(r.Context(), httpx.TenantID(r.Context()), days)
-		if err != nil {
-			httpx.Fail(w, r, err)
-			return
-		}
-		httpx.OK(w, r, resp)
-	}
-}
-
 // handleAdminAudit 审计时间线（API-ADM-18 务实版：?cursor&limit，id 倒序）
 func handleAdminAudit(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -3843,40 +3717,7 @@ func handleAdminSuggestEmpno(svc adminapi.AdminService) http.HandlerFunc {
 	}
 }
 
-// ── Agent 治理 REST 壳（PAD-14） ──
-
-func handleAdminAgentUsers(svc adminapi.AdminService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := svc.ListAgentUsers(r.Context(), httpx.TenantID(r.Context()))
-		if err != nil {
-			httpx.Fail(w, r, err)
-			return
-		}
-		httpx.OK(w, r, map[string]any{"items": items})
-	}
-}
-
-func handleAdminAgentRevoke(svc adminapi.AdminService) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		op, err := adminActor(r)
-		if err != nil {
-			httpx.Fail(w, r, err)
-			return
-		}
-		var req struct {
-			UserID string `json:"user_id"` // UUIDv7
-		}
-		if err := decodeJSON(r, &req); err != nil {
-			httpx.Fail(w, r, err)
-			return
-		}
-		if err := svc.RevokeAgentAccess(r.Context(), httpx.TenantID(r.Context()), op, req.UserID); err != nil {
-			httpx.Fail(w, r, err)
-			return
-		}
-		httpx.OK(w, r, nil)
-	}
-}
+// ── Agent 治理 REST 壳（PAD-14）：只剩平台总闸（用户列表与撤销通道随网关退役） ──
 
 func handleAdminAgentKillswitch(svc adminapi.AdminService, isWrite bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

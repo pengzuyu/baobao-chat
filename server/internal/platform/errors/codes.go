@@ -129,16 +129,20 @@ const (
 )
 
 // ───────────────────────── 8xxx Agent/应用（08/09/10/19 篇） ─────────────────────────
+// 2026-12-06 模型直连：服务端 AI 网关整域退役，8005（模型配额超限）与下方 8050–8055
+// （网关限流/供应商/路由/越权/模型不在清单）随之退役——码位保留不复用（旧日志与
+// 旧客户端回放里还会出现）。8011 的标识沿用：模型请求失败现在由客户端运行时在
+// 直连用户自配供应商时发出，随错误事件带结构化 detail（类别/状态码/上游原文）
 const (
-	CodeAgentSessionNotFound  Code = 8001 // Agent 会话不存在
-	CodeAgentToolUnauthorized Code = 8002 // 工具未授权
-	CodeAgentAppDelisted      Code = 8003 // 应用已下架
-	CodeAgentSignVerifyFailed Code = 8004 // 签名校验失败
-	CodeAgentModelQuota       Code = 8005 // 模型配额超限
-	CodeAgentPolicyDenied     Code = 8006 // 策略禁止该操作
-	CodeAgentContextOverflow  Code = 8010 // compaction 后仍超限
-	CodeAgentGatewayFailures  Code = 8011 // ai-gateway 连续失败
-	CodeAgentReplayCorrupted  Code = 8012 // 会话重放损坏
+	CodeAgentSessionNotFound    Code = 8001 // Agent 会话不存在
+	CodeAgentToolUnauthorized   Code = 8002 // 工具未授权
+	CodeAgentAppDelisted        Code = 8003 // 应用已下架
+	CodeAgentSignVerifyFailed   Code = 8004 // 签名校验失败
+	CodeAgentPolicyDenied       Code = 8006 // 策略禁止该操作
+	CodeAgentContextOverflow    Code = 8010 // compaction 后仍超限
+	CodeAgentGatewayFailures    Code = 8011 // 模型请求失败（标识沿用网关时代取值）
+	CodeAgentReplayCorrupted    Code = 8012 // 会话重放损坏
+	CodeAgentModelNotConfigured Code = 8013 // 未配置模型供应商或模型引用失效
 
 	CodeSandboxDenied        Code = 8020 // 沙箱拒绝
 	CodeSandboxCmdBlocked    Code = 8021 // 危险命令拦截
@@ -158,13 +162,7 @@ const (
 	CodeEcoToolConflict    Code = 8044 // 工具注册表冲突/超限
 	CodeEcoDownloadBad     Code = 8045 // 包下载校验失败
 	CodeEcoOfflineRevoked  Code = 8046 // 离线撤销状态过期
-
-	CodeAIGWRatelimited       Code = 8050 // AI 网关限流
-	CodeAIGWProviderDown      Code = 8051 // 供应商不可用（含熔断中）
-	CodeAIGWRouteNotDefined   Code = 8052 // 路由档位未配置
-	CodeAIGWProviderNotFound  Code = 8053 // 引用的供应商不存在或已停用（p: 引用解析失败）
-	CodeAIGWProviderForbidden Code = 8054 // 越权引用（非公司级且非本人供应商）
-	CodeAIGWModelNotAllowed   Code = 8055 // 模型不在该供应商清单内
+	// 8050–8055 AI 网关码位已退役（见上），保留不复用
 )
 
 // ───────────────────────── 9xxx 通用/邮件（12/22 篇） ─────────────────────────

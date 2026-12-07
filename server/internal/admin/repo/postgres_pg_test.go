@@ -6,7 +6,7 @@
 //	      go test -tags pg ./internal/admin/repo/ -run TestPGAdmin -v
 //
 // 覆盖：迁移 0010 admin_audit_action 落库/分页、敏感词 CRUD（0006 表 + UK 冲突 +
-// 热更源缓存失效）、UsageRows 聚合（ai_usage_hourly）。未设置 BBC_PG_TEST_DSN 即 skip。
+// 热更源缓存失效）。未设置 BBC_PG_TEST_DSN 即 skip。
 package adminrepo
 
 import (
@@ -34,7 +34,6 @@ func TestPGAdminSmoke(t *testing.T) {
 		t.Fatalf("迁移（应含 0010 admin_audit_action）: %v", err)
 	}
 	r := NewPostgres(pool)
-	ur := r.(UsageReader) // PG 实现附带 ai_usage_hourly 聚合（UsageReader 可选接口）
 
 	// 数据隔离：每轮专用的 operator/词，结束清理（词 UK 带纳秒后缀防历史行干扰；
 	// operator_id 0008 已切 uuid → 每轮新 uuid 天然隔离）
@@ -117,14 +116,7 @@ func TestPGAdminSmoke(t *testing.T) {
 		}
 	}
 
-	// ── ③ 用量聚合（ai_usage_hourly；行不存在也应空结果而非报错）──
-	rows, err := ur.UsageRows(ctx, 1, 7)
-	if err != nil {
-		t.Fatalf("UsageRows: %v", err)
-	}
-	t.Logf("ai_usage_hourly 近 7 日聚合行数=%d", len(rows))
-
-	// ── ④ RLS：app.tenant 会话变量兜底下（bbcpg.AfterConnect SET app.tenant=1）
+	// ── ③ RLS：app.tenant 会话变量兜底下（bbcpg.AfterConnect SET app.tenant=1）
 	// 跨租户行（tenant=2 手工插入）不可见 ──
 	_, _ = pool.Exec(ctx, `INSERT INTO admin_audit_action (id, tenant_id, operator_id, action)
 		VALUES ($1, 2, $2, 'cross.tenant.probe')`, time.Now().UnixNano(), op)

@@ -738,3 +738,22 @@ func TestEpochRebuild(t *testing.T) {
 		t.Fatalf("chunk 应在 epoch2: %v %+v", rerr, rawChunks)
 	}
 }
+
+// TestNoEmbedderIngestReportsNotConfigured 2026-12-06 模型直连：服务端 AI 网关退役后
+// 生产不再装配 Embedder——摄入须明确报「知识库嵌入未配置」（不是静默成功，也不是
+// 含糊的内部错），重建向量的入口同样明确拒绝
+func TestNoEmbedderIngestReportsNotConfigured(t *testing.T) {
+	svc := newTestService(t, Options{})
+	ctx := context.Background()
+	doc, err := svc.IngestDoc(ctx, tenantID, alice, mustInt(t, personalOf(t, svc, alice)), 0, "", "text",
+		"红烧肉的传统做法与火候掌握", 0)
+	if err != nil {
+		t.Fatalf("同步版失败应返回文档而非请求错误: %v", err)
+	}
+	if doc.Status != kbrepo.DocFailed || !strings.Contains(doc.ErrorMsg, "知识库嵌入未配置") {
+		t.Fatalf("应 failed 且 error_msg 写明嵌入未配置: %+v", doc)
+	}
+	if _, err := svc.RebuildEmbeddings(ctx, tenantID, "some-model", 1024, false); err == nil || !strings.Contains(err.Error(), "知识库嵌入未配置") {
+		t.Fatalf("重建向量应报嵌入未配置: %v", err)
+	}
+}

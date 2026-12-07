@@ -13,30 +13,17 @@ import (
 
 // ── 仪表盘（API-ADM-01 务实版）──
 
-// AITodayStat 今日 AI 调用（requests/tokens）
-type AITodayStat struct {
-	Requests    int64 `json:"requests"`
-	TotalTokens int64 `json:"total_tokens"`
-}
-
-// TrendPoint 按日趋势点（今日 AI tokens 简表）
-type TrendPoint struct {
-	Date        string `json:"date"`
-	TotalTokens int64  `json:"total_tokens"`
-}
-
-// Dashboard 六指标聚合 + AI tokens 趋势
-// （在线数=hub 连接数（含一人多端），登记；存储量=file 未软删行 size 求和）
+// Dashboard 六指标聚合（在线数=hub 连接数（含一人多端），登记；存储量=file 未软删行
+// size 求和）。今日 AI 调用与 tokens 趋势随服务端 AI 网关于 2026-12-06 退役——模型
+// 请求由客户端直连用户自配的供应商，不再经服务端，没有计量数据
 type Dashboard struct {
-	AsOf             string       `json:"as_of"`
-	UsersTotal       int64        `json:"users_total"`
-	OnlineNow        int64        `json:"online_now"`
-	SessionsToday    int64        `json:"sessions_today"`
-	MsgsToday        int64        `json:"msgs_today"`
-	AIToday          AITodayStat  `json:"ai_today"`
-	KBDocs           int64        `json:"kb_docs"`
-	FileStorageBytes int64        `json:"file_storage_bytes"`
-	AITokensTrend    []TrendPoint `json:"ai_tokens_trend"`
+	AsOf             string `json:"as_of"`
+	UsersTotal       int64  `json:"users_total"`
+	OnlineNow        int64  `json:"online_now"`
+	SessionsToday    int64  `json:"sessions_today"`
+	MsgsToday        int64  `json:"msgs_today"`
+	KBDocs           int64  `json:"kb_docs"`
+	FileStorageBytes int64  `json:"file_storage_bytes"`
 }
 
 // ── 用户管理（API-ADM-06/08 务实版）──
@@ -113,46 +100,6 @@ type WordPage struct {
 	Total      int64           `json:"total"`
 	HasMore    bool            `json:"has_more"`
 	NextCursor string          `json:"next_cursor"`
-}
-
-// ── AI 用量（API-ADM-21 务实版）──
-
-// UsageRow 用量原始行（repo/适配器产出：date 维已按日截断）
-type UsageRow struct {
-	Date             string
-	Tier             string
-	Scene            string
-	Requests         int64
-	PromptTokens     int64
-	CompletionTokens int64
-	TotalTokens      int64
-}
-
-// UsageDaily 按日聚合
-type UsageDaily struct {
-	Date             string `json:"date"`
-	Requests         int64  `json:"requests"`
-	PromptTokens     int64  `json:"prompt_tokens"`
-	CompletionTokens int64  `json:"completion_tokens"`
-	TotalTokens      int64  `json:"total_tokens"`
-}
-
-// UsageByDim 按 tier/scene 维度汇总
-type UsageByDim struct {
-	Key         string `json:"key"`
-	Requests    int64  `json:"requests"`
-	TotalTokens int64  `json:"total_tokens"`
-}
-
-// UsageSummary 用量汇总（近 N 日；日粒度表 + tier/scene 两维汇总）
-type UsageSummary struct {
-	AsOf    string       `json:"as_of"`
-	Days    int          `json:"days"`
-	Mode    string       `json:"mode"` // "pg"（ai_usage_hourly）| "memory"（Meter snapshot）
-	Daily   []UsageDaily `json:"daily"`
-	ByTier  []UsageByDim `json:"by_tier"`
-	ByScene []UsageByDim `json:"by_scene"`
-	Total   UsageDaily   `json:"total"`
 }
 
 // ── 审计日志（API-ADM-18 务实版：v0.1 落 admin_audit_action 窄表）──
@@ -240,16 +187,6 @@ type ImportResult struct {
 	Rows    []ImportRow `json:"rows"`
 }
 
-// AgentUserRow Agent 活跃用户行（PAD-14；aigw 计量按用户聚合；user_id 已切 uuid）
-type AgentUserRow struct {
-	UserID   string `json:"user_id"`
-	Name     string `json:"name"`
-	Requests int64  `json:"requests"`  // 计量窗内请求数
-	Tokens   int64  `json:"tokens"`    // prompt+completion
-	Sessions int    `json:"sessions"`  // 活跃会话数（X-BBC-Agent-Session 去重）
-	LastHour int64  `json:"last_hour"` // 最近开票小时（ms）
-}
-
 // KBSpaceRow KB 治理总览行（PAD-10；全量空间视角——绕过用户可见性；owner_id 已切 uuid）
 type KBSpaceRow struct {
 	ID         int64  `json:"id,string"`
@@ -270,15 +207,13 @@ type AdminService interface {
 	SetKBSpaceStatus(ctx context.Context, tenantID, spaceID int64, archived bool) error
 	// DeleteKBSpace KB 空间删除（级联；personal 7010）
 	DeleteKBSpace(ctx context.Context, tenantID, spaceID int64) error
-	// ── Agent 治理（PAD-14；admin:agent:revoke / platform:agent:killswitch）──
-	// 用户 id 口径（2026-11-30）：operatorID/userID 均为 uuid 字符串直通；
+	// ── Agent 治理（PAD-14）：只剩平台总闸。「活跃 Agent 用户」列表与按人撤销通道
+	// 随服务端 AI 网关于 2026-12-06 退役（数据源是网关计量，模型直连后恒空）──
+	// 用户 id 口径（2026-11-30）：operatorID 为 uuid 字符串直通；
 	// killswitch 查询态传空串 operatorID（旧 int64 0 同语义）
-	ListAgentUsers(ctx context.Context, tenantID int64) ([]AgentUserRow, error)
-	// RevokeAgentAccess 吊销该用户 Agent 通道（OBO/refresh 全失效+踢线）
-	RevokeAgentAccess(ctx context.Context, tenantID int64, operatorID, userID string) error
-	// AgentKillswitch 平台总闸（true=紧急停止；生效路径阶段二接 OBO 签发闸门，登记）
+	// AgentKillswitch 平台总闸（true=紧急停止；生效路径=OBO 签发闸门）
 	AgentKillswitch(ctx context.Context, tenantID int64, operatorID string, on bool) (bool, error)
-	// AgentKillOn 总闸状态读（main 装配消费：auth OBO 签发 + aigw 每请求双点）
+	// AgentKillOn 总闸状态读（main 装配消费：auth OBO 签发处）
 	AgentKillOn() bool
 	// ── 批量导入（PAD-06；2026-11-18 收编组织用户页：仅姓名列，工号/邮箱服务端
 	// 按规范生成（SuggestEmpno/工号@邮件域）；deptID>0 建成即挂该组织标主部门；
@@ -329,8 +264,6 @@ type AdminService interface {
 	AddSensitiveWord(ctx context.Context, tenantID int64, operatorID string, word, category string) (*SensitiveWord, error)
 	// DeleteSensitiveWord 删除敏感词 + 审计
 	DeleteSensitiveWord(ctx context.Context, tenantID int64, operatorID string, id int64) error
-	// UsageSummary 用量汇总（days 缺省 7，上限 30）
-	UsageSummary(ctx context.Context, tenantID int64, days int) (*UsageSummary, error)
 	// ListAudit 审计时间线
 	ListAudit(ctx context.Context, tenantID int64, cursor, limit int64) (*AuditPage, error)
 	// RecordAudit 通用审计落库（跨域管理写操作复用；D35 工作日日历）
