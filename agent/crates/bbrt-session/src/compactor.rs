@@ -44,7 +44,9 @@ impl FastCompactor {
                 },
             ],
             tools: vec![],
-            thinking: None,
+            // 辅助调用一律关思考（2026-12-07 供应商适配层；此前 None=厂商默认，
+            // 默认开思考的模型上每条记忆的提炼都要先等整段推理）
+            thinking: bbrt_aigw::ThinkingIntent::Off,
         };
         let mut out = String::new();
         let iter = self.client.chat(&req).map_err(|e| e.to_string())?;

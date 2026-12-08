@@ -2710,11 +2710,9 @@ fn vision_analyze_转述回流_请求带图与会话模型跟随_region字节同
     assert_eq!(req.messages.len(), 1);
     assert_eq!(req.messages[0].role, "user");
     assert!(req.tools.is_empty());
-    // 此前 None=字段不上 wire=上游默认开思考（同 12-02 压缩摘要的坑）
-    assert_eq!(
-        req.thinking,
-        Some(serde_json::json!({ "type": "disabled" }))
-    );
+    // 此前 None=字段不上 wire=上游默认开思考（同 12-02 压缩摘要的坑）；意图是
+    // Off，翻成哪家的参数由 bbrt-aigw 的画像负责
+    assert_eq!(req.thinking, bbrt_aigw::ThinkingIntent::Off);
     let bbrt_aigw::MessageContent::Parts(parts) = &req.messages[0].content else {
         panic!("应为 Parts: {:?}", req.messages[0].content);
     };

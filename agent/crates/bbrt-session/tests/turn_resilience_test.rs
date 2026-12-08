@@ -629,6 +629,7 @@ fn unconfigured_turn_is_8013_then_resumes_after_provider_added() {
                 base_url,
                 api_key: "test-key-abcdef123456".into(),
                 models: vec![],
+                profile: String::new(),
             }],
             default_model: Some("p:a1:test-model".into()),
         },
@@ -662,6 +663,7 @@ fn registry_with(id: &str, model: &str) -> ModelRegistry {
             base_url: "http://127.0.0.1:9/v1".into(),
             api_key: String::new(),
             models: vec![],
+            profile: String::new(),
         }],
         default_model: Some(format!("p:{id}:{model}")),
     }
@@ -879,6 +881,7 @@ fn detail_locates_provider_model_and_host() {
                 base_url: "https://open.bigmodel.cn/api/paas/v4/secret-path".into(),
                 api_key: "sk-secret-key-1234567890".into(),
                 models: vec![],
+                profile: String::new(),
             }],
             default_model: Some("p:a1:glm-5.4".into()),
         },

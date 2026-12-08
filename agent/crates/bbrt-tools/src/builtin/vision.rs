@@ -192,8 +192,8 @@ fn vision_request(model: &str, prompt: &str, data_url: String) -> ChatRequest {
         // 显式关思考（2026-12-04）：此前 None=字段不上 wire=上游默认，本地默认模型
         // 默认开思考——与 12-02 压缩摘要踩过的同一个坑（见 loop_runner::chat_text），
         // 一次看图要先等整段推理。转录/问答用不上推理。不认识 thinking 字段的上游
-        // 回 400 时由客户端的请求体自适应去掉该字段重发（按供应商+模型记住）
-        thinking: Some(json!({ "type": "disabled" })),
+        // 回 400 时由客户端的请求体自适应去掉该字段重发（按供应商+地址+模型记住）
+        thinking: bbrt_aigw::ThinkingIntent::Off,
     }
 }
 
@@ -312,7 +312,7 @@ mod tests {
         );
         assert_eq!(req.model, "p:9:glm-4.5v");
         assert!(req.tools.is_empty());
-        assert_eq!(req.thinking, Some(json!({ "type": "disabled" })));
+        assert_eq!(req.thinking, bbrt_aigw::ThinkingIntent::Off);
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.messages[0].role, "user");
         assert!(req.messages[0].tool_calls.is_empty());

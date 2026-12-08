@@ -307,9 +307,10 @@ pub(crate) fn chat_text(
         tools: vec![],
         // 显式关思考（2026-12-02）：此前 None=上游默认，GLM 系默认开思考。
         // 300 字要点摘要用不上推理，而真机 WAL 实测压缩一次 12~84s，直接体现为
-        // 「工具执行完后很久才到下一步」——先把这个最可能的耗时项去掉。与主循环
-        // Low 档同一写法；上游不认该字段时客户端会自动去掉重发
-        thinking: Some(serde_json::json!({ "type": "disabled" })),
+        // 「工具执行完后很久才到下一步」——先把这个最可能的耗时项去掉。辅助调用
+        // 一律 Off；翻成哪家的参数由 bbrt-aigw 的供应商画像负责（关不掉思考的
+        // 模型自动落到最低强度）
+        thinking: bbrt_aigw::ThinkingIntent::Off,
     };
     let iter = open_stream_with_retry(client, &req, None, &aux_retry_policy())
         .map_err(|e| e.to_string())?;
@@ -718,9 +719,20 @@ fn is_write_tool(tool: &str) -> bool {
     matches!(tool, "write_file" | "edit_file" | "run_command")
 }
 
+/// 思考档位 → 意图（主循环、子 agent、专家同一口径；厂商参数形态由 bbrt-aigw
+/// 的画像翻译）
+pub(crate) fn thinking_intent(level: bbrt_protocol::ThinkingLevel) -> bbrt_aigw::ThinkingIntent {
+    use bbrt_aigw::ThinkingIntent as Intent;
+    match level {
+        bbrt_protocol::ThinkingLevel::Low => Intent::Low,
+        bbrt_protocol::ThinkingLevel::Medium => Intent::Medium,
+        bbrt_protocol::ThinkingLevel::High => Intent::High,
+    }
+}
+
 /// 保证 tool_call 槽位存在（不足则以空槽补齐；流收集与 merge_stream_events
 /// 落历史路径共用的槽位语义之本地实现——aigw 侧同名函数是私有）
-fn ensure_tc_slot(slots: &mut Vec<ToolCallMsg>, index: usize) {
+pub(crate) fn ensure_tc_slot(slots: &mut Vec<ToolCallMsg>, index: usize) {
     while slots.len() <= index {
         slots.push(ToolCallMsg {
             id: String::new(),
@@ -1274,21 +1286,13 @@ impl SessionRunner {
                 model: model_name,
                 messages,
                 tools: tools_for_req,
-                // 思考强度三档（2026-11-11 zcode 同款，轮级生效）：low=disabled /
-                // medium=enabled / high=enabled+大预算；缺省=medium
-                thinking: Some(
-                    match thinking.unwrap_or(bbrt_protocol::ThinkingLevel::Medium) {
-                        bbrt_protocol::ThinkingLevel::Low => {
-                            serde_json::json!({ "type": "disabled" })
-                        }
-                        bbrt_protocol::ThinkingLevel::Medium => {
-                            serde_json::json!({ "type": "enabled" })
-                        }
-                        bbrt_protocol::ThinkingLevel::High => {
-                            serde_json::json!({ "type": "enabled", "budget_tokens": 16384 })
-                        }
-                    },
-                ),
+                // 思考强度三档（2026-11-11 zcode 同款，轮级生效），缺省=中。会话层
+                // 只说意图：翻成哪家的参数（智谱 thinking.type、通义 enable_thinking、
+                // Kimi reasoning_effort…）由 bbrt-aigw 的供应商画像负责——此前这里
+                // 写死智谱形态，且「高」档带的 budget_tokens 不是任何一家的字段
+                thinking: thinking
+                    .map(thinking_intent)
+                    .unwrap_or(bbrt_aigw::ThinkingIntent::Medium),
             };
 
             // ③ 请求 + 流式消费（delta 即时外发）。
@@ -2499,6 +2503,10 @@ impl SessionRunner {
                 hub: self.bg_hub.clone(),
                 unattended: self.unattended,
                 interrupt: Some(self.interrupted.as_ref()),
+                thinking: self
+                    .last_thinking
+                    .map(thinking_intent)
+                    .unwrap_or(bbrt_aigw::ThinkingIntent::Medium),
             },
         );
         // 派发期间状态=subagent_fanout：无论何种收口，回模型前迁回 running

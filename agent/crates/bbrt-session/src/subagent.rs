@@ -128,6 +128,9 @@ pub struct ProbeCtx {
     pub hub: Option<Arc<BgHub>>,
     /// D35 定时任务：无人值守（工具面剔除 ask_user）
     pub unattended: bool,
+    /// 思考档位：跟随主会话当前档位（2026-12-07 供应商适配层；此前是「厂商
+    /// 默认」，主会话选「低」时子任务照样思考）
+    pub thinking: bbrt_aigw::ThinkingIntent,
 }
 
 /// 与主 to_chat_messages 同构的 system 组装（[技能]/[项目]/[记忆] 三段；
@@ -292,7 +295,8 @@ pub fn run_probe(
             model: ctx.model_name.clone(),
             messages: messages_with(&system_full, &history, &spec.task),
             tools: tools.clone(),
-            thinking: None,
+            // 跟随主会话当前档位（2026-12-07 供应商适配层；此前 None=厂商默认）
+            thinking: ctx.thinking,
         };
         // 带取消旗 + 内部重试（2026-12-06 模型直连）：子任务是长跑，用主循环同款
         // 预算（60s/5 次）；等首字期间点停止也能断开
@@ -522,6 +526,7 @@ pub fn fanout_probes(
             model_name: env.model_name.clone(),
             hub: env.hub.clone(),
             unattended: env.unattended,
+            thinking: env.thinking,
         };
         let tx = tx.clone();
         let sink = Arc::clone(&sink);
@@ -624,6 +629,8 @@ pub struct FanoutEnv<'a> {
     pub hub: Option<Arc<crate::bg_hub::BgHub>>,
     /// D35 定时任务：无人值守（子 agent 工具面剔除 ask_user）
     pub unattended: bool,
+    /// 主会话当前思考档位（子任务跟随）
+    pub thinking: bbrt_aigw::ThinkingIntent,
 }
 
 /// join 收口：协议事件 + WAL + 摘要文本（主上下文回填用）
@@ -761,7 +768,7 @@ pub(crate) fn drain(
     failure: &mut Option<bbrt_aigw::AigwError>,
 ) -> (String, Vec<ToolCallMsg>, FinishReason) {
     let mut text = String::new();
-    let mut calls = vec![];
+    let mut slots: Vec<ToolCallMsg> = vec![];
     let mut finish = FinishReason::Stop;
     for ev in stream {
         if let Some(c) = cancel.as_mut() {
@@ -781,15 +788,20 @@ pub(crate) fn drain(
             Ok(StreamEvent::ReasoningDelta { text: t }) => thinking.push_str(&t),
             // 流内心跳：无内容
             Ok(StreamEvent::KeepAlive) => {}
-            Ok(StreamEvent::ToolCallBegin { id, name, .. }) => calls.push(ToolCallMsg {
-                id,
-                name,
-                arguments: String::new(),
-            }),
+            // 槽位收集（2026-12-07 与主循环同款）：Begin / Delta 都按序号落槽。
+            // 此前是「Begin 按到达顺序 push + Delta 按序号取」——不同调用的 Begin
+            // 不按序号先后到达时（流解析器对「工具名晚到」的调用会推迟 Begin）
+            // 参数写错条目
+            Ok(StreamEvent::ToolCallBegin { index, id, name }) => {
+                crate::loop_runner::ensure_tc_slot(&mut slots, index);
+                // 只补 id 与工具名：参数片段先于 Begin 到达时槽里已经有东西，留着
+                let slot = &mut slots[index];
+                slot.id = id;
+                slot.name = name;
+            }
             Ok(StreamEvent::ToolCallDelta { index, args_delta }) => {
-                if let Some(tc) = calls.get_mut(index) {
-                    tc.arguments.push_str(&args_delta);
-                }
+                crate::loop_runner::ensure_tc_slot(&mut slots, index);
+                slots[index].arguments.push_str(&args_delta);
             }
             Ok(StreamEvent::Done { finish: f, .. }) => finish = f,
             // 流中途出错（断流/流中错误帧/本地取消）：把原因带出去——此前静默
@@ -800,6 +812,11 @@ pub(crate) fn drain(
             }
         }
     }
+    // 三项全空的纯占位槽丢弃（提前收口时解析器可能没补发 Begin）
+    let calls: Vec<ToolCallMsg> = slots
+        .into_iter()
+        .filter(|tc| !tc.id.is_empty() || !tc.name.is_empty() || !tc.arguments.is_empty())
+        .collect();
     (text, calls, finish)
 }
 
@@ -982,5 +999,65 @@ mod tests {
         );
         assert!(text.is_empty() && calls.is_empty());
         setter.join().unwrap();
+    }
+
+    /// 槽位按序号：第二个调用的 Begin 先到、第一个调用的参数片段先于它的 Begin
+    /// 到达——参数不写错条目、不丢
+    #[test]
+    fn drain_slots_by_index() {
+        let events = vec![
+            Ok(StreamEvent::ToolCallBegin {
+                index: 1,
+                id: "c2".into(),
+                name: "grep".into(),
+            }),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                args_delta: "{\"q\"".into(),
+            }),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 1,
+                args_delta: "{}".into(),
+            }),
+            Ok(StreamEvent::ToolCallBegin {
+                index: 0,
+                id: "c1".into(),
+                name: "read".into(),
+            }),
+            Ok(StreamEvent::ToolCallDelta {
+                index: 0,
+                args_delta: ":1}".into(),
+            }),
+            Ok(StreamEvent::Done {
+                finish: FinishReason::ToolCalls,
+                usage: Default::default(),
+                model: None,
+            }),
+        ];
+        let mut failure = None;
+        let (text, calls, finish) = drain(
+            Box::new(events.into_iter()),
+            None,
+            &mut String::new(),
+            &mut failure,
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(text.is_empty());
+        assert_eq!(finish, FinishReason::ToolCalls);
+        assert_eq!(
+            calls,
+            vec![
+                ToolCallMsg {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: "{\"q\":1}".into(),
+                },
+                ToolCallMsg {
+                    id: "c2".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                },
+            ]
+        );
     }
 }

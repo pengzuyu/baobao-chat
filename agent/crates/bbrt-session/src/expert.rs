@@ -508,6 +508,8 @@ pub struct ExpertCtx {
     pub hub: Option<Arc<crate::bg_hub::BgHub>>,
     /// D35 定时任务：无人值守（专家工具白名单再剔除 ask_user）
     pub unattended: bool,
+    /// 思考档位：跟随主会话当前档位（2026-12-07 供应商适配层）
+    pub thinking: bbrt_aigw::ThinkingIntent,
 }
 
 /// 单次 Activation 产物（摘要回填主上下文/审计用）
@@ -664,7 +666,8 @@ pub fn run_expert(
             model: assembled.model.clone(),
             messages: msgs,
             tools: expert_specs(ctx.tools.as_ref(), &assembled.tool_names, ctx.unattended),
-            thinking: None,
+            // 跟随主会话当前档位（2026-12-07 供应商适配层；此前 None=厂商默认）
+            thinking: ctx.thinking,
         };
         // 失败原因如实带回（类别短语 + 上游原文，密钥已掩码）
         let stream = match ctx.model.chat(&req) {
