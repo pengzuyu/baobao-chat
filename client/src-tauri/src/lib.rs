@@ -21,12 +21,14 @@ pub mod plugin_commands;
 pub mod plugin_http;
 pub mod plugin_ui;
 pub mod schedule;
+pub mod screenshot;
 pub mod workspace_root;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{Emitter, Manager};
+use tauri_plugin_global_shortcut::ShortcutState;
 
 use agent_bridge::AgentHost;
 
@@ -167,7 +169,24 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         // WS 传输（0.1.4）：macOS WKWebView 拒 tauri:// 页面的 ws:// 出站，IM 实时
         // 链改经 Rust 侧连接——前端 ws.ts 按 Tauri 宿主判定走插件
-        .plugin(tauri_plugin_websocket::init());
+        .plugin(tauri_plugin_websocket::init())
+        // 全局快捷键（2026-12-09 截图）：应用在后台也能唤醒截图；handler 只转发到
+        // 壳内 shot_start（抓屏+开覆盖窗），失败经 shot://error 事件让主窗提示
+        // （如 macOS 未授权屏幕录制 / 组合键被其它应用占用）
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _sc, event| {
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    // 只广播不在主线程抓屏：抓屏 50-200ms 会卡 UI；主窗前端收到后经
+                    // invoke('shot_start')（async 命令，工作线程）发起，并顺带能收起弹层
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.emit("shot://hotkey", ());
+                    }
+                })
+                .build(),
+        );
     if updater_pubkey.is_empty() {
         crate::hlog!(
             "[bbc] updater 未配置签名公钥（tauri.conf.json plugins.updater.pubkey），自动更新禁用；\
@@ -194,6 +213,9 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 fit_window_to_monitor(&main_win);
             }
+            // 截图全局快捷键（2026-12-09）：键位从 {appData}/shortcut.json 读，注册
+            // 失败（组合被其它应用占用）只告警不阻断——设置页可改键
+            screenshot::register_hotkey(app.handle());
             // 深链路由（D28 批2/Q2b）：bbc://auth?req={id} → WebView 事件
             // oidc://confirm-req（确认卡组件监听）。冷启动（链接拉起 App）经
             // get_current 补投（⚠该 emit 早于 WebView 加载完成会被前端丢，落
@@ -397,8 +419,27 @@ pub fn run() {
             schedule::schedule_run_now,
             schedule::schedule_cancel_run,
             schedule::schedule_sync_calendar,
-            schedule::schedule_calendar_status
+            schedule::schedule_calendar_status,
+            // 截图（2026-12-09）：start 供主窗按钮/菜单手动唤起；finish/cancel 由覆盖窗调
+            screenshot::shot_start,
+            screenshot::shot_info,
+            screenshot::shot_finish,
+            screenshot::shot_cancel,
+            screenshot::shot_get_hotkey,
+            screenshot::shot_set_hotkey
         ])
+        .on_window_event(|window, event| {
+            // 截图覆盖窗被系统/快捷键直接关掉（Alt+F4、⌘Q 之外的窗口关闭路径）时主窗
+            // 得回来——shot_finish/shot_cancel 正常路径已各自恢复，这里兜底
+            if window.label() != "screenshot" {
+                return;
+            }
+            if let tauri::WindowEvent::Destroyed = event {
+                if let Some(main) = window.app_handle().get_webview_window("main") {
+                    let _ = main.show();
+                }
+            }
+        })
         .run(context)
         .expect("Tauri 应用启动失败");
 }

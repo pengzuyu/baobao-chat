@@ -14,5 +14,11 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<!--
+		屏幕录制（2026-12-09 截图）：macOS 10.15+ 抓屏须经 TCC 授权，缺 usage string
+		进程会被系统直接终止（不是拒绝而是崩溃）。
+	-->
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>BaobaoChat 使用屏幕录制权限来截取屏幕内容，用于聊天中发送截图。</string>
 </dict>
 </plist>

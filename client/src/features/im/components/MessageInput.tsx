@@ -37,6 +37,7 @@ import { downloadUrl, getDownloadTicket } from '../api/files';
 import { MAX_SEND_FILE_BYTES } from '../utils/sendAttachment';
 import { parseRichPasteHtml } from '../utils/richClipboard';
 import { isTauriHost } from '../utils/fileDownload';
+import { SHOT_IMAGE_EVENT, shotImageName, type ShotImagePayload } from '../utils/screenshot';
 import type { ContentSeg, Message, RichSendPlan } from '../model/types';
 import { useRichEditor } from './useRichEditor';
 import { EmojiPicker } from './EmojiPicker';
@@ -246,6 +247,29 @@ export function MessageInput({
     if (focusSignal) focusTa();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSignal]);
+
+  // 截图成品（2026-12-09）：覆盖窗双击完成 → 壳 shot://done → utils/screenshot 广播本事件。
+  // 当前挂载的输入框（即当前会话）直接插卡并 preventDefault 标记已消费；机器人模式与
+  // 粘贴同口径——字节落盘转路径引用（零痕迹）；禁用态（只读/多选）不消费，留在剪贴板
+  useEffect(() => {
+    const onShot = (e: Event) => {
+      if (disabled) return;
+      const p = (e as CustomEvent<ShotImagePayload>).detail;
+      e.preventDefault();
+      const file = new File([p.bytes.buffer as ArrayBuffer], shotImageName(), { type: 'image/png' });
+      if (agentMode) {
+        void savePastedFile(file, MAX_FILE_MB * 1024 * 1024)
+          .then((path) => addAgentPaths([path]))
+          .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
+      } else {
+        insertRichFiles([file]);
+      }
+      focusTa();
+    };
+    window.addEventListener(SHOT_IMAGE_EVENT, onShot);
+    return () => window.removeEventListener(SHOT_IMAGE_EVENT, onShot);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agentMode, disabled]);
 
   /** 聚焦混排编辑器（光标落投影末尾）；preventScroll 防自动聚焦把消息列表拽到底 */
   const focusTa = () => {

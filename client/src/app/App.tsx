@@ -26,6 +26,7 @@ import { SpaceBrowsePage } from '../features/kb/pages/SpaceBrowsePage';
 import { MailPage } from '../features/mail/pages/MailPage';
 import { ExpertLibraryPage } from '../features/expert/pages/ExpertLibraryPage';
 import { useImStore } from '../features/im/store/im';
+import { bindScreenshotEvents } from '../features/im/utils/screenshot';
 import { AgentWorkbenchPage } from '../features/agent/pages/AgentWorkbenchPage';
 import { SchedulesPage } from '../features/agent/pages/SchedulesPage';
 import { AgentSettingsPage } from '../features/agent/pages/AgentSettingsPage';
@@ -223,6 +224,14 @@ function useWsLifecycle(): void {
       offPermChanged();
     };
   }, [logout, queryClient, refreshPerms]);
+
+  // 截图（2026-12-09）：全局快捷键 shot://hotkey → 抓屏开覆盖窗；覆盖窗完成 shot://done
+  // → 广播给当前会话输入框插卡（无人消费=只在剪贴板，toast 提示）。绑定在壳层：
+  // 任意路由都能被快捷键唤醒
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    return bindScreenshotEvents();
+  }, []);
 
   // D35 定时任务（纯本地）：壳事件 → 本地系统通知（完成/等待审批）
   useEffect(() => {

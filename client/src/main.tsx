@@ -8,6 +8,7 @@ import { message } from 'antd';
 import { AppProviders } from './app/providers';
 import { App } from './app/App';
 import { ErrorBoundary } from './shared/ui/ErrorBoundary';
+import { ScreenshotOverlay } from './features/im/components/ScreenshotOverlay';
 import { installHttpAuthBridge, restoreLogin } from './features/auth/store/auth';
 import { ApiError, getErrorText, setApiErrorNotifier } from './shared/api/http';
 import { pushLog } from './shared/log/devlog';
@@ -57,12 +58,22 @@ window.addEventListener('unhandledrejection', (e) => {
 const rootEl = document.getElementById('root');
 if (!rootEl) throw new Error('缺少 #root 挂载点');
 
-createRoot(rootEl).render(
-  <StrictMode>
-    <ErrorBoundary variant="page">
-      <AppProviders>
-        <App />
-      </AppProviders>
-    </ErrorBoundary>
-  </StrictMode>,
-);
+// 截图覆盖窗（2026-12-09）：壳侧 WebviewUrl 带 hash `#/__shot`，与主窗同一 bundle 但
+// 不走 App 路由/认证/WS——独立一棵小树（透明背景、全屏、自绘选区）
+if (window.location.hash === '#/__shot') {
+  createRoot(rootEl).render(
+    <StrictMode>
+      <ScreenshotOverlay />
+    </StrictMode>,
+  );
+} else {
+  createRoot(rootEl).render(
+    <StrictMode>
+      <ErrorBoundary variant="page">
+        <AppProviders>
+          <App />
+        </AppProviders>
+      </ErrorBoundary>
+    </StrictMode>,
+  );
+}

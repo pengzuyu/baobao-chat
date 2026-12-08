@@ -1,6 +1,6 @@
 [package]
 name = "baobaochat-client"
-version = "0.1.25"
+version = "0.1.28"
 description = "BaobaoChat 客户端（Tauri 2 壳）"
 authors = ["BaobaoChat"]
 edition = "2021"
@@ -19,7 +19,9 @@ tauri-build = { version = "2", features = [] }
 # command，DevPanel·环境 Tab 触发）；debug 构建本就可用，统一带 feature 少一档差异
 # protocol-asset（2026-11-26 附件图片）：convertFileSrc 本地图片缩略图/预览——
 # scope 运行时经 dialog 授权 + asset_grants 落盘恢复（tauri.conf.json assetProtocol）
-tauri = { version = "2", features = ["devtools", "protocol-asset"] }
+# macos-private-api（2026-12-09 截图）：透明覆盖窗在 macOS 依赖 WKWebView 私有 API
+# （tauri.conf.json app.macOSPrivateApi 对应）
+tauri = { version = "2", features = ["devtools", "protocol-asset", "macos-private-api"] }
 # 外链一律走系统浏览器（D01 §10），Tauri 2 官方 opener 插件
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
@@ -31,6 +33,17 @@ tauri-plugin-updater = "2"
 # origin 的 socket 限制，dev 的 http://localhost:5173 无此问题）——传输改由 Rust 侧
 # 插件连接（@tauri-apps/plugin-websocket 前端对应），WebView 限制不再生效
 tauri-plugin-websocket = "2"
+# 全局快捷键（2026-12-09 截图）：应用在后台也要能唤醒截图（global-hotkey 注册到
+# 系统级热键表；同一组合只能一个进程注册成功，故键位做成可改）
+tauri-plugin-global-shortcut = "2.4"
+# 系统剪贴板（截图成品写入；macOS WKWebView 的 navigator.clipboard.write 对 image/png
+# 支持不稳且要求页面在前台——截图确认时覆盖窗随即销毁，走 Rust 侧更可靠）
+arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
+# 屏幕捕获（截图成品取像素；macOS 走 ScreenCaptureKit，Windows 走 DXGI）
+xcap = "0.9"
+# PNG 编解码：xcap 返回 image::RgbaImage（落盘 save），shot_finish 把前端 canvas 导出的
+# PNG 解成 arboard ImageData 写剪贴板（依赖树既有版本，与 xcap/arboard 同系）
+image = { version = "0.25", default-features = false, features = ["png"] }
 # relaunch（D21：更新装完一键重启）
 tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }

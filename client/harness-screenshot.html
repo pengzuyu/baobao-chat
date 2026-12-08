@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：截图覆盖窗（选区/拖动/缩放/标注/双击完成/Esc）</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+        document.title = 'ERR:' + String(e.message || e.error).slice(0, 80);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f5f5f5; }
+      .panel { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin-bottom: 16px; max-width: 760px; }
+      #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #111; color: #0f0; padding: 10px; border-radius: 6px; max-height: 300px; overflow: auto; }
+      /* 覆盖窗固定 800×500 的视口（模拟一块屏）：组件用 innerWidth/innerHeight，所以夹具把它重定义 */
+      #shot-host { position: relative; width: 800px; height: 500px; overflow: hidden; border: 2px solid #2f7ce6; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <div id="log"></div>
+    <script type="module" src="/src/harness-screenshot.tsx"></script>
+  </body>
+</html>

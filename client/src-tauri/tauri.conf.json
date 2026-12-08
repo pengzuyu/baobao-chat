@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "BaobaoChat",
-  "version": "0.1.25",
+  "version": "0.1.28",
   "identifier": "com.baobaochat.client",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -29,7 +29,8 @@
         "enable": true,
         "scope": []
       }
-    }
+    },
+    "macOSPrivateApi": true
   },
   "bundle": {
     "active": true,

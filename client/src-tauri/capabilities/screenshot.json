@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "screenshot",
+  "description": "截图覆盖窗能力集（2026-12-09）：只放截图三命令——该窗加载同 bundle 但不走认证/WS，最小授权",
+  "windows": [
+    "screenshot"
+  ],
+  "permissions": [
+    "core:default",
+    "core:event:allow-emit",
+    "core:event:allow-listen"
+  ]
+}

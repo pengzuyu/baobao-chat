@@ -1,0 +1,224 @@
+/**
+ * 走查夹具（临时不入库）：验证 2026-12-09 截图覆盖窗——
+ * ① 挂载即取 shot_info（不调 shot_start，那会把自己关掉）并铺全屏图；
+ * ② 拖拽选区 → 尺寸角标 → 工具条出现；
+ * ③ 拖选区内部=整体平移（标注随动）；拖右下把手=缩放；
+ * ④ 画矩形/箭头标注（canvas 合成像素要真的变）；文字工具点选区出输入框；
+ * ⑤ Esc 三段：撤标注 → 退回重选 → 退出（shot_cancel）；
+ * ⑥ 双击选区 → shot_finish 带成品 PNG base64（尺寸=选区×scale，内容含标注色）。
+ * 假 IPC 走 harness-fake-tauri（必须第一个 import）；innerWidth/innerHeight 重定义为 800×500。
+ */
+import './harness-fake-tauri';
+import { useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
+import { callsOf, resetCalls, setFakeInvoke } from './harness-fake-tauri';
+import { ScreenshotOverlay } from './features/im/components/ScreenshotOverlay';
+
+const log = (s: string) => {
+  const el = document.getElementById('log');
+  if (el) el.textContent += `${s}\n`;
+  // eslint-disable-next-line no-console
+  console.log(s);
+};
+const ok = (c: boolean) => (c ? '✅' : '❌');
+
+// 视口=800×500（组件按 innerWidth/innerHeight 算画布与边界）
+Object.defineProperty(window, 'innerWidth', { value: 800, configurable: true });
+Object.defineProperty(window, 'innerHeight', { value: 500, configurable: true });
+
+/** 假全屏图：800×500 逻辑（scale=2 → 1600×1000 物理），纯灰底 + 左上角红块（成品裁切对位用） */
+let _fullCache = '';
+function makeFullImage(): string {
+  if (_fullCache) return _fullCache;
+  const c = document.createElement('canvas');
+  c.width = 1600;
+  c.height = 1000;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 1600, 1000);
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(0, 0, 200, 200); // 左上 100×100 逻辑像素红块
+  _fullCache = c.toDataURL('image/png');
+  return _fullCache;
+}
+
+let finishPng = '';
+
+setFakeInvoke((cmd, args) => {
+  if (cmd === 'shot_info') {
+    return { full: '/fake/full.png', width: 800, height: 500, scale: 2, pxWidth: 1600, pxHeight: 1000 };
+  }
+  if (cmd === 'shot_finish') {
+    finishPng = String(args.pngBase64);
+    return null;
+  }
+  if (cmd === 'shot_cancel') return null;
+  throw new Error(`fake ipc 未配置：${cmd}`);
+});
+// convertFileSrc 返回 asset://…，夹具里把 HTMLImageElement.prototype.src 的 setter 包一层：
+// asset:// 开头的改指假全屏图 dataURL，其余原样（new Image() 得到的仍是真 <img>，drawImage 可用）
+const srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src')!;
+const realSetter = srcDesc.set!;
+Object.defineProperty(HTMLImageElement.prototype, 'src', {
+  configurable: true,
+  get: srcDesc.get,
+  set(this: HTMLImageElement, v: string) {
+    realSetter.call(this, v.startsWith('asset://') ? makeFullImage() : v);
+  },
+});
+function pointer(target: Element, type: string, x: number, y: number, extra: PointerEventInit = {}): void {
+  target.dispatchEvent(
+    new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, isPrimary: true, button: 0, buttons: type === 'pointerup' ? 0 : 1, ...extra }),
+  );
+}
+function drag(target: Element, x1: number, y1: number, x2: number, y2: number, steps = 4): void {
+  pointer(target, 'pointerdown', x1, y1);
+  for (let i = 1; i <= steps; i++) {
+    pointer(target, 'pointermove', x1 + ((x2 - x1) * i) / steps, y1 + ((y2 - y1) * i) / steps);
+  }
+  pointer(target, 'pointerup', x2, y2);
+}
+function key(k: string): void {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+}
+const host = () => document.querySelector('#shot-host > div') as Element;
+const snap = () => (window as unknown as { __shot?: { sel: { x: number; y: number; w: number; h: number } | null; shapes: number; tool: string | null; textEditing: boolean } }).__shot!;
+const dims = () => { const s = snap().sel; return s ? `${Math.round(s.w)} × ${Math.round(s.h)}` : 'none'; };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function run() {
+  await sleep(100); // 挂载 + 图片 onload
+  const c1 = callsOf('shot_info').length === 1 && callsOf('shot_start').length === 0;
+  log(`1 取信息=shot_info 不碰 shot_start ${ok(c1)}`);
+
+  // ② 拖拽选区 100,100 → 400,300
+  drag(host(), 100, 100, 400, 300);
+  await sleep(30);
+  const c2 = dims() === '300 × 200';
+  const toolbar = document.querySelector('[data-testid="shot-toolbar"]');
+  log(`2 选区 300×200 ${ok(c2)} 工具条出现 ${ok(!!toolbar)}`);
+
+  // ③ 拖选区内部（默认 tool=null=移动）→ 平移 50,40
+  drag(host(), 250, 200, 300, 240);
+  await sleep(30);
+  const c3 = dims() === '300 × 200' && snap().sel!.x === 150 && snap().sel!.y === 140; // 尺寸不变=平移；位置 +50,+40
+  // 拖右下把手（选区右下角）缩放
+  drag(host(), 450, 340, 550, 420);
+  await sleep(30);
+  const c4 = dims() === '400 × 280';
+  log(`3 内部拖动=平移(尺寸不变+位置 150,140) ${ok(c3)} 实得 ${JSON.stringify(snap().sel)} 右下把手缩放到 400×280 ${ok(c4)}`);
+
+  // ④ 画矩形标注（红）：选矩形工具 → 选区内拖
+  const tools = document.querySelectorAll('[data-tool]');
+  const rectBtn = Array.from(tools).find((b) => b.getAttribute('data-tool') === 'rect') as HTMLElement;
+  rectBtn.click();
+  await sleep(20);
+  drag(host(), 200, 180, 300, 260);
+  await sleep(30);
+  // 箭头
+  (Array.from(tools).find((b) => b.getAttribute('data-tool') === 'arrow') as HTMLElement).click();
+  await sleep(20);
+  drag(host(), 210, 190, 290, 250);
+  await sleep(30);
+  const undoBtn = Array.from(document.querySelectorAll('button')).find((b) => b.title?.startsWith('撤销')) as HTMLButtonElement;
+  const c5 = snap().shapes === 2 && !!undoBtn && !undoBtn.disabled;
+  log(`4 画矩形+箭头后 shapes=2 撤销可用 ${ok(c5)} 实得 shapes=${snap().shapes} tool=${snap().tool}`);
+
+  // 文字工具 → 点选区出输入框
+  (Array.from(tools).find((b) => b.getAttribute('data-tool') === 'text') as HTMLElement).click();
+  await sleep(20);
+  pointer(host(), 'pointerdown', 220, 220);
+  pointer(host(), 'pointerup', 220, 220);
+  await sleep(30);
+  await sleep(30);
+  const ta = document.querySelector('textarea') as HTMLTextAreaElement | null;
+  const c6 = !!ta && snap().textEditing;
+  if (ta) {
+    // React 受控输入：原生 setter + input 事件（React 的 value tracker 在 prototype 上，须绕过）
+    ta.focus();
+    const proto = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!;
+    proto.set!.call(ta, '批注');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    await sleep(20);
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  }
+  await sleep(30);
+  const c7 = !document.querySelector('textarea') && snap().shapes === 3;
+  log(`5 文字工具出输入框 ${ok(c6)} 回车提交收起 ${ok(c7)} shapes=${snap().shapes}`);
+
+  // ⑤ Esc 逐层：每按一次撤一条标注（3 条 → 3 次）→ 退回重选 → 退出（shot_cancel）
+  key('Escape');
+  await sleep(30);
+  const stillSel = !!document.querySelector('[data-testid="shot-toolbar"]') && snap().shapes === 2;
+  key('Escape');
+  await sleep(20);
+  key('Escape');
+  await sleep(20);
+  const allCleared = !!document.querySelector('[data-testid="shot-toolbar"]') && snap().shapes === 0;
+  key('Escape');
+  await sleep(30);
+  const selGone = !document.querySelector('[data-testid="shot-toolbar"]');
+  key('Escape');
+  await sleep(30);
+  const c8 = callsOf('shot_cancel').length === 1;
+  log(`6 Esc 撤标注后仍在选区 ${ok(stillSel)} 撤到空仍在选区 ${ok(allCleared)} 再 Esc 退回重选 ${ok(selGone)} 再 Esc 退出 ${ok(c8)}`);
+
+  // ⑥ 重新选区 → 双击完成 → shot_finish 带 PNG（尺寸=选区×2，含红色标注像素）
+  drag(host(), 100, 100, 300, 250);
+  await sleep(30);
+  // 选区重选后工具条重挂，重新取
+  const t2 = document.querySelectorAll('[data-tool]');
+  (Array.from(t2).find((b) => b.getAttribute('data-tool') === 'rect') as HTMLElement).click();
+  await sleep(20);
+  drag(host(), 120, 120, 180, 180);
+  await sleep(30);
+  // 切回移动态再双击（双击在画图态会先落一个空标注，无妨；但为贴近用户路径切回）
+  (Array.from(t2).find((b) => b.getAttribute('data-tool') === 'move') as HTMLElement).click();
+  await sleep(20);
+  host().dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+  await sleep(120);
+  const c9 = callsOf('shot_finish').length === 1;
+  // 解码成品：尺寸 + 左上角应有红色标注像素
+  let imgW = 0;
+  let imgH = 0;
+  let hasRed = false;
+  if (finishPng) {
+    const bin = atob(finishPng);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const bmp = await createImageBitmap(new Blob([bytes.buffer as ArrayBuffer], { type: 'image/png' }));
+    imgW = bmp.width;
+    imgH = bmp.height;
+    const cc = document.createElement('canvas');
+    cc.width = bmp.width;
+    cc.height = bmp.height;
+    const ctx = cc.getContext('2d')!;
+    ctx.drawImage(bmp, 0, 0);
+    const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i] > 200 && d[i + 1] < 80 && d[i + 2] < 80) {
+        hasRed = true;
+        break;
+      }
+    }
+  }
+  const c10 = imgW === 400 && imgH === 300;
+  log(`7 双击完成 shot_finish ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
+
+  const errs = (window as unknown as { __errs: string[] }).__errs;
+  log(`\n结果：${errs.length === 0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
+}
+
+function App() {
+  useEffect(() => {
+    void run();
+  }, []);
+  return (
+    <div id="shot-host">
+      <ScreenshotOverlay />
+    </div>
+  );
+}
+
+resetCalls();
+createRoot(document.getElementById('root')!).render(<App />);
