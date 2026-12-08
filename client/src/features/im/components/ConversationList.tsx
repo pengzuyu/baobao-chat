@@ -3,6 +3,9 @@
  * 置顶区（≤30，last_msg_ts↓）→ 普通区（last_msg_ts↓）；
  * 列表项 60px：头像/名称/时间/类型化摘要/未读徽标（99+）/免打扰小圆点/草稿前缀。
  * 右键菜单：置顶/取消置顶、免打扰开关（INT-IM-07）。
+ * Agent 阻塞 chip（2026-12-10）：内嵌 Agent 会话卡在审批/提问时，摘要行前出
+ * 「待审批/待选择」警示 chip——不开会话即知哪个会话在等自己（数据源=agent store
+ * 会话行 convId 反查，selectBlockedByConv）。
  * D26 antd 换装：列表体→antd List（行内联 + token：active 主色浅底/置顶灰底/解散灰显/
  * 未读 Badge 99+），右键菜单本体→antd Menu 定点浮层（触发与关闭逻辑保真），
  * conv- 与 ctx-menu 系自研类退役。
@@ -16,6 +19,8 @@ import { Avatar } from '../../../shared/ui/Avatar';
 import { PresenceBadge, toPresenceStatus } from '../../../shared/ui/PresenceDot';
 import { formatListTime } from '../../../shared/utils/time';
 import { useAuthStore } from '../../auth/store/auth';
+import { useAgentStore, selectBlockedByConv } from '../../agent/store/agent';
+import { blockedStatusText } from '../../agent/bridge/types';
 import { useImStore } from '../store/im';
 import type { Conversation } from '../model/types';
 
@@ -54,6 +59,11 @@ function ConvItem({
   const mute = conv.my?.mute ?? false;
   const draft = conv.my?.draft ?? '';
   const pinned = conv.my?.pinned ?? false;
+  // 内嵌 Agent 阻塞中（2026-12-10 用户报修「某个会话进入需要审批/选择没在会话列表
+  // 展示，不打开每个会话就不知道哪个在阻塞」）：该聊天关联的 agent 会话卡在审批/
+  // 提问时，摘要前出警示 chip——审批卡只在本机（提问与过程卡本地化口径），对方
+  // 与群友看不到，所以这只对本人生效，符合「谁的审批谁看到」
+  const agentBlocked = useAgentStore((s) => selectBlockedByConv(s).get(conv.id));
 
   return (
     <List.Item
@@ -116,6 +126,27 @@ function ConvItem({
             {draft ? <span style={{ color: token.colorError, marginRight: 2 }}>[草稿]</span> : null}
             {draft || conv.lastMsgDigest || ''}
           </Typography.Text>
+          {/* Agent 阻塞 chip：warning 实底（比摘要文字醒目——它要回答的是「哪个会话在等我」），
+              悬停带完整说明；未读徽标在其右照常 */}
+          {agentBlocked ? (
+            <span
+              data-testid="conv-agent-blocked"
+              title={`Agent 正等你${agentBlocked === 'waiting_permission' ? '审批操作' : '回答提问'}——打开会话处理`}
+              style={{
+                flexShrink: 0,
+                padding: '0 6px',
+                borderRadius: 9,
+                lineHeight: '18px',
+                fontSize: 12,
+                fontWeight: 500,
+                color: '#fff',
+                background: token.colorWarning,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {blockedStatusText(agentBlocked)}
+            </span>
+          ) : null}
           {/* 免打扰降级小圆点，否则数字徽标 99+ 封顶 */}
           {unread > 0 ? (
             mute ? (

@@ -94,7 +94,7 @@ const BASE_SESSIONS: AgentSessionMeta[] = [
   sess({ id: 'sess-x1a', title: 'hi', workspace: '/code/xiaohailing-aiops', updatedAt: NOW - 3 * 24 * H }),
   sess({ id: 'sess-d1', title: '与张三的对话', form: 'embedded', updatedAt: NOW - 6 * H }),
   ...Array.from({ length: 7 }, (_, i) =>
-    sess({ id: `sess-t${i + 1}`, title: `任务会话 ${i + 1}：数据导出脚本`, status: i === 0 ? 'subagent_fanout' : 'idle', updatedAt: NOW - (i + 1) * H }),
+    sess({ id: `sess-t${i + 1}`, title: `任务会话 ${i + 1}：数据导出脚本`, status: i === 0 ? 'subagent_fanout' : i === 6 ? 'waiting_clarify' : 'idle', updatedAt: NOW - (i + 1) * H }),
   ),
 ];
 
@@ -141,7 +141,7 @@ async function apply(scene: string) {
 }
 
 /* ── 断言 ── */
-async function runAll() {
+async function runAll(remount: () => void) {
   await sleep(400);
   const rows = dom.sessionRows();
   const projRows = dom.projectRows();
@@ -290,6 +290,43 @@ async function runAll() {
   const railAll = dom.subSessionLis();
   log(`S11 折叠回归：任务区初始 5 条 ${ok(taskRowsBefore === 5)} · 加载更多后 7 条 ${ok(taskRowsAfter === 7)} · 全部会话行有引导线挂点 ${ok(railAll.length >= 0)} ｜ task=${taskRowsBefore}→${taskRowsAfter}`);
 
+  // S12 阻塞会话汇总（2026-12-10「某会话进入需要审批/选择没在会话列表展示」）：
+  // 数据=phebs 项目 sess-p2a(waiting_permission) + 任务区第 7 条 sess-t7(waiting_clarify，
+  // 初始被「加载更多」收起)。①列表头总数 2 ②phebs 展开=项目行无徽标 ③折叠 phebs→
+  // 项目行出徽标，点徽标=展开+选中 sess-p2a ④任务区头出徽标，点徽标=放开到第 7 条并
+  // 选中 sess-t7 ⑤running/子任务并行不计入。先重挂列表（key 递增）清掉 S11 留下的
+  // 展开量与折叠态
+  await apply('all');
+  remount();
+  await sleep(500);
+  resetCalls();
+  const badge = (scope: ParentNode = document) => [...scope.querySelectorAll('[data-testid="agent-blocked-badge"]')] as HTMLElement[];
+  const badges0 = badge();
+  const headText0 = badges0.map((b) => b.textContent).join('|');
+  const phebsRow0 = dom.projectRows().find((r) => r.textContent?.includes('phebs'));
+  const phebsBadge0 = phebsRow0 ? badge(phebsRow0).length : -1;
+  // 折叠 phebs（点 SubMenu 标题）
+  const phebsTitle = phebsRow0?.closest('.ant-menu-submenu-title') as HTMLElement | null;
+  phebsTitle?.click();
+  await sleep(500);
+  const phebsRow1 = dom.projectRows().find((r) => r.textContent?.includes('phebs'));
+  const phebsBadge1 = phebsRow1 ? badge(phebsRow1) : [];
+  const phebsBadgeText = phebsBadge1[0]?.textContent ?? '';
+  phebsBadge1[0]?.click();
+  await sleep(500);
+  const phebsReopened = !!dom.projectRows().find((r) => r.textContent?.includes('phebs')) && !badge(dom.projectRows().find((r) => r.textContent?.includes('phebs'))!).length;
+  const selAfterProject = calls.select[calls.select.length - 1];
+  // 任务区头徽标（列表头是总数「2 待处理」；日常区无阻塞不出——唯一的「1 待处理」即任务区头）
+  const taskHeadBadge = badge().find((b) => b.textContent === '1 待处理');
+  const t7VisibleBefore = !!dom.sessionRows().find((r) => r.textContent?.includes('任务会话 7'));
+  taskHeadBadge?.click();
+  await sleep(500);
+  const t7VisibleAfter = !!dom.sessionRows().find((r) => r.textContent?.includes('任务会话 7'));
+  const selAfterTask = calls.select[calls.select.length - 1];
+  log(
+    `S12 阻塞汇总：列表头「2 待处理」 ${ok(headText0.startsWith('2 待处理'))} · phebs 展开无徽标 ${ok(phebsBadge0 === 0)} · 折叠后出徽标 ${ok(phebsBadgeText === '1 待处理')} · 点徽标展开+选中 ${ok(phebsReopened && selAfterProject === 'sess-p2a')} · 任务区头徽标 ${ok(!!taskHeadBadge)} · 点击放开第 7 条 ${ok(!t7VisibleBefore && t7VisibleAfter)} +选中 ${ok(selAfterTask === 'sess-t7')} ｜ badges=${headText0} sel=${selAfterProject},${selAfterTask}`,
+  );
+
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
 
@@ -346,10 +383,11 @@ function AutoRun() {
   // 订阅式取值（getState 快照不会随 setState 重渲——apply('all') 预置后会话列表不出现）
   const sessions = useAgentStore((s) => s.sessions);
   const activeId = useAgentStore((s) => s.activeSessionId);
+  const [listKey, setListKey] = useState(0);
   useEffect(() => {
     if (ran.current) return;
     ran.current = true;
-    void apply('all').then(() => sleep(200)).then(runAll);
+    void apply('all').then(() => sleep(200)).then(() => runAll(() => setListKey((k) => k + 1)));
   }, [scheme]);
   // 场景条：dark 切换重挂（整树 ConfigProvider 换肤）
   useEffect(() => {
@@ -371,6 +409,7 @@ function AutoRun() {
         <div id="stage">
           <div className="side">
             <AgentSessionList
+              key={listKey}
               sessions={sessions}
               workspaces={WORKSPACES}
               activeId={activeId}

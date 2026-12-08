@@ -2789,9 +2789,17 @@ impl SessionRunner {
                 preview,
                 options,
             } => {
-                // 状态机 → waiting_permission（D11 §3 #6）
+                // 状态机 → waiting_permission（D11 §3 #6）。迁移事件须在此上行
+                // （2026-12-10 用户报修「会话不显示需要审批」）：此前只改内部态不发
+                // StateChanged，壳侧会话缓存与前端列表停在 running（呼吸点），
+                // 用户在列表看不到「需要审批」——subagent fanout 一直有发，此处补齐
                 self.state = state::request_permission(self.state)
                     .unwrap_or(SessionState::WaitingPermission);
+                emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                    session_id: id,
+                    state: "waiting_permission".into(),
+                    reason: "permission.request".into(),
+                });
                 let request_id = format!("pr-{}", call.call_id);
                 emit(deps, &self.session_id, |id| {
                     SessionEvent::PermissionRequest {
@@ -2827,6 +2835,12 @@ impl SessionRunner {
                         });
                         self.state =
                             state::permission_resolved(self.state).unwrap_or(SessionState::Running);
+                        // 离开 waiting_permission 的迁移事件（与进入对称，见上方注）
+                        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                            session_id: id,
+                            state: "running".into(),
+                            reason: "permission.resolved".into(),
+                        });
                         deps.wal.append(
                             &self.session_id,
                             "permission.resolved",
@@ -2857,6 +2871,11 @@ impl SessionRunner {
                             }
                             self.state = state::permission_resolved(self.state)
                                 .unwrap_or(SessionState::Running);
+                            emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                                session_id: id,
+                                state: "running".into(),
+                                reason: "permission.resolved".into(),
+                            });
                             deps.wal.append(
                                 &self.session_id,
                                 "permission.resolved",
@@ -2877,6 +2896,11 @@ impl SessionRunner {
                             });
                             self.state = state::permission_resolved(self.state)
                                 .unwrap_or(SessionState::Running);
+                            emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                                session_id: id,
+                                state: "running".into(),
+                                reason: "permission.resolved".into(),
+                            });
                             deps.wal.append(
                                 &self.session_id,
                                 "permission.resolved",
@@ -2979,8 +3003,14 @@ impl SessionRunner {
         let header = args["header"].as_str().map(str::to_string);
         let multi_select = args["multi_select"].as_bool().unwrap_or(false);
 
-        // 状态机 → waiting_clarify（D20 #6b）+ 事件 + WAL
+        // 状态机 → waiting_clarify（D20 #6b）+ 事件 + WAL。迁移事件同审批口径
+        // （2026-12-10 用户报修：此前只改内部态，列表看不到「等你回答」）
         self.state = state::request_clarify(self.state).unwrap_or(SessionState::WaitingClarify);
+        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+            session_id: id,
+            state: "waiting_clarify".into(),
+            reason: "clarify.request".into(),
+        });
         let question_id = format!("q-{}", call.call_id);
         let options_json = serde_json::to_string(
             &options
@@ -3025,6 +3055,11 @@ impl SessionRunner {
         };
 
         self.state = state::clarify_resolved(self.state).unwrap_or(SessionState::Running);
+        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+            session_id: id,
+            state: "running".into(),
+            reason: "clarify.resolved".into(),
+        });
         match answer {
             Some(a) => {
                 let labels = a.answers.join("、");

@@ -23,7 +23,7 @@ import type {
   SessionStatus,
   TurnUsage,
 } from '../bridge/types';
-import { DEFAULT_PERMISSION_MODE, parseErrorDetail, parseToolArgs } from '../bridge/types';
+import { DEFAULT_PERMISSION_MODE, isBlockedStatus, parseErrorDetail, parseToolArgs } from '../bridge/types';
 import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
@@ -2102,6 +2102,21 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 /** 当前激活会话（工作台中栏数据源） */
 export function selectActiveSession(s: AgentState): AgentSessionMeta | null {
   return s.sessions.find((x) => x.id === s.activeSessionId) ?? null;
+}
+
+/** 阻塞中（等审批/等选择）的 embedded 会话 → 其 IM 会话（2026-12-10 用户报修「某会话
+ *  进入需要审批/选择没在会话列表展示」）：IM 会话列表行据此出状态 chip——只认
+ *  会话行 convId（session.list 已贯通 agent_session.conv_id），同一聊天多会话时
+ *  任一阻塞即算阻塞。无阻塞=空表（恒 SAME_EMPTY 引用，列表不陪跑流式渲染） */
+const NO_BLOCKED_CONV: ReadonlyMap<string, SessionStatus> = new Map();
+export function selectBlockedByConv(s: AgentState): ReadonlyMap<string, SessionStatus> {
+  let out: Map<string, SessionStatus> | null = null;
+  for (const m of s.sessions) {
+    if (!m.convId || !isBlockedStatus(m.status)) continue;
+    out ??= new Map();
+    if (!out.has(m.convId)) out.set(m.convId, m.status);
+  }
+  return out ?? NO_BLOCKED_CONV;
 }
 
 /** 指定会话的未决提问（D20；同审批口径，供三端提问卡） */

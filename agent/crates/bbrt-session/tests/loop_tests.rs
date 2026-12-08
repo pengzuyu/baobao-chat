@@ -227,6 +227,23 @@ fn kind_of(e: &SessionEvent) -> String {
         .unwrap_or_default()
 }
 
+/// 事件流里的 session.state 序列（状态迁移回归用；只取 StateChanged 的 state 值）
+fn states_of(evs: &[SessionEvent]) -> Vec<String> {
+    evs.iter()
+        .filter_map(|e| match e {
+            SessionEvent::StateChanged { state, .. } => Some(state.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 断言 session.state 序列按序完全一致（防「只改内部态不发事件」回归）
+fn assert_states_in_order(evs: &[SessionEvent], expected: &[&str]) {
+    let got = states_of(evs);
+    let want: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+    assert_eq!(got, want, "session.state 迁移序列不符");
+}
+
 #[test]
 fn permission_allow_executes_and_denies_blocks() {
     let sink = Arc::new(CollectSink::default());
@@ -267,6 +284,12 @@ fn permission_allow_executes_and_denies_blocks() {
     assert!(evs.iter().any(
         |e| matches!(e, SessionEvent::PermissionResolved { decision, .. } if decision == "allow")
     ));
+    // 状态迁移事件（2026-12-10 用户报修「会话列表不显示需要审批」）：进入
+    // waiting_permission 与批准后回 running 都须上行——列表/壳缓存只认 session.state
+    assert_states_in_order(
+        &evs,
+        &["running", "waiting_permission", "running", "idle"],
+    );
 
     // 拒绝路径：重跑一单，宿主回 deny
     let sink2 = Arc::new(CollectSink::default());
@@ -279,7 +302,7 @@ fn permission_allow_executes_and_denies_blocks() {
         executed: Mutex::new(vec![]),
         fail: false,
     });
-    let d2 = deps(model2, tools2.clone(), sink2, None);
+    let d2 = deps(model2, tools2.clone(), sink2.clone(), None);
     let mut r2 = SessionRunner::new("s-2b".into(), "/tmp/ws".into(), PermissionMode::Ask, None);
     let tx = r2.permission_sender();
     std::thread::spawn(move || {
@@ -294,6 +317,10 @@ fn permission_allow_executes_and_denies_blocks() {
     let rep2 = r2.run_turn("再跑一个", &d2, None);
     assert_eq!(tools2.executed.lock().unwrap().len(), 0, "拒绝后不执行");
     assert_eq!(rep2.tool_calls, 1);
+    assert_states_in_order(
+        &events_of(sink2.as_ref()),
+        &["running", "waiting_permission", "running", "idle"],
+    );
 }
 
 /// D20 假模型：0=ask_user 工具调用轮（args 可脚本化，缺省合法提问），其余=纯文本收尾
@@ -394,6 +421,8 @@ fn clarify_answered_continues_turn() {
         SessionEvent::ClarifyRequest { question, multi_select, .. }
             if question == "用哪种方式修复？" && !*multi_select
     )));
+    // 状态迁移事件（2026-12-10）：进入 waiting_clarify 与回答后回 running 须上行
+    assert_states_in_order(&evs, &["running", "waiting_clarify", "running", "idle"]);
     assert!(evs.iter().any(|e| matches!(
         e,
         SessionEvent::ClarifyResolved { decision, answers, .. }
@@ -433,6 +462,11 @@ fn clarify_interrupt_cancels() {
         e,
         SessionEvent::ClarifyResolved { decision, .. } if decision == "cancelled"
     )));
+    // 中断也是离开 waiting_clarify 的出口：须上行回 running（随后回合按中断收口）
+    assert_states_in_order(
+        &events_of(sink.as_ref()),
+        &["running", "waiting_clarify", "running", "idle"],
+    );
 }
 
 #[test]
@@ -523,6 +557,10 @@ fn permission_waits_indefinitely_until_response() {
     assert!(events_of(sink.as_ref()).iter().any(
         |e| matches!(e, SessionEvent::PermissionResolved { decision, .. } if decision == "allow")
     ));
+    assert_states_in_order(
+        &events_of(sink.as_ref()),
+        &["running", "waiting_permission", "running", "idle"],
+    );
 }
 
 /// 回合进行中（runner 被 turn 线程取走、阻塞在等审批）interrupt() 仍能置旗：

@@ -21,7 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Dropdown, Flex, FloatButton, Modal, Tag, Typography, message, theme, type MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Pencil, Plus, ShieldCheck, X } from 'lucide-react';
+import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Pencil, Plus, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
@@ -30,7 +30,7 @@ import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
 import { useConnectionStore } from '../../../shared/store/connection';
 import { useAgentStore, selectActiveSession, composerDisabledFor, draftKeyForSession, type StreamItem } from '../store/agent';
-import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS } from '../bridge/types';
+import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS, isBlockedStatus } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode, RunInfo } from '../bridge/types';
 import { DEFAULT_MODEL_KEY } from '../utils/modelPref';
 import { AgentSubNav } from '../components/AgentSubNav';
@@ -441,6 +441,8 @@ export function AgentWorkbenchPage() {
     },
     [selectSession, navigate],
   );
+  /** 阻塞会话总数（左栏折叠细条指示用；口径=isBlockedStatus，行级展示在 AgentSessionList） */
+  const blockedTotal = sessions.filter((s) => isBlockedStatus(s.status)).length;
   /** 新建任务会话入口 → 新建会话页（2026-11-23 懒创建裁决：点击不建会话，首条
    *  消息发送时才 createSession；重复点击=同一路由幂等，不再堆积占位空会话） */
   const handleNewTask = useCallback(() => {
@@ -822,6 +824,23 @@ export function AgentWorkbenchPage() {
           {sessionsCollapsed ? (
             <>
               <Button variant="text" icon={<PanelLeftOpen size={16} aria-hidden />} onClick={() => setSessionsCollapsed(false)} title="展开会话列表" />
+              {/* 折叠细条上的阻塞指示（2026-12-10）：有会话等你审批/选择时出警示点，
+                  点开直达该会话——细条态下它是唯一能提示「有会话卡住」的信号 */}
+              <Badge count={blockedTotal} size="small" title={`${blockedTotal} 个会话等你处理（审批/选择）`}>
+                <Button
+                  variant="text"
+                  icon={<ShieldAlert size={16} aria-hidden />}
+                  onClick={() => {
+                    if (blockedTotal === 0) return;
+                    setSessionsCollapsed(false);
+                    const hit = sessions.find((s) => isBlockedStatus(s.status));
+                    if (hit) handleSelect(hit.id);
+                  }}
+                  disabled={blockedTotal === 0}
+                  title={blockedTotal > 0 ? `${blockedTotal} 个会话等你处理（点击直达）` : '没有等你处理的会话'}
+                  style={{ color: blockedTotal > 0 ? token.colorWarning : undefined }}
+                />
+              </Badge>
               <Button variant="text" icon={<Plus size={16} aria-hidden />} onClick={handleNewTask} title="新建任务会话" />
             </>
           ) : listState === 'ok' ? ( // 空库也属 ok——三分区各自空提示（listState 无 'empty' 值，死比较清偿）

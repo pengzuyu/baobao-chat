@@ -547,6 +547,21 @@ export interface AgentBridge {
 
 // ---- 展示映射（纯数据，组件与 store 共用）----
 
+/** 会话是否阻塞在等用户介入（waiting_permission=审批卡 / waiting_clarify=提问卡）。
+ *  运行中/子任务并行不算——那是 agent 在忙，不需要人。列表「待处理」提示、
+ *  IM 会话行 chip 与「阻塞中」汇总共用此口径（2026-12-10 用户报修「某个会话进入
+ *  需要审批/需要选择没在会话列表展示，不打开会话就不知道哪个在阻塞」） */
+export function isBlockedStatus(status: SessionStatus | undefined): boolean {
+  return status === 'waiting_permission' || status === 'waiting_clarify';
+}
+
+/** 阻塞态短文案（列表位宽有限，比 SESSION_STATUS_LABELS 更短）；非阻塞态=空串 */
+export function blockedStatusText(status: SessionStatus | undefined): string {
+  if (status === 'waiting_permission') return '待审批';
+  if (status === 'waiting_clarify') return '待选择';
+  return '';
+}
+
 /** D11 §3 状态枚举中文（状态徽标/列表状态点共用） */
 export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = {
   idle: '空闲',

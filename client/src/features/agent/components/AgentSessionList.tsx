@@ -45,9 +45,9 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Badge, ConfigProvider, Descriptions, Flex, Input, Menu, message, Modal, Tag, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import type { AgentSessionMeta, AgentWorkspaceInfo } from '../bridge/types';
-import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS } from '../bridge/types';
+import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS, blockedStatusText, isBlockedStatus } from '../bridge/types';
 import { Button } from '../../../shared/ui/Button';
 import { revealPath } from '../../../shared/attachments';
 import { formatFullTime, formatListTime } from '../../../shared/utils/time';
@@ -157,6 +157,52 @@ function MenuLabel({ icon, label, action }: { icon: ReactNode; label: string; ac
       {icon}
       {label}
     </span>
+  );
+}
+
+/** 「N 待处理」汇总徽标（2026-12-10 用户报修「某个会话进入需要审批/需要选择没在
+ *  会话列表展示」）：挂在项目行（折叠时）/分区头/列表头——被折叠或「加载更多」
+ *  收起的阻塞会话在列表上不可见，靠这枚计数兜住「哪个会话正阻塞」。warning 色
+ *  实底（与行内状态 chip 同色系，但实底更醒目——折叠态下它是唯一信号）；
+ *  count=0 不渲染；onClick 缺省=纯展示（列表头的计数与分区头重复时无动作） */
+function BlockedBadge({ count, onClick, title }: { count: number; onClick?: () => void; title?: string }) {
+  const { token } = theme.useToken();
+  if (count <= 0) return null;
+  const body = (
+    <span
+      data-testid="agent-blocked-badge"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 3,
+        flexShrink: 0,
+        padding: '0 6px',
+        borderRadius: 9,
+        lineHeight: '16px',
+        fontSize: 11,
+        fontWeight: 500,
+        color: '#fff',
+        background: token.colorWarning,
+        whiteSpace: 'nowrap',
+        cursor: onClick ? 'pointer' : 'default',
+      }}
+      title={title ?? `${count} 个会话等你处理（审批/选择）`}
+    >
+      <ShieldAlert size={11} aria-hidden />
+      {count} 待处理
+    </span>
+  );
+  return onClick ? (
+    <span
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+    >
+      {body}
+    </span>
+  ) : (
+    body
   );
 }
 
@@ -612,6 +658,43 @@ export const AgentSessionList = memo(function AgentSessionList({
   const activeIn = (g: ProjectGroup) => g.sessions.some((s) => s.id === activeId);
   const isOpen = (g: ProjectGroup) => (collapsed[g.path] === undefined ? true : !collapsed[g.path]);
 
+  // ---- 阻塞会话汇总（2026-12-10）----
+  // 阻塞=waiting_permission/waiting_clarify（等用户介入）；running/子任务并行不算。
+  // 项目行：仅折叠时出计数（展开时会话行自带 chip，重复即噪音）；
+  // 日常/任务分区头 + 列表头：恒出计数（会话常被「加载更多」收起）。
+  // 直达=选中该组第一个阻塞会话，并把该组展开量放到能看见它（点击后用户能立刻
+  // 定位到行，而不是被选中却藏在「加载更多」后面）。组内顺序=各自原序（最近活动在前）
+  const blockedOf = (list: AgentSessionMeta[]) => list.filter((s) => isBlockedStatus(s.status));
+  const blockedTotal = sessions.filter((s) => isBlockedStatus(s.status)).length;
+  const goBlocked = (groupKey: string | null, list: AgentSessionMeta[], target?: AgentSessionMeta) => {
+    const hit = target ?? blockedOf(list)[0];
+    if (!hit) return;
+    if (groupKey) {
+      const idx = list.indexOf(hit);
+      setSessionLimits((prev) => ({ ...prev, [groupKey]: Math.max(prev[groupKey] ?? INITIAL_SESSION_LIMIT, idx + 1) }));
+    }
+    onSelect(hit.id);
+  };
+  const openBlockedInProject = (g: ProjectGroup, target?: AgentSessionMeta) => {
+    setCollapsed((prev) => ({ ...prev, [g.path]: false }));
+    persistProjectFolds({ ...collapsed, [g.path]: false });
+    goBlocked(projKey(g.path), g.sessions, target);
+  };
+  /** 列表头总数直达：取列表里最近活动的阻塞会话，按所属区（项目/日常/任务）
+   *  放开折叠与「加载更多」后选中——与分区头直达同一套动作 */
+  const goFirstBlocked = () => {
+    const hit = blockedOf(sessions)[0];
+    if (!hit) return;
+    const g = hit.workspace ? projectGroups.find((x) => x.path === hit.workspace) : undefined;
+    if (g) {
+      openBlockedInProject(g, hit);
+    } else if (isEmbeddedSession(hit, embeddedIds)) {
+      goBlocked(null, chatSessions, hit);
+    } else {
+      goBlocked(TASKS_GROUP_KEY, taskSessions, hit);
+    }
+  };
+
   /** 详情弹窗的场景文案（D44 §6.1）：有工作目录=项目；否则按 IM 来源二分 */
   const sceneOf = (s: AgentSessionMeta) => (s.workspace ? '项目会话' : isEmbeddedSession(s, embeddedIds) ? 'IM 日常对话' : '任务会话');
 
@@ -644,6 +727,13 @@ export const AgentSessionList = memo(function AgentSessionList({
     onClick ? (
       <Button variant="text" size="small" icon={<Plus size={12} aria-hidden />} title={title} onClick={onClick} />
     ) : null;
+
+  /** 分区头「N 待处理」（日常/任务区：阻塞会话常被「加载更多」收起，计数恒出；
+   *  groupKey=null 表示该区不折叠（日常区全量平铺），直达只选中不调展开量） */
+  const headBlocked = (groupKey: string | null, list: AgentSessionMeta[]) => {
+    const n = blockedOf(list).length;
+    return n > 0 ? <BlockedBadge count={n} onClick={() => goBlocked(groupKey, list)} /> : null;
+  };
 
   /** 分区空态提示行（2026-12-03 用户口径：不用 disabled 承载——悬停不出禁用光标；
    *  窄栏单行省略改折行，提示读全。点击无动作（onMenuClick default 忽略） */
@@ -827,6 +917,17 @@ export const AgentSessionList = memo(function AgentSessionList({
                     >
                       {g.name}
                     </span>
+                    {/* 折叠时项目下的阻塞会话不可见——行右出计数兜住（展开后行内 chip 自解释） */}
+                    {isOpen(g) ? null : (() => {
+                      const blocked = blockedOf(g.sessions);
+                      return blocked.length > 0 ? (
+                        <BlockedBadge
+                          count={blocked.length}
+                          onClick={() => openBlockedInProject(g)}
+                          title={`${blocked.map((s) => `${s.title}（${blockedStatusText(s.status)}）`).join('\n')}`}
+                        />
+                      ) : null;
+                    })()}
                     <Button
                       variant="text"
                       size="small"
@@ -863,7 +964,11 @@ export const AgentSessionList = memo(function AgentSessionList({
     {
       key: 'grp:daily',
       type: 'group',
-      label: sectionHead(<MessageSquare size={12} aria-hidden />, '日常对话'),
+      label: sectionHead(
+        <MessageSquare size={12} aria-hidden />,
+        '日常对话',
+        headBlocked(null, chatSessions),
+      ),
       children:
         chatSessions.length === 0
           ? [hintItem('hint:no-daily', '在私聊/群聊里 @Agent 或点聊天头 🤖 即产生对应会话')]
@@ -887,7 +992,12 @@ export const AgentSessionList = memo(function AgentSessionList({
     {
       key: 'grp:tasks',
       type: 'group',
-      label: sectionHead(<ListTodo size={12} aria-hidden />, '任务', headAct('新建任务会话', onNewTask)),
+      label: sectionHead(
+        <ListTodo size={12} aria-hidden />,
+        '任务',
+        headBlocked(TASKS_GROUP_KEY, taskSessions),
+        headAct('新建任务会话', onNewTask),
+      ),
       // 任务会话（+ 新建即落此区）；子 agent run 记录不在左栏（右栏内容坞按会话归属展示）
       // 2026-11-19：超过 5 条折叠，点「加载更多」逐次展开
       // 空态无提示行（2026-12-03 用户拍板去掉「点右上 + 新建…子任务过程…」提示——
@@ -936,9 +1046,13 @@ export const AgentSessionList = memo(function AgentSessionList({
   return (
     <>
       <Flex align="center" justify="space-between" style={{ padding: '8px 12px', borderBottom: `1px solid ${token.colorBorderSecondary}` }}>
-        <Typography.Text strong style={{ fontSize: 13 }}>
-          会话
-        </Typography.Text>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <Typography.Text strong style={{ fontSize: 13 }}>
+            会话
+          </Typography.Text>
+          {/* 全局阻塞计数：哪个会话正等你处理一眼可见（2026-12-10）——点开直达第一个 */}
+          <BlockedBadge count={blockedTotal} onClick={goFirstBlocked} />
+        </span>
         {onCollapse ? (
           <Button variant="text" size="small" icon={<PanelLeftClose size={15} aria-hidden />} onClick={onCollapse} title="折叠会话列表" />
         ) : null}
