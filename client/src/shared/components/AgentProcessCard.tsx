@@ -19,6 +19,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Collapse, Spin, Tag, Typography, theme } from 'antd';
 import { Bot, ChevronRight, ChevronUp, Code2, Terminal } from 'lucide-react';
 import { MarkdownText } from './MarkdownText';
+import { PathRevealAttach, PathRevealRegion } from './PathReveal';
 import { ReasoningBlock } from './ReasoningBlock';
 
 /** 落流卡 stages 条目（D18 §4.1；服务端不透明透传，此为客户端投影类型） */
@@ -108,8 +109,16 @@ function ToolRow({ s }: { s: AgentStage }) {
               {running ? <Spin size="small" /> : isTerm ? <Terminal size={12} /> : <Code2 size={12} />}
               <span style={{ fontWeight: 500 }}>{isTerm ? '终端' : s.name}</span>
               {inline ? (
-                <Typography.Text code style={{ ...mono, maxInlineSize: '60%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} ellipsis>
-                  {inline}
+                /* CSS 截断而非 antd ellipsis：内容含定位容器（span+图标）时 antd 的
+                   Range 测量不适用；inline-block 让 text-overflow 生效 */
+                <Typography.Text code style={{ ...mono, display: 'inline-block', maxInlineSize: '60%', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {/* 非终端工具的 command=首个字符串参数（文件类=path）→ 挂定位；
+                      查询词等不像路径时 PathRevealAttach 原样透传（2026-12-10） */}
+                  {isTerm ? inline : (
+                    <PathRevealRegion>
+                      <PathRevealAttach raw={inline}>{inline}</PathRevealAttach>
+                    </PathRevealRegion>
+                  )}
                 </Typography.Text>
               ) : null}
               {s.ms != null && s.ms > 0 ? (

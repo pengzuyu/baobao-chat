@@ -26,6 +26,7 @@ import { getAgentBridge } from '../../agent/bridge';
 import { currentRoundItems, roundInterrupted, roundLlmCalls, roundQuestionOf, roundReplyRef, stagesFromStream, turnOpen } from '../agent/embedded';
 import { sendBotText } from '../api/im';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
+import { WorkspaceProvider } from '../../../shared/components/workspaceContext';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -1807,6 +1808,7 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
     );
   }
   return (
+    <WorkspaceProvider workspace={sessions?.find((x) => x.id === sid)?.workspace}>
     <div ref={rootRef} style={{ minWidth: 0 }}>
       <AgentProcessCard
         body={display}
@@ -1867,5 +1869,6 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
         }
       />
     </div>
+    </WorkspaceProvider>
   );
 }

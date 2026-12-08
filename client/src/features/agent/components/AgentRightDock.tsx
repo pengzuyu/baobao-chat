@@ -71,7 +71,7 @@ interface AgentRightDockProps {
 }
 
 /** tab 内容：单个子 agent 过程（kind/状态/摘要头 + 同款流渲染，内容区自滚动） */
-function RunProcessPanel({ runId, run }: { runId: string; run?: RunInfo }) {
+function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunInfo; sessionId: string }) {
   const { token } = theme.useToken();
   const items = useAgentStore((s) => s.sideStreams[runId]) ?? EMPTY_ITEMS;
   const running = run?.status === 'running';
@@ -154,7 +154,7 @@ function RunProcessPanel({ runId, run }: { runId: string; run?: RunInfo }) {
               {running ? '正在执行，过程即将出现…' : '暂无过程记录（该类型子任务不记录过程明细）'}
             </Typography.Text>
           ) : (
-            <AgentStreamView items={items} onRespond={() => undefined} active={running} />
+            <AgentStreamView items={items} onRespond={() => undefined} active={running} sessionId={sessionId} />
           )}
         </div>
       </div>
@@ -338,7 +338,7 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       key: tab.key,
       closable: true,
       label: <TabLabel title={tab.title} kind={run?.kind} running={run?.status === 'running'} sessionTitle={session.title} />,
-      children: <RunProcessPanel runId={tab.runId} run={run} />,
+      children: <RunProcessPanel runId={tab.runId} run={run} sessionId={session.id} />,
     };
   });
 

@@ -13,7 +13,9 @@
 import { memo, type ReactNode } from 'react';
 import { MdCode } from './MdCode';
 import { MdTable } from './MdTable';
+import { PathMenuProvider } from './PathReveal';
 import { renderInline } from './mdInline';
+import { useWorkspace } from './workspaceContext';
 
 /* ─────────────── 块级解析（GFM 子集） ─────────────── */
 
@@ -213,5 +215,12 @@ export const MarkdownText = memo(function MarkdownText({ text, blockRemoteImages
    * 默认 false，agent 流/im 卡/知识库文章零影响 */
   blockRemoteImages?: boolean;
 }) {
-  return <div className="agent-md">{renderBlocks(text.split('\n'), 'md', blockRemoteImages ?? false)}</div>;
+  // 输出定位（2026-12-10）：行内码路径的 hover 定位/右键菜单；相对路径基准取
+  // 会话工作目录 context（无 Provider=仅绝对路径可定位）
+  const workspace = useWorkspace();
+  return (
+    <PathMenuProvider workspace={workspace}>
+      <div className="agent-md">{renderBlocks(text.split('\n'), 'md', blockRemoteImages ?? false)}</div>
+    </PathMenuProvider>
+  );
 });

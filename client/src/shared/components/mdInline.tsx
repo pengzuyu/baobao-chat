@@ -5,6 +5,7 @@
  */
 
 import type { ReactNode } from 'react';
+import { PathCode } from './PathReveal';
 
 function safeHref(url: string): string | null {
   const u = url.trim();
@@ -27,7 +28,8 @@ export function renderInline(text: string, keyPrefix: string, blockImages = fals
     if (m.index > last) out.push(text.slice(last, m.index));
     const token = m[0];
     if (token.startsWith('`')) {
-      out.push(<code key={`${keyPrefix}-c${i}`}>{token.slice(1, -1)}</code>);
+      // 行内码：像文件路径 → 可定位（2026-12-10）；否则普通 <code>
+      out.push(<PathCode key={`${keyPrefix}-c${i}`} raw={token.slice(1, -1)} />);
     } else if (token.startsWith('**')) {
       out.push(<strong key={`${keyPrefix}-b${i}`}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith('~~')) {

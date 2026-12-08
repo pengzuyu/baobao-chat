@@ -54,7 +54,7 @@ import { formatFullTime, formatListTime } from '../../../shared/utils/time';
 import { displayPath } from '../utils/displayPath';
 import { embeddedSessionIds } from '../../im/agent/embedded';
 import { useAgentStore } from '../store/agent';
-import { RowContextMenu, type RowMenuAnchor } from './RowContextMenu';
+import { RowContextMenu, type RowMenuAnchor } from '../../../shared/components/RowContextMenu';
 
 /** 项目分组折叠态持久化（2026-11-25 用户报修：重开工作台/重启应用全量重置为展开）。
  *  值=折叠表 {项目路径: 是否收起}（与组件 collapsed state 同构），未记录=默认展开——

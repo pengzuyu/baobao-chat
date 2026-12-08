@@ -80,13 +80,10 @@ export const useFileCopyStore = create<FileCopyState>((set) => ({
     }),
 }));
 
-/** 「在 Finder 中显示」的平台措辞（Windows=资源管理器；Linux=文件管理器） */
-export function revealLabel(): string {
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  if (/Mac/i.test(ua)) return '在 Finder 中显示';
-  if (/Win/i.test(ua)) return '在文件资源管理器中显示';
-  return '在文件管理器中显示';
-}
+/** 「在 Finder 中显示」的平台措辞（Windows=资源管理器；Linux=文件管理器）——
+ *  2026-12-10 上提 shared/components/pathToken（输出流路径定位共用），此处转出保旧名 */
+import { revealLabel } from '../../../shared/components/pathToken';
+export { revealLabel };
 
 function notifyDone(path: string): void {
   const label = revealLabel();

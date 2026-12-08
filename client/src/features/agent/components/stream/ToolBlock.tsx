@@ -6,7 +6,8 @@
  * - 写入：行数/字节规模 + 内容预览
  * - 提问（ask_user）：展开体=ClarifyForm 选项作答
  * - 其余：参数摘要 + 结果
- * 行为口径延续 D19：运行中自动展开、结果落定自动收回头行（手动点击可翻转）；
+ * 行为口径延续 D19：运行中自动展开（挂载后仍在运行满 150ms 才展开——毫秒级跑完的
+ * 命令不出展开帧，2026-12-10）、结果落定自动收回头行（手动点击可翻转）；
  * blocked 8020-8026 红条带沿用。tool=skill 不达本组件（流分发走 SkillCard）。
  *
  * 2026-11-18 审批/澄清内嵌：门控请求（permission.request/clarify.request）不再
@@ -27,6 +28,7 @@
 import { memo, useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { Spin, Tag, Typography, theme } from 'antd';
 import { ChevronRight } from 'lucide-react';
+import { PathRevealAttach, PathRevealRegion } from '../../../../shared/components/PathReveal';
 import { RISK_LABELS } from '../../bridge/types';
 import type { StreamItem } from '../../store/agent';
 import { PermissionSettled, scopeLabel, type PermissionItem } from '../PermissionCard';
@@ -57,6 +59,9 @@ function formatDuration(ms?: number): string {
   if (ms === undefined) return '';
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 }
+
+/** 头行参数是文件路径的家族（read/write/edit 的 path/file_path 为绝对路径） */
+const FILE_FAMILIES = new Set(['fileRead', 'fileWrite', 'fileEdit']);
 
 /** 参数摘要：一行一键值（对象值 JSON 压缩，≤80 字符） */
 function summarizeArgs(args: Record<string, unknown>): string {
@@ -200,10 +205,24 @@ export const ToolBlock = memo(function ToolBlock({ item, permission, clarify }: 
   const permAllowed = !!permission && permission.outcome !== null && permission.outcome.decision === 'allow';
   const allowNote = permAllowed && running ? `已允许 · ${scopeLabel(permission.outcome === null ? undefined : permission.outcome.scope)}` : '';
 
-  // D19 自动折叠：运行中（含门控等待）展开、结果落定自动收回头行
-  const [open, setOpen] = useState(running || gatePending);
+  // D19 自动折叠：运行中（含门控等待）展开、结果落定自动收回头行。
+  // 2026-12-10 展开延迟一拍：运行中展开本身保留，但不在挂载那一帧就展开——
+  // 毫秒级跑完的命令（git status / pwd 之类）toolCall 与 toolResult 几乎同帧
+  // 到达，此前挂载即展开、下一拍又收回，用户看到「默认展开→闪一下结果→折叠」。
+  // 现在挂载后仍在运行满 150ms 才展开；门控等待不受延迟（等用户操作就该立刻可见）。
+  // 手动点开/收起：只在自动态翻转时接管，其余时候不碰用户的手动状态
+  const [open, setOpen] = useState(false);
   useEffect(() => {
-    setOpen(running || gatePending);
+    if (gatePending) {
+      setOpen(true);
+      return;
+    }
+    if (!running) {
+      setOpen(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setOpen(true), 150);
+    return () => window.clearTimeout(timer);
   }, [running, gatePending]);
 
   const meta = classifyTool(call.tool);
@@ -284,6 +303,7 @@ export const ToolBlock = memo(function ToolBlock({ item, permission, clarify }: 
   const { cmdRow, outRow } = useMonoRows();
 
   return (
+    <PathRevealRegion>
     <div
       style={{
         alignSelf: 'stretch',
@@ -327,13 +347,18 @@ export const ToolBlock = memo(function ToolBlock({ item, permission, clarify }: 
           </Tag>
         ) : null}
         {param ? (
-          <Typography.Text
-            code
-            copyable={false}
-            style={{ fontSize: 12, minWidth: 0, flexShrink: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', background: 'transparent', border: 'none', padding: 0 }}
-          >
-            {param}
-          </Typography.Text>
+          // 文件家族的 path/file_path 是绝对路径（工具回执口径）→ 挂定位（2026-12-10）：
+          // 容器包在 Typography.Text 外、Text 作 flex 子项保留截断；不像路径的参数
+          // （搜索词/命令）PathRevealAttach 原样透传
+          <PathRevealAttach raw={FILE_FAMILIES.has(meta.family) ? param : undefined}>
+            <Typography.Text
+              code
+              copyable={false}
+              style={{ fontSize: 12, display: 'inline-block', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', background: 'transparent', border: 'none', padding: 0 }}
+            >
+              {param}
+            </Typography.Text>
+          </PathRevealAttach>
         ) : null}
         {scale ? (
           <Typography.Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>
@@ -400,5 +425,6 @@ export const ToolBlock = memo(function ToolBlock({ item, permission, clarify }: 
         </div>
       ) : null}
     </div>
+    </PathRevealRegion>
   );
 });

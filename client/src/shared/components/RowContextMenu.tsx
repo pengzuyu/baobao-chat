@@ -1,7 +1,9 @@
 /**
- * 通用右键 / ⋯ 菜单浮层（D44 §5）：骨架提炼自 IM MsgContextMenu（IM 域组件不动）
- * ——portal 到 body + fixed 定位 + 渲染后测量翻转（靠右→左移、靠底→上移，留 8px
- * 安全边距）；菜单内容走 antd Menu（items/divider/danger 由调用方组装）。
+ * 通用右键 / ⋯ 菜单浮层（D44 §5，2026-12-10 自 features/agent 上提 shared）：
+ * 骨架提炼自 IM MsgContextMenu（IM 域组件不动）——portal 到 body + fixed 定位
+ * + 渲染后测量翻转（靠右→左移、靠底→上移，留 8px 安全边距）；菜单内容走 antd
+ * Menu（items/divider/danger 由调用方组装）。上提原因：shared 的 markdown 渲染
+ * 层（输出流路径定位）也要用，shared 不能 import features。
  * - anchor=null 不渲染；anchor 变化即按新锚点重定位（useLayoutEffect 先于绘制校正，
  *   无旧位闪烁）
  * - 关闭：Esc / 点空白（pointerdown capture，菜单内点击不误关）/ 任意滚动 /

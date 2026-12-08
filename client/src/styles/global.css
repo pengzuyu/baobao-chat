@@ -1075,6 +1075,61 @@ body.bbc-col-resizing {
   user-select: none;
 }
 
+/* 输出定位（2026-12-10）：路径形态的行内码/工具卡参数——定位小图标仅悬停显示，
+   右键菜单兜底；容器 inline-flex 不改行内排版（code 仍是 .agent-md code 样式） */
+.agent-md__path {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: baseline;
+}
+
+.agent-md__path > code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-md__path-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.agent-md__path:hover > .agent-md__path-btn,
+.agent-md__path:focus-within > .agent-md__path-btn {
+  display: inline-flex;
+}
+
+.agent-md__path-btn:hover {
+  background: var(--bbc-primary-light);
+}
+
+.agent-md__path-btn--off {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 工具卡头行（PathRevealAttach）：子节点是既有 Typography.Text code 样式，
+   容器只负责 hover 出图标，须能被父级 flex 收缩截断 */
+.agent-md__path--attach {
+  min-width: 0;
+  overflow: hidden;
+}
+
 .agent-md__a {
   color: var(--bbc-primary);
   text-decoration: none;

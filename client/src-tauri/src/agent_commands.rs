@@ -262,10 +262,56 @@ pub fn agent_save_attachment(
     Ok(json!({ "path": path.to_string_lossy() }))
 }
 
-/// 在文件管理器中定位文件（附件卡点击/预览定位；复用 opener 插件）
+/// 在文件管理器中定位文件（附件卡点击/预览定位/输出流路径定位；复用 opener 插件）。
+/// 2026-12-10：`~/` 展开（opener 的 canonicalize 不认波浪线，HOME 是壳侧事实）；
+/// 文件不存在给出中文提示而非 io::Error 原文（opener 的错误不带路径，用户看不出是哪个文件）
 #[tauri::command(async)]
 pub fn sys_reveal_path(path: String) -> Result<(), String> {
-    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    let resolved = expand_reveal_target(trimmed);
+    if !resolved.exists() {
+        return Err(format!("文件不存在或已被移动：{}", resolved.display()));
+    }
+    tauri_plugin_opener::reveal_item_in_dir(&resolved).map_err(|e| format!("定位失败：{e}"))
+}
+
+/// 定位目标解析：`~`/`~/x` 按 HOME 展开，其余原样（相对路径按进程 cwd——前端已按
+/// 会话 workspace 拼好绝对路径才调此处）
+fn expand_reveal_target(trimmed: &str) -> PathBuf {
+    if trimmed == "~" {
+        return std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        return std::path::Path::new(&home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::expand_reveal_target;
+
+    #[test]
+    fn absolute_passes_through() {
+        assert_eq!(expand_reveal_target("/Users/x/a b.txt"), std::path::PathBuf::from("/Users/x/a b.txt"));
+        assert_eq!(expand_reveal_target("src/a.rs"), std::path::PathBuf::from("src/a.rs"));
+    }
+
+    #[test]
+    fn tilde_expands_under_home() {
+        // 不改进程 HOME（并行测试互扰）：只断言展开结果以 HOME 为前缀且保留余段
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let got = expand_reveal_target("~/Desktop/a.txt");
+        assert!(got.starts_with(&home), "{got:?} 不以 {home:?} 开头");
+        assert!(got.ends_with("Desktop/a.txt"), "{got:?}");
+        assert_eq!(expand_reveal_target("~"), std::path::PathBuf::from(&home));
+        // `~user/` 不是本机语义，原样不当波浪线展开
+        assert_eq!(expand_reveal_target("~x/a"), std::path::PathBuf::from("~x/a"));
+    }
 }
 
 /// 拖入文件路径 → webview asset scope 运行时授权（发布管理页拖拽上传用：
