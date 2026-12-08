@@ -1460,7 +1460,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
 
   forgetProject: async (id) => {
-    set((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== id) }));
+    set((s) => {
+      // 登记删除后 RT session.list 对这些会话查不出 workspace（LEFT JOIN agent_workspace
+      // 落空返回 ""），但只在下次全量加载生效——内存快照必须同步清路径对齐，否则会话
+      // 仍带旧路径进分组兜底，项目行「移除成功但页面不消失」（2026-12-08 用户报修）
+      const gone = s.workspaces.find((w) => w.id === id)?.path;
+      return {
+        workspaces: s.workspaces.filter((w) => w.id !== id),
+        sessions: gone ? s.sessions.map((x) => (x.workspace === gone ? { ...x, workspace: '' } : x)) : s.sessions,
+      };
+    });
     await bridge.forgetWorkspace(id).catch(() => undefined);
   },
 
