@@ -23,11 +23,12 @@ import type {
   SessionStatus,
   TurnUsage,
 } from '../bridge/types';
-import { DEFAULT_PERMISSION_MODE, parseToolArgs } from '../bridge/types';
-import type { AttachmentPayload, TurnEndInfo, UsageTotals, RollbackUsage } from '../bridge/types';
+import { DEFAULT_PERMISSION_MODE, parseErrorDetail, parseToolArgs } from '../bridge/types';
+import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
-import { DEFAULT_MODEL_KEY, readModelPref, resolveRememberedModel, writeModelPref } from '../utils/modelPref';
+import { DEFAULT_MODEL_KEY, isModelPrefStale, readModelPref, resolveRememberedModel, writeModelPref, modelLabelOfRef } from '../utils/modelPref';
+import { fetchModelProviders, type ModelProvider, type ModelProviderRegistry } from '../api/modelProviders';
 import type { StripItem } from '../../../shared/attachments/components';
 import { directRefModel, resolveContextWindow, upstreamModel } from '../../../shared/utils/modelContext';
 
@@ -116,7 +117,17 @@ export type StreamItem =
   /** 错误卡（error NTF 投影：8011 模型不可用/流中断、8010 超限等；2026-11-23 起
    *  随 turn.error WAL 行持久化——重开会话回放保留，用户能看到 agent 为何没回复；
    *  旧 WAL 行无此类型，历史错误轮照旧只剩用户消息） */
-  | { kind: 'error'; key: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo };
+  | {
+      kind: 'error';
+      key: string;
+      code: number;
+      message: string;
+      fatal: boolean;
+      turn?: TurnEndInfo;
+      /** 模型错误的结构化详情（2026-12-06 模型直连；错误卡据此出类别标题与建议动作。
+       *  旧 WAL 行与旧运行时没有） */
+      detail?: ErrorDetail;
+    };
 
 /**
  * 右栏内容坞 tab（D33 2026-11-19 修订：右栏通用化为可扩展内容区）：
@@ -196,7 +207,7 @@ interface AgentState {
   /** sessionId → 历史已回填完毕（新建会话即置；loadHistoryIfEmpty 结束置，成败都置）。
    *  区分「真空会话」与「历史还没加载完」——工作台据此决定输入框居中（空）还是沉底 */
   historyLoadedBySession: Record<string, boolean>;
-  /** sessionId → 当前模型选择（model.switched 维护）：DEFAULT_MODEL_KEY=公司默认档 /
+  /** sessionId → 当前模型选择（model.switched 维护）：DEFAULT_MODEL_KEY=默认模型 /
    *  'p:<id>:<model>'=直达引用（2026-11-26 对话档位单档化：快/强档位退役） */
   modelBySession: Record<string, string>;
   /** sessionId → 最近一轮 LLM 用量（stream.done；D36 增 cached/model——输入框状态条） */
@@ -248,6 +259,19 @@ interface AgentState {
   modelPref: string;
   setModelPref: (model: string) => void;
 
+  /** 本机模型供应商清单与本地默认模型（2026-12-06 模型直连；ai_provider_list 壳命令）。
+   *  单源——模型选择器、建会话页、定时任务、错误卡都从这里取，供应商页增删改后
+   *  loadProviders 刷新（取代此前各页各自请求 + 模块级缓存）。
+   *  undefined = 尚未加载或拉取失败（未登录/非壳环境）；[]= 已加载但没有供应商 */
+  providers: ModelProvider[] | undefined;
+  defaultModel: string | null;
+  /** 拉取清单；顺带做常用模型失效自愈（记住的直达引用已不在清单 → 回退默认）。
+   *  失败静默保持未加载态，不武断改写偏好 */
+  loadProviders: () => Promise<void>;
+  /** 指定会话切模型（错误卡「换模型」；model 缺省=回默认模型）。与 switchModel 的区别：
+   *  不依赖 activeSessionId，且返回 Promise——切换失败要能被调用方知道 */
+  switchModelFor: (sessionId: string, model?: string) => Promise<void>;
+
   /** D36：模型上下文上限本机覆盖（键=小写模型 ID；仅本机 localStorage，不落服务端）。
    *  与内置预设共同服务输入框状态条占比；设置 · Agent 可编辑 */
   modelContextOverrides: Record<string, number>;
@@ -272,7 +296,7 @@ interface AgentState {
    *  title 可选初始标题——IM embedded 来源名「与xxx的对话」/「xxx · 群聊」；
    *  origin 场景来源（2026-11-23）：embedded 专用，runtime 注入场景段；
    *  model 三态（2026-11-26 单档化）：缺省=跟随本地常用模型（含失效自愈）/
-   *  null=显式公司默认档 / 字符串=直达引用 p:<id>:<model> */
+   *  null=显式默认模型 / 字符串=直达引用 p:<id>:<model> */
   createSession: (opts?: { workspace?: string; mode?: PermissionMode; model?: string | null; title?: string; origin?: import('../bridge/types').SessionOriginInfo }) => Promise<import('../bridge/types').AgentSessionMeta>;
   /** 手动重命名（2026-11-24 行内编辑提交；RT 落库回最终标题——显式名不受
    *  首条消息占位派生覆盖） */
@@ -294,7 +318,7 @@ interface AgentState {
   stopSession: (sessionId: string) => void;
   /** 中断当前会话的轮（2026-11-11：取代旧暂停/恢复——收口 idle，会话保留可继续追问） */
   stopActive: () => void;
-  /** 回合续跑（2026-12-02）：上一回合因模型/网关失败中断后原样重发（不追加用户消息，
+  /** 回合续跑（2026-12-02）：上一回合因模型错误失败中断后原样重发（不追加用户消息，
    *  历史完整）。被拒（上一回合已正常结束/会话不存在）落系统提示行 */
   resumeTurn: (sessionId: string) => void;
   /** 首条消息派生标题（占位判定 + renameSession 落库；embedded 显式标题不覆盖） */
@@ -302,7 +326,7 @@ interface AgentState {
   endActive: () => void;
   emergencyStop: () => void;
   setMode: (mode: PermissionMode) => void;
-  /** 会话内切换模型（model=直达引用 p:<id>:<model>；缺省=回公司默认档；回执
+  /** 会话内切换模型（model=直达引用 p:<id>:<model>；缺省=回默认模型；回执
    *  modelSwitched 事件驱动 UI，并同步本地常用模型） */
   switchModel: (model?: string) => void;
   /** D19 拉取项目登记表 */
@@ -587,10 +611,18 @@ function freedTokensText(freedTokens: number): string {
   return '';
 }
 
-function compactionHint(freedTokens: number, degraded: boolean, mode?: CompactionMode): string {
+function compactionHint(
+  freedTokens: number,
+  degraded: boolean,
+  mode?: CompactionMode,
+  degradedReason?: string,
+): string {
   const freed = freedTokensText(freedTokens);
   if (degraded) {
-    return `已压缩上下文（摘要模型未响应，改用机械整理的交接摘要）${freed ? `，${freed}` : ''}`;
+    // 失败原因随事件与 WAL 透出（2026-12-06：此前只说「失败」，是密钥错还是超时无从判断）
+    const why = degradedReason?.trim();
+    const reason = why ? `：${why.length > 120 ? `${why.slice(0, 120)}…` : why}` : '';
+    return `已压缩上下文（摘要模型未响应${reason}，改用机械整理的交接摘要）${freed ? `，${freed}` : ''}`;
   }
   if (mode === 'prune') return freed ? `已清理早期工具输出，${freed}` : '已整理早期工具输出';
   if (mode === 'summarize') return `已压缩上下文（更早的对话整理成摘要）${freed ? `，${freed}` : ''}`;
@@ -628,8 +660,17 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
     case 'reasoning':
       return { kind: 'reasoning', key: `h-r${i}`, text: it.text, streaming: false };
     case 'error':
-      // 回合级信息随行带回（2026-12-02）：错误终止了回合时收尾卡带重试入口
-      return { kind: 'error', key: `h-e${i}`, code: it.code, message: it.message, fatal: it.fatal, turn: it.turn };
+      // 回合级信息随行带回（2026-12-02）：错误终止了回合时收尾卡带重试入口；
+      // detail 键名两种形态都认（历史回执 camelCase 原样透传）
+      return {
+        kind: 'error',
+        key: `h-e${i}`,
+        code: it.code,
+        message: it.message,
+        fatal: it.fatal,
+        turn: it.turn,
+        detail: parseErrorDetail(it.detail),
+      };
     case 'turnTruncated':
       return { kind: 'system', key: `h-t${i}`, text: TRUNCATED_HINT };
     case 'turnLimit':
@@ -644,7 +685,7 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
       return {
         kind: 'system',
         key: `h-c${i}`,
-        text: compactionHint(it.freedTokens, it.degraded, it.mode),
+        text: compactionHint(it.freedTokens, it.degraded, it.mode, it.degradedReason),
         summary: it.summary,
       };
     case 'tool':
@@ -865,6 +906,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   streams: {},
   historyLoadedBySession: {},
   modelBySession: {},
+  providers: undefined,
+  defaultModel: null,
   usageBySession: {},
   usageTotalsBySession: {},
   runsBySession: {},
@@ -1003,13 +1046,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // D19：workspace 缺省=日常对话（空串，无工作目录——文件/命令类工具不可用，
     // 记忆恒用户级）；项目会话由 openProject 传入目录。
     // model 三态（2026-11-26 单档化，取代原 settings.ai_default 服务端默认模型）：
-    // 缺省=跟随本地常用模型（直达引用建会话前校验，失效回退公司默认并改写偏好）/
-    // null=显式公司默认档 / 字符串=直达引用（调用方保证来自当前供应商清单）
+    // 缺省=跟随本地常用模型（直达引用建会话前校验，失效回退默认并改写偏好）/
+    // null=显式默认模型 / 字符串=直达引用（调用方保证来自本机供应商清单）
     let model: string | undefined;
     if (typeof opts?.model === 'string') {
       model = opts.model;
     } else if (opts?.model === undefined) {
-      const remembered = await resolveRememberedModel(get().modelPref);
+      // 清单未加载先拉一次（本机 IPC，毫秒级）——失效判定要有清单才下得了结论
+      if (!get().providers) await get().loadProviders();
+      const remembered = resolveRememberedModel(get().modelPref, get().providers);
       if (remembered === undefined && get().modelPref !== DEFAULT_MODEL_KEY) set({ modelPref: DEFAULT_MODEL_KEY });
       model = remembered;
     }
@@ -1317,6 +1362,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     void bridge.switchModel(sid, model).catch(() => undefined);
   },
 
+  switchModelFor: async (sessionId, model) => {
+    await bridge.switchModel(sessionId, model);
+    // 回执事件 modelSwitched 也会置这两项；这里先置，调用方紧接着的续跑带上新模型
+    set((s) => ({ modelBySession: { ...s.modelBySession, [sessionId]: model ?? DEFAULT_MODEL_KEY }, modelPref: model ?? DEFAULT_MODEL_KEY }));
+  },
+
+  loadProviders: async () => {
+    let registry: ModelProviderRegistry;
+    try {
+      registry = await fetchModelProviders();
+    } catch {
+      return; // 未登录/壳异常：保持未加载态，不武断改写偏好
+    }
+    set({ providers: registry.providers, defaultModel: registry.defaultModel });
+    const st = get();
+    if (isModelPrefStale(st.modelPref, registry.providers)) st.setModelPref(DEFAULT_MODEL_KEY);
+  },
+
   loadWorkspaces: async () => {
     set({ workspacesLoading: true });
     await bridge
@@ -1481,6 +1544,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             message: event.message,
             fatal: event.fatal,
             turn: event.turn,
+            detail: event.detail,
           };
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
@@ -1520,7 +1584,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             if (idx >= 0) list.splice(idx, 1);
             return { streams: { ...s.streams, [event.sessionId]: list } };
           }
-          const hint = compactionHint(event.freedTokens, event.degraded, event.mode);
+          const hint = compactionHint(event.freedTokens, event.degraded, event.mode, event.degradedReason);
           if (idx >= 0) {
             const found = list[idx];
             if (found.kind === 'system') list[idx] = { ...found, text: hint, summary: event.summary };
@@ -1557,7 +1621,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           const cleared = cur ? voidPendingGates(cur) : undefined;
           let streams = cleared && cleared !== cur ? { ...s.streams, [event.sessionId]: cleared } : s.streams;
           // 非干净收口的流尾提示（2026-12-02 回合生命周期）：步数耗尽 / 输出截断 /
-          // 用户中断；模型/网关失败的收尾卡由 error 事件自带（turn 字段），不在此重复
+          // 用户中断；模型错误的收尾卡由 error 事件自带（turn 字段），不在此重复
           const hint =
             event.reason === 'user-interrupt'
               ? { text: INTERRUPTED_HINT, reason: 'user-interrupt' as const }
@@ -1640,6 +1704,23 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 时间线插话打扰阅读）；仅更新会话模型状态。
           // 2026-11-26 选择即记住：会话内切换同步更新本地常用模型，新建会话沿用
           const model = event.modelOverride ?? DEFAULT_MODEL_KEY;
+          // 失效自愈（2026-12-06 模型直连）：会话原来指向的模型已不在供应商清单里，
+          // 运行时在回合开始/续跑时回退到默认模型。用户没点过切换，必须说一声——
+          // 否则下一条回复悄悄换了模型。落一行系统提示；不动常用模型（这不是用户选择）
+          if (event.reason === 'stale') {
+            const cur = s.streams[event.sessionId] ?? [];
+            const name = modelLabelOfRef(s.defaultModel ?? '', s.providers);
+            return {
+              modelBySession: { ...s.modelBySession, [event.sessionId]: model },
+              streams: {
+                ...s.streams,
+                [event.sessionId]: [
+                  ...cur,
+                  { kind: 'system', key: nextKey('sys'), text: `会话原来使用的模型已不在供应商清单，已改用默认模型${name ? ` ${name}` : ''}` },
+                ],
+              },
+            };
+          }
           return {
             modelBySession: { ...s.modelBySession, [event.sessionId]: model },
             modelPref: model,

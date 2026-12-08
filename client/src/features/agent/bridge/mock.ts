@@ -265,7 +265,7 @@ export class MockAgentBridge implements AgentBridge {
     await delay(120);
     const meta = this.sessions.find((s) => s.id === sessionId);
     if (meta) {
-      // 单档化（2026-11-26）：切换只在「直达引用 / 公司默认档」两态间
+      // 单档化（2026-11-26）：切换只在「直达引用 / 默认模型」两态间
       meta.modelOverride = model;
       meta.updatedAt = Date.now();
     }

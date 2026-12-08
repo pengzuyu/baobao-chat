@@ -20,7 +20,7 @@ pub struct SessionRow {
     /// ask | auto-edit | full-auto
     pub mode: String,
     /// 会话级模型直达引用（0023 多供应商；p:<provider_id>:<model>）。
-    /// NULL=公司默认档 bbc-default（2026-11-26 单档化：档位列 model_policy 退役——
+    /// NULL=本地默认模型（2026-12-06 模型直连后无公司默认档；2026-11-26 单档化：档位列 model_policy 退役——
     /// 001 基线直改不迁移，存量库残留列带 DEFAULT 'auto'，本模块不再读写）；
     /// 仅作用于主循环对话模型（002 迁移增列）。
     pub model_override: Option<String>,
@@ -121,7 +121,7 @@ impl Store {
         Ok(n as u32)
     }
 
-    /// 模型选择回写（model.switch 持久化；override None=清直达引用回公司默认档）。
+    /// 模型选择回写（model.switch 持久化；override None=清直达引用回本地默认模型）。
     /// 不触碰已退役的档位列（存量库残留 NOT NULL DEFAULT 'auto'，不写即沿用缺省）。
     pub fn update_session_model(
         &self,

@@ -82,7 +82,7 @@ pub struct RollbackOutcome {
 pub struct StartParams {
     pub workspace: String,
     pub mode: PermissionMode,
-    /// 会话级模型直达引用（0023：p:<provider_id>:<model>；None=公司默认档）
+    /// 会话级模型直达引用（0023：p:<provider_id>:<model>；None=本地默认模型）
     pub model_override: Option<String>,
     pub title: String,
     /// 崩溃恢复产物（session.start 带 historyRef 时由装配层先行 recover；
@@ -145,6 +145,9 @@ pub struct SessionManager {
     hub: Arc<crate::bg_hub::BgHub>,
     /// D19 会话工作区表（bin 装配时与 tools 管线共享同一实例；start/end 维护）
     pub workspaces: SessionWorkspaces,
+    /// 供应商注册表句柄（2026-12-06 模型直连）：bin 装配时与模型客户端共享同一
+    /// 实例；start 时注入 runner（错误卡定位行、失效引用自愈）
+    pub models: Option<bbrt_aigw::ModelRegistryHandle>,
 }
 
 impl SessionManager {
@@ -158,6 +161,7 @@ impl SessionManager {
             clarify_tx: Mutex::new(HashMap::new()),
             hub: Arc::new(crate::bg_hub::BgHub::new()),
             workspaces: SessionWorkspaces::new(),
+            models: None,
         }
     }
 
@@ -258,6 +262,7 @@ impl SessionManager {
         // 后台任务中枢注入（D16 §5：经 manager 的会话恒可后台；
         // raw runner（测试/嵌入式）保持 None=退化）
         runner.bg_hub = Some(self.hub.clone());
+        runner.models = self.models.clone();
         // D35 定时任务：无人值守（审批等待已改全链不超时，2026-11-25 拍板，
         // approval_timeout_secs 窗口随之退役）
         runner.unattended = p.unattended;
@@ -319,12 +324,22 @@ impl SessionManager {
             .map(|rep| rep.response_under_current_model)
             .unwrap_or(false);
         runner.model_responded.store(responded, Ordering::Relaxed);
-        if let Some(host) = self.context_windows.lock().unwrap().get(&session_id).cloned() {
+        if let Some(host) = self
+            .context_windows
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .cloned()
+        {
             let applied = host.from_ref || responded;
             if applied {
                 *runner.context_window.write().unwrap() = host.window;
             }
-            self.log_window(&session_id, &host, if applied { "start" } else { "rejected" });
+            self.log_window(
+                &session_id,
+                &host,
+                if applied { "start" } else { "rejected" },
+            );
         }
         let window_handle = runner.context_window_handle();
         let responded_handle = runner.model_responded_handle();
@@ -592,7 +607,7 @@ impl SessionManager {
     /// 事件 + WAL。turn 进行中（runner 被取走）返回 Busy——排队切换随
     /// 阶段二登记（切换通常发生在空闲的设置面板场景，v0.1 空闲即切）。
     /// session_id None=全部活跃会话；同引用幂等不产生事件。
-    /// model_override：Some(p:<id>:<model>)=直达引用，None=回公司默认档
+    /// model_override：Some(p:<供应商ID>:<模型>)=直达引用，None=回本地默认模型
     /// （2026-11-26 单档化：档位参数退役）。
     pub fn switch_model(
         &self,
@@ -629,26 +644,23 @@ impl SessionManager {
             // 换模型后视觉降级标记失效（新模型可能支持图片输入，重新尝试）
             runner.reset_vision();
             // 新模型的窗口未知：清空回落默认值、清「已响应」标记，待套用表同步
-            // 作废——等宿主按新模型重新通报（直达引用的通报随切换即到；默认档
+            // 作废——等宿主按新模型重新通报（直达引用的通报随切换即到；默认模型
             // 要等下一次响应里上游回报名）
             *runner.context_window.write().unwrap() = None;
             runner.model_responded.store(false, Ordering::Relaxed);
-            self.context_windows
-                .lock()
-                .unwrap()
-                .insert(
-                    sid.clone(),
-                    HostWindow {
-                        window: None,
-                        from_ref: false,
-                        model: String::new(),
-                    },
-                );
+            self.context_windows.lock().unwrap().insert(
+                sid.clone(),
+                HostWindow {
+                    window: None,
+                    from_ref: false,
+                    model: String::new(),
+                },
+            );
             // 会话模型登记同步推给工具层（vision_analyze 看图跟随新模型）
             let effective = runner
                 .model_override
                 .clone()
-                .unwrap_or_else(|| crate::DEFAULT_MODEL_ALIAS.to_string());
+                .unwrap_or_else(|| crate::DEFAULT_MODEL_REF.to_string());
             self.deps.tools.set_session_model(&sid, &effective);
             drop(guard);
             // 持久化（修既有缺陷：此前切换不回写 agent_session，重启即丢）

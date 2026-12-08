@@ -80,16 +80,10 @@ export const qk = {
     agentPolicy: ['admin', 'policy', 'agent'] as const,
     /** 敏感词列表 ['admin','words',cursor]（增删后前缀 ['admin','words'] 失效） */
     words: (cursor: string = ''): QueryKeyRO => ['admin', 'words', cursor],
-    /** 用量汇总 ['admin','usage',days] */
-    usage: (days: number = 7): QueryKeyRO => ['admin', 'usage', days],
     /** 审计时间线 ['admin','audit',cursor]（管理写操作后前缀 ['admin','audit'] 失效） */
     audit: (cursor: string = ''): QueryKeyRO => ['admin', 'audit', cursor],
     /** 权限点字典 ['admin','permPoints']（API-ADM-02 服务端权威清单；版本演进时失效重拉） */
     permPoints: ['admin', 'permPoints'] as const,
-    /** AI 供应商列表 ['admin','aiProviders']（0023；CRUD 后失效） */
-    aiProviders: ['admin', 'aiProviders'] as const,
-    /** 默认档路由 ['admin','aiRoutes']（PUT 后失效） */
-    aiRoutes: ['admin', 'aiRoutes'] as const,
   },
 } as const;
 

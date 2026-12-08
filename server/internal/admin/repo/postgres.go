@@ -1,5 +1,5 @@
-// adminrepo PG 实现：admin_audit_action（迁移 0010）+ sensitive_word（迁移 0006）+
-// ai_usage_hourly 聚合（aigw 域表，阶段一务实直读，登记见 repo.go UsageReader）。
+// adminrepo PG 实现：admin_audit_action（迁移 0010）+ sensitive_word（迁移 0006）。
+// （ai_usage_hourly 用量聚合随服务端 AI 网关于 2026-12-06 退役；表保留不删、只停写）
 // RLS：依赖连接池会话级 app.tenant=1 兜底；查询仍显式携带 tenant 条件，双保险。
 package adminrepo
 
@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/baobaochat/server/internal/admin/api"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
 )
 
@@ -37,7 +36,6 @@ type Postgres struct {
 }
 
 var _ Repo = (*Postgres)(nil)
-var _ UsageReader = (*Postgres)(nil)
 
 // NewPostgres 构造（返回接口类型）
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
@@ -225,33 +223,6 @@ func (p *Postgres) invalidateWordCache() {
 	p.wordMu.Lock()
 	p.wordCache, p.wordLoaded = nil, false
 	p.wordMu.Unlock()
-}
-
-// ── 用量（ai_usage_hourly 聚合；阶段一务实直读 aigw 域表，登记）──
-
-// UsageRows 近 days 日逐 (date,tier,scene) 聚合行
-func (p *Postgres) UsageRows(ctx context.Context, tenantID int64, days int) ([]adminapi.UsageRow, error) {
-	since := time.Now().UTC().AddDate(0, 0, -(days - 1)).Truncate(24 * time.Hour)
-	rows, err := p.pool.Query(ctx, `
-		SELECT to_char(date_trunc('day', hour_bucket), 'YYYY-MM-DD') AS d, tier, scene,
-			sum(requests), sum(prompt_tokens), sum(completion_tokens), sum(total_tokens)
-		FROM ai_usage_hourly
-		WHERE tenant_id=$1 AND hour_bucket >= $2
-		GROUP BY 1, 2, 3
-		ORDER BY 1`, tenantID, since)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []adminapi.UsageRow{}
-	for rows.Next() {
-		var r adminapi.UsageRow
-		if err := rows.Scan(&r.Date, &r.Tier, &r.Scene, &r.Requests, &r.PromptTokens, &r.CompletionTokens, &r.TotalTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
 }
 
 // nullTime 零值时间落 NULL（created_at 交库端 now()）

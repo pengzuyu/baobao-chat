@@ -94,5 +94,5 @@ wscat "ws://localhost:8080/ws/connect?token=<access>&did=dev-1"
 - [ ] seq 分配 → Redis INCR（现 PG 行锁 UPDATE 原子分配；启动对齐 max(seq)+1）
 - [ ] 事件总线 → NATS/Redis Streams（接口不变）；audit 死信接告警
 - [ ] 限流三档（租户/用户/Agent）接 Redis；WS 在线状态 `t:{tid}:online:{uid}`
-- [ ] 其余模块（file/doc/kb/eco/admin/audit/notify/aigw）按 D02 §2 表补齐
+- [ ] 其余模块（file/doc/kb/eco/admin/audit/notify）按 D02 §2 表补齐
 - [ ] 契约 golden JSON（test/contract）与 RLS 强制测试基类（D02 §9）

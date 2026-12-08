@@ -4,6 +4,9 @@
 // aud = 其 MCP 端点 URL，corp/aigw 以保留逻辑受众收编；内部 HS256 agent 票退役，
 // authjwt 仅保留主 access（用户身份）。
 //
+// 2026-12-06 服务端 AI 网关退役（模型由客户端直连用户自配供应商）：aigw 验证端不复
+// 存在，下文提到 aigw 的地方是历史背景；AudAigw 仅作签发白名单保留（见常量注释）。
+//
 // 本包职责与形状（D38 §4.1）：
 //   - Issuer：签发（auth service 经 Options.AgentSigner 注入，逐受众一张）；
 //   - Verifier：验签并映射回 authjwt.Claims 形状——验签方式换、claims 结构不变，
@@ -40,6 +43,10 @@ import (
 // PUBLIC_URL 在不同部署形态下不一致，URL 受众在内部端点上有对不齐的坑。
 const (
 	AudCorp = "bbc-corp"
+
+	// AudAigw 服务端 AI 网关已于 2026-12-06 退役，本受众不再有验证端。常量与
+	// ValidAudience 的放行**必须保留**：现网旧客户端换票时仍申领它，拒签会让整批
+	// 换票失败（1015 连坐）、公司 MCP 跟着 401——新旧客户端混布期间靠它过渡
 	AudAigw = "bbc-aigw"
 )
 

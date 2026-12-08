@@ -252,13 +252,116 @@ pub enum SubagentTraceItem {
     },
 }
 
-/// 模型切档原因（model.switched：auto/user/降档）
+/// 模型切档原因（model.switched）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelSwitchReason {
+    /// 运行时自动切换
     Auto,
+    /// 用户切换
     User,
+    /// 降档
     Downgrade,
+    /// 会话原模型已解析不到（供应商被删、旧会话指向已退役的供应商），运行时回落
+    /// 本地默认模型（2026-12-06）。单列是为了让前端提示「模型已变更」——这是用户
+    /// 没主动做的变更，不能悄悄发生
+    Stale,
+}
+
+/// 模型调用失败的结构化详情（2026-12-06 模型直连）：错误事件与 `turn.error` 历史条目
+/// 可选携带。此前所有模型错误压成一个 8011 加一句笼统文案，密钥无效、余额不足、
+/// 模型不存在、地址填错在界面上长得一样，也没有「去哪儿修」的依据。前端据
+/// `reason` 出标题与建议动作，据 `retryable` 决定出不出「重试」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorDetail {
+    /// 错误类别稳定标识（前端映射表的键，不要随意改拼写）：not_configured / auth /
+    /// billing / rate_limit / model_not_found / content_blocked / context_overflow /
+    /// bad_request / server_error / overloaded / connect_failed / timeout / tls /
+    /// bad_endpoint / stream_interrupted / protocol / unknown
+    pub reason: String,
+    /// 上游 HTTP 状态码（连接失败、证书、未配置等本地错误没有）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// 上游错误体里的 code / type（原样，可能为空）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_code: String,
+    /// 上游原文摘要（去网页标签、压单行、截断；密钥已替换为掩码）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_message: String,
+    /// 出错的供应商（「去设置」按 providerId 定位到该条）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// 供应商主机名（不带完整地址与密钥）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// 原样重发是否有机会成功：false=确定性错误，重试无效
+    pub retryable: bool,
+    /// 本步骤已自动重试次数
+    pub attempts: u32,
+    /// 上游点名的请求参数（如 `max_tokens`、`thinking`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+}
+
+/// 供应商下的一个模型（`model.providers` 下发项）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderModelWire {
+    /// 模型 ID（即模型引用的第三段，发往上游的模型名）
+    pub id: String,
+    /// 界面显示名（缺省显示 ID）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// 一个 OpenAI 兼容供应商（`model.providers` 下发项）。地址与密钥出自同一条记录，
+/// 运行时按模型引用解析——不存在「密钥发往别家主机」的组合。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderWire {
+    /// 供应商 ID（本地 uuid；模型引用 `p:<id>:<model>` 的第二段）
+    pub id: String,
+    pub name: String,
+    /// OpenAI 兼容根地址，**需自带版本路径**（如 `https://api.deepseek.com/v1`）
+    pub base_url: String,
+    /// 用户 API Key（明文；仅经本 stdin 通道下发，不过 WebView、不落运行时磁盘）
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub models: Vec<ModelProviderModelWire>,
+    /// 接口习惯（画像标识；2026-12-07 供应商适配层）：思考参数形态、历史思考回传、
+    /// 流式思考字段名、错误码按哪一家的习惯处理。空 = 按地址识别；旧壳不带此字段
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+}
+
+/// 测试连接结果四态（`model.probe.result`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStatus {
+    /// 2xx 且返回模型清单
+    Ok,
+    /// 密钥无效、无权限或欠费（401 / 402 / 403）
+    Rejected,
+    /// 连不上、超时、证书、限流等：没验成，不等于密钥错
+    Unverifiable,
+    /// 接口地址不对（返回了网页、泛化 404）
+    BadEndpoint,
+}
+
+/// 测试连接失败原因
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeError {
+    /// 错误类别标识（同 [`ErrorDetail::reason`]）
+    pub reason: String,
+    /// 给人看的一句话（含上游原文，密钥已掩码）
+    pub message: String,
 }
 
 /// 上下文窗口的解析来源（model.context_window）：ref=按会话直达引用里的模型名
@@ -440,8 +543,8 @@ pub struct SessionListItem {
     /// embedded 会话来源聊天 ID（None=非 embedded；「回到聊天」按钮兜底数据源）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv_id: Option<String>,
-    /// 会话级模型直达引用（p:<provider>:<model>；缺省=公司默认档 bbc-default——
-    /// 2026-11-26 单档化：快/强档位与 model_policy 字段退役）
+    /// 会话级模型直达引用（p:<供应商ID>:<模型>；缺省=本地默认模型——2026-12-06
+    /// 模型直连：公司默认档退役，供应商由用户自配）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
     pub status: String,
@@ -507,8 +610,8 @@ pub enum HistoryItem {
     /// 同一词。D33 思考回放批次：纯聊天轮过程区不再重开即丢）
     #[serde(rename = "reasoning")]
     Reasoning { text: String },
-    /// 回合错误（turn.error WAL 行投影：8011 模型不可用/流中断、8010 超限等——
-    /// 重开回放保留错误卡，用户能看到 agent 为何没回复；旧 WAL 行无此类型）
+    /// 回合错误（turn.error WAL 行投影：8011 模型不可用/流中断、8010 超限、8013 未配置
+    /// 供应商等——重开回放保留错误卡，用户能看到 agent 为何没回复；旧 WAL 行无此类型）
     #[serde(rename = "error", rename_all = "camelCase")]
     Error {
         code: u32,
@@ -517,6 +620,9 @@ pub enum HistoryItem {
         /// 该错误是否终止了回合及其回合级信息（旧 WAL 行缺省 None=仅错误行）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnEndInfo>,
+        /// 模型调用失败的结构化详情（旧 WAL 行缺省 None）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
     },
     /// 回合步数收口（turn.limit WAL 行投影；2026-12-01 步数上限软化：不再
     /// paused 卡死——收口 idle+提示卡，重开回放保留提示，用户能看到上轮
@@ -550,6 +656,9 @@ pub enum HistoryItem {
         /// 摘要正文（方式为 summarize 时有；界面「查看摘要」用）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// 退化原因（compaction.done 行的 degraded_reason；旧行缺省）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded_reason: Option<String>,
     },
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
@@ -698,10 +807,10 @@ pub enum HostToRuntime {
         /// agent_workspace 并回填 session.workspace_id，工具沙箱根=该目录）
         workspace: String,
         mode: PermissionMode,
-        /// 会话级模型直达引用（0023 多供应商）：p:<provider_id>:<model>；
-        /// 缺省=公司默认档 bbc-default（2026-11-26 单档化：model_policy 字段退役，
-        /// 会话不再有档位——有引用走引用，没有走默认档）。仅主循环对话模型，
-        /// 内部辅助调用恒走默认档
+        /// 会话级模型直达引用（0023 多供应商）：p:<供应商ID>:<模型>；
+        /// 缺省=本地默认模型（2026-12-06 模型直连：公司默认档退役，供应商由用户
+        /// 自配、经 model.providers 下发）。仅主循环对话模型，内部辅助调用恒走
+        /// 默认模型
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default)]
@@ -794,11 +903,37 @@ pub enum HostToRuntime {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         /// 直达引用（0023）：非空=切到 p:<id>:<model>；
-        /// null/缺省=清除 override 回公司默认档（2026-11-26 单档化：档位字段 to 退役）
+        /// null/缺省=清除 override 回本地默认模型（2026-11-26 单档化：档位字段 to 退役）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+
+    /// 供应商清单整代下发（NTF 无回执；2026-12-06 模型直连）：用户在设置页配置的
+    /// OpenAI 兼容供应商，宿主落盘后推给运行时，运行时按模型引用解析地址与密钥、
+    /// 直连调用。整代覆盖（清单变即全量重推）；拉起运行时后首推一次。密钥明文经
+    /// 本通道下发，运行时只在内存持有
+    #[serde(rename = "model.providers", rename_all = "camelCase")]
+    ModelProviders {
+        #[serde(default)]
+        providers: Vec<ModelProviderWire>,
+        /// 本地默认模型引用 `p:<供应商ID>:<模型>`（未配置时缺省）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_model: Option<String>,
+    },
+
+    /// 供应商测试连接（REQ→model.probe.result；2026-12-06）：`GET {baseUrl}/models`，
+    /// 与真实调用共用传输、证书与分类器。测的是表单里正在填的地址与密钥——
+    /// 不要求先保存
+    #[serde(rename = "model.probe", rename_all = "camelCase")]
+    ModelProbe {
+        base_url: String,
+        #[serde(default)]
+        api_key: String,
+        /// 用户声明的接口习惯（画像标识；空 = 按地址识别，键不出现——旧壳的形态）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        profile: String,
     },
 
     /// 会话模型上下文窗口通报（2026-12-05；NTF 无回执）：宿主按桌面端上下文注册表
@@ -841,7 +976,7 @@ pub enum HostToRuntime {
         session_id: String,
         mode: PermissionMode,
     },
-    /// 回合续跑（2026-12-02）：上一回合因模型/网关失败中断后原样重发——不追加用户
+    /// 回合续跑（2026-12-02）：上一回合因模型调用失败中断后原样重发——不追加用户
     /// 消息，历史完整进入同一循环。上一回合已正常结束回 8002；回执=状态镜像
     /// （同 user.message），过程经 stream.* / session.state 事件回流
     #[serde(rename = "session.resume", rename_all = "camelCase")]
@@ -1038,7 +1173,7 @@ pub enum RuntimeToHost {
     },
 
     /// 回合内自动重试通知（UNT；2026-12-02 回合韧性）：某一步模型请求瞬时失败
-    /// （网关不可达/断流/5xx），会话循环按退避重发同一请求。attempt 从 1 起；
+    /// （连不上/断流/限流/5xx），会话循环按退避重发同一请求。attempt 从 1 起；
     /// reset=true 表示失败那次已向界面流出过半截正文/思考——前端丢弃本步尾部
     /// 未闭合的流式段后接新内容（模型历史里本就没有半截内容，重试成功后两侧一致）
     #[serde(rename = "stream.retry", rename_all = "camelCase")]
@@ -1156,10 +1291,14 @@ pub enum RuntimeToHost {
         freed_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_rounds: Option<u32>,
+        /// true = 摘要器失败，走了确定性交接（仅 done 阶段带；false 不序列化）
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         degraded: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        /// 退化原因（摘要器失败的原文；辅助调用失败不中断回合，但要向用户说明原因）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        degraded_reason: Option<String>,
     },
 
     /// 会话模型切换（UNT；2026-11-26 单档化：档位字段 from/to 退役——旧 WAL 行多出的
@@ -1167,7 +1306,7 @@ pub enum RuntimeToHost {
     #[serde(rename = "model.switched", rename_all = "camelCase")]
     ModelSwitched {
         session_id: String,
-        /// 切换后的直达引用（0023；None=公司默认档）
+        /// 切换后的直达引用（0023；None=本地默认模型）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         reason: ModelSwitchReason,
@@ -1236,7 +1375,9 @@ pub enum RuntimeToHost {
     #[serde(rename = "pong")]
     Pong,
 
-    /// 协议级错误（NTF；fatal=true 时 Runtime 退出前 flush WAL）
+    /// 协议级错误（NTF；fatal=true 时 Runtime 退出前 flush WAL）。模型调用相关：
+    /// 8010 上下文超限 / 8011 模型调用失败（结构化详情见 detail）/ 8013 尚未配置
+    /// 模型供应商或模型引用失效（2026-12-06）
     #[serde(rename = "error", rename_all = "camelCase")]
     Error {
         code: u32,
@@ -1248,6 +1389,9 @@ pub enum RuntimeToHost {
         /// 非回合级错误缺省
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<TurnEndInfo>,
+        /// 模型调用失败的结构化详情（8010/8011/8013；旧运行时与其他错误缺省）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
     },
 
     // -- D15 §2.4/§3.3 追加（UNT 事件 + REQ 成对回执） --
@@ -1304,6 +1448,29 @@ pub enum RuntimeToHost {
     RunsListResult {
         #[serde(default)]
         items: Vec<Value>,
+    },
+
+    /// model.probe 回执（2026-12-06）。四态：有效（带模型数）/ 被拒（密钥、权限、
+    /// 欠费）/ 无法验证（连不上、超时、证书、限流——不等于密钥错）/ 地址不对；
+    /// 地址不对而「加或去掉 /v1」的候选可用时带建议地址，由用户决定是否改用
+    #[serde(rename = "model.probe.result", rename_all = "camelCase")]
+    ModelProbeResult {
+        status: ProbeStatus,
+        elapsed_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_count: Option<usize>,
+        /// 有效时的模型 ID 清单（去重保序、封顶 200）——界面「测试连接并拉取模型」
+        /// 的点选候选；旧运行时不带此字段
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<ProbeError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_base_url: Option<String>,
+        /// 解析出的接口习惯（画像标识）：用户声明优先，否则按地址识别——界面据此
+        /// 显示「将按某家的习惯处理」。旧运行时不带此字段
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        profile: String,
     },
 
     /// mcp.test 回执（D26 §6：ok=false 时 error 带原因；tools 为短名清单）

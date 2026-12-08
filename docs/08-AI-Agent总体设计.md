@@ -1,5 +1,9 @@
 # 08 - AI Agent 总体设计
 
+> **⚠ 2026-12-08 供应商适配层（§6.2「模型调用约定」补各家差异的处理方式）**：会话层对上游**只说意图**（思考档位：关 / 低 / 中 / 高），各家差异收在运行时的**供应商画像表**里（每家一个数据文件：思考开关的参数形态、强度参数适用的模型、历史思考回传、流式思考字段名、结束原因别名、错误码表）；请求体构造、流解析、错误归类是读画像的通用引擎，不含厂商名分支。识别是显式的一步：**用户在设置里声明的「接口习惯」优先 → 按地址主机名识别 → 认不出走「通用兼容」**。供应商配置多一个可选字段 `profile`；老配置没有它时按地址识别，智谱、DeepSeek、通义的老用户升级后自动拿到正确画像、不用重新配置。§6.2 第三条的「自适应换形态」此后只对通用兼容生效。
+
+> **⚠ 2026-12-07 停用服务端 AI 网关**：本文涉及「经公司网关调模型」的表述作废——§6.2 的 `POST /v1/chat/completions` + OBO 调用约定、公司默认档 `bbc-default`、「公司默认」项全部退役。现状：模型请求由运行时**直连用户自配的供应商**（OpenAI 兼容），供应商清单与密钥由壳存本机（明文）并经 stdin `model.providers` 帧整代下发；会话模型=「直达引用 `p:<供应商ID>:<模型>` / 本地默认模型（`model` 置空）」两态，供应商 ID 为 uuid（旧的服务端数字 ID 引用按失效处理，回落本地默认并出系统提示）；「测试连接」走 `model.probe` 请求帧；错误事件与 `turn.error` 历史行带结构化 `detail`（类别、HTTP 状态、上游原文、是否可重试），客户端据此出错误卡；未配置供应商报 8013。模型通道不再使用 agent 票（`bbc-aigw` 受众的服务端常量与放行保留，只为现网旧客户端换票过渡）。详见 [19 篇](19-AI网关设计.md) 头部注记。
+
 > **⚠ 2026-11 瘦身注记**：文档中心（doc）与 Webhook 机器人（bot）域已移除——本文涉及 doc/bot 的章节（功能项、表结构、事件、错误码、部署组件等）已作废，以代码现状与 14 篇协议注册表的"已废弃"标记为准。生态应用/技能（eco）保留（Agent 运行时供给通道）。删除前快照：git 分支 `backup/full-suite-20261109`。
 
 > **⚠ 2026-11-26 对话档位单档化修订**：本文涉及「快/强档位（bbc-fast/bbc-strong）、auto 名义档、model_policy」的表述作废——对话只剩一条公司默认档 `bbc-default`（[19 篇](19-AI网关设计.md) §3.2 修订注记）；会话模型=「直达引用 `p:<id>:<model>` / 公司默认档」两态，压缩摘要/记忆提炼/探查规划等内部辅助调用与主对话同一模型。用户常用模型与思考强度改为客户端本地记忆（选择即记住，新建会话沿用），会话内切换模型同步更新常用值。
@@ -377,7 +381,7 @@ new → starting → active ⇄ thinking ⇄ tool_running            │
 | RT→宿主 | tool.result | callId, ok, summary, truncated(bool) | 结果摘要（全文在 Runtime 内部，按需展开拉取） |
 | RT→宿主 | permission.request | requestId, tool, args, reason, preview(diff/command) | 权限确认（卡片区右栏），字段细节 09 篇 §6.1 |
 | 宿主→RT | permission.response | requestId, decision(allow/deny), scope(once/session/permanent), editedArgs? | 支持"改命令再执行"回传 |
-| RT→宿主 | compaction.event | phase(start/done/cancelled), mode(prune/summarize), freedTokens, keptRounds, degraded, summary | 上下文压缩通知（2026-12-06 重做；此前只有 phase/freedTokens/keptRounds） |
+| RT→宿主 | compaction.event | phase(start/done/cancelled), mode(prune/summarize), freedTokens, keptRounds, degraded, degradedReason, summary | 上下文压缩通知（2026-12-06 重做；此前只有 phase/freedTokens/keptRounds） |
 | RT→宿主 | checkpoint.event | checkpointId, filesChanged[], reason | 检查点创建 |
 | 宿主→RT | checkpoint.restore | checkpointId | 用户点击恢复 |
 | RT→宿主 | subagent.event | subId, phase(spawn/delta/done/fail), summary | 子 Agent 生命周期 |
@@ -392,9 +396,12 @@ new → starting → active ⇄ thinking ⇄ tool_running            │
 | 双向 | ping / pong | — | 健康 |
 | RT→宿主 | error | code(8xxx), message, fatal(bool) | 协议级错误 |
 
-### 6.2 ai-gateway 调用约定（复用既有接口，非新增）
+### 6.2 模型调用约定（2026-12-07 起直连；原「ai-gateway 调用约定」退役）
 
-- `POST /v1/chat/completions`（OpenAI 兼容，SSE），`Authorization: Bearer <OBO token>`；请求头带 `X-BBC-Agent-Session` 供网关按会话计量（01 篇 §5.5、12 篇用量）。
+- 运行时直接请求 `<供应商 Base URL>/chat/completions`（OpenAI 兼容，SSE），`Authorization: Bearer <用户自配的 API Key>`；Base URL 须自带版本路径（如 `/v1`、智谱 `/api/paas/v4`），运行时不自动补。
+- 供应商清单、密钥与本地默认模型由壳经 stdin `model.providers` 帧整代下发（明文，只存用户本机）；服务端不经手模型流量与密钥，因此也没有按会话计量。
+- 各家差异（思考开关的参数形态、强度参数、历史思考回传、流式思考字段名、结束原因、错误码）由运行时按**供应商画像**处理，见头部 2026-12-08 注记。只有认不出厂商的地址（通用兼容画像）才在上游回 400 且明确拒收某字段时换形态重发一次，并按（供应商, 模型）记住（试通才记住）。
+- 失败按类别归类（密钥无效、余额不足、模型不存在、接口地址不对……），随 `detail` 反馈到客户端错误卡；顺序是画像错误码表 → 内容安全措辞 → HTTP 状态码 → 通用纠偏码表。
 - 工具定义以 OpenAI tools 格式下发，schema 由 10 篇工具注册表生成（对齐 MCP tool jsonschema）。
 
 ### 6.3 REST（云端备份，可选开启）

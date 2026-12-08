@@ -53,7 +53,7 @@ kubectl -n baobao-chat wait --for=condition=complete job/bbc-rustfs-init --timeo
 ```sh
 cp deploy/k8s/baobao-chat/values-env.tpl.yaml deploy/helm/bbc/.local-values.yaml
 # 编辑填入：PG 密码（与 bbc-pg-cred 同值）、S3 AK/SK（与 bbc-s3-cred 同值）、
-#   kmsMasterKey=$(openssl rand -base64 32)、jwtSecret=$(openssl rand -hex 32)
+#   jwtSecret=$(openssl rand -hex 32)
 ```
 
 ## 步骤 5：helm 安装 bbc-server（含 pre-install migrate Job）

@@ -2582,11 +2582,10 @@ impl bbrt_aigw::ChatClient for FakeVisionModel {
     > {
         self.requests.lock().unwrap().push(req.clone());
         if self.fail {
-            return Err(bbrt_aigw::AigwError::HttpStatus {
-                code: 400,
-                detail: "image input not supported".into(),
-                http: Some(400),
-            });
+            return Err(bbrt_aigw::AigwError::Rejected(
+                bbrt_aigw::ClassifiedError::http(bbrt_aigw::ErrorKind::BadRequest, 400)
+                    .with_message("image input not supported"),
+            ));
         }
         Ok(Box::new(
             vec![
@@ -2711,11 +2710,9 @@ fn vision_analyze_转述回流_请求带图与会话模型跟随_region字节同
     assert_eq!(req.messages.len(), 1);
     assert_eq!(req.messages[0].role, "user");
     assert!(req.tools.is_empty());
-    // 此前 None=字段不上 wire=上游默认开思考（同 12-02 压缩摘要的坑）
-    assert_eq!(
-        req.thinking,
-        Some(serde_json::json!({ "type": "disabled" }))
-    );
+    // 此前 None=字段不上 wire=上游默认开思考（同 12-02 压缩摘要的坑）；意图是
+    // Off，翻成哪家的参数由 bbrt-aigw 的画像负责
+    assert_eq!(req.thinking, bbrt_aigw::ThinkingIntent::Off);
     let bbrt_aigw::MessageContent::Parts(parts) = &req.messages[0].content else {
         panic!("应为 Parts: {:?}", req.messages[0].content);
     };
@@ -2746,7 +2743,7 @@ fn vision_analyze_未登记会话回默认档_无region读全图() {
     assert!(summary.contains("full image description"), "{summary}");
     assert!(summary.contains("small.png"), "{summary}");
     let reqs = f.captured();
-    assert_eq!(reqs[0].model, bbrt_session::DEFAULT_MODEL_ALIAS);
+    assert_eq!(reqs[0].model, bbrt_session::DEFAULT_MODEL_REF);
     let bbrt_aigw::MessageContent::Parts(parts) = &reqs[0].messages[0].content else {
         panic!("应为 Parts");
     };
@@ -2807,7 +2804,7 @@ fn vision_analyze_非图片解码失败() {
     assert!(f.captured().is_empty());
 }
 
-/// 模型调用失败：错误透传（含网关原文）——常见于当前模型不支持图片输入
+/// 模型调用失败：错误透传（含上游原文）——常见于当前模型不支持图片输入
 #[test]
 fn vision_analyze_模型调用失败透传() {
     let f = VisionFixture::build("never", true);

@@ -1,5 +1,9 @@
 # D11 - Agent Runtime 内部详细设计（Rust 运行时）
 
+> **⚠ 2026-12-08 供应商适配层（§2.7 bbrt-aigw 增画像模块；会话层只说意图）**：`bbrt-aigw` 新增 `profile/`——十家画像的声明式数据（`zhipu` / `deepseek` / `qwen` / `kimi` / `doubao` / `siliconflow` / `ollama` / `vllm` / `openai` / `generic` 通用兼容），每个文件只有数据、口径出处写在文件头注释。维度是通用的：思考开关形态 `ThinkingDialect`（`thinking.type` / `enable_thinking` / `reasoning_effort` / `chat_template_kwargs`）、强度参数适用的模型与关不掉思考的模型、历史思考回传 `ReasoningReplay`、流式思考字段名、`<think>` 标签、结束原因别名 `FinishRule`、错误码表 `CodeRule`。三处改动：①`ChatRequest.thinking` 由「智谱形态的裸 JSON」改为意图枚举 `ThinkingIntent`（关 / 低 / 中 / 高），翻译在适配层；低=这家支持的最低档、中=开且用厂商默认强度、高=开且用最高强度，**关与低在关得掉的模型上等价**。②`ProviderEntry.profile`、`ResolvedModel.profile` 带画像；`wire_body`（请求体）、`StreamRules`（流解析）、`classify_*_for`（错误归类）是只读画像的通用引擎，不含厂商名分支；HTTP 路径与流中错误帧都先查画像码表再走措辞与状态码（通义 429 欠费不再当限流重试）。③识别是显式的一步：供应商条目声明的 `profile` 优先 → 按地址主机名识别 → 通用兼容；`model.probe` 请求与回执带 `profile`。现场学 `RequestCompat` 降为通用兼容的兜底：只在 `generic` 画像生效、须上游明确拒收该字段才触发、试通才记住。流解析另改：思考字段按画像顺序取第一个非空、工具调用分片按序号归一（同序号只发一次开始、换 id 算新调用）、未知结束原因按正常结束并记日志（此前直接掐断回合）。会话层 `loop_runner` 删掉写死的智谱映射，辅助调用（压缩摘要、记忆提炼、看图）一律 `Off`，子 agent 与专家跟随会话档位。验证边界：真实上游只核了「识别 + 无效密钥归类」（免密钥路径）；**三档思考与带工具的多轮回传尚未用真实密钥验证**。各家的思考开关与回传口径见各画像文件头注释。
+
+> **⚠ 2026-12-07 停用服务端 AI 网关（§2.7 bbrt-aigw 职责改写）**：`bbrt-aigw` 不再是「ai-gateway SSE 客户端」，改为**直连用户自配供应商的 OpenAI 兼容客户端**：①请求 `<供应商 Base URL>/chat/completions`，`Authorization: Bearer <用户自配 Key>`（不再带 OBO token / `X-BBC-Agent-Session`，不再计量上报）；②供应商清单、密钥与本地默认模型由宿主经 stdin `model.providers` 帧整代下发（`ModelRegistry`），`DEFAULT_MODEL_ALIAS`（bbc-default）退役，`model` 置空=本地默认模型，失效引用回落默认并出 `model.switched`（reason=stale）；③新增错误分类器 `classify.rs`（17 类，含中文报错模式），失败随 `error` 事件带结构化 `detail`（类别、HTTP 状态、上游码与原文、是否可重试）；④上游回 400 点名字段时请求体自适应一次并按（供应商, 模型）记住（`RequestCompat`：`thinking` / `reasoning_content` / `stream_options.include_usage`）；⑤「测试连接」由运行时执行（`model.probe` → `GET {baseUrl}/models`）；⑥等首字期间可取消、流空闲超时放宽到 180 秒（直连后没有网关心跳）。本文其余涉及 ai-gateway / OBO token / 计量上报 / 默认档的表述为历史留档。
+
 > **⚠ 2026-11-26 子 agent 派发显式化修订**：§3 #9/#10 与 §7 的触发方式变更。原「每条用户消息在主请求前先跑一次模型判定要不要分解」（`FastPlanner`；对话单档化后走默认档）退役——判定藏在主请求之前，用户只见「正在处理」，首字平白多等一次完整往返。探查改由主 Agent **自己判断、以一次显式工具调用 `spawn_subagents(tasks[])` 发起**（通用派子 agent 入口：每条任务 `{kind, task}` 自带类型，由主 Agent 从类型登记表 `subagent::SUBAGENT_KINDS` 里选——目前只有 `probe`；「何时判断、什么情况该派、任务怎么写、有哪些类型」全部写在工具描述里，描述由登记表渲染）。影响：①主请求之前不再有任何隐藏模型调用；②派发以工具卡可见，结论作为工具结果回给模型；③状态 #9 仍复用 `subagent_fanout`，`reason` 由 `plan.fanout` 改 `subagent.fanout`；④等待中用户「停止」即返（原整窗阻塞，不响应中断）；⑤超窗转后台时工具结果带上仍在跑的 run id（主 Agent 可 `task.wait` 主动等）；⑥子 Agent 自身工具面剔除 `spawn_subagents`（防嵌套派发）；⑦派发归子 Agent 档（低风险、全档放行），子任务内部的写操作仍各自走完整审批；⑧未知类型/缺字段逐条明说并阻止（不静默丢弃），未知类型时列出可用类型。新增类型=登记表加一行+在派发路径接执行分支。§7 伪代码里的「触发：快模型判定」与状态表 #9 原表述为历史留档。
 
 > **⚠ 2026-11-26 对话档位单档化修订**：协议 `session.start.model_policy`、`model.switch.to`、`model.switched.from/to`、`SessionListItem.model_policy` 与枚举 `ModelPolicy` 退役（前向兼容口径：旧 WAL 行/旧宿主多出的字段被忽略，回放不断裂）；`agent_session.model_policy` 列自建表基线移除（不写增量迁移，存量本地库残留列不再读写）；会话模型只剩「`model` 直达引用 / None=公司默认档 `DEFAULT_MODEL_ALIAS`（bbc-default）」两态；压缩摘要（`chat_text`）、W3 记忆提炼、探查 planner、`FastCompactor`、专家统一走默认档（原固定 bbc-fast）。`model.switched` 的 WAL 载荷去 `from/to`。
@@ -390,7 +394,8 @@ function compact(cfg, history, overhead, summarizer, k = 真实/粗估校准系�
                                                 #   调用参数，再文本），逐条保留、不丢开头
   if text 为空: return None
   budget = clamp(est(text) × 20%, 下限 2000, 上限 min(窗口 × 5%, 8000))
-  body   = summarizer.summarize(text, prev, budget, cancel)   # 会话当前模型，显式关思考，单次调用
+  body   = summarizer.summarize(text, prev, budget, cancel)   # 会话当前模型，显式关思考（关不掉思考的
+                                                #   模型按供应商画像落到最低强度），单次调用
             # 固定栏目的交接文档：目标与约束（首栏；用户最新消息原样留在摘要之外，
             #   不在这里复述成任务）/ 已完成 / 进行中（正在做的步骤 + 改过的文件及
             #   状态、最近一次测试或构建命令及结果、后台任务及状态）/ 待办 / 阻塞 /
@@ -411,7 +416,7 @@ function compact(cfg, history, overhead, summarizer, k = 真实/粗估校准系�
 
 **可停止**：摘要调用跑在辅助线程上，回合线程每 200ms 看一次回合停止信号，置位即放弃本次压缩（`compaction.event` phase=cancelled；不发 done、不落 WAL 行、历史不动），回合按中断收口；辅助线程自行收尾、结果丢弃。等上游首字节最长 330s，不这样做「停止」要干等。
 
-**事件** `compaction.event`：start（仅摘要方式——即将调模型；清理毫秒级、不发 start）/ done（`mode`、`freedTokens`、`keptRounds`、`summary`、`degraded`）/ cancelled。`degraded` 此前被桥接层丢弃，界面直播时永远显示不出。界面灰条按方式显示文案，摘要方式可「查看摘要」展开正文。
+**事件** `compaction.event`：start（仅摘要方式——即将调模型；清理毫秒级、不发 start）/ done（`mode`、`freedTokens`、`keptRounds`、`summary`、`degraded`、`degradedReason`——摘要器失败的原文，2026-12-06 随模型直连线加入、合并压缩重做线时移植到新算法，`CompactionOutcome.degraded_reason` 与 WAL 行同带）/ cancelled。`degraded` 此前被桥接层丢弃，界面直播时永远显示不出。界面灰条按方式显示文案（摘要器失败时带上原因），摘要方式可「查看摘要」展开正文。
 
 **组装层兜底装填**（`assemble.rs` 的 `pack_rounds`；压缩没触发或没压动、估算仍超历史预算时才走到）：按**装填单元**（用户轮 / 压缩摘要轮 / assistant + 它紧随的全部工具结果）自最新向前整体装填，不拆调用组——此前按轮装填，可能把 assistant 挤掉却留下它的工具结果，请求以一条没有归属的 tool 消息开头（严格上游直接拒收）。压缩摘要轮始终保留在最前（装不下就让出更旧的单元，再不行截正文）；最新单元单独超预算时整组按占比就地截断。
 

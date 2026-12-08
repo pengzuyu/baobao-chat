@@ -147,9 +147,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                 if in_turn {
                     pending_thinking = serde_json::from_str::<serde_json::Value>(&ev.payload)
                         .ok()
-                        .and_then(|v| {
-                            v.get("text").and_then(|x| x.as_str()).map(str::to_string)
-                        })
+                        .and_then(|v| v.get("text").and_then(|x| x.as_str()).map(str::to_string))
                         .unwrap_or_default();
                 }
             }
@@ -339,7 +337,8 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
         });
     }
     // 「最近一次响应出自当前模型」：有响应，且其后没有再切过模型
-    report.response_under_current_model = matches!((last_done_seq, last_switch_seq), (Some(d), s) if s.is_none_or(|s| d > s));
+    report.response_under_current_model =
+        matches!((last_done_seq, last_switch_seq), (Some(d), s) if s.is_none_or(|s| d > s));
     // ⑤ 子 Agent run 收口（D16 §3.2）：进程已死，running 态 run 一律置
     // interrupted（幂等；不做 run 级断点续跑——一次性语义，可重发）
     report.interrupted_runs = store.interrupt_running_runs(session_id).unwrap_or(0) as u32;
@@ -488,6 +487,11 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     .get("turn")
                     .cloned()
                     .and_then(|v| serde_json::from_value::<bbrt_protocol::TurnEndInfo>(v).ok());
+                // 模型调用失败的结构化详情（2026-12-06）：旧行没有 → None
+                let detail = payload
+                    .get("detail")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<bbrt_protocol::ErrorDetail>(v).ok());
                 items.push(HistoryItem::Error {
                     code: payload.get("code").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                     message: str_field("message").unwrap_or_default(),
@@ -496,6 +500,7 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false),
                     turn,
+                    detail,
                 });
             }
             // 输出截断（2026-12-02）：重开回放提示卡——回复被长度上限截断，旧实现按
@@ -533,6 +538,7 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string),
+                degraded_reason: str_field("degraded_reason"),
             }),
             "tool.call" => items.push(HistoryItem::Tool {
                 call_id: str_field("call_id").unwrap_or_default(),
@@ -1031,7 +1037,11 @@ mod history_tests {
                 "tool.call",
                 r#"{"call_id":"c1","tool":"read_file","args":"{\"path\":\"a.rs\"}"}"#,
             ),
-            ev(6, "tool.result", r#"{"call_id":"c1","ok":true,"summary":"内容"}"#),
+            ev(
+                6,
+                "tool.result",
+                r#"{"call_id":"c1","ok":true,"summary":"内容"}"#,
+            ),
             ev(
                 7,
                 "assistant.done",
@@ -1072,7 +1082,11 @@ mod history_tests {
                 "tool.call",
                 r#"{"call_id":"c2","tool":"run_command","args":"not-json"}"#,
             ),
-            ev(5, "tool.result", r#"{"call_id":"c2","ok":true,"summary":"ok"}"#),
+            ev(
+                5,
+                "tool.result",
+                r#"{"call_id":"c2","ok":true,"summary":"ok"}"#,
+            ),
             ev(6, "turn.end", r#"{"steps":1}"#),
         ]);
         assert!(matches!(
@@ -1084,14 +1098,20 @@ mod history_tests {
         let rep = recover_store(&[
             ev(1, "turn.start", r#"{"text_len":4}"#),
             ev(2, "user.text", r#"{"text":"x"}"#),
-            ev(3, "assistant.done", r#"{"finish":"stop","usage_in":1,"usage_out":1,"text":"好"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":1,"usage_out":1,"text":"好"}"#,
+            ),
             ev(4, "turn.end", r#"{"steps":1}"#),
-            ev(5, "model.switched", r#"{"model":"p:3:glm-4.5","reason":"user"}"#),
+            ev(
+                5,
+                "model.switched",
+                r#"{"model":"p:3:glm-4.5","reason":"user"}"#,
+            ),
         ]);
         assert!(!rep.response_under_current_model);
-        let none = recover_store(&[
-            ev(1, "session.start", r#"{"workspace":""}"#),
-        ]);
+        let none = recover_store(&[ev(1, "session.start", r#"{"workspace":""}"#)]);
         assert!(!none.response_under_current_model, "没有任何响应");
     }
 
@@ -1175,6 +1195,8 @@ mod history_tests {
                     message: "模型不可用: 网关连接失败".into(),
                     fatal: false,
                     turn: None,
+
+                    detail: None,
                 },
             ]
         );
@@ -1186,6 +1208,8 @@ mod history_tests {
                 message: "legacy 行".into(),
                 fatal: false,
                 turn: None,
+
+                detail: None,
             }]
         );
     }
@@ -1234,7 +1258,11 @@ mod history_tests {
         let events = vec![
             ev_at(1, 1_000, "turn.start", r#"{}"#),
             ev(2, "user.text", r#"{"text":"跑个长任务"}"#),
-            ev(3, "compaction.done", r#"{"freed_tokens":12300,"degraded":false}"#),
+            ev(
+                3,
+                "compaction.done",
+                r#"{"freed_tokens":12300,"degraded":false}"#,
+            ),
             ev_at(
                 4,
                 4_000,
@@ -1258,6 +1286,7 @@ mod history_tests {
                     mode: None,
                     kept_rounds: None,
                     summary: None,
+                    degraded_reason: None,
                 },
             ]
         );
@@ -1270,6 +1299,23 @@ mod history_tests {
                 mode: None,
                 kept_rounds: None,
                 summary: None,
+                degraded_reason: None,
+            }]
+        );
+        // 摘要失败退化（2026-12-06）：原因随行落盘，重开回放的提示行能说明为何退化
+        assert_eq!(
+            wal_history(&[ev(
+                1,
+                "compaction.done",
+                r#"{"freed_tokens":8000,"degraded":true,"degraded_reason":"密钥无效或无权限（HTTP 401）"}"#,
+            )]),
+            vec![HistoryItem::Compaction {
+                freed_tokens: 8_000,
+                degraded: true,
+                mode: None,
+                kept_rounds: None,
+                summary: None,
+                degraded_reason: Some("密钥无效或无权限（HTTP 401）".into()),
             }]
         );
         // 2026-12-06：方式/尾部轮数/摘要正文随行透传；清理方式没有正文
@@ -1293,6 +1339,7 @@ mod history_tests {
                 mode: Some(CompactionMode::Summarize),
                 kept_rounds: Some(12),
                 summary: Some(s),
+                degraded_reason: None,
             } if s == "## User Request and Intent\n改日志"
         ));
         assert!(matches!(
@@ -1303,6 +1350,7 @@ mod history_tests {
                 mode: Some(CompactionMode::Prune),
                 kept_rounds: Some(9),
                 summary: None,
+                degraded_reason: None,
             }
         ));
     }
@@ -1844,6 +1892,8 @@ mod history_tests {
                         attempts: 5,
                         resumable: true,
                     }),
+
+                    detail: None,
                 },
             ]
         );
@@ -1859,6 +1909,8 @@ mod history_tests {
                 message: "旧版错误".into(),
                 fatal: false,
                 turn: None,
+
+                detail: None,
             }]
         );
         // 输出截断行投影

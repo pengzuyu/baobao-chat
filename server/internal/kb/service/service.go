@@ -24,16 +24,18 @@ import (
 	errx "github.com/baobaochat/server/internal/platform/errors"
 )
 
-// EmbedFn 嵌入函数注入（生产=HTTP 自调 AI 网关 bbc-embed 1024 维；测试=假嵌入不走网络）
+// EmbedFn 嵌入函数注入（测试=假嵌入不走网络）。生产装配原为 HTTP 自调服务端 AI
+// 网关 bbc-embed——网关于 2026-12-06 退役后生产不再装配（nil），摄入报「知识库嵌入
+// 未配置」、检索走关键词一路
 type EmbedFn func(ctx context.Context, input []string) ([][]float32, error)
 
-// RerankHit 重排命中（与 aigw RerankHit 同构；闭包传值解耦不引包）
+// RerankHit 重排命中（闭包传值，不依赖具体重排实现）
 type RerankHit struct {
 	Index int
 	Score float64
 }
 
-// RerankFn 重排函数注入（生产=HTTP 自调 AI 网关 bbc-rerank；nil/失败=RRF 序直出降级）
+// RerankFn 重排函数注入（nil/失败=RRF 序直出降级；生产已不装配，见 EmbedFn）
 type RerankFn func(ctx context.Context, query string, documents []string, topN int) ([]RerankHit, error)
 
 // FileSource D06 文件内容（IngestDoc file 来源经 OpenFile 取回）
@@ -450,7 +452,9 @@ func (s *Service) runPipeline(ctx context.Context, d kbrepo.Doc, content string)
 // embedBatched 分批嵌入（网关单请求 1-64 条上限）
 func (s *Service) embedBatched(ctx context.Context, texts []string) ([][]float32, error) {
 	if s.opts.Embedder == nil {
-		return nil, errx.New(errx.CodeKBEmbeddingDown, "未装配嵌入服务")
+		// 2026-12-06 模型直连：嵌入原经服务端 AI 网关，网关退役后本服务不再装配
+		// Embedder——摄入在此明确报错（检索不受影响：走关键词一路）
+		return nil, errx.New(errx.CodeKBEmbeddingDown, "知识库嵌入未配置：公司 AI 网关已停用，知识库向量化随之停用")
 	}
 	out := make([][]float32, 0, len(texts))
 	for start := 0; start < len(texts); start += s.opts.EmbedBatch {
@@ -1385,7 +1389,7 @@ func (s *Service) RebuildEmbeddings(ctx context.Context, tenantID int64, model s
 		return nil, errx.New(errx.CodeBadRequest, "model 必填且 dims 须为 (0, 20000]")
 	}
 	if s.opts.Embedder == nil {
-		return nil, errx.New(errx.CodeBadRequest, "嵌入服务未装配（BBC_AIGW_DEV_TOKEN 或表路由 bbc-embed）")
+		return nil, errx.New(errx.CodeBadRequest, "知识库嵌入未配置：公司 AI 网关已停用，无法重建向量")
 	}
 	s.rebuildMu.Lock()
 	defer s.rebuildMu.Unlock()

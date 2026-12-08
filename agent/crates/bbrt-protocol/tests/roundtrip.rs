@@ -8,13 +8,12 @@ use std::io::Cursor;
 use bbrt_protocol::{
     read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption,
     ClarifyResolution, CodecError, CompactionMode, CompactionPhase, ContextWindowSource, Decision,
-    EndReason,
-    Envelope, GrantScope,
-    HistoryItem, HostToRuntime, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope,
-    ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason,
-    ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, SubagentPhase,
-    SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason, Usage, UsageTotals,
-    PROTOCOL_VERSION,
+    EndReason, Envelope, ErrorDetail, GrantScope, HistoryItem, HostToRuntime, McpServerWire,
+    McpTransportWire, MemoryListItem, MemoryScope, ModelProviderModelWire, ModelProviderWire,
+    ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProbeError, ProbeStatus,
+    ProtocolError, RenewReason, ResolvedDecision, RiskLevel, RuntimeToHost, SessionState,
+    StreamChannel, SubagentPhase, SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason,
+    TurnEndInfo, Usage, UsageTotals, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -137,6 +136,26 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
             user_index: 2,
             expect_text: "修复登录超时 bug".into(),
         },
+        // 2026-12-06 模型直连：供应商清单下发 + 测试连接
+        HostToRuntime::ModelProviders {
+            providers: vec![ModelProviderWire {
+                id: "3f1c9a2e".into(),
+                name: "智谱".into(),
+                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+                api_key: "sk-zhipu-test-000000".into(),
+                models: vec![ModelProviderModelWire {
+                    id: "glm-5.4".into(),
+                    label: Some("GLM-5.4".into()),
+                }],
+                profile: "zhipu".into(),
+            }],
+            default_model: Some("p:3f1c9a2e:glm-5.4".into()),
+        },
+        HostToRuntime::ModelProbe {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-ds-test-0000000".into(),
+            profile: "deepseek".into(),
+        },
     ]
 }
 
@@ -246,6 +265,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             kept_rounds: Some(36),
             degraded: true,
             summary: Some("## User Request and Intent\n改日志".into()),
+            degraded_reason: None,
         },
         RuntimeToHost::ModelSwitched {
             session_id: "sess-1".into(),
@@ -329,10 +349,11 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         RuntimeToHost::Pong,
         RuntimeToHost::Error {
             code: 8011,
-            message: "ai-gateway 不可用".into(),
+            message: "连不上模型服务（连接被拒绝）".into(),
             fatal: false,
             session_id: Some("sess-1".into()),
             turn: None,
+            detail: None,
         },
         // D15 §2.4/§3.3 追加（3 UNT + 3 回执）
         RuntimeToHost::MemorySaved {
@@ -372,6 +393,17 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             last_usage: None,
             session_usage: None,
         },
+        // 2026-12-06 供应商测试连接回执
+        RuntimeToHost::ModelProbeResult {
+            status: ProbeStatus::Ok,
+            elapsed_ms: 412,
+            model_count: Some(3),
+
+            models: vec!["glm-5.4".into(), "glm-4.7".into()],
+            error: None,
+            suggested_base_url: None,
+            profile: "zhipu".into(),
+        },
     ]
 }
 
@@ -401,8 +433,8 @@ fn roundtrip_all_host_to_runtime() {
     let all = all_host_to_runtime();
     assert_eq!(
         all.len(),
-        20,
-        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback + 2026-12-05 model.context_window（委派 delegate.* 已随委派域退役，run.cancel 取代）"
+        22,
+        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback + 2026-12-05 model.context_window + 2026-12-06 model.providers/model.probe（委派 delegate.* 已随委派域退役，run.cancel 取代）"
     );
     for msg in &all {
         roundtrip(msg);
@@ -414,8 +446,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        34,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result"
+        35,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result"
     );
     for msg in &all {
         roundtrip(msg);
@@ -768,6 +800,7 @@ fn golden_compaction_and_model_switched() {
             kept_rounds: None,
             degraded: false,
             summary: None,
+            degraded_reason: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"start"}),
     );
@@ -782,8 +815,23 @@ fn golden_compaction_and_model_switched() {
             kept_rounds: None,
             degraded: false,
             summary: None,
+            degraded_reason: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"start","mode":"summarize"}),
+    );
+    // 摘要失败退化：degraded 与原因随事件上行（2026-12-06）
+    golden(
+        &RuntimeToHost::CompactionEvent {
+            session_id: "s".into(),
+            phase: CompactionPhase::Done,
+            mode: Some(CompactionMode::Summarize),
+            freed_tokens: Some(9_000),
+            kept_rounds: Some(6),
+            degraded: true,
+            summary: Some("## User Request and Intent\n（摘要器失败，确定性交接）".into()),
+            degraded_reason: Some("额度或余额不足（HTTP 402）".into()),
+        },
+        json!({"type":"compaction.event","sessionId":"s","phase":"done","mode":"summarize","freedTokens":9000,"keptRounds":6,"degraded":true,"summary":"## User Request and Intent\n（摘要器失败，确定性交接）","degradedReason":"额度或余额不足（HTTP 402）"}),
     );
     golden(
         &RuntimeToHost::CompactionEvent {
@@ -794,6 +842,7 @@ fn golden_compaction_and_model_switched() {
             kept_rounds: Some(40),
             degraded: false,
             summary: None,
+            degraded_reason: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"done","mode":"prune","freedTokens":8000,"keptRounds":40}),
     );
@@ -806,6 +855,7 @@ fn golden_compaction_and_model_switched() {
             kept_rounds: Some(36),
             degraded: true,
             summary: Some("## User Request and Intent\n改日志".into()),
+            degraded_reason: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"done","mode":"summarize","freedTokens":42000,"keptRounds":36,"degraded":true,"summary":"## User Request and Intent\n改日志"}),
     );
@@ -818,6 +868,7 @@ fn golden_compaction_and_model_switched() {
             kept_rounds: None,
             degraded: false,
             summary: None,
+            degraded_reason: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"cancelled","mode":"summarize"}),
     );
@@ -991,12 +1042,14 @@ fn golden_stream_done_usage_and_error() {
     golden(
         &RuntimeToHost::Error {
             code: 8011,
-            message: "ai-gateway 不可用".into(),
+            message: "模型响应流中断（连接被重置）".into(),
             fatal: false,
             session_id: None,
             turn: None,
+            detail: None,
         },
-        json!({"type":"error","code":8011,"message":"ai-gateway 不可用","fatal":false}),
+        // 无 detail 时线路字节与旧版逐字节一致（非模型类错误不受影响）
+        json!({"type":"error","code":8011,"message":"模型响应流中断（连接被重置）","fatal":false}),
     );
 }
 
@@ -1315,6 +1368,7 @@ fn codec_write_read_roundtrip() {
             fatal: false,
             session_id: None,
             turn: None,
+            detail: None,
         },
     )
     .unwrap();
@@ -1531,9 +1585,10 @@ fn golden_session_history_messages() {
                 },
                 HistoryItem::Error {
                     code: 8011,
-                    message: "模型不可用: 网关连接失败".into(),
+                    message: "连不上模型服务（连接超时）".into(),
                     fatal: false,
                     turn: None,
+                    detail: None,
                 },
             ],
             last_usage: None,
@@ -1547,7 +1602,7 @@ fn golden_session_history_messages() {
                 {"kind":"reasoning","text":"先看超时阈值再查连接池"},
                 {"kind":"tool","callId":"c1","tool":"read_file","ok":true,"summary":"42 行"},
                 {"kind":"assistant","text":"已修复"},
-                {"kind":"error","code":8011,"message":"模型不可用: 网关连接失败","fatal":false}
+                {"kind":"error","code":8011,"message":"连不上模型服务（连接超时）","fatal":false}
             ]
         }),
     );
@@ -1575,6 +1630,7 @@ fn golden_session_history_messages() {
             mode: None,
             kept_rounds: None,
             summary: None,
+            degraded_reason: None,
         },
         json!({"kind":"compaction","freedTokens":12300,"degraded":false}),
     );
@@ -1586,8 +1642,21 @@ fn golden_session_history_messages() {
             mode: Some(CompactionMode::Summarize),
             kept_rounds: Some(36),
             summary: Some("## User Request and Intent\n改日志".into()),
+            degraded_reason: None,
         },
         json!({"kind":"compaction","freedTokens":42000,"degraded":false,"mode":"summarize","keptRounds":36,"summary":"## User Request and Intent\n改日志"}),
+    );
+    // 摘要失败退化：degraded 与原因随行（2026-12-06）
+    golden(
+        &HistoryItem::Compaction {
+            freed_tokens: 9_000,
+            degraded: true,
+            mode: Some(CompactionMode::Summarize),
+            kept_rounds: Some(6),
+            summary: Some("## User Request and Intent\n（摘要器失败，确定性交接）".into()),
+            degraded_reason: Some("额度或余额不足（HTTP 402）".into()),
+        },
+        json!({"kind":"compaction","freedTokens":9000,"degraded":true,"mode":"summarize","keptRounds":6,"summary":"## User Request and Intent\n（摘要器失败，确定性交接）","degradedReason":"额度或余额不足（HTTP 402）"}),
     );
 }
 
@@ -1905,7 +1974,10 @@ fn golden_mcp_config_accepts_host_camelcase_wire() {
                 other => panic!("corp 应为 http 形态: {other:?}"),
             }
             assert_eq!(servers[1].name, "phebs");
-            assert!(matches!(&servers[1].transport, McpTransportWire::Stdio { .. }));
+            assert!(matches!(
+                &servers[1].transport,
+                McpTransportWire::Stdio { .. }
+            ));
             assert_eq!(
                 servers[1].meta.as_ref().unwrap().plugin_id.as_deref(),
                 Some("xiaohailing_plugin_phebs")
@@ -1961,6 +2033,282 @@ fn golden_model_context_window() {
             model: "glm-5.4".into(),
             context_window: 1_048_576,
             source: ContextWindowSource::Ref,
+        }
+    );
+}
+
+/// 2026-12-06 模型直连：供应商清单下发。键名逐字锁定——壳手拼的 JSON 必须按
+/// 这里的 camelCase 对上（带下划线的键在 serde 侧不折叠，拼错=整段静默丢弃；
+/// D26 的 mcp.config 恒 9001 就是这么来的）
+#[test]
+fn golden_model_providers() {
+    let msg = HostToRuntime::ModelProviders {
+        providers: vec![
+            ModelProviderWire {
+                id: "3f1c9a2e".into(),
+                name: "智谱".into(),
+                base_url: "https://open.bigmodel.cn/api/paas/v4".into(),
+                api_key: "sk-zhipu-test-000000".into(),
+                models: vec![
+                    ModelProviderModelWire {
+                        id: "glm-5.4".into(),
+                        label: Some("GLM-5.4".into()),
+                    },
+                    ModelProviderModelWire {
+                        id: "glm-4.7".into(),
+                        label: None,
+                    },
+                ],
+                // 用户声明的接口习惯（2026-12-07 供应商适配层）
+                profile: "zhipu".into(),
+            },
+            // 本地推理服务：无密钥、手填模型清单可为空；没声明接口习惯 = 按地址
+            // 识别（键不出现）
+            ModelProviderWire {
+                id: "local-1".into(),
+                name: "本地".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                api_key: String::new(),
+                models: vec![],
+                profile: String::new(),
+            },
+        ],
+        default_model: Some("p:3f1c9a2e:glm-5.4".into()),
+    };
+    golden(
+        &msg,
+        json!({
+            "type":"model.providers",
+            "providers":[
+                {"id":"3f1c9a2e","name":"智谱","baseUrl":"https://open.bigmodel.cn/api/paas/v4",
+                 "apiKey":"sk-zhipu-test-000000","profile":"zhipu",
+                 "models":[{"id":"glm-5.4","label":"GLM-5.4"},{"id":"glm-4.7"}]},
+                {"id":"local-1","name":"本地","baseUrl":"http://127.0.0.1:11434/v1",
+                 "apiKey":"","models":[]}
+            ],
+            "defaultModel":"p:3f1c9a2e:glm-5.4"
+        }),
+    );
+    // 壳侧手拼形态（snake_case 键名是常见笔误）必须可解析并落对字段
+    let parsed: HostToRuntime = serde_json::from_value(json!({
+        "type":"model.providers",
+        "providers":[{"id":"a1","name":"n","baseUrl":"http://h/v1","apiKey":"k","profile":"qwen",
+                      "models":[{"id":"m","label":"M"}]}],
+        "defaultModel":"p:a1:m"
+    }))
+    .expect("壳侧手拼形态必须可解析");
+    assert_eq!(
+        parsed,
+        HostToRuntime::ModelProviders {
+            providers: vec![ModelProviderWire {
+                id: "a1".into(),
+                name: "n".into(),
+                base_url: "http://h/v1".into(),
+                api_key: "k".into(),
+                models: vec![ModelProviderModelWire {
+                    id: "m".into(),
+                    label: Some("M".into()),
+                }],
+                profile: "qwen".into(),
+            }],
+            default_model: Some("p:a1:m".into()),
+        }
+    );
+    // 未配置任何供应商（清空）：providers/defaultModel 都可缺省
+    let empty: HostToRuntime = serde_json::from_value(json!({"type":"model.providers"})).unwrap();
+    assert_eq!(
+        empty,
+        HostToRuntime::ModelProviders {
+            providers: vec![],
+            default_model: None,
+        }
+    );
+    roundtrip(&msg);
+}
+
+#[test]
+fn golden_model_probe_and_result() {
+    golden(
+        &HostToRuntime::ModelProbe {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-ds".into(),
+            profile: "deepseek".into(),
+        },
+        json!({"type":"model.probe","baseUrl":"https://api.deepseek.com/v1","apiKey":"sk-ds",
+               "profile":"deepseek"}),
+    );
+    // 没声明接口习惯：键不出现（旧壳的形态）
+    golden(
+        &HostToRuntime::ModelProbe {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-ds".into(),
+            profile: String::new(),
+        },
+        json!({"type":"model.probe","baseUrl":"https://api.deepseek.com/v1","apiKey":"sk-ds"}),
+    );
+    // 四种结果的线路形态
+    let ok = RuntimeToHost::ModelProbeResult {
+        status: ProbeStatus::Ok,
+        elapsed_ms: 412,
+        model_count: Some(3),
+
+        models: vec!["glm-5.4".into(), "glm-4.7".into()],
+        error: None,
+        suggested_base_url: None,
+        // 回执带解析出的接口习惯：用户没声明时是按地址识别的结果
+        profile: "deepseek".into(),
+    };
+    golden(
+        &ok,
+        json!({"type":"model.probe.result","status":"ok","elapsedMs":412,"modelCount":3,
+               "models":["glm-5.4","glm-4.7"],"profile":"deepseek"}),
+    );
+    let rejected = RuntimeToHost::ModelProbeResult {
+        status: ProbeStatus::Rejected,
+        elapsed_ms: 380,
+        model_count: None,
+
+        models: vec![],
+        error: Some(ProbeError {
+            reason: "auth".into(),
+            message: "密钥无效或无权限（HTTP 401）：无效的令牌".into(),
+        }),
+        suggested_base_url: None,
+        profile: String::new(),
+    };
+    golden(
+        &rejected,
+        json!({"type":"model.probe.result","status":"rejected","elapsedMs":380,
+               "error":{"reason":"auth","message":"密钥无效或无权限（HTTP 401）：无效的令牌"}}),
+    );
+    let bad_endpoint = RuntimeToHost::ModelProbeResult {
+        status: ProbeStatus::BadEndpoint,
+        elapsed_ms: 90,
+        model_count: None,
+
+        models: vec![],
+        error: Some(ProbeError {
+            reason: "bad_endpoint".into(),
+            message: "接口地址不对（HTTP 404）：404 page not found".into(),
+        }),
+        suggested_base_url: Some("https://api.deepseek.com/v1".into()),
+        profile: String::new(),
+    };
+    golden(
+        &bad_endpoint,
+        json!({"type":"model.probe.result","status":"bad_endpoint","elapsedMs":90,
+               "error":{"reason":"bad_endpoint","message":"接口地址不对（HTTP 404）：404 page not found"},
+               "suggestedBaseUrl":"https://api.deepseek.com/v1"}),
+    );
+    let unverifiable = RuntimeToHost::ModelProbeResult {
+        status: ProbeStatus::Unverifiable,
+        elapsed_ms: 30_004,
+        model_count: None,
+
+        models: vec![],
+        error: Some(ProbeError {
+            reason: "connect_failed".into(),
+            message: "连不上模型服务（连接超时）".into(),
+        }),
+        suggested_base_url: None,
+        profile: String::new(),
+    };
+    golden(
+        &unverifiable,
+        json!({"type":"model.probe.result","status":"unverifiable","elapsedMs":30004,
+               "error":{"reason":"connect_failed","message":"连不上模型服务（连接超时）"}}),
+    );
+    for msg in [&ok, &rejected, &bad_endpoint, &unverifiable] {
+        roundtrip(msg);
+    }
+}
+
+/// 模型调用失败的结构化详情：错误事件与历史条目同载荷；没有详情的旧消息/旧 WAL 行
+/// 照常解析（向后兼容）。
+#[test]
+fn golden_error_with_model_detail() {
+    let detail = ErrorDetail {
+        reason: "auth".into(),
+        http_status: Some(401),
+        upstream_code: "1002".into(),
+        upstream_message: "无效的令牌".into(),
+        provider_id: Some("3f1c9a2e".into()),
+        provider: Some("智谱".into()),
+        model: Some("glm-5.4".into()),
+        host: Some("open.bigmodel.cn".into()),
+        retryable: false,
+        attempts: 0,
+        param: None,
+    };
+    let evt = RuntimeToHost::Error {
+        code: 8011,
+        message: "密钥无效或无权限（HTTP 401）：无效的令牌".into(),
+        fatal: false,
+        session_id: Some("sess-1".into()),
+        turn: Some(TurnEndInfo {
+            reason: "gateway_rejected".into(),
+            steps: 2,
+            attempts: 0,
+            resumable: false,
+        }),
+        detail: Some(detail.clone()),
+    };
+    let wire = json!({
+        "type":"error","code":8011,
+        "message":"密钥无效或无权限（HTTP 401）：无效的令牌",
+        "fatal":false,"sessionId":"sess-1",
+        "turn":{"reason":"gateway_rejected","steps":2,"attempts":0,"resumable":false},
+        "detail":{"reason":"auth","httpStatus":401,"upstreamCode":"1002",
+                  "upstreamMessage":"无效的令牌","providerId":"3f1c9a2e","provider":"智谱",
+                  "model":"glm-5.4","host":"open.bigmodel.cn","retryable":false,"attempts":0}
+    });
+    golden(&evt, wire.clone());
+    // 解析回去等价（直播与重开回放同源）
+    let back: RuntimeToHost = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, evt);
+    roundtrip(&evt);
+
+    // 历史条目同载荷（turn.error WAL 行投影）
+    let item = HistoryItem::Error {
+        code: 8013,
+        message: "尚未配置模型供应商".into(),
+        fatal: false,
+        turn: None,
+        detail: Some(ErrorDetail {
+            reason: "not_configured".into(),
+            http_status: None,
+            upstream_code: String::new(),
+            upstream_message: "尚未配置模型供应商".into(),
+            provider_id: None,
+            provider: None,
+            model: None,
+            host: None,
+            retryable: false,
+            attempts: 0,
+            param: None,
+        }),
+    };
+    golden(
+        &item,
+        json!({"kind":"error","code":8013,"message":"尚未配置模型供应商","fatal":false,
+               "detail":{"reason":"not_configured","upstreamMessage":"尚未配置模型供应商",
+                         "retryable":false,"attempts":0}}),
+    );
+    roundtrip(&item);
+
+    // 旧 WAL 行 / 旧运行时的错误不带 detail：照常解析为 None
+    let legacy: HistoryItem = serde_json::from_value(json!({
+        "kind":"error","code":8011,"message":"模型不可用","fatal":false
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy,
+        HistoryItem::Error {
+            code: 8011,
+            message: "模型不可用".into(),
+            fatal: false,
+            turn: None,
+            detail: None,
         }
     );
 }

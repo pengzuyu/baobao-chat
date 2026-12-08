@@ -48,9 +48,7 @@ import { AgentGovernancePage } from '../features/admin/pages/AgentGovernancePage
 import { PluginGovernancePage } from '../features/admin/pages/PluginGovernancePage';
 import { KbGovernancePage } from '../features/admin/pages/KbGovernancePage';
 import { PoliciesPage } from '../features/admin/pages/PoliciesPage';
-import { AiProvidersPage } from '../features/admin/pages/AiProvidersPage';
 import { StickersPage } from '../features/admin/pages/StickersPage';
-import { UsagePage } from '../features/admin/pages/UsagePage';
 import { AuditPage } from '../features/admin/pages/AuditPage';
 import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
@@ -455,12 +453,10 @@ export function App() {
               KbGovernancePage 原样包在 children 内不渲染，恢复=去掉 ComingSoon 包裹 */}
           <Route path="kb" element={<ComingSoon feature="知识库治理"><KbGovernancePage /></ComingSoon>} />
           <Route path="policies" element={<PoliciesPage />} />
-          <Route path="ai-providers" element={<AiProvidersPage />} />
           <Route path="stickers" element={<StickersPage />} />
           <Route path="oidc-clients" element={<OidcClientsPage />} />
           <Route path="client-releases" element={<ClientReleasePage />} />
           <Route path="skills" element={<SkillsPage />} />
-          <Route path="usage" element={<UsagePage />} />
           <Route path="audit" element={<AuditPage />} />
         </Route>
         {/* 设置页族（D01 §4.2）：通用/通知/传输/关于；通用页主题切换真实生效。

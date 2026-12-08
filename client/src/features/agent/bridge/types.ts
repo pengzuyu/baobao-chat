@@ -51,12 +51,85 @@ export interface SessionOriginInfo {
   convType: 'single' | 'group';
 }
 
+/** 模型错误的结构化详情（2026-12-06 模型直连；错误事件与 turn.error 历史行可选携带，
+ *  旧 WAL 行没有）。运行时按「内容安全 → HTTP 状态 → 已知错误码 → 消息模式 → 传输层」
+ *  归出的类别是错误卡标题与建议动作的键；上游原文已去网页标签、压单行、截断，
+ *  密钥在客户端边界换成掩码 */
+export interface ErrorDetail {
+  /** 错误类别稳定标识（映射表键）：not_configured / auth / billing / rate_limit /
+   *  model_not_found / content_blocked / context_overflow / bad_request / server_error /
+   *  overloaded / connect_failed / timeout / tls / bad_endpoint / stream_interrupted /
+   *  protocol / unknown */
+  reason: string;
+  /** 上游 HTTP 状态码（连接失败、证书、未配置等本地错误没有） */
+  httpStatus?: number;
+  /** 上游错误体里的 code / type（原样） */
+  upstreamCode?: string;
+  /** 上游原文摘要 */
+  upstreamMessage?: string;
+  /** 出错的供应商（「去设置」按 providerId 定位到该条；名称可能为空） */
+  providerId?: string;
+  provider?: string;
+  model?: string;
+  /** 供应商主机名（不带完整地址） */
+  host?: string;
+  /** 原样重发是否有机会成功：false = 确定性错误，重试无效 */
+  retryable?: boolean;
+  /** 失败那步的自动重试次数 */
+  attempts?: number;
+  /** 上游点名的请求参数（如 max_tokens、thinking） */
+  param?: string;
+}
+
+/** 容错解析错误详情：直播事件（壳已递归转 snake_case）与历史回执（原样 camelCase）
+ *  两种键名都认；字段逐个校验类型，不信任对端 */
+export function parseErrorDetail(raw: unknown): ErrorDetail | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const str = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = r[k];
+      if (typeof v === 'string' && v !== '') return v;
+    }
+    return undefined;
+  };
+  const num = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = r[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return undefined;
+  };
+  const detail: ErrorDetail = { reason: str('reason') ?? 'unknown' };
+  const httpStatus = num('httpStatus', 'http_status');
+  if (httpStatus !== undefined) detail.httpStatus = httpStatus;
+  const upstreamCode = str('upstreamCode', 'upstream_code');
+  if (upstreamCode) detail.upstreamCode = upstreamCode;
+  const upstreamMessage = str('upstreamMessage', 'upstream_message');
+  if (upstreamMessage) detail.upstreamMessage = upstreamMessage;
+  const providerId = str('providerId', 'provider_id');
+  if (providerId) detail.providerId = providerId;
+  const provider = str('provider');
+  if (provider) detail.provider = provider;
+  const model = str('model');
+  if (model) detail.model = model;
+  const host = str('host');
+  if (host) detail.host = host;
+  if (typeof r.retryable === 'boolean') detail.retryable = r.retryable;
+  const attempts = num('attempts');
+  if (attempts !== undefined) detail.attempts = attempts;
+  const param = str('param');
+  if (param) detail.param = param;
+  return detail;
+}
+
 /** 回合终止信息（2026-12-02 回合生命周期）：错误终止了回合时随 error 事件与
  *  turn.error 历史行携带（直播与重开回放同源）——错误卡据此升级为「回合级收尾卡」：
  *  说明为何停、完成了多少步、自动重试了几次、能否原样重发续跑 */
 export interface TurnEndInfo {
   /** 停止原因标识：gateway_unreachable / stream_interrupted / gateway_rejected /
-   *  context_overflow / protocol_error */
+   *  context_overflow / protocol_error（前三个是服务端网关时代留下的线上取值，
+   *  模型直连后沿用不改——旧 WAL 回放与前端映射不破；「网关」措辞只在文案层退役） */
   reason: string;
   /** 已完成步数（不含失败那步） */
   steps: number;
@@ -93,7 +166,15 @@ export type HistoryItem =
     }
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
-  | { kind: 'error'; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }
+  | {
+      kind: 'error';
+      code: number;
+      message: string;
+      fatal: boolean;
+      turn?: TurnEndInfo;
+      /** 模型错误的结构化详情（2026-12-06；camelCase 原样透传，消费方经 parseErrorDetail） */
+      detail?: ErrorDetail;
+    }
   /** 回合步数收口（turn.limit 行投影；2026-12-01 步数上限软化——不再 paused
    *  卡死，重开回放还原提示卡「回复继续接续」，旧 WAL 行无此类型） */
   | { kind: 'turnLimit'; steps: number }
@@ -106,7 +187,16 @@ export type HistoryItem =
   /** 上下文压缩完成（compaction.done 行投影；2026-12-03：压缩此前完全无 UI——
    *  直播靠 compactionEvent 瞬态条，重开凭此行还原「已压缩」灰条，旧 WAL 行无此类型）。
    *  mode/keptRounds/summary 是 2026-12-06 新增，旧行没有（按旧文案显示） */
-  | { kind: 'compaction'; freedTokens: number; degraded: boolean; mode?: CompactionMode; keptRounds?: number; summary?: string }
+  | {
+      kind: 'compaction';
+      freedTokens: number;
+      degraded: boolean;
+      mode?: CompactionMode;
+      keptRounds?: number;
+      summary?: string;
+      /** 摘要器失败的原因（degraded=true 时有；旧 WAL 行没有） */
+      degradedReason?: string;
+    }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**
@@ -141,7 +231,7 @@ export interface AgentSessionMeta {
   title: string;
   workspace: string;
   mode: PermissionMode;
-  /** 会话级模型直达引用（0023 多供应商；p:<providerId>:<model>；缺省=公司默认档——
+  /** 会话级模型直达引用（0023 多供应商；p:<providerId>:<model>；缺省=本地默认模型——
    *  2026-11-26 对话档位单档化：快/强档位与 modelPolicy 字段退役） */
   modelOverride?: string;
   /** 场景形态（2026-12-01 贯通 session.list）：embedded=IM 日常对话——左栏日常/任务
@@ -276,10 +366,13 @@ export type AgentEvent =
       keptRounds?: number;
       degraded: boolean;
       summary?: string;
+      /** 摘要器失败的原因（degraded=true 时有） */
+      degradedReason?: string;
     }
-  /** 协议级错误（error NTF：8011 模型不可用/流中断、8010 超限等；sessionId 可空=全局错误）；
-   *  turn=错误终止了回合时的回合级信息（非回合级错误缺省） */
-  | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }
+  /** 协议级错误（error NTF：8011 模型错误、8010 上下文超限、8013 未配置供应商；sessionId
+   *  可空=全局错误）；turn=错误终止了回合时的回合级信息（非回合级错误缺省）；
+   *  detail=模型错误的结构化详情（2026-12-06，旧运行时不带） */
+  | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo; detail?: ErrorDetail }
   | { type: 'stateChanged'; sessionId: string; state: SessionStatus; reason?: string }
   | {
       type: 'toolCall';
@@ -339,7 +432,9 @@ export type AgentEvent =
     }
   | { type: 'memorySaved'; sessionId: string; name: string; title: string; memoryType: MemoryType; updated: boolean; scope?: 'user' | 'project'; workspaceName?: string }
   | { type: 'sessionEnded'; sessionId: string; summary: string }
-  /** 模型切换回执（model.switched；2026-11-26 单档化：档位 from/to 退役——modelOverride 缺省=公司默认档） */
+  /** 模型切换回执（model.switched；2026-11-26 单档化：档位 from/to 退役——modelOverride
+   *  缺省=默认模型）。reason=auto/user/stale：stale=会话原来指向的模型已不在供应商
+   *  清单里，运行时自愈回默认模型（2026-12-06；发在回合开始或续跑时） */
   | { type: 'modelSwitched'; sessionId: string; modelOverride?: string; reason: string }
   /**
    * 子 Agent（D16 类型 1：探查/通用子 agent）。sub_id 即持久任务 id（agent- 前缀+32hex）；
@@ -376,7 +471,7 @@ export interface AgentBridge {
   /** 会话列表（session_list，按 updated_at 倒序） */
   listSessions(): Promise<AgentSessionMeta[]>;
   /** 新建会话（agent_start_session：workspace + 模式 + 模型直达引用（0023 可选；
-   *  缺省=公司默认档。2026-11-26 单档化：档位参数 modelPolicy 退役）；
+   *  缺省=本地默认模型。2026-11-26 单档化：档位参数 modelPolicy 退役）；
    *  title 可选初始标题（IM embedded 来源名「与xxx的对话」），缺省占位由首条消息 rename 派生；
    *  origin 场景来源（2026-11-23，embedded 专用），任务/项目不传 */
   startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: SessionOriginInfo): Promise<AgentSessionMeta>;
@@ -391,7 +486,7 @@ export interface AgentBridge {
     attachments?: AttachmentPayload[],
   ): Promise<void>;
   /** 会话内切换模型（agent_switch_model：model 非空=直达引用 p:<id>:<model>；
-   *  缺省=清引用回公司默认档。回执 modelSwitched 事件。2026-11-26 单档化：档位参数退役） */
+   *  缺省=清引用回默认模型。回执 modelSwitched 事件。2026-11-26 单档化：档位参数退役） */
   switchModel(sessionId: string, model?: string): Promise<void>;
   /** 会话模型上下文窗口通报（2026-12-05；NTF 无回执）：把按桌面端上下文注册表
    *  （本机覆盖 > 内置预设，与用量条同源）解析出的会话当前模型窗口下发给 runtime，
@@ -401,7 +496,7 @@ export interface AgentBridge {
   /** 中断当前轮（agent_interrupt：LLM 流内/工具间检查点断，收口 idle 可继续追问；
    *  2026-11-11 取代旧 pause/resume 用户通道——暂停按钮已移除） */
   interrupt(sessionId: string): Promise<void>;
-  /** 回合续跑（agent_resume → session.resume；2026-12-02）：上一回合因模型/网关失败
+  /** 回合续跑（agent_resume → session.resume；2026-12-02）：上一回合因模型错误失败
    *  中断后原样重发——不追加用户消息，历史完整，步数从零计。上一回合已正常结束
    *  runtime 回 8002（reject） */
   resume(sessionId: string): Promise<void>;

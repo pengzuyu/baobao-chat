@@ -248,6 +248,9 @@ pub struct CompactionOutcome {
     pub pruned_results: usize,
     /// true = 摘要器失败，走了确定性交接
     pub degraded: bool,
+    /// 退化原因（摘要器失败的原文，或「返回了空摘要」；随压缩提示行透给用户——辅助
+    /// 调用失败不中断回合，但要说明原因）。未退化时为 None
+    pub degraded_reason: Option<String>,
     /// 本次释放的 token 估算（压缩前 − 压缩后，下限 0）
     pub freed_tokens: usize,
 }
@@ -316,6 +319,7 @@ pub fn compact_to(
             kept_rounds: tail.len(),
             pruned_results,
             degraded: false,
+            degraded_reason: None,
             freed_tokens: est_before.saturating_sub(pruned_est),
         }));
     }
@@ -365,19 +369,27 @@ pub fn compact_to(
     if is_cancelled(cancel) {
         return Err(ContextError::Cancelled);
     }
-    let (body, degraded) = match attempt {
+    let (body, degraded, degraded_reason) = match attempt {
         Ok(s) if !s.trim().is_empty() => (
             fit_text(
                 s.trim(),
                 budget * SUMMARY_HARD_CAP_NUM / SUMMARY_HARD_CAP_DEN,
             ),
             false,
+            None,
         ),
-        Ok(_) => (
-            fallback_summary(fresh, previous, "summarizer returned an empty summary"),
-            true,
-        ),
-        Err(e) => (fallback_summary(fresh, previous, &e), true),
+        Ok(_) => {
+            let reason = "summarizer returned an empty summary";
+            (
+                fallback_summary(fresh, previous, reason),
+                true,
+                Some(reason.to_string()),
+            )
+        }
+        Err(e) => {
+            let reason = e.clone();
+            (fallback_summary(fresh, previous, &e), true, Some(reason))
+        }
     };
 
     let summary = Round::Compaction { body, anchor };
@@ -402,6 +414,7 @@ pub fn compact_to(
         kept_rounds: tail.len(),
         pruned_results: 0,
         degraded,
+        degraded_reason,
         freed_tokens: est_before.saturating_sub(est_after),
     }))
 }

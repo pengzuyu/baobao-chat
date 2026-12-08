@@ -53,7 +53,7 @@ server-run: dev-up ## 本地运行 bbc-server（依赖 compose core，DSN 指向
 	  cd server && BBC_DB_DSN='postgres://bbc:bbc_change_me@127.0.0.1:5432/bbc?sslmode=disable' \
 	    BBC_REDIS_ADDR=127.0.0.1:6379 BBC_S3_ENDPOINT=http://127.0.0.1:9000 \
 	    BBC_S3_ACCESS_KEY=bbc_rustfs_change_me BBC_S3_SECRET_KEY=bbc_rustfs_secret_change_me \
-	    go run ./cmd/bbc-server --enable auth,org,message,file,kb,eco,admin,audit,notify,aigw; \
+	    go run ./cmd/bbc-server --enable auth,org,message,file,kb,eco,admin,audit,notify; \
 	  else echo "[make] server/ 尚未创建（设计阶段），跳过"; fi
 
 .PHONY: server-image

@@ -176,7 +176,7 @@
 - `make verify`：四栈硬门禁（server build/vet/gofmt/test + client + agent + deploy）+ 启动冒烟，CI 同源——**每项收尾必跑**
 - `make verify-server-pg`：PG 集成门禁（RLS/契约测试）——涉及迁移/存储的项（C6/C9/D4/D7/D10 等）
 - `make test`：三栈聚合测试
-- `scripts/e2e/`：`agent-interop.sh` / `kb-pipeline.sh` / `mcpgw-smoke.sh`——对应域改动的 E2E（doc-stage1 已随 doc 域移除；rtc-stage1 已随 rtc 域移除）
+- `scripts/e2e/`：`mcpgw-smoke.sh`——对应域改动的 E2E（doc-stage1 已随 doc 域移除；rtc-stage1 已随 rtc 域移除；`agent-interop.sh` 与 `kb-pipeline.sh` 已随服务端 AI 网关停用删除 2026-12-07）
 - 双端 alice/bob 回归：~~frp 实验台（随外网接入关闭）~~ 本机双实例
 
 ## 批次 F：IM 内嵌 Agent 卡（D18，2026-11-10 设计定稿）

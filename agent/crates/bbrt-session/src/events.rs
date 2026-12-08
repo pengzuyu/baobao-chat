@@ -127,12 +127,15 @@ pub enum SessionEvent {
         summary: String,
         /// true = 摘要器失败，走了确定性交接（此前桥接层把它丢了，界面永远显示不出）
         degraded: bool,
+        /// 退化原因（摘要器失败的原文；仅 done 且 degraded 时有）
+        degraded_reason: Option<String>,
     },
-    /// model.switched（用户切换）。2026-11-26 单档化：档位 from/to 退役——会话模型
-    /// 只剩「直达引用 / 公司默认档」两态；旧 WAL 行多出的 from/to 反序列化时忽略
+    /// model.switched（用户切换 / 失效引用自愈）。2026-11-26 单档化：档位 from/to
+    /// 退役——会话模型只剩「直达引用 / 本地默认模型」两态；旧 WAL 行多出的 from/to
+    /// 反序列化时忽略
     ModelSwitched {
         session_id: String,
-        /// 切换后的直达引用（0023；None=公司默认档）
+        /// 切换后的直达引用（0023；None=本地默认模型）
         model_override: Option<String>,
         reason: String,
     },
@@ -195,6 +198,10 @@ pub enum SessionEvent {
         /// 能否续跑——错误卡据此升级为回合级收尾卡）；非回合级错误缺省
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn: Option<bbrt_protocol::TurnEndInfo>,
+        /// 模型调用失败的结构化详情（2026-12-06 模型直连：类别/上游原文/供应商与
+        /// 模型/能否重试——错误卡据此出标题与建议动作）；非模型错误缺省
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<bbrt_protocol::ErrorDetail>,
     },
     /// 回合内自动重试通知（2026-12-02 回合韧性）：某一步模型请求瞬时失败，会话
     /// 循环按退避重发同一请求。reset=true=失败那次已向界面流出过半截内容，前端

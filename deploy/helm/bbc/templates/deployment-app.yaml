@@ -68,22 +68,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "bbc.secretName.s3" . }}
                   key: s3SecretKey
-            - name: BBC_AI_UPSTREAM_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "bbc.secretName.app" . }}
-                  key: aiUpstreamApiKey
             - name: BBC_JWT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "bbc.secretName.app" . }}
                   key: jwtSecret
-            # KMS 主密钥（aigw 供应商密钥加密，19 篇 §1.2-2；空=KMS 不初始化）
-            - name: BBC_KMS_MASTER_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "bbc.secretName.app" . }}
-                  key: kmsMasterKey
             # OIDC Provider 签名密钥（生态应用用 BaobaoChat 账号登录；空=临时密钥仅联调）
             - name: BBC_OIDC_SIGNING_KEY
               valueFrom:

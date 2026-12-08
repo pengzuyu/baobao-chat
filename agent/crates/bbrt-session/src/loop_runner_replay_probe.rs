@@ -57,7 +57,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bbrt_aigw::{
-    AigwError, ChatClient, ChatRequest, FinishReason, Stream, StreamEvent, ToolSpec, Usage,
+    AigwError, ChatClient, ChatRequest, ErrorKind, FinishReason, Stream, StreamEvent, ToolSpec,
+    Usage,
 };
 use bbrt_context::{
     assemble, block_budgets, compact_to, estimate_tokens, find_tail_cut, fit_summary_input,
@@ -230,8 +231,13 @@ fn openai_body(req: &ChatRequest) -> serde_json::Value {
             }))
             .collect::<Vec<_>>());
     }
-    if let Some(t) = &req.thinking {
-        body["thinking"] = t.clone();
+    // 思考参数按供应商画像翻译（与运行时同一张表）：探针直连的是智谱形态的上游。
+    // 模型直连（2026-12-06）后会话层只说意图，翻成哪家的参数由画像负责
+    for (k, v) in bbrt_aigw::profile::by_id("zhipu")
+        .expect("画像表里有智谱")
+        .thinking_params(&req.model, req.thinking)
+    {
+        body[k] = v;
     }
     body
 }
@@ -241,10 +247,10 @@ impl CurlModel {
         let body = openai_body(req);
         let dir = std::env::temp_dir().join(format!("bbc-probe-{}", std::process::id()));
         std::fs::create_dir_all(&dir)
-            .map_err(|e| AigwError::Protocol(format!("探针临时目录：{e}")))?;
+            .map_err(|e| AigwError::local(ErrorKind::Protocol, format!("探针临时目录：{e}")))?;
         let body_path = dir.join("body.json");
         std::fs::write(&body_path, body.to_string())
-            .map_err(|e| AigwError::Protocol(format!("探针请求体：{e}")))?;
+            .map_err(|e| AigwError::local(ErrorKind::Protocol, format!("探针请求体：{e}")))?;
         let mut cmd = Command::new("curl");
         cmd.arg("-sS")
             .arg("--max-time")
@@ -261,7 +267,7 @@ impl CurlModel {
         let hdr = dir.join("auth.hdr");
         if let Some(key) = &self.key {
             std::fs::write(&hdr, format!("Authorization: Bearer {key}\n"))
-                .map_err(|e| AigwError::Protocol(format!("探针头文件：{e}")))?;
+                .map_err(|e| AigwError::local(ErrorKind::Protocol, format!("探针头文件：{e}")))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -271,26 +277,33 @@ impl CurlModel {
         }
         let out = cmd
             .output()
-            .map_err(|e| AigwError::Protocol(format!("curl：{e}")))?;
+            .map_err(|e| AigwError::local(ErrorKind::Protocol, format!("curl：{e}")))?;
         let _ = std::fs::remove_file(&hdr);
         let _ = std::fs::remove_file(&body_path);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let (text, status) = stdout
-            .trim_end()
-            .rsplit_once('\n')
-            .ok_or_else(|| AigwError::Protocol(format!("curl 无输出：{}", clip(&stdout, 200))))?;
-        let status: u16 = status
-            .trim()
-            .parse()
-            .map_err(|_| AigwError::Protocol(format!("curl 状态行不是数字：{status}")))?;
+        let (text, status) = stdout.trim_end().rsplit_once('\n').ok_or_else(|| {
+            AigwError::local(
+                ErrorKind::Protocol,
+                format!("curl 无输出：{}", clip(&stdout, 200)),
+            )
+        })?;
+        let status: u16 = status.trim().parse().map_err(|_| {
+            AigwError::local(
+                ErrorKind::Protocol,
+                format!("curl 状态行不是数字：{status}"),
+            )
+        })?;
         if !(200..=299).contains(&status) {
-            return Err(AigwError::Protocol(format!(
-                "HTTP {status}：{}",
-                clip(text.trim(), 800)
-            )));
+            return Err(AigwError::local(
+                ErrorKind::Protocol,
+                format!("HTTP {status}：{}", clip(text.trim(), 800)),
+            ));
         }
         let v: serde_json::Value = serde_json::from_str(text.trim()).map_err(|e| {
-            AigwError::Protocol(format!("响应不是 JSON：{e}；{}", clip(text.trim(), 400)))
+            AigwError::local(
+                ErrorKind::Protocol,
+                format!("响应不是 JSON：{e}；{}", clip(text.trim(), 400)),
+            )
         })?;
         let choice = &v["choices"][0];
         let msg = &choice["message"];
@@ -408,8 +421,9 @@ impl ChatClient for ProbeModel {
         let result = if allowed {
             self.inner.call(req)
         } else {
-            Err(AigwError::Protocol(
-                "探针：本探测点只放行一次主循环调用".into(),
+            Err(AigwError::local(
+                ErrorKind::Protocol,
+                "探针：本探测点只放行一次主循环调用".to_string(),
             ))
         };
         let mut entry = CallLog {
@@ -1465,7 +1479,7 @@ fn cap_report(db: &Path, out: &Path) -> Result<(), String> {
 fn 网关契约转_openai_形态() {
     use bbrt_aigw::{ChatMessage, ToolCallMsg};
     let req = ChatRequest {
-        model: "m".into(),
+        model: "glm-5.3".into(),
         messages: vec![
             ChatMessage {
                 role: "assistant".into(),
@@ -1491,7 +1505,7 @@ fn 网关契约转_openai_形态() {
             description: "d".into(),
             input_schema: json!({"type": "object"}),
         }],
-        thinking: Some(json!({"type": "enabled"})),
+        thinking: bbrt_aigw::ThinkingIntent::High,
     };
     let v = openai_body(&req);
     assert_eq!(v["stream"], false);
@@ -1507,5 +1521,7 @@ fn 网关契约转_openai_形态() {
     assert_eq!(v["messages"][0]["reasoning_content"], "想");
     assert_eq!(v["messages"][1]["tool_call_id"], "c1");
     assert!(v["messages"][1].get("tool_calls").is_none());
+    // 智谱画像：glm-5.3 的开关形态是 thinking.type，高强度 = 顶层 reasoning_effort=max
     assert_eq!(v["thinking"]["type"], "enabled");
+    assert_eq!(v["reasoning_effort"], "max");
 }

@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bbrt_aigw::{AigwError, ChatClient, ChatRequest, FinishReason, StreamEvent, ToolSpec, Usage};
+use bbrt_aigw::{
+    AigwError, ChatClient, ChatRequest, ErrorKind, FinishReason, StreamEvent, ToolSpec, Usage,
+};
 use bbrt_context::{BudgetConfig, CompactionMode};
 use bbrt_sec::gate::PermissionMode;
 use bbrt_sec::memory::GrantScope;
@@ -59,6 +61,7 @@ struct CompactionEv {
     kept_rounds: usize,
     summary: String,
     degraded: bool,
+    degraded_reason: Option<String>,
 }
 fn compaction_events(sink: &CollectSink) -> Vec<CompactionEv> {
     sink.0
@@ -74,6 +77,7 @@ fn compaction_events(sink: &CollectSink) -> Vec<CompactionEv> {
                 kept_rounds,
                 summary,
                 degraded,
+                degraded_reason,
             } => Some(CompactionEv {
                 phase: match phase.as_str() {
                     "start" => "start",
@@ -86,6 +90,7 @@ fn compaction_events(sink: &CollectSink) -> Vec<CompactionEv> {
                 kept_rounds: *kept_rounds,
                 summary: summary.clone(),
                 degraded: *degraded,
+                degraded_reason: degraded_reason.clone(),
             }),
             _ => None,
         })
@@ -237,8 +242,8 @@ impl Iterator for BlockingSummary {
 #[derive(Clone)]
 enum SummaryBehavior {
     Ok,
-    /// 非瞬时错误（400）：不重试，立即失败
-    Fail,
+    /// 按给定的错误失败：确定性错误不重试，立即失败（退化路径用例）
+    Fail(AigwError),
     Block {
         entered: Arc<AtomicBool>,
         release: Arc<AtomicBool>,
@@ -316,11 +321,7 @@ impl ChatClient for ScriptModel {
             self.summary_requests.lock().unwrap().push(req.clone());
             return match &self.summary {
                 SummaryBehavior::Ok => Ok(Box::new(summary_scene().into_iter())),
-                SummaryBehavior::Fail => Err(AigwError::HttpStatus {
-                    code: 400,
-                    detail: "bad request".into(),
-                    http: Some(400),
-                }),
+                SummaryBehavior::Fail(e) => Err(e.clone()),
                 SummaryBehavior::Block { entered, release } => Ok(Box::new(BlockingSummary {
                     entered: Arc::clone(entered),
                     release: Arc::clone(release),
@@ -546,11 +547,11 @@ fn 清理不够走摘要_请求为摘要消息加原样尾部_迭代更新不套
     let sums = h.model.summary_requests();
     assert_eq!(sums.len(), 3);
     for s in &sums {
-        assert_eq!(s.model, "bbc-default", "跟随会话当前模型");
+        assert_eq!(s.model, bbrt_session::DEFAULT_MODEL_REF, "跟随会话当前模型");
         assert!(s.tools.is_empty());
         assert_eq!(
             s.thinking,
-            Some(serde_json::json!({ "type": "disabled" })),
+            bbrt_aigw::ThinkingIntent::Off,
             "摘要是整理而非推理：显式关思考"
         );
         assert!(s.messages[0]
@@ -655,14 +656,16 @@ fn 清理不够走摘要_请求为摘要消息加原样尾部_迭代更新不套
     }
 }
 
-/// 摘要器失败（非瞬时错误，不重试）→ 确定性交接：用户原话逐字带出，degraded 标记
-/// 进事件与 WAL 行（此前桥接层丢了它，界面直播时永远显示不出）
+/// 摘要器失败（确定性错误，不重试）→ 确定性交接：用户原话逐字带出，degraded 标记
+/// 进事件与 WAL 行（此前桥接层丢了它，界面直播时永远显示不出）。退化原因=错误
+/// 原文，同样随事件与 WAL 行上行（2026-12-06 模型直连：辅助调用失败不中断回合，
+/// 但界面的压缩提示行要说明「摘要没做成、为什么」；此前原因在 compact() 里被丢弃）
 #[test]
-fn 摘要器失败走确定性交接_带降级标记() {
+fn 摘要器失败走确定性交接_带降级标记与原因() {
     let h = harness(
         script(8, 120),
         None,
-        SummaryBehavior::Fail,
+        SummaryBehavior::Fail(AigwError::http(ErrorKind::Billing, 402)),
         100,
         false,
         2_000,
@@ -685,11 +688,21 @@ fn 摘要器失败走确定性交接_带降级标记() {
             e.summary.starts_with("(Deterministic fallback handoff"),
             "{e:?}"
         );
+        assert_eq!(
+            e.degraded_reason.as_deref(),
+            Some("额度或余额不足（HTTP 402）"),
+            "退化原因=错误原文（类别短语+状态码）"
+        );
     }
     let rows = wal_rows(&h.wal, "compaction.done");
     assert_eq!(rows.len(), done.len());
     for row in &rows {
         assert_eq!(row["degraded"], true);
+        // WAL 行内部沿用蛇形键（与同行的 freed_tokens 一致）；驼峰只在线上协议
+        assert_eq!(
+            row["degraded_reason"], "额度或余额不足（HTTP 402）",
+            "{row}"
+        );
         assert!(row["summary"]
             .as_str()
             .unwrap()
