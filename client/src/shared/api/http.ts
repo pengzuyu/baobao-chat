@@ -398,3 +398,89 @@ export async function postMultipart<T>(path: string, formData: FormData): Promis
   });
   return envelope.data;
 }
+
+/** 原样请求的响应（D45 §6.3 `target: 'bbc'`）：不解信封，状态 / 头 / 体原样交给调用方 */
+export interface RawResponse {
+  status: number;
+  /** 响应头（名小写）。跨域响应里 JS 只读得到安全清单内的头（content-type 等），其余读不到 */
+  headers: Record<string, string>;
+  /** 文本体原样；二进制体为 base64（bodyBase64=true） */
+  body: string;
+  bodyBase64: boolean;
+}
+
+/** 原样请求的响应体上限（与插件转发同一口径） */
+const RAW_MAX_BODY_BYTES = 32 << 20;
+
+/**
+ * 原样请求（D45 §6.3 / D41 §4.3；只服务插件视图的 `target: 'bbc'`）：
+ * 同 token 注入与网络层错误口径，但不解 JSON 信封、不按业务码抛错、不触发 401 登出流——
+ * 状态码、响应头、响应体原样回给桥，由插件页面自己处理。
+ * - 只收相对路径（拼 API_BASE）：绝对地址在这里就拒，目的地不可能被带出 bbc 服务端
+ * - 路径白名单（清单 `ui.bbcApi.allow` 与保留前缀）由调用方先判，本函数不复核
+ * - 响应体超过上限抛错不截断；出错时认领错误，不弹全局提示（插件页面自己显示）
+ */
+export async function rawRequest(
+  method: string,
+  path: string,
+  reqHeaders: Record<string, string> = {},
+  body?: string,
+  signal?: AbortSignal,
+): Promise<RawResponse> {
+  const startedAt = Date.now();
+  if (!/^\/(?!\/)/.test(path)) {
+    throw new ApiError(9001, '原样请求只接受以 / 开头的相对路径').claim();
+  }
+  const init: RequestInit = { method, signal };
+  const headers = new Headers(reqHeaders);
+  // 调用方给了 content-type 就原样用；带了体又没给时按 JSON
+  if (body !== undefined && !headers.has('content-type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  init.headers = headers;
+  init.body = body;
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, init);
+  } catch (e) {
+    if (e instanceof DOMException && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw e;
+    pushLog({
+      level: 'error',
+      source: 'http',
+      message: `${method} ${path} 原样请求网络层失败（${Date.now() - startedAt}ms）`,
+      data: { method, path, status: 0, code: 9004 },
+    });
+    throw new ApiError(9004, getErrorText(9004)).claim();
+  }
+  const declared = Number(res.headers.get('content-length') ?? '0');
+  if (declared > RAW_MAX_BODY_BYTES) {
+    throw new ApiError(9001, `响应体超过上限（${RAW_MAX_BODY_BYTES >> 20}MB）`).claim();
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.length > RAW_MAX_BODY_BYTES) {
+    throw new ApiError(9001, `响应体超过上限（${RAW_MAX_BODY_BYTES >> 20}MB）`).claim();
+  }
+  // 能按 UTF-8 严格解码就是文本；否则给 base64（TextDecoder 的 fatal 模式把非法序列判成错）
+  const outHeaders: Record<string, string> = {};
+  res.headers.forEach((v, k) => {
+    outHeaders[k] = v;
+  });
+  pushLog({
+    level: 'info',
+    source: 'http',
+    message: `${method} ${path} ${res.status} 原样（${Date.now() - startedAt}ms）`,
+    data: { method, path, status: res.status, code: 0 },
+  });
+  let text: string | null = null;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    text = null;
+  }
+  if (text !== null) return { status: res.status, headers: outHeaders, body: text, bodyBase64: false };
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  return { status: res.status, headers: outHeaders, body: btoa(bin), bodyBase64: true };
+}

@@ -31,6 +31,8 @@ import { SchedulesPage } from '../features/agent/pages/SchedulesPage';
 import { AgentSettingsPage } from '../features/agent/pages/AgentSettingsPage';
 import { McpSettingsPage } from '../features/agent/pages/McpSettingsPage';
 import { PluginPage } from '../features/eco/pages/PluginPage';
+import { PluginAppsPage } from '../features/eco/ui/PluginAppsPage';
+import { PluginNavRoute } from '../features/eco/ui/PluginNavLayer';
 import { ensureAgentEventSubscribed, useAgentStore } from '../features/agent/store/agent';
 import { isLocallyReported, notifyAgentDone, notifyScheduleApproval } from '../features/agent/bridge/notify';
 import { scheduleSyncCalendar } from '../features/agent/bridge/schedule';
@@ -421,6 +423,10 @@ export function App() {
         <Route path="/mail" element={<MailPage />} />
         {/* 专家库（D14 PAG-13~15：公司/个人库/编辑器） */}
         <Route path="/experts" element={<ExpertLibraryPage />} />
+        {/* 插件整页视图（D45 §5.2）：视图可用时由主布局里常驻的 PluginNavLayer 渲染，
+            路由元素只负责「不可用」的占位页。/apps 是「应用」面板（左栏放不下时的入口） */}
+        <Route path="/apps" element={<PluginAppsPage />} />
+        <Route path="/apps/*" element={<PluginNavRoute />} />
         {/* Agent 工作台域（D08）：PAG-01/02/03 工作台（记忆/日报页已退役——平台后台组织，不做用户浏览面） */}
         <Route path="/agent" element={<AgentWorkbenchPage />} />
         {/* 新建会话页（2026-11-23 懒创建）：?workspace=项目路径=项目新建，缺省=任务新建 */}

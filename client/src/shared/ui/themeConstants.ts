@@ -317,3 +317,229 @@ export function cssVarsFrom(scheme: ThemeScheme, accent: ThemeAccent = DEFAULT_A
   });
   return vars;
 }
+
+// ── MCP Apps 官方样式变量（D45 §6.4）：插件视图首帧注入 + hostContext.styles ──────
+
+const FONT_MONO = `ui-monospace, 'JetBrains Mono', Consolas, monospace`;
+
+/** 投影两档：与 tokens.css 同值（浅色一套，深色方案共用一套）——两张表谁改了都要同步另一张 */
+const SHADOWS: Record<ToneKey, { pop: string; card: string }> = {
+  light: { pop: '0 4px 16px rgba(31, 35, 41, 0.12)', card: '0 8px 32px rgba(31, 35, 41, 0.08)' },
+  dark: { pop: '0 4px 16px rgba(0, 0, 0, 0.5)', card: '0 8px 32px rgba(0, 0, 0, 0.45)' },
+};
+
+/**
+ * 官方变量键全集（@modelcontextprotocol/ext-apps 2.1.0 的 `McpUiStyleVariableKey`，共 76 个）。
+ * 官方 SDK 用这份枚举校验 `hostContext.styles`：键不在表内的会被判非法——bbc 自家变量
+ * 因此不进 `styles`，走 `hostContext.bbc.vars`。升级官方包时对照这里
+ */
+export type McpUiStyleVariableKey =
+  | '--color-background-primary' | '--color-background-secondary' | '--color-background-tertiary'
+  | '--color-background-inverse' | '--color-background-ghost' | '--color-background-info'
+  | '--color-background-danger' | '--color-background-success' | '--color-background-warning'
+  | '--color-background-disabled'
+  | '--color-text-primary' | '--color-text-secondary' | '--color-text-tertiary'
+  | '--color-text-inverse' | '--color-text-ghost' | '--color-text-info'
+  | '--color-text-danger' | '--color-text-success' | '--color-text-warning' | '--color-text-disabled'
+  | '--color-border-primary' | '--color-border-secondary' | '--color-border-tertiary'
+  | '--color-border-inverse' | '--color-border-ghost' | '--color-border-info'
+  | '--color-border-danger' | '--color-border-success' | '--color-border-warning'
+  | '--color-border-disabled'
+  | '--color-ring-primary' | '--color-ring-secondary' | '--color-ring-inverse' | '--color-ring-info'
+  | '--color-ring-danger' | '--color-ring-success' | '--color-ring-warning'
+  | '--font-sans' | '--font-mono'
+  | '--font-weight-normal' | '--font-weight-medium' | '--font-weight-semibold' | '--font-weight-bold'
+  | '--font-text-xs-size' | '--font-text-sm-size' | '--font-text-md-size' | '--font-text-lg-size'
+  | '--font-heading-xs-size' | '--font-heading-sm-size' | '--font-heading-md-size'
+  | '--font-heading-lg-size' | '--font-heading-xl-size'
+  | '--font-heading-2xl-size' | '--font-heading-3xl-size'
+  | '--font-text-xs-line-height' | '--font-text-sm-line-height' | '--font-text-md-line-height'
+  | '--font-text-lg-line-height'
+  | '--font-heading-xs-line-height' | '--font-heading-sm-line-height' | '--font-heading-md-line-height'
+  | '--font-heading-lg-line-height' | '--font-heading-xl-line-height'
+  | '--font-heading-2xl-line-height' | '--font-heading-3xl-line-height'
+  | '--border-radius-xs' | '--border-radius-sm' | '--border-radius-md' | '--border-radius-lg'
+  | '--border-radius-xl' | '--border-radius-full'
+  | '--border-width-regular'
+  | '--shadow-hairline' | '--shadow-sm' | '--shadow-md' | '--shadow-lg';
+
+/**
+ * bbc 提供的官方变量键。有意不提供的 6 个（壳里没有对应的值，写了就是编）：
+ * `--shadow-hairline` / `--shadow-lg`、`--font-heading-2xl-*` / `--font-heading-3xl-*`
+ */
+export const MCP_STYLE_VAR_KEYS = [
+  '--color-background-primary',
+  '--color-background-secondary',
+  '--color-background-tertiary',
+  '--color-background-inverse',
+  '--color-background-ghost',
+  '--color-background-info',
+  '--color-background-danger',
+  '--color-background-success',
+  '--color-background-warning',
+  '--color-background-disabled',
+  '--color-text-primary',
+  '--color-text-secondary',
+  '--color-text-tertiary',
+  '--color-text-inverse',
+  '--color-text-ghost',
+  '--color-text-info',
+  '--color-text-danger',
+  '--color-text-success',
+  '--color-text-warning',
+  '--color-text-disabled',
+  '--color-border-primary',
+  '--color-border-secondary',
+  '--color-border-tertiary',
+  '--color-border-inverse',
+  '--color-border-ghost',
+  '--color-border-info',
+  '--color-border-danger',
+  '--color-border-success',
+  '--color-border-warning',
+  '--color-border-disabled',
+  '--color-ring-primary',
+  '--color-ring-secondary',
+  '--color-ring-inverse',
+  '--color-ring-info',
+  '--color-ring-danger',
+  '--color-ring-success',
+  '--color-ring-warning',
+  '--font-sans',
+  '--font-mono',
+  '--font-weight-normal',
+  '--font-weight-medium',
+  '--font-weight-semibold',
+  '--font-weight-bold',
+  '--font-text-xs-size',
+  '--font-text-sm-size',
+  '--font-text-md-size',
+  '--font-text-lg-size',
+  '--font-heading-xs-size',
+  '--font-heading-sm-size',
+  '--font-heading-md-size',
+  '--font-heading-lg-size',
+  '--font-heading-xl-size',
+  '--font-text-xs-line-height',
+  '--font-text-sm-line-height',
+  '--font-text-md-line-height',
+  '--font-text-lg-line-height',
+  '--font-heading-xs-line-height',
+  '--font-heading-sm-line-height',
+  '--font-heading-md-line-height',
+  '--font-heading-lg-line-height',
+  '--font-heading-xl-line-height',
+  '--border-radius-xs',
+  '--border-radius-sm',
+  '--border-radius-md',
+  '--border-radius-lg',
+  '--border-radius-xl',
+  '--border-radius-full',
+  '--border-width-regular',
+  '--shadow-sm',
+  '--shadow-md',
+] as const;
+
+type ProvidedKey = (typeof MCP_STYLE_VAR_KEYS)[number];
+/** 官方有、bbc 不提供的键（与上面列的 6 个一一对应） */
+type WithheldKey =
+  | '--shadow-hairline' | '--shadow-lg'
+  | '--font-heading-2xl-size' | '--font-heading-2xl-line-height'
+  | '--font-heading-3xl-size' | '--font-heading-3xl-line-height';
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Assert<T extends true> = T;
+// 编译期锁两件事：提供的键都是官方键（拼错即红）；官方键 − 提供的键恰好是有意不给的 6 个
+export type ProvidedKeysAreOfficial = Assert<ProvidedKey extends McpUiStyleVariableKey ? true : false>;
+export type AllOfficialKeysAccountedFor = Assert<Equal<Exclude<McpUiStyleVariableKey, ProvidedKey>, WithheldKey>>;
+
+export type McpStyleVars = Record<ProvidedKey, string>;
+
+/**
+ * 官方样式变量映射表（D45 §6.4；`cssVarsFrom` 的姊妹函数——同一张 SCHEMES / ACCENTS 表取值）。
+ * 纯函数、不碰 DOM：容器把它写进入口的 `<head>`，也放进 `hostContext.styles`。
+ *
+ * 几处取值口径：
+ * - 文字三档 = `gray[9]` / `gray[6]`（与 antd colorText / colorTextSecondary 同源）/ `gray[5]`；禁用 `gray[4]`
+ * - 官方变量里没有强调色：主色的文字、底、边框、焦点环借用 info 四键，焦点环另给
+ *   `--color-ring-primary` / `-secondary`（主题色 / 第二强调色）
+ * - 字号与行高取 antd 派生令牌（种子 fontSize 14：fontHeight 22 / SM 20 / LG 24；
+ *   标题 16 / 20 / 24 / 30 / 38 对应行高 24 / 28 / 32 / 38 / 46）
+ * - 圆角：xs 2、md 8 取 antd 派生；sm 6 / lg 10 / xl 12 = 控件 / 卡片 / 弹窗
+ */
+export function mcpStyleVarsFrom(scheme: ThemeScheme, accent: ThemeAccent = DEFAULT_ACCENT): McpStyleVars {
+  const s = schemeOf(scheme);
+  const t = toneOf(scheme, accent);
+  const text = s.gray[9];
+  return {
+    '--color-background-primary': s.canvas,
+    '--color-background-secondary': s.panel,
+    '--color-background-tertiary': s.chrome,
+    '--color-background-inverse': text,
+    '--color-background-ghost': 'transparent',
+    '--color-background-info': t.light,
+    '--color-background-danger': s.danger,
+    '--color-background-success': s.success,
+    '--color-background-warning': s.warning,
+    '--color-background-disabled': s.gray[3],
+    '--color-text-primary': text,
+    '--color-text-secondary': s.gray[6],
+    '--color-text-tertiary': s.gray[5],
+    '--color-text-inverse': s.canvas,
+    '--color-text-ghost': 'transparent',
+    '--color-text-info': t.primary,
+    '--color-text-danger': s.danger,
+    '--color-text-success': s.success,
+    '--color-text-warning': s.warning,
+    '--color-text-disabled': s.gray[4],
+    '--color-border-primary': s.border,
+    '--color-border-secondary': s.borderSecondary,
+    '--color-border-tertiary': s.gray[1],
+    '--color-border-inverse': text,
+    '--color-border-ghost': 'transparent',
+    '--color-border-info': t.primary,
+    '--color-border-danger': s.danger,
+    '--color-border-success': s.success,
+    '--color-border-warning': s.warning,
+    '--color-border-disabled': s.gray[3],
+    '--color-ring-primary': t.primary,
+    '--color-ring-secondary': t.secondary,
+    '--color-ring-inverse': text,
+    '--color-ring-info': t.primary,
+    '--color-ring-danger': s.danger,
+    '--color-ring-success': s.success,
+    '--color-ring-warning': s.warning,
+    '--font-sans': FONT_FAMILY,
+    '--font-mono': FONT_MONO,
+    '--font-weight-normal': '400',
+    '--font-weight-medium': '500',
+    '--font-weight-semibold': '600',
+    '--font-weight-bold': '700',
+    '--font-text-xs-size': '12px',
+    '--font-text-sm-size': '13px',
+    '--font-text-md-size': '14px',
+    '--font-text-lg-size': '16px',
+    '--font-heading-xs-size': '16px',
+    '--font-heading-sm-size': '20px',
+    '--font-heading-md-size': '24px',
+    '--font-heading-lg-size': '30px',
+    '--font-heading-xl-size': '38px',
+    '--font-text-xs-line-height': '20px',
+    '--font-text-sm-line-height': '20px',
+    '--font-text-md-line-height': '22px',
+    '--font-text-lg-line-height': '24px',
+    '--font-heading-xs-line-height': '24px',
+    '--font-heading-sm-line-height': '28px',
+    '--font-heading-md-line-height': '32px',
+    '--font-heading-lg-line-height': '38px',
+    '--font-heading-xl-line-height': '46px',
+    '--border-radius-xs': '2px',
+    '--border-radius-sm': '6px',
+    '--border-radius-md': '8px',
+    '--border-radius-lg': '10px',
+    '--border-radius-xl': '12px',
+    '--border-radius-full': '9999px',
+    '--border-width-regular': '1px',
+    '--shadow-sm': SHADOWS[s.kind].pop,
+    '--shadow-md': SHADOWS[s.kind].card,
+  };
+}

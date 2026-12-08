@@ -85,6 +85,12 @@ export const qk = {
     /** 权限点字典 ['admin','permPoints']（API-ADM-02 服务端权威清单；版本演进时失效重拉） */
     permPoints: ['admin', 'permPoints'] as const,
   },
+  eco: {
+    /** 插件视图注册表 ['eco','pluginViews']（D45 §5.1；壳事件 plugin://changed 触发失效） */
+    pluginViews: ['eco', 'pluginViews'] as const,
+    /** 导航策略 ['eco','navPolicies']（D45 §5.2；失败按「随清单」降级，不走全局失效） */
+    navPolicies: ['eco', 'navPolicies'] as const,
+  },
 } as const;
 
 /**

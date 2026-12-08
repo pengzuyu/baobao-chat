@@ -1,0 +1,31 @@
+{
+  "name": "hello-app",
+  "version": "1.0.0",
+  "description": "插件界面示例：主题色板 + 七项桥方法逐个演示，nav 与 dock 双落位同代码",
+  "author": { "name": "BaobaoChat" },
+  "bbc": {
+    "category": "office",
+    "ui": {
+      "views": [
+        {
+          "id": "panel",
+          "title": "示例",
+          "icon": "ui/icons/app.svg",
+          "placement": "nav",
+          "entry": "ui/app/index.html",
+          "order": 0
+        },
+        {
+          "id": "board",
+          "title": "示例看板",
+          "icon": "ui/icons/app.svg",
+          "placement": "dock",
+          "entry": "ui/app/index.html",
+          "order": 0
+        }
+      ],
+      "api": { "baseUrl": "http://oa.internal:8080/api", "allowedPaths": ["/v1/"] },
+      "bbcApi": { "allow": ["/directory/"] }
+    }
+  }
+}

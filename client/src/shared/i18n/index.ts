@@ -86,6 +86,7 @@ const zh: Record<string, string> = {
   'nav.kb': '知识库',
   'nav.mail': '邮件',
   'nav.agent': 'Agent',
+  'nav.apps': '应用',
   // 登录
   'login.account': '账号',
   'login.password': '口令',
@@ -120,6 +121,7 @@ const en: Record<string, string> = {
   'nav.kb': 'Knowledge',
   'nav.mail': 'Mail',
   'nav.agent': 'Agent',
+  'nav.apps': 'Apps',
   'login.account': 'Account',
   'login.password': 'Password',
   'login.submit': 'Sign in',

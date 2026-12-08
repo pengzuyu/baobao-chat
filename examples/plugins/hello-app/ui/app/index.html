@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hello-app</title>
+  <style>
+    /* 只用主题变量，不写死颜色——浅色/四套深色/六种主题色全部即时跟随 */
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; }
+    body {
+      font-family: var(--font-sans), -apple-system, 'PingFang SC', sans-serif;
+      font-size: var(--font-text-md-size);
+      line-height: var(--font-text-md-line-height);
+      color: var(--color-text-primary);
+      background: var(--color-background-primary);
+      padding: var(--space-4, 16px);
+    }
+    h2 { font-size: var(--font-heading-xs-size); line-height: var(--font-heading-xs-line-height); margin: 0 0 4px; }
+    .sub { color: var(--color-text-secondary); font-size: var(--font-text-xs-size); margin-bottom: 16px; }
+    section { margin-bottom: 20px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+    .card { border: 1px solid var(--color-border-primary); border-radius: var(--border-radius-lg); overflow: hidden; }
+    .swatch { height: 44px; background: var(--sw); border-bottom: 1px solid var(--color-border-secondary); }
+    .card label { display: block; padding: 6px 8px; font-size: var(--font-text-xs-size); color: var(--color-text-secondary);
+                  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .btns { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      font: inherit; font-size: var(--font-text-sm-size);
+      color: var(--color-text-primary);
+      background: var(--color-background-secondary);
+      border: 1px solid var(--color-border-primary);
+      border-radius: var(--border-radius-sm);
+      padding: 5px 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--color-border-info); color: var(--color-text-info); }
+    button:focus-visible { outline: 2px solid var(--color-ring-primary); outline-offset: 1px; }
+    pre {
+      margin: 8px 0 0; padding: 8px 10px; max-height: 180px; overflow: auto;
+      background: var(--color-background-tertiary);
+      border: 1px solid var(--color-border-secondary);
+      border-radius: var(--border-radius-sm);
+      font-family: var(--font-mono), ui-monospace, monospace;
+      font-size: var(--font-text-xs-size);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .route { color: var(--color-text-tertiary); font-size: var(--font-text-xs-size); }
+  </style>
+</head>
+<body>
+  <h2>hello-app</h2>
+  <div class="sub" id="sub">连接宿主中…</div>
+
+  <section>
+    <h2>主题色板</h2>
+    <div class="sub">每个官方变量一块色卡——在 bbc 里切外观方案 / 主题色，这里应即时跟随；出现白块 = 写死了颜色</div>
+    <div class="cards" id="palette"></div>
+  </section>
+
+  <section>
+    <h2>七项桥方法</h2>
+    <div class="sub">点击按钮看入参与返回（ bbc/request 的两个目标都演示；后端不可达时会看到错误形态）</div>
+    <div class="btns">
+      <button id="b-context">bbc/getContext</button>
+      <button id="b-request">bbc/request → plugin</button>
+      <button id="b-bbc">bbc/request → bbc</button>
+      <button id="b-storage">storage 存/取/列</button>
+      <button id="b-navigate">bbc/navigate</button>
+      <button id="b-title">bbc/setTitle</button>
+      <button id="b-open">ui/open-link</button>
+      <button id="b-toast">bbc/toast</button>
+    </div>
+    <pre id="out">（结果显示在这里）</pre>
+  </section>
+
+  <section>
+    <h2>路由（hash）</h2>
+    <div class="sub">沙箱里 pushState 不可用：路由用 location.hash 赋值，地址经 bbc/navigate 同步给宿主（看宿主地址栏）</div>
+    <div class="route" id="route">-</div>
+    <div class="btns" style="margin-top:8px">
+      <button id="b-hash">本页改 hash</button>
+      <button id="b-back">宿主后退</button>
+    </div>
+  </section>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

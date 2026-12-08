@@ -17,8 +17,8 @@ import (
 // publish 审核后进公共市场；multipart package=zip+notes）
 func handlePluginUploadPrivate(svc *ecoservice.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseMultipartForm(ecoservice.PluginMaxPackageBytes + 1<<20); err != nil {
-			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "multipart 解析失败（包体 ≤10MB）"))
+		if err := r.ParseMultipartForm(ecoservice.PluginMaxPackageBytesUI + 1<<20); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "multipart 解析失败（包体 ≤32MB）"))
 			return
 		}
 		file, _, err := r.FormFile("package")
@@ -27,7 +27,7 @@ func handlePluginUploadPrivate(svc *ecoservice.Service) http.HandlerFunc {
 			return
 		}
 		defer file.Close()
-		pkg, err := io.ReadAll(io.LimitReader(file, ecoservice.PluginMaxPackageBytes+1))
+		pkg, err := io.ReadAll(io.LimitReader(file, ecoservice.PluginMaxPackageBytesUI+1))
 		if err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "包体读取失败"))
 			return
@@ -100,8 +100,8 @@ func handleMyPlugins(svc *ecoservice.Service) http.HandlerFunc {
 // handlePluginUpload 发布：multipart（package=zip 必填；notes/policy 可选表单域）
 func handlePluginUpload(svc *ecoservice.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseMultipartForm(ecoservice.PluginMaxPackageBytes + 1<<20); err != nil {
-			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "multipart 解析失败（包体 ≤10MB）"))
+		if err := r.ParseMultipartForm(ecoservice.PluginMaxPackageBytesUI + 1<<20); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "multipart 解析失败（包体 ≤32MB）"))
 			return
 		}
 		file, _, err := r.FormFile("package")
@@ -110,7 +110,7 @@ func handlePluginUpload(svc *ecoservice.Service) http.HandlerFunc {
 			return
 		}
 		defer file.Close()
-		pkg, err := io.ReadAll(io.LimitReader(file, ecoservice.PluginMaxPackageBytes+1))
+		pkg, err := io.ReadAll(io.LimitReader(file, ecoservice.PluginMaxPackageBytesUI+1))
 		if err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "包体读取失败"))
 			return
@@ -172,4 +172,26 @@ func handlePluginDelete(svc *ecoservice.Service) http.HandlerFunc {
 func formInt(r *http.Request, key string) int {
 	n, _ := strconv.Atoi(r.FormValue(key))
 	return n
+}
+
+// handlePluginNavPolicy 用户面只读：设了导航策略的插件（视图注册表合成导航可见性用）
+func handlePluginNavPolicy(svc *ecoservice.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		m, err := svc.PluginNavPolicies(r.Context(), tenantOf(r), actorOf(r))
+		respond(w, r, map[string]any{"policies": m}, err)
+	}
+}
+
+// handlePluginNavUpdate 管理面：导航策略（0 随清单 / 1 强制显示 / 2 禁止进导航）
+func handlePluginNavUpdate(svc *ecoservice.Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Policy int `json:"policy"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		respond(w, r, map[string]bool{"ok": true},
+			svc.UpdatePluginNavPolicy(r.Context(), tenantOf(r), r.PathValue("plugin_id"), req.Policy))
+	}
 }

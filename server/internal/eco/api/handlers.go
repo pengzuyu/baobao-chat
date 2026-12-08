@@ -29,6 +29,8 @@ func RegisterUserRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.H
 	mux.Handle("POST /api/v1/eco/plugins", authed(handlePluginUploadPrivate(svc)))
 	mux.Handle("GET /api/v1/eco/plugins/catalog", authed(handlePluginCatalog(svc)))
 	mux.Handle("GET /api/v1/eco/plugins/mine", authed(handleMyPlugins(svc)))
+	// 精确段优先于 {plugin_id} 通配（同 mine / catalog）
+	mux.Handle("GET /api/v1/eco/plugins/nav-policy", authed(handlePluginNavPolicy(svc)))
 	mux.Handle("GET /api/v1/eco/plugins/{plugin_id}", authed(handlePluginDetail(svc)))
 	mux.Handle("POST /api/v1/eco/plugins/{plugin_id}/install", authed(handlePluginInstall(svc)))
 	mux.Handle("GET /api/v1/eco/plugins/{plugin_id}/download", authed(handlePluginDownload(svc)))
@@ -82,6 +84,7 @@ func RegisterAdminRoutes(mux *http.ServeMux, adminOnly func(http.HandlerFunc) ht
 	mux.Handle("GET /api/v1/admin/eco/plugins/{plugin_id}/versions", adminOnly(handlePluginVersions(svc)))
 	mux.Handle("POST /api/v1/admin/eco/plugins/{plugin_id}/versions/{version}/publish", adminOnly(handlePluginVersionPublish(svc)))
 	mux.Handle("PATCH /api/v1/admin/eco/plugins/{plugin_id}", adminOnly(handlePluginUpdate(svc)))
+	mux.Handle("PATCH /api/v1/admin/eco/plugins/{plugin_id}/nav", adminOnly(handlePluginNavUpdate(svc)))
 	mux.Handle("POST /api/v1/admin/eco/plugins/{plugin_id}/delist", adminOnly(handlePluginDelist(svc)))
 	mux.Handle("DELETE /api/v1/admin/eco/plugins/{plugin_id}", adminOnly(handlePluginDelete(svc)))
 }

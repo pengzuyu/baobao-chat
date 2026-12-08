@@ -2,22 +2,51 @@
  * 工作台右栏内容坞（D33 §3.6 2026-11-19 修订：右栏通用化为「内容坞」）：
  * - **无固定 tab**：内容全部按需打开（子 agent 过程=点中栏子任务卡「查看过程」
  *   或中栏头部「历史子任务」下拉）；tab 可逐个关闭，全关后整坞不渲染
- * - **按主会话归属/隔离**：每个 tab 登记 sessionId（调用它的主会话），只渲染当前
+ * - **按主会话归属/隔离**：子任务 tab 登记 sessionId（调用它的主会话），只渲染当前
  *   会话的 tab——切会话整条 tab 条切换，A 会话的子 agent 不会出现在 B 会话下
  * - 多子 agent 并行 = 多个 tab；tab 内容复用 AgentStreamView（与中栏同款渲染）：
  *   直播 sideStreams[runId] / run.history 回放
  * - 右上角（tab 条尾部）收起按钮 → dockCollapsed；展开入口在中栏 header 最右
  * - 宽度由页面拖拽分界条控制（useSplitWidth side='right'），本组件不管宽
- * - 扩展点：DockTab.type 未来增 browser/文件等内容类型，本坞即通用内容区
+ * - **插件视图 tab（D45 §5.3）**：工作台级、不属于任何会话，切会话保留；tab 条尾部带「+」
+ *   列出可开的视图。切 tab 不销毁只隐藏，隐藏实例上限 3 个，超出的按最近可见淘汰
+ *   （淘汰前让视图存状态）。没有 tab 时可从工作台头部按钮展开「添加视图」空态
  */
 
-import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { Button, Tabs, Tag, Typography, theme } from 'antd';
-import { PanelRightClose } from 'lucide-react';
-import { useAgentStore, type StreamItem } from '../store/agent';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Dropdown, Tabs, Tag, Typography, theme, type MenuProps } from 'antd';
+import { PanelRightClose, Plus } from 'lucide-react';
+import { dockTabInSession, useAgentStore, type DockTab, type StreamItem } from '../store/agent';
 import type { AgentSessionMeta, RunInfo } from '../bridge/types';
 import { RUN_KIND_LABELS, RUN_STATUS_LABELS } from '../bridge/types';
 import { AgentStreamView } from './stream/AgentStreamView';
+import { PluginDockPanel } from '../../eco/ui/PluginDockPanel';
+import { ViewIcon } from '../../eco/ui/ViewIcon';
+import { viewKey } from '../../eco/ui/types';
+import { usePluginViews } from '../../eco/ui/viewRegistry';
+
+type PluginTab = Extract<DockTab, { type: 'plugin' }>;
+
+/** 隐藏实例上限（D45 §5.4） */
+const MAX_HIDDEN_INSTANCES = 3;
+
+/** 右坞里挂着的插件面板：mounted=活着；retiring=正在让视图存状态、存完卸载 */
+interface Panels {
+  mounted: string[];
+  retiring: string[];
+}
+
+const EMPTY_PANELS: Panels = { mounted: [], retiring: [] };
+
+/** 两条列表逐项相同即视为相等（effect 里的 setState 没变化就沿用旧引用，不触发重渲） */
+function samePanels(a: Panels, b: Panels): boolean {
+  return (
+    a.mounted.length === b.mounted.length &&
+    a.mounted.every((k, i) => k === b.mounted[i]) &&
+    a.retiring.length === b.retiring.length &&
+    a.retiring.every((k, i) => k === b.retiring[i])
+  );
+}
 
 /** run 类型徽标色（专家=紫/终端=绿，探查默认） */
 function runKindColor(kind: RunInfo['kind']): string | undefined {
@@ -154,6 +183,60 @@ function TabLabel({ title, kind, running, sessionTitle }: { title: string; kind?
   );
 }
 
+/** 插件视图 tab 的文案：图标 + 标题（视图可经 bbc/setTitle 改）；tooltip=插件名 */
+function PluginTabLabel({ tab, pluginName, iconDataUrl }: { tab: PluginTab; pluginName?: string; iconDataUrl?: string }) {
+  return (
+    <span
+      data-testid={`bbc-dock-plugin-tab-${tab.pluginId}-${tab.viewId}`}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, maxWidth: 220, verticalAlign: 'middle' }}
+      title={`${tab.title}\n插件：${pluginName ?? tab.pluginId}`}
+    >
+      <ViewIcon iconDataUrl={iconDataUrl} size={14} />
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>{tab.title || '视图'}</span>
+    </span>
+  );
+}
+
+/** 可添加的视图清单（按插件分组；tab 条「+」与空态面板共用） */
+function DockViewList({ onPick }: { onPick: (pluginId: string, viewId: string, title: string) => void }) {
+  const { dock } = usePluginViews();
+  return (
+    <div data-testid="bbc-dock-picker" style={{ padding: 12 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+        添加视图（工作台级，切换会话后保留）
+      </Typography.Text>
+      {dock.length === 0 ? (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          没有可添加的视图——安装带界面的插件后出现在这里
+        </Typography.Text>
+      ) : (
+        dock.map((v) => (
+          <div
+            key={v.key}
+            role="button"
+            tabIndex={0}
+            data-testid={`bbc-dock-pick-${v.pluginId}-${v.view.id}`}
+            onClick={() => onPick(v.pluginId, v.view.id, v.view.title)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onPick(v.pluginId, v.view.id, v.view.title);
+              }
+            }}
+            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 6, cursor: 'pointer' }}
+          >
+            <ViewIcon iconDataUrl={v.view.iconDataUrl} size={16} />
+            <span style={{ fontSize: 13 }}>{v.view.title}</span>
+            <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
+              {v.pluginName}
+            </Typography.Text>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
 /**
  * 右栏内容坞本体：antd Tabs（editable-card=可关闭、无 + 号）。
  * 无 tab 时调用方不渲染本组件；本组件只负责「当前会话的 tab 条 + 内容」。
@@ -164,14 +247,92 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
   const closeDockTab = useAgentStore((s) => s.closeDockTab);
   const setDockActive = useAgentStore((s) => s.setDockActive);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
+  const openPluginDockTab = useAgentStore((s) => s.openPluginDockTab);
+  const pickerOpen = useAgentStore((s) => s.dockPickerOpen);
+  const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
+  const { dock: dockViews, all: viewById } = usePluginViews();
 
-  // 会话归属/隔离：只取当前会话的 tab（切会话=整条 tab 条切换）
-  const tabs = useMemo(() => allTabs.filter((t) => t.sessionId === session.id), [allTabs, session.id]);
+  // 会话归属/隔离：本会话的子任务 tab + 全部插件 tab（工作台级，每个会话的 tab 条里都在）
+  const tabs = useMemo(() => allTabs.filter((t) => dockTabInSession(t, session.id)), [allTabs, session.id]);
   // 激活项兜底：记录的 key 不在本会话 tab 集 → 取最后一个（关 tab 后的过渡态）
   const requested = activeBySession[session.id] ?? null;
   const activeKey = requested && tabs.some((t) => t.key === requested) ? requested : (tabs[tabs.length - 1]?.key ?? undefined);
 
+  // ---- 插件面板的挂载 / 销毁队列 ----
+  const pluginKeys = useMemo(() => tabs.filter((t): t is PluginTab => t.type === 'plugin').map((t) => t.key), [tabs]);
+  const pluginSig = pluginKeys.join('\n');
+  const activeIsPlugin = !!activeKey && activeKey.startsWith('plugin:');
+  const [panels, setPanels] = useState<Panels>(EMPTY_PANELS);
+  /** 每个插件 tab 最近一次成为激活项的时刻（淘汰按它排） */
+  const lastVisible = useRef(new Map<string, number>());
+  /** tab 被关后它的信息还要留给销毁中的面板用（存完状态才清） */
+  const tabInfo = useRef(new Map<string, PluginTab>());
+  for (const t of tabs) if (t.type === 'plugin') tabInfo.current.set(t.key, t);
+  for (const k of [...tabInfo.current.keys()]) {
+    if (!pluginKeys.includes(k) && !panels.retiring.includes(k)) tabInfo.current.delete(k);
+  }
+
+  const retireDone = useCallback((k: string) => {
+    setPanels((prev) => (prev.retiring.includes(k) ? { ...prev, retiring: prev.retiring.filter((x) => x !== k) } : prev));
+  }, []);
+
+  useEffect(() => {
+    const alive = new Set(pluginKeys);
+    if (activeIsPlugin && activeKey) lastVisible.current.set(activeKey, Date.now());
+    setPanels((prev) => {
+      const mounted = prev.mounted.filter((k) => alive.has(k));
+      // tab 关了 / 视图没了：它的面板离场前先进销毁队列
+      const entering = prev.mounted.filter((k) => !alive.has(k) && !prev.retiring.includes(k));
+      const retiring = [...prev.retiring, ...entering].filter((k) => {
+        const t = tabInfo.current.get(k);
+        // 插件已卸载：视图本身都没了，没有可托付存状态的对象，直接出队
+        return !!t && viewById.has(viewKey(t.pluginId, t.viewId));
+      });
+      const next: Panels = { mounted, retiring };
+      if (activeIsPlugin && activeKey && !next.mounted.includes(activeKey) && !next.retiring.includes(activeKey)) {
+        next.mounted.push(activeKey);
+      }
+      // 隐藏实例上限：超出按最近可见淘汰
+      const hidden = next.mounted.filter((k) => k !== activeKey);
+      if (hidden.length > MAX_HIDDEN_INSTANCES) {
+        const lru = [...hidden]
+          .sort((a, b) => (lastVisible.current.get(a) ?? 0) - (lastVisible.current.get(b) ?? 0))
+          .slice(0, hidden.length - MAX_HIDDEN_INSTANCES);
+        next.mounted = next.mounted.filter((k) => !lru.includes(k));
+        next.retiring.push(...lru);
+      }
+      return samePanels(prev, next) ? prev : next;
+    });
+  }, [pluginSig, pluginKeys, activeKey, activeIsPlugin, panels, viewById]);
+
+  // 可开的视图都没了：空态面板不悬空
+  useEffect(() => {
+    if (pickerOpen && dockViews.length === 0) setDockPickerOpen(false);
+  }, [pickerOpen, dockViews.length, setDockPickerOpen]);
+
+  const viewOf = (tab: PluginTab) => viewById.get(viewKey(tab.pluginId, tab.viewId));
+
   const items = tabs.map((tab) => {
+    if (tab.type === 'plugin') {
+      const view = viewOf(tab);
+      // 挂着的正常渲染；淘汰中的继续挂在原位（让视图存完状态再走）；都不是=不渲染内容
+      const show = panels.mounted.includes(tab.key) || panels.retiring.includes(tab.key);
+      return {
+        key: tab.key,
+        closable: true,
+        label: <PluginTabLabel tab={tab} pluginName={view?.pluginName} iconDataUrl={view?.view.iconDataUrl} />,
+        children:
+          show && view ? (
+            <PluginDockPanel
+              view={view}
+              tabKey={tab.key}
+              path={tab.path}
+              retiring={panels.retiring.includes(tab.key)}
+              onRetired={() => retireDone(tab.key)}
+            />
+          ) : null,
+      };
+    }
     const run = runs.find((r) => r.id === tab.runId);
     return {
       key: tab.key,
@@ -180,6 +341,26 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       children: <RunProcessPanel runId={tab.runId} run={run} />,
     };
   });
+
+  // 「+」：可开的视图按插件分组
+  const addGroups = new Map<string, { label: string; children: NonNullable<MenuProps['items']> }>();
+  for (const v of dockViews) {
+    let group = addGroups.get(v.pluginId);
+    if (!group) {
+      group = { label: v.pluginName, children: [] };
+      addGroups.set(v.pluginId, group);
+    }
+    group.children.push({
+      key: v.key,
+      icon: <ViewIcon iconDataUrl={v.view.iconDataUrl} size={14} />,
+      label: v.view.title,
+    });
+  }
+  const addItems: MenuProps['items'] = [...addGroups].map(([pluginId, g]) => ({
+    key: `g:${pluginId}`,
+    label: g.label,
+    children: g.children,
+  }));
 
   return (
     <Tabs
@@ -193,6 +374,53 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
         if (action === 'remove') closeDockTab(String(key));
       }}
       tabBarExtraContent={
+        <>
+          {dockViews.length ? (
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: addItems,
+                onClick: ({ key }) => {
+                  const v = dockViews.find((x) => x.key === key);
+                  if (v) openPluginDockTab(v.pluginId, v.view.id, v.view.title);
+                },
+              }}
+            >
+              <Button variant="text" size="small" icon={<Plus size={15} aria-hidden />} title="添加视图" aria-label="添加视图" data-testid="bbc-dock-add" />
+            </Dropdown>
+          ) : null}
+          <Button
+            variant="text"
+            size="small"
+            icon={<PanelRightClose size={15} aria-hidden />}
+            onClick={() => setDockCollapsed(true)}
+            title="收起右栏"
+          />
+        </>
+      }
+      items={items}
+    />
+  );
+}
+
+/** 没有 tab 时的「添加视图」空态（D45 §5.3；由工作台在 pickerOpen 时渲染） */
+export function DockPickerPanel() {
+  const { token } = theme.useToken();
+  const openPluginDockTab = useAgentStore((s) => s.openPluginDockTab);
+  const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+      <div
+        style={{
+          flexShrink: 0,
+          height: 36,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'flex-end',
+          paddingInline: 4,
+          borderBottom: `1px solid ${token.colorBorderSecondary}`,
+        }}
+      >
         <Button
           variant="text"
           size="small"
@@ -200,8 +428,10 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
           onClick={() => setDockCollapsed(true)}
           title="收起右栏"
         />
-      }
-      items={items}
-    />
+      </div>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+        <DockViewList onPick={(pluginId, viewId, title) => openPluginDockTab(pluginId, viewId, title)} />
+      </div>
+    </div>
   );
 }

@@ -17,6 +17,8 @@ pub mod ext_agent;
 pub mod host_log;
 pub mod mcp_commands;
 pub mod plugin_commands;
+pub mod plugin_http;
+pub mod plugin_ui;
 pub mod schedule;
 pub mod workspace_root;
 
@@ -173,6 +175,9 @@ pub fn run() {
     } else {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
+    // 插件界面资源协议 `bbc-plugin://`（D45 §6.2）：只读、不是 IPC 命令、不受 capabilities
+    // 管辖；须在 setup 之前挂上。入口 HTML 由主窗口取文本后以 srcdoc 注入
+    builder = crate::plugin_ui::register(builder);
     builder
         .setup(|app| {
             // TEMP 排错仪表（2026-11-11 泵静默死亡排查，验收后移除）：任意线程 panic
@@ -361,6 +366,9 @@ pub fn run() {
             plugin_commands::plugin_write_config,
             plugin_commands::plugin_set_use_identity,
             plugin_commands::plugin_commands_list,
+            plugin_http::plugin_http_request,
+            plugin_ui::plugin_dev_mount,
+            plugin_ui::plugin_dev_unmount,
             mcp_commands::mcp_personal_list,
             mcp_commands::mcp_personal_upsert,
             mcp_commands::mcp_personal_remove,

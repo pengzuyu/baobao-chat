@@ -7,17 +7,21 @@
  *   的 components.Menu 显式覆写（D27 修订2））
  * - 品牌 Logo + 消息/通知/知识库/邮件/Agent/管理 + 头像菜单；管理项按权限动态显隐；
  *   专家/应用入口 2026-11-12 起暂时隐藏
+ * - 插件视图入口（D45 §5.2，2026-12-08）：带界面的插件在固定项之后、分隔线下并进左栏；
+ *   可见性三层合成（管理员 > 用户偏好 > 清单），栏内插件入口合计 ≤3 个，超出时栏内放
+ *   优先级最高的 2 项 + 「应用」入口。没装带视图的插件时，左栏与改动前一致
+ * - 整页视图层 PluginNavLayer 常驻在 <Outlet/> 之后（路由离开时视图要先存状态再卸载）
  * - 顶部连接状态横幅（antd Alert banner；六态 offline/degraded 全局落点，D01 §7）
  * - 内容区 <Outlet/>：路由切换不销毁 IM 的 WSS 连接与未读状态
  * D26-O6：app-shell/nav-rail 壳类退役——antd Layout + Menu + Badge + Alert（选中态随路由）。
  */
 
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Badge, ConfigProvider, Dropdown, Flex, Layout, Menu, message, theme, type MenuProps } from 'antd';
-import { Bell, Bot, BookUser, BrainCircuit, Check, Gauge, Mail, MessageCircle } from 'lucide-react';
+import { Bell, Bot, BookUser, BrainCircuit, Check, Gauge, LayoutGrid, Mail, MessageCircle, Pin, PinOff } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { isTauriHost, useAuthStore } from '../features/auth/store/auth';
 import { useImStore } from '../features/im/store/im';
@@ -38,6 +42,14 @@ import { AccentSwatches } from '../shared/ui/AccentSwatches';
 import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
 import { recheckOnLogin } from '../features/settings/updater';
 import { UpdateAvailableModal } from '../features/settings/components/UpdateAvailableModal';
+import { useAgentStore } from '../features/agent/store/agent';
+import { PluginNavLayer } from '../features/eco/ui/PluginNavLayer';
+import { ViewIcon } from '../features/eco/ui/ViewIcon';
+import {
+  hideNavView, navDecision, pinNavView, railNavViews, readNavPrefs, unpinNavView, type NavPrefs,
+} from '../features/eco/ui/navPrefs';
+import { pluginViewPath, type RegisteredView } from '../features/eco/ui/types';
+import { usePluginViews } from '../features/eco/ui/viewRegistry';
 
 interface NavItem {
   to: string;
@@ -235,15 +247,48 @@ export function MainLayout() {
     },
   };
 
-  // 选中态随路由（/im/c/123 → /im 前缀命中）
-  const menuKeys = useMemo(() => [...navItems.map((i) => i.to), ...(isAdmin ? ['/admin'] : [])], [navItems, isAdmin]);
+  // ---- 插件视图入口（D45 §5.2）：三层合成 + 栏内容量 ----
+  const pluginViews = usePluginViews();
+  // 用户偏好：改动后重读（localStorage 是事实源，这里不留第二份状态）
+  const [navPrefs, setNavPrefs] = useState<NavPrefs>(readNavPrefs);
+  const { rail: railPlugins, overflow: navOverflow } = railNavViews(pluginViews.nav, navPrefs);
+  // 右坞里插件视图的打开状态与注册表对齐（只在清单确实取到时；D45 §5.3）
+  const syncPluginDockTabs = useAgentStore((s) => s.syncPluginDockTabs);
+  const dockViews = pluginViews.dock;
+  const registryStatus = pluginViews.status;
+  useEffect(() => {
+    if (registryStatus !== 'success') return;
+    syncPluginDockTabs(
+      dockViews.map((v) => ({
+        key: v.key,
+        pluginId: v.pluginId,
+        viewId: v.view.id,
+        title: v.view.title,
+        defaultVisible: v.view.defaultVisible !== false,
+      })),
+    );
+  }, [registryStatus, dockViews, syncPluginDockTabs]);
+
+  // 选中态随路由（/im/c/123 → /im 前缀命中）。插件视图的地址排在「应用」入口之前——
+  // 具体视图在栏内时选中它自己，不在栏内（经「应用」面板进入）时选中「应用」
+  const pluginPathOf = (v: RegisteredView) => pluginViewPath(v.pluginId, v.view.id);
+  const menuKeys = useMemo(
+    () => [
+      ...navItems.map((i) => i.to),
+      ...railPlugins.map(pluginPathOf),
+      ...(navOverflow ? ['/apps'] : []),
+      ...(isAdmin ? ['/admin'] : []),
+    ],
+    [navItems, railPlugins, navOverflow, isAdmin],
+  );
   const selectedKey = useMemo(() => {
     const p = location.pathname;
     return menuKeys.find((k) => p === k || p.startsWith(`${k}/`)) ?? '';
   }, [location.pathname, menuKeys]);
 
-  /** 项 → 竖排 label（图标在上文字在下；未读 Badge 叠图标右上，count=0 不渲染） */
-  const railLabel = (item: { icon: LucideIcon; label: string; to: string }): React.ReactNode => {
+  /** 项 → 竖排 label（图标在上文字在下；未读 Badge 叠图标右上，count=0 不渲染）。
+   *  图标槽收 ReactNode：固定项给 Lucide 图标，插件视图给 ViewIcon（svg 着色 / png / 通用图标） */
+  const railLabel = (item: { icon: ReactNode; label: string; to: string; iconSize?: number }): React.ReactNode => {
     const unread = item.to === '/im' ? totalUnread : item.to === '/notifications' ? (notifUnread.data ?? 0) : 0;
     return (
       <Flex vertical align="center" gap={2} style={{ width: '100%', lineHeight: 1 }}>
@@ -252,17 +297,69 @@ export function MainLayout() {
             各突出一半，两位数/99+ 右缘超出 47px 内容盒即被裁（2026-11-20 通知项数字显示不全根因）；
             x=-4 左收横向余量，y=7 抵消上突使数字顶与图标顶平齐，任何位数完整可见 */}
         <Badge count={unread} overflowCount={99} size="small" offset={[-4, 7]} style={{ boxShadow: 'none', background: token.colorError }}>
-          <item.icon size={18} strokeWidth={1.8} />
+          {item.icon}
         </Badge>
         <span style={{ fontSize: 12 }}>{item.label}</span>
       </Flex>
     );
   };
 
+  // 固定项的图标照旧渲染（图标在上、文字在下）
+  const fixedLabel = (item: NavItem) =>
+    railLabel({ icon: <item.icon size={18} strokeWidth={1.8} />, label: item.label, to: item.to });
+
+  /** 插件视图项：右键菜单按三层合成的结论给——强制显示的不给隐藏、禁止进导航的不在这里出现 */
+  const pluginItem = (v: RegisteredView): Required<MenuProps>['items'][number] => {
+    const d = navDecision(v, navPrefs);
+    const pinned = navPrefs.pinned.includes(v.key);
+    return {
+      key: pluginPathOf(v),
+      label: (
+        <Dropdown
+          trigger={['contextMenu']}
+          menu={{
+            items: [
+              ...(!pinned && d.candidate && v.navPolicy !== 1
+                ? [{ key: 'pin', icon: <Pin size={12} aria-hidden />, label: '固定到导航栏' }]
+                : []),
+              ...(pinned && v.navPolicy !== 1
+                ? [{ key: 'unpin', icon: <PinOff size={12} aria-hidden />, label: '取消固定' }]
+                : []),
+              ...(d.canHide ? [{ key: 'hide', label: '从导航栏隐藏' }] : []),
+              { key: 'detail', label: '插件详情' },
+            ],
+            onClick: ({ key }) => {
+              if (key === 'pin') pinNavView(v.key);
+              else if (key === 'unpin') unpinNavView(v.key);
+              else if (key === 'hide') hideNavView(v.key);
+              else if (key === 'detail') {
+                navigate('/agent/plugins', { state: { openPlugin: v.pluginId } });
+                return;
+              } else return;
+              setNavPrefs(readNavPrefs());
+            },
+          }}
+        >
+          <span style={{ display: 'block' }}>
+            {railLabel({ icon: <ViewIcon iconDataUrl={v.view.iconDataUrl} />, label: v.view.title, to: pluginPathOf(v) })}
+          </span>
+        </Dropdown>
+      ),
+    };
+  };
+
+  const hasPluginEntries = railPlugins.length > 0 || navOverflow;
   const menuItems: MenuProps['items'] = [
-    ...navItems.map((item) => ({ key: item.to, label: railLabel(item) })),
+    ...navItems.map((item) => ({ key: item.to, label: fixedLabel(item) })),
+    // 插件入口：固定项之后一条分隔线（没有带视图的插件时不出现——左栏与改动前一致）
+    ...(hasPluginEntries ? [{ type: 'divider' as const }] : []),
+    ...railPlugins.map(pluginItem),
+    // 候选超过 3 个：栏内放 2 项 + 「应用」入口（九宫格，列出全部 nav 视图）
+    ...(navOverflow
+      ? [{ key: '/apps', label: railLabel({ icon: <LayoutGrid size={18} strokeWidth={1.8} />, label: t('nav.apps'), to: '/apps' }) }]
+      : []),
     // 管理入口：仅 admin:* 权限可见（perm.changed 动态显隐，D01 §4.1）
-    ...(isAdmin ? [{ key: '/admin', label: railLabel({ icon: Gauge, label: '管理', to: '/admin' }) }] : []),
+    ...(isAdmin ? [{ key: '/admin', label: railLabel({ icon: <Gauge size={18} strokeWidth={1.8} />, label: '管理', to: '/admin' }) }] : []),
   ];
 
   return (
@@ -351,6 +448,8 @@ export function MainLayout() {
           <ErrorBoundary resetKey={location.pathname}>
             <Outlet />
           </ErrorBoundary>
+          {/* 整页视图层（D45 §5.2）：常驻——路由离开时视图要先存状态再卸载，不能跟着路由元素走 */}
+          <PluginNavLayer />
         </Layout.Content>
       </Layout>
       {/* 新版本自动提醒弹窗（2026-11-29 拍板：中央 Modal 必须点掉才消失；同版本只弹

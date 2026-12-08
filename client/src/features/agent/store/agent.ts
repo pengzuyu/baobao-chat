@@ -31,6 +31,7 @@ import { DEFAULT_MODEL_KEY, isModelPrefStale, readModelPref, resolveRememberedMo
 import { fetchModelProviders, type ModelProvider, type ModelProviderRegistry } from '../api/modelProviders';
 import type { StripItem } from '../../../shared/attachments/components';
 import { directRefModel, resolveContextWindow, upstreamModel } from '../../../shared/utils/modelContext';
+import { userScopedKey } from '../../../shared/utils/userStorage';
 
 /** 会话流条目（UI 投影模型；stream.delta 增量拼进 agentText/reasoning 尾项） */
 export type StreamItem =
@@ -130,21 +131,38 @@ export type StreamItem =
     };
 
 /**
- * 右栏内容坞 tab（D33 2026-11-19 修订：右栏通用化为可扩展内容区）：
- * 当前仅 type='subagent'（子 agent 过程）；未来 browser/文件等内容增 type 扩展点。
- * **sessionId=归属主会话**——内容坞按会话隔离：只渲染当前会话的 tab，切会话即整条
- * tab 条切换（子 agent 必须能追溯到调用它的会话，绝不跨会话共用）。
+ * 右栏内容坞 tab（D33 2026-11-19 修订：右栏通用化为可扩展内容区）——按类型两种：
+ * - `subagent`：子 agent 过程。**sessionId=归属主会话**——只渲染在它的会话下，切会话整条
+ *   tab 条切换（子 agent 必须能追溯到调用它的会话，绝不跨会话共用）
+ * - `plugin`（D45 §5.3）：插件视图。**工作台级、不属于任何会话**，每个会话的 tab 条里都有、
+ *   切会话保留；内部路由记在 tab 上（重挂时经 initialPath 还原），标题可被视图经桥改写
+ * 取 tab 的规则：有 sessionId 的按当前会话取，没有的恒取；删会话的清理只动带 sessionId 的。
  */
-export type DockTab = {
-  type: 'subagent';
-  /** 跨类型唯一 key（subagent:<runId>） */
-  key: string;
-  /** 归属主会话 */
-  sessionId: string;
-  runId: string;
-  /** tab 文案（子任务 digest；tooltip 另带所属会话标题） */
-  title: string;
-};
+export type DockTab =
+  | {
+      type: 'subagent';
+      /** 跨类型唯一 key（subagent:<runId>） */
+      key: string;
+      /** 归属主会话 */
+      sessionId: string;
+      runId: string;
+      /** tab 文案（子任务 digest；tooltip 另带所属会话标题） */
+      title: string;
+    }
+  | {
+      type: 'plugin';
+      /** plugin:{pluginId}:{viewId} */
+      key: string;
+      pluginId: string;
+      viewId: string;
+      title: string;
+      /** 视图内部路由（视图经 bbc/navigate 报上来的路径段） */
+      path: string;
+    };
+
+/** 某个会话的 tab 条里是否包含这条 tab（插件 tab 恒包含） */
+export const dockTabInSession = (t: DockTab, sessionId: string): boolean =>
+  t.type === 'plugin' || t.sessionId === sessionId;
 
 /**
  * 输入区草稿（2026-12-02 用户报修「新建会话已输入/已选模式，切到其它页面或会话就
@@ -228,6 +246,8 @@ interface AgentState {
   dockActiveBySession: Record<string, string | null>;
   /** 右栏收起态（localStorage 持久化；无 tab 时坞整体不显示） */
   dockCollapsed: boolean;
+  /** 「添加视图」空态面板是否展开（D45 §5.3：没有 tab 时从工作台头部按钮点开） */
+  dockPickerOpen: boolean;
 
   /** 上下文键 → 输入区草稿（见 ComposerDraft；键前缀 new:/session: 不相交） */
   drafts: Record<string, ComposerDraft>;
@@ -345,6 +365,16 @@ interface AgentState {
   setDockActive: (sessionId: string, key: string) => void;
   /** 右栏完全收起/展开（localStorage 持久化） */
   setDockCollapsed: (collapsed: boolean) => void;
+  /** 打开插件视图的右坞 tab（D45 §5.3：工作台级，不属于任何会话；已开着=聚焦+展开坞） */
+  openPluginDockTab: (pluginId: string, viewId: string, title: string) => void;
+  /** 插件视图经桥报上来的内部路由 / 标题（重挂时路由还原） */
+  setPluginDockTab: (key: string, patch: { path?: string; title?: string }) => void;
+  /**
+   * 与视图注册表对齐（D45 §5.3）：视图没了（停用 / 卸载）→ tab 与打开记录一并清；
+   * 没有打开记录的视图按清单 defaultVisible 记一笔，要开的补 tab。只在本机清单确实取到时调
+   */
+  syncPluginDockTabs: (views: { key: string; pluginId: string; viewId: string; title: string; defaultVisible: boolean }[]) => void;
+  setDockPickerOpen: (open: boolean) => void;
   /** D33：run 历史回放（subagentTrace 未直播到的场景：重启/切回后打开） */
   loadRunHistory: (runId: string) => Promise<void>;
   /** 事件唯一入口（reducer 式分发；包一层便于桥接入） */
@@ -391,6 +421,37 @@ function persistDockCollapsed(collapsed: boolean): void {
     /* localStorage 不可用静默——仅本次会话生效 */
   }
 }
+
+/**
+ * 插件视图在右坞的打开状态（D45 §5.3）：视图键 → 是否打开。按用户隔离、跨重启保留；
+ * 没记录 = 取清单的 defaultVisible；视图不在了（卸载 / 停用）记录随之清除，重装即重置
+ */
+const DOCK_VIEWS_KEY = 'bbc:dockViews';
+
+function readDockViewPrefs(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(userScopedKey(DOCK_VIEWS_KEY));
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) if (typeof v === 'boolean') out[k] = v;
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDockViewPrefs(next: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(userScopedKey(DOCK_VIEWS_KEY), JSON.stringify(next));
+  } catch {
+    /* localStorage 不可用静默——仅本次会话生效 */
+  }
+}
+
+/** 插件 tab 的 key ↔ 视图键 */
+const pluginTabKey = (pluginId: string, viewId: string): string => `plugin:${pluginId}:${viewId}`;
+const tabViewKey = (t: Extract<DockTab, { type: 'plugin' }>): string => `${t.pluginId}:${t.viewId}`;
 
 /** 本地常用模型 + 思考强度（同一存储键 bbc:agent:model-pref，见 utils/modelPref）：
  *  进程启动读一次作初值，之后任一变化整键回写 */
@@ -918,6 +979,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   dockTabs: [],
   dockActiveBySession: {},
   dockCollapsed: readDockCollapsed(),
+  dockPickerOpen: false,
   drafts: {},
   editTarget: null,
 
@@ -1109,7 +1171,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         historyLoadedBySession: prune(s.historyLoadedBySession),
         dockActiveBySession: prune(s.dockActiveBySession),
         unreadBySession: prune(s.unreadBySession),
-        dockTabs: s.dockTabs.filter((t) => t.sessionId !== sid),
+        // 只清归属本会话的 tab；插件视图不属于任何会话，留着（D45 §5.3）
+        dockTabs: s.dockTabs.filter((t) => t.type === 'plugin' || t.sessionId !== sid),
         // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
         drafts: prune(s.drafts, draftKeyForSession(sid)),
         // 消息编辑态指向被删会话时一并清（2026-12-03）
@@ -1425,20 +1488,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
 
   closeDockTab: (key) => {
+    // 插件 tab：关掉 = 记「不打开」，重启后不再自动开（D45 §5.3）
+    const closing = get().dockTabs.find((t) => t.key === key);
+    if (closing?.type === 'plugin') {
+      const prefs = readDockViewPrefs();
+      prefs[tabViewKey(closing)] = false;
+      writeDockViewPrefs(prefs);
+    }
     set((s) => {
       const tab = s.dockTabs.find((t) => t.key === key);
       if (!tab) return s;
       const rest = s.dockTabs.filter((t) => t.key !== key);
-      const siblings = rest.filter((t) => t.sessionId === tab.sessionId);
-      const active = s.dockActiveBySession[tab.sessionId] ?? null;
-      return {
-        dockTabs: rest,
-        dockActiveBySession: {
-          ...s.dockActiveBySession,
-          // 关的是激活项 → 回落同会话最后一个 tab（无则 null）
-          [tab.sessionId]: active === key ? (siblings[siblings.length - 1]?.key ?? null) : active,
-        },
-      };
+      const active = { ...s.dockActiveBySession };
+      // 关的是某些会话的激活项 → 各自回落该会话可见的最后一个 tab（无则 null）。
+      // 插件 tab 不属于任何会话，却可以是每个会话的激活项——所以逐会话判
+      for (const [sid, k] of Object.entries(active)) {
+        if (k !== key) continue;
+        const siblings = rest.filter((t) => dockTabInSession(t, sid));
+        active[sid] = siblings[siblings.length - 1]?.key ?? null;
+      }
+      return { dockTabs: rest, dockActiveBySession: active };
     });
   },
 
@@ -1448,8 +1517,76 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   setDockCollapsed: (collapsed) => {
     persistDockCollapsed(collapsed);
-    set({ dockCollapsed: collapsed });
+    // 收起坞 = 「添加视图」空态一并收
+    set({ dockCollapsed: collapsed, ...(collapsed ? { dockPickerOpen: false } : {}) });
   },
+
+  // ---- D45 §5.3：插件视图的右坞 tab（工作台级，打开状态按用户持久化）----
+
+  openPluginDockTab: (pluginId, viewId, title) => {
+    const key = pluginTabKey(pluginId, viewId);
+    const prefs = readDockViewPrefs();
+    prefs[`${pluginId}:${viewId}`] = true;
+    writeDockViewPrefs(prefs);
+    set((s) => {
+      // 已开着只聚焦；tab 顺序按打开先后
+      const dockTabs: DockTab[] = s.dockTabs.some((t) => t.key === key)
+        ? s.dockTabs
+        : [...s.dockTabs, { type: 'plugin', key, pluginId, viewId, title, path: '/' }];
+      // 每个会话的激活项都指向它（插件 tab 在每个会话的 tab 条里都在）；当前会话没有
+      // 记录过的也补上，否则它靠「取最后一个」兜底，排在旧子任务 tab 后面就不一定轮到
+      const sessions = Object.keys(s.dockActiveBySession);
+      if (s.activeSessionId && !sessions.includes(s.activeSessionId)) sessions.push(s.activeSessionId);
+      return {
+        dockTabs,
+        dockActiveBySession: Object.fromEntries(sessions.map((sid) => [sid, key])),
+        dockCollapsed: false,
+        dockPickerOpen: false,
+      };
+    });
+    persistDockCollapsed(false);
+  },
+
+  setPluginDockTab: (key, patch) => {
+    set((s) => ({
+      dockTabs: s.dockTabs.map((t) => (t.type === 'plugin' && t.key === key ? { ...t, ...patch } : t)),
+    }));
+  },
+
+  syncPluginDockTabs: (views) => {
+    const known = new Set(views.map((v) => v.key));
+    const prefs = readDockViewPrefs();
+    let dirty = false;
+    for (const k of Object.keys(prefs)) {
+      if (!known.has(k)) {
+        delete prefs[k];
+        dirty = true;
+      }
+    }
+    for (const v of views) {
+      if (!(v.key in prefs)) {
+        prefs[v.key] = v.defaultVisible;
+        dirty = true;
+      }
+    }
+    if (dirty) writeDockViewPrefs(prefs);
+    set((s) => {
+      // 视图没了的 tab 即时消失
+      const rest = s.dockTabs.filter((t) => t.type !== 'plugin' || known.has(tabViewKey(t)));
+      const present = new Set(rest.filter((t) => t.type === 'plugin').map((t) => t.key));
+      const add: DockTab[] = [];
+      for (const v of views) {
+        const key = pluginTabKey(v.pluginId, v.viewId);
+        if (prefs[v.key] && !present.has(key)) {
+          add.push({ type: 'plugin', key, pluginId: v.pluginId, viewId: v.viewId, title: v.title, path: '/' });
+        }
+      }
+      if (rest.length === s.dockTabs.length && add.length === 0) return s;
+      return { dockTabs: [...rest, ...add] };
+    });
+  },
+
+  setDockPickerOpen: (open) => set({ dockPickerOpen: open }),
 
   loadRunHistory: async (runId) => {
     // 本进程已有直播流（或已回放过）不重拉；拉取期间来了直播也不覆盖

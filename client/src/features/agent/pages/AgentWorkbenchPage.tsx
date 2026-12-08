@@ -36,7 +36,7 @@ import { DEFAULT_MODEL_KEY } from '../utils/modelPref';
 import { AgentSubNav } from '../components/AgentSubNav';
 import { AgentSessionList } from '../components/AgentSessionList';
 import { AgentComposeView } from '../components/AgentComposeView';
-import { AgentRightDock } from '../components/AgentRightDock';
+import { AgentRightDock, DockPickerPanel } from '../components/AgentRightDock';
 import { SessionLiveChips, type LiveSection } from '../components/SessionLiveChips';
 import { planSection } from '../components/LivePlanSection';
 import { runsSection } from '../components/LiveRunsSection';
@@ -53,6 +53,8 @@ import { useImStore } from '../../im/store/im';
 import { Composer } from '../components/Composer';
 import { displayPath } from '../utils/displayPath';
 import { fetchPluginCommands, type PluginCommand } from '../../eco/api/plugins';
+import { dockTabInSession } from '../store/agent';
+import { usePluginViews } from '../../eco/ui/viewRegistry';
 
 /** 回合进行中的会话状态集（回合气泡 active 判定） */
 const TURN_ACTIVE_STATUSES = new Set<string>(['running', 'waiting_permission', 'waiting_clarify', 'subagent_fanout']);
@@ -135,6 +137,10 @@ export function AgentWorkbenchPage() {
   const dockTabsAll = useAgentStore((s) => s.dockTabs);
   const dockCollapsed = useAgentStore((s) => s.dockCollapsed);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
+  // 「添加视图」空态（D45 §5.3）：没有 tab 但有可开的插件视图时，从头部按钮展开
+  const dockPickerOpen = useAgentStore((s) => s.dockPickerOpen);
+  const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
+  const { dock: dockViews } = usePluginViews();
   const workspaces = useAgentStore((s) => s.workspaces);
   const registerProject = useAgentStore((s) => s.registerProject);
   const sendText = useAgentStore((s) => s.sendText);
@@ -184,9 +190,10 @@ export function AgentWorkbenchPage() {
   // 历史是否已回填完（2026-11-23 懒创建）：无条目时据此区分「真空会话」（居中输入）
   // 与「历史还没加载完」（仍沉底，避免先居中再跳底的抖动）
   const historyLoaded = useAgentStore((s) => (activeSessionId ? s.historyLoadedBySession[activeSessionId] === true : true));
-  // D33：右栏内容坞——只取当前会话的 tab（按主会话归属/隔离；切会话整条换）
+  // D33：右栏内容坞——只取当前会话的 tab（按主会话归属/隔离；切会话整条换）；
+  // 插件视图 tab 是工作台级的，不属于任何会话，每个会话都带上（D45 §5.3）
   const dockTabs = useMemo(
-    () => (activeSessionId ? dockTabsAll.filter((t) => t.sessionId === activeSessionId) : []),
+    () => (activeSessionId ? dockTabsAll.filter((t) => dockTabInSession(t, activeSessionId)) : []),
     [dockTabsAll, activeSessionId],
   );
   const runs = activeSessionId ? (runsBySession[activeSessionId] ?? EMPTY_RUNS) : EMPTY_RUNS;
@@ -557,9 +564,11 @@ export function AgentWorkbenchPage() {
   const modelChoice = (activeSessionId && modelBySession[activeSessionId]) || activeSession?.modelOverride || DEFAULT_MODEL_KEY;
 
   // ---- 右栏内容坞（D33 2026-11-19）：只按当前会话归属/隔离；无 tab 不渲染 ----
-  const dockVisible = !!activeSession && dockTabs.length > 0;
+  // 没有 tab 但有可开的插件视图时，「添加视图」空态可以展开（D45 §5.3）
+  const pickerMode = !!activeSession && dockTabs.length === 0 && dockPickerOpen && dockViews.length > 0;
+  const dockVisible = !!activeSession && (dockTabs.length > 0 || pickerMode);
   const showDock = dockVisible && !dockCollapsed;
-  const dockRunning = dockTabs.some((t) => runs.some((r) => r.id === t.runId && r.status === 'running'));
+  const dockRunning = dockTabs.some((t) => t.type === 'subagent' && runs.some((r) => r.id === t.runId && r.status === 'running'));
   // ---- 会话动态入口（D43 2026-12-02）：当前会话的「现在状态」分区——计划（当前目标）
   //      在前、子任务在后；两者都无=头部不出现。计划取全会话流最后一次被接受的 todo
   //      （会话级现状，不随回合滚动）；子任务数据源=runs（原头部「历史子任务」下拉
@@ -905,6 +914,21 @@ export function AgentWorkbenchPage() {
                       />
                     </Badge>
                   ) : null}
+                  {/* 没有 tab 但有可开的插件视图：「添加视图」常驻（点开右坞空态清单） */}
+                  {activeSession && dockTabs.length === 0 && dockViews.length > 0 ? (
+                    <Button
+                      variant="text"
+                      size="small"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        setDockCollapsed(false);
+                        setDockPickerOpen(true);
+                      }}
+                      title="添加视图（插件界面）"
+                      icon={<PanelRightOpen size={16} aria-hidden />}
+                      data-testid="bbc-dock-picker-open"
+                    />
+                  ) : null}
                   {/* 「结束」已移除（2026-11-11 会话不死裁决）；「停止」入口在
                       发送旁（2026-11-18 走查：头部与 Composer 重复展示退役） */}
                 </Flex>
@@ -959,7 +983,7 @@ export function AgentWorkbenchPage() {
               minHeight: 0,
             }}
           >
-            <AgentRightDock session={activeSession} runs={runs} />
+            {pickerMode ? <DockPickerPanel /> : <AgentRightDock session={activeSession} runs={runs} />}
           </aside>
         ) : null}
       </div>

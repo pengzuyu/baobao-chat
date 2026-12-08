@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
+use crate::plugin_ui::ChangeEmitter;
+
 use crate::agent_bridge::AgentHost;
 
 type Host<'a> = State<'a, Arc<AgentHost>>;
@@ -27,6 +29,11 @@ type Host<'a> = State<'a, Arc<AgentHost>>;
 const PLUGIN_MAX_BYTES: usize = 10 << 20;
 /// 单文件上限（SKILL.md/命令/专家/server.js 均远小于此）
 const PLUGIN_FILE_MAX_BYTES: usize = 4 << 20;
+/// 带界面插件（清单 views 非空）的放宽上限（D45 §4，与服务端带视图一档一致）
+const PLUGIN_MAX_BYTES_UI: usize = 32 << 20;
+const PLUGIN_FILE_MAX_BYTES_UI: usize = 16 << 20;
+/// 视图图标上限（与服务端一致）
+const PLUGIN_ICON_MAX_BYTES: usize = 64 << 10;
 /// 本机 README 读取上限（与服务端 PluginMaxReadmeBytes 一致，D39：超限不读不截断）
 const PLUGIN_README_MAX_BYTES: usize = 64 << 10;
 
@@ -39,7 +46,7 @@ pub struct PluginFile {
 }
 
 /// id 合法性（与服务端 rePluginID 同口径：小写字母数字 . _ -，字母数字开头 ≤64）
-fn valid_plugin_id(id: &str) -> bool {
+pub(crate) fn valid_plugin_id(id: &str) -> bool {
     let n = id.len();
     if n == 0 || n > 64 {
         return false;
@@ -54,7 +61,7 @@ fn valid_plugin_id(id: &str) -> bool {
 }
 
 /// 语义化版本（x.y.z 数字段）
-fn valid_version(v: &str) -> bool {
+pub(crate) fn valid_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     parts.len() == 3
         && parts
@@ -78,7 +85,7 @@ fn plugin_root(host: &Host, plugin_id: &str) -> Result<PathBuf, String> {
         .join(plugin_id))
 }
 
-fn read_state(root: &PathBuf) -> Value {
+pub(crate) fn read_state(root: &Path) -> Value {
     match fs::read_to_string(root.join("plugin-state.json")) {
         Ok(s) => serde_json::from_str(&s).unwrap_or_else(|_| json!({})),
         Err(_) => json!({}),
@@ -164,6 +171,8 @@ pub fn plugin_write_files(
     version: String,
     files: Vec<PluginFile>,
     finalize: Option<bool>,
+    with_ui: Option<bool>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     if !valid_version(&version) {
         return Err(format!("version 非法（x.y.z）: {version}"));
@@ -171,6 +180,13 @@ pub fn plugin_write_files(
     if files.is_empty() {
         return Err("文件清单为空".into());
     }
+    // 落盘上限按带不带界面分档（D45 §4）：带视图的包 32MB / 单文件 16MB，否则 10MB / 4MB。
+    // 带不带取自服务端清单快照 components.ui > 0——前端分批传文件时每批都带同一值
+    let (max_pkg, max_file) = if with_ui.unwrap_or(false) {
+        (PLUGIN_MAX_BYTES_UI, PLUGIN_FILE_MAX_BYTES_UI)
+    } else {
+        (PLUGIN_MAX_BYTES, PLUGIN_FILE_MAX_BYTES)
+    };
     let mut total = 0usize;
     for f in &files {
         if !safe_rel_path(&f.path) {
@@ -178,8 +194,8 @@ pub fn plugin_write_files(
         }
         total += f.content_b64.len();
     }
-    if total > PLUGIN_MAX_BYTES * 2 {
-        return Err(format!("包体超限（>{})", PLUGIN_MAX_BYTES >> 20) + "MB");
+    if total > max_pkg * 2 {
+        return Err(format!("包体超限（>{})", max_pkg >> 20) + "MB");
     }
     let root = plugin_root(&host, &plugin_id)?;
     let ver_dir = root.join(&version);
@@ -188,12 +204,8 @@ pub fn plugin_write_files(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&f.content_b64)
             .map_err(|e| format!("文件 {} base64 解码失败: {e}", f.path))?;
-        if bytes.len() > PLUGIN_FILE_MAX_BYTES {
-            return Err(format!(
-                "单文件超限（>{}MB）: {}",
-                PLUGIN_FILE_MAX_BYTES >> 20,
-                f.path
-            ));
+        if bytes.len() > max_file {
+            return Err(format!("单文件超限（>{}MB）: {}", max_file >> 20, f.path));
         }
         let dest = ver_dir.join(&f.path);
         if let Some(parent) = dest.parent() {
@@ -223,6 +235,8 @@ pub fn plugin_write_files(
         if let Err(e) = host.push_mcp_assembly() {
             crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
         }
+        // 视图注册表据此重取（D45 §5.1）
+        let _ = app.emit_changed(&plugin_id, "install");
     }
     Ok(())
 }
@@ -231,7 +245,12 @@ pub fn plugin_write_files(
 /// false 连钥匙串里的 secret 一并清除——此前无论哪种都不删，用户没有途径
 /// 清掉一个已存的第三方 token）
 #[tauri::command(async)]
-pub fn plugin_remove_local(host: Host, plugin_id: String, keep_config: bool) -> Result<(), String> {
+pub fn plugin_remove_local(
+    host: Host,
+    plugin_id: String,
+    keep_config: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     let root = plugin_root(&host, &plugin_id)?;
     if !root.exists() {
         return Ok(()); // 幂等
@@ -251,12 +270,18 @@ pub fn plugin_remove_local(host: Host, plugin_id: String, keep_config: bool) -> 
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
+    let _ = app.emit_changed(&plugin_id, "remove");
     Ok(())
 }
 
 /// 启用/禁用（禁用=装配剔除与专家翻译移除；目录与配置不动）
 #[tauri::command(async)]
-pub fn plugin_set_enabled(host: Host, plugin_id: String, enabled: bool) -> Result<(), String> {
+pub fn plugin_set_enabled(
+    host: Host,
+    plugin_id: String,
+    enabled: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
     let root = plugin_root(&host, &plugin_id)?;
     if !root.exists() {
         return Err("插件未安装".into());
@@ -272,6 +297,7 @@ pub fn plugin_set_enabled(host: Host, plugin_id: String, enabled: bool) -> Resul
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
+    let _ = app.emit_changed(&plugin_id, if enabled { "enable" } else { "disable" });
     Ok(())
 }
 
@@ -332,13 +358,13 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
 #[tauri::command(async)]
 pub fn plugin_list_local(host: Host) -> Result<Value, String> {
     // 用户作用域（D40）：插件落盘在 u-{uid}/eco/plugins，机器级根扫不到已装插件
-    Ok(Value::Array(scan_local_plugins(
-        &host.user_data_dir()?.join("eco/plugins"),
+    Ok(Value::Array(crate::plugin_ui::merge_dev_mounts(
+        scan_local_plugins(&host.user_data_dir()?.join("eco/plugins")),
     )))
 }
 
 /// 扫描 eco/plugins：合法 id 目录升序；未安装态（见 local_plugin_summary）剔除
-fn scan_local_plugins(plugins_dir: &std::path::Path) -> Vec<Value> {
+pub(crate) fn scan_local_plugins(plugins_dir: &std::path::Path) -> Vec<Value> {
     let Ok(rd) = fs::read_dir(plugins_dir) else {
         return vec![];
     };
@@ -357,7 +383,7 @@ fn scan_local_plugins(plugins_dir: &std::path::Path) -> Vec<Value> {
 /// 单个本机插件概览：activeVersion 为空=未安装（卸载保留配置的骨架目录、
 /// state 缺失或损坏）→ None。版本目录缺失仍算已装（Agent 装配不上，但用户
 /// 要能看见并有入口清掉）——清单/README 降级空值
-fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Value> {
+pub(crate) fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Value> {
     let state = read_state(root);
     let active = state
         .get("activeVersion")
@@ -378,14 +404,14 @@ fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Value> {
 }
 
 /// 清单所在目录（三目录名规范，首个带 plugin.json 者）
-fn manifest_dir(ver_dir: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn manifest_dir(ver_dir: &std::path::Path) -> Option<&'static str> {
     [".bbc-plugin", ".claude-plugin", ".zcode-plugin"]
         .into_iter()
         .find(|dir| ver_dir.join(dir).join("plugin.json").is_file())
 }
 
 /// 插件清单原文（manifest_dir/plugin.json；缺失或损坏=None）
-fn read_plugin_json(ver_dir: &std::path::Path) -> Option<Value> {
+pub(crate) fn read_plugin_json(ver_dir: &std::path::Path) -> Option<Value> {
     let dir = manifest_dir(ver_dir)?;
     let text = fs::read_to_string(ver_dir.join(dir).join("plugin.json")).ok()?;
     serde_json::from_str(&text).ok()
@@ -449,7 +475,11 @@ fn is_md(name: &str) -> bool {
 /// hooks=声明文件或 hooks/hooks.json；身份=声明 x-bbc-auth 或引用
 /// ${BBC_USER_*} 变量（authAudiences 仅取 x-bbc-auth 的 http server url）。
 /// 空值字段不下发（omitempty 同语义）
-fn local_manifest(ver_dir: &std::path::Path, plugin_id: &str, fallback_version: &str) -> Value {
+pub(crate) fn local_manifest(
+    ver_dir: &std::path::Path,
+    plugin_id: &str,
+    fallback_version: &str,
+) -> Value {
     let raw = read_plugin_json(ver_dir).unwrap_or(Value::Null);
     let bbc = raw.get("bbc");
     let mcp_doc = crate::agent_bridge::read_plugin_mcp_doc(ver_dir);
@@ -509,6 +539,78 @@ fn local_manifest(ver_dir: &std::path::Path, plugin_id: &str, fallback_version: 
         },
         "usesIdentity": uses_identity,
     });
+    // 界面块（D45 §4）：视图清单逐项带默认值下发，图标转 data URL（读不到就省略）。
+    // 不合法的视图（缺 id / entry、落位不认识）这里直接丢——注册表只认合法项，
+    // 一个坏插件不拖垮导航栏
+    if let Some(ui) = bbc.and_then(|b| b.get("ui")) {
+        let mut out: Vec<Value> = Vec::new();
+        for v in ui
+            .get("views")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(id), Some(entry)) = (non_empty(v.get("id")), non_empty(v.get("entry")))
+            else {
+                continue;
+            };
+            // 入口文件不存在（多半是开发挂载目录里写错了）→ 这条视图不出现
+            if !ver_dir.join(entry.trim_start_matches("./")).is_file() {
+                continue;
+            }
+            let placement = v.get("placement").and_then(Value::as_str).unwrap_or("nav");
+            if !matches!(placement, "nav" | "dock") {
+                continue;
+            }
+            let title = non_empty(v.get("title")).unwrap_or_else(|| id.clone());
+            let mut view = json!({
+                "id": id,
+                "title": title,
+                "placement": placement,
+                "entry": entry,
+                "order": v.get("order").and_then(Value::as_i64).unwrap_or(0),
+                "defaultVisible": v.get("defaultVisible").and_then(Value::as_bool).unwrap_or(true),
+                "nav": v.get("nav").and_then(Value::as_str).unwrap_or("auto"),
+            });
+            if let Some(icon) = icon_data_url(ver_dir, v.get("icon")) {
+                view["iconDataUrl"] = Value::String(icon);
+            }
+            out.push(view);
+        }
+        m["components"]["ui"] = json!(out.len());
+        if !out.is_empty() {
+            let mut u = json!({ "views": out });
+            let api = ui.get("api");
+            if let Some(base) = api
+                .and_then(|a| a.get("baseUrl"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                u["hasApi"] = json!(true);
+                u["apiBaseUrl"] = json!(base);
+                if let Some(p) = api
+                    .and_then(|a| a.get("allowedPaths"))
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    u["apiAllowedPaths"] = p.clone();
+                }
+                if let Some(sc) = api
+                    .and_then(|a| a.get("scopes"))
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    u["apiScopes"] = sc.clone();
+                }
+            }
+            if let Some(allow) = ui
+                .get("bbcApi")
+                .and_then(|b| b.get("allow"))
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                u["bbcApiAllow"] = allow.clone();
+            }
+            m["ui"] = u;
+        }
+    }
     for key in ["risk", "category", "displayName"] {
         if let Some(v) = non_empty(bbc.and_then(|b| b.get(key))) {
             m[key] = json!(v);
@@ -530,9 +632,31 @@ fn local_manifest(ver_dir: &std::path::Path, plugin_id: &str, fallback_version: 
     m
 }
 
+/// 视图图标 → data URL（D45 §5.1：壳在每个视图上多给一个 iconDataUrl）。
+/// 只认 svg / png、≤64KB、包内相对路径；读不到或超限返回 None（前端用通用应用图标）
+fn icon_data_url(ver_dir: &std::path::Path, icon: Option<&Value>) -> Option<String> {
+    let rel = non_empty(icon)?;
+    if !safe_rel_path(&rel) {
+        return None;
+    }
+    let mime = match rel.rsplit('.').next()? {
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => return None,
+    };
+    let bytes = fs::read(ver_dir.join(rel.trim_start_matches("./"))).ok()?;
+    if bytes.len() > PLUGIN_ICON_MAX_BYTES {
+        return None;
+    }
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
 /// 本机 README（D39 同口径：包根优先、清单目录次之，命中即止；超限不读
 /// 不截断；CRLF→LF 归一）
-fn read_local_readme(ver_dir: &std::path::Path) -> Option<String> {
+pub(crate) fn read_local_readme(ver_dir: &std::path::Path) -> Option<String> {
     let mut candidates = vec![ver_dir.join("README.md")];
     if let Some(dir) = manifest_dir(ver_dir) {
         candidates.push(ver_dir.join(dir).join("README.md"));

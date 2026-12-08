@@ -140,6 +140,11 @@ struct Shared {
     /// 统一身份受众集合（D38 批5）：最近一次装配的全部 (audience, scope)——
     /// 批量换票请求源；装配重推时更新（没装就没受众，票根本不存在）
     audiences: Mutex<Vec<(String, Vec<String>)>>,
+    /// 页面车道（D45 决策 11）的票：audience（= 插件清单的 ui.api.baseUrl）→ (票, exp)。
+    /// 单独一批换、不并入 MCP 那一批（一批失败只影响页面，不连坐 MCP）；只在换票时
+    /// 落这里，不下发给 RT。plugin_ticket_lock 让并发的首请求只换一次
+    plugin_tickets: Mutex<HashMap<String, (String, u64)>>,
+    plugin_ticket_lock: Mutex<()>,
 }
 
 impl Shared {
@@ -253,7 +258,6 @@ impl Shared {
     /// AudAigw 常量与放行仍保留给现网旧客户端，这里只是新客户端不再申领
     /// → 返回 obo.token 载荷 tokens 数组与统一 exp（unix 秒）
     fn issue_agent_tickets(&self, access: &str) -> Result<(Value, u64), String> {
-        let did = self.did.lock().unwrap().clone();
         let mut audiences: Vec<Value> = {
             let a = self.audiences.lock().unwrap();
             a.iter()
@@ -267,19 +271,31 @@ impl Shared {
         if !audiences.iter().any(|a| a["aud"].as_str() == Some(resident)) {
             audiences.push(json!({ "aud": resident, "scope": [] }));
         }
+        let tickets = self.post_obo(access, audiences)?;
+        let exp = tickets
+            .first()
+            .and_then(|t| t["exp"].as_u64())
+            .unwrap_or_else(|| now_secs() + OBO_EXP_MARGIN);
+        Ok((json!(tickets), exp))
+    }
+
+    /// 向 /api/v1/auth/obo/token 换一批票（MCP 批与页面批共用）：agent_session_id=
+    /// desktop-{did}；audiences 为 {aud, scope}（scope 空数组=服务端按用户全量签）。
+    /// reqwest::blocking 的内部 runtime 不能在 tokio async 上下文创建/销毁
+    /// （6408f71 命令 async 化后 auth_set_token 等跑在 async_runtime 线程池——
+    /// 直接调会 panic "Cannot drop a runtime in a context where blocking is
+    /// not allowed"）→ 独立 OS 线程执行 + mpsc 回传（命令线程最多阻塞 5s 超时窗）
+    /// → tickets 数组
+    fn post_obo(&self, access: &str, audiences: Vec<Value>) -> Result<Vec<Value>, String> {
+        let did = self.did.lock().unwrap().clone();
         let url = format!(
             "{}/api/v1/auth/obo/token",
             self.gateway.trim_end_matches('/')
         );
-        // reqwest::blocking 的内部 runtime 不能在 tokio async 上下文创建/销毁
-        // （6408f71 命令 async 化后 auth_set_token 等跑在 async_runtime 线程池——
-        // 直接调会 panic "Cannot drop a runtime in a context where blocking is
-        // not allowed"）→ 独立 OS 线程执行 + mpsc 回传（answer_renew 的
-        // spawn 线程同享此路径；命令线程最多阻塞 5s 超时窗）
         let access = access.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(Value, u64), String> {
+            let result = (|| -> Result<Vec<Value>, String> {
                 let client = reqwest::blocking::Client::builder()
                     .timeout(std::time::Duration::from_secs(5))
                     .build()
@@ -301,19 +317,15 @@ impl Shared {
                         resp["code"], resp["message"]
                     ));
                 }
-                let tickets = resp["data"]["tokens"]
+                resp["data"]["tokens"]
                     .as_array()
-                    .ok_or_else(|| "agent 票响应缺 tokens".to_string())?
-                    .clone();
-                let exp = tickets
-                    .first()
-                    .and_then(|t| t["exp"].as_u64())
-                    .unwrap_or_else(|| now_secs() + OBO_EXP_MARGIN);
-                Ok((json!(tickets), exp))
+                    .ok_or_else(|| "agent 票响应缺 tokens".to_string())
+                    .cloned()
             })();
             let _ = tx.send(result);
         });
-        rx.recv().map_err(|_| "agent 票换签线程异常退出".to_string())?
+        rx.recv()
+            .map_err(|_| "agent 票换签线程异常退出".to_string())?
     }
 
     /// UNT 事件喂会话缓存（camel 原始 payload 取字段；pre=转换前，post=转换后）
@@ -416,7 +428,9 @@ impl AgentHost {
                 spawn_lock: Mutex::new(()),
                 halted: AtomicBool::new(false),
             audiences: Mutex::new(Vec::new()),
-            }),
+                plugin_tickets: Mutex::new(HashMap::new()),
+                plugin_ticket_lock: Mutex::new(()),
+        }),
             bin,
             data_dir,
             gateway,
@@ -702,6 +716,99 @@ impl AgentHost {
         *self.shared.obo_scopes.lock().unwrap() = perms.to_vec();
     }
 
+    /// 页面车道取票（D45 §6.7）：有票且剩余寿命够就直接给；否则**现算**盘上的页面
+    /// 受众（已装启用且声明了 ui.api 的插件）单独换一批。单飞：并发首请求排队，只换
+    /// 一次。未登录 / 换票失败 → Err——不发无票请求（后端只会回 401，错误更清楚）。
+    /// 受众每次现算，所以装 / 卸 / 启禁后不用另挂重算；卸载后剩下的票随下一代换票被清
+    pub fn plugin_ticket(&self, aud: &str) -> Result<String, String> {
+        if let Some(tok) = self.cached_plugin_ticket(aud) {
+            return Ok(tok);
+        }
+        let (access, _) = self
+            .shared
+            .token
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| format!("{}: 未登录", crate::plugin_http::E_NOAUTH))?;
+        let _single = self
+            .shared
+            .plugin_ticket_lock
+            .lock()
+            .map_err(|_| "换票锁不可用".to_string())?;
+        if let Some(tok) = self.cached_plugin_ticket(aud) {
+            return Ok(tok); // 排队等锁期间别的请求已换到
+        }
+        let uid_at_start = self.current_user().0;
+        let user_dir = self.user_data_dir()?;
+        let audiences: Vec<Value> = crate::plugin_http::api_targets(&user_dir)
+            .into_iter()
+            .map(|(a, s)| json!({ "aud": a, "scope": s }))
+            .collect();
+        if audiences.is_empty() {
+            return Err(format!(
+                "{}: 没有可换票的后端地址（插件未装、已停用或未声明 ui.api）",
+                crate::plugin_http::E_NOAUTH
+            ));
+        }
+        let aud_names: Vec<String> = audiences
+            .iter()
+            .map(|a| a["aud"].as_str().unwrap_or("").to_string())
+            .collect();
+        let tickets = self.shared.post_obo(&access, audiences)?;
+        if self.current_user().0 != uid_at_start {
+            // 换票途中换了账号：这批是上一位用户的身份，不能留给下一位
+            return Err(format!(
+                "{}: 换票途中切换了账号",
+                crate::plugin_http::E_NOAUTH
+            ));
+        }
+        let mut mine = None;
+        {
+            let mut t = self.shared.plugin_tickets.lock().unwrap();
+            // 现算的受众之外的旧票一并清掉
+            t.retain(|k, _| aud_names.iter().any(|a| a == k));
+            for tk in &tickets {
+                let (Some(a), Some(tok), exp) = (
+                    tk["audience"].as_str(),
+                    tk["token"].as_str(),
+                    tk["exp"].as_u64().unwrap_or(0),
+                ) else {
+                    continue;
+                };
+                t.insert(a.to_string(), (tok.to_string(), exp));
+                if a == aud {
+                    mine = Some(tok.to_string());
+                }
+            }
+        }
+        match mine {
+            Some(tok) => {
+                crate::hlog!(
+                    "[bbc-bridge] 页面车道换票 {} 张 auds={:?}",
+                    tickets.len(),
+                    aud_names
+                );
+                Ok(tok)
+            }
+            None => Err(format!(
+                "{}: 未取得该后端地址的身份票（aud={aud}）",
+                crate::plugin_http::E_NOAUTH
+            )),
+        }
+    }
+
+    /// 页面车道的缓存票：剩余寿命不足 30s 的视为没有（不在一次请求中途过期）
+    fn cached_plugin_ticket(&self, aud: &str) -> Option<String> {
+        self.shared
+            .plugin_tickets
+            .lock()
+            .unwrap()
+            .get(aud)
+            .filter(|(_, exp)| *exp > now_secs() + 30)
+            .map(|(tok, _)| tok.clone())
+    }
+
     /// 登出清缓存（D28 批0/Q0-3）：token 归零 + 切到空用户。
     /// D40 起登出即停 RT（持 spawn_lock 杀停——上一个用户的票/会话句柄随之作废，
     /// 不再靠 ≤15min 自然过期）、清会话缓存、通知定时任务解绑等
@@ -750,6 +857,7 @@ impl AgentHost {
                 self.shared.kill_child();
                 self.shared.sessions.lock().unwrap().clear();
                 self.shared.audiences.lock().unwrap().clear();
+                self.shared.plugin_tickets.lock().unwrap().clear();
                 *u = (user_id.to_string(), user_name.to_string());
                 true
             }
@@ -2102,6 +2210,8 @@ mod tests {
             halted: AtomicBool::new(false),
             // D38 批5：统一身份受众集合（测试缺省空——无受众即无票）
             audiences: Mutex::new(Vec::new()),
+            plugin_tickets: Mutex::new(HashMap::new()),
+            plugin_ticket_lock: Mutex::new(()),
         });
         (shared, "s1".into())
     }

@@ -30,6 +30,42 @@ export interface PluginComponents {
   commands: number;
   agents: number;
   hooks: boolean;
+  /** 视图数（D45 §4：views 非空即算一类组件；旧服务端的快照不带） */
+  ui?: number;
+}
+
+/** 视图落位（D45 §5）：nav=左栏主导航 → 内容区整页；dock=工作台右坞 tab */
+export type PluginViewPlacement = 'nav' | 'dock';
+
+/** 视图声明（D45 §4）。服务端清单快照与本机清单同形状；entry / iconDataUrl 只有本机清单带 */
+export interface PluginUiView {
+  id: string;
+  title: string;
+  placement: PluginViewPlacement;
+  order: number;
+  /** 只对 dock 视图有意义：安装后是否自动打开 tab */
+  defaultVisible: boolean;
+  /** 只对 nav 视图有意义：hidden=不主动上栏（仍可从「应用」面板与插件页打开） */
+  nav: 'auto' | 'hidden';
+  /** 包内入口相对路径（仅 plugin_list_local） */
+  entry?: string;
+  /** 视图图标（仅 plugin_list_local；读不到就省略） */
+  iconDataUrl?: string;
+}
+
+/** 界面块（清单 `bbc.ui`）：视图清单 + 后端地址声明 + 上传体检 */
+export interface PluginUi {
+  views: PluginUiView[];
+  hasApi?: boolean;
+  apiBaseUrl?: string;
+  apiAllowedPaths?: string[];
+  apiScopes?: string[];
+  /** 允许视图经宿主访问的 bbc 接口路径前缀 */
+  bbcApiAllow?: string[];
+  /** 上传体检：是否检出引用主题变量（只提示不拒绝） */
+  usesThemeVars?: boolean;
+  /** 上传体检：写死颜色的处数 */
+  hardcodedColors?: number;
 }
 
 export interface PluginManifest {
@@ -48,6 +84,8 @@ export interface PluginManifest {
   configKeys?: string[];
   /** secret 型配置键（L4：客户端据此分流钥匙串） */
   configSecrets?: string[];
+  /** 界面声明（D45 §4）：带视图的插件才有 */
+  ui?: PluginUi;
 }
 
 export interface PluginEntry {
@@ -62,6 +100,10 @@ export interface PluginEntry {
   manifest?: PluginManifest;
   /** 说明全文（D39：仅 detail 口返回——列表不背长文；有才渲染「说明」区块） */
   readme?: string;
+  /** 导航策略（D45 §5.2，按插件）：0 随清单 / 1 强制显示 / 2 禁止进导航；旧服务端不带 */
+  nav_policy?: number;
+  /** 当前是「从本地目录加载」的副本（仅本机清单合成的条目带） */
+  devSource?: string;
   /** 当前装机人数（D39：每用户一行去重、卸载即减；个人插件不展示） */
   installs: number;
   /** 最近更新（D39） */
@@ -100,6 +142,10 @@ export interface PluginPackageSummary {
   counts: { skills: number; commands: number; agents: number; mcpServers: number };
   /** 携带 hooks 文件（宿主暂不执行） */
   hasHooks: boolean;
+  /** 贡献的视图（D45 §5）：安装确认页列出「左栏：报销 / 右栏：我的待办」 */
+  views: { id: string; title: string; placement: PluginViewPlacement }[];
+  /** 页面出站的目的地（清单 ui.api.baseUrl）：页面将以你的身份访问 */
+  apiBaseUrl: string;
 }
 
 export interface InstallLocalOptions {
@@ -121,6 +167,16 @@ export class InstallCancelled extends Error {
 const PLUGIN_MAX_PACKAGE_BYTES = 10 << 20;
 const PLUGIN_MAX_TOTAL_BYTES = 64 << 20;
 const PLUGIN_MAX_ENTRIES = 4000;
+/** 带视图的包放宽一档（D45 §4：界面产物体积大）——按上限收，读完清单后不带视图的按旧上限补判 */
+const PLUGIN_UI_MAX_PACKAGE_BYTES = 32 << 20;
+const PLUGIN_UI_MAX_TOTAL_BYTES = 128 << 20;
+const PLUGIN_UI_MAX_ENTRIES = 2000;
+
+/** 包里是否带界面（清单 `bbc.ui`；字段形态看不清时按不带算——走严格的那一档上限） */
+function manifestHasViews(manifest: Record<string, unknown>): boolean {
+  const views = (manifest.bbc as { ui?: { views?: unknown } } | undefined)?.ui?.views;
+  return Array.isArray(views) && views.length > 0;
+}
 
 async function sha256Hex(data: Uint8Array): Promise<string> {
   if (!globalThis.crypto?.subtle) {
@@ -208,6 +264,8 @@ function summarizePackage(
     }
   }
   const hooksRel = typeof manifest.hooks === 'string' ? manifest.hooks : 'hooks/hooks.json';
+  const ui = (manifest.bbc as { ui?: { views?: unknown; api?: { baseUrl?: unknown } } } | undefined)?.ui;
+  const viewList = Array.isArray(ui?.views) ? (ui?.views as Record<string, unknown>[]) : [];
   return {
     name: String(manifest.name ?? ''),
     version: String(manifest.version ?? ''),
@@ -215,6 +273,12 @@ function summarizePackage(
     httpEndpoints,
     counts,
     hasHooks: !!files[joinRel(base, hooksRel)],
+    views: viewList.map((v) => ({
+      id: String(v?.id ?? ''),
+      title: String(v?.title ?? ''),
+      placement: v?.placement === 'dock' ? 'dock' : 'nav',
+    })),
+    apiBaseUrl: typeof ui?.api?.baseUrl === 'string' ? ui.api.baseUrl : '',
   };
 }
 
@@ -282,6 +346,8 @@ export interface LocalPlugin {
   versions: string[];
   manifest: PluginManifest;
   readme?: string;
+  /** 「从本地目录加载」的来源目录（D45 §6.5）：有值=当前用的是这个目录而不是已装副本 */
+  devSource?: string;
 }
 
 // ---- 服务端调用 ----
@@ -289,7 +355,7 @@ export interface LocalPlugin {
 export interface CatalogQuery {
   q?: string;
   category?: string;
-  component?: '' | 'tool' | 'skill' | 'command' | 'agent';
+  component?: '' | 'tool' | 'skill' | 'command' | 'agent' | 'app';
 }
 
 export async function fetchPluginCatalog(query: CatalogQuery = {}): Promise<PluginEntry[]> {
@@ -453,8 +519,9 @@ export async function installLocal(
   const rel = downloadUrl.startsWith('/api/v1/') ? downloadUrl.slice(7) : downloadUrl;
   const blob = await downloadBlob(rel);
   const buf = new Uint8Array(await blob.arrayBuffer());
-  if (buf.length > PLUGIN_MAX_PACKAGE_BYTES) {
-    throw new Error(`插件包超限（>${PLUGIN_MAX_PACKAGE_BYTES >> 20}MB）`);
+  // 先按放宽后的上限收（带界面的包可到 32MB），解压读完清单后再按是否带视图补判旧上限
+  if (buf.length > PLUGIN_UI_MAX_PACKAGE_BYTES) {
+    throw new Error(`插件包超限（>${PLUGIN_UI_MAX_PACKAGE_BYTES >> 20}MB）`);
   }
   // 完整性：与服务端 install 响应摘要比对（内网 http 部署下传输层无保护，而插件
   // 携带可执行 command）；旧服务端不带摘要=跳过
@@ -465,21 +532,34 @@ export async function installLocal(
     }
   }
   const files = unzipSync(buf);
+  const found = findManifest(files);
+  if (!found) {
+    throw new Error('插件包无效：未找到 plugin.json 或解析失败');
+  }
+  // 包体上限分档（D45 §4，与服务端校验器同口径）：取值看包内清单而非服务端快照
+  const hasViews = manifestHasViews(found.manifest);
+  const maxPackage = hasViews ? PLUGIN_UI_MAX_PACKAGE_BYTES : PLUGIN_MAX_PACKAGE_BYTES;
+  const maxTotal = hasViews ? PLUGIN_UI_MAX_TOTAL_BYTES : PLUGIN_MAX_TOTAL_BYTES;
+  if (buf.length > maxPackage) {
+    throw new Error(`插件包超限（>${maxPackage >> 20}MB）`);
+  }
   // 解压上限与服务端校验器同口径（纵深防御；unzipSync 全解压后才检查——挡的是
-  // 超量内容继续进 IPC/落盘，瞬时内存由包体 10MB 上限与服务端两道上限兜）
+  // 超量内容继续进 IPC/落盘，瞬时内存由包体上限与服务端两道上限兜）
   let unpacked = 0;
-  for (const bytes of Object.values(files)) {
+  let uiCount = 0;
+  for (const [rawPath, bytes] of Object.entries(files)) {
     unpacked += bytes.length;
-    if (unpacked > PLUGIN_MAX_TOTAL_BYTES) {
-      throw new Error(`插件包解压总量超限（>${PLUGIN_MAX_TOTAL_BYTES >> 20}MB）`);
+    if (unpacked > maxTotal) {
+      throw new Error(`插件包解压总量超限（>${maxTotal >> 20}MB）`);
     }
+    const p = found.base && rawPath.startsWith(`${found.base}/`) ? rawPath.slice(found.base.length + 1) : rawPath;
+    if (p.startsWith('ui/')) uiCount += 1;
   }
   if (Object.keys(files).length > PLUGIN_MAX_ENTRIES) {
     throw new Error(`插件包文件数超限（>${PLUGIN_MAX_ENTRIES}）`);
   }
-  const found = findManifest(files);
-  if (!found) {
-    throw new Error('插件包无效：未找到 plugin.json 或解析失败');
+  if (uiCount > PLUGIN_UI_MAX_ENTRIES) {
+    throw new Error(`插件包界面文件数超限（>${PLUGIN_UI_MAX_ENTRIES}）`);
   }
   const name = String(found.manifest.name ?? '');
   const ver = String(found.manifest.version ?? '');
@@ -516,17 +596,26 @@ export async function installLocal(
   if (opts.beforeWrite) {
     await opts.beforeWrite(summarizePackage(found.manifest, files, found.base));
   }
-  // 分批传输（单批 ≤256 条防 IPC 载荷过大；中间批 finalize=false 只写文件，
-  // 末批 finalize=true 才切 activeVersion——中途失败旧版不受影响）
-  const BATCH = 256;
-  for (let i = 0; i < payload.length; i += BATCH) {
-    const isLast = i + BATCH >= payload.length;
-    await invoke('plugin_write_files', {
-      pluginId,
-      version,
-      files: payload.slice(i, i + BATCH),
-      finalize: isLast,
-    });
+  // 分批传输（单批 ≤256 条且 base64 后 ≤8MB，防 IPC 载荷过大；中间批 finalize=false
+  // 只写文件，末批 finalize=true 才切 activeVersion——中途失败旧版不受影响）。
+  // 带界面的包单文件可到 16MB，一条就是一批，所以同时看条数与字节数
+  const BATCH_ENTRIES = 256;
+  const BATCH_BYTES = 8 << 20;
+  const write = (list: { path: string; contentB64: string }[], finalize: boolean) =>
+    invoke('plugin_write_files', { pluginId, version, files: list, finalize, withUi: hasViews });
+  let batch: { path: string; contentB64: string }[] = [];
+  let batchBytes = 0;
+  for (let i = 0; i < payload.length; i++) {
+    const item = payload[i];
+    const isLast = i + 1 === payload.length;
+    if (batch.length > 0 && (batch.length >= BATCH_ENTRIES || batchBytes + item.contentB64.length > BATCH_BYTES)) {
+      await write(batch, false);
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(item);
+    batchBytes += item.contentB64.length;
+    if (isLast) await write(batch, true);
   }
 }
 
@@ -573,15 +662,23 @@ export async function setPluginEnabled(pluginId: string, enabled: boolean): Prom
 }
 
 /**
+ * 本机已装插件（严格版）：调用失败就抛。视图注册表用——它要分得清「一个都没装」与
+ * 「清单没取到」，后者不能当成前者去清右坞的打开记录
+ */
+export async function fetchLocalPluginsStrict(): Promise<LocalPlugin[]> {
+  if (!isTauriAvailable()) return [];
+  const list = await invoke<LocalPlugin[]>('plugin_list_local');
+  return list ?? [];
+}
+
+/**
  * 本机已装插件：Agent 实际装配到的工具面只认本机安装目录，服务端安装记录经
  * 数据重置/换账号可能缺失——已安装页据本清单补出「仅本机」条目。
  * web 预览/调用失败降级空
  */
 export async function fetchLocalPlugins(): Promise<LocalPlugin[]> {
-  if (!isTauriAvailable()) return [];
   try {
-    const list = await invoke<LocalPlugin[]>('plugin_list_local');
-    return list ?? [];
+    return await fetchLocalPluginsStrict();
   } catch {
     return [];
   }
@@ -606,6 +703,7 @@ export function localToEntry(lp: LocalPlugin): PluginEntry {
     installed: true,
     version: lp.activeVersion,
     has_update: false,
+    devSource: lp.devSource,
   };
 }
 
@@ -623,4 +721,78 @@ export async function writePluginConfig(
   if (!isTauriAvailable()) throw new Error('需要桌面端');
   // 壳侧分流：secret 键入钥匙串（config.json 空串占位），非 secret 直写（D22 §6.1/L4）
   await invoke('plugin_write_config', { pluginId, values, secretKeys });
+}
+
+// ---- 插件视图（D45）----
+
+/** 导航策略（按插件）：0 随清单 / 1 强制显示 / 2 禁止进导航 */
+export const NAV_AS_DECLARED = 0;
+export const NAV_FORCED = 1;
+export const NAV_BANNED = 2;
+
+/** 当前用户已装插件的导航策略（服务端只回非默认值的；离线或失败由调用方按「随清单」降级） */
+export async function fetchNavPolicies(): Promise<Record<string, number>> {
+  if (USE_MOCK) return {};
+  const data = await http.get<{ policies: Record<string, number> }>('/eco/plugins/nav-policy');
+  return data?.policies ?? {};
+}
+
+/** 管理面：设置某插件的导航策略（需要 admin 权限；服务端守卫） */
+export async function updatePluginNavPolicy(pluginId: string, policy: number): Promise<void> {
+  await http.patch(`/admin/eco/plugins/${encodeURIComponent(pluginId)}/nav`, { policy });
+}
+
+/**
+ * 页面出站请求（D45 §6.7，target=plugin）：由壳转发到清单 `ui.api.baseUrl`，页面拿不到票。
+ * 错误形如 `ECODE: 说明`（EREQUEST / ENOAUTH / EUNREACH / ETIMEOUT / ETOOLARGE / EBUSY / EUNINSTALLED / EDISABLED）。
+ */
+export interface PluginHttpRequest {
+  pluginId: string;
+  method: string;
+  /** 相对清单 baseUrl 的路径（含 query） */
+  path: string;
+  headers?: Record<string, string>;
+  /** 文本体原样；二进制用 bodyB64（两者都给时以 body 为准） */
+  body?: string;
+  bodyB64?: string;
+}
+
+export interface PluginHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  /** true=body 是 base64（二进制响应体） */
+  bodyBase64: boolean;
+}
+
+export async function pluginHttpRequest(req: PluginHttpRequest): Promise<PluginHttpResponse> {
+  const out = await invoke<PluginHttpResponse>('plugin_http_request', { req });
+  return out;
+}
+
+/**
+ * 「从本地目录加载」（D45 §6.5）：把一个本地目录当作清单与 ui/ 的来源，免打包调试。
+ * 同一插件 id 的已装副本被它遮蔽（版本号记 dev）；只在这一模式放行环回后端地址。
+ */
+export async function devMountPlugin(dir: string): Promise<LocalPlugin> {
+  if (!isTauriAvailable()) throw new Error('需要桌面端');
+  return invoke<LocalPlugin>('plugin_dev_mount', { dir });
+}
+
+/** 结束「从本地目录加载」：回到已装副本（若有） */
+export async function devUnmountPlugin(pluginId: string): Promise<void> {
+  if (!isTauriAvailable()) throw new Error('需要桌面端');
+  await invoke('plugin_dev_unmount', { pluginId });
+}
+
+/**
+ * 监听本机插件变化（壳在装 / 卸 / 启禁 / 开发挂载成功后发 `plugin://changed`）。
+ * 返回取消监听函数；纯浏览器形态恒不触发
+ */
+export async function listenPluginChanged(
+  onEvent: (payload: { pluginId?: string; kind?: string }) => void,
+): Promise<() => void> {
+  if (!isTauriAvailable()) return () => undefined;
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen<{ pluginId?: string; kind?: string }>('plugin://changed', (e) => onEvent(e.payload ?? {}));
 }

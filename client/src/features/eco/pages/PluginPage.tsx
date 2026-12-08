@@ -3,6 +3,8 @@
  * + 详情抽屉（组件清单/权限声明/版本线/配置表单）。
  * 技能=单组件插件，本页为技能市场超集（SkillTab 已删并入；旧 /eco/skills 接口保留）。
  * 装配生效（skills 注入/MCP 工具面）随 L3——安装后提示重启会话兜底。
+ * 插件视图（D45，2026-12-08）：带界面的插件——徽章「界面」、筛选「带界面」、安装确认的视图区
+ * （各落在哪 + 页面出站的目的地）、详情「视图」清单、「从本地目录加载」（调试入口）。
  * D26-O3：eco- / bbc-plugin- 前缀自研结构退役——tabs→Tabs、卡片→Card、上传→Upload
  * （beforeUpload return false + 受控 fileList）、plugin-drawer→Drawer、
  * window.confirm×2→Modal.confirm（危险卸载 danger 红钮）。
@@ -14,21 +16,27 @@ import {
 } from 'antd';
 import type { UploadFile } from 'antd';
 import {
-  Bot, CheckCircle2, Download, KeyRound, Package, Puzzle, RefreshCw, Search, ShieldAlert, Sparkles, Terminal, Trash2, Upload as UploadIcon, Wrench,
+  Bot, CheckCircle2, Download, FolderOpen, KeyRound, LayoutGrid, Package, Puzzle, RefreshCw, Search, ShieldAlert, Sparkles, Terminal, Trash2,
+  Upload as UploadIcon, Wrench,
 } from 'lucide-react';
+import { open as openDirectory } from '@tauri-apps/plugin-dialog';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '../../../shared/ui/Button';
 import { Empty } from '../../../shared/ui/Empty';
 import { SkeletonList } from '../../../shared/ui/Skeleton';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
-  InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity, uninstallOnServer, uninstallPlugin,
-  uploadMyPlugin, writePluginConfig,
+  devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity,
+  uninstallOnServer, uninstallPlugin, uploadMyPlugin, writePluginConfig,
   type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
 import { pathsToFiles } from '../../../shared/attachments';
 import { useFileDrop } from '../../../shared/attachments/hooks';
+import { useAgentStore } from '../../agent/store/agent';
+import { ViewIcon } from '../ui/ViewIcon';
+import { pluginViewPath } from '../ui/types';
 
 /** 桌面端才有本机安装目录；web 预览不做对账（否则已装的全被误标本机未装） */
 const DESKTOP = isTauriAvailable();
@@ -44,6 +52,7 @@ const COMPONENTS: { value: NonNullable<CatalogQuery['component']>; label: string
   { value: 'skill', label: '带技能' },
   { value: 'command', label: '带命令' },
   { value: 'agent', label: '带专家' },
+  { value: 'app', label: '带界面' },
 ];
 
 const POLICY_META: Record<number, { label: string; color: string }> = {
@@ -67,6 +76,8 @@ function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench; 
   if (c.skills > 0) out.push({ label: `技能×${c.skills}`, icon: Sparkles });
   if (c.commands > 0) out.push({ label: `命令×${c.commands}`, icon: Terminal });
   if (c.agents > 0) out.push({ label: `专家×${c.agents}`, icon: Bot });
+  // 视图数（D45 §4）：views 非空即算一类组件
+  if (c.ui) out.push({ label: `界面×${c.ui}`, icon: LayoutGrid, title: '带界面：安装后左栏 / 工作台右坞出现视图' });
   // 宿主没有 hooks 执行器：包内 hooks 文件只做 JSON 校验、不会运行——如实标注
   if (c.hooks) out.push({ label: 'hooks（暂不生效）', icon: Puzzle, title: '包内携带 hooks 文件，但当前宿主不支持执行 hooks' });
   return out;
@@ -93,6 +104,7 @@ function componentLine(s: PluginPackageSummary): string {
   if (s.counts.mcpServers > 0) parts.push(`工具×${s.counts.mcpServers}`);
   if (s.counts.commands > 0) parts.push(`命令×${s.counts.commands}`);
   if (s.counts.agents > 0) parts.push(`专家×${s.counts.agents}`);
+  if (s.views.length) parts.push(`界面×${s.views.length}`);
   return parts.join(' · ') || '无组件';
 }
 
@@ -140,6 +152,27 @@ function confirmInstall(e: PluginEntry, s: PluginPackageSummary): Promise<void> 
               </ul>
             </div>
           ) : null}
+          {/* D45 §10.1：带界面 → 说清隔离边界与各视图落在哪 */}
+          {s.views.length ? (
+            <div style={{ marginTop: 8 }}>
+              界面在隔离环境里运行，拿不到你的登录凭证。贡献的视图：
+              <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                {s.views.map((v) => (
+                  <li key={v.id}>
+                    {v.placement === 'nav' ? '左栏' : '工作台右坞'}：{v.title}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+          {s.apiBaseUrl ? (
+            <div style={{ marginTop: 8 }}>
+              ⚠️ 页面将以你的身份访问：<Typography.Text code>{s.apiBaseUrl}</Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 2 }}>
+                请求由你的电脑直接发出，凭证由宿主自动附加，页面本身拿不到
+              </Typography.Text>
+            </div>
+          ) : null}
           {usesIdentity ? (
             <div style={{ marginTop: 8 }}>
               ⚠️ 该插件将以你的身份调用系统（自动注入登录凭证）
@@ -168,6 +201,7 @@ function installDoneMessage(e: PluginEntry, s: PluginPackageSummary | null, wasI
   if (s?.counts.mcpServers) parts.push('工具面下一轮对话可用');
   if (s?.counts.skills) parts.push('技能目录已刷新，进行中的会话下一步即可见');
   if (s?.counts.commands) parts.push('斜杠命令重新进入工作台后可用');
+  if (s?.views.length) parts.push('视图已可用（左栏 / 工作台右坞）');
   return `${e.name} ${wasInstalled ? '已更新' : '已安装'}（${parts.join('；') || '即时生效'}）`;
 }
 
@@ -265,7 +299,8 @@ export function PluginPage() {
   const reconcile = useCallback(
     (e: PluginEntry): PluginEntry => {
       const lp = localById.get(e.plugin_id);
-      if (!lp || !e.current_version || e.status === 'delisted' || e.status === 'local') return e;
+      // 「从本地目录加载」的副本版本段恒为 dev，不拿它跟服务端版本比
+    if (!lp || lp.devSource || !e.current_version || e.status === 'delisted' || e.status === 'local') return e;
       return lp.activeVersion !== e.current_version && !e.has_update ? { ...e, has_update: true } : e;
     },
     [localById],
@@ -326,6 +361,97 @@ export function PluginPage() {
       .catch((err) => setError(`上传失败：${err instanceof Error ? err.message : '未知错误'}`))
       .finally(() => setUploading(false));
   };
+
+  /** 「从本地目录加载」（D45 §6.5）：调试入口——挂载后弹确认（写明视图与目的地），取消即撤销挂载 */
+  const doDevMount = () => {
+    void (async () => {
+      const picked = await openDirectory({ directory: true, multiple: false, title: '选择插件目录（含 .bbc-plugin/plugin.json）' });
+      if (!picked || Array.isArray(picked)) return;
+      const lp = await devMountPlugin(picked);
+      const ui = lp.manifest.ui;
+      const views = ui?.views ?? [];
+      Modal.confirm({
+        title: `从本地目录加载 ${lp.manifest.displayName || lp.manifest.name}？`,
+        width: 560,
+        content: (
+          <div>
+            <div>
+              来源目录：<Typography.Text code>{picked}</Typography.Text>
+            </div>
+            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
+              改完文件后重新进入视图即生效。同一插件 id 的已装副本被它遮蔽，结束加载后恢复
+            </Typography.Text>
+            {views.length ? (
+              <div style={{ marginTop: 8 }}>
+                视图：
+                <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                  {views.map((v) => (
+                    <li key={v.id}>
+                      {v.placement === 'nav' ? '左栏' : '工作台右坞'}：{v.title}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {ui?.apiBaseUrl ? (
+              <div style={{ marginTop: 8 }}>
+                ⚠️ 页面将以你的身份访问：<Typography.Text code>{ui.apiBaseUrl}</Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 2 }}>
+                  只有这一模式放行本机地址（127.0.0.1 等）——上传的插件会拒
+                </Typography.Text>
+              </div>
+            ) : null}
+          </div>
+        ),
+        okText: '使用',
+        cancelText: '取消',
+        onOk: () => {
+          setNotice(`已从本地目录加载 ${lp.pluginId}（视图即时可用）`);
+          reload({ keepMsg: true });
+        },
+        onCancel: () => {
+          void devUnmountPlugin(lp.pluginId)
+            .catch(() => undefined)
+            .finally(() => reload());
+        },
+      });
+    })().catch((err) => setError(`加载失败：${err instanceof Error ? err.message : '未知错误'}`));
+  };
+
+  /** 结束本地目录加载（回到已装副本；没装就从列表消失） */
+  const doDevUnmount = (pluginId: string) => {
+    void devUnmountPlugin(pluginId)
+      .then(() => {
+        setDetail(null);
+        setNotice('已结束本地目录加载');
+        reload({ keepMsg: true });
+      })
+      .catch((err) => setError(`操作失败：${err instanceof Error ? err.message : '未知错误'}`));
+  };
+
+  // 详情直达（D45）：左栏右键「插件详情」/ 右坞工具条 / 视图占位页带 state.openPlugin 过来。
+  // 等列表取到再开抽屉——openDetail 要用本机对账结果；用过即清，免得下次进页面又弹
+  const location = useLocation();
+  const navigate = useNavigate();
+  const openPluginId = (location.state as { openPlugin?: string } | null)?.openPlugin;
+  const openedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!openPluginId || openedFor.current === openPluginId || shown === null) return;
+    openedFor.current = openPluginId;
+    navigate(location.pathname, { replace: true, state: null });
+    const e = shown.find((x) => x.plugin_id === openPluginId);
+    if (e) {
+      openDetail(e);
+      return;
+    }
+    const lp = localById.get(openPluginId);
+    if (lp) {
+      openDetail(localToEntry(lp));
+      return;
+    }
+    // 市场页带着筛选、列表里没有它：直接取详情
+    void fetchPluginDetail(openPluginId).then(setDetail).catch(() => undefined);
+  }, [openPluginId, shown]);
 
   const doUninstall = (e: PluginEntry) => {
     // force 策略服务端拒绝卸载（plugin.go），而 uninstallPlugin 先删本地再调服务端——
@@ -461,6 +587,11 @@ export function PluginPage() {
     [hasHttpServer, identityDeclared, local, configDraft],
   );
 
+  // 详情「视图」清单：已装的取本机清单（带图标，可直接打开）；没装的取服务端快照（只展示）
+  const detailLocal = detail ? localById.get(detail.plugin.plugin_id) : undefined;
+  const localUi = detailLocal?.activeVersion ? detailLocal.manifest.ui : undefined;
+  const detailViews = localUi?.views ?? detail?.plugin.manifest?.ui?.views ?? [];
+
   const toggleIdentity = (pluginId: string, enabled: boolean) => {
     if (!enabled) {
       // 关闭=撤回身份（插件恢复匿名调用；作者声明的除外——见抽屉只读态）
@@ -575,13 +706,23 @@ export function PluginPage() {
           <Button variant="secondary" onClick={() => setUploadOpen(true)} data-testid="bbc-plugin-upload">
             <UploadIcon size={12} /> 上传插件
           </Button>
+          {DESKTOP ? (
+            <Button
+              variant="text"
+              onClick={doDevMount}
+              title="调试插件界面：选一个本地目录作为清单与界面的来源，免打包，改完即看"
+              data-testid="bbc-plugin-dev-mount"
+            >
+              <FolderOpen size={12} /> 从本地目录加载
+            </Button>
+          ) : null}
         </Flex>
       ) : null}
 
       <Modal
         open={uploadOpen}
         onCancel={() => !uploading && setUploadOpen(false)}
-        title="上传个人插件（zip ≤10MB）"
+        title="上传个人插件（zip ≤10MB，带界面 ≤32MB）"
         footer={
           <Space size={8}>
             <Button variant="secondary" disabled={uploading} onClick={() => setUploadOpen(false)}>
@@ -666,6 +807,11 @@ export function PluginPage() {
                       自用
                     </Tag>
                   ) : null}
+                  {e.devSource ? (
+                    <Tag color="purple" title="当前用的是本地目录里的文件（调试用），不是已装的副本">
+                      本地目录
+                    </Tag>
+                  ) : null}
                   {localOnly ? (
                     <Tag
                       color="orange"
@@ -708,7 +854,20 @@ export function PluginPage() {
                       {e.has_update ? '更新' : missingOnDevice ? '装到本机' : '安装'}
                     </Button>
                   ) : null}
-                  {e.installed ? (
+                  {/* 「从本地目录加载」的副本：先结束加载才谈得上卸载 */}
+                  {e.devSource ? (
+                    <Button
+                      variant="secondary"
+                      disabled={busyId === e.plugin_id}
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        doDevUnmount(e.plugin_id);
+                      }}
+                    >
+                      <RefreshCw size={12} /> 结束本地加载
+                    </Button>
+                  ) : null}
+                  {e.installed && !e.devSource ? (
                     <Button
                       variant="secondary"
                       disabled={busyId === e.plugin_id || e.policy === 1}
@@ -766,6 +925,28 @@ export function PluginPage() {
                 type="warning"
                 showIcon
                 message="仅本机：服务端没有这条安装记录，但本机已安装且对 Agent 生效。可在此禁用或卸载"
+              />
+            ) : null}
+
+            {detail.plugin.devSource || localById.get(detail.plugin.plugin_id)?.devSource ? (
+              <Alert
+                type="info"
+                showIcon
+                message="当前从本地目录加载（调试用）"
+                description={
+                  <span>
+                    来源：{detail.plugin.devSource || localById.get(detail.plugin.plugin_id)?.devSource}
+                    <Button
+                      variant="text"
+                      size="small"
+                      style={{ marginLeft: 8 }}
+                      disabled={busyId === detail.plugin.plugin_id}
+                      onClick={() => doDevUnmount(detail.plugin.plugin_id)}
+                    >
+                      结束本地加载
+                    </Button>
+                  </span>
+                }
               />
             ) : null}
 
@@ -851,6 +1032,54 @@ export function PluginPage() {
                     </Typography.Text>
                   ) : null}
                 </div>
+              </div>
+            ) : null}
+
+            {/* 视图（D45 §5）：清单里的视图与落位；已装的可直接打开 */}
+            {detailViews.length ? (
+              <div data-testid="bbc-plugin-detail-views">
+                <Typography.Text strong>视图</Typography.Text>
+                <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                  {localUi?.usesThemeVars
+                    ? '跟随主题：是'
+                    : `跟随主题：未检出引用${localUi?.hardcodedColors ? `（写死颜色 ${localUi.hardcodedColors} 处）` : ''}`}
+                </Typography.Text>
+                <div style={{ marginTop: 4 }}>
+                  {detailViews.map((v) => (
+                    <div key={v.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0', fontSize: 13 }}>
+                      <ViewIcon iconDataUrl={v.iconDataUrl} size={16} />
+                      <span style={{ flex: 1, minWidth: 0 }}>{v.title}</span>
+                      <Tag style={{ marginInlineEnd: 0 }}>{v.placement === 'nav' ? '左栏' : '工作台右坞'}</Tag>
+                      {v.iconDataUrl && v.placement === 'nav' ? (
+                        <Button
+                          variant="text"
+                          size="small"
+                          onClick={() => navigate(pluginViewPath(detail.plugin.plugin_id, v.id))}
+                        >
+                          打开
+                        </Button>
+                      ) : null}
+                      {v.iconDataUrl && v.placement === 'dock' ? (
+                        <Button
+                          variant="text"
+                          size="small"
+                          onClick={() => {
+                            useAgentStore.getState().openPluginDockTab(detail.plugin.plugin_id, v.id, v.title);
+                            navigate('/agent');
+                          }}
+                        >
+                          在右坞打开
+                        </Button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+                {localUi?.apiBaseUrl ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
+                    页面出站目的地：{localUi.apiBaseUrl}
+                    {localUi.apiAllowedPaths?.length ? `（只放行 ${localUi.apiAllowedPaths.join('、')}）` : ''}——以你的身份访问
+                  </Typography.Text>
+                ) : null}
               </div>
             ) : null}
 

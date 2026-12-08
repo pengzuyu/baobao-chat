@@ -14,6 +14,13 @@ import (
 	"github.com/baobaochat/server/internal/platform/ids"
 )
 
+// 导航策略三值（D45 §5.2；列 eco_plugin.nav_policy）
+const (
+	PluginNavAsDeclared = 0 // 随清单（缺省）
+	PluginNavForced     = 1 // 强制显示：必上栏，用户不可隐藏
+	PluginNavBanned     = 2 // 禁止进导航：只能从「应用」面板与插件页打开
+)
+
 // PluginPolicy 三档（同 skill；10 篇 §4.5）
 const (
 	PluginPolicyForce     = 1
@@ -23,12 +30,14 @@ const (
 
 // PluginDTO 插件行（manifest 快照展开）
 type PluginDTO struct {
-	ID             string          `json:"id"`
-	PluginID       string          `json:"plugin_id"`
-	Name           string          `json:"name"`
-	Description    string          `json:"description"`
-	Category       string          `json:"category"`
-	Policy         int             `json:"policy"`
+	ID          string `json:"id"`
+	PluginID    string `json:"plugin_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Category    string `json:"category"`
+	Policy      int    `json:"policy"`
+	// NavPolicy 导航策略（D45 §5.2）：0 随清单 / 1 强制显示 / 2 禁止进导航
+	NavPolicy      int             `json:"nav_policy"`
 	Status         string          `json:"status"`
 	CurrentVersion string          `json:"current_version"`
 	Manifest       *PluginManifest `json:"manifest,omitempty"`
@@ -281,16 +290,16 @@ func (s *Service) ListPluginVersionsAdmin(ctx context.Context, tenantID int64, p
 // PluginCatalog 用户 catalog（published 全集 + 检索/过滤 + 安装态 + force 置顶）
 //
 //	q：name/description/plugin_id 模糊（不分大小写）；category：精确；
-//	component：tool|skill|command|agent（manifest 组件统计 >0 过滤）。
+//	component：tool|skill|command|agent|app（manifest 组件统计 >0 过滤；app=带界面）。
 func (s *Service) PluginCatalog(ctx context.Context, tenantID int64, userID string, q, category, component string) ([]PluginCatalogEntry, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
 	}
 	switch component {
-	case "", "tool", "skill", "command", "agent":
+	case "", "tool", "skill", "command", "agent", "app":
 	default:
-		return nil, errx.New(errx.CodeBadRequest, "component ∈ tool|skill|command|agent")
+		return nil, errx.New(errx.CodeBadRequest, "component ∈ tool|skill|command|agent|app")
 	}
 	// 方案 A：公共 published ∪ 本人个人插件（draft+published）
 	pub, err := repo.ListPlugins(ctx, tenantID, "published")
@@ -520,7 +529,7 @@ func (s *Service) pluginDTOByID(ctx context.Context, repo ecorepo.PluginRepo, te
 func toPluginDTO(p ecorepo.Plugin) PluginDTO {
 	dto := PluginDTO{
 		ID: i64s(p.ID), PluginID: p.PluginID, Name: p.Name, Description: p.Description,
-		Category: p.Category, Policy: p.Policy, Status: p.Status,
+		Category: p.Category, Policy: p.Policy, NavPolicy: p.NavPolicy, Status: p.Status,
 		CurrentVersion: p.CurrentVersion,
 		CreatedAt:      p.CreatedAt.UnixMilli(), UpdatedAt: p.UpdatedAt.UnixMilli(),
 	}
@@ -559,8 +568,54 @@ func matchComponent(m *PluginManifest, component string) bool {
 		return m.Components.Commands > 0
 	case "agent":
 		return m.Components.Agents > 0
+	case "app":
+		return m.Components.UI > 0
 	}
 	return true
+}
+
+// UpdatePluginNavPolicy 管理面：导航策略（按插件，其全部 nav 视图同策略）
+func (s *Service) UpdatePluginNavPolicy(ctx context.Context, tenantID int64, pluginID string, policy int) error {
+	if policy < PluginNavAsDeclared || policy > PluginNavBanned {
+		return errx.New(errx.CodeBadRequest, "policy ∈ 0|1|2（随清单 / 强制显示 / 禁止进导航）")
+	}
+	repo, err := s.plugins()
+	if err != nil {
+		return err
+	}
+	p, err := repo.GetPluginByPluginID(ctx, tenantID, pluginID)
+	if err != nil {
+		return errx.New(errx.CodeNotFound, "插件不存在")
+	}
+	if err := repo.SetPluginNavPolicy(ctx, tenantID, p.ID, policy); err != nil {
+		return errx.From(err)
+	}
+	return nil
+}
+
+// PluginNavPolicies 用户面只读：设了导航策略的插件（plugin_id → policy）。不按安装
+// 记录过滤——本机清单才是「装没装」的事实，安装行可能对不上；只返回非缺省项，前端
+// 查不到的按「随清单」处理。离线或失败同样降级
+func (s *Service) PluginNavPolicies(ctx context.Context, tenantID int64, userID string) (map[string]int, error) {
+	repo, err := s.plugins()
+	if err != nil {
+		return nil, err
+	}
+	pub, err := repo.ListPlugins(ctx, tenantID, "published")
+	if err != nil {
+		return nil, errx.From(err)
+	}
+	mine, merr := repo.ListPluginsByOwner(ctx, tenantID, userID)
+	if merr != nil {
+		return nil, errx.From(merr)
+	}
+	out := map[string]int{}
+	for _, p := range append(pub, mine...) {
+		if p.NavPolicy != PluginNavAsDeclared {
+			out[p.PluginID] = p.NavPolicy
+		}
+	}
+	return out, nil
 }
 
 // isRepoNotFound 哨兵归一（memory/PG 同 ErrPluginNotFound）

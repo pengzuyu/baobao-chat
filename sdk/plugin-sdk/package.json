@@ -1,0 +1,10 @@
+{
+  "name": "@baobaochat/plugin-sdk",
+  "version": "0.1.0",
+  "description": "BaobaoChat 插件界面 SDK：connect() 一行接上宿主桥，七项能力的友好封装 + hash 路由适配器（零依赖，作者打包进产物）",
+  "type": "module",
+  "main": "bbc-app.js",
+  "exports": { ".": "./bbc-app.js" },
+  "files": ["bbc-app.js", "README.md"],
+  "license": "MIT"
+}

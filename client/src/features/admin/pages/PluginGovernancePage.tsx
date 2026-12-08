@@ -22,6 +22,7 @@ import { errText, http, postMultipart } from '../../../shared/api/http';
 import { pathsToFiles } from '../../../shared/attachments';
 import { useFileDrop } from '../../../shared/attachments/hooks';
 import { Button } from '../../../shared/ui/Button';
+import { updatePluginNavPolicy } from '../../eco/api/plugins';
 
 interface PluginRow {
   id: string;
@@ -30,13 +31,15 @@ interface PluginRow {
   description: string;
   category: string;
   policy: number;
+  /** 导航策略（D45 §5.2）：0 随清单 / 1 强制显示 / 2 禁止进导航 */
+  nav_policy?: number;
   status: string;
   current_version: string;
   /** D39：当前装机人数（治理信号——哪些插件没人用） */
   installs: number;
   owner_user_id?: number;
   manifest?: {
-    components: { skills: number; mcpServers: number; commands: number; agents: number; hooks: boolean };
+    components: { skills: number; mcpServers: number; commands: number; agents: number; hooks: boolean; ui?: number };
     usesIdentity?: boolean;
   };
 }
@@ -49,6 +52,13 @@ interface VersionRow {
 }
 
 const POLICY_LABEL: Record<number, string> = { 1: '强制（force）', 2: '推荐（recommend）', 3: '可选（optional）' };
+
+/** 导航策略（D45 §5.2）：只对带左栏视图的插件有意义，按插件生效 */
+const NAV_POLICY_OPTIONS = [
+  { value: 0, label: '随清单' },
+  { value: 1, label: '强制显示' },
+  { value: 2, label: '禁止进导航' },
+];
 
 const POLICY_OPTIONS = [
   { value: 1, label: POLICY_LABEL[1] },
@@ -234,6 +244,15 @@ export function PluginGovernancePage() {
       .finally(() => setBusy(false));
   };
 
+  // 导航策略（D45 §7.6）：改了之后用户端在下次取策略时生效（视图注册表随壳事件与定期重取）
+  const setNavPolicy = (pluginId: string, policy: number) => {
+    setBusy(true);
+    void updatePluginNavPolicy(pluginId, policy)
+      .then(reload)
+      .catch((e) => setError(`导航显示调整失败：${errText(e, '未知错误')}`))
+      .finally(() => setBusy(false));
+  };
+
   const columns: ColumnsType<PluginRow> = [
     {
       title: '插件',
@@ -270,6 +289,7 @@ export function PluginGovernancePage() {
         <div>
           {p.manifest
             ? `技能${p.manifest.components.skills}·工具${p.manifest.components.mcpServers}·命令${p.manifest.components.commands}·专家${p.manifest.components.agents}`
+                + (p.manifest.components.ui ? `·界面${p.manifest.components.ui}` : '')
             : '—'}
           {p.manifest?.usesIdentity ? (
             <Typography.Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 12 }}>
@@ -292,6 +312,23 @@ export function PluginGovernancePage() {
           onChange={(v) => setPolicy(p.plugin_id, v)}
           options={POLICY_OPTIONS}
           title={p.owner_user_id !== 0 ? '个人插件恒 optional' : undefined}
+        />
+      ),
+    },
+    // 导航显示（D45 §7.6）：该插件的左栏视图在用户端是否进导航栏
+    {
+      title: '导航显示',
+      key: 'nav_policy',
+      width: 150,
+      render: (_, p) => (
+        <Select
+          size="small"
+          style={{ width: 130 }}
+          value={p.nav_policy ?? 0}
+          disabled={busy}
+          onChange={(v) => setNavPolicy(p.plugin_id, v)}
+          options={NAV_POLICY_OPTIONS}
+          title={p.manifest?.components.ui ? '对该插件的左栏视图生效' : '该插件没有界面视图，策略暂不生效'}
         />
       ),
     },

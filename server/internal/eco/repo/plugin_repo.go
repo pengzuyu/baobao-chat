@@ -17,13 +17,15 @@ var (
 
 // Plugin eco_plugin 行（manifest=校验器产出的 JSON 快照）
 type Plugin struct {
-	ID             int64
-	TenantID       int64
-	PluginID       string
-	Name           string
-	Description    string
-	Category       string
-	Policy         int // 1 force 2 recommend 3 optional
+	ID          int64
+	TenantID    int64
+	PluginID    string
+	Name        string
+	Description string
+	Category    string
+	Policy      int // 1 force 2 recommend 3 optional
+	// NavPolicy 导航策略（D45 §5.2）：0 随清单 / 1 强制显示 / 2 禁止进导航
+	NavPolicy      int
 	Status         string
 	CurrentVersion string
 	Manifest       string
@@ -72,6 +74,8 @@ type PluginRepo interface {
 	ListPluginsByOwner(ctx context.Context, tenantID int64, userID string) ([]Plugin, error)
 	UpdatePluginMeta(ctx context.Context, tenantID, id int64, name, description, category string, policy int, readme string) error
 	SetPluginStatus(ctx context.Context, tenantID, id int64, status string) error
+	// SetPluginNavPolicy 导航策略（D45 §5.2；0 / 1 / 2，范围由 service 把关）
+	SetPluginNavPolicy(ctx context.Context, tenantID, id int64, policy int) error
 	// DeletePlugin 彻底删除（版本线+安装记录一并清；仅 draft/delisted 可删由
 	// service 把关——published 须先下架。不可恢复，已装用户本地副本不在管辖内）
 	DeletePlugin(ctx context.Context, tenantID, id int64) error

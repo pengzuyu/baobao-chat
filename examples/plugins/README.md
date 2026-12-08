@@ -1,8 +1,10 @@
 # BaobaoChat 插件开发指南
 
-> 一个插件包 = 一组 Agent 能力的分发单元：**技能 / 工具 / 命令 / 专家** 四类组件按需携带，
-> 用户安装后即时生效（工具进 `mcp.<插件名>.*` 命名空间、技能按触发词注入、命令 `/` 渲染、专家可被选中使用）。
-> 设计全貌见 [D22-插件系统详细设计](../../docs/detail/D22-插件系统详细设计.md)；本文面向插件作者。
+> 一个插件包 = 一组 Agent 能力的分发单元：**技能 / 工具 / 命令 / 专家 / 界面视图** 五类组件按需携带，
+> 用户安装后即时生效（工具进 `mcp.<插件名>.*` 命名空间、技能按触发词注入、命令 `/` 渲染、专家可被选中使用、
+界面视图进左栏与工作台右坞——见下文「⑤ 视图 ui/」）。
+> 设计全貌见 [D22-插件系统详细设计](../../docs/detail/D22-插件系统详细设计.md)与
+> [D45-插件视图贡献点设计](../../docs/detail/D45-插件视图贡献点设计.md)；本文面向插件作者。
 
 ## 快速开始（5 分钟）
 
@@ -23,6 +25,10 @@ zip -qr my-plugin.zip my-plugin -x "*.DS_Store"
 # 4. 安装验证：插件页点安装 → 会话里说触发词 / 敲 / 命令 / 让模型调 mcp.<插件名>.* 工具
 ```
 
+**带界面（视图）**：拷 `examples/plugins/hello-app`（零构建原生 JS，主题色板 + 七项桥方法逐个演示），
+或插件页「从本地目录加载」直接指向一个含 `.bbc-plugin/plugin.json` 与 `ui/` 的目录免打包调试
+（只有这一模式放行 `127.0.0.1` 这类本机后端地址，见「⑤ 视图 ui/」）。
+
 ## 包结构
 
 ```
@@ -32,8 +38,10 @@ my-plugin/
 ├── commands/<名>.md          # ② 命令：提示词模板，输入框 / 唤起
 ├── agents/<名>.md            # ③ 专家：受限子会话人格
 ├── .mcp.json                 # ④ 工具：MCP server 定义（stdio 子进程或远程 HTTP）
+├── ui/                       # ⑤ 视图：插件界面（静态产物；manifest bbc.ui.views 声明）
+│   └── <视图>/index.html     #    入口（≤256KB；产物相对路径引用，自带 <base> 会被拒）
 ├── server.mjs                #    （stdio 形态时）server 实现，任意语言均可
-└── hooks/hooks.json          #    预留：校验合法性，当前不执行
+├── hooks/hooks.json          #    预留：校验合法性，当前不执行
 ```
 
 zip 打包时**顶层允许套一层目录**（`my-plugin/...` 或直接根内容均可，服务端自动识别）。
@@ -62,7 +70,7 @@ zip 打包时**顶层允许套一层目录**（`my-plugin/...` 或直接根内�
 }
 ```
 
-## 四类组件写法
+## 组件写法（五类）
 
 ### ① 技能 skills/*/SKILL.md
 
@@ -128,6 +136,105 @@ model: fast                                     # fast|strong（缺省 strong）
 （正文 = 专家人格 system prompt；运行时是受限子会话：独立上下文、步数/预算受控）
 ```
 
+### ⑤ 视图 ui/（插件界面）
+
+清单 `bbc.ui.views` 声明视图，界面是**纯静态前端**（任意框架构建出的 HTML/JS/CSS），装进包的 `ui/` 目录，
+在隔离环境（sandbox iframe，无宿主 IPC、无登录凭证）里运行：
+
+```jsonc
+"bbc": {
+  "ui": {
+    "views": [
+      // 左栏整页：固定项之后的导航项，点开内容区整页
+      { "id": "expense", "title": "报销", "icon": "ui/icons/expense.svg",
+        "placement": "nav",  "entry": "ui/expense/index.html", "nav": "auto" },
+      // 工作台右坞 tab：切会话保留；defaultVisible=false 则装完不自动开
+      { "id": "todo",    "title": "我的待办", "icon": "ui/icons/todo.svg",
+        "placement": "dock", "entry": "ui/todo/index.html", "order": 10, "defaultVisible": false }
+    ],
+    // 可选：页面出站的目的地。声明后页面才能经桥发请求（见「视图接口」），
+    // 请求由用户电脑直达该地址并自动附带本人身份票据，页面本身拿不到任何凭证
+    "api":    { "baseUrl": "http://oa.internal:8080/api", "allowedPaths": ["/v1/"] },
+    // 可选：允许页面经宿主访问哪些 bbc 接口路径前缀（/auth /admin /setup /ext 恒不可声明）
+    "bbcApi": { "allow": ["/directory/"] }
+  }
+}
+```
+
+字段规则（发布校验强制，安装前客户端复跑）：
+
+| 字段 | 规则 |
+|---|---|
+| `views[]` | 1–8 项；`id` 全小写 `^[a-z0-9][a-z0-9-]{0,31}$`（进 URL，发布后不要改）；同插件内唯一 |
+| `title` | 非空 ≤40 字；左栏项建议 ≤4 字（导航栏一行放得下） |
+| `placement` | `nav`（左栏整页）\| `dock`（右坞 tab）；写了别的值直接拒 |
+| `entry` | 包内存在、`.html`、≤256KB、位于 `ui/` 下、**不得含 `<base>` 标签**（宿主注入） |
+| `icon` | 可选；svg/png ≤64KB、位于 `ui/` 下；svg 跟随文字色（用 `currentColor` 画） |
+| `order` | −100…100 同落位内升序；`nav` 缺省 auto（上栏）/hidden（只在「应用」面板）；`defaultVisible` 只对 dock 有意义 |
+
+构建约束（沙箱实测出来的红线，违反即不可用）：
+
+- 路由只能用 **`location.hash` 赋值**或内存路由：`history.pushState/replaceState` 在沙箱里抛 SecurityError
+  （React Router / Vue Router 的 hash 模式内部走 pushState，**也用不了**）——用 `sdk/plugin-sdk` 的 `createHashHistory`
+- 产物**相对路径**引用（Vite `base: './'`）；不要自带 `<base>`
+- 不依赖 localStorage / IndexedDB / cookie / Service Worker（不透明源下抛 SecurityError）——数据走 `bbc/storage.*`
+- Worker 只能用经典形态（`new Worker(URL.createObjectURL(...))`）；不能嵌 iframe、不能开新窗口、不能提交原生表单；
+  外链走 `ui/open-link`
+- 入口同目录及包内的数据文件可以直接 `fetch`（CSP 只放行包内源，外联一律被拦）
+
+界面主题、视觉规范与七项接口见下面三章；完整示例 **`examples/plugins/hello-app`**（零构建、可拷走改）。
+
+## 界面主题（三档）
+
+| 档 | 页面怎么做 | 效果 |
+|---|---|---|
+| 零成本 | 什么都不写 | 深色方案下是深底浅字、深色原生控件（宿主注入 `color-scheme`）；但用的不是 bbc 色板 |
+| **用变量（规范要求）** | 样式只写变量，不写死颜色 | 颜色/字号/圆角与 bbc 一致，切方案即时跟随 |
+| 写死颜色 | `background: #fff` | 宿主管不了——深色下一块白。禁止；上传体检会统计处数并在市场详情提示 |
+
+宿主在首帧就把两套变量注入页面（无 JS 也可用）：官方 MCP Apps 变量（`--color-*` / `--font-*` / `--border-*` /
+`--shadow-*`，可移植到别的 MCP Apps 宿主）与 bbc 原生变量（全部 `--bbc-*`：主色 `--bbc-primary`、语义色、
+`--bbc-space-*` 间距、`--bbc-radius-*` 圆角等）。两个坑：
+
+- **不要用 `@media (prefers-color-scheme: dark)`**——它反映操作系统明暗，不是用户在 bbc 里选的方案
+- 组件库页面（antd 等）：算法跟 `hostContext.theme` 选 `darkAlgorithm/defaultAlgorithm`，令牌颜色从变量取当前值
+
+## 界面视觉与交互规范（约定档：评审看这些，不机器强制）
+
+| 方面 | 约定 |
+|---|---|
+| 颜色 | 只用主题变量，不写死（唯一能机器检查的一项，上传体检统计写死颜色处数） |
+| 字号 | 正文 14（`--font-text-md-size`）、列表项 13、辅助 12、区块标题 16；字重 400/500/600 |
+| 间距 | 4 的倍数：4/8/12/16/24/32/48（`--bbc-space-1/2/3/4/6/8/12`） |
+| 圆角 | 控件 6、卡片 10（`--border-radius-sm/lg`）；不要胶囊形，也不要直角 |
+| 控件高度 | 32（紧凑处 24），与 bbc 输入框/按钮一致 |
+| 图标 | 线性、`currentColor` 跟随文字色；页内 14–16px |
+| 页头 | **不要**重复页头标题——整页视图的标题条、右坞的 tab 名由宿主渲染 |
+| 适配 | 右坞视图在 280–760px 宽都要能用；整页视图按 900px 起算 |
+| 路由 | hash 赋值或内存路由；地址用 `bbc/navigate` 同步给宿主（前进后退才通） |
+| 外链/提示 | 外链 `ui/open-link`、提示 `bbc/toast`；不自绘弹窗与提示条 |
+| 三态 | 加载、空、错误都要有，错误态带重试 |
+
+## 视图接口（七项桥方法）
+
+JSON-RPC over postMessage，与官方 MCP Apps SDK 同线——已有官方作品可直接用官方 SDK，
+`app.request({ method: 'bbc/…' })` 即可；用 `@baobaochat/plugin-sdk` 则是 `connect()` 后的友好函数。
+
+| 方法（bbc SDK） | 入参 | 返回 | 边界 |
+|---|---|---|---|
+| `getContext()` | — | `{ user: {uid,name,avatarUrl?}, locale, plugin, view }` | **无令牌**、不含任何会话内容 |
+| `request(method, path, …)` | path 相对清单 `ui.api.baseUrl`（含 `/v1/` 前缀约束） | `{status, headers, body, bodyBase64}` | 壳转发：路径出 `allowedPaths` 拒；页面自带 `authorization/cookie` 拒；3xx 原样回不跟随；60s 超时；并发 ≤8；体 ≤8MB/回 ≤32MB |
+| `bbc(method, path, …)` | path 相对 `/api/v1` | 同上 | 只放行清单 `bbcApi.allow` 前缀；`/auth /admin /setup /ext` 恒拒；认证头由宿主注入，页面指定即拒 |
+| `storage.get/set/delete/keys` | key/value 均字符串 | 值 / 键清单 | 单值 ≤64KB、单插件合计 ≤512KB；按「用户+插件」隔离，换账号互不可见 |
+| `navigate(path, replace?)` | `/` 开头 | — | nav 同步宿主地址（刷新/深链/前进后退可还原）；dock 记在 tab 上，重挂还原 |
+| `setTitle(title)` | ≤80 字 | — | dock=tab 标题；nav=标题条 |
+| `openLink(url)` | http(s) | — | 经系统浏览器；其它 scheme 拒 |
+| `toast(text, level?)` | ≤200 字 | — | info/success/warning/error |
+
+宿主还会发三条通知（SDK 已封装成回调）：主题/语言/尺寸变化（`onThemeChange`，页面重写变量即可跟随）、
+宿主侧路由变化（`onRoute`）、连接状态（`onConnection`）；销毁前有 ≤2 秒的 `onTeardown` 存状态窗口。
+首版不支持（回 -32601）：工具调用、资源读取、`ui/message`、模型上下文、显示模式切换、文件导出。
+
 ## 变量族（.mcp.json 中可用）
 
 | 变量 | 值 | 替换时机 |
@@ -172,7 +279,9 @@ model: fast                                     # fast|strong（缺省 strong）
 
 服务端发布时全部强制，客户端安装前复跑：
 
-1. zip ≤ 10MB，单文件 ≤ 4MB
+1. zip ≤ 10MB / 单文件 ≤ 4MB；**带视图的包放宽一档**：zip ≤ 32MB / 单文件 ≤ 16MB / 解压总量 ≤ 128MB / `ui/` 下文件 ≤ 2000
+1b. `bbc.ui.views` 逐条按上表校验（id/title/placement/entry/icon/order）；`ui.api.baseUrl` 必须是 http(s)、有 host、
+    无变量，且**拒环回/链路本地/云元数据地址**（`127.0.0.1` 等只给「从本地目录加载」的调试模式）
 2. 清单存在且可解析（三目录名任一）
 3. `name`/`version` 格式合法；**空插件拒**（至少一类组件）
 4. 全部条目无路径穿越（`../`、绝对路径、反斜杠）
@@ -203,4 +312,6 @@ model: fast                                     # fast|strong（缺省 strong）
 
 ---
 
-**下一步建议**：通读 `hello-baobao/` 全部文件（每个文件都有注释讲清对应组件的规则），拷贝改名即可开工。
+**下一步建议**：通读 `hello-baobao/`（Agent 组件）与 **`hello-app/`**（界面视图：主题色板 + 七项桥方法逐个
+演示，每个文件都有注释讲清规则）；界面想省事用 `sdk/plugin-sdk`（`connect()` + hash 路由适配器，见其 README）。
+调试：插件页「从本地目录加载」指向目录免打包，改完文件重新进入视图即生效。

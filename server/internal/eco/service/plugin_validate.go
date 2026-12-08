@@ -11,7 +11,9 @@
 //     command / HTTP 有 url；
 //   - hooks.json 可解析（不执行）；
 //   - 身份使用探测（${BBC_USER_TOKEN}）与 config 声明收集（安装确认页语料）；
-//   - README.md 提取（D39：根优先→清单目录内，≤64KB，CRLF 归一）。
+//   - README.md 提取（D39：根优先→清单目录内，≤64KB，CRLF 归一）；
+//   - bbc.ui 界面块（D45 §4）：视图清单 / 后端地址声明逐项校验，包上限按
+//     「带不带视图」分两档，上传体检（主题变量引用、写死颜色处数）。
 package ecoservice
 
 import (
@@ -20,6 +22,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -33,6 +37,24 @@ const PluginMaxPackageBytes = 10 << 20
 
 // PluginMaxReadmeBytes README.md 上限（D39 拍板 3：超限拒不截断）
 const PluginMaxReadmeBytes = 64 << 10
+
+// 带界面插件（bbc.ui.views 非空）的放宽上限（D41 决策 5 / D45 §4）：含图表、
+// 编辑器、字体的企业 SPA 很容易超 4MB 单文件。不带视图的包沿用 10MB / 64MB 一档。
+// 收包时先按大档收，读完清单知道不带视图再按小档补判（validatePluginPackage）
+const (
+	PluginMaxPackageBytesUI = 32 << 20
+	PluginMaxTotalBytesUI   = 128 << 20
+	PluginMaxFileBytesUI    = 16 << 20
+	PluginMaxUiEntries      = 2000
+)
+
+// 视图入口 / 图标上限（D45 §4）
+const (
+	PluginMaxEntryBytes = 256 << 10
+	PluginMaxIconBytes  = 64 << 10
+
+	pluginMaxViews = 8
+)
 
 // PluginMaxTotalBytes / PluginMaxEntries 解压累计上限（zip bomb 防线）：单条目
 // 各限 10MB 不够——压缩比 1000:1 的包能解出 GB 级且全部载入内存 map；个人上传
@@ -49,6 +71,8 @@ type PluginComponents struct {
 	Commands   int  `json:"commands"`
 	Agents     int  `json:"agents"`
 	Hooks      bool `json:"hooks"`
+	// UI 视图数（D45：带界面的插件，目录检索 component=app）
+	UI int `json:"ui"`
 }
 
 // PluginManifest 校验器产出的清单快照（存 pkg/version.manifest 列）
@@ -70,6 +94,30 @@ type PluginManifest struct {
 	// DisplayName 人类可读显示名（bbc.displayName，中文允许；name 被 ID 正则
 	// 锁死为标识，市场/管理面标题显示优先用它，缺省回落 name）
 	DisplayName string `json:"displayName,omitempty"`
+	// UI 界面块快照（D45 §4）：带视图时才有
+	UI *PluginUI `json:"ui,omitempty"`
+}
+
+// PluginUIView 视图摘要（图标路径不进快照——客户端从包内读并转 data URL）
+type PluginUIView struct {
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	Placement      string `json:"placement"`
+	Order          int    `json:"order"`
+	DefaultVisible bool   `json:"defaultVisible"`
+	Nav            string `json:"nav"`
+}
+
+// PluginUI 界面块快照：视图摘要 + 后端地址声明 + 上传体检（体检只提示不拒绝）
+type PluginUI struct {
+	Views           []PluginUIView `json:"views"`
+	HasAPI          bool           `json:"hasApi"`
+	APIBaseURL      string         `json:"apiBaseUrl,omitempty"`
+	APIAllowedPaths []string       `json:"apiAllowedPaths,omitempty"`
+	APIScopes       []string       `json:"apiScopes,omitempty"`
+	BbcAPIAllow     []string       `json:"bbcApiAllow,omitempty"`
+	UsesThemeVars   bool           `json:"usesThemeVars"`
+	HardcodedColors int            `json:"hardcodedColors"`
 }
 
 // pluginJSONRaw plugin.json 原始形态（组件字段 string=路径；mcpServers 两态）
@@ -94,7 +142,31 @@ type pluginJSONRaw struct {
 			Type     string `json:"type"`
 			Required bool   `json:"required"`
 		} `json:"config"`
+		// UI 界面块（D45 §4）：views 视图清单；api / bbcApi 插件级、各视图共用
+		UI *pluginUIRaw `json:"ui"`
 	} `json:"bbc"`
+}
+
+// pluginUIRaw bbc.ui 原始形态。order / defaultVisible 用指针区分「没写」与「写了 0 / false」
+type pluginUIRaw struct {
+	Views []struct {
+		ID             string `json:"id"`
+		Title          string `json:"title"`
+		Icon           string `json:"icon"`
+		Placement      string `json:"placement"`
+		Entry          string `json:"entry"`
+		Order          *int   `json:"order"`
+		DefaultVisible *bool  `json:"defaultVisible"`
+		Nav            string `json:"nav"`
+	} `json:"views"`
+	API *struct {
+		BaseURL      string   `json:"baseUrl"`
+		AllowedPaths []string `json:"allowedPaths"`
+		Scopes       []string `json:"scopes"`
+	} `json:"api"`
+	BbcAPI *struct {
+		Allow []string `json:"allow"`
+	} `json:"bbcApi"`
 }
 
 // mcpJSONRaw .mcp.json 形态：{"mcpServers": {name: {command|url,...}}}
@@ -124,6 +196,12 @@ var (
 	rePluginID    = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	reMcpServerID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 	reIdentityVar = regexp.MustCompile(`\$\{BBC_USER_(?:TOKEN|ID|NAME)\}`)
+	reViewID      = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	reApiScope    = regexp.MustCompile(`^[a-z][a-z0-9:_-]{0,63}$`)
+	// 上传体检用（只提示不拒绝，从宽匹配、不做语法级判定）
+	reThemeVar  = regexp.MustCompile(`var\(--(?:color|bbc)-`)
+	reHexColor  = regexp.MustCompile(`#[0-9a-fA-F]{3,8}\b`)
+	reFuncColor = regexp.MustCompile(`\brgba?\(|\bhsla?\(`)
 )
 
 // manifestDirs 清单识别顺序（D22 §0 决策 1：三名都认，bbc 优先）
@@ -133,15 +211,40 @@ var manifestDirs = []string{".bbc-plugin", ".claude-plugin", ".zcode-plugin"}
 // README 提取（D39 §3.2）：包根优先 → 命中的清单目录内次之，只认大写
 // README.md；≤64KB 超限拒；CRLF 归一 LF；空白视为无。
 func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
-	if len(pkg) > PluginMaxPackageBytes {
-		return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包体超限（>%dMB）", PluginMaxPackageBytes>>20))
+	// 包上限分两档（D45 §4）：带视图 ≤32MB，不带沿用 10MB。先按大档收；只读清单
+	// （小文件）判断带不带视图，再定后面全量载入的各道上限——zip bomb 在不带视图
+	// 的档位上仍然只解到 64MB 就停
+	if len(pkg) > PluginMaxPackageBytesUI {
+		return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包体超限（>%dMB）", PluginMaxPackageBytesUI>>20))
 	}
 	zr, err := zip.NewReader(bytes.NewReader(pkg), int64(len(pkg)))
 	if err != nil {
 		return nil, errx.New(errx.CodeBadRequest, "zip 解析失败: "+err.Error())
 	}
-	files := map[string][]byte{} // 清洗后名 → 内容（小文件全载，包 ≤10MB）
+	raw, base, manifestDir, found, err := readPluginManifest(zr)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, errx.New(errx.CodeBadRequest,
+			"未找到插件清单（.bbc-plugin/.claude-plugin/.zcode-plugin/plugin.json 任一）")
+	}
+	hasViews := raw.BBC != nil && raw.BBC.UI != nil && len(raw.BBC.UI.Views) > 0
+	maxPkg, maxTotal, maxFile := PluginMaxPackageBytes, PluginMaxTotalBytes, PluginMaxPackageBytes
+	if hasViews {
+		maxPkg, maxTotal, maxFile = PluginMaxPackageBytesUI, PluginMaxTotalBytesUI, PluginMaxFileBytesUI
+	}
+	if len(pkg) > maxPkg {
+		return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包体超限（>%dMB）", maxPkg>>20))
+	}
+	uiPrefix := "ui/"
+	if base != "" {
+		uiPrefix = base + "/ui/"
+	}
+
+	files := map[string][]byte{} // 清洗后名 → 内容（小文件全载；上限见上面分档）
 	total := 0
+	uiFiles := 0
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -157,69 +260,36 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		if len(name) > 255 {
 			return nil, errx.New(errx.CodeBadRequest, "包内路径过长: "+f.Name)
 		}
+		// 单文件上限只对带视图的包显式拒（16MB）；不带的沿用旧行为（读到 10MB 截止）
+		if hasViews && f.UncompressedSize64 > uint64(maxFile) {
+			return nil, errx.New(errx.CodeBadRequest,
+				fmt.Sprintf("单文件超限（>%dMB）: %s", maxFile>>20, name))
+		}
+		if hasViews && strings.HasPrefix(name, uiPrefix) {
+			uiFiles++
+			if uiFiles > PluginMaxUiEntries {
+				return nil, errx.New(errx.CodeBadRequest,
+					fmt.Sprintf("ui/ 下文件数超限（>%d）", PluginMaxUiEntries))
+			}
+		}
 		rc, oerr := f.Open()
 		if oerr != nil {
 			return nil, errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
 		}
-		data, rerr := io.ReadAll(io.LimitReader(rc, PluginMaxPackageBytes))
+		data, rerr := io.ReadAll(io.LimitReader(rc, int64(maxFile)+1))
 		rc.Close()
 		if rerr != nil {
 			return nil, errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
 		}
+		if hasViews && len(data) > maxFile {
+			return nil, errx.New(errx.CodeBadRequest,
+				fmt.Sprintf("单文件超限（>%dMB）: %s", maxFile>>20, name))
+		}
 		total += len(data)
-		if total > PluginMaxTotalBytes {
-			return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包内解压总量超限（>%dMB）", PluginMaxTotalBytes>>20))
+		if total > maxTotal {
+			return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("包内解压总量超限（>%dMB）", maxTotal>>20))
 		}
 		files[name] = data
-	}
-
-	// 清单识别（兼容顶层单目录：dir/.bbc-plugin/plugin.json 或根 .bbc-plugin/plugin.json）
-	base := ""
-	manifestDir := "" // D39：命中目录名（README 次选位置用）
-	var raw pluginJSONRaw
-	found := false
-	tryLoad := func(name string) error {
-		data, ok := files[name]
-		if !ok {
-			return nil // 未命中不动 found
-		}
-		var perr error
-		raw, perr = parsePluginJSON(data)
-		if perr != nil {
-			return perr
-		}
-		found = true
-		return nil
-	}
-	for _, dir := range manifestDirs {
-		if err := tryLoad(dir + "/plugin.json"); err != nil || found {
-			if err != nil {
-				return nil, err
-			}
-			if found {
-				manifestDir = dir
-			}
-			break
-		}
-		// 单顶层目录形态：<dir>/.{x}-plugin/plugin.json
-		for name := range files {
-			parts := strings.SplitN(name, "/", 3)
-			if len(parts) == 3 && parts[1] == dir && parts[2] == "plugin.json" {
-				if err := tryLoad(name); err != nil {
-					return nil, err
-				}
-				base = parts[0]
-				break
-			}
-		}
-		if found {
-			manifestDir = dir
-			break
-		}
-	}
-	if !found {
-		return nil, errx.New(errx.CodeBadRequest,
-			"未找到插件清单（.bbc-plugin/.claude-plugin/.zcode-plugin/plugin.json 任一）")
 	}
 
 	m := &PluginManifest{Name: raw.Name, Version: raw.Version, Description: raw.Description}
@@ -419,10 +489,19 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		}
 	}
 
+	// 界面块（D45 §4）：views 非空即算一类组件；快照带视图摘要、后端地址声明与上传体检
+	if raw.BBC != nil && raw.BBC.UI != nil {
+		ui, n, uerr := validatePluginUI(raw.BBC.UI, files, join)
+		if uerr != nil {
+			return nil, uerr
+		}
+		m.UI, m.Components.UI = ui, n
+	}
+
 	// 至少携带一类可执行组件（空插件拒绝）。hooks 不算：宿主侧没有 hooks 执行器
 	// （文件只做 JSON 合法性校验），仅 hooks 的包能发布但装了什么都不会发生
-	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents == 0 {
-		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家至少其一；hooks 暂不支持执行，不能单独成包）")
+	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents+m.Components.UI == 0 {
+		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家/界面至少其一；hooks 暂不支持执行，不能单独成包）")
 	}
 
 	// README 提取（D39 §3.2）：包根优先 → 命中的清单目录内次之；命中即止
@@ -483,4 +562,245 @@ func rawString(v json.RawMessage) string {
 		return ""
 	}
 	return strings.TrimSpace(s)
+}
+
+// readPluginManifest 只读清单（全量载入之前调用）：三目录名识别、兼容「顶层单目录 /
+// 根即内容」两种打包形态（D22 §0 决策 1：三名都认，bbc 优先）。返回的 base 供后续
+// 路径拼接（顶层单目录名；根即内容时为空）。
+func readPluginManifest(zr *zip.Reader) (raw pluginJSONRaw, base, manifestDir string, found bool, err error) {
+	byName := make(map[string]*zip.File, len(zr.File))
+	for _, f := range zr.File {
+		if !f.FileInfo().IsDir() {
+			byName[path.Clean(f.Name)] = f
+		}
+	}
+	tryLoad := func(f *zip.File, dir, b string) error {
+		rc, oerr := f.Open()
+		if oerr != nil {
+			return errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
+		}
+		data, rerr := io.ReadAll(io.LimitReader(rc, PluginMaxPackageBytes))
+		rc.Close()
+		if rerr != nil {
+			return errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
+		}
+		var perr error
+		if raw, perr = parsePluginJSON(data); perr != nil {
+			return perr
+		}
+		base, manifestDir, found = b, dir, true
+		return nil
+	}
+	for _, dir := range manifestDirs {
+		if f, ok := byName[dir+"/plugin.json"]; ok {
+			return raw, "", dir, true, tryLoad(f, dir, "")
+		}
+		// 单顶层目录形态：<dir>/.{x}-plugin/plugin.json
+		for name, f := range byName {
+			if parts := strings.SplitN(name, "/", 3); len(parts) == 3 && parts[1] == dir && parts[2] == "plugin.json" {
+				return raw, parts[0], dir, true, tryLoad(f, dir, parts[0])
+			}
+		}
+	}
+	return raw, "", "", false, nil
+}
+
+// validatePluginUI 校验 bbc.ui（D45 §4；后端地址规则沿用 D41 §3）并产出快照与视图数。
+// 视图只在带界面时才算组件：只写 api / bbcApi 不写视图 → 拒（没有页面就没有调用方）。
+// 入口与图标的路径在包内必须落在 ui/ 下——壳的资源协议只出这个目录
+func validatePluginUI(raw *pluginUIRaw, files map[string][]byte, join func(string) string) (*PluginUI, int, error) {
+	if len(raw.Views) == 0 {
+		if raw.API != nil || raw.BbcAPI != nil {
+			return nil, 0, errx.New(errx.CodeBadRequest, "bbc.ui.api / bbc.ui.bbcApi 需要至少一个视图（ui.views）")
+		}
+		return nil, 0, nil
+	}
+	if len(raw.Views) > pluginMaxViews {
+		return nil, 0, errx.New(errx.CodeBadRequest, fmt.Sprintf("ui.views 1–%d 项", pluginMaxViews))
+	}
+	uiPrefix := join("ui/")
+	// resolve 把清单里的相对路径落到包内：不许绝对路径、反斜杠、变量、..，且须在 ui/ 下
+	resolve := func(p, field string) (string, []byte, error) {
+		if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.Contains(p, "${") {
+			return "", nil, errx.New(errx.CodeBadRequest, field+" 须为包内相对路径: "+p)
+		}
+		// 按原始写法拒 `..` 段：规范化之后再判会放过 ui/../ui/x 这类写法
+		for _, seg := range strings.Split(p, "/") {
+			if seg == ".." {
+				return "", nil, errx.New(errx.CodeBadRequest, field+" 不得含 ..: "+p)
+			}
+		}
+		clean := path.Clean(p)
+		full := join(clean)
+		if !strings.HasPrefix(full, uiPrefix) {
+			return "", nil, errx.New(errx.CodeBadRequest, field+" 须位于 ui/ 下: "+p)
+		}
+		data, ok := files[full]
+		if !ok {
+			return "", nil, errx.New(errx.CodeBadRequest, field+" 指向的文件不存在: "+p)
+		}
+		return full, data, nil
+	}
+
+	ui := &PluginUI{Views: make([]PluginUIView, 0, len(raw.Views))}
+	seen := map[string]bool{}
+	for i, v := range raw.Views {
+		field := fmt.Sprintf("ui.views[%d]", i)
+		if !reViewID.MatchString(v.ID) {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".id 非法（小写字母数字与 -，字母数字开头，≤32；进 URL 路径段，发布后不要改）")
+		}
+		if seen[v.ID] {
+			return nil, 0, errx.New(errx.CodeBadRequest, "ui.views 内 id 重复: "+v.ID)
+		}
+		seen[v.ID] = true
+		field = "ui.views[" + v.ID + "]"
+		title := strings.TrimSpace(v.Title)
+		if title == "" || len([]rune(title)) > 40 {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".title 非空且 ≤40 字")
+		}
+		if v.Placement != "nav" && v.Placement != "dock" {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".placement ∈ nav|dock（未实现的落位写了就是错，不静默忽略）")
+		}
+		entry, data, eerr := resolve(v.Entry, field+".entry")
+		if eerr != nil {
+			return nil, 0, eerr
+		}
+		if !strings.HasSuffix(entry, ".html") {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".entry 扩展名须为 .html")
+		}
+		if len(data) > PluginMaxEntryBytes {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".entry 超限（>256KB）")
+		}
+		// <base> 与 CSP 由宿主注入；作者自带的会把资源引用引到包外
+		if bytes.Contains(bytes.ToLower(data), []byte("<base")) {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".entry 不得含 <base> 标签（由宿主注入）")
+		}
+		if v.Icon != "" {
+			icon, idata, ierr := resolve(v.Icon, field+".icon")
+			if ierr != nil {
+				return nil, 0, ierr
+			}
+			if !strings.HasSuffix(icon, ".svg") && !strings.HasSuffix(icon, ".png") {
+				return nil, 0, errx.New(errx.CodeBadRequest, field+".icon 扩展名 ∈ svg|png")
+			}
+			if len(idata) > PluginMaxIconBytes {
+				return nil, 0, errx.New(errx.CodeBadRequest, field+".icon 超限（>64KB）")
+			}
+		}
+		order := 0
+		if v.Order != nil {
+			order = *v.Order
+			if order < -100 || order > 100 {
+				return nil, 0, errx.New(errx.CodeBadRequest, field+".order ∈ -100…100")
+			}
+		}
+		visible := true
+		if v.DefaultVisible != nil {
+			visible = *v.DefaultVisible
+		}
+		nav := "auto"
+		if v.Nav != "" {
+			nav = v.Nav
+		}
+		if nav != "auto" && nav != "hidden" {
+			return nil, 0, errx.New(errx.CodeBadRequest, field+".nav ∈ auto|hidden")
+		}
+		ui.Views = append(ui.Views, PluginUIView{
+			ID: v.ID, Title: title, Placement: v.Placement, Order: order, DefaultVisible: visible, Nav: nav,
+		})
+	}
+
+	if raw.API != nil {
+		if raw.API.BaseURL == "" {
+			return nil, 0, errx.New(errx.CodeBadRequest, "ui.api.baseUrl 必填")
+		}
+		u, perr := url.Parse(raw.API.BaseURL)
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			strings.Contains(raw.API.BaseURL, "${") || u.RawQuery != "" || u.Fragment != "" || len(raw.API.BaseURL) > 2048 {
+			return nil, 0, errx.New(errx.CodeBadRequest, "ui.api.baseUrl 须 http(s)://、有 host、无变量、无 query/fragment、≤2048")
+		}
+		// 拒环回 / 链路本地 / 云元数据（D38 §3.3 修订同口径：私网其余段放行）
+		if host := strings.ToLower(u.Hostname()); isLocalOnlyHost(host) {
+			return nil, 0, errx.New(errx.CodeBadRequest, "ui.api.baseUrl 不得指向环回 / 链路本地 / 云元数据地址")
+		}
+		paths, perr2 := validateApiPaths(raw.API.AllowedPaths, "ui.api.allowedPaths", false)
+		if perr2 != nil {
+			return nil, 0, perr2
+		}
+		for _, sc := range raw.API.Scopes {
+			if !reApiScope.MatchString(sc) {
+				return nil, 0, errx.New(errx.CodeBadRequest, "ui.api.scopes 非法: "+sc)
+			}
+		}
+		if len(raw.API.Scopes) > 32 {
+			return nil, 0, errx.New(errx.CodeBadRequest, "ui.api.scopes ≤32 项")
+		}
+		ui.HasAPI, ui.APIBaseURL, ui.APIAllowedPaths, ui.APIScopes = true, raw.API.BaseURL, paths, raw.API.Scopes
+	}
+	if raw.BbcAPI != nil {
+		paths, perr := validateApiPaths(raw.BbcAPI.Allow, "ui.bbcApi.allow", true)
+		if perr != nil {
+			return nil, 0, perr
+		}
+		ui.BbcAPIAllow = paths
+	}
+
+	ui.UsesThemeVars, ui.HardcodedColors = scanThemeUsage(files, uiPrefix)
+	return ui, len(ui.Views), nil
+}
+
+// validateApiPaths 路径前缀清单（allowedPaths / bbcApi.allow 同规则：以 / 开头、
+// 无 .. \ ? #、≤128、≤64 项）。reserved=true 时另拒 bbc 保留前缀（/auth/ /admin/
+// /setup/ /ext/）——防借桥换票、进管理面。前缀与保留前缀任一方向有包含关系都拒：
+// 放行「/」或「/ad」等于放行整段保留区
+func validateApiPaths(in []string, field string, reserved bool) ([]string, error) {
+	if len(in) > 64 {
+		return nil, errx.New(errx.CodeBadRequest, field+" ≤64 项")
+	}
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if p == "" || !strings.HasPrefix(p, "/") || len(p) > 128 ||
+			strings.Contains(p, "..") || strings.Contains(p, "\\") ||
+			strings.Contains(p, "?") || strings.Contains(p, "#") {
+			return nil, errx.New(errx.CodeBadRequest, field+" 项须以 / 开头、无 .. \\ ? #、≤128: "+p)
+		}
+		if reserved {
+			for _, r := range []string{"/auth/", "/admin/", "/setup/", "/ext/"} {
+				if strings.HasPrefix(p, r) || strings.HasPrefix(r, p) {
+					return nil, errx.New(errx.CodeBadRequest, field+" 不得命中保留前缀（/auth/ /admin/ /setup/ /ext/）: "+p)
+				}
+			}
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// isLocalOnlyHost 环回 / 链路本地 / 未指定地址（云元数据 169.254.169.254 落在链路本地段）
+func isLocalOnlyHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified())
+}
+
+// scanThemeUsage 上传体检（D45 决策 8 / §6.4、§6.6）：ui/ 下的 html / css / js 里
+// 有没有引用主题变量、写死颜色多少处。结果进清单快照与市场详情，不影响发布
+func scanThemeUsage(files map[string][]byte, uiPrefix string) (usesVars bool, hardcoded int) {
+	for name, data := range files {
+		if !strings.HasPrefix(name, uiPrefix) || len(data) > 2<<20 {
+			continue
+		}
+		switch strings.ToLower(path.Ext(name)) {
+		case ".html", ".htm", ".css", ".js":
+		default:
+			continue
+		}
+		if reThemeVar.Match(data) {
+			usesVars = true
+		}
+		hardcoded += len(reHexColor.FindAllIndex(data, -1)) + len(reFuncColor.FindAllIndex(data, -1))
+	}
+	return usesVars, hardcoded
 }

@@ -145,6 +145,19 @@ func (m *PluginMemory) SetPluginCurrent(_ context.Context, tenantID, id int64, v
 	return nil
 }
 
+// SetPluginNavPolicy 导航策略
+func (m *PluginMemory) SetPluginNavPolicy(_ context.Context, tenantID, id int64, policy int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.plugins[id]
+	if !ok || p.TenantID != tenantID {
+		return ErrPluginNotFound
+	}
+	p.NavPolicy = policy
+	p.UpdatedAt = time.Now()
+	return nil
+}
+
 // DeletePlugin 彻底删除（版本线+安装记录一并清；不可恢复）
 func (m *PluginMemory) DeletePlugin(_ context.Context, tenantID, id int64) error {
 	m.mu.Lock()
@@ -322,13 +335,13 @@ const (
 )
 
 const pluginCols = `id, tenant_id, plugin_id, name, COALESCE(description,''), COALESCE(category,''),
-	policy, status, COALESCE(current_version,''), COALESCE(manifest,''),
+	policy, status, COALESCE(current_version,''), COALESCE(manifest,''), COALESCE(nav_policy,0),
 	COALESCE(owner_user_id,'00000000-0000-0000-0000-000000000000'::uuid), created_by, created_at, updated_at`
 
 func scanPlugin(row pgx.Row) (*Plugin, error) {
 	var p Plugin
 	if err := row.Scan(&p.ID, &p.TenantID, &p.PluginID, &p.Name, &p.Description, &p.Category,
-		&p.Policy, &p.Status, &p.CurrentVersion, &p.Manifest, &p.OwnerUserID, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		&p.Policy, &p.Status, &p.CurrentVersion, &p.Manifest, &p.NavPolicy, &p.OwnerUserID, &p.CreatedBy, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		if err == pgx.ErrNoRows {
 			return nil, ErrPluginNotFound
 		}
@@ -467,6 +480,19 @@ func (p *PluginPostgres) SetPluginCurrent(ctx context.Context, tenantID, id int6
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE eco_plugin SET current_version=$3, manifest=$4, updated_at=now()
 		WHERE tenant_id=$1 AND id=$2`, tenantID, id, version, manifest)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrPluginNotFound
+	}
+	return nil
+}
+
+// SetPluginNavPolicy 导航策略
+func (p *PluginPostgres) SetPluginNavPolicy(ctx context.Context, tenantID, id int64, policy int) error {
+	tag, err := p.pool.Exec(ctx, `UPDATE eco_plugin SET nav_policy=$3, updated_at=now() WHERE tenant_id=$1 AND id=$2`,
+		tenantID, id, policy)
 	if err != nil {
 		return err
 	}
