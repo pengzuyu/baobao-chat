@@ -100,9 +100,9 @@ pub struct Task {
     #[serde(default)]
     pub workspace: String,
     pub schedule: ScheduleType,
-    /// 任务会话模型：None=公司默认档；Some=直达引用 p:<供应商ID>:<模型>。
+    /// 任务会话模型：None=本地默认模型；Some=直达引用 p:<供应商ID>:<模型>。
     /// 2026-11-26 单档化：原档位字段退役——旧 tasks.json 里的档位键读入即被
-    /// 忽略，存量任务一律回落公司默认档
+    /// 忽略，存量任务一律回落本地默认模型（2026-12-06 前是公司默认档）
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default = "default_mode")]
@@ -160,7 +160,7 @@ pub struct TaskInput {
     #[serde(default)]
     pub workspace: String,
     pub schedule: ScheduleType,
-    /// None=公司默认档；Some=直达引用 p:<供应商ID>:<模型>（单档化后取代原档位入参）
+    /// None=本地默认模型；Some=直达引用 p:<供应商ID>:<模型>（单档化后取代原档位入参）
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -421,14 +421,15 @@ fn validate_input(input: &TaskInput) -> Result<(String, Option<String>), String>
     if !matches!(mode.as_str(), "ask" | "auto-edit" | "full-auto") {
         return Err("执行模式非法（ask/auto-edit/full-auto）".into());
     }
-    // 模型（2026-11-26 单档化：档位入参退役）：空=公司默认档；非空=直达引用，
-    // 这里只拦格式（归属/清单由网关在起会话时校验）
+    // 模型（2026-11-26 单档化：档位入参退役）：空=本地默认模型；非空=直达引用。
+    // 这里只拦格式——供应商此后被删时由运行时在回合开始自愈回落默认模型
+    // （2026-12-06 模型直连，不再有网关校验归属）
     let model = match input.model.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(m) => {
             let parts: Vec<&str> = m.splitn(3, ':').collect();
             if parts.len() != 3 || parts[0] != "p" || parts[1].is_empty() || parts[2].is_empty() {
-                return Err("模型引用格式非法（p:<供应商ID>:<模型>；留空=公司默认）".into());
+                return Err("模型引用格式非法（p:<供应商ID>:<模型>；留空=默认模型）".into());
             }
             Some(m.to_string())
         }
@@ -1449,9 +1450,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// 模型入参（2026-11-26 单档化：档位入参退役）：空=公司默认档；非空必须是直达
-    /// 引用 p:<供应商ID>:<模型>（只拦格式，归属/清单由网关在起会话时校验）；
-    /// 旧 tasks.json 的档位键读入即被忽略——存量任务回落公司默认档
+    /// 模型入参（2026-11-26 单档化：档位入参退役）：空=本地默认模型；非空必须是
+    /// 直达引用 p:<供应商ID>:<模型>（只拦格式——供应商此后被删时由运行时在回合
+    /// 开始自愈回落默认模型，2026-12-06 模型直连后不再有网关校验归属）；
+    /// 旧 tasks.json 的档位键读入即被忽略——存量任务回落本地默认模型
     #[test]
     fn model_input_and_legacy_policy_key() {
         let input = |model: &str| TaskInput {

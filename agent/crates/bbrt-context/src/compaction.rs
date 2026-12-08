@@ -39,6 +39,10 @@ pub struct CompactionOutcome {
     pub kept_rounds: Vec<Round>,
     /// true = 快模型失败，退化为截断（warn 标记）
     pub degraded_to_truncation: bool,
+    /// 退化原因（摘要调用失败原文；2026-12-06 随压缩提示行透给用户——辅助调用
+    /// 失败不中断回合，但要说明原因）。未退化时缺省
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
     /// 本次压缩释放的 token 估算（old 轮估算 − 归档段估算，下限 0）
     pub freed_tokens: usize,
 }
@@ -62,6 +66,7 @@ pub fn compact(
     let kept_est: usize = kept.iter().map(Round::est_tokens).sum();
 
     // 无可压缩轮次：直接透传（归档段为空，不调用快模型）
+    let mut degraded_reason = None;
     let (body, degraded) = if old.is_empty() {
         (String::new(), false)
     } else {
@@ -69,8 +74,12 @@ pub fn compact(
         match summarizer.summarize(&rendered) {
             // 摘要超 2k 上限时兜底截断（不信任快模型的长度自律）
             Ok(s) => (fit_text(&s, ARCHIVE_MAX_TOKENS), false),
-            // 快模型失败 → truncate_oldest 退化：保留 old 的最新一侧 ≤2k
-            Err(_) => (fit_text_tail(&rendered, ARCHIVE_MAX_TOKENS), true),
+            // 快模型失败 → truncate_oldest 退化：保留 old 的最新一侧 ≤2k；失败
+            // 原文留作退化原因（此前 `Err(_)` 丢弃，界面只知道「退化了」不知道为何）
+            Err(e) => {
+                degraded_reason = Some(e);
+                (fit_text_tail(&rendered, ARCHIVE_MAX_TOKENS), true)
+            }
         }
     };
     let archived_summary = if body.is_empty() {
@@ -93,6 +102,7 @@ pub fn compact(
         archived_summary,
         kept_rounds: kept.to_vec(),
         degraded_to_truncation: degraded,
+        degraded_reason,
         freed_tokens: old_est.saturating_sub(archive_est),
     })
 }

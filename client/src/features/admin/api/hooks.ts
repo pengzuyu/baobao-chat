@@ -8,23 +8,16 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { qk } from '../../../shared/api/keys';
 import {
   addWord,
-  createAIProvider,
-  deleteAIProvider,
   deleteWord,
   fetchAgentPolicy,
-  fetchAIProviders,
-  fetchAIRoutes,
   fetchAudit,
   fetchDashboard,
-  fetchUsage,
   fetchUsers,
   fetchWords,
   patchUserStatus,
   postUserStatus,
-  putAIRoutes,
-  updateAIProvider,
 } from './admin';
-import type { AdminUserStatus, AIProviderInput, AIRouteRule } from '../model/types';
+import type { AdminUserStatus } from '../model/types';
 
 /** 仪表盘（PAD-02：60s 轮询） */
 export function useDashboard() {
@@ -113,14 +106,6 @@ export function useDeleteWord() {
   });
 }
 
-/** AI 用量汇总（days 缺省 7） */
-export function useUsage(days = 7) {
-  return useQuery({
-    queryKey: qk.admin.usage(days),
-    queryFn: () => fetchUsage(days),
-  });
-}
-
 /** 审计时间线（cursor 无限翻页——"加载更多"拼页） */
 export function useAudit() {
   return useInfiniteQuery({
@@ -128,54 +113,5 @@ export function useAudit() {
     queryFn: ({ pageParam }) => fetchAudit({ cursor: pageParam || undefined }),
     initialPageParam: '',
     getNextPageParam: (last) => (last.has_more && last.next_cursor ? last.next_cursor : undefined),
-  });
-}
-
-/* ── AI 供应商治理（0023）── */
-
-/** 公司级供应商列表 */
-export function useAIProviders() {
-  return useQuery({ queryKey: qk.admin.aiProviders, queryFn: () => fetchAIProviders() });
-}
-
-/** 创建/更新/删除（成功后失效供应商与路由——删引用方需路由重算） */
-export function useSaveAIProvider() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, input }: { id?: string; input: AIProviderInput }) =>
-      id ? updateAIProvider(id, input) : createAIProvider(input),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['admin', 'aiProviders'] });
-      void qc.invalidateQueries({ queryKey: ['admin', 'aiRoutes'] });
-      void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
-    },
-  });
-}
-
-export function useDeleteAIProvider() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => deleteAIProvider(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['admin', 'aiProviders'] });
-      void qc.invalidateQueries({ queryKey: ['admin', 'aiRoutes'] });
-      void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
-    },
-  });
-}
-
-/** 默认档路由（主备 + embed/rerank 可选档） */
-export function useAIRoutes() {
-  return useQuery({ queryKey: qk.admin.aiRoutes, queryFn: fetchAIRoutes });
-}
-
-export function usePutAIRoutes() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (items: AIRouteRule[]) => putAIRoutes(items),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['admin', 'aiRoutes'] });
-      void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
-    },
   });
 }

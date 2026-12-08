@@ -67,7 +67,7 @@ pub struct PipelineExecutor {
     /// Arc 跨 session_env 克隆共享，子代理直调 execute 同表校验）
     read_access: std::sync::Arc<builtin::read_access::ReadAccess>,
     /// 会话当前模型登记表（vision_analyze 看图调用用：每轮 turn 开始/切模型时
-    /// 经 set_session_model 推送，session_id → 生效模型引用；查不到回默认档）
+    /// 经 set_session_model 推送，session_id → 生效模型引用；查不到回本地默认模型）
     session_models: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
@@ -213,7 +213,7 @@ impl PipelineExecutor {
         env
     }
 
-    /// 会话生效模型引用（vision_analyze 看图调用用；未登记/未装配回默认档，
+    /// 会话生效模型引用（vision_analyze 看图调用用；未登记/未装配回本地默认模型，
     /// 与主循环缺省口径一致）
     fn session_model_of(&self, session_id: &str) -> String {
         self.session_models
@@ -221,7 +221,7 @@ impl PipelineExecutor {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_id)
             .cloned()
-            .unwrap_or_else(|| bbrt_session::DEFAULT_MODEL_ALIAS.to_string())
+            .unwrap_or_else(|| bbrt_session::DEFAULT_MODEL_REF.to_string())
     }
 
     /// D19 会话项目目录（memory_save 作用域路由用）：日常/未登记 → None（用户级）

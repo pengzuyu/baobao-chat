@@ -1543,7 +1543,7 @@ fn model_override_routes_reference_and_falls_back() {
     // 未指定直达引用 → 公司默认档别名（2026-11-26 单档化：原按档位回 bbc-strong）
     assert_eq!(
         *cap2.models.lock().unwrap(),
-        vec![bbrt_session::DEFAULT_MODEL_ALIAS.to_string()]
+        vec![bbrt_session::DEFAULT_MODEL_REF.to_string()]
     );
 }
 

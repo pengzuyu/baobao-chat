@@ -38,12 +38,11 @@ externalServices:
     backupBucket: bbc-backup
     usePathStyle: true
 
-# ★ 以下四项部署时生成填入（README 步骤 4；与 kubectl create secret 同源同值）
+# ★ 以下三项部署时生成填入（README 步骤 4；与 kubectl create secret 同源同值）
 secrets:
   dbDsn: postgres://bbc:CHANGE_ME_PG_PASSWORD@bbc-pg.baobao-chat.svc.cluster.local:5432/bbc?sslmode=disable
   s3AccessKey: CHANGE_ME_S3_AK
   s3SecretKey: CHANGE_ME_S3_SK
-  kmsMasterKey: CHANGE_ME_BASE64_32B    # openssl rand -base64 32
   jwtSecret: CHANGE_ME_JWT_32B_PLUS     # openssl rand -hex 32（≥32 字节）
 
 migrateJob:

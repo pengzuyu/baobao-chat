@@ -66,10 +66,11 @@
 客户端   Tauri 2 + React 18 + TypeScript + Ant Design 5 + Zustand
 Agent    Rust sidecar（自研循环，stdio JSONL，OpenAI 兼容流式）
 服务端   Go 模块化单体（gateway / auth / org / message / file / kb /
-         app-registry / ai-gateway / admin / audit / notify）
+         app-registry / admin / audit / notify）
 数据     PostgreSQL 16（pgvector + zhparser + 分区）· Redis 7
          · 对象存储（S3 兼容 / RustFS）
-AI       ai-gateway：GLM / Qwen / DeepSeek / vLLM / Ollama
+AI       模型直连：客户端 Agent 运行时直连每个用户自配的 OpenAI 兼容供应商
+         （GLM / Qwen / DeepSeek / vLLM / Ollama…），服务端不经手模型流量与密钥
 交付     docker compose / Helm chart / 内网离线包；客户端自动更新（签名 + 灰度）
 ```
 
@@ -99,7 +100,8 @@ docker compose ps
 然后：
 
 1. 浏览器打开 `http://<服务器地址>/`，自动跳转 `/setup` 创建首个超级管理员（空库不预置演示账号）；
-2. 管理后台 → **AI 供应商** 填 Base URL、API Key 与模型清单，Agent 即可用；
+2. 每个人在自己的客户端 **Agent 工作台 → Agent 设置 → 模型供应商** 里填 Base URL、API Key 与模型清单，
+   并设默认模型，Agent 即可用（服务端不经手模型流量与密钥；从旧版本升级须**先升客户端、后升服务端**）；
 3. 客户端在管理后台「客户端发布」上传分发——**客户端地址在编译期写死，必须与服务端地址一致**。
 
 详细步骤见 [deploy/compose/README.md](deploy/compose/README.md) 与

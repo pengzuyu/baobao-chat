@@ -84,7 +84,6 @@ fi
 # ---- 预生成凭据（values 与 Secret 命令同值，减少手工）----
 PG_PW=$(openssl rand -hex 16)
 JWT=$(openssl rand -hex 32)
-KMS=$(openssl rand -base64 32)
 S3AK=$(openssl rand -hex 8)
 S3SK=$(openssl rand -hex 16)
 # updater 公钥：客户端安装包登记时服务端强制验签用（与客户端内置公钥同一把；公开信息）。
@@ -141,7 +140,6 @@ secrets:
   # oidcSigningKey: "<base64 单行>"   # 对应 config.oidcIssuer: "http://NODE_IP:30808"
   dbDsn: postgres://bbc:$PG_PW@bbc-pg.baobao-chat.svc.cluster.local:5432/bbc?sslmode=disable
   jwtSecret: $JWT
-  kmsMasterKey: $KMS
   s3AccessKey: $S3AK
   s3SecretKey: $S3SK
 EOF
@@ -302,8 +300,8 @@ kubectl -n baobao-chat rollout status deploy/bbc-app
 
 \`\`\`bash
 # 新版本包内：镜像 load + push 私服（同步骤 1）后：
-# ⚠ 保数据升级必须 --reuse-values：包内 values 每次打包都重新随机生成 PG/JWT/KMS/S3 凭据，
-#   带 -f values-k8s.example.yaml 升级会把线上凭据覆盖掉（应用连不上库、已存的供应商密钥解不开）。
+# ⚠ 保数据升级必须 --reuse-values：包内 values 每次打包都重新随机生成 PG/JWT/S3 凭据，
+#   带 -f values-k8s.example.yaml 升级会把线上凭据覆盖掉（应用连不上库）。
 #   包内 values 只用于「从零重装」；需要新增配置项时用 --set 逐项追加。
 helm -n baobao-chat upgrade bbc chart/$CHART_NAME.tgz \\
   --reuse-values \\

@@ -25,7 +25,6 @@ import {
   SmilePlus,
   Sparkles,
   UserCog,
-  Zap,
 } from 'lucide-react';
 import { ErrorBoundary } from '../../../shared/ui/ErrorBoundary';
 import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
@@ -40,14 +39,12 @@ const TABS = [
   { to: '/admin/calendar', icon: CalendarDays, label: '工作日日历' },
   { to: '/admin/agent', icon: Bot, label: 'Agent' },
   { to: '/admin/kb', icon: BookOpen, label: '知识库' },
-  { to: '/admin/ai-providers', icon: Sparkles, label: 'AI 供应商' },
   { to: '/admin/policies', icon: ShieldCheck, label: '策略' },
   { to: '/admin/stickers', icon: SmilePlus, label: '表情集' },
   { to: '/admin/client-releases', icon: Download, label: '客户端发布' },
   { to: '/admin/oidc-clients', icon: KeyRound, label: '登录接入' },
   { to: '/admin/skills', icon: Sparkles, label: '技能包' },
   { to: '/admin/plugins', icon: Puzzle, label: '插件' },
-  { to: '/admin/usage', icon: Zap, label: '用量' },
   { to: '/admin/audit', icon: ScrollText, label: '审计' },
 ] as const;
 

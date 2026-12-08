@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
-
-	"github.com/baobaochat/server/internal/admin/api"
 )
 
 // sentinel 错误（service 层映射错误码）
@@ -63,14 +61,6 @@ type Repo interface {
 	// EnabledSensitiveWords 启用且 mode=1（拦截）的词——message 域 3005 校验热更源；
 	// PG 实现自带进程内缓存（写路径失效），内存实现直读
 	EnabledSensitiveWords(ctx context.Context, tenantID int64) ([]string, error)
-}
-
-// UsageReader 用量读取（PG 模式：ai_usage_hourly 按日聚合；内存模式由 main 以
-// aigw Meter snapshot 适配注入——admin 域不反向依赖 aigw 包，D02 §4）。
-// 取舍登记：直读 aigw 域表属阶段一务实（aigw 未暴露聚合 API），阶段二换域间查询接口。
-type UsageReader interface {
-	// UsageRows 近 days 日（含今日）逐 (date,tier,scene) 行
-	UsageRows(ctx context.Context, tenantID int64, days int) ([]adminapi.UsageRow, error)
 }
 
 // ── 角色与授权（0001 role/user_role 表；PAD-08 角色编辑器） ──

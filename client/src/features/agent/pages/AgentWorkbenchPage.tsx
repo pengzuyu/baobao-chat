@@ -32,8 +32,7 @@ import { useConnectionStore } from '../../../shared/store/connection';
 import { useAgentStore, selectActiveSession, composerDisabledFor, draftKeyForSession, type StreamItem } from '../store/agent';
 import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode, RunInfo } from '../bridge/types';
-import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
-import { DEFAULT_MODEL_KEY, cacheModelProviders, isModelPrefStale, type ModelProviders } from '../utils/modelPref';
+import { DEFAULT_MODEL_KEY } from '../utils/modelPref';
 import { AgentSubNav } from '../components/AgentSubNav';
 import { AgentSessionList } from '../components/AgentSessionList';
 import { AgentComposeView } from '../components/AgentComposeView';
@@ -149,25 +148,13 @@ export function AgentWorkbenchPage() {
   const setMode = useAgentStore((s) => s.setMode);
   const switchModel = useAgentStore((s) => s.switchModel);
 
-  // ---- 模型选项（0023 多供应商：公司级 shared + 我的 BYOK；失败静默回落仅公司默认）。
-  //      清单到位后登记缓存，并对本地常用模型做失效自愈（2026-11-26：记住的直达引用
-  //      已不在当前账号清单 → 回退公司默认）----
-  const [aiProviders, setAiProviders] = useState<ModelProviders>({ shared: [], mine: [] });
+  // ---- 模型供应商清单（2026-12-06 模型直连：本机清单，单源在 store）。
+  //      进工作台拉一次；常用模型的失效自愈在 loadProviders 里做（记住的直达引用
+  //      已不在清单 → 回退默认）。供应商页增删改后自己调 loadProviders 刷新 ----
+  const loadProviders = useAgentStore((s) => s.loadProviders);
   useEffect(() => {
-    let disposed = false;
-    void Promise.all([fetchSharedProviders(), fetchMyProviders().catch(() => [])])
-      .then(([shared, mine]) => {
-        if (disposed) return;
-        cacheModelProviders(shared, mine);
-        setAiProviders({ shared, mine });
-        const st = useAgentStore.getState();
-        if (isModelPrefStale(st.modelPref)) st.setModelPref(DEFAULT_MODEL_KEY);
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-    };
-  }, []);
+    void loadProviders();
+  }, [loadProviders]);
 
   useEffect(() => {
     void init();
@@ -566,7 +553,7 @@ export function AgentWorkbenchPage() {
   // 无流可断，只能「结束」；全局杀进程兜底=⌘⇧.
   const canStop = status === 'running' || status === 'waiting_permission' || status === 'waiting_clarify' || status === 'subagent_fanout';
   const modeOption = AGENT_MODE_OPTIONS.find((m) => m.value === activeSession?.mode);
-  // 当前会话模型：modelSwitched 维护的值优先，否则取会话行的直达引用；都没有=公司默认档
+  // 当前会话模型：modelSwitched 维护的值优先，否则取会话行的直达引用；都没有=默认模型
   const modelChoice = (activeSessionId && modelBySession[activeSessionId]) || activeSession?.modelOverride || DEFAULT_MODEL_KEY;
 
   // ---- 右栏内容坞（D33 2026-11-19）：只按当前会话归属/隔离；无 tab 不渲染 ----
@@ -586,11 +573,12 @@ export function AgentWorkbenchPage() {
     [items, activeSessionId, runs],
   );
 
-  // ---- 模型选择（0023；2026-11-26 单档化）：公司默认 + 公司供应商模型 + 我的供应商模型
-  //      （ModelThinkPicker 面板承载，与思考强度合体）；回执 modelSwitched 事件驱动 UI ----
+  // ---- 模型选择（0023；2026-11-26 单档化；2026-12-06 模型直连）：默认 + 本机供应商的
+  //      各模型（ModelThinkPicker 面板承载，与思考强度合体；清单读 store）；
+  //      回执 modelSwitched 事件驱动 UI ----
   const onSelectModel = useCallback(
     (key: string) => {
-      // 'default'=回公司默认档 / p:<id>:<model>=直达引用
+      // 'default'=回默认模型 / p:<id>:<model>=直达引用
       switchModel(key === DEFAULT_MODEL_KEY ? undefined : key);
     },
     [switchModel],
@@ -686,6 +674,7 @@ export function AgentWorkbenchPage() {
               onEditMessage={handleEditMessage}
               canEditMessages={!turnActive}
               editingUserKey={editingHere ? editTarget?.userKey : undefined}
+              sessionId={activeSessionId ?? undefined}
             />
           </div>
         </div>
@@ -771,7 +760,7 @@ export function AgentWorkbenchPage() {
       </Dropdown>
     ),
     modelPicker: (
-      <ModelThinkPicker providers={aiProviders} value={modelChoice} onSelect={onSelectModel} />
+      <ModelThinkPicker value={modelChoice} onSelect={onSelectModel} />
     ),
   };
   // 空会话居中输入（头部保留：标题/状态/回到聊天等照常可用）
@@ -853,7 +842,7 @@ export function AgentWorkbenchPage() {
               草稿（文字/附件/模式）按 workspace 键存 store——不跨上下文带入，切走回来
               各自恢复；同上下文重复点 + URL 不变，实例不重挂 */}
           {isCompose && composeWorkspace !== null ? (
-            <AgentComposeView key={composeWorkspace} workspace={composeWorkspace} aiProviders={aiProviders} pluginCommands={pluginCommands} />
+            <AgentComposeView key={composeWorkspace} workspace={composeWorkspace} pluginCommands={pluginCommands} />
           ) : activeSession ? (
             <>
               <header

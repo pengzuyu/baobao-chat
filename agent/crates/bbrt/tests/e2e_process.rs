@@ -1,10 +1,15 @@
-//! 进程级端到端：mock 网关（SSE）驱动 bbrt 二进制走通
-//! 握手→会话→工具调用（真实文件读取）→记忆启发式→日报→结束全链路。
+//! 进程级端到端：mock 上游（OpenAI 兼容 SSE）驱动 bbrt 二进制走通
+//! 握手→供应商清单→会话→工具调用（真实文件读取）→记忆启发式→结束全链路。
 //! 权威：D11 §4 消息表、D15 双轨、08 §4.1 循环。
+//!
+//! 2026-12-06 模型直连：运行时不再经环境变量拿网关地址与 agent 票，供应商清单
+//! （地址+密钥）由宿主经 stdin 通知帧 `model.providers` 整代下发——测试宿主在
+//! runtime.ready 之后补发（桌面壳在拉起运行时后首推，同一帧）。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -135,6 +140,36 @@ fn read_http_request(s: &mut TcpStream) -> Result<usize, String> {
     Ok(len)
 }
 
+/// 读取一条完整 HTTP 请求并返回头部原文（鉴权头断言用；body 读掉丢弃）
+fn read_http_request_text(s: &mut TcpStream) -> Result<String, String> {
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        match s.read(&mut byte) {
+            Ok(0) => return Err("eof".into()),
+            Ok(_) => buf.push(byte[0]),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).to_string();
+    let len: usize = head
+        .lines()
+        .find(|l| {
+            l.split(':')
+                .next()
+                .map(|k| k.trim().eq_ignore_ascii_case("content-length"))
+                .unwrap_or(false)
+        })
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).map_err(|e| e.to_string())?;
+    Ok(head)
+}
+
 /// 写 SSE 响应（Content-Length 一次体，非 chunked——客户端两种都支持）
 fn write_sse(s: &mut TcpStream, events_json: &str) {
     let body = events_json.as_bytes();
@@ -149,6 +184,29 @@ fn write_sse(s: &mut TcpStream, events_json: &str) {
 
 fn sse_line(data: &str) -> String {
     format!("data: {data}\n\n")
+}
+
+// ---- 模型供应商清单（2026-12-06 模型直连）----
+// 运行时不再读 BBC_RT_GATEWAY / BBC_RT_TOKEN：供应商清单由宿主经 stdin 通知帧
+// `model.providers` 整代下发（桌面壳在拉起运行时后首推）。这里的测试宿主在
+// runtime.ready 之后补发同一帧
+
+/// 测试用供应商密钥（够长，便于在请求头里断言）
+const E2E_KEY: &str = "sk-e2e-key-abcdef123456";
+
+/// 单供应商清单：id `p1`，默认模型 `p:p1:test-model`
+fn providers_msg(base_url: &str, api_key: &str) -> HostToRuntime {
+    HostToRuntime::ModelProviders {
+        providers: vec![bbrt_protocol::ModelProviderWire {
+            id: "p1".into(),
+            name: "测试供应商".into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            models: vec![],
+            profile: String::new(),
+        }],
+        default_model: Some("p:p1:test-model".into()),
+    }
 }
 
 #[test]
@@ -187,8 +245,6 @@ fn e2e_full_runtime_process() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path()) // 工作区=进程 cwd（bin v0.1 workspace 解析口径）
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -215,6 +271,12 @@ fn e2e_full_runtime_process() {
     let init = until(&pump, "initialize.result", &mut seen);
     assert!(init.payload.get("capabilities").is_some());
     let _ready = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
 
     // ② 会话
     send_msg(
@@ -340,8 +402,6 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -366,6 +426,12 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
     );
     let _init = until(&pump, "initialize.result", &mut seen);
     let _ready = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin,
         "h-2",
@@ -490,223 +556,24 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
     let _ = child.wait();
 }
 
-/// 进程级端到端·回合续跑（2026-12-02 回合韧性）：网关鉴权拒绝（401）→ 回合以 8011
-/// 中断，error 事件携带回合级信息（reason=gateway_rejected、resumable=true）且状态
-/// 收口 reason 不再是笼统的 "stop" → 宿主发 session.resume → runtime 原样重发（不追加
-/// 用户消息）→ 正文回流 → 正常完成 → 再续跑回 8002。覆盖协议→宿主分发→manager→
-/// runner→事件全链路。
+/// 密钥无效时上游看到的那把密钥（错误原文里回显它，用来断言运行时不把原值带出去）
+const STALE_KEY: &str = "sk-stale-key-000000";
+
+/// 进程级端到端·回合续跑（2026-12-02 回合韧性；2026-12-06 改为模型直连口径）：
+/// 上游 401（密钥无效）→ 不自动重试、不向宿主要票（模型通道不再走 agent 票）→
+/// 错误事件 8011 带回合级信息（reason=gateway_rejected、resumable=true）与结构化
+/// 详情（类别 auth / HTTP 401 / 供应商·模型·主机）→ 状态收口 reason 不再是笼统的
+/// "stop" → 用户去设置页改好密钥（宿主整代下发新清单）→ session.resume → runtime
+/// 原样重发（不追加用户消息），这一发带的是新密钥 → 正文回流 → 正常完成 → 再续跑
+/// 回 8002。覆盖协议→宿主分发→manager→runner→传输层全链路。
+/// ⚠ 哨兵用例（2026-12-02 manager 回合收口竞态：发 idle→归还 runner 的窗口吞续跑）：
+/// 修改 manager 收口路径后须连跑 ≥5 次
 #[test]
-fn e2e_resume_after_gateway_rejection() {
-    let tmp = tempfile::tempdir().unwrap();
-
-    // 响应剧本（栈：pop 顺序与请求相反）：首发 401 → runtime 向宿主请求续签（本用例的
-    // 测试宿主不回票）→ 不按旧票重试、回合以鉴权失败中断；续跑那次 200
-    let body = format!(
-        "{}{}",
-        sse_line(r#"{"choices":[{"delta":{"content":"续上了"},"finish_reason":"stop"}]}"#),
-        sse_line("[DONE]")
-    );
-    let replies = Arc::new(Mutex::new(vec![
-        (200u16, "text/event-stream", body),
-        (
-            401u16,
-            "application/json",
-            r#"{"error":{"code":1003,"message":"令牌已过期"}}"#.to_string(),
-        ),
-    ]));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    {
-        let replies = Arc::clone(&replies);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut s) = stream else { break };
-                let Some((status, ctype, body)) = replies.lock().unwrap().pop() else {
-                    break;
-                };
-                if read_http_request(&mut s).is_err() {
-                    continue;
-                }
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = s.write_all(head.as_bytes());
-                let _ = s.write_all(body.as_bytes());
-                let _ = s.flush();
-            }
-        });
-    }
-
-    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
-        .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
-        .current_dir(tmp.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("拉起 bbrt 进程");
-    let mut stdin = child.stdin.take().unwrap();
-    let pump = spawn_line_pump(child.stdout.take().unwrap());
-    let mut seen: Vec<Envelope> = vec![];
-    let sid = "sess-e2e-resume";
-
-    // ① 握手 ② 会话 ③ 用户输入
-    send_msg(
-        &mut stdin,
-        "h-1",
-        &HostToRuntime::Initialize {
-            protocol_version: 1,
-            capabilities: vec!["session".into()],
-            data_dir: tmp.path().to_string_lossy().into_owned(),
-            proxy_config: None,
-        },
-    );
-    let _ = until(&pump, "initialize.result", &mut seen);
-    let _ = until(&pump, "runtime.ready", &mut seen);
-    send_msg(
-        &mut stdin,
-        "h-2",
-        &HostToRuntime::SessionStart {
-            session_id: sid.into(),
-            workspace: tmp.path().to_string_lossy().into_owned(),
-            mode: bbrt_protocol::PermissionMode::Ask,
-            model: None,
-            skills: vec![],
-            history_ref: None,
-            title: None,
-            unattended: false,
-            origin: None,
-            conv_id: None,
-            conv_type: None,
-        },
-    );
-    let _ = until(&pump, "session.ready", &mut seen);
-    send_msg(
-        &mut stdin,
-        "h-3",
-        &HostToRuntime::UserMessage {
-            session_id: sid.into(),
-            text: "说点什么".into(),
-            attachments: vec![],
-            slash: None,
-            thinking: None,
-        },
-    );
-
-    // ④ 中断：首发被拒后 runtime 先向宿主发 obo.renew（途经信封被收集），续签无果
-    //    不重试 → 错误事件带回合级信息，状态 reason=gateway_rejected
-    let err = until(&pump, "error", &mut seen);
-    assert!(
-        seen.iter().any(|e| e.msg_type == "obo.renew"),
-        "鉴权被拒应先向宿主请求续签：{:?}",
-        seen.iter().map(|e| e.msg_type.as_str()).collect::<Vec<_>>()
-    );
-    assert_eq!(err.payload.get("code").and_then(|c| c.as_u64()), Some(8011));
-    let turn = err.payload.get("turn").expect("错误事件应带回合级信息");
-    assert_eq!(
-        turn.get("reason").and_then(|r| r.as_str()),
-        Some("gateway_rejected")
-    );
-    assert_eq!(turn.get("resumable").and_then(|r| r.as_bool()), Some(true));
-    assert_eq!(
-        turn.get("attempts").and_then(|a| a.as_u64()),
-        Some(0),
-        "鉴权失败不重试"
-    );
-    let idle = until(&pump, "session.state", &mut seen);
-    assert_eq!(
-        (
-            idle.payload.get("state").and_then(|s| s.as_str()),
-            idle.payload.get("reason").and_then(|r| r.as_str()),
-        ),
-        (Some("idle"), Some("gateway_rejected")),
-        "状态收口应带停止原因"
-    );
-
-    // ⑤ 续跑：原样重发（网关这次放行）→ 正文 → 正常完成
-    send_msg(
-        &mut stdin,
-        "h-4",
-        &HostToRuntime::SessionResume {
-            session_id: sid.into(),
-        },
-    );
-    let delta = until(&pump, "stream.delta", &mut seen);
-    assert_eq!(
-        delta.payload.get("delta").and_then(|d| d.as_str()),
-        Some("续上了")
-    );
-    let _ = until(&pump, "stream.done", &mut seen);
-    let idle = until(&pump, "session.state", &mut seen);
-    assert_eq!(
-        (
-            idle.payload.get("state").and_then(|s| s.as_str()),
-            idle.payload.get("reason").and_then(|r| r.as_str()),
-        ),
-        (Some("idle"), Some("completed"))
-    );
-
-    // ⑥ 上一回合已正常结束 → 再续跑回 8002（不进入运行态）
-    send_msg(
-        &mut stdin,
-        "h-5",
-        &HostToRuntime::SessionResume {
-            session_id: sid.into(),
-        },
-    );
-    let err2 = until(&pump, "error", &mut seen);
-    assert_eq!(
-        err2.payload.get("code").and_then(|c| c.as_u64()),
-        Some(8002)
-    );
-
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// 读取一条完整 HTTP 请求并返回头部原文（鉴权头断言用；body 读掉丢弃）
-fn read_http_request_text(s: &mut TcpStream) -> Result<String, String> {
-    s.set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while !buf.ends_with(b"\r\n\r\n") {
-        match s.read(&mut byte) {
-            Ok(0) => return Err("eof".into()),
-            Ok(_) => buf.push(byte[0]),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let head = String::from_utf8_lossy(&buf).to_string();
-    let len: usize = head
-        .lines()
-        .find(|l| {
-            l.split(':')
-                .next()
-                .map(|k| k.trim().eq_ignore_ascii_case("content-length"))
-                .unwrap_or(false)
-        })
-        .and_then(|l| l.split(':').nth(1))
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; len];
-    s.read_exact(&mut body).map_err(|e| e.to_string())?;
-    Ok(head)
-}
-
-/// 进程级端到端·鉴权被拒续签一次（2026-12-02 回合韧性）：首发 401 → runtime 向宿主发
-/// obo.renew → 宿主回 obo.token（新票）→ runtime 以新票重试一次成功。覆盖客户端续签
-/// 钩子→宿主往返→票缓存更新→重试全链路；此前票据被提前吊销/换钥只能等看护线程的
-/// 到期窗口，期间每个回合都 401。
-#[test]
-fn e2e_auth_rejected_renews_once_then_succeeds() {
+fn e2e_resume_after_auth_rejection_with_fixed_key() {
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    // 每次请求的 Authorization 头（断言首发旧票、重试新票）
+    // 上游按密钥裁决：旧密钥 401（OpenAI 风格错误体，原文里回显密钥片段），其它放行
     let auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     {
         let auths = Arc::clone(&auths);
@@ -721,16 +588,14 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
                     .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
                     .map(str::to_string)
                     .unwrap_or_default();
-                let n = {
-                    let mut a = auths.lock().unwrap();
-                    a.push(bearer);
-                    a.len()
-                };
-                let (status, ctype, body) = if n == 1 {
+                auths.lock().unwrap().push(bearer.clone());
+                let (status, ctype, body) = if bearer.contains(STALE_KEY) {
                     (
                         401u16,
                         "application/json",
-                        r#"{"error":{"code":1003,"message":"令牌已过期"}}"#.to_string(),
+                        format!(
+                            r#"{{"error":{{"message":"Incorrect API key provided: {STALE_KEY}","type":"invalid_request_error","code":"invalid_api_key"}}}}"#
+                        ),
                     )
                 } else {
                     (
@@ -739,7 +604,7 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
                         format!(
                             "{}{}",
                             sse_line(
-                                r#"{"choices":[{"delta":{"content":"新票通过"},"finish_reason":"stop"}]}"#
+                                r#"{"choices":[{"delta":{"content":"续上了"},"finish_reason":"stop"}]}"#
                             ),
                             sse_line("[DONE]")
                         ),
@@ -758,8 +623,6 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -769,8 +632,10 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
     let mut stdin = child.stdin.take().unwrap();
     let pump = spawn_line_pump(child.stdout.take().unwrap());
     let mut seen: Vec<Envelope> = vec![];
-    let sid = "sess-e2e-renew";
+    let sid = "sess-e2e-resume";
+    let base_url = format!("http://127.0.0.1:{port}");
 
+    // ① 握手 ② 供应商清单（密钥是错的） ③ 会话 ④ 用户输入
     send_msg(
         &mut stdin,
         "h-1",
@@ -783,6 +648,7 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(&mut stdin, "h-1p", &providers_msg(&base_url, STALE_KEY));
     send_msg(
         &mut stdin,
         "h-2",
@@ -813,39 +679,87 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
         },
     );
 
-    // 扮演宿主：收到 runtime 的续签请求即回新票；随后正文应到达
-    let exp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        + 3600;
-    let mut delta: Option<Envelope> = None;
-    for _ in 0..16 {
-        let env = pump.next_envelope("等续签请求/正文");
-        match env.msg_type.as_str() {
-            "obo.renew" => send_msg(
-                &mut stdin,
-                "h-renew",
-                &HostToRuntime::OboToken {
-                    tokens: vec![bbrt_protocol::OboTokenEntry {
-                        audience: bbrt_protocol::AUD_AIGW.into(),
-                        token: "fresh-ticket".into(),
-                        exp,
-                        scopes: vec![],
-                    }],
-                },
-            ),
-            "stream.delta" => {
-                delta = Some(env);
-                break;
-            }
-            _ => {}
-        }
+    // ⑤ 首发被拒：不向宿主要票、不自动重试 → 错误事件带回合级信息与结构化详情
+    let err = until(&pump, "error", &mut seen);
+    let types: Vec<&str> = seen.iter().map(|e| e.msg_type.as_str()).collect();
+    assert!(
+        !types.contains(&"obo.renew"),
+        "模型通道不走 agent 票，不应向宿主要票：{types:?}"
+    );
+    assert_eq!(err.payload.get("code").and_then(|c| c.as_u64()), Some(8011));
+    let turn = err.payload.get("turn").expect("错误事件应带回合级信息");
+    assert_eq!(
+        turn.get("reason").and_then(|r| r.as_str()),
+        Some("gateway_rejected")
+    );
+    assert_eq!(turn.get("resumable").and_then(|r| r.as_bool()), Some(true));
+    assert_eq!(
+        turn.get("attempts").and_then(|a| a.as_u64()),
+        Some(0),
+        "密钥无效不自动重试"
+    );
+    let detail = err.payload.get("detail").expect("模型错误应带结构化详情");
+    assert_eq!(detail.get("reason").and_then(|r| r.as_str()), Some("auth"));
+    assert_eq!(detail.get("httpStatus").and_then(|v| v.as_u64()), Some(401));
+    assert_eq!(
+        detail.get("provider").and_then(|v| v.as_str()),
+        Some("测试供应商")
+    );
+    assert_eq!(
+        detail.get("model").and_then(|v| v.as_str()),
+        Some("test-model")
+    );
+    assert_eq!(
+        detail.get("host").and_then(|v| v.as_str()),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        detail.get("retryable").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    let message = err
+        .payload
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
+    assert!(message.contains("密钥无效或无权限"), "{message}");
+    assert!(
+        message.contains("Incorrect API key provided"),
+        "上游原文要透给用户：{message}"
+    );
+    assert!(
+        !err.payload.to_string().contains(STALE_KEY),
+        "上游回显的密钥须掩码，错误事件任何位置都不得带原值：{}",
+        err.payload
+    );
+    {
+        let auths = auths.lock().unwrap();
+        assert_eq!(auths.len(), 1, "确定性错误不自动重试：{auths:?}");
     }
-    let delta = delta.expect("续签后应收到正文");
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("gateway_rejected")),
+        "状态收口应带停止原因"
+    );
+
+    // ⑥ 用户去设置页改好密钥：宿主整代下发新清单
+    send_msg(&mut stdin, "h-4", &providers_msg(&base_url, E2E_KEY));
+    // ⑦ 续跑：原样重发，这一发带新密钥 → 正文 → 正常完成
+    send_msg(
+        &mut stdin,
+        "h-5",
+        &HostToRuntime::SessionResume {
+            session_id: sid.into(),
+        },
+    );
+    let delta = until(&pump, "stream.delta", &mut seen);
     assert_eq!(
         delta.payload.get("delta").and_then(|d| d.as_str()),
-        Some("新票通过")
+        Some("续上了")
     );
     let _ = until(&pump, "stream.done", &mut seen);
     let idle = until(&pump, "session.state", &mut seen);
@@ -856,14 +770,34 @@ fn e2e_auth_rejected_renews_once_then_succeeds() {
         ),
         (Some("idle"), Some("completed"))
     );
-    // 首发旧票、重试新票，恰好两次请求；全程无错误事件
-    let auths = auths.lock().unwrap();
-    assert_eq!(auths.len(), 2, "首发 + 续签后重试一次：{auths:?}");
-    assert!(auths[0].contains("e2e-token"), "{}", auths[0]);
-    assert!(auths[1].contains("fresh-ticket"), "{}", auths[1]);
+    {
+        let auths = auths.lock().unwrap();
+        assert_eq!(auths.len(), 2, "首发 + 续跑，恰好两次请求：{auths:?}");
+        assert!(auths[0].contains(STALE_KEY), "{}", auths[0]);
+        assert!(
+            auths[1].contains(E2E_KEY),
+            "续跑应带改好的密钥：{}",
+            auths[1]
+        );
+    }
+
+    // ⑧ 上一回合已正常结束 → 再续跑回 8002（不进入运行态）
+    send_msg(
+        &mut stdin,
+        "h-6",
+        &HostToRuntime::SessionResume {
+            session_id: sid.into(),
+        },
+    );
+    let err2 = until(&pump, "error", &mut seen);
+    assert_eq!(
+        err2.payload.get("code").and_then(|c| c.as_u64()),
+        Some(8002)
+    );
     assert!(
-        !seen.iter().any(|e| e.msg_type == "error"),
-        "续签成功不应出错误事件"
+        err2.payload.get("detail").is_none(),
+        "非模型错误不带结构化详情：{}",
+        err2.payload
     );
 
     let _ = child.kill();
@@ -954,8 +888,6 @@ fn e2e_revive_restores_assistant_context() {
     // 进程 1：完整回合后杀掉（模拟异常终止）
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port1}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -977,6 +909,12 @@ fn e2e_revive_restores_assistant_context() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port1}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin,
         "h-2",
@@ -1068,8 +1006,6 @@ fn e2e_revive_restores_assistant_context() {
     // 进程 2：同数据目录，不发 session.start——user.message 直接触发 revive
     let mut child2: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port2}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1091,6 +1027,12 @@ fn e2e_revive_restores_assistant_context() {
     );
     let _ = until(&pump2, "initialize.result", &mut seen2);
     let _ = until(&pump2, "runtime.ready", &mut seen2);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin2,
+        "k-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port2}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin2,
         "k-2",
@@ -1148,8 +1090,8 @@ fn e2e_revive_restores_assistant_context() {
     );
     assert!(req.contains("继续"), "本轮输入应在场: {req}");
     assert!(
-        req.contains("toolCalls"),
-        "assistant 轮应带工具调用声明（wire 形态对齐 live）: {req}"
+        req.contains(r#""tool_calls":[{"id":"call-1","type":"function""#),
+        "assistant 轮应带工具调用声明（OpenAI 形态，直连上游的线上字节）: {req}"
     );
 
     let _ = child2.kill();
@@ -1173,13 +1115,11 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     let port = listener.local_addr().unwrap().port();
     serve_mock_gateway(listener, Arc::new(Mutex::new(vec![])));
     let sid = "sess-e2e-ms";
-    let target = "p:1:glm-5.3";
+    let target = "p:p1:glm-5.3";
 
     // 进程 1：建会话（公司默认档，不跑回合）后杀掉
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1201,6 +1141,12 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "m-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin,
         "m-2",
@@ -1228,8 +1174,6 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     // 后切模型的真实时序：此前只发过 session.list / session.history）
     let mut child2: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1251,6 +1195,12 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     );
     let _ = until(&pump2, "initialize.result", &mut seen2);
     let _ = until(&pump2, "runtime.ready", &mut seen2);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin2,
+        "n-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin2,
         "n-2",
@@ -1298,8 +1248,6 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     // 进程 3：再重启经 session.list 核对已落库（前端 chip 兜底读会话行 modelOverride）
     let mut child3: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1321,6 +1269,12 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     );
     let _ = until(&pump3, "initialize.result", &mut seen3);
     let _ = until(&pump3, "runtime.ready", &mut seen3);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin3,
+        "o-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin3,
         "o-2",
@@ -1397,8 +1351,6 @@ fn e2e_rollback_truncates_history_and_context() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1421,6 +1373,12 @@ fn e2e_rollback_truncates_history_and_context() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin,
         "h-2",
@@ -1572,9 +1530,7 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
 
     let round1 = format!(
         "{}{}{}{}{}",
-        sse_line(
-            r#"{"choices":[{"delta":{"reasoning_content":"先读 foo.txt 再回答"}}]}"#
-        ),
+        sse_line(r#"{"choices":[{"delta":{"reasoning_content":"先读 foo.txt 再回答"}}]}"#),
         sse_line(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-r1","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#
         ),
@@ -1621,8 +1577,6 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1645,6 +1599,12 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     send_msg(
         &mut stdin,
         "h-2",
@@ -1703,11 +1663,13 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
         "历史工具调用应带真实参数（此前回放为空串）: {req}"
     );
     assert!(
-        req.contains(r#""id":"call-r1","name":"read_file""#),
-        "工具调用声明在场: {req}"
+        req.contains(
+            r#""tool_calls":[{"id":"call-r1","type":"function","function":{"name":"read_file""#
+        ),
+        "工具调用声明在场（OpenAI 形态，直连上游的线上字节）: {req}"
     );
     assert!(
-        req.contains(r#""toolCallId":"call-r1""#),
+        req.contains(r#""role":"tool","content":"#) && req.contains(r#""tool_call_id":"call-r1""#),
         "工具结果归属 id 应为裸调用 id: {req}"
     );
     assert!(
@@ -1733,8 +1695,6 @@ fn e2e_model_context_window_notification_takes_effect() {
 
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
         .env("BBC_RT_DATA_DIR", tmp.path())
-        .env("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"))
-        .env("BBC_RT_TOKEN", "e2e-token")
         .current_dir(tmp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1782,6 +1742,12 @@ fn e2e_model_context_window_notification_takes_effect() {
     );
     let _ = until(&pump, "initialize.result", &mut seen);
     let _ = until(&pump, "runtime.ready", &mut seen);
+    // 模型供应商清单（2026-12-06 模型直连）：宿主经 stdin 帧下发，环境变量入口已退役
+    send_msg(
+        &mut stdin,
+        "h-1-providers",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
     // 通报先于 session.start 到达：进待套用表，装载时套用
     send_msg(
         &mut stdin,
@@ -1800,7 +1766,7 @@ fn e2e_model_context_window_notification_takes_effect() {
             session_id: "sess-e2e-win".into(),
             workspace: tmp.path().to_string_lossy().into_owned(),
             mode: bbrt_protocol::PermissionMode::Ask,
-            model: Some("p:3:glm-5.4".into()),
+            model: Some("p:p1:glm-5.4".into()),
             skills: vec![],
             history_ref: None,
             title: None,
@@ -1813,7 +1779,9 @@ fn e2e_model_context_window_notification_takes_effect() {
     let _ = until(&pump, "session.ready", &mut seen);
     let applied = wait_log("[budget] session=sess-e2e-win");
     assert!(
-        applied.contains("工作窗口 1024k") && applied.contains("直达引用") && applied.contains("会话装载时生效"),
+        applied.contains("工作窗口 1024k")
+            && applied.contains("直达引用")
+            && applied.contains("会话装载时生效"),
         "装载时应套用装载前通报的窗口: {applied}"
     );
 
@@ -1832,6 +1800,544 @@ fn e2e_model_context_window_notification_takes_effect() {
     assert!(
         rejected.contains("session=sess-e2e-win") && rejected.contains("glm-4.7"),
         "未响应过的会话不应采信上游回报名来源的窗口: {rejected}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 进程级端到端·尚未配置供应商（2026-12-06 模型直连）：清单未下发时发消息 →
+/// 不联网、以 8013 收口（detail.reason=not_configured，可续跑，不编造供应商）→
+/// 宿主下发清单 → session.resume 续跑成功。首次使用的真实路径：「去配置」回来点
+/// 重试即可接着跑
+#[test]
+fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+    {
+        let hits = Arc::clone(&hits);
+        let reply = format!(
+            "{}{}",
+            sse_line(r#"{"choices":[{"delta":{"content":"配好了"},"finish_reason":"stop"}]}"#),
+            sse_line("[DONE]")
+        );
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                if read_http_request(&mut s).is_err() {
+                    continue;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                write_sse(&mut s, &reply);
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    let sid = "sess-e2e-8013";
+
+    // ① 握手（不下发清单）② 会话 ③ 用户输入
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: sid.into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: None,
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: sid.into(),
+            text: "帮我看看这个项目".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+
+    // ④ 8013：不重试、可续跑、定位行不编造供应商
+    let err = until(&pump, "error", &mut seen);
+    assert_eq!(err.payload.get("code").and_then(|c| c.as_u64()), Some(8013));
+    let turn = err.payload.get("turn").expect("错误事件应带回合级信息");
+    assert_eq!(
+        turn.get("reason").and_then(|r| r.as_str()),
+        Some("gateway_rejected")
+    );
+    assert_eq!(turn.get("resumable").and_then(|r| r.as_bool()), Some(true));
+    assert_eq!(turn.get("attempts").and_then(|a| a.as_u64()), Some(0));
+    let detail = err.payload.get("detail").expect("模型错误应带结构化详情");
+    assert_eq!(
+        detail.get("reason").and_then(|r| r.as_str()),
+        Some("not_configured")
+    );
+    assert!(
+        detail.get("provider").is_none(),
+        "未配置时不编造供应商：{detail}"
+    );
+    assert!(detail.get("host").is_none(), "{detail}");
+    assert_eq!(
+        err.payload.get("message").and_then(|m| m.as_str()),
+        Some("尚未配置模型供应商")
+    );
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("gateway_rejected"))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "未配置供应商时不联网");
+
+    // ⑤ 用户去设置页配好供应商 → ⑥ 点「重试」：续跑成功，这一发才打到上游
+    send_msg(
+        &mut stdin,
+        "h-4",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
+    send_msg(
+        &mut stdin,
+        "h-5",
+        &HostToRuntime::SessionResume {
+            session_id: sid.into(),
+        },
+    );
+    let delta = until(&pump, "stream.delta", &mut seen);
+    assert_eq!(
+        delta.payload.get("delta").and_then(|d| d.as_str()),
+        Some("配好了")
+    );
+    let _ = until(&pump, "stream.done", &mut seen);
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("completed"))
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "续跑那一发应打到上游");
+
+    // 重开回放：8013 的 turn.error 带结构化详情（错误卡与直播同源）
+    send_msg(
+        &mut stdin,
+        "h-6",
+        &HostToRuntime::SessionHistory {
+            session_id: sid.into(),
+        },
+    );
+    let hist = until(&pump, "session.history.result", &mut seen);
+    let items = hist
+        .payload
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let replayed: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|it| it.get("kind").and_then(|k| k.as_str()) == Some("error"))
+        .collect();
+    assert!(
+        replayed.iter().any(|it| it
+            .get("detail")
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.as_str())
+            == Some("not_configured")),
+        "历史投影的错误条目应带 detail：{items:?}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 进程级端到端·测试连接（2026-12-06 模型直连）：`model.probe` 请求 → 回执
+/// `model.probe.result`（reply_to 指回请求 id）。探测在后台线程跑、不占主循环——
+/// 上游迟迟不回的探测进行中，ping 照常应答（探测可能等满 30s 连接超时，占住主循环
+/// 的话宿主 5s 就判不健康）。两种结果：有效（带模型数）/ 被拒（密钥无效，按类别
+/// 给原因）。请求形态：GET {baseUrl}/models，密钥只进 Authorization 头
+#[test]
+fn e2e_model_probe_reports_status_without_blocking_main_loop() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_req: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(vec![]));
+    {
+        let seen_req = Arc::clone(&seen_req);
+        thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut s) = stream else { break };
+                let Ok(text) = read_http_request_text(&mut s) else {
+                    continue;
+                };
+                let path = text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let auth = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_default();
+                seen_req.lock().unwrap().push((path, auth.clone()));
+                // 首个请求故意拖住：期间主循环必须还能应答 ping
+                if n == 0 {
+                    thread::sleep(Duration::from_millis(800));
+                }
+                let (status, body) = if auth.ends_with(E2E_KEY) {
+                    (
+                        200u16,
+                        r#"{"object":"list","data":[{"id":"glm-5.4"},{"id":"glm-4.7"}]}"#
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        401u16,
+                        r#"{"error":{"message":"Invalid API key","type":"authentication_error"}}"#
+                            .to_string(),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+                let _ = s.flush();
+            }
+        });
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    send_msg(
+        &mut stdin,
+        "probe-ok",
+        &HostToRuntime::ModelProbe {
+            base_url: base_url.clone(),
+            api_key: E2E_KEY.into(),
+            // 用户声明的接口习惯；回执原样带回（界面显示「将按智谱的习惯处理」）
+            profile: "zhipu".into(),
+        },
+    );
+    // 探测进行中（上游拖住 800ms）：ping 应先于探测回执照常应答
+    send_msg(&mut stdin, "ping-1", &HostToRuntime::Ping);
+    let pong = until(&pump, "pong", &mut seen);
+    assert_eq!(pong.reply_to.as_deref(), Some("ping-1"));
+    let ok = until(&pump, "model.probe.result", &mut seen);
+    assert!(
+        !seen.iter().any(|e| e.msg_type == "model.probe.result"),
+        "ping 应先于探测回执到达（主循环不被探测占住）：{:?}",
+        seen.iter().map(|e| e.msg_type.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(ok.reply_to.as_deref(), Some("probe-ok"));
+    assert_eq!(
+        ok.payload.get("status").and_then(|s| s.as_str()),
+        Some("ok")
+    );
+    assert_eq!(
+        ok.payload.get("modelCount").and_then(|v| v.as_u64()),
+        Some(2)
+    );
+    // 清单随回执带回（界面「测试连接并拉取模型」的点选候选）
+    assert_eq!(
+        ok.payload.get("models"),
+        Some(&serde_json::json!(["glm-5.4", "glm-4.7"]))
+    );
+    assert!(
+        ok.payload
+            .get("elapsedMs")
+            .and_then(|v| v.as_u64())
+            .is_some(),
+        "{}",
+        ok.payload
+    );
+    assert!(ok.payload.get("error").is_none(), "{}", ok.payload);
+    assert_eq!(
+        ok.payload.get("profile").and_then(|p| p.as_str()),
+        Some("zhipu"),
+        "回执应带解析出的接口习惯：{}",
+        ok.payload
+    );
+
+    // 密钥无效 → 被拒，按类别给原因（界面据此出标题与「去设置」）
+    send_msg(
+        &mut stdin,
+        "probe-bad",
+        &HostToRuntime::ModelProbe {
+            base_url,
+            api_key: "sk-wrong-key-000000".into(),
+            // 没声明接口习惯：按地址识别，认不出是通用兼容
+            profile: String::new(),
+        },
+    );
+    let bad = until(&pump, "model.probe.result", &mut seen);
+    assert_eq!(bad.reply_to.as_deref(), Some("probe-bad"));
+    assert_eq!(
+        bad.payload.get("status").and_then(|s| s.as_str()),
+        Some("rejected")
+    );
+    let error = bad.payload.get("error").expect("失败应带原因");
+    assert_eq!(error.get("reason").and_then(|r| r.as_str()), Some("auth"));
+    assert_eq!(
+        bad.payload.get("profile").and_then(|p| p.as_str()),
+        Some("generic")
+    );
+    let message = error
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or_default();
+    assert!(
+        message.contains("密钥无效或无权限") && message.contains("Invalid API key"),
+        "{message}"
+    );
+    assert!(bad.payload.get("modelCount").is_none(), "{}", bad.payload);
+
+    // 请求形态：GET {baseUrl}/models，密钥只在 Authorization 头
+    let reqs = seen_req.lock().unwrap().clone();
+    assert_eq!(
+        reqs,
+        vec![
+            (
+                "/v1/models".to_string(),
+                format!("Authorization: Bearer {E2E_KEY}")
+            ),
+            (
+                "/v1/models".to_string(),
+                "Authorization: Bearer sk-wrong-key-000000".to_string()
+            ),
+        ]
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 进程级端到端·失效模型引用自愈（2026-12-06 模型直连）：旧会话指向的供应商已不在
+/// 清单里（服务端时代的数字 ID、被删的供应商）→ 发消息时回落本地默认模型并上行
+/// model.switched{model:null, reason:stale}，请求打得到默认供应商且用的是默认模型；
+/// 库里的会话模型同步改掉（重开会话不再指向已删的供应商）
+#[test]
+fn e2e_stale_model_ref_heals_to_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = Arc::new(Mutex::new(vec![format!(
+        "{}{}",
+        sse_line(r#"{"choices":[{"delta":{"content":"回落成功"},"finish_reason":"stop"}]}"#),
+        sse_line("[DONE]")
+    )]));
+    {
+        let captured = Arc::clone(&captured);
+        let script = Arc::clone(&script);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let Some(resp) = script.lock().unwrap().pop() else {
+                    break;
+                };
+                match read_http_request_body(&mut s) {
+                    Ok(body) => captured.lock().unwrap().push(body),
+                    Err(_) => continue,
+                }
+                write_sse(&mut s, &resp);
+            }
+        });
+    }
+
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_bbrt"))
+        .env("BBC_RT_DATA_DIR", tmp.path())
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("拉起 bbrt 进程");
+    let mut stdin = child.stdin.take().unwrap();
+    let pump = spawn_line_pump(child.stdout.take().unwrap());
+    let mut seen: Vec<Envelope> = vec![];
+    let sid = "sess-e2e-stale";
+
+    send_msg(
+        &mut stdin,
+        "h-1",
+        &HostToRuntime::Initialize {
+            protocol_version: 1,
+            capabilities: vec!["session".into()],
+            data_dir: tmp.path().to_string_lossy().into_owned(),
+            proxy_config: None,
+        },
+    );
+    let _ = until(&pump, "initialize.result", &mut seen);
+    let _ = until(&pump, "runtime.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-1p",
+        &providers_msg(&format!("http://127.0.0.1:{port}"), E2E_KEY),
+    );
+    // 旧会话：模型引用指向清单里不存在的供应商
+    send_msg(
+        &mut stdin,
+        "h-2",
+        &HostToRuntime::SessionStart {
+            session_id: sid.into(),
+            workspace: tmp.path().to_string_lossy().into_owned(),
+            mode: bbrt_protocol::PermissionMode::Ask,
+            model: Some("p:9:gone-model".into()),
+            skills: vec![],
+            history_ref: None,
+            title: None,
+            unattended: false,
+            origin: None,
+            conv_id: None,
+            conv_type: None,
+        },
+    );
+    let _ = until(&pump, "session.ready", &mut seen);
+    send_msg(
+        &mut stdin,
+        "h-3",
+        &HostToRuntime::UserMessage {
+            session_id: sid.into(),
+            text: "说点什么".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+        },
+    );
+
+    // 回合开始即自愈：前端 chip 同步到默认模型
+    let switched = until(&pump, "model.switched", &mut seen);
+    assert_eq!(
+        switched.payload.get("sessionId").and_then(|s| s.as_str()),
+        Some(sid)
+    );
+    assert_eq!(
+        switched.payload.get("reason").and_then(|r| r.as_str()),
+        Some("stale"),
+        "{}",
+        switched.payload
+    );
+    assert!(
+        matches!(
+            switched.payload.get("model"),
+            None | Some(serde_json::Value::Null)
+        ),
+        "回落默认模型：model 应为空：{}",
+        switched.payload
+    );
+    let delta = until(&pump, "stream.delta", &mut seen);
+    assert_eq!(
+        delta.payload.get("delta").and_then(|d| d.as_str()),
+        Some("回落成功")
+    );
+    let _ = until(&pump, "stream.done", &mut seen);
+    let idle = until(&pump, "session.state", &mut seen);
+    assert_eq!(
+        (
+            idle.payload.get("state").and_then(|s| s.as_str()),
+            idle.payload.get("reason").and_then(|r| r.as_str()),
+        ),
+        (Some("idle"), Some("completed")),
+        "失效引用不再以 8013 撞墙：{:?}",
+        seen.iter().map(|e| e.msg_type.as_str()).collect::<Vec<_>>()
+    );
+    // 请求打到了默认供应商，用的是默认模型
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1, "恰好一次模型请求");
+    assert!(
+        bodies[0].contains(r#""model":"test-model""#),
+        "应使用本地默认模型：{}",
+        bodies[0]
+    );
+
+    // 库里同步：会话行的 modelOverride 清空（重开会话的兜底数据源）
+    send_msg(
+        &mut stdin,
+        "h-4",
+        &HostToRuntime::SessionList { limit: None },
+    );
+    let listed = until(&pump, "session.listed", &mut seen);
+    let row = listed
+        .payload
+        .get("items")
+        .and_then(|i| i.as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(sid))
+        })
+        .unwrap_or_else(|| panic!("清单应含该会话: {}", listed.payload));
+    assert!(
+        matches!(
+            row.get("modelOverride"),
+            None | Some(serde_json::Value::Null)
+        ),
+        "自愈后库里的会话模型应为空：{row}"
     );
 
     let _ = child.kill();

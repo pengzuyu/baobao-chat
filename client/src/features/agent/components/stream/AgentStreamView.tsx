@@ -49,9 +49,11 @@ export interface AgentStreamViewProps {
   canEditMessages?: boolean;
   /** 当前编辑态指向的用户条目 key（该气泡操作条常显+编辑钮高亮） */
   editingUserKey?: string;
+  /** 流归属的会话（错误卡「换模型」动作切的是它；缺省不出该动作） */
+  sessionId?: string;
 }
 
-export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry, onEditMessage, canEditMessages = false, editingUserKey }: AgentStreamViewProps) {
+export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry, onEditMessage, canEditMessages = false, editingUserKey, sessionId }: AgentStreamViewProps) {
   const { head, turns } = useMemo(() => groupTurns(items), [items]);
   return (
     <>
@@ -74,6 +76,7 @@ export function AgentStreamView({ items, onRespond, active = false, onShareTurn,
             onRespond={onRespond}
             onRetry={i === turns.length - 1 ? onRetry : undefined}
             onShare={onShareTurn}
+            sessionId={sessionId}
           />
         </Fragment>
       ))}

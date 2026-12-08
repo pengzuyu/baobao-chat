@@ -89,18 +89,10 @@ func newFixture(adminAccounts []string) (*Service, *orgrepo.Memory, adminrepo.Re
 		MsgsSince:        func(context.Context, int64, time.Time) (int64, error) { return 5, nil },
 		KBDocs:           func(context.Context, int64) (int64, error) { return 3, nil },
 		FileBytes:        func(context.Context, int64) (int64, error) { return 1024, nil },
-		UsageRows: func(_ context.Context, _ int64, _ int) ([]adminapi.UsageRow, error) {
-			return []adminapi.UsageRow{
-				{Date: "2026-11-06", Tier: "fast", Scene: "chat", Requests: 3, PromptTokens: 30, CompletionTokens: 20, TotalTokens: 50},
-				{Date: "2026-11-06", Tier: "embed", Scene: "embed", Requests: 2, TotalTokens: 40},
-				{Date: "2026-11-07", Tier: "fast", Scene: "chat", Requests: 4, TotalTokens: 60},
-			}, nil
-		},
-		UsageMode:      "memory",
-		KickUser:       fx.kick,
-		RevokeSessions: fx.revoke,
-		AdminAccounts:  adminAccounts,
-		NotifyUser:     fx.notify,
+		KickUser:         fx.kick,
+		RevokeSessions:   fx.revoke,
+		AdminAccounts:    adminAccounts,
+		NotifyUser:       fx.notify,
 	})
 	return svc, orgRepo, store, fx
 }
@@ -132,12 +124,6 @@ func TestDashboard(t *testing.T) {
 	}
 	if d.UsersTotal != 2 || d.OnlineNow != 2 || d.SessionsToday != 1 || d.MsgsToday != 5 || d.KBDocs != 3 || d.FileStorageBytes != 1024 {
 		t.Fatalf("指标不符: %+v", d)
-	}
-	if len(d.AITokensTrend) != 2 || d.AITokensTrend[0].Date != "2026-11-06" {
-		t.Fatalf("趋势应两日升序: %+v", d.AITokensTrend)
-	}
-	if d.AITokensTrend[1].TotalTokens != 60 {
-		t.Fatalf("末日 tokens=60, got %d", d.AITokensTrend[1].TotalTokens)
 	}
 }
 
@@ -255,29 +241,6 @@ func TestSensitiveWordCRUDAndHotSource(t *testing.T) {
 	audit, _ := svc.ListAudit(ctx, 1, 0, 20)
 	if len(audit.Items) != 2 {
 		t.Fatalf("词库写操作应记 2 条审计: %d", len(audit.Items))
-	}
-}
-
-func TestUsageSummary(t *testing.T) {
-	svc, _, _, _ := newFixture(nil)
-	u, err := svc.UsageSummary(context.Background(), 1, 7)
-	if err != nil {
-		t.Fatalf("UsageSummary: %v", err)
-	}
-	if u.Mode != "memory" || len(u.Daily) != 2 {
-		t.Fatalf("日粒度应 2 行: %+v", u.Daily)
-	}
-	if u.Daily[0].Date != "2026-11-06" || u.Daily[0].Requests != 5 || u.Daily[0].TotalTokens != 90 {
-		t.Fatalf("2026-11-06 聚合不符: %+v", u.Daily[0])
-	}
-	if u.Total.Requests != 9 || u.Total.TotalTokens != 150 {
-		t.Fatalf("总计不符: %+v", u.Total)
-	}
-	if len(u.ByTier) != 2 || u.ByTier[0].Key != "fast" { // fast 110 > embed 40
-		t.Fatalf("tier 汇总应 fast 居前: %+v", u.ByTier)
-	}
-	if len(u.ByScene) != 2 {
-		t.Fatalf("scene 汇总应 2 行: %+v", u.ByScene)
 	}
 }
 
@@ -466,35 +429,21 @@ func TestBatchImportUsers(t *testing.T) {
 }
 
 func TestAgentGovernance(t *testing.T) {
-	svc, _, _, fx := newFixture([]string{"alice"})
+	// 2026-12-06 模型直连：活跃用户列表与按人撤销通道随服务端 AI 网关退役，
+	// 本域只剩平台总闸——查询态（空串 operator）不改；写态切换+审计
+	svc, _, _, _ := newFixture([]string{"alice"})
 	ctx := context.Background()
-	// 计量闭包注入（重建 service 携带闭包与副作用计数）
-	svc2 := svc // 复用既有 opts？——直接测既有 svc（AgentUsage nil=空列表）
-	users, err := svc2.ListAgentUsers(ctx, 1)
-	if err != nil || len(users) != 0 {
-		t.Fatalf("nil 闭包应空列表: %v %+v", err, users)
-	}
-	// revoke：吊销+踢线副作用（fixture effectCounter 计数）
-	_ = fx
-	if err := svc2.RevokeAgentAccess(ctx, 1, "10001", "10002"); err != nil {
-		t.Fatalf("revoke: %v", err)
-	}
-	// killswitch：查询态（空串 operator）不改；写态切换+审计
-	on, err := svc2.AgentKillswitch(ctx, 1, "", true)
+	on, err := svc.AgentKillswitch(ctx, 1, "", true)
 	if err != nil || on {
 		t.Fatalf("查询态不应翻转: %v %v", on, err)
 	}
-	on, err = svc2.AgentKillswitch(ctx, 1, "10001", true)
-	if err != nil || !on || !svc2.AgentKillOn() {
+	on, err = svc.AgentKillswitch(ctx, 1, "10001", true)
+	if err != nil || !on || !svc.AgentKillOn() {
 		t.Fatalf("写态应开启: %v", on)
 	}
-	on, _ = svc2.AgentKillswitch(ctx, 1, "10001", false)
+	on, _ = svc.AgentKillswitch(ctx, 1, "10001", false)
 	if on {
 		t.Fatal("应可关闭")
-	}
-	// 非法 uid 拒绝
-	if err := svc2.RevokeAgentAccess(ctx, 1, "10001", ""); err == nil {
-		t.Fatal("空 uid 应拒")
 	}
 }
 

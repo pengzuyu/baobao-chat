@@ -124,6 +124,7 @@ pub(crate) fn send_error<T: Read + Write>(
         fatal,
         session_id: None,
         turn: None,
+        detail: None,
     };
     transport.send(&Envelope::wrap(PROTOCOL_VERSION, ids.next_id(), &err)?)
 }

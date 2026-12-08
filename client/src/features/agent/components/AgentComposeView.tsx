@@ -9,6 +9,9 @@
  *   常用模型（2026-11-26 选择即记住：初值=常用值，选择同步落盘）；首建生效；会话建立后由
  *   store setMode/switchModel 接管，
  *   控件与会话视图同款（Dropdown+ModelThinkPicker，full-auto 二次确认）
+ * - 未配置引导（2026-12-06 模型直连）：本机供应商清单为空、或选「默认」但默认模型
+ *   未设置时，顶部出提示条 + 「去配置」（不做全屏向导，不拦发送——发出去会以 8013
+ *   收口，错误卡同样带「去配置」与重试入口）
  * - 草稿保持（2026-12-02 用户报修「已输入/已选模式，切到其它页面或会话就消失了」）：
  *   文字/附件/模式按 workspace 键存 store（draftKeyForNew，与 Composer 同键）——切走
  *   回来原样恢复，任务与各项目的草稿互不带入；首条消息发出即整份作废（模式回默认档）。
@@ -21,33 +24,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Alert, Dropdown, Flex, Modal, Typography, theme, type MenuProps } from 'antd';
-import { FolderOpen, ShieldCheck } from 'lucide-react';
+import { FolderOpen, Settings2, ShieldCheck } from 'lucide-react';
 import { Button } from '../../../shared/ui/Button';
 import { draftKeyForNew, useAgentStore } from '../store/agent';
 import { AGENT_MODE_OPTIONS, DEFAULT_PERMISSION_MODE } from '../bridge/types';
 import type { AttachmentPayload, PermissionMode } from '../bridge/types';
 import { ModelThinkPicker } from './ModelThinkPicker';
 import { Composer } from './Composer';
-import { DEFAULT_MODEL_KEY } from '../utils/modelPref';
+import { DEFAULT_MODEL_KEY, defaultModelResolvable } from '../utils/modelPref';
 import { displayPath } from '../utils/displayPath';
 import type { PluginCommand } from '../../eco/api/plugins';
-import type { ModelProviders } from '../utils/modelPref';
 
 interface AgentComposeViewProps {
   /** 工作目录（项目会话=绝对路径；''=任务会话，页上不显示所属项目） */
   workspace: string;
-  /** 模型选项（公司级 shared + 我的 BYOK；页面层拉取后注入） */
-  aiProviders: ModelProviders;
   /** 插件斜杠命令表（/ 唤起；空表=功能关闭） */
   pluginCommands: PluginCommand[];
 }
 
-export function AgentComposeView({ workspace, aiProviders, pluginCommands }: AgentComposeViewProps) {
+export function AgentComposeView({ workspace, pluginCommands }: AgentComposeViewProps) {
   const navigate = useNavigate();
   const { token } = theme.useToken();
   const createSession = useAgentStore((s) => s.createSession);
   const sendText = useAgentStore((s) => s.sendText);
   const workspaces = useAgentStore((s) => s.workspaces);
+  // 未配置判定读 store 清单（工作台页面挂载时已 loadProviders）
+  const providers = useAgentStore((s) => s.providers);
+  const defaultModel = useAgentStore((s) => s.defaultModel);
+  const bridgeKind = useAgentStore((s) => s.bridgeKind);
+  const loadProviders = useAgentStore((s) => s.loadProviders);
+  useEffect(() => {
+    void loadProviders();
+  }, [loadProviders]);
 
   // 权限模式/模型=本页草稿态：随 createSession 落到新会话（模式默认档=自主）。
   // 模式存 store 草稿（按 workspace 键，与 Composer 的文字/附件同键）：切走回来保持；
@@ -56,7 +64,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
   const mode = useAgentStore((s) => s.drafts[draftKey]?.mode) ?? DEFAULT_PERMISSION_MODE;
   const patchDraft = useAgentStore((s) => s.patchDraft);
   const setMode = useCallback((next: PermissionMode) => patchDraft(draftKey, { mode: next }), [draftKey, patchDraft]);
-  // 模型草稿初值=本地常用模型（2026-11-26 选择即记住：'default'=公司默认档 /
+  // 模型草稿初值=本地常用模型（2026-11-26 选择即记住：'default'=默认模型 /
   // 'p:<id>:<model>'=直达引用）；常用值被失效自愈改写时草稿跟随，用户手选后不再覆盖
   const modelPref = useAgentStore((s) => s.modelPref);
   const setModelPref = useAgentStore((s) => s.setModelPref);
@@ -105,7 +113,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
     onClick: ({ key }) => doSetMode(key as PermissionMode),
   };
 
-  /** 模型选择草稿：'default'=公司默认档 / p:<id>:<model>=直达引用；选择即记住（落常用值） */
+  /** 模型选择草稿：'default'=默认模型 / p:<id>:<model>=直达引用；选择即记住（落常用值） */
   const onSelectModel = useCallback(
     (key: string) => {
       setModelTouched(true);
@@ -124,7 +132,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
       setSending(true);
       setSendError(null);
       try {
-        // 模型草稿：公司默认=显式 null（本页草稿即最终选择，不再叠常用值）；
+        // 模型草稿：默认=显式 null（本页草稿即最终选择，不再叠常用值）；
         // 直达引用原样透传（选项来自当前供应商清单）
         const meta = await createSession({
           workspace,
@@ -145,6 +153,16 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
   );
 
   const modeOption = AGENT_MODE_OPTIONS.find((m) => m.value === mode);
+  // 未配置提示（2026-12-06 模型直连）：只在真实宿主下判定——mock 桥没有本机清单，
+  // 预览环境不该被拦。清单未加载（未登录等）不下结论
+  const setupMissing =
+    bridgeKind === 'tauri' && providers !== undefined
+      ? providers.length === 0
+        ? 'no-providers'
+        : modelChoice === DEFAULT_MODEL_KEY && !defaultModelResolvable(providers, defaultModel)
+          ? 'no-default'
+          : null
+      : null;
   // 项目名：登记表优先，兜底路径末段（兼容 Windows 反斜杠）；任务会话（workspace=''）不渲染该行
   const projectName = workspace
     ? (workspaces.find((w) => w.path === workspace)?.name ?? workspace.split(/[\\/]/).filter(Boolean).pop() ?? workspace)
@@ -164,6 +182,25 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
         overflowY: 'auto',
       }}
     >
+      {setupMissing ? (
+        <Alert
+          type="warning"
+          showIcon
+          data-testid="compose-setup-hint"
+          style={{ width: '100%', maxWidth: 760 }}
+          message={setupMissing === 'no-providers' ? '尚未配置模型供应商，Agent 暂不可用' : '尚未设置默认模型'}
+          description={
+            setupMissing === 'no-providers'
+              ? '添加一个模型供应商（Base URL、API Key、模型）后即可使用；也可以先写好任务，配置完再发。'
+              : '选「默认」需要先指定默认模型：在下方模型菜单里直接选一个，或到设置里点「设为默认模型」。'
+          }
+          action={
+            <Button size="small" icon={<Settings2 size={13} aria-hidden />} onClick={() => navigate('/agent/settings?focus=providers')}>
+              去配置
+            </Button>
+          }
+        />
+      ) : null}
       {workspace && projectName ? (
         <Flex align="center" gap={6} title={displayPath(workspace)} style={{ color: token.colorTextSecondary, fontSize: 13, maxWidth: '100%' }}>
           <FolderOpen size={14} aria-hidden />
@@ -192,7 +229,7 @@ export function AgentComposeView({ workspace, aiProviders, pluginCommands }: Age
               </Button>
             </Dropdown>
           }
-          modelPicker={<ModelThinkPicker providers={aiProviders} value={modelChoice} onSelect={onSelectModel} />}
+          modelPicker={<ModelThinkPicker value={modelChoice} onSelect={onSelectModel} />}
         />
       </div>
     </div>

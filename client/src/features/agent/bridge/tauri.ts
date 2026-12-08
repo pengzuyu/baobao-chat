@@ -35,7 +35,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { parseToolArgs } from './types';
+import { parseErrorDetail, parseToolArgs } from './types';
 import type {AgentBridge,
   AgentEvent,
   AgentSessionMeta,
@@ -89,7 +89,7 @@ interface SessionRow {
   title: string;
   workspace: string;
   mode: PermissionMode;
-  /** 0023 模型直达引用（agent_session.model_override）；缺省=公司默认档
+  /** 0023 模型直达引用（agent_session.model_override）；缺省=默认模型
    *  （2026-11-26 单档化：档位列已退役，会话行里不再有该键） */
   model_override?: string;
   /** 场景形态（2026-12-01 贯通；老壳/老协议行可缺——mapSession 归一 undefined 走映射兜底） */
@@ -197,7 +197,7 @@ export class TauriAgentBridge implements AgentBridge {
       workspaceId: workspace,
       form: 'workbench',
       mode,
-      // 0023 模型直达引用（p:<id>:<model>）；缺省=公司默认档（宿主命令透传 Runtime session.start）。
+      // 0023 模型直达引用（p:<id>:<model>）；缺省=默认模型（宿主命令透传 Runtime session.start）。
       // 2026-11-26 单档化：不再下发档位键
       model: model ?? null,
       title: title ?? null,
@@ -239,7 +239,7 @@ export class TauriAgentBridge implements AgentBridge {
   }
 
   async switchModel(sessionId: string, model?: string): Promise<void> {
-    // 回执经 agent://event 的 model.switched 镜像事件（model 缺省=回公司默认档）
+    // 回执经 agent://event 的 model.switched 镜像事件（model 缺省=回默认模型）
     await invoke('agent_switch_model', { sessionId, model: model ?? null });
   }
 
@@ -383,7 +383,7 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
       return { type: 'stateChanged', sessionId: sid, state: 'idle' };
     case 'session.ended':
       return { type: 'sessionEnded', sessionId: sid, summary: str(raw.summary) };
-    // 协议级错误（8011 模型不可用/流中断、8010 超限等；session_id 可空=全局错误）
+    // 协议级错误（8011 模型错误、8010 上下文超限、8013 未配置供应商；session_id 可空=全局错误）
     // 回合内自动重试（2026-12-02）：前端丢弃半截流式段并出「正在重试」提示
     case 'stream.retry':
       return {
@@ -403,6 +403,8 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         phase: raw.phase === 'done' ? 'done' : 'start',
         freedTokens: num(raw.freed_tokens),
         degraded: raw.degraded === true,
+        // 摘要失败的原因（2026-12-06 透出：此前 degraded 落到壳就被丢，前端只看到「压缩失败」）
+        degradedReason: typeof raw.degraded_reason === 'string' && raw.degraded_reason ? raw.degraded_reason : undefined,
       };
     case 'error': {
       const t = raw.turn as Partial<TurnEndInfo> | undefined;
@@ -410,7 +412,16 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         t && typeof t.reason === 'string'
           ? { reason: t.reason, steps: Number(t.steps ?? 0), attempts: Number(t.attempts ?? 0), resumable: t.resumable === true }
           : undefined;
-      return { type: 'error', sessionId: sid, code: num(raw.code), message: str(raw.message), fatal: raw.fatal === true, turn };
+      // 模型错误的结构化详情（2026-12-06）：壳已递归转 snake_case，parseErrorDetail 两种键名都认
+      return {
+        type: 'error',
+        sessionId: sid,
+        code: num(raw.code),
+        message: str(raw.message),
+        fatal: raw.fatal === true,
+        turn,
+        detail: parseErrorDetail(raw.detail),
+      };
     }
     case 'tool.call':
       return {
@@ -489,7 +500,8 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
       return {
         type: 'modelSwitched',
         sessionId: sid,
-        // 单档化：壳→RT 的 model.switched 不再带档位 from/to；model 缺席=公司默认档
+        // 单档化：壳→RT 的 model.switched 不再带档位 from/to；model 缺席=默认模型
+        // （reason=stale：原模型已不在清单，运行时自愈回默认——2026-12-06）
         modelOverride: raw.model ? str(raw.model) : undefined,
         reason: str(raw.reason),
       };

@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,14 +26,12 @@ import (
 // Options 装配项（main 注入；跨域闭包 + 管理员白名单）
 type Options struct {
 	// ── 跨域统计闭包（缺省=该指标报 0，页面卡显示「—」由端侧处理）──
-	UsersTotal       func(ctx context.Context, tenantID int64) (int64, error)                         // org 用户总数
-	OnlineNow        func() int64                                                                     // hub 连接数（非去重用户）
-	ConvsActiveSince func(ctx context.Context, tenantID int64, since time.Time) (int64, error)        // message 活跃会话
-	MsgsSince        func(ctx context.Context, tenantID int64, since time.Time) (int64, error)        // message 消息数
-	KBDocs           func(ctx context.Context, tenantID int64) (int64, error)                         // kb 文档数
-	FileBytes        func(ctx context.Context, tenantID int64) (int64, error)                         // file 存储量
-	UsageRows        func(ctx context.Context, tenantID int64, days int) ([]adminapi.UsageRow, error) // 用量原始行（pg=ai_usage_hourly / memory=Meter）
-	UsageMode        string                                                                           // "pg" | "memory"（UsageSummary.mode 透出）
+	UsersTotal       func(ctx context.Context, tenantID int64) (int64, error)                  // org 用户总数
+	OnlineNow        func() int64                                                              // hub 连接数（非去重用户）
+	ConvsActiveSince func(ctx context.Context, tenantID int64, since time.Time) (int64, error) // message 活跃会话
+	MsgsSince        func(ctx context.Context, tenantID int64, since time.Time) (int64, error) // message 消息数
+	KBDocs           func(ctx context.Context, tenantID int64) (int64, error)                  // kb 文档数
+	FileBytes        func(ctx context.Context, tenantID int64) (int64, error)                  // file 存储量
 
 	// ── 写路径副作用闭包 ──
 	// KickUser 禁用即踢线：hub 按 uid 断开全部 WS 连接；返回断开连接数（审计留痕）
@@ -70,8 +67,6 @@ type Options struct {
 	// MailDomain 生成邮箱后缀（2026-11-18 批量导入 工号@邮件域；main 注入 cfg.MailDomain；
 	// 空=bbc.io——与 /setup 首超管邮箱同源）
 	MailDomain string
-	// AgentUsage Agent 计量聚合闭包（PAD-14；main 注入 aigw Meter Snapshot 按用户聚合；nil=空列表）
-	AgentUsage func(tenantID int64) []AgentUsageRow
 	// KBSpaces KB 空间总览闭包（PAD-10；main 注入 kb repo 全量空间+文档数；nil=空列表）
 	KBSpaces func() []KBSpaceClosure
 	// KBGovern KB 治理写闭包（D8；main 注 kb 域——archived 即刻生效于检索/浏览）
@@ -84,9 +79,6 @@ type Options struct {
 func (o *Options) fillDefaults() {
 	if o.Now == nil {
 		o.Now = time.Now
-	}
-	if o.UsageMode == "" {
-		o.UsageMode = "memory"
 	}
 	if o.MailDomain == "" {
 		o.MailDomain = "bbc.io"
@@ -234,33 +226,14 @@ func (s *Service) Dashboard(ctx context.Context, tenantID int64) (*adminapi.Dash
 		fileBytes, _ = s.opts.FileBytes(ctx, tenantID)
 	}
 
-	// 今日 AI + 趋势共用一次用量拉取（近 7 日）
-	aiToday := adminapi.AITodayStat{}
-	trend := []adminapi.TrendPoint{}
-	if s.opts.UsageRows != nil {
-		if rows, err := s.opts.UsageRows(ctx, tenantID, 7); err == nil {
-			agg := aggregateDaily(rows)
-			today := now.UTC().Format("2006-01-02")
-			for _, date := range sortedDates(agg) {
-				d := agg[date]
-				trend = append(trend, adminapi.TrendPoint{Date: date, TotalTokens: d.tokens})
-				if date == today {
-					aiToday.Requests = d.requests
-					aiToday.TotalTokens = d.tokens
-				}
-			}
-		}
-	}
 	return &adminapi.Dashboard{
 		AsOf:             now.UTC().Format(time.RFC3339),
 		UsersTotal:       usersTotal,
 		OnlineNow:        safe(func() int64 { return int64(s.opts.OnlineNow()) }),
 		SessionsToday:    sessions,
 		MsgsToday:        msgs,
-		AIToday:          aiToday,
 		KBDocs:           kbDocs,
 		FileStorageBytes: fileBytes,
-		AITokensTrend:    trend,
 	}, nil
 }
 
@@ -586,68 +559,6 @@ func (s *Service) DeleteSensitiveWord(ctx context.Context, tenantID int64, opera
 	return nil
 }
 
-// ── 用量 ──
-
-// UsageSummary 近 N 日（默认 7，上限 30）日粒度 + tier/scene 汇总
-func (s *Service) UsageSummary(ctx context.Context, tenantID int64, days int) (*adminapi.UsageSummary, error) {
-	if days <= 0 {
-		days = 7
-	}
-	if days > 30 {
-		days = 30
-	}
-	if s.opts.UsageRows == nil {
-		return &adminapi.UsageSummary{
-			AsOf: s.opts.Now().UTC().Format(time.RFC3339), Days: days, Mode: s.opts.UsageMode,
-			Daily: []adminapi.UsageDaily{}, ByTier: []adminapi.UsageByDim{}, ByScene: []adminapi.UsageByDim{},
-		}, nil
-	}
-	rows, err := s.opts.UsageRows(ctx, tenantID, days)
-	if err != nil {
-		return nil, errx.From(err)
-	}
-	agg := aggregateDaily(rows)
-	tierAgg, sceneAgg := map[string]*adminapi.UsageByDim{}, map[string]*adminapi.UsageByDim{}
-	for _, r := range rows {
-		t := tierAgg[r.Tier]
-		if t == nil {
-			t = &adminapi.UsageByDim{Key: r.Tier}
-			tierAgg[r.Tier] = t
-		}
-		t.Requests += r.Requests
-		t.TotalTokens += r.TotalTokens
-		c := sceneAgg[r.Scene]
-		if c == nil {
-			c = &adminapi.UsageByDim{Key: r.Scene}
-			sceneAgg[r.Scene] = c
-		}
-		c.Requests += r.Requests
-		c.TotalTokens += r.TotalTokens
-	}
-	daily := make([]adminapi.UsageDaily, 0, len(agg))
-	total := adminapi.UsageDaily{}
-	for _, date := range sortedDates(agg) {
-		d := agg[date]
-		daily = append(daily, adminapi.UsageDaily{
-			Date: date, Requests: d.requests,
-			PromptTokens: d.prompt, CompletionTokens: d.completion, TotalTokens: d.tokens,
-		})
-		total.Requests += d.requests
-		total.PromptTokens += d.prompt
-		total.CompletionTokens += d.completion
-		total.TotalTokens += d.tokens
-	}
-	return &adminapi.UsageSummary{
-		AsOf:    s.opts.Now().UTC().Format(time.RFC3339),
-		Days:    days,
-		Mode:    s.opts.UsageMode,
-		Daily:   daily,
-		ByTier:  sortByKeyDesc(tierAgg),
-		ByScene: sortByKeyDesc(sceneAgg),
-		Total:   total,
-	}, nil
-}
-
 // ── 审计 ──
 
 // ListAudit 时间线（操作人名称解析 best-effort）
@@ -694,51 +605,6 @@ func (s *Service) audit(ctx context.Context, tenantID int64, operatorID string, 
 // RecordAudit 通用审计落库（跨域管理写操作复用；D35 工作日日历等模块经 main 注入）
 func (s *Service) RecordAudit(ctx context.Context, tenantID int64, operatorID string, action, target string, detail map[string]any) error {
 	return s.audit(ctx, tenantID, operatorID, action, target, detail)
-}
-
-// ── 聚合小工具 ──
-
-type dailyAgg struct {
-	requests   int64
-	prompt     int64
-	completion int64
-	tokens     int64
-}
-
-// aggregateDaily 按日聚合（date "2006-01-02" → 汇总行；缺失日不补点——端侧简表直接渲染）
-func aggregateDaily(rows []adminapi.UsageRow) map[string]*dailyAgg {
-	agg := map[string]*dailyAgg{}
-	for _, r := range rows {
-		d, ok := agg[r.Date]
-		if !ok {
-			d = &dailyAgg{}
-			agg[r.Date] = d
-		}
-		d.requests += r.Requests
-		d.prompt += r.PromptTokens
-		d.completion += r.CompletionTokens
-		d.tokens += r.TotalTokens
-	}
-	return agg
-}
-
-// sortedDates 日期键升序
-func sortedDates(agg map[string]*dailyAgg) []string {
-	dates := make([]string, 0, len(agg))
-	for k := range agg {
-		dates = append(dates, k)
-	}
-	sort.Strings(dates)
-	return dates
-}
-
-func sortByKeyDesc(m map[string]*adminapi.UsageByDim) []adminapi.UsageByDim {
-	out := make([]adminapi.UsageByDim, 0, len(m))
-	for _, v := range m {
-		out = append(out, *v)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].TotalTokens > out[j].TotalTokens })
-	return out
 }
 
 // toAdminUser org 用户 → 管理端行（ID uuid 串直通）
@@ -1212,56 +1078,6 @@ func (s *Service) CreateUser(ctx context.Context, tenantID int64, operatorID str
 	return &au, nil
 }
 
-/* ── Agent 治理（PAD-14；v0.1：计量聚合视图+令牌吊销+总闸内存态） ── */
-
-// AgentUsageRow 计量闭包输入（main 从 aigw Meter Snapshot 聚合；UserID=uuid 串）
-type AgentUsageRow struct {
-	UserID   string
-	Requests int64
-	Tokens   int64
-	Sessions int
-	LastHour int64 // ms
-}
-
-func (s *Service) ListAgentUsers(ctx context.Context, tenantID int64) ([]adminapi.AgentUserRow, error) {
-	if s.opts.AgentUsage == nil {
-		return []adminapi.AgentUserRow{}, nil
-	}
-	rows := s.opts.AgentUsage(tenantID)
-	out := make([]adminapi.AgentUserRow, 0, len(rows))
-	for _, r := range rows {
-		name := ""
-		if u, err := s.same.GetUser(ctx, r.UserID); err == nil && u != nil {
-			name = u.DisplayName
-		}
-		out = append(out, adminapi.AgentUserRow{
-			UserID: r.UserID, Name: name,
-			Requests: r.Requests, Tokens: r.Tokens, Sessions: r.Sessions, LastHour: r.LastHour,
-		})
-	}
-	return out, nil
-}
-
-func (s *Service) RevokeAgentAccess(ctx context.Context, tenantID int64, operatorID, userID string) error {
-	if userID == "" {
-		return errx.New(errx.CodeBadRequest, "user_id 非法")
-	}
-	// 通道一：吊销全部会话令牌（refresh+OBO——auth 域 Logout all）
-	if s.opts.RevokeSessions != nil {
-		if err := s.opts.RevokeSessions(ctx, userID); err != nil {
-			return s.internal("令牌吊销失败")
-		}
-	}
-	// 通道二：踢线（活跃 WS 断开，Agent 宿主 OboCache 续签即失败）
-	kicked := 0
-	if s.opts.KickUser != nil {
-		kicked = s.opts.KickUser(userID)
-	}
-	return s.audit(ctx, tenantID, operatorID, "agent.revoke", "", map[string]any{
-		"user_id": userID, "kicked": kicked,
-	})
-}
-
 func (s *Service) AgentKillswitch(_ context.Context, tenantID int64, operatorID string, on bool) (bool, error) {
 	s.agentKillMu.Lock()
 	prev := s.agentKill
@@ -1275,7 +1091,7 @@ func (s *Service) AgentKillswitch(_ context.Context, tenantID int64, operatorID 
 	return s.agentKill, nil
 }
 
-// AgentKillOn 总闸状态读（生效路径阶段二：OBO 签发/aigw scene 闸门接入，登记）
+// AgentKillOn 总闸状态读（生效路径=auth 域 OBO 签发闸门）
 func (s *Service) AgentKillOn() bool {
 	s.agentKillMu.Lock()
 	defer s.agentKillMu.Unlock()

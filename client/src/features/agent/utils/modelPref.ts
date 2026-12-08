@@ -1,21 +1,23 @@
 /**
- * 本地常用模型 + 思考强度（2026-11-26 对话档位单档化）：
+ * 本地常用模型 + 思考强度（2026-11-26 对话档位单档化；2026-12-06 随模型直连改口径）：
  * - 选择即记住——任何入口选模型/调思考强度都即时落盘 localStorage（偏好类，同 D36 模型
  *   上下文本机覆盖、右栏收起态的口径：本机持久、不落服务端）；新建会话默认沿用
- * - 模型取值两态：DEFAULT_MODEL_KEY='default'=公司默认档（网关别名 bbc-default，全员
- *   共用，不另选供应商的人都走它）/ 'p:<供应商ID>:<模型>'=直达引用（公司级或我的 BYOK）
- * - 失效自愈：记住的直达引用在当前账号的供应商清单（公司级+我的）里找不到时（换账号/
- *   供应商被删/模型下架）回退公司默认并改写偏好，不让新建会话带着死引用去撞网关
- * - 按用户分区（D40）：键名带 uid——直达引用指向账号自己的供应商，各账号各记各的
+ * - 模型取值两态：DEFAULT_MODEL_KEY='default'=本地默认模型（供应商页「设为默认模型」
+ *   指定的那一个；默认变了它自动跟随）/ 'p:<供应商ID>:<模型>'=直达引用（指向本机
+ *   供应商清单里的某个模型）。公司默认档（网关别名 bbc-default）随服务端网关退役
+ * - 失效自愈：记住的直达引用不在本机供应商清单里时（供应商被删/模型移除）回退默认
+ *   并改写偏好，不让新建会话带着死引用去撞 8013
+ * - 清单单源在 agent store（providers）；本文件只做纯函数，不发请求
+ * - 按用户分区（D40）：键名带 uid——各账号各记各的
  */
 
-import { fetchMyProviders, fetchSharedProviders } from '../../settings/api/ai';
 import { userScopedKey } from '../../../shared/utils/userStorage';
-import type { AIProvider } from '../../admin/model/types';
+import { parseModelRef } from '../api/modelProviders';
+import type { ModelProvider } from '../api/modelProviders';
 
 export type ThinkLevel = 'low' | 'medium' | 'high';
 
-/** 公司默认档的选择值（不发直达引用，网关按 bbc-default 路由） */
+/** 「默认」的选择值（不发直达引用，运行时按本地默认模型解析） */
 export const DEFAULT_MODEL_KEY = 'default';
 
 const STORE_KEY = 'bbc:agent:model-pref';
@@ -28,9 +30,12 @@ export interface ModelPref {
 
 const DEFAULT_PREF: ModelPref = { model: DEFAULT_MODEL_KEY, think: 'medium' };
 
-/** 直达引用形态判定 p:<供应商ID>:<模型> */
+/** 本机供应商清单（agent store 单源；各消费方从这里取） */
+export type ModelProviders = ModelProvider[];
+
+/** 直达引用形态判定 p:<供应商ID>:<模型>（本地供应商 ID 为 uuid） */
 export function isModelRef(value: string): boolean {
-  return /^p:\d+:.+$/.test(value);
+  return parseModelRef(value) !== null;
 }
 
 export function readModelPref(): ModelPref {
@@ -57,12 +62,10 @@ export function writeModelPref(pref: ModelPref): void {
   }
 }
 
-export type ModelProviders = { shared: AIProvider[]; mine: AIProvider[] };
-
 export interface ModelOption {
   value: string;
   label: string;
-  /** 供应商名（公司级不带前缀；我的 BYOK 带「我的 · 」） */
+  /** 供应商名 */
   sub?: string;
 }
 
@@ -71,71 +74,89 @@ export interface ModelOptionGroup {
   options: ModelOption[];
 }
 
-/** 模型选项分组（ModelThinkPicker 面板与定时任务下拉共用同一份数据源） */
-export function buildModelGroups(providers: ModelProviders): ModelOptionGroup[] {
-  const ofProvider = (p: AIProvider, prefix: string): ModelOption[] =>
-    p.models.map((m) => ({ value: `p:${p.id}:${m.id}`, label: m.label || m.id, sub: `${prefix}${p.name}` }));
+/** 清单里的某个引用对应的条目（不是引用/不在清单 → null） */
+export function findModelProvider(providers: ModelProviders, ref: string): { provider: ModelProvider; modelId: string } | null {
+  const parsed = parseModelRef(ref);
+  if (!parsed) return null;
+  const provider = providers.find((p) => p.id === parsed.providerId);
+  return provider ? { provider, modelId: parsed.modelId } : null;
+}
+
+/** 模型的展示名：清单里有 label 用 label，否则用模型 ID；不在清单退回引用里的模型段 */
+export function modelLabelOfRef(ref: string, providers?: ModelProviders): string {
+  const hit = providers ? findModelProvider(providers, ref) : null;
+  if (hit) return hit.provider.models.find((m) => m.id === hit.modelId)?.label || hit.modelId;
+  return parseModelRef(ref)?.modelId ?? ref;
+}
+
+/** 选择值的展示名：「默认」→ 默认（带默认模型名，让用户知道它会用哪个）；直达引用 → 模型展示名 */
+export function modelLabelOf(value: string, providers?: ModelProviders, defaultModel?: string | null): string {
+  if (value === DEFAULT_MODEL_KEY) {
+    return defaultModel && (!providers || modelRefListed(defaultModel, providers))
+      ? `默认（${modelLabelOfRef(defaultModel, providers)}）`
+      : '默认';
+  }
+  return modelLabelOfRef(value, providers);
+}
+
+/** 模型选项分组（ModelThinkPicker 面板与定时任务下拉共用同一份数据源）。
+ *  「默认」是运行时按本地默认模型解析的那一档，与直接选默认模型本身是两个值：
+ *  选「默认」的会话在用户之后改默认模型时自动跟随 */
+export function buildModelGroups(providers: ModelProviders, defaultModel?: string | null): ModelOptionGroup[] {
   return [
     {
       label: '模型',
-      options: [{ value: DEFAULT_MODEL_KEY, label: '公司默认', sub: 'bbc-default · 全员共用' }],
+      options: [
+        {
+          value: DEFAULT_MODEL_KEY,
+          label: '默认',
+          sub:
+            defaultModel && modelRefListed(defaultModel, providers)
+              ? `${modelLabelOfRef(defaultModel, providers)} · ${findModelProvider(providers, defaultModel)?.provider.name ?? ''}`.trimEnd()
+              : '尚未设置默认模型',
+        },
+      ],
     },
-    ...(providers.shared.length > 0
-      ? [{ label: '公司供应商', options: providers.shared.flatMap((p) => ofProvider(p, '')) }]
-      : []),
-    ...(providers.mine.length > 0
-      ? [{ label: '我的供应商', options: providers.mine.flatMap((p) => ofProvider(p, '我的 · ')) }]
-      : []),
+    {
+      label: '我的供应商',
+      options: providers.flatMap((p) =>
+        p.models.map((m) => ({ value: `p:${p.id}:${m.id}`, label: m.label || m.id, sub: p.name })),
+      ),
+    },
   ];
 }
 
-/** 选择值是否仍可选（公司默认恒为 true；直达引用须在供应商清单内） */
+/** 选择值是否仍可选（「默认」恒为 true；直达引用须在供应商清单内） */
 export function modelRefListed(value: string, providers: ModelProviders): boolean {
   if (value === DEFAULT_MODEL_KEY) return true;
-  return buildModelGroups(providers).some((g) => g.options.some((o) => o.value === value));
-}
-
-/** 选择值的展示名：公司默认→「默认」；直达引用→模型展示名（清单未加载/已失效退回模型 ID） */
-export function modelLabelOf(value: string, providers?: ModelProviders): string {
-  if (value === DEFAULT_MODEL_KEY) return '默认';
-  const id = value.split(':')[2] ?? value;
-  const hit = providers ? buildModelGroups(providers).flatMap((g) => g.options).find((o) => o.value === value) : undefined;
-  return hit?.label ?? id;
-}
-
-// ---- 供应商清单缓存（工作台拉取时顺手登记；建会话前校验常用引用用，免得每次重拉）----
-let cachedProviders: ModelProviders | null = null;
-
-export function cacheModelProviders(shared: AIProvider[], mine: AIProvider[]): void {
-  cachedProviders = { shared, mine };
+  return findModelProvider(providers, value) !== null;
 }
 
 /**
- * 常用模型是否已失效：记住的直达引用不在当前账号的供应商清单里（换账号/供应商被删/
- * 模型下架）。清单未加载（无缓存）时不做判断。调用方判真后经 store.setModelPref
- * 回退公司默认（顺带落盘）
+ * 常用模型是否已失效：记住的直达引用不在本机供应商清单里（换账号/供应商被删/
+ * 模型移除）。清单未加载（undefined）时不做判断。调用方判真后经 store.setModelPref
+ * 回退默认（顺带落盘）
  */
-export function isModelPrefStale(current: string): boolean {
-  if (current === DEFAULT_MODEL_KEY || !cachedProviders) return false;
-  return !modelRefListed(current, cachedProviders);
+export function isModelPrefStale(current: string, providers: ModelProviders | undefined): boolean {
+  if (current === DEFAULT_MODEL_KEY || !providers) return false;
+  return !modelRefListed(current, providers);
+}
+
+/** 「默认」选择值在当前清单下能不能真的发出请求：须有默认模型且它仍在清单里 */
+export function defaultModelResolvable(providers: ModelProviders | undefined, defaultModel: string | null | undefined): boolean {
+  if (!providers || !defaultModel) return false;
+  return modelRefListed(defaultModel, providers);
 }
 
 /**
- * 解析「跟随本地常用」时的实际模型：公司默认→undefined（不发直达引用）；直达引用→
- * 建会话前校验仍可用（无缓存则拉一次清单），失效则回退公司默认并落盘。
- * 返回 undefined=公司默认档，字符串=直达引用。
+ * 解析「跟随本地常用」时的实际模型：「默认」→ undefined（不发直达引用，运行时按
+ * 本地默认模型解析）；直达引用 → 不在清单里视为失效，回退默认并落盘。
+ * 返回 undefined = 默认档，字符串 = 直达引用。清单未加载时原样透传，不武断改写偏好
  */
-export async function resolveRememberedModel(current: string): Promise<string | undefined> {
+export function resolveRememberedModel(current: string, providers: ModelProviders | undefined): string | undefined {
   if (current === DEFAULT_MODEL_KEY) return undefined;
-  if (!cachedProviders) {
-    try {
-      const [shared, mine] = await Promise.all([fetchSharedProviders(), fetchMyProviders().catch(() => [])]);
-      cacheModelProviders(shared, mine);
-    } catch {
-      return current; // 清单拉不到：不武断改写用户偏好，交网关裁决（错误卡可见）
-    }
-  }
-  if (modelRefListed(current, cachedProviders!)) return current;
+  if (!providers) return current;
+  if (modelRefListed(current, providers)) return current;
   // 失效：落盘回退（store 侧由调用方同步 modelPref）
   writeModelPref({ ...readModelPref(), model: DEFAULT_MODEL_KEY });
   return undefined;

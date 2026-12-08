@@ -77,7 +77,7 @@ cat <<'EOF'
       cd server && BBC_DB_DSN='postgres://bbc:bbc_change_me@127.0.0.1:5432/bbc?sslmode=disable' \
         BBC_REDIS_ADDR=127.0.0.1:6379 BBC_S3_ENDPOINT=http://127.0.0.1:9000 \
         BBC_S3_ACCESS_KEY=bbc_rustfs_change_me BBC_S3_SECRET_KEY=bbc_rustfs_secret_change_me \
-        go run ./cmd/bbc-server --enable auth,org,message,file,kb,eco,admin,audit,notify,aigw
+        go run ./cmd/bbc-server --enable auth,org,message,file,kb,eco,admin,audit,notify
 
   · 前端（client/）：        make client-dev     （首次先 make client-install）
   · Agent Runtime（agent/）： make agent-build

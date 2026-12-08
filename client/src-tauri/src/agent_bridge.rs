@@ -34,6 +34,10 @@ use serde_json::{json, Value};
 
 const REQ_TIMEOUT: Duration = Duration::from_secs(15);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 模型供应商测试连接的回执等待上限（2026-12-06 模型直连）：运行时探测连不上时
+/// 要等满 30s 连接超时 + 30s 等响应头，地址不对还要再试一次「加或去掉 /v1」的
+/// 候选——缺省 REQ_TIMEOUT 15s 不够用，超时只会让用户看到一个笼统的「无响应」
+const PROBE_TIMEOUT: Duration = Duration::from_secs(75);
 /// D40 未登录统一拒绝文案（会话/装配类命令）
 const NOT_LOGGED_IN: &str = "未登录：登录后才能使用 Agent 运行时";
 /// D40 请求在途期间用户被切换的作废文案
@@ -241,10 +245,12 @@ impl Shared {
 
     /// 批量签发 agent 票（D38 §3.3）：POST /api/v1/auth/obo/token——
     /// agent_session_id=desktop-{did} 归因前缀；audiences=系统级常驻
-    /// （bbc-corp/bbc-aigw，设计稿「受众集合=系统级常驻」——aigw 是模型
-    /// 网关不走 MCP 装配，漏常驻则 bbrt 按受众取票 miss → 回退静态 token
-    /// 被 401）∪ 装配受众集合（{aud, scope}——scope 空数组=服务端按用户
-    /// 全量签）；一次往返换整代
+    /// （bbc-corp——公司域 MCP 网关不走 MCP 装配但要用票，漏常驻则 bbrt 按受众
+    /// 取票 miss）∪ 装配受众集合（{aud, scope}——scope 空数组=服务端按用户
+    /// 全量签）；一次往返换整代。
+    /// 2026-12-06 模型直连：常驻受众去掉 bbc-aigw——模型通道不再经公司 AI 网关、
+    /// 不走 agent 票（供应商密钥由用户自配，经 model.providers 帧下发）。服务端的
+    /// AudAigw 常量与放行仍保留给现网旧客户端，这里只是新客户端不再申领
     /// → 返回 obo.token 载荷 tokens 数组与统一 exp（unix 秒）
     fn issue_agent_tickets(&self, access: &str) -> Result<(Value, u64), String> {
         let did = self.did.lock().unwrap().clone();
@@ -257,10 +263,9 @@ impl Shared {
                 .collect()
         };
         // 常驻兜底（服务端对重复 audience 1015 拒签 → 先去重再入）
-        for resident in ["bbc-corp", "bbc-aigw"] {
-            if !audiences.iter().any(|a| a["aud"].as_str() == Some(resident)) {
-                audiences.push(json!({ "aud": resident, "scope": [] }));
-            }
+        let resident = "bbc-corp";
+        if !audiences.iter().any(|a| a["aud"].as_str() == Some(resident)) {
+            audiences.push(json!({ "aud": resident, "scope": [] }));
         }
         let url = format!(
             "{}/api/v1/auth/obo/token",
@@ -334,8 +339,8 @@ impl Shared {
             "session.ready" => {
                 row.status = "idle".into();
             }
-            // 2026-11-26 单档化：切换只在「直达引用 / 公司默认档」两态间（model
-            // 缺席/null=默认档）；RT 事件不再带 from/to 档位
+            // 2026-11-26 单档化：切换只在「直达引用 / 本地默认模型」两态间（model
+            // 缺席/null=默认模型）；RT 事件不再带 from/to 档位
             "model.switched" => {
                 row.model_override = pre["model"].as_str().map(str::to_string);
             }
@@ -665,8 +670,8 @@ impl AgentHost {
 
     /// 按受众集合批量换票并下发整代（D38 §3.2 触发点 1/2/4 共用）：
     /// 未登录静默跳过；失败仅告警不发票（拍板 6）。
-    /// 无「装配空即跳过」——bbc-aigw 常驻受众保证纯对话场景也有票可换
-    /// （2026-11-24 真机 1004 修复：原跳过使 aigw 永远拿不到票）
+    /// 无「装配空即跳过」——bbc-corp 常驻受众保证纯对话场景也有票可换
+    /// （2026-11-24 真机 1004 修复：原跳过使常驻受众永远拿不到票）
     fn refresh_agent_tickets(&self) {
         let Some((access, _)) = self.shared.token.lock().unwrap().clone() else {
             return;
@@ -801,6 +806,12 @@ impl AgentHost {
         match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
             Ok(()) => {
                 self.shared.proc.lock().unwrap().ready = true;
+                // 模型供应商清单首推（2026-12-06 模型直连）：运行时启动时注册表为空，
+                // 不推则第一条消息以 8013「尚未配置模型供应商」失败。先于 MCP 装配
+                // ——任何会话命令之前运行时就已拿到地址与密钥
+                if let Err(e) = self.push_model_providers_inner() {
+                    crate::hlog!("[bbc-bridge] 模型供应商清单首推失败（降级）: {e}");
+                }
                 // MCP 装配持久性（D22 §5.3/L3）：spawn 后重推全量（系统级 corp
                 // env 已注入，插件级/个人级必须经 mcp.config——RT 重启不丢）。
                 // 失败仅告警不阻断（插件/个人降级标灰，corp 链路不受影响）
@@ -883,6 +894,44 @@ impl AgentHost {
         Ok(())
     }
 
+    /// 模型供应商清单 → `model.providers`（NTF，整代下发；2026-12-06 模型直连）。
+    /// 对外入口：设置页增删改后调用（ai_provider_commands）
+    pub fn push_model_providers(&self) -> Result<(), String> {
+        self.ensure_running()?;
+        self.push_model_providers_inner()
+    }
+
+    /// 读当前用户的 ai-providers.json 组帧下发（调用方须确认 RT 已 ready）。
+    /// ⚠帧内容含密钥明文：不打日志，只记条数
+    fn push_model_providers_inner(&self) -> Result<(), String> {
+        let user_dir = self.user_data_dir()?;
+        let registry = crate::ai_provider_commands::registry_wire(&user_dir)?;
+        let count = registry["providers"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        self.fire_inner("model.providers", registry)?;
+        crate::hlog!("[bbc-bridge] 模型供应商清单已下发：{count} 个供应商");
+        Ok(())
+    }
+
+    /// 模型供应商测试连接（REQ model.probe → model.probe.result）：探测由运行时
+    /// 执行，壳只转发——与真实调用共用传输、证书与错误分类。等待窗见 PROBE_TIMEOUT。
+    /// `profile`=用户声明的接口习惯（画像标识；空 = 按地址识别）。⚠键名与
+    /// bbrt-protocol `ModelProbe` 的金样逐字对齐（camelCase）
+    pub fn probe_model(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        profile: &str,
+    ) -> Result<Value, String> {
+        self.request_with_timeout(
+            "model.probe",
+            json!({ "baseUrl": base_url, "apiKey": api_key, "profile": profile }),
+            PROBE_TIMEOUT,
+        )
+    }
+
     /// 拉起 RT（调用方持 spawn_lock 且已取好用户目录）。`user_dir`=当前用户的
     /// 数据根（D40）：runtime.db/记忆/技能/专家全在其下，经 env 注入，RT 零改动
     fn spawn_child(&self, user_dir: &Path) -> Result<mpsc::Receiver<()>, String> {
@@ -931,7 +980,8 @@ impl AgentHost {
             // 的宿主目录行——agent 被问「日志/数据在哪」时直接报实际路径，不必去读
             // appData 下的地址索引（那是工作区外读，自主档会弹审批卡）
             .env("BBC_RT_MACHINE_DIR", &self.data_dir)
-            .env("BBC_RT_GATEWAY", &self.gateway)
+            // BBC_RT_GATEWAY 不再注入：2026-12-06 模型直连后运行时不读它（模型
+            // 供应商经 model.providers 帧下发）；公司域 MCP 的地址走 mcp.config 装配
             // 公司域 MCP 网关（D18 §3.5：agent 经 im_history 自读会话上下文等
             // 公司域能力；命名 corp → 工具命名空间 mcp.corp.*）
             .env(
@@ -1095,6 +1145,17 @@ impl AgentHost {
     }
 
     fn request_inner(&self, msg_type: &str, payload: Value) -> Result<Value, String> {
+        self.request_with_timeout(msg_type, payload, REQ_TIMEOUT)
+    }
+
+    /// 指定回执等待上限的 REQ（运行时侧耗时可控且可能超过 REQ_TIMEOUT 的请求用，
+    /// 如 model.probe）
+    fn request_with_timeout(
+        &self,
+        msg_type: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let id = format!("h-{}", self.seq.fetch_add(1, Ordering::SeqCst) + 1);
         let (tx, rx): (mpsc::Sender<Value>, Receiver<Value>) = mpsc::channel();
         self.shared
@@ -1107,7 +1168,7 @@ impl AgentHost {
             self.shared.proc.lock().unwrap().pending.remove(&id);
             return Err(e);
         }
-        match rx.recv_timeout(REQ_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(payload) => Ok(payload),
             Err(RecvTimeoutError::Timeout) => {
                 self.shared.proc.lock().unwrap().pending.remove(&id);
@@ -1199,8 +1260,8 @@ impl AgentHost {
         });
         let payload = json!({
             "sessionId": sid, "workspace": workspace_norm, "mode": mode,
-            // model=直达引用 p:<id>:<model>；None=公司默认档（2026-11-26 单档化：
-            // 档位载荷退役，不再下发档位键）
+            // model=直达引用 p:<供应商ID>:<模型>；None=本地默认模型（2026-12-06
+            // 模型直连后无公司默认档；2026-11-26 单档化：档位载荷退役）
             "model": model, "skills": [],
             "title": title,
             // D35 定时任务：无人值守（审批等待已改全链不超时，2026-11-25 拍板）
@@ -1473,9 +1534,10 @@ fn camel_to_snake(s: &str) -> String {
 // 防个人顶替插件）。
 
 /// 受众集合提取 + 合法性预检（与服务端 agentjwt::ValidAudience 同规则：保留名
-/// bbc-corp/bbc-aigw + 带 host 的 http(s) URL）。防御性过滤的必要性：服务端
-/// IssueOBO 对 audiences 整批校验齐进齐出，单个非法 aud 会 1015 拒整签——常驻
-/// bbc-aigw 一起失票，RT 回退静态 token 被网关拒 → 全部对话 1004「模型不可用」
+/// bbc-corp/bbc-aigw + 带 host 的 http(s) URL。bbc-aigw 自 2026-12-06 起不再是
+/// 新客户端的常驻受众——模型通道不走票；保留名仍合法是给显式声明它的旧插件留的
+/// 口子）。防御性过滤的必要性：服务端 IssueOBO 对 audiences 整批校验齐进齐出，
+/// 单个非法 aud 会 1015 拒整签——常驻 bbc-corp 一起失票，公司域 MCP 全部 401
 /// （2026-11-26 phebs 0.2.0 真机事故：x-bbc-auth 未声明 audience，装配按
 /// 「受众=server url」注入目的地地址，彼时 http:// 被格式闸拒）。过滤后坏目的
 /// 地个体失票（调用诚实 401），不再毒化整批；非法不静默，stderr 点名来源。
@@ -2492,8 +2554,8 @@ mod tests {
     #[test]
     fn audiences_extracted_from_assembly() {
         // 受众集合提取：corp 恒在 + 插件声明者入集（没装就没受众——D38 §3.1）；
-        // 非法受众防御性剔除——服务端整批齐进齐出，毒化会连坐常驻 bbc-aigw 致
-        // 全部对话 1004（2026-11-26 phebs 0.2.0 真机事故回归）。2026-11-26 拍板
+        // 非法受众防御性剔除——服务端整批齐进齐出，毒化会连坐常驻 bbc-corp 致
+        // 公司域 MCP 全部 401（2026-11-26 phebs 0.2.0 真机事故回归）。2026-11-26 拍板
         // 修订后 http:// 合法（phebs 形态入集），仍拒非 http(s) 协议与空 host
         let assembly = vec![
             json!({ "name": "corp", "transport": { "kind": "http", "baseUrl": "http://x/mcp/corp",
@@ -2654,6 +2716,9 @@ mod tests {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
+        /// 直连上游只认的密钥（2026-12-06 模型直连；`model_providers_reach_upstream_e2e` 用）
+        const DIRECT_KEY: &str = "sk-shell-e2e-key-123456";
+
         #[derive(Clone, Debug)]
         pub struct Seen {
             pub path: String,
@@ -2661,6 +2726,10 @@ mod tests {
             pub auth: bool,
             /// 仅签发端请求有值：该次换票申请的受众清单
             pub auds: Vec<String>,
+            /// Authorization 头原值（直连上游断言「带的是清单里那把密钥」）
+            pub bearer: String,
+            /// 请求体 JSON（无体/非 JSON 为 None；对话请求的 model/stream 断言用）
+            pub body: Option<Value>,
         }
 
         fn serve(listener: TcpListener, sink: Arc<Mutex<Vec<Seen>>>) {
@@ -2673,6 +2742,7 @@ mod tests {
                     if reader.read_line(&mut first).is_err() { return; }
                     let mut len = 0usize;
                     let mut auth = false;
+                    let mut bearer = String::new();
                     loop {
                         let mut line = String::new();
                         if reader.read_line(&mut line).is_err() || line == "\r\n" { break; }
@@ -2684,6 +2754,7 @@ mod tests {
                         // "Bearer " 之后还有内容才算带头（空值占位不算）
                         if k[0].eq_ignore_ascii_case("authorization") && k[1].trim().len() > 8 {
                             auth = true;
+                            bearer = k[1].trim().to_string();
                         }
                     }
                     let mut buf = vec![0u8; len];
@@ -2692,6 +2763,10 @@ mod tests {
                     let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
                     let signer = path.ends_with("/auth/obo/token");
                     let corp = path.starts_with("/mcp/corp");
+                    // 第四角（2026-12-06 模型直连）：OpenAI 兼容上游——只认 DIRECT_KEY
+                    let chat = path.ends_with("/chat/completions");
+                    let model_list = path.ends_with("/models");
+                    let key_ok = bearer == format!("Bearer {DIRECT_KEY}");
                     let auds: Vec<String> = if signer {
                         v["audiences"]
                             .as_array()
@@ -2700,13 +2775,41 @@ mod tests {
                     } else {
                         vec![]
                     };
-                    sink.lock().unwrap().push(Seen { path: path.clone(), method: v["method"].as_str().unwrap_or("").to_string(), auth, auds: auds.clone() });
+                    let body_json = (!buf.is_empty())
+                        .then(|| serde_json::from_slice::<Value>(&buf).ok())
+                        .flatten();
+                    sink.lock().unwrap().push(Seen {
+                        path: path.clone(),
+                        method: v["method"].as_str().unwrap_or("").to_string(),
+                        auth,
+                        auds: auds.clone(),
+                        bearer,
+                        body: body_json,
+                    });
+                    let mut ctype = "application/json";
                     let (status, body) = if signer {
                         let t: Vec<Value> = auds
                             .iter()
                             .map(|a| json!({ "audience": a, "token": format!("tok-{a}"), "exp": now_secs() + 900, "scopes": [] }))
                             .collect();
                         ("200 OK", json!({ "code": 0, "message": "ok", "data": { "tokens": t } }).to_string())
+                    } else if chat {
+                        if key_ok {
+                            ctype = "text/event-stream";
+                            ("200 OK", format!(
+                                "{}{}",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"直连成功：这段回复来自壳下发清单里的那个供应商，由运行时直接请求上游拿到，全程没有经过公司网关。\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n",
+                                "data: [DONE]\n\n"
+                            ))
+                        } else {
+                            ("401 Unauthorized", json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } }).to_string())
+                        }
+                    } else if model_list {
+                        if key_ok {
+                            ("200 OK", json!({ "object": "list", "data": [{ "id": "test-model" }, { "id": "other-model" }] }).to_string())
+                        } else {
+                            ("401 Unauthorized", json!({ "error": { "message": "Invalid API key", "type": "authentication_error" } }).to_string())
+                        }
                     } else if !corp && !auth {
                         // 真 phebs：无凭据 401（握手在此失败，连接不进表）
                         ("401 Unauthorized", json!({ "error": "authentication required" }).to_string())
@@ -2716,7 +2819,7 @@ mod tests {
                             _ => ("200 OK", json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "tools": [] } }).to_string()),
                         }
                     };
-                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                 });
             }
         }
@@ -2874,6 +2977,148 @@ mod tests {
             let _ = r.host().set_access_token("access-admin-2".into(), i64::MAX);
             Rig::settle(1500);
             r.assert_phebs_request_with_auth(mark, "RT 在跑时换票");
+            r.done();
+        }
+
+        /// 模型直连全链（2026-12-06 停用服务端 AI 网关）：壳落盘的供应商清单 →
+        /// 拉起运行时后 ready 首推 `model.providers` → 运行时按引用解析地址与密钥直连
+        /// 上游。断言上游**实际收到**的请求：带的是清单里那把密钥、模型是引用第三段、
+        /// 带 `stream_options.include_usage`、引用本身不上线。另验两件事：测试连接经
+        /// 壳转发回四态（对密钥 ok / 错密钥 rejected·auth）；清单清空并重推后，同一
+        /// 会话的下一条消息以 8013 收口且历史带结构化详情（重开回放同源）。
+        /// 壳手拼 JSON 的对家是运行时 serde 结构——这条用例是两边的接缝
+        #[test]
+        #[ignore = "起真实 RT 子进程，需 agent/target/debug/bbrt；显式 --ignored 跑"]
+        fn model_providers_reach_upstream_e2e() {
+            let _g = E2E_LOCK.lock().unwrap();
+            let uid = "01a2307f-2085-76c0-8aca-33e3e415a4b3";
+            let r = Rig::start("direct", uid);
+            let host = r.host();
+            let upstream = std::env::var("BBC_RT_GATEWAY").unwrap();
+            assert!(host.switch_user(uid, "直连测试"), "应从未登录切到测试用户");
+
+            // 设置页保存 → 落盘（命令层同一套存储函数）；运行时此刻还没拉起
+            let user_dir = host.user_data_dir().unwrap();
+            let one = crate::ai_provider_commands::Store {
+                providers: vec![crate::ai_provider_commands::Provider {
+                    id: "p-e2e-1".into(),
+                    name: "测试供应商".into(),
+                    base_url: format!("{upstream}/v1"),
+                    api_key: DIRECT_KEY.into(),
+                    models: vec![crate::ai_provider_commands::Model {
+                        id: "test-model".into(),
+                        label: None,
+                    }],
+                    // 用户声明的接口习惯（2026-12-07 供应商适配层）：本机地址认不出
+                    // 厂商，声明后按智谱的习惯处理
+                    profile: "zhipu".into(),
+                    updated_at: 0,
+                }],
+                default_model: Some("p:p-e2e-1:test-model".into()),
+            };
+            crate::ai_provider_commands::save(&user_dir, &one).unwrap();
+
+            let mark = r.mark();
+            let sid = host
+                .start_session("", "ask", None, None, false, None, None, None)
+                .unwrap();
+            // 首条消息：惰性拉起 RT → ready 首推清单 → 这条消息直接打上游
+            host.request(
+                "user.message",
+                json!({ "sessionId": sid, "text": "说点什么", "attachments": [], "thinking": null }),
+            )
+            .unwrap();
+            let history = |sid: &str| -> Vec<Value> {
+                host.request("session.history", json!({ "sessionId": sid }))
+                    .unwrap()["items"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let mut wait_history = |what: &str, done: &dyn Fn(&[Value]) -> bool| {
+                for _ in 0..200 {
+                    let items = history(&sid);
+                    if done(&items) {
+                        return items;
+                    }
+                    Rig::settle(50);
+                }
+                panic!("{what}：10s 内未出现在历史里：{:?}", history(&sid));
+            };
+            wait_history("直连回复", &|items| {
+                items.iter().any(|it| {
+                    it["kind"] == "assistant"
+                        && it["text"].as_str().unwrap_or("").contains("直连成功")
+                })
+            });
+            let chats: Vec<(String, Option<Value>)> = r
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(mark)
+                .filter(|x| x.path.ends_with("/chat/completions"))
+                .map(|x| (x.bearer.clone(), x.body.clone()))
+                .collect();
+            assert_eq!(chats.len(), 1, "恰好一次对话请求：{chats:?}");
+            let (bearer, body) = &chats[0];
+            assert_eq!(
+                bearer.as_str(),
+                format!("Bearer {DIRECT_KEY}"),
+                "上游应收到清单里的密钥"
+            );
+            let body = body.as_ref().expect("对话请求应有 JSON 体");
+            assert_eq!(body["model"], "test-model", "模型=引用第三段：{body}");
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["stream_options"]["include_usage"], true, "{body}");
+            // 接口习惯贯通：设置里声明的 zhipu 一路带到发往上游的请求体——思考参数
+            // 是智谱形态（会话默认档=中 → 开），不带强度、没有 budget_tokens
+            assert_eq!(body["thinking"], json!({"type": "enabled"}), "{body}");
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            assert!(
+                !body.to_string().contains("p:p-e2e-1"),
+                "模型引用不得原样发给上游：{body}"
+            );
+
+            // 测试连接经壳转发（REQ model.probe）：对密钥 ok、错密钥 rejected·auth
+            let ok = host
+                .probe_model(&format!("{upstream}/v1"), DIRECT_KEY, "")
+                .unwrap();
+            assert_eq!(ok["type"], "model.probe.result");
+            assert_eq!(ok["status"], "ok", "{ok}");
+            assert_eq!(ok["modelCount"], 2, "{ok}");
+            // 没声明接口习惯：回执带按地址识别的结果（本机端口不是任何一家 =
+            // 通用兼容）
+            assert_eq!(ok["profile"], "generic", "{ok}");
+            // 清单随回执带到前端（界面点选候选；壳只搬运不改形态）
+            assert_eq!(ok["models"], json!(["test-model", "other-model"]), "{ok}");
+            let bad = host
+                .probe_model(&format!("{upstream}/v1"), "sk-wrong-key-000000", "")
+                .unwrap();
+            assert_eq!(bad["status"], "rejected", "{bad}");
+            assert_eq!(bad["error"]["reason"], "auth", "{bad}");
+
+            // 清空清单并重推：同一会话的下一条消息以 8013 收口，历史带结构化详情
+            crate::ai_provider_commands::save(
+                &user_dir,
+                &crate::ai_provider_commands::Store::default(),
+            )
+            .unwrap();
+            host.push_model_providers().unwrap();
+            host.request(
+                "user.message",
+                json!({ "sessionId": sid, "text": "再说一句", "attachments": [], "thinking": null }),
+            )
+            .unwrap();
+            let items = wait_history("8013 收口", &|items| {
+                items
+                    .iter()
+                    .any(|it| it["kind"] == "error" && it["code"] == 8013)
+            });
+            let err = items.iter().rev().find(|it| it["kind"] == "error").unwrap();
+            assert_eq!(err["detail"]["reason"], "not_configured", "{err}");
+            assert_eq!(err["turn"]["resumable"], true, "配好后可续跑：{err}");
+            assert_eq!(err["turn"]["reason"], "gateway_rejected", "{err}");
             r.done();
         }
     }

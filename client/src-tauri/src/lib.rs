@@ -7,6 +7,7 @@
 
 pub mod agent_bridge;
 pub mod agent_commands;
+pub mod ai_provider_commands;
 pub mod asset_grants;
 pub mod auth_commands;
 pub mod badge;
@@ -365,6 +366,13 @@ pub fn run() {
             mcp_commands::mcp_personal_remove,
             mcp_commands::mcp_personal_set_enabled,
             mcp_commands::mcp_test_connection,
+            // 模型供应商（2026-12-06 模型直连：每人自配，明文存本机）
+            ai_provider_commands::ai_provider_list,
+            ai_provider_commands::ai_provider_save,
+            ai_provider_commands::ai_provider_delete,
+            ai_provider_commands::ai_provider_set_default,
+            ai_provider_commands::ai_provider_clear_key,
+            ai_provider_commands::ai_provider_probe,
             ext_agent::ext_agent_status,
             ext_agent::ext_agent_token_regen,
             // D35 定时任务（纯本地调度）

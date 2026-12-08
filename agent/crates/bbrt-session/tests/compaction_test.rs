@@ -17,7 +17,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bbrt_aigw::{AigwError, ChatClient, ChatRequest, FinishReason, StreamEvent, ToolSpec, Usage};
+use bbrt_aigw::{
+    AigwError, ChatClient, ChatRequest, ErrorKind, FinishReason, StreamEvent, ToolSpec, Usage,
+};
 use bbrt_context::BudgetConfig;
 use bbrt_sec::gate::PermissionMode;
 use bbrt_sec::memory::GrantScope;
@@ -176,15 +178,25 @@ struct ScriptModel {
     compaction_calls: AtomicUsize,
     /// 每次主循环请求的消息条数：压缩对应一次骤减
     main_msg_lens: Mutex<Vec<usize>>,
+    /// Some(e)=摘要调用恒以 e 失败（退化路径用例）
+    summary_error: Option<AigwError>,
 }
 impl ScriptModel {
     fn new(script: Vec<Scene>, calibration: Option<f64>) -> Arc<Self> {
+        Self::new_with(script, calibration, None)
+    }
+    fn new_with(
+        script: Vec<Scene>,
+        calibration: Option<f64>,
+        summary_error: Option<AigwError>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             script,
             calibration,
             main_calls: AtomicUsize::new(0),
             compaction_calls: AtomicUsize::new(0),
             main_msg_lens: Mutex::new(Vec::new()),
+            summary_error,
         })
     }
     fn compaction_calls(&self) -> usize {
@@ -205,6 +217,9 @@ impl ChatClient for ScriptModel {
             && req.messages[1].content.text().starts_with("[user]");
         if is_compaction {
             self.compaction_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(e) = &self.summary_error {
+                return Err(e.clone());
+            }
             return Ok(Box::new(summary_step().into_iter()));
         }
         let n = self.main_calls.fetch_add(1, Ordering::SeqCst);
@@ -364,4 +379,87 @@ fn 真实usage校准_粗估低估时该压就压() {
     // 对照：同剧本不校准时粗估 655 < 945，整回合不压
     let (_, m2, _) = run(script(6), None, 100);
     assert_eq!(m2.compaction_calls(), 0);
+}
+
+/// 摘要调用失败（2026-12-06 模型直连：辅助调用失败不中断回合，但要说明原因）：
+/// 压缩退化为截断、回合照常走完；完成事件与 WAL 行带退化原因（错误原文），界面
+/// 的压缩提示行据此告诉用户「摘要没做成、为什么」。此前原因在 compact() 里被丢弃，
+/// 界面只知道「退化了」
+#[test]
+fn 摘要失败_退化为截断并带原因() {
+    let model = ScriptModel::new_with(
+        script(15),
+        None,
+        Some(AigwError::http(ErrorKind::Billing, 402)),
+    );
+    let sink = Arc::new(CollectSink::default());
+    let log = Arc::new(CaptureLog::default());
+    let d = LoopDeps {
+        model: model.clone(),
+        tools: Arc::new(BulkTools {
+            summary_tokens: 100,
+        }),
+        memory: None,
+        wal: log.clone(),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        budget: BudgetConfig {
+            window_tokens: WINDOW,
+        },
+    };
+    let mut runner = SessionRunner::new(
+        "s-degraded".into(),
+        "/tmp/ws".into(),
+        PermissionMode::Ask,
+        None,
+    );
+    runner.retry_policy =
+        bbrt_aigw::RetryPolicy::default().with_backoff_base(std::time::Duration::from_millis(1));
+    let report = runner.run_turn("t", &d, None);
+    assert_eq!(report.stop, TurnStop::Completed, "摘要失败不中断回合");
+    assert_eq!(model.main_calls(), 16, "15 工具步 + 1 收尾照常走完");
+    assert_eq!(
+        model.compaction_calls(),
+        2,
+        "确定性错误不重试：每次压缩只调一次"
+    );
+    let dones: Vec<(bool, Option<String>)> = sink
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::Compaction {
+                phase,
+                degraded,
+                degraded_reason,
+                ..
+            } if phase == "done" => Some((*degraded, degraded_reason.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dones.len(), 2);
+    for (degraded, reason) in &dones {
+        assert!(degraded, "摘要失败应标记退化");
+        assert_eq!(
+            reason.as_deref(),
+            Some("额度或余额不足（HTTP 402）"),
+            "退化原因=错误原文（类别短语+状态码）"
+        );
+    }
+    let rows: Vec<String> = log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| t == "compaction.done")
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert_eq!(rows.len(), 2, "WAL 行数与完成事件一致");
+    for row in &rows {
+        let v: serde_json::Value = serde_json::from_str(row).unwrap();
+        assert_eq!(v["degraded"], true, "{row}");
+        // WAL 行内部沿用蛇形键（与同行的 freed_tokens 一致）；驼峰只在线上协议
+        assert_eq!(v["degraded_reason"], "额度或余额不足（HTTP 402）", "{row}");
+    }
 }

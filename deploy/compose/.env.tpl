@@ -46,7 +46,7 @@ BBC_OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318   # helm: config.otel
 # 2. 模块启停（helm: modules.*；compose 侧 media/mail 由 profiles 控制）
 # -----------------------------------------------------------------------------
 # bbc-server 为模块化单体，--enable 控制启用域（D02 §2；auth/org/message 不可关闭）
-BBC_APP_MODULES=auth,org,message,file,kb,eco,admin,audit,notify,aigw
+BBC_APP_MODULES=auth,org,message,file,kb,eco,admin,audit,notify
 
 # -----------------------------------------------------------------------------
 # 3. PostgreSQL（helm: secrets.dbDsn → Secret bbc-db；只读副本 DSN 走 secrets.dbReadDsn）
@@ -62,10 +62,6 @@ BBC_DB_DSN=postgres://bbc:bbc_change_me@pg:5432/bbc?sslmode=disable
 BBC_DB_RO_DSN=                               # 空=读回落主库；主从档位填写副本 DSN（16 篇 §3.3）
 # —— 认证与运行时（helm: secrets.jwtSecret → Secret bbc-auth；K8s 侧对应键）——
 BBC_JWT_SECRET=bbc_jwt_change_me_0123456789abcdef0123456789abcdef   # ★上线必改：≥32 字节随机串（03 篇 §2.2；空则回退开发默认密钥并打警告）
-# KMS 主密钥（aigw 供应商密钥信封加密；helm: secrets.kmsMasterKey → Secret bbc-secrets）：
-# base64(32B)，openssl rand -base64 32 生成；空=带密钥的供应商无法创建/装配（仅警告不阻断）。
-# ★密钥丢失/更换则存量 kms:v1 密文作废需重存
-BBC_KMS_MASTER_KEY=
 BBC_SEED_DEMO=0                              # 演示种子数据（alice/bob 口令 demo-pass-123）：联调置 1 免 admin bootstrap；部署保持 0
 # —— OIDC Provider（D28 批次 Q1：生态应用统一登录；密钥生成 openssl ecparam -name prime256v1 -genkey -noout）——
 BBC_OIDC_SIGNING_KEY=                        # 生态应用用 BaobaoChat 账号登录（IdP）时必需；空=临时密钥仅联调（重启已签 token 失效）。
@@ -112,11 +108,9 @@ BBC_TLS_CA_FILE=/etc/nginx/certs/ca.crt
 # 7. 特性开关：BBC_FEATURE_* 随 2026-11 瘦身移除（服务端零读取的装饰配置）
 # -----------------------------------------------------------------------------
 
-# -----------------------------------------------------------------------------
-# 8. AI 网关上游（helm: aiGateway.* / secrets.aiUpstreamApiKey；19 篇）
-# -----------------------------------------------------------------------------
-BBC_AI_UPSTREAM_BASE_URL=     # 如 http://vllm.internal:8000/v1；空=aigw 仅代理已注册路由
-BBC_AI_UPSTREAM_API_KEY=      # helm: secrets.aiUpstreamApiKey（经 KMS/信封解密后注入，§5.3）
+# 8. AI 网关上游：随服务端 AI 网关于 2026-12-06 退役（模型由客户端直连用户自配的
+#    供应商，密钥只存用户本机）。存量 .env 里残留 BBC_AI_UPSTREAM_* / BBC_KMS_MASTER_KEY
+#    无害（服务端已不读取），可在下次维护时删除
 
 # -----------------------------------------------------------------------------
 # 11. 首次初始化（helm: jobs.adminBootstrap.*；16 篇 §2.2 初始化工具）

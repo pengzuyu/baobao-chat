@@ -14,6 +14,7 @@ import type { StreamItem } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
 import type { ContentSeg, Message } from '../model/types';
 import { splitQuoteBlock, type QuoteRef } from './quoteContext';
+import { modelErrorTitle } from '../../agent/utils/modelError';
 
 const MAP_KEY = 'agent_embedded_map'; // { [convId]: sessionId }
 
@@ -406,11 +407,12 @@ export function stagesFromStream(items: StreamItem[]): { stages: AgentStage[]; s
         });
         break;
       case 'error':
-        // 错误行（8011 模型不可用/流中断、8010 超限）进卡：fail 态工具行样式，
-        // 完整消息可展开——随落流卡持久化，IM 历史可见
+        // 错误行（8011 模型错误、8010 上下文超限、8013 未配置供应商）进卡：fail 态工具行
+        // 样式，完整消息可展开——随落流卡持久化，IM 历史可见。2026-12-06 模型直连：
+        // 行名带上错误类别（与工作台错误卡同一份措辞），聊天里也看得出是密钥错还是限流
         stages.push({
           t: 'tool',
-          name: `错误 ${it.code}`,
+          name: it.detail?.reason ? `错误 ${it.code} · ${modelErrorTitle(it.detail.reason)}` : `错误 ${it.code}`,
           status: 'fail',
           summary: it.message.slice(0, 120),
           result: `${it.fatal ? '[fatal] ' : ''}${it.message}`,
