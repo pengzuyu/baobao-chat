@@ -397,7 +397,7 @@ approved/rejected/timeout/cancelled：终态，卡片折叠进历史（时间线
 | agent::tool.result | 工具调用结束 | call_id, ok, summary, truncated, exit_code?, blocked?{rule,kind} | 卡片状态更新；blocked→时间线红标 |
 | agent::permission.request | 需确认 | request_id, tool, risk, reason, preview{kind: command/diff/obo, …}, options[] | PAG-04 卡入右栏队列+倒计时 |
 | agent::permission.response | 宿主回执镜像 | request_id, decision, scope | 卡终态（多端/快捷键一致） |
-| agent::compaction.event | 压缩开始/完成 | phase, freed_tokens, kept_rounds | 中栏黄条 "已压缩 42k tokens[展开归档]" |
+| agent::compaction.event | 压缩开始/完成/取消 | phase, mode, freed_tokens, kept_rounds, degraded, summary | 过程区灰条：清理="已清理早期工具输出，释放约 N tokens"；摘要="已压缩上下文（更早的对话整理成摘要）"[查看摘要]；摘要模型未响应时注明改用机械整理的交接摘要（2026-12-06 重做，文案单源 store/agent.ts） |
 | agent::checkpoint.created | 检查点建立 | checkpoint_id, files_changed[], reason | 检查点栈+时间线 ⛁ 标记 |
 | agent::model.switched | 档位切换 | from, to, reason | 头部档位徽标动画+tooltip |
 | agent::session.state | 状态迁移 | session_id, state(D11 §3 枚举) | 会话列表状态点/头部 |

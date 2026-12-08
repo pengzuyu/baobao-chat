@@ -12,8 +12,14 @@
 //!   区块预算（70%）；[`BlockBudgets::tool_results`] 恒 0。此前另有一份独立的
 //!   工具结果列表参与计量：同一份内容被计两遍，且 compact 只压历史、该列表只增
 //!   不减——其估算单独越过软上限后每一步都触发压缩（真机实证 39 步 28 步）；
-//! - 软上限：`estimate(history) × 校准系数 ≥ 75% × (40%+30%) × T_ctx`
-//!   触发 compaction（见 [`BudgetReport::needs_compaction_at`]）。
+//! - 软上限（2026-12-08 起按窗口定、量整个请求）：`estimate(history) + 固定部分` 的
+//!   粗估 × 校准系数 ≥ [`SOFT_LIMIT_WINDOW_PERCENT`]% × W 触发 compaction（见
+//!   [`BudgetReport::needs_compaction_at`]）。固定部分 = 系统提示词、技能、项目、
+//!   记忆索引、工具 schema——每个请求必带，但不全在区块预算里（工具 schema 不在）。
+//!   此前是 `estimate(history) × 校准系数 ≥ 75% × (40%+30%) × T_ctx`（≈ 窗口的
+//!   47%，只量历史）：校准系数的分母是整个请求，折算到真实体量上固定部分被漏算，
+//!   同一条线在不同窗口下位置并不相同——固定部分占比小的大窗口实际在五六成触发，
+//!   32k 这类小窗口要等到八成以上。
 //!
 //! `estimate_tokens` 启发式：CJK/非 ASCII 1 字 ≈ 1 token，ASCII 4 字符 ≈ 1 token
 //! （向上取整，按字符类别累计、与切分位置无关）。**该比率是写死的粗估**：中文
@@ -48,8 +54,11 @@ pub const HISTORY_SHARE_PERCENT: usize = 40;
 pub const TOOL_RESULTS_SHARE_PERCENT: usize = 30;
 /// 记忆索引占比：§5.1 分配表未单列，占用 T_ctx 剩余 10% 余量（5+5+10+40+30=90）
 pub const MEMORY_INDEX_SHARE_PERCENT: usize = 10;
-/// 软上限占比：相对（历史 + 工具结果）区块预算合计的 75%
-pub const SOFT_LIMIT_PERCENT: usize = 75;
+/// 软上限占窗口的比例：整个请求（历史 + 固定部分）校准后的估算达到窗口的 70%
+/// 触发 compaction（2026-12-08 用户拍板，由「历史 ≥ 历史区块预算的 75%」≈ 窗口的
+/// 47% 挪过来）。不高于历史区块的装填上限（窗口的 63% + 技能、项目两块的余量），
+/// 压缩总在组装开始丢最旧单元之前触发
+pub const SOFT_LIMIT_WINDOW_PERCENT: usize = 70;
 
 /// 单张图片的上下文 token 固定估算（2026-11-26 视觉通道）：图片以图像段进请求体，
 /// 文本启发式估不出——按主流视觉模型 1k 出头的量级取值，只保证预算不被零成本漏记
@@ -113,8 +122,8 @@ pub struct BlockBudgets {
     pub memory_index: usize,
     /// 会话历史区块预算（含并入的工具结果份额：40% + 30%）
     pub history: usize,
-    /// 工具结果区块预算——恒 0：工具结果已并入 `history`。字段保留只为软上限
-    /// 公式 `(history + tool_results) × 75%` 的字面连续性
+    /// 工具结果区块预算——恒 0：工具结果已并入 `history`。字段保留只为 §5.1
+    /// 分配表「会话历史 40% + 工具结果 30%」两行的字面连续性
     pub tool_results: usize,
 }
 
@@ -138,17 +147,21 @@ pub fn block_budgets(cfg: &BudgetConfig) -> BlockBudgets {
 pub struct BudgetReport {
     /// 可用上下文 T_ctx
     pub t_ctx: usize,
-    /// 软上限 = 75% × (40%+30%) × T_ctx
+    /// 软上限 = 窗口 × [`SOFT_LIMIT_WINDOW_PERCENT`]%（整个请求口径，见 [`soft_limit`]）
     pub soft_limit: usize,
+    /// 固定部分 token 估算（系统提示词、技能、项目、记忆索引、工具 schema；调用方给）
+    pub overhead_est: usize,
     /// 会话历史 token 估算（含 [`Round::Tool`]——工具结果随历史单源计量）
     pub history_est: usize,
+    /// 整个请求的 token 估算 = [`BudgetReport::history_est`] + [`BudgetReport::overhead_est`]
+    pub request_est: usize,
     /// 是否达到软上限（≥ 触发 compaction）——未校准口径（系数 1.0）；
     /// 会话层应改用 [`BudgetReport::needs_compaction_at`] 传入真实 usage 校准系数
     pub needs_compaction: bool,
 }
 
 impl BudgetReport {
-    /// 校准后的压缩判定：`history_est × calibration ≥ soft_limit`。
+    /// 校准后的压缩判定：`request_est × calibration ≥ soft_limit`。
     ///
     /// `calibration` = 上游回填的真实 prompt tokens ÷ 同一请求的粗估（会话层每次
     /// 响应后更新）。粗估比率写死（CJK 1 字 1 token / ASCII 4 字符 1 token），纯
@@ -160,25 +173,33 @@ impl BudgetReport {
         } else {
             1.0
         };
-        (self.history_est as f64 * k) as usize >= self.soft_limit
+        (self.request_est as f64 * k) as usize >= self.soft_limit
     }
 }
 
-/// 体检：按 §5.1 公式计算历史估算与软上限触发。
+/// 软上限 = 窗口 × [`SOFT_LIMIT_WINDOW_PERCENT`]%
+pub fn soft_limit(cfg: &BudgetConfig) -> usize {
+    cfg.window_tokens * SOFT_LIMIT_WINDOW_PERCENT / 100
+}
+
+/// 体检：历史估算、请求估算与软上限触发。
 ///
-/// 只量历史：工具结果以 [`Round::Tool`] 在历史里，是进请求的唯一形态，也是
-/// 预算的唯一口径（此前另收一份独立工具结果列表，同一内容计两遍且不随
-/// compact 下降——见模块文档）。
-pub fn budget_report(cfg: &BudgetConfig, history: &[Round]) -> BudgetReport {
+/// 历史只量 [`Round`]（工具结果以 [`Round::Tool`] 在历史里，是进请求的唯一形态，
+/// 也是预算的唯一口径——此前另收一份独立工具结果列表，同一内容计两遍且不随
+/// compact 下降，见模块文档）。`overhead_est` 是请求里历史之外的部分（见
+/// [`BudgetReport::overhead_est`]），由调用方按当前会话的固定内容估。
+pub fn budget_report(cfg: &BudgetConfig, history: &[Round], overhead_est: usize) -> BudgetReport {
     let t_ctx = cfg.t_ctx_tokens();
-    let bb = block_budgets(cfg);
-    let soft_limit = (bb.history + bb.tool_results) * SOFT_LIMIT_PERCENT / 100;
+    let soft_limit = soft_limit(cfg);
     let history_est = history.iter().map(Round::est_tokens).sum();
+    let request_est = history_est + overhead_est;
     BudgetReport {
         t_ctx,
         soft_limit,
+        overhead_est,
         history_est,
-        needs_compaction: history_est >= soft_limit,
+        request_est,
+        needs_compaction: request_est >= soft_limit,
     }
 }
 
@@ -266,85 +287,109 @@ mod tests {
     }
 
     #[test]
-    fn 区块预算_并入后软上限数值不变() {
-        // 软上限 = 75% × (history + tool_results)：并入前后都是 60480——
-        // 压缩时机不因区块合并而漂移
-        let bb = block_budgets(&BudgetConfig::default());
+    fn 软上限_窗口的七成() {
+        // 软上限 = 窗口 × 70%，不再由区块预算推导（此前是历史区块的 75% ≈ 窗口的 47%）
+        assert_eq!(soft_limit(&BudgetConfig::default()), 89_600);
         assert_eq!(
-            (bb.history + bb.tool_results) * SOFT_LIMIT_PERCENT / 100,
-            60_480
+            soft_limit(&BudgetConfig {
+                window_tokens: 32_000
+            }),
+            22_400
+        );
+        assert_eq!(
+            soft_limit(&BudgetConfig {
+                window_tokens: 1_000_000
+            }),
+            700_000
         );
     }
 
     #[test]
     fn needs_compaction_at_校准系数放大与缩小() {
         let cfg = BudgetConfig::default();
-        let history: Vec<Round> = (0..50).map(|_| round_est(1_000)).collect();
-        let report = budget_report(&cfg, &history);
-        assert_eq!(report.history_est, 50_000);
-        assert!(!report.needs_compaction); // 未校准：50000 < 60480
+        // 历史 60 轮 × 1000 + 固定部分 20000 = 80000 < 89600
+        let history: Vec<Round> = (0..60).map(|_| round_est(1_000)).collect();
+        let report = budget_report(&cfg, &history, 20_000);
+        assert_eq!(report.history_est, 60_000);
+        assert_eq!(report.request_est, 80_000);
+        assert!(!report.needs_compaction); // 未校准：80000 < 89600
 
-        // 粗估低估纯中文（真实 1.3 倍）：校准后 65000 ≥ 60480 → 该压缩
+        // 粗估低估纯中文（真实 1.3 倍）：校准后 104000 ≥ 89600 → 该压缩
         assert!(report.needs_compaction_at(1.3));
-        // 粗估高估（真实 0.8 倍）：校准后 56000 → 不压缩
-        let heavy: Vec<Round> = (0..70).map(|_| round_est(1_000)).collect();
-        let report = budget_report(&cfg, &heavy);
-        assert!(report.needs_compaction); // 未校准：70000 ≥ 60480
+        // 粗估高估（真实 0.8 倍）：校准后 64000 → 不压缩
         assert!(!report.needs_compaction_at(0.8));
 
-        // 非法系数按 1.0（heavy：70000 ≥ 60480 → 仍判压缩）
+        // 未校准时过线：历史 70000 + 固定部分 20000 = 90000 ≥ 89600；真实 0.9 倍
+        // （81000）则不压
+        let heavy: Vec<Round> = (0..70).map(|_| round_est(1_000)).collect();
+        let report = budget_report(&cfg, &heavy, 20_000);
+        assert!(report.needs_compaction);
+        assert!(!report.needs_compaction_at(0.9));
+        assert!(report.needs_compaction_at(1.0));
+
+        // 非法系数按 1.0（heavy：90000 ≥ 89600 → 仍判压缩）
         assert!(report.needs_compaction_at(0.0));
         assert!(report.needs_compaction_at(f64::NAN));
         assert!(report.needs_compaction_at(f64::INFINITY));
     }
 
     #[test]
+    fn 软上限_量整个请求_固定部分计入() {
+        let cfg = BudgetConfig::default();
+        // 同一段历史 70000：不算固定部分时离线还远，算上 20000 就越线
+        let history: Vec<Round> = (0..70).map(|_| round_est(1_000)).collect();
+        assert!(!budget_report(&cfg, &history, 0).needs_compaction);
+        assert!(budget_report(&cfg, &history, 20_000).needs_compaction);
+    }
+
+    #[test]
     fn budget_report_未达软上限() {
         let cfg = BudgetConfig::default();
-        // 60 轮 × 1000 = 60000 < 60480
+        // 60 轮 × 1000 = 60000 < 89600
         let history: Vec<Round> = (0..60).map(|_| round_est(1_000)).collect();
-        let report = budget_report(&cfg, &history);
+        let report = budget_report(&cfg, &history, 0);
         assert_eq!(report.t_ctx, 115_200);
-        assert_eq!(report.soft_limit, 60_480); // 75% × (80640+0)
+        assert_eq!(report.soft_limit, 89_600); // 窗口 128000 × 70%
         assert_eq!(report.history_est, 60_000);
+        assert_eq!(report.request_est, 60_000);
         assert!(!report.needs_compaction);
     }
 
     #[test]
     fn budget_report_达到软上限触发压缩() {
         let cfg = BudgetConfig::default();
-        let history: Vec<Round> = (0..61).map(|_| round_est(1_000)).collect();
-        let report = budget_report(&cfg, &history);
-        assert_eq!(report.history_est, 61_000);
-        assert!(report.needs_compaction); // 61000 ≥ 60480
+        let history: Vec<Round> = (0..90).map(|_| round_est(1_000)).collect();
+        let report = budget_report(&cfg, &history, 0);
+        assert_eq!(report.history_est, 90_000);
+        assert!(report.needs_compaction); // 90000 ≥ 89600
     }
 
     #[test]
     fn budget_report_工具结果随历史单源计量() {
         // 工具结果以 Round::Tool 在历史里：按 summary 文本估（call_id/name 小字段一并计）
         let history = vec![
-            round_est(55_000),
+            round_est(84_000),
             Round::Tool {
                 call_id: "c1".to_string(),
                 name: "read_file".to_string(),
                 summary: "a".repeat(6_000),
             },
         ];
-        let report = budget_report(&BudgetConfig::default(), &history);
-        // 55000 + ceil(2/4)=1 + ceil(9/4)=3 + 1500 = 56504 < 60480
-        assert_eq!(report.history_est, 56_504);
+        let report = budget_report(&BudgetConfig::default(), &history, 0);
+        // 84000 + ceil(2/4)=1 + ceil(9/4)=3 + 1500 = 85504 < 89600
+        assert_eq!(report.history_est, 85_504);
         assert!(!report.needs_compaction);
-        // 同一份工具结果只计一遍：此前独立列表再计一次会得到 58004 → 仍差一截，
+        // 同一份工具结果只计一遍：此前独立列表再计一次会得到 87008 → 仍差一截，
         // 但列表不随 compact 下降，累计后单独越线即每步压缩（真机实证）
         let history = vec![
-            round_est(55_000),
+            round_est(84_000),
             Round::Tool {
                 call_id: "c1".to_string(),
                 name: "read_file".to_string(),
                 summary: "a".repeat(24_000), // 6000 tokens
             },
         ];
-        assert!(budget_report(&BudgetConfig::default(), &history).needs_compaction);
-        // 61004 ≥ 60480
+        // 84000 + 4 + 6000 = 90004 ≥ 89600
+        assert!(budget_report(&BudgetConfig::default(), &history, 0).needs_compaction);
     }
 }

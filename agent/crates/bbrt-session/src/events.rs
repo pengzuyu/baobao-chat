@@ -111,12 +111,22 @@ pub enum SessionEvent {
         /// 所选 label 逗号拼接（回显用）
         answers: String,
     },
-    /// compaction.event
+    /// compaction.event（2026-12-06 重做）。phase：start（仅摘要方式——即将调用
+    /// 模型，可能持续几十秒到几分钟；清理方式不调模型、不发 start）| done |
+    /// cancelled（摘要中途被停止：本次压缩作废、历史不动，回合按中断收口）。
+    /// start/cancelled 只有 mode，其余字段为零值
     Compaction {
         session_id: String,
-        phase: String, // start | done
+        phase: String, // start | done | cancelled
+        /// 压缩方式：prune=只清理旧工具结果 / summarize=旧区换成结构化摘要
+        mode: Option<bbrt_context::CompactionMode>,
         freed_tokens: usize,
-        degraded: bool, // 摘要失败退化为截断
+        /// 尾部原样保留的轮数（done）
+        kept_rounds: usize,
+        /// 摘要正文（done 且方式为摘要；界面「查看摘要」用）
+        summary: String,
+        /// true = 摘要器失败，走了确定性交接（此前桥接层把它丢了，界面永远显示不出）
+        degraded: bool,
     },
     /// model.switched（用户切换）。2026-11-26 单档化：档位 from/to 退役——会话模型
     /// 只剩「直达引用 / 公司默认档」两态；旧 WAL 行多出的 from/to 反序列化时忽略

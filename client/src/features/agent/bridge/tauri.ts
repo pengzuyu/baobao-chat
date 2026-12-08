@@ -395,14 +395,20 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         reset: raw.reset === true,
       };
     // 上下文压缩过程（2026-12-03）：压缩是步间同步调用（25-85s 静默），直播期间
-    // 让用户看见「正在压缩」——此前该事件无 case 被静默丢弃，界面完全静止
+    // 让用户看见「正在压缩」——此前该事件无 case 被静默丢弃，界面完全静止。
+    // 2026-12-06：cancelled 不能落进「非 done 即 start」——那会插出一条永远收不掉的
+    // 「正在压缩」；degraded 此前没取（运行时发了、桥层读不到），降级提示直播时永远
+    // 显示不出
     case 'compaction.event':
       return {
         type: 'compactionEvent',
         sessionId: sid,
-        phase: raw.phase === 'done' ? 'done' : 'start',
+        phase: raw.phase === 'done' || raw.phase === 'cancelled' ? raw.phase : 'start',
+        mode: raw.mode === 'prune' || raw.mode === 'summarize' ? raw.mode : undefined,
         freedTokens: num(raw.freed_tokens),
+        keptRounds: typeof raw.kept_rounds === 'number' ? raw.kept_rounds : undefined,
         degraded: raw.degraded === true,
+        summary: typeof raw.summary === 'string' && raw.summary ? raw.summary : undefined,
       };
     case 'error': {
       const t = raw.turn as Partial<TurnEndInfo> | undefined;

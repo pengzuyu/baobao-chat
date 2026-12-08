@@ -82,7 +82,7 @@ impl AttachmentRef {
     }
 }
 
-/// 一轮会话（user / assistant / tool 三态）
+/// 一轮会话（user / assistant / tool 三态 + 压缩摘要轮）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -121,6 +121,19 @@ pub enum Round {
         /// 结果摘要
         summary: String,
     },
+    /// 上下文压缩摘要轮（2026-12-06）：更早对话的交接摘要，由 compaction 生成、
+    /// 随 WAL `compaction.done` 行还原。**不是用户输入**——进模型时由
+    /// [`crate::compaction::compaction_message`] 拼成一条 user 角色消息（说明 +
+    /// 正文 + 逐字锚点 + 结束标记）。`body` 是摘要正文（下次压缩时作为「上一份
+    /// 摘要」交给摘要器迭代更新，不再被当成对话内容套娃）；`anchor` 是压缩时用户
+    /// 最新一条真实消息的原文（空串=历史里没有用户消息）
+    Compaction {
+        /// 摘要正文
+        body: String,
+        /// 用户最新一条真实消息（逐字，有长度上限）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        anchor: String,
+    },
 }
 
 impl Round {
@@ -158,6 +171,10 @@ impl Round {
                 name,
                 summary,
             } => estimate_tokens(call_id) + estimate_tokens(name) + estimate_tokens(summary),
+            // 按进模型的实际形态计（说明与结束标记同样是真实发出的 token）
+            Round::Compaction { body, anchor } => {
+                estimate_tokens(&crate::compaction::compaction_message(body, anchor))
+            }
         }
     }
 }
@@ -174,6 +191,10 @@ pub enum ContextError {
         /// T_ctx 上限
         limit: usize,
     },
+    /// 压缩中途收到停止信号：本次压缩作废、历史不动（由调用方按中断收口）。
+    /// 摘要调用可能持续几十秒到几分钟，不能让「停止」等到它自己结束
+    #[error("上下文压缩已取消")]
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -207,6 +228,40 @@ mod tests {
             summary: "你好".to_string(),
         };
         assert_eq!(t.est_tokens(), 2 + 3 + 2);
+        // 压缩摘要轮：按进模型的实际消息形态计（说明与结束标记同样是真实发出的 token）
+        let c = Round::Compaction {
+            body: "摘要正文".to_string(),
+            anchor: String::new(),
+        };
+        assert_eq!(
+            c.est_tokens(),
+            estimate_tokens(&crate::compaction::compaction_message("摘要正文", ""))
+        );
+        assert!(c.est_tokens() > 4, "说明与结束标记计入");
+    }
+
+    #[test]
+    fn serde_压缩摘要轮往返与缺省锚点() {
+        let r = Round::Compaction {
+            body: "## User Request and Intent\n改日志".to_string(),
+            anchor: "帮我把日志改成 JSON".to_string(),
+        };
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(j.starts_with("{\"type\":\"compaction\",\"body\":\"## User Request"));
+        assert!(j.contains(r#""anchor":"帮我把日志改成 JSON""#));
+        assert_eq!(serde_json::from_str::<Round>(&j).unwrap(), r);
+        // 空锚点序列化省略；旧行没有 anchor 字段按空串兼容
+        let bare = Round::Compaction {
+            body: "b".to_string(),
+            anchor: String::new(),
+        };
+        let j = serde_json::to_string(&bare).unwrap();
+        assert!(!j.contains("anchor"));
+        assert_eq!(serde_json::from_str::<Round>(&j).unwrap(), bare);
+        assert_eq!(
+            serde_json::from_str::<Round>(r#"{"type":"compaction","body":"b"}"#).unwrap(),
+            bare
+        );
     }
 
     #[test]

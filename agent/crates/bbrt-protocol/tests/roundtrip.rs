@@ -7,7 +7,8 @@ use std::io::Cursor;
 
 use bbrt_protocol::{
     read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption,
-    ClarifyResolution, CodecError, CompactionPhase, ContextWindowSource, Decision, EndReason,
+    ClarifyResolution, CodecError, CompactionMode, CompactionPhase, ContextWindowSource, Decision,
+    EndReason,
     Envelope, GrantScope,
     HistoryItem, HostToRuntime, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope,
     ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason,
@@ -240,8 +241,11 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         RuntimeToHost::CompactionEvent {
             session_id: "sess-1".into(),
             phase: CompactionPhase::Done,
+            mode: Some(CompactionMode::Summarize),
             freed_tokens: Some(42_000),
-            kept_rounds: Some(6),
+            kept_rounds: Some(36),
+            degraded: true,
+            summary: Some("## User Request and Intent\n改日志".into()),
         },
         RuntimeToHost::ModelSwitched {
             session_id: "sess-1".into(),
@@ -759,10 +763,63 @@ fn golden_compaction_and_model_switched() {
         &RuntimeToHost::CompactionEvent {
             session_id: "s".into(),
             phase: CompactionPhase::Start,
+            mode: None,
             freed_tokens: None,
             kept_rounds: None,
+            degraded: false,
+            summary: None,
         },
         json!({"type":"compaction.event","sessionId":"s","phase":"start"}),
+    );
+    // 2026-12-06 压缩重做：start 带方式（只有摘要方式才发 start）；done 带方式/
+    // 真实尾部轮数/degraded（此前桥接层丢弃）/摘要正文；cancelled=摘要中途被停止
+    golden(
+        &RuntimeToHost::CompactionEvent {
+            session_id: "s".into(),
+            phase: CompactionPhase::Start,
+            mode: Some(CompactionMode::Summarize),
+            freed_tokens: None,
+            kept_rounds: None,
+            degraded: false,
+            summary: None,
+        },
+        json!({"type":"compaction.event","sessionId":"s","phase":"start","mode":"summarize"}),
+    );
+    golden(
+        &RuntimeToHost::CompactionEvent {
+            session_id: "s".into(),
+            phase: CompactionPhase::Done,
+            mode: Some(CompactionMode::Prune),
+            freed_tokens: Some(8_000),
+            kept_rounds: Some(40),
+            degraded: false,
+            summary: None,
+        },
+        json!({"type":"compaction.event","sessionId":"s","phase":"done","mode":"prune","freedTokens":8000,"keptRounds":40}),
+    );
+    golden(
+        &RuntimeToHost::CompactionEvent {
+            session_id: "s".into(),
+            phase: CompactionPhase::Done,
+            mode: Some(CompactionMode::Summarize),
+            freed_tokens: Some(42_000),
+            kept_rounds: Some(36),
+            degraded: true,
+            summary: Some("## User Request and Intent\n改日志".into()),
+        },
+        json!({"type":"compaction.event","sessionId":"s","phase":"done","mode":"summarize","freedTokens":42000,"keptRounds":36,"degraded":true,"summary":"## User Request and Intent\n改日志"}),
+    );
+    golden(
+        &RuntimeToHost::CompactionEvent {
+            session_id: "s".into(),
+            phase: CompactionPhase::Cancelled,
+            mode: Some(CompactionMode::Summarize),
+            freed_tokens: None,
+            kept_rounds: None,
+            degraded: false,
+            summary: None,
+        },
+        json!({"type":"compaction.event","sessionId":"s","phase":"cancelled","mode":"summarize"}),
     );
     golden(
         &RuntimeToHost::ModelSwitched {
@@ -1515,8 +1572,22 @@ fn golden_session_history_messages() {
         &HistoryItem::Compaction {
             freed_tokens: 12_300,
             degraded: false,
+            mode: None,
+            kept_rounds: None,
+            summary: None,
         },
         json!({"kind":"compaction","freedTokens":12300,"degraded":false}),
+    );
+    // 2026-12-06 压缩重做：方式/尾部轮数/摘要正文随行（旧行三者皆无 → 字段不出现）
+    golden(
+        &HistoryItem::Compaction {
+            freed_tokens: 42_000,
+            degraded: false,
+            mode: Some(CompactionMode::Summarize),
+            kept_rounds: Some(36),
+            summary: Some("## User Request and Intent\n改日志".into()),
+        },
+        json!({"kind":"compaction","freedTokens":42000,"degraded":false,"mode":"summarize","keptRounds":36,"summary":"## User Request and Intent\n改日志"}),
     );
 }
 

@@ -45,23 +45,69 @@ const isPlanItem = (it: StreamItem): boolean => it.kind === 'tool' && isPlanTool
 const isRecordItem = (it: StreamItem): boolean =>
   it.kind === 'record' || (it.kind === 'tool' && isRecordTool(it.call.tool));
 
-/** 系统提示行（记忆沉淀/子任务汇总等；居中灰条） */
-export function SystemRow({ text }: { text: string }) {
+/** 系统提示行（记忆沉淀/子任务汇总等；居中灰条）。
+ *
+ * summary=上下文压缩的摘要正文（2026-12-06 压缩重做）：灰条右侧「查看摘要」展开。
+ * 压缩把更早的对话换成了这份摘要，用户点开就能看到模型接下来依据的是什么——
+ * 此前摘要是黑盒（伪装成用户消息插在历史里，界面完全不可见） */
+export function SystemRow({ text, summary }: { text: string; summary?: string }) {
   const { token } = theme.useToken();
+  const [open, setOpen] = useState(false);
   return (
-    <div
-      style={{
-        alignSelf: 'center',
-        fontSize: 12,
-        color: token.colorTextTertiary,
-        background: token.colorFillQuaternary,
-        borderRadius: 999,
-        padding: '2px 12px',
-        maxWidth: '92%',
-        textAlign: 'center',
-      }}
-    >
-      {text}
+    <div style={{ alignSelf: 'stretch', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          fontSize: 12,
+          color: token.colorTextTertiary,
+          background: token.colorFillQuaternary,
+          borderRadius: 999,
+          padding: '2px 12px',
+          maxWidth: '92%',
+          textAlign: 'center',
+        }}
+      >
+        <span>{text}</span>
+        {summary ? (
+          <span
+            role="button"
+            tabIndex={0}
+            style={{ color: token.colorLink, cursor: 'pointer', whiteSpace: 'nowrap', flex: 'none' }}
+            onClick={() => setOpen((v) => !v)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setOpen((v) => !v);
+              }
+            }}
+          >
+            {open ? '收起摘要' : '查看摘要'}
+          </span>
+        ) : null}
+      </div>
+      {open && summary ? (
+        <div
+          style={{
+            alignSelf: 'stretch',
+            boxSizing: 'border-box',
+            width: '92%',
+            marginTop: 6,
+            padding: '8px 12px',
+            border: `1px solid ${token.colorBorderSecondary}`,
+            borderRadius: token.borderRadius,
+            background: token.colorFillQuaternary,
+            maxHeight: '40vh',
+            overflow: 'auto',
+            fontSize: 12,
+            color: token.colorTextSecondary,
+            textAlign: 'left',
+          }}
+        >
+          <MarkdownText text={summary} />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -242,7 +288,7 @@ export function renderStreamItems(
       case 'subagent':
         return <SubagentCard key={item.key} item={item} />;
       case 'system':
-        return <SystemRow key={item.key} text={item.text} />;
+        return <SystemRow key={item.key} text={item.text} summary={item.summary} />;
       case 'error':
         return <ErrorRow key={item.key} code={item.code} message={item.message} fatal={item.fatal} turn={item.turn} onRetry={onRetry} />;
       default:

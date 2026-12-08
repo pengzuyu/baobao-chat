@@ -66,6 +66,10 @@ export interface TurnEndInfo {
   resumable: boolean;
 }
 
+/** 上下文压缩方式（2026-12-06 压缩重做）：prune=只清理早期工具输出（不调模型），
+ *  summarize=更早的对话整理成了结构化摘要 */
+export type CompactionMode = 'prune' | 'summarize';
+
 /** 会话历史条目（session.history 回执；WAL 摘要级投影——工作台打开会话加载
  *  聊天记录，IM embedded 与工作台同一会话跨端共用。ok/summary 旧 WAL 行可缺；
  *  args=脱敏 JSON 字符串（D33 §3.4 工具卡回放保真），旧行可缺；
@@ -100,8 +104,9 @@ export type HistoryItem =
    *  半截回复重开按正常完成静默呈现——重开回放还原「已停止」提示，旧 WAL 行无此类型） */
   | { kind: 'turnInterrupted' }
   /** 上下文压缩完成（compaction.done 行投影；2026-12-03：压缩此前完全无 UI——
-   *  直播靠 compactionEvent 瞬态条，重开凭此行还原「已压缩」灰条，旧 WAL 行无此类型） */
-  | { kind: 'compaction'; freedTokens: number; degraded: boolean }
+   *  直播靠 compactionEvent 瞬态条，重开凭此行还原「已压缩」灰条，旧 WAL 行无此类型）。
+   *  mode/keptRounds/summary 是 2026-12-06 新增，旧行没有（按旧文案显示） */
+  | { kind: 'compaction'; freedTokens: number; degraded: boolean; mode?: CompactionMode; keptRounds?: number; summary?: string }
   | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
 
 /**
@@ -258,9 +263,20 @@ export type AgentEvent =
    *  退避重发同一请求。reset=true=失败那次已流出半截内容，须丢弃本步尾部文本段 */
   | { type: 'streamRetry'; sessionId: string; attempt: number; maxAttempts: number; reason: string; reset: boolean }
   /** 上下文压缩过程（compaction.event UNT；2026-12-03）：压缩是步间同步调用（此前
-   *  25-85s 界面完全静止=「像断掉」观感的主构成）。start=开始压缩（插瞬态条），
-   *  done=完成（原位替换为「已压缩 · 释放 N」灰条；degraded=摘要失败降级为截断） */
-  | { type: 'compactionEvent'; sessionId: string; phase: 'start' | 'done'; freedTokens: number; degraded: boolean }
+   *  25-85s 界面完全静止=「像断掉」观感的主构成）。start=开始生成摘要（插瞬态条；
+   *  只清理、不调模型的压缩不发 start），done=完成（原位替换为结果灰条；degraded=
+   *  摘要模型未响应、改用机械整理的交接摘要），cancelled=摘要中途被停止（移除瞬态条）。
+   *  mode/keptRounds/summary 是 2026-12-06 新增；旧运行时不发 degraded */
+  | {
+      type: 'compactionEvent';
+      sessionId: string;
+      phase: 'start' | 'done' | 'cancelled';
+      mode?: CompactionMode;
+      freedTokens: number;
+      keptRounds?: number;
+      degraded: boolean;
+      summary?: string;
+    }
   /** 协议级错误（error NTF：8011 模型不可用/流中断、8010 超限等；sessionId 可空=全局错误）；
    *  turn=错误终止了回合时的回合级信息（非回合级错误缺省） */
   | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo }

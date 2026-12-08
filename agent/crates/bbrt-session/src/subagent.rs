@@ -821,6 +821,15 @@ pub(crate) fn messages_with(system: &str, history: &[Round], task: &str) -> Vec<
                 tool_call_id: None,
                 reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
             }),
+            // 压缩摘要轮与主循环同形态（loop_runner::to_chat_messages）：子 agent
+            // 自己的历史不走压缩，此臂只为穷尽匹配
+            Round::Compaction { body, anchor } => msgs.push(ChatMessage {
+                role: "user".into(),
+                content: bbrt_context::compaction_message(body, anchor).into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                reasoning_content: None,
+            }),
             // 归属 id = 裸调用 id（与主循环同口径，见 loop_runner::to_chat_messages）
             Round::Tool {
                 call_id,

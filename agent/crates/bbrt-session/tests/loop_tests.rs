@@ -7,7 +7,7 @@ use std::time::Duration;
 use bbrt_aigw::{
     ChatClient, ChatMessage, ChatRequest, FinishReason, StreamEvent, ToolCallMsg, ToolSpec, Usage,
 };
-use bbrt_context::{BudgetConfig, Round, Summarizer};
+use bbrt_context::{BudgetConfig, Round, Summarizer, SummaryInput};
 use bbrt_memory::MemoryEngine;
 use bbrt_sec::gate::PermissionMode;
 use bbrt_sec::memory::GrantScope;
@@ -860,7 +860,10 @@ fn manager_unlimited_sessions_guard_removed() {
 
 #[test]
 fn compaction_triggers_on_long_history() {
-    // 长历史逼近预算 → compaction 事件出现且摘要注入
+    // 长历史逼近预算 → 压缩路径可达。2026-12-06 重做后的口径：极小窗口（400）下
+    // 单条长消息即越线，但尾部保底 8 轮 = 全部历史，没有可压的内容——不调摘要
+    // 模型、不发压缩事件、不落 WAL 行，连续两次后停手，由组装层按预算兜底装填；
+    // 回合照常收口。压缩各路径的正向断言见 compaction_test.rs
     struct MiniBudget;
     let sink = Arc::new(CollectSink::default());
     let model = Arc::new(FakeModel {
@@ -888,15 +891,16 @@ fn compaction_triggers_on_long_history() {
     let long_text = "上下文压力测试内容。".repeat(120);
     let report = runner.run_turn(&long_text, &d, None);
     let evs = events_of(sink.as_ref());
-    let compacted = evs
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Compaction { phase, .. } if phase == "done"));
-    // 小窗口下要么压缩成功、要么 8010 错误卡落时间线——两者都算路径可达。
-    // 2026-11-11 口径：错误收口 idle（不再 paused 卡死），断言改为错误事件在流内
-    let errored_8010 = evs
-        .iter()
-        .any(|e| matches!(e, SessionEvent::Error { code: 8010, .. }));
-    assert!(compacted || errored_8010);
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SessionEvent::Compaction { .. })),
+        "尾部即全部历史：没有可压的内容，不发压缩事件"
+    );
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SessionEvent::Error { code: 8010, .. })),
+        "没有压缩就不会走到 8010；组装层兜底装填保证请求不超 T_ctx"
+    );
     assert!(!report.paused, "错误不再收口 paused（resume 通道已移除）");
 }
 
@@ -905,12 +909,21 @@ fn compaction_triggers_on_long_history() {
 fn summarizer_trait_object_compatible() {
     struct S;
     impl Summarizer for S {
-        fn summarize(&self, t: &str) -> Result<String, String> {
-            Ok(t.to_string())
+        fn summarize(&self, input: SummaryInput<'_>) -> Result<String, String> {
+            Ok(input.text.to_string())
         }
     }
     let s: &dyn Summarizer = &S;
-    assert_eq!(s.summarize("x").unwrap(), "x");
+    assert_eq!(
+        s.summarize(SummaryInput {
+            text: "x",
+            previous: None,
+            budget_tokens: 0,
+            cancel: None,
+        })
+        .unwrap(),
+        "x"
+    );
     // Round/ChatMessage 形态锚点
     let _ = Round::User {
         content: String::new(),

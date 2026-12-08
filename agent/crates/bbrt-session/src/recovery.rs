@@ -6,7 +6,7 @@
 //! D11 开放问题 6 已登记单写收敛方向）。
 
 use bbrt_context::{Round, ToolCallRecord};
-use bbrt_protocol::{HistoryItem, Usage, UsageTotals};
+use bbrt_protocol::{CompactionMode, HistoryItem, Usage, UsageTotals};
 use bbrt_store::{EventRow, Store};
 
 use crate::events::SessionEvent;
@@ -23,7 +23,9 @@ pub struct ReplayReport {
     pub broken: u32,
     /// 重建出的会话终态
     pub final_state: SessionState,
-    /// 重建出的历史轮次（user/assistant/tool；工具事件仅以摘要重建）
+    /// 重建出的历史轮次（user/assistant/tool；工具事件仅以摘要重建）。遇带摘要正文的
+    /// compaction.done 行时替换为「压缩摘要轮 + 压缩时原样保留的尾部」（2026-12-06），
+    /// 重启续会话保持压缩态
     pub history: Vec<Round>,
     /// 未决工具调用（执行中断定失败；recover 内已按「被中断」Tool 轮回填入
     /// history，字段保留供上报/测试断言）
@@ -286,6 +288,19 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             "session.ended" => {
                 report.final_state = SessionState::Ended;
             }
+            // 压缩态恢复点（2026-12-06）：带摘要正文的行把内存历史替换成「摘要轮 +
+            // 压缩时原样保留的尾部」——重启续会话保持压缩态，不再全量还原后重压。
+            // 没有正文的行照旧忽略：2026-12-03~05 的旧行只有释放量；清理方式不落
+            // 摘要（旧结果原文仍在各自的 tool.result 行里，重启后重清一次即可）
+            "compaction.done" => {
+                if let Some(checkpoint) = compaction_checkpoint(&ev.payload) {
+                    restore_compacted(&mut report, checkpoint, pending_user.is_some());
+                    // 更早的未决工具调用已被摘要覆盖：挂点与未决表随旧历史一起作废
+                    open_tools.clear();
+                    turn_assistant = None;
+                    pending_thinking.clear();
+                }
+            }
             _ => {}
         }
     }
@@ -340,6 +355,61 @@ pub fn ready_event(session_id: &str, report: &ReplayReport) -> SessionEvent {
     }
 }
 
+/// `compaction.done` 行里的压缩态（2026-12-06）
+struct CompactionCheckpoint {
+    /// 摘要轮（正文 + 逐字锚点）
+    round: Round,
+    /// 压缩时原样保留的尾部轮数（loop_runner 写入 `out.kept_rounds`）
+    kept_rounds: usize,
+}
+
+/// 解析 `compaction.done` 载荷；没有摘要正文的行（旧行 / 清理方式）返回 None
+fn compaction_checkpoint(payload: &str) -> Option<CompactionCheckpoint> {
+    let v = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let body = v
+        .get("summary")?
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?
+        .to_string();
+    let anchor = v
+        .get("anchor")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let kept_rounds = v.get("kept_rounds").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    Some(CompactionCheckpoint {
+        round: Round::Compaction { body, anchor },
+        kept_rounds,
+    })
+}
+
+/// 把已重建的历史替换成「摘要轮 + 尾部」。
+///
+/// 尾部 = 此行之前已重建出的最后 `kept_rounds` 轮：压缩时它们没被动过、摘要也
+/// 不覆盖，靠原文续接——只还原摘要 + 之后的轮次会把它们丢掉。
+///
+/// - `pending_user`：压缩发生在回合第一步时，用户消息在 live 历史里（算在
+///   `kept_rounds` 内），重建流程里它还挂在 pending、此后的 assistant.done /
+///   turn.end 才入史——这里少取一轮，入史后次序与 live 一致；
+/// - harness 提醒等不入 WAL 的轮次让重建历史略短：取到头为止；
+/// - 尾部不以没有归属的工具结果开头（与 live 的切点对齐同口径：落在工具结果上
+///   就前挪到发起它的 assistant）。
+fn restore_compacted(report: &mut ReplayReport, cp: CompactionCheckpoint, pending_user: bool) {
+    let mut kept = cp.kept_rounds;
+    if pending_user {
+        kept = kept.saturating_sub(1);
+    }
+    // start == len 表示尾部为空（没有可对齐的轮次）
+    let mut start = report.history.len().saturating_sub(kept);
+    while start < report.history.len() && matches!(report.history[start], Round::Tool { .. }) {
+        start -= 1;
+    }
+    let mut restored = Vec::with_capacity(1 + report.history.len() - start);
+    restored.push(cp.round);
+    restored.extend_from_slice(&report.history[start..]);
+    report.history = restored;
+}
+
 /// user.text 行的附件投影（缺失/坏数据 → 空；旧 WAL 行无此字段）
 fn wal_attachments(payload: &serde_json::Value) -> Vec<bbrt_protocol::Attachment> {
     payload
@@ -355,7 +425,7 @@ fn wal_attachments(payload: &serde_json::Value) -> Vec<bbrt_protocol::Attachment
 /// 冻结用时回放还原；assistant.thinking → Reasoning（D33 思考回放批次）；
 /// turn.error → Error（2026-11-23：错误卡重开保留）；turn.limit → TurnLimit
 /// （2026-12-01 步数收口软化：提示卡重开保留）；compaction.done → Compaction
-/// （2026-12-03：压缩灰条重开保留）。
+/// （2026-12-03：压缩灰条重开保留；2026-12-06 起随带方式/尾部轮数/摘要正文）。
 pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
     let mut items: Vec<HistoryItem> = Vec::new();
     let mut turn_started_at: Option<i64> = None;
@@ -440,7 +510,8 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
             }
             // 上下文压缩完成（2026-12-03）：重开回放「已压缩」灰条——压缩过程在
             // 直播是瞬态条（compaction.event start→done 原位替换），凭此行重开可见
-            // 该回合压缩过上下文与释放量；文案在前端单源
+            // 该回合压缩过上下文与释放量；文案在前端单源。2026-12-06 起随带方式/
+            // 尾部轮数/摘要正文（旧行与清理方式没有正文 → None）
             "compaction.done" => items.push(HistoryItem::Compaction {
                 freed_tokens: payload
                     .get("freed_tokens")
@@ -450,6 +521,18 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     .get("degraded")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
+                mode: payload
+                    .get("mode")
+                    .and_then(|x| serde_json::from_value::<CompactionMode>(x.clone()).ok()),
+                kept_rounds: payload
+                    .get("kept_rounds")
+                    .and_then(|x| x.as_u64())
+                    .map(|v| v as u32),
+                summary: payload
+                    .get("summary")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string),
             }),
             "tool.call" => items.push(HistoryItem::Tool {
                 call_id: str_field("call_id").unwrap_or_default(),
@@ -1144,8 +1227,8 @@ mod history_tests {
     }
 
     /// 2026-12-03 压缩灰条：compaction.done → Compaction——重开回放还原「已压缩」
-    /// 灰条（直播是 compaction.event 瞬态条，start 不落盘）；recover() 不认此行
-    /// 不进模型上下文；旧行缺字段降级 0/false
+    /// 灰条（直播是 compaction.event 瞬态条，start 不落盘）；旧行缺字段降级 0/false。
+    /// 2026-12-06 起随带方式/尾部轮数/摘要正文（旧行与清理方式 → None）
     #[test]
     fn wal_history_projects_compaction() {
         let events = vec![
@@ -1172,6 +1255,9 @@ mod history_tests {
                 HistoryItem::Compaction {
                     freed_tokens: 12_300,
                     degraded: false,
+                    mode: None,
+                    kept_rounds: None,
+                    summary: None,
                 },
             ]
         );
@@ -1181,8 +1267,249 @@ mod history_tests {
             vec![HistoryItem::Compaction {
                 freed_tokens: 0,
                 degraded: false,
+                mode: None,
+                kept_rounds: None,
+                summary: None,
             }]
         );
+        // 2026-12-06：方式/尾部轮数/摘要正文随行透传；清理方式没有正文
+        let items = wal_history(&[
+            ev(
+                1,
+                "compaction.done",
+                r###"{"mode":"summarize","freed_tokens":9000,"degraded":true,"kept_rounds":12,"summary":"## User Request and Intent\n改日志","anchor":"改日志"}"###,
+            ),
+            ev(
+                2,
+                "compaction.done",
+                r#"{"mode":"prune","freed_tokens":800,"degraded":false,"kept_rounds":9,"summary":""}"#,
+            ),
+        ]);
+        assert!(matches!(
+            &items[0],
+            HistoryItem::Compaction {
+                freed_tokens: 9000,
+                degraded: true,
+                mode: Some(CompactionMode::Summarize),
+                kept_rounds: Some(12),
+                summary: Some(s),
+            } if s == "## User Request and Intent\n改日志"
+        ));
+        assert!(matches!(
+            &items[1],
+            HistoryItem::Compaction {
+                freed_tokens: 800,
+                degraded: false,
+                mode: Some(CompactionMode::Prune),
+                kept_rounds: Some(9),
+                summary: None,
+            }
+        ));
+    }
+
+    /// 压缩态恢复（2026-12-06）：带摘要正文的 compaction.done 行把内存历史替换成
+    /// 「摘要轮 + 压缩时原样保留的尾部」。尾部 = 此前已重建出的最后 kept_rounds 轮，
+    /// 切点落在工具结果上时前挪到发起它的 assistant（否则请求以没有归属的 tool
+    /// 消息开头）；行之后的轮次照常接在后面
+    #[test]
+    fn recover_restores_compacted_state_with_tail() {
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{"text_len":12}"#),
+            ev(2, "user.text", r#"{"text":"把日志改成 JSON"}"#),
+            ev(
+                3,
+                "assistant.done",
+                r#"{"finish":"tool_calls","text":"先看现状"}"#,
+            ),
+            ev(
+                4,
+                "tool.call",
+                r#"{"call_id":"c1","tool":"read_file","args":"{\"path\":\"log.rs\"}"}"#,
+            ),
+            ev(
+                5,
+                "tool.result",
+                r#"{"call_id":"c1","ok":true,"summary":"文件内容"}"#,
+            ),
+            ev(6, "assistant.done", r#"{"finish":"tool_calls","text":""}"#),
+            ev(
+                7,
+                "tool.call",
+                r#"{"call_id":"c2","tool":"run_command","args":"{\"command\":\"cargo build\"}"}"#,
+            ),
+            ev(
+                8,
+                "tool.result",
+                r#"{"call_id":"c2","ok":false,"summary":"error[E0432]"}"#,
+            ),
+            ev(
+                9,
+                "assistant.done",
+                r#"{"finish":"tool_calls","text":"开始修"}"#,
+            ),
+            ev(
+                10,
+                "tool.call",
+                r#"{"call_id":"c3","tool":"edit_file","args":"{}"}"#,
+            ),
+            ev(
+                11,
+                "tool.result",
+                r#"{"call_id":"c3","ok":true,"summary":"ok"}"#,
+            ),
+            ev(
+                12,
+                "compaction.done",
+                r###"{"mode":"summarize","freed_tokens":5000,"degraded":false,"kept_rounds":4,"summarized_rounds":5,"pruned_results":0,"summary":"## User Request and Intent\n改日志","anchor":"把日志改成 JSON"}"###,
+            ),
+            ev(13, "assistant.done", r#"{"finish":"stop","text":"修好了"}"#),
+            ev(14, "turn.end", r#"{"steps":4}"#),
+        ]);
+        // 行 12 之前重建出 7 轮 [u, a1, t1, a2, t2, a3, t3]；kept 4 → 切点 3 落在 t1
+        // 上 → 前挪到 a2
+        assert_eq!(rep.history.len(), 6);
+        match &rep.history[0] {
+            Round::Compaction { body, anchor } => {
+                assert_eq!(body, "## User Request and Intent\n改日志");
+                assert_eq!(anchor, "把日志改成 JSON");
+            }
+            other => panic!("首轮应为压缩摘要，实得 {other:?}"),
+        }
+        // 尾部：a2（带 c2 调用）→ t2 → a3 → t3
+        match &rep.history[1] {
+            Round::Assistant {
+                content,
+                tool_calls,
+                ..
+            } => {
+                assert_eq!(content, "");
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].id, "c2");
+                assert_eq!(tool_calls[0].name, "run_command");
+                assert_eq!(tool_calls[0].arguments, r#"{"command":"cargo build"}"#);
+            }
+            other => panic!("尾部首 Round 应为 a2，实得 {other:?}"),
+        }
+        assert!(matches!(
+            &rep.history[2],
+            Round::Tool { call_id, summary, .. } if call_id == "c2" && summary == "error[E0432]"
+        ));
+        assert!(matches!(
+            &rep.history[3],
+            Round::Assistant { content, .. } if content == "开始修"
+        ));
+        assert!(matches!(
+            &rep.history[4],
+            Round::Tool { call_id, .. } if call_id == "c3"
+        ));
+        // 行之后的轮次照常接上
+        assert!(matches!(
+            &rep.history[5],
+            Round::Assistant { content, tool_calls, .. } if content == "修好了" && tool_calls.is_empty()
+        ));
+        // 更早的内容（原始用户消息、a1、t1）已由摘要取代
+        assert!(!rep.history.iter().any(|r| matches!(r, Round::User { .. })));
+        assert!(rep.in_flight_tools.is_empty());
+    }
+
+    /// 压缩发生在回合第一步（新消息到达、模型还没回话时历史已越线）：那条用户消息
+    /// 在 live 历史里算在尾部轮数内，重建流程里它还挂在 pending——恢复后它仍在
+    /// 尾部末尾，次序与 live 一致
+    #[test]
+    fn recover_compaction_on_first_step_keeps_pending_user_after_tail() {
+        let rep = recover_store(&[
+            ev(1, "turn.start", r#"{}"#),
+            ev(2, "user.text", r#"{"text":"第一问"}"#),
+            ev(3, "assistant.done", r#"{"finish":"tool_calls","text":""}"#),
+            ev(
+                4,
+                "tool.call",
+                r#"{"call_id":"c1","tool":"read_file","args":"{}"}"#,
+            ),
+            ev(
+                5,
+                "tool.result",
+                r#"{"call_id":"c1","ok":true,"summary":"内容"}"#,
+            ),
+            ev(6, "turn.end", r#"{"steps":2}"#),
+            ev(7, "turn.start", r#"{}"#),
+            ev(8, "user.text", r#"{"text":"继续"}"#),
+            ev(
+                9,
+                "compaction.done",
+                r###"{"mode":"summarize","freed_tokens":100,"degraded":false,"kept_rounds":3,"summary":"## User Request and Intent\n第一问","anchor":""}"###,
+            ),
+            ev(10, "assistant.done", r#"{"finish":"stop","text":"好了"}"#),
+            ev(11, "turn.end", r#"{"steps":1}"#),
+        ]);
+        let shape: Vec<&str> = rep
+            .history
+            .iter()
+            .map(|r| match r {
+                Round::Compaction { .. } => "summary",
+                Round::User { content, .. } => match content.as_str() {
+                    "第一问" => "u1",
+                    "继续" => "u2",
+                    _ => "u?",
+                },
+                Round::Assistant { content, .. } if content == "好了" => "a2",
+                Round::Assistant { .. } => "a1",
+                Round::Tool { .. } => "t",
+            })
+            .collect();
+        assert_eq!(shape, vec!["summary", "a1", "t", "u2", "a2"]);
+    }
+
+    /// 没有摘要正文的行不认：旧行（2026-12-03~05 只有释放量）与清理方式（旧结果
+    /// 原文仍在各自的 tool.result 行里）→ 历史照常全量重建；尾部轮数超过已重建
+    /// 的轮数（harness 提醒等不入 WAL 的轮次）时取到头为止，不 panic
+    #[test]
+    fn recover_ignores_compaction_rows_without_summary_and_clamps_tail() {
+        let base = |row: &str| {
+            vec![
+                ev(1, "turn.start", r#"{}"#),
+                ev(2, "user.text", r#"{"text":"问"}"#),
+                ev(3, "assistant.done", r#"{"finish":"stop","text":"答"}"#),
+                ev(4, "turn.end", r#"{"steps":1}"#),
+                ev(5, "turn.start", r#"{}"#),
+                ev(6, "user.text", r#"{"text":"再问"}"#),
+                ev(7, "compaction.done", row),
+            ]
+        };
+        let full = |rep: &ReplayReport| {
+            let shape: Vec<&str> = rep
+                .history
+                .iter()
+                .map(|r| match r {
+                    Round::User { .. } => "u",
+                    Round::Assistant { .. } => "a",
+                    Round::Tool { .. } => "t",
+                    Round::Compaction { .. } => "summary",
+                })
+                .collect();
+            shape == vec!["u", "a", "u"]
+        };
+        // 旧行
+        let rep = recover_store(&base(r#"{"freed_tokens":12300,"degraded":false}"#));
+        assert!(full(&rep), "{:?}", rep.history);
+        // 清理方式
+        let rep = recover_store(&base(
+            r#"{"mode":"prune","freed_tokens":800,"degraded":false,"kept_rounds":9,"summary":""}"#,
+        ));
+        assert!(full(&rep), "{:?}", rep.history);
+        // 摘要方式、尾部轮数 99 > 已重建的 3 轮 → 整段作尾部；摘要后入史的用户消息仍在
+        let rep = recover_store(&base(
+            r###"{"mode":"summarize","freed_tokens":1,"degraded":false,"kept_rounds":99,"summary":"正文"}"###,
+        ));
+        assert_eq!(rep.history.len(), 4);
+        assert!(matches!(&rep.history[0], Round::Compaction { body, .. } if body == "正文"));
+        assert!(matches!(&rep.history[3], Round::User { content, .. } if content == "再问"));
+        // 尾部轮数 0 → 只有摘要 + 此后入史的用户消息
+        let rep = recover_store(&base(
+            r###"{"mode":"summarize","freed_tokens":1,"degraded":false,"kept_rounds":0,"summary":"正文"}"###,
+        ));
+        assert_eq!(rep.history.len(), 2);
+        assert!(matches!(&rep.history[1], Round::User { content, .. } if content == "再问"));
     }
 
     /// 用户中断重开回放（2026-12-02）：turn.end 的 interrupted 旗 → 提示条目落回合

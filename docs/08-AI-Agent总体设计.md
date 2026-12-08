@@ -194,22 +194,30 @@ function agent_loop(session, task):
 | 技能 | 5% | 命中技能的 SKILL.md 正文（10 篇） | 按 trigger 命中/任务相关性选择，仅注入命中项 |
 | 项目上下文 | 10% | AGENTS.md + 关键文件 map + git 状态摘要 | 工作区会话固定；关键文件 map 压缩后常驻 |
 | 会话历史 | 40% | 近 N 轮完整对话与工具调用 | 压缩对象（下述 compaction） |
-| 工具结果 | 30% | 当轮及近期工具输出 | 单条截断（§4.3.3），旧结果降级为摘要 |
+| 工具结果 | 30% | 当轮及近期工具输出 | 单条截断（§4.3.3）；压缩时早期长结果只留头尾（2026-12-06） |
 | 输出预留 | 10% | 模型生成空间 | 不占用 |
 
-**自动压缩 compaction（状态机）**：
+**自动压缩 compaction**（2026-12-06 重做，算法与数据见 [D11](detail/D11-AgentRuntime内部详细设计.md) §5.2）：
 
 ```
-idle ──历史区+工具区占用 ≥ 75%──► compacting
-compacting: 快模型将"最旧一半轮次"摘要为归档段(bullet)
-            + 保留最近 N=6 轮原文
-            + 关键文件 map 始终保留(path → 用途一句话 + 关键行号)
-            → compaction.event 上报 UI("已压缩 42k tokens，可展开查看归档")
-       ──► idle    压缩后仍超限 → 报错 8010 并提示用户精简任务或新建会话
+idle ──（历史 + 固定部分）校准后估算 ≥ 软上限（窗口 × 70%）──► 压缩（三段，按代价从低到高）
+  ① 定尾部：从最新往前按 token 预算保留原文（软上限的 20%，至少 8 轮）——尾部从不以没有归属的工具结果开头
+  ② 清理（不调模型，毫秒级）：尾部之前的工具结果只留头尾、相同结果去重、大参数截短
+       整个请求（连同固定部分）降到软上限的 80% 以下 → 到此为止
+  ③ 结构化摘要（仅清理不够时）：更早的对话交给会话当前模型，整理成固定栏目的「交接文档」
+       （目标与约束 / 已完成 / 进行中（含改过的文件及状态、最近一次测试结果、后台任务）/
+       待办 / 阻塞 / 关键决策 / 相关文件 / 关键信息）；
+       再次压缩时迭代更新上一份，不套娃
+       摘要器失败 → 确定性交接（机械保留用户原话与最近动作），标记 degraded
+       摘要中途点停止 → 本次压缩作废、历史不动
+  ──► idle    压缩后仍超限 → 报错 8010 并提示用户精简任务或新建会话
+             连续 2 次压不动 → 本回合不再重试
 ```
 
-- 用户可手动触发压缩/展开归档查看；归档段在上下文中标注 `[已压缩摘要，原文见本地事件镜像]`。
-- 压缩本身由快模型执行（§4.6），失败时退化为"直接截断最旧轮次"并告警。
+- 摘要在历史里是独立的一轮，发给模型时是一条带说明的 user 消息：摘要只当历史参照（不回应摘要里的请求），结束标记之后逐字接用户最新消息，模型只回应这条消息——不再伪装成用户输入（旧算法的摘要无标记，模型会把摘要里的待办当成任务）。尾部切点不前挪到用户最新消息：我们的当前回合就是上下文的主体，整回合保留会压不回线下（回放数据见 D11 §5.2）。
+- 压缩态落 WAL：重启续会话保持压缩态（摘要 + 原样保留的尾部），不再全量还原后重压。
+- 界面：灰条按方式显示（已清理早期工具输出 / 已压缩上下文），摘要可展开查看。
+- 手动 `/compact` 未实现（另案）。
 
 **文件读取摘录策略（行区间）**：
 
@@ -369,7 +377,7 @@ new → starting → active ⇄ thinking ⇄ tool_running            │
 | RT→宿主 | tool.result | callId, ok, summary, truncated(bool) | 结果摘要（全文在 Runtime 内部，按需展开拉取） |
 | RT→宿主 | permission.request | requestId, tool, args, reason, preview(diff/command) | 权限确认（卡片区右栏），字段细节 09 篇 §6.1 |
 | 宿主→RT | permission.response | requestId, decision(allow/deny), scope(once/session/permanent), editedArgs? | 支持"改命令再执行"回传 |
-| RT→宿主 | compaction.event | phase(start/done), freedTokens, keptRounds | 上下文压缩通知 |
+| RT→宿主 | compaction.event | phase(start/done/cancelled), mode(prune/summarize), freedTokens, keptRounds, degraded, summary | 上下文压缩通知（2026-12-06 重做；此前只有 phase/freedTokens/keptRounds） |
 | RT→宿主 | checkpoint.event | checkpointId, filesChanged[], reason | 检查点创建 |
 | 宿主→RT | checkpoint.restore | checkpointId | 用户点击恢复 |
 | RT→宿主 | subagent.event | subId, phase(spawn/delta/done/fail), summary | 子 Agent 生命周期 |

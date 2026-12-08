@@ -13,6 +13,7 @@ import type {
   AgentEvent,
   AgentSessionMeta,
   AgentWorkspaceInfo,
+  CompactionMode,
   HistoryItem,
   HistoryLoadResult,
   RunInfo,
@@ -97,8 +98,9 @@ export type StreamItem =
     }
   /** 系统提示行。reason=回合收口原因标记（2026-12-02）：user-interrupt=用户点了
    *  「停止」——TurnBlock 据此把收口折叠行的绿勾换成停止图标（中断的回合不是
-   *  完成，打勾与「已停止」提示自相矛盾） */
-  | { kind: 'system'; key: string; text: string; reason?: 'user-interrupt' }
+   *  完成，打勾与「已停止」提示自相矛盾）。summary=上下文压缩的摘要正文
+   *  （2026-12-06：灰条上可展开「查看摘要」） */
+  | { kind: 'system'; key: string; text: string; reason?: 'user-interrupt'; summary?: string }
   /** 记账回执（D42 §4.6，2026-12-02）：自动轨的记忆写入（用户说「记住」直存 / 同错
    *  教训 / 收尾蒸馏）——不出独立卡，只在回合末「记录 N 条」归并行里计数并列出
    *  标题。模型主动调 memory_save / progress_update 走工具条目；两路来源不相交
@@ -571,16 +573,28 @@ const TRUNCATED_HINT = '回复达到输出长度上限被截断，可回复「�
  *  看着像正常说完，没有任何「被你停掉」的标记） */
 const INTERRUPTED_HINT = '已停止：你手动中断了本轮，可继续追问';
 
-/** 上下文压缩提示文案（单源：直播 compactionEvent 瞬态条与重开回放 compaction 行
- *  共用——2026-12-03：压缩是步间同步调用（25-85s 静默），此前完全无 UI，界面静止
- *  =「回答像断掉」观感的主构成）。degraded=摘要失败降级为截断 */
+/** 上下文压缩提示文案（单源：直播 compactionEvent 与重开回放 compaction 行共用——
+ *  2026-12-03：压缩是步间同步调用，此前完全无 UI，界面静止=「回答像断掉」观感的
+ *  主构成）。2026-12-06 压缩重做后分两种方式：prune=只清理早期工具输出（不调
+ *  模型、毫秒级，不发 start）/ summarize=把更早的对话整理成结构化摘要；degraded=
+ *  摘要模型未响应、改用机械整理的交接摘要（此前桥层读不到这个标记，降级提示直播
+ *  时永远显示不出）。没有 mode 的是 2026-12-03~05 的旧行，沿用旧文案 */
 const COMPACTING_HINT = '正在压缩上下文…';
 
-function compactionHint(freedTokens: number, degraded: boolean): string {
-  if (degraded) return '上下文压缩失败，已降级为截断保留最近轮次';
-  if (freedTokens >= 1000) return `已压缩上下文，释放约 ${Math.round(freedTokens / 100) / 10}k tokens`;
-  if (freedTokens > 0) return `已压缩上下文，释放约 ${freedTokens} tokens`;
-  return '已压缩上下文';
+function freedTokensText(freedTokens: number): string {
+  if (freedTokens >= 1000) return `释放约 ${Math.round(freedTokens / 100) / 10}k tokens`;
+  if (freedTokens > 0) return `释放约 ${freedTokens} tokens`;
+  return '';
+}
+
+function compactionHint(freedTokens: number, degraded: boolean, mode?: CompactionMode): string {
+  const freed = freedTokensText(freedTokens);
+  if (degraded) {
+    return `已压缩上下文（摘要模型未响应，改用机械整理的交接摘要）${freed ? `，${freed}` : ''}`;
+  }
+  if (mode === 'prune') return freed ? `已清理早期工具输出，${freed}` : '已整理早期工具输出';
+  if (mode === 'summarize') return `已压缩上下文（更早的对话整理成摘要）${freed ? `，${freed}` : ''}`;
+  return freed ? `已压缩上下文，${freed}` : '已压缩上下文';
 }
 
 /** 未决门控作废（2026-12-02 用户报修「审批/提问弹窗在停止后没有一起关闭」）：
@@ -625,8 +639,14 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
       // 用户中断提示（2026-12-02）：重开回放与直播同文案（INTERRUPTED_HINT 单源）
       return { kind: 'system', key: `h-i${i}`, text: INTERRUPTED_HINT, reason: 'user-interrupt' };
     case 'compaction':
-      // 压缩完成灰条（2026-12-03）：重开回放与直播 done 同文案（compactionHint 单源）
-      return { kind: 'system', key: `h-c${i}`, text: compactionHint(it.freedTokens, it.degraded) };
+      // 压缩完成灰条（2026-12-03）：重开回放与直播 done 同文案（compactionHint 单源）；
+      // 摘要正文随行（2026-12-06），灰条上可展开查看
+      return {
+        kind: 'system',
+        key: `h-c${i}`,
+        text: compactionHint(it.freedTokens, it.degraded, it.mode),
+        summary: it.summary,
+      };
     case 'tool':
       return {
         kind: 'tool',
@@ -1478,10 +1498,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         }
         // 上下文压缩过程（2026-12-03）：压缩是步间同步调用，此前事件被桥层静默丢弃、
         // 界面静止 25-85s=「回答像断掉」。start 插瞬态条；done 原位替换为结果灰条
-        // （找不到瞬态条=start 丢失/旧运行时不发，直接落结果条兜底）
+        // （找不到瞬态条=start 丢失/只清理不调模型不发 start，直接落结果条兜底）；
+        // cancelled（2026-12-06）=摘要中途被停止，本次压缩作废，移除瞬态条（回合随后
+        // 按中断收口，另有「已停止」提示）
         case 'compactionEvent': {
           const cur = s.streams[event.sessionId] ?? [];
-          const hint = compactionHint(event.freedTokens, event.degraded);
           if (event.phase === 'start') {
             const item: StreamItem = { kind: 'system', key: nextKey('sys'), text: COMPACTING_HINT };
             return { streams: { ...s.streams, [event.sessionId]: [...cur, item] } };
@@ -1495,11 +1516,16 @@ export const useAgentStore = create<AgentState>((set, get) => ({
               break;
             }
           }
+          if (event.phase === 'cancelled') {
+            if (idx >= 0) list.splice(idx, 1);
+            return { streams: { ...s.streams, [event.sessionId]: list } };
+          }
+          const hint = compactionHint(event.freedTokens, event.degraded, event.mode);
           if (idx >= 0) {
             const found = list[idx];
-            if (found.kind === 'system') list[idx] = { ...found, text: hint };
+            if (found.kind === 'system') list[idx] = { ...found, text: hint, summary: event.summary };
           } else {
-            list.push({ kind: 'system', key: nextKey('sys'), text: hint });
+            list.push({ kind: 'system', key: nextKey('sys'), text: hint, summary: event.summary });
           }
           return { streams: { ...s.streams, [event.sessionId]: list } };
         }

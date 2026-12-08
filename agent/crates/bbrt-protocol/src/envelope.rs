@@ -200,12 +200,23 @@ pub enum RenewReason {
     Insufficient,
 }
 
-/// 上下文压缩阶段（compaction.event）
+/// 上下文压缩阶段（compaction.event）。cancelled（2026-12-06）：摘要中途被停止，
+/// 本次压缩作废、历史不动——界面据此收掉「压缩中」瞬态条
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompactionPhase {
     Start,
     Done,
+    Cancelled,
+}
+
+/// 上下文压缩方式（2026-12-06）：prune=只清理旧工具结果（不调模型），
+/// summarize=更早的对话换成了结构化摘要
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMode {
+    Prune,
+    Summarize,
 }
 
 /// 子 Agent 生命周期（subagent.event）
@@ -524,11 +535,21 @@ pub enum HistoryItem {
     TurnInterrupted,
     /// 上下文压缩完成（compaction.done WAL 行投影；2026-12-03：压缩此前完全
     /// 无 UI——直播靠 compaction.event 瞬态条，重开凭此行还原「已压缩」灰条；
-    /// recover 不认此行不进模型上下文；文案在前端单源；旧 WAL 行无此类型）
+    /// 文案在前端单源；旧 WAL 行无此类型）。2026-12-06 起 recover 认带摘要正文
+    /// 的行重建压缩态，本条目随带方式/尾部轮数/摘要正文
     #[serde(rename = "compaction", rename_all = "camelCase")]
     Compaction {
         freed_tokens: u64,
         degraded: bool,
+        /// 压缩方式（2026-12-06；旧行没有 → None，界面按旧的「摘要」文案显示）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<CompactionMode>,
+        /// 尾部原样保留的轮数
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kept_rounds: Option<u32>,
+        /// 摘要正文（方式为 summarize 时有；界面「查看摘要」用）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     #[serde(rename = "tool", rename_all = "camelCase")]
     // 变体级：enum 级 rename_all 只管变体名不管字段
@@ -1122,15 +1143,23 @@ pub enum RuntimeToHost {
         answers: String,
     },
 
-    /// 上下文压缩通知（UNT；phase=start 时 freed/kept 为空）
+    /// 上下文压缩通知（UNT；phase=start/cancelled 时只有 mode）。2026-12-06 起
+    /// 带 degraded（此前桥接层丢弃，界面降级提示直播时永远显示不出）、方式与
+    /// 摘要正文；kept_rounds 是真实尾部轮数（此前写死 6）
     #[serde(rename = "compaction.event", rename_all = "camelCase")]
     CompactionEvent {
         session_id: String,
         phase: CompactionPhase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<CompactionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         freed_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kept_rounds: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        degraded: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
 
     /// 会话模型切换（UNT；2026-11-26 单档化：档位字段 from/to 退役——旧 WAL 行多出的

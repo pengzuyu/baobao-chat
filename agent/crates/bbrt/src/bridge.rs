@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bbrt_protocol::{
-    Blocked, ClarifyResolution, CompactionPhase, Envelope, GrantScope, ModelSwitchReason, Preview,
-    ResolvedDecision, RiskLevel, RuntimeToHost, SessionState, StreamChannel, Usage,
+    Blocked, ClarifyResolution, CompactionMode, CompactionPhase, Envelope, GrantScope,
+    ModelSwitchReason, Preview, ResolvedDecision, RiskLevel, RuntimeToHost, SessionState,
+    StreamChannel, Usage,
 };
 use bbrt_session::events::SessionEvent;
 use bbrt_session::SessionSink;
@@ -341,16 +342,29 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
         SessionEvent::Compaction {
             session_id,
             phase,
+            mode,
             freed_tokens,
-            ..
+            kept_rounds,
+            summary,
+            degraded,
         } => RuntimeToHost::CompactionEvent {
             session_id: session_id.clone(),
             phase: match phase.as_str() {
                 "start" => CompactionPhase::Start,
+                "cancelled" => CompactionPhase::Cancelled,
                 _ => CompactionPhase::Done,
             },
-            freed_tokens: Some(*freed_tokens as u64),
-            kept_rounds: Some(6),
+            // start/cancelled 只有方式；done 才带释放量/尾部轮数（释放量为 0 也照发，
+            // 前端按字段存在性区分「还没完成」与「完成了没省下」）/摘要正文
+            mode: mode.map(|m| match m {
+                bbrt_context::CompactionMode::Prune => CompactionMode::Prune,
+                bbrt_context::CompactionMode::Summarize => CompactionMode::Summarize,
+            }),
+            freed_tokens: (phase != "start" && phase != "cancelled")
+                .then_some(*freed_tokens as u64),
+            kept_rounds: (phase != "start" && phase != "cancelled").then_some(*kept_rounds as u32),
+            degraded: *degraded,
+            summary: (!summary.is_empty()).then_some(summary.clone()),
         },
         SessionEvent::ModelSwitched {
             session_id,

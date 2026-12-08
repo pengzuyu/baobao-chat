@@ -8,7 +8,8 @@ pub mod envelope;
 
 pub use codec::{read_message, write_message, MAX_LINE_BYTES};
 pub use envelope::{
-    Attachment, AttachmentKind, Blocked, ClarifyOption, ClarifyResolution, CompactionPhase,
+    Attachment, AttachmentKind, Blocked, ClarifyOption, ClarifyResolution, CompactionMode,
+    CompactionPhase,
     ContextWindowSource, Decision, EndReason, Envelope, GrantScope, HistoryItem, HostToRuntime,
     McpAuthWire, McpServerWire, McpTransportWire, MemoryListItem, MemoryScope, ModelSwitchReason,
     OboTokenEntry, PermissionMode, Preview, ProtocolError, RenewReason, ResolvedDecision, RiskLevel,

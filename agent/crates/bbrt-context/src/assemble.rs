@@ -7,8 +7,9 @@
 //! - 弹性让渡：技能、项目两块未用满的余量让渡给历史（system 与记忆索引
 //!   不让渡）；工具结果随历史单源计量后（2026-12-02，见 budget.rs）§5.1 原分给
 //!   独立工具结果区块的 30% 也在历史预算里；
-//! - 历史自最新一轮向前整轮装填（保持后缀连续，不"跳轮"），仅剩单轮且超预算时
-//!   就地截断该轮；
+//! - 历史自最新向前按装填单元（用户轮 / 压缩摘要轮 / assistant + 其工具结果）
+//!   整体装填，保持后缀连续、不拆调用组，压缩摘要轮始终保留；仅最新单元单独
+//!   超预算时整组就地截断；
 //! - 任何区块不得挤占 T_out：全部区块预算合计 = T_ctx，组装结果 est_tokens ≤ T_ctx。
 
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,8 @@ pub struct Assembled {
     pub project: String,
     /// 裁剪后的记忆索引段
     pub memory_index: String,
-    /// 保留的历史轮次（原时间序的连续后缀；单轮超预算时可能被就地截断）
+    /// 保留的历史轮次：原时间序的连续后缀（按装填单元，不拆 assistant 与它的工具
+    /// 结果）；压缩摘要轮被挤出后缀时仍放在最前；最新单元单独超预算时整组就地截断
     pub history: Vec<Round>,
     /// 全部区块 token 估算合计（≤ T_ctx）
     pub est_tokens: usize,
@@ -112,30 +114,141 @@ fn fit_block(text: &str, budget: usize) -> (String, bool) {
     }
 }
 
-/// 历史装填：自最新一轮向前整轮累加，装不下即停（更旧轮次被丢弃；保持后缀连续
-/// 不跳轮）。最新单轮即超预算时就地截断该轮——丢掉最新一轮不可接受。
+/// 历史装填（兜底路径：压缩没触发或没压动、估算仍超历史预算时才会走到）：自最新
+/// 向前按**装填单元**整体累加，装不下即停（更旧单元被丢弃；保持后缀连续不跳单元）。
+///
+/// 单元（[`unit_starts`]）= 一轮用户消息 / 一轮压缩摘要 / 一条 assistant 连同它紧随的
+/// 全部工具结果。按轮装填会把 assistant 挤掉却留下它的工具结果——请求以一条没有
+/// 归属的 tool 消息开头，严格上游直接拒收（此前即如此）。
+///
+/// - 最新单元单独就超预算：整组就地截断（丢掉最新一轮不可接受）；
+/// - 压缩摘要轮始终保留在头部（任务目标所在；装不下就为其让出更旧的单元，再不行
+///   截正文）；
+/// - 保留的后缀不以没有归属的工具结果开头。
 fn pack_rounds(history: &[Round], budget: usize) -> (Vec<Round>, bool) {
-    let mut kept_rev: Vec<Round> = Vec::new();
-    let mut used = 0usize;
+    if history.is_empty() {
+        return (Vec::new(), false);
+    }
+    let starts = unit_starts(history);
+    let n = starts.len();
+    let range = |j: usize| starts[j]..starts.get(j + 1).copied().unwrap_or(history.len());
+    let unit_est = |j: usize| {
+        history[range(j)]
+            .iter()
+            .map(Round::est_tokens)
+            .sum::<usize>()
+    };
+
     let mut truncated = false;
-    for r in history.iter().rev() {
-        let est = r.est_tokens();
+    // 最新单元单独超预算时就地截断后的副本（否则为空，保留的是原轮次）
+    let mut prefix: Vec<Round> = Vec::new();
+    let newest_fitted = unit_est(n - 1) > budget;
+    let mut used = if newest_fitted {
+        prefix = fit_group(&history[range(n - 1)], budget);
+        truncated = true;
+        prefix.iter().map(Round::est_tokens).sum()
+    } else {
+        unit_est(n - 1)
+    };
+    // 从最新单元往前装
+    let mut first = n - 1;
+    for j in (0..n - 1).rev() {
+        let est = unit_est(j);
         if used + est <= budget {
             used += est;
-            kept_rev.push(r.clone());
-        } else if kept_rev.is_empty() {
-            // 单轮超预算：截断保留（est(r) > budget 必然发生截断）
-            let fitted = fit_round(r, budget);
-            truncated = true;
-            used += fitted.est_tokens();
-            kept_rev.push(fitted);
+            first = j;
         } else {
-            truncated = true; // 更旧轮次被丢弃
+            truncated = true; // 更旧的单元装不下：丢弃
             break;
         }
     }
-    kept_rev.reverse();
-    (kept_rev, truncated)
+    // 后缀不以没有归属的工具结果开头（最新单元本身如此时无从丢弃，原样保留）
+    while first < n - 1 && matches!(history[starts[first]], Round::Tool { .. }) {
+        used -= unit_est(first);
+        first += 1;
+        truncated = true;
+    }
+    // 压缩摘要轮被挤掉了：始终保留——先让出更旧的保留单元，仍不够就截正文。
+    // `first < n - 1` 保证最新单元永远在（它可能已就地截短，占的是 prefix 的量）
+    let summary_j = (0..first)
+        .rev()
+        .find(|&j| matches!(history[starts[j]], Round::Compaction { .. }));
+    let mut out: Vec<Round> = Vec::new();
+    if let Some(sj) = summary_j {
+        let s_est = unit_est(sj);
+        while used + s_est > budget && first < n - 1 {
+            used -= unit_est(first);
+            first += 1;
+            truncated = true;
+        }
+        let summary = &history[starts[sj]];
+        if used + s_est <= budget {
+            out.push(summary.clone());
+        } else {
+            // 只剩最新单元（可能已截短）与摘要争预算：正文按余量截断，余量连固定
+            // 说明都放不下时放弃摘要
+            let room = budget.saturating_sub(used);
+            let fixed = Round::Compaction {
+                body: String::new(),
+                anchor: match summary {
+                    Round::Compaction { anchor, .. } => anchor.clone(),
+                    _ => unreachable!("summary_j 只挑压缩摘要轮"),
+                },
+            }
+            .est_tokens();
+            if room > fixed {
+                out.push(fit_round(summary, room));
+            }
+            truncated = true;
+        }
+    }
+    out.extend(prefix);
+    // 最新单元已就地截短时它不在原后缀里（否则重复）
+    let end = if newest_fitted {
+        starts[n - 1]
+    } else {
+        history.len()
+    };
+    out.extend_from_slice(&history[starts[first]..end]);
+    (out, truncated)
+}
+
+/// 装填单元的起始下标（时间序）。工具结果归前一轮：前一轮是工具结果则同属一个
+/// 单元（它们与再往前的 assistant 是一组）；前一轮是用户消息/压缩摘要（不应出现：
+/// WAL 截断恢复等极端情况）则自成一个没有归属的单元
+fn unit_starts(history: &[Round]) -> Vec<usize> {
+    history
+        .iter()
+        .enumerate()
+        .filter(|&(i, r)| match r {
+            Round::Tool { .. } => {
+                i == 0
+                    || matches!(
+                        history[i - 1],
+                        Round::User { .. } | Round::Compaction { .. }
+                    )
+            }
+            _ => true,
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 整组就地截断：预算按各轮估算占比分配（末轮拿余量），逐轮 [`fit_round`]
+fn fit_group(group: &[Round], budget: usize) -> Vec<Round> {
+    let total: usize = group.iter().map(Round::est_tokens).sum();
+    let mut out = Vec::with_capacity(group.len());
+    let mut allocated = 0usize;
+    for (i, r) in group.iter().enumerate() {
+        let share = if i + 1 == group.len() {
+            budget.saturating_sub(allocated)
+        } else {
+            budget.saturating_mul(r.est_tokens()) / total.max(1)
+        };
+        allocated += share;
+        out.push(fit_round(r, share));
+    }
+    out
 }
 
 /// 单轮就地截断：id/name 等协议回填必需的小字段保留，可变文本（content /
@@ -227,6 +340,15 @@ fn fit_round(r: &Round, max: usize) -> Round {
                 thinking: thinking.clone(),
             }
         }
+        // 说明与逐字锚点是固定开销（锚点是任务目标，截了就丢），只截摘要正文——
+        // 正文按栏目顺序排，用户请求在第一栏，截尾不伤它
+        Round::Compaction { body, anchor } => {
+            let fixed = estimate_tokens(&crate::compaction::compaction_message("", anchor));
+            Round::Compaction {
+                body: fit_text(body, max.saturating_sub(fixed)),
+                anchor: anchor.clone(),
+            }
+        }
     }
 }
 
@@ -239,15 +361,6 @@ mod tests {
         Round::User {
             content: format!("{}{}", "a".repeat((tokens - 1) * 4), tag),
             attachments: Vec::new(),
-        }
-    }
-
-    /// est 恰为 tokens 的工具结果轮（call_id/name 小字段一并计入）
-    fn tool_est(tag: &str, tokens: usize) -> Round {
-        Round::Tool {
-            call_id: "c1".to_string(),     // 1
-            name: "read_file".to_string(), // 3
-            summary: format!("{}{}", "x".repeat((tokens - 5) * 4), tag),
         }
     }
 
@@ -353,17 +466,69 @@ mod tests {
         assert_eq!(out.est_tokens, 7_351);
     }
 
+    /// est 恰为 tokens 的工具结果轮（call_id/name 小字段一并计入）
+    fn tool_est(tag: &str, tokens: usize) -> Round {
+        Round::Tool {
+            call_id: "c1".to_string(),     // 1
+            name: "read_file".to_string(), // 3
+            summary: format!("{}{}", "x".repeat((tokens - 5) * 4), tag),
+        }
+    }
+
+    /// est 恰为 tokens 的「assistant（发起一个调用）+ 工具结果」一组；tag 为调用 id
+    fn group(tag: &str, tokens: usize) -> Vec<Round> {
+        // 小字段：assistant 侧 id + name(3) + arguments(1)，tool 侧 call_id + name(3)
+        let fixed = 8 + 2 * estimate_tokens(tag);
+        vec![
+            Round::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: tag.to_string(),
+                    name: "read_file".to_string(),
+                    args_digest: "{}".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+                thinking: String::new(),
+            },
+            Round::Tool {
+                call_id: tag.to_string(),
+                name: "read_file".to_string(),
+                summary: format!("{}{}", "x".repeat((tokens - fixed) * 4), tag),
+            },
+        ]
+    }
+
+    fn history_est(rounds: &[Round]) -> usize {
+        rounds.iter().map(Round::est_tokens).sum()
+    }
+
+    fn assistant_saying(text: &str, call_id: &str) -> Round {
+        Round::Assistant {
+            content: text.to_string(),
+            tool_calls: vec![ToolCallRecord {
+                id: call_id.to_string(),
+                name: "read_file".to_string(),
+                args_digest: "{}".to_string(),
+                arguments: "{}".to_string(),
+            }],
+            thinking: String::new(),
+        }
+    }
+
     #[test]
-    fn 组装_工具结果轮随历史装填_超预算丢最旧() {
+    fn 组装_调用组整体装填_不拆assistant与工具结果() {
         let cfg = BudgetConfig {
             window_tokens: 10_000,
         };
-        // 工具结果不再是独立区块：以 Round::Tool 走同一条历史装填路径——
-        // 自最新向前整轮累加，装不下即停，保住后缀连续（工具结果与其调用的
-        // 配对关系不被拆散）
+        // 工具结果不再是独立区块：以 Round::Tool 走同一条历史装填路径——自最新向前
+        // 按「assistant + 它的工具结果」整体累加，装不下即停
         let skills = "s".repeat(1_800);
         let project = "p".repeat(3_600); // 让渡余量 0 → 历史预算 6300
-        let history: Vec<Round> = (1..=10).map(|i| tool_est(&format!("c{i}"), 800)).collect(); // 10 × 800 = 8000 > 6300
+        let mut history: Vec<Round> = Vec::new();
+        for i in 0..10 {
+            history.extend(group(&format!("{i}"), 800)); // 10 × 800 = 8000 > 6300
+        }
+        assert_eq!(history_est(&history), 8_000);
         let out = assemble(
             &cfg,
             AssembleParts {
@@ -376,10 +541,111 @@ mod tests {
             },
         );
         assert!(out.truncated);
-        // 自最新向前：800×7=5600 ≤ 6300 < 6400 → 保留 c4..c10
-        assert_eq!(out.history.len(), 7);
-        assert!(matches!(&out.history[0], Round::Tool { summary, .. } if summary.ends_with("c4")));
-        assert!(matches!(&out.history[6], Round::Tool { summary, .. } if summary.ends_with("c10")));
+        // 自最新向前：800×7=5600 ≤ 6300 < 6400 → 保留第 3..9 组，共 14 轮
+        assert_eq!(out.history.len(), 14);
+        assert!(
+            matches!(&out.history[0], Round::Assistant { tool_calls, .. } if tool_calls[0].id == "3")
+        );
+        assert!(matches!(&out.history[1], Round::Tool { call_id, .. } if call_id == "3"));
+        assert!(matches!(&out.history[13], Round::Tool { call_id, .. } if call_id == "9"));
+        assert_eq!(out.history, history[6..]);
+    }
+
+    #[test]
+    fn 装填_后缀不以没有归属的工具结果开头() {
+        // 开头一条没有 assistant 的工具结果（WAL 截断恢复等极端情况）自成一个单元
+        let mut h: Vec<Round> = vec![Round::Tool {
+            call_id: "orphan".to_string(),
+            name: "read_file".to_string(),
+            summary: "x".repeat(3_164),
+        }];
+        for tag in ["a", "b", "c"] {
+            h.extend(group(tag, 800));
+        }
+        assert_eq!(history_est(&h[1..]), 2_400);
+        // 预算装得下全部：保留后缀本会以那条孤儿工具结果开头 → 丢掉它
+        let (out, truncated) = pack_rounds(&h, 3_200);
+        assert!(truncated);
+        assert_eq!(out, h[1..]);
+        // 预算只装得下三组：孤儿单元本来就在丢弃区
+        let (out, truncated) = pack_rounds(&h, 2_400);
+        assert!(truncated);
+        assert_eq!(out, h[1..]);
+        // 预算充裕且没有孤儿：原样保留、不算截断
+        let (out, truncated) = pack_rounds(&h[1..], 2_400);
+        assert!(!truncated);
+        assert_eq!(out, h[1..]);
+    }
+
+    #[test]
+    fn 装填_压缩摘要轮始终保留() {
+        let summary = Round::Compaction {
+            body: "字".repeat(500),
+            anchor: "把日志改成 JSON".to_string(),
+        };
+        let mut h: Vec<Round> = vec![summary.clone()];
+        h.extend((0..14).map(|i| round_est(&format!("t{i:02}"), 500)));
+        // 预算 6300：用户轮留 12 条（6000）后摘要放不下 → 让出最旧的用户轮给摘要
+        let (out, truncated) = pack_rounds(&h, 6_300);
+        assert!(truncated);
+        assert_eq!(out[0], summary, "摘要轮原样保留在最前（正文与锚点都不截）");
+        let kept_users = out.len() - 1;
+        assert_eq!(&out[1..], &h[h.len() - kept_users..], "其余是连续后缀");
+        assert!(history_est(&out) <= 6_300);
+        assert_eq!(kept_users, 11, "12 条放不下摘要、让出 1 条后放得下");
+        // 摘要本来就在保留后缀里：不重复、不多丢
+        let mut short = vec![summary.clone()];
+        short.extend((0..4).map(|i| round_est(&format!("t{i:02}"), 500)));
+        let (out, truncated) = pack_rounds(&short, 6_300);
+        assert!(!truncated);
+        assert_eq!(out, short);
+    }
+
+    #[test]
+    fn 装填_摘要与最新单元争预算时截正文_放不下则放弃() {
+        let summary = Round::Compaction {
+            body: "字".repeat(2_000),
+            anchor: "把日志改成 JSON".to_string(),
+        };
+        let h = vec![summary.clone(), round_est("t0", 1_000)];
+        // 最新单元占 1000，余量 500：摘要正文截到余量内，锚点不动
+        let (out, truncated) = pack_rounds(&h, 1_500);
+        assert!(truncated);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].est_tokens() <= 500, "{}", out[0].est_tokens());
+        assert!(
+            matches!(&out[0], Round::Compaction { body, anchor } if body.ends_with("…[truncated]") && anchor == "把日志改成 JSON")
+        );
+        assert_eq!(out[1], h[1]);
+        // 余量连固定说明都放不下：放弃摘要，只留最新单元
+        let (out, truncated) = pack_rounds(&h, 1_050);
+        assert!(truncated);
+        assert_eq!(out, h[1..]);
+    }
+
+    #[test]
+    fn 装填_最新调用组超预算时整组就地截断() {
+        // 最新一组：assistant 正文 100 + 小字段 5，工具结果 1,996 + 小字段 4
+        let big = vec![
+            assistant_saying(&"c".repeat(400), "z"),
+            Round::Tool {
+                call_id: "z".to_string(),
+                name: "read_file".to_string(),
+                summary: "x".repeat(1_996 * 4),
+            },
+        ];
+        assert_eq!(history_est(&big), 2_105);
+        let mut h: Vec<Round> = Vec::new();
+        h.extend(group("a", 800));
+        h.extend(big.clone());
+        // 最新一组 2105 > 预算 1000：按占比整组截断（不丢 assistant、不丢它的结果）
+        let (out, truncated) = pack_rounds(&h, 1_000);
+        assert!(truncated);
+        assert_eq!(out.len(), 2, "更旧的一组装不下被丢；最新组不重复出现");
+        assert!(matches!(&out[0], Round::Assistant { tool_calls, .. } if tool_calls[0].id == "z"));
+        assert!(matches!(&out[1], Round::Tool { call_id, .. } if call_id == "z"));
+        assert!(out[0].est_tokens() <= 500 && out[1].est_tokens() <= 2_000);
+        assert!(history_est(&out) <= 1_000, "{}", history_est(&out));
     }
 
     #[test]

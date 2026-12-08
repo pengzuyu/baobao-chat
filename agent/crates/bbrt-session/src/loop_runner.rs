@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use bbrt_aigw::{ChatClient, ChatMessage, ChatRequest, FinishReason, StreamEvent, ToolCallMsg};
 use bbrt_context::{
-    assemble, budget_report, compact, AssembleParts, BudgetConfig, CompactionOutcome, Round,
-    Summarizer, ToolCallRecord,
+    assemble, budget_report, compact, AssembleParts, BudgetConfig, CompactionMode, ContextError,
+    Round, Summarizer, SummaryInput, ToolCallRecord, HARNESS_NOTE_PREFIX,
 };
 use bbrt_memory::MemoryEngine;
 use bbrt_sec::gate::PermissionMode;
@@ -242,13 +242,55 @@ fn unix_now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-/// 摘要器（compaction 用；走公司默认档的单轮调用，见 chat_text）
-struct FastSummarizer<'a> {
-    client: &'a dyn ChatClient,
+/// 摘要器（compaction 用；2026-12-06 重做）：用**会话当前模型**生成一次结构化摘要
+/// ——与主循环、看图调用同一口径（此前恒走公司默认档的「≤300 字要点」）。提示词
+/// 来自 [`bbrt_context::summary_prompts`]。
+///
+/// 可停止：模型调用跑在辅助线程上，回合线程按 [`RETRY_POLL`] 轮询停止信号，置位
+/// 即返回 Err——[`compact`] 见停止信号置位则整体放弃（不走确定性交接）。
+struct SessionSummarizer<'a> {
+    client: Arc<dyn ChatClient>,
+    /// 会话当前模型（[`SessionRunner::current_model`]）
+    model: String,
+    /// 回合停止信号（与 [`SessionRunner::interrupted`] 同一实例）
+    cancel: Arc<AtomicBool>,
+    /// 即将调用模型时的回调：会话层借此发 compaction start 事件——清理方式不调
+    /// 模型、毫秒级完成，界面不该为它白等一条「压缩中」
+    on_start: &'a (dyn Fn() + 'a),
 }
-impl Summarizer for FastSummarizer<'_> {
-    fn summarize(&self, text: &str) -> Result<String, String> {
-        chat_text(self.client, "把以下对话压缩为要点摘要，≤300字。", text)
+
+/// 辅助调用被停止信号打断时的错误文案（只在内部流转，不进用户可见文案）
+const AUX_CANCELLED: &str = "cancelled by stop signal";
+
+impl Summarizer for SessionSummarizer<'_> {
+    fn summarize(&self, input: SummaryInput<'_>) -> Result<String, String> {
+        (self.on_start)();
+        let (system, user) = bbrt_context::summary_prompts(&input);
+        let client = Arc::clone(&self.client);
+        let model = self.model.clone();
+        let flag = Arc::clone(&self.cancel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("compaction-summary".into())
+            .spawn(move || {
+                let out = chat_text_model(client.as_ref(), &model, &system, &user, Some(&flag));
+                let _ = tx.send(out);
+            })
+            .map_err(|e| format!("摘要线程启动失败：{e}"))?;
+        // 等首字节可能长达数分钟（上游等响应头上限 330s）：停止不能等到它自己结束。
+        // 置位后立即返回，辅助线程自行收尾、结果丢弃
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(AUX_CANCELLED.to_string());
+            }
+            match rx.recv_timeout(RETRY_POLL) {
+                Ok(out) => return out,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("摘要线程异常退出（panic）".into())
+                }
+            }
+        }
     }
 }
 
@@ -268,16 +310,29 @@ fn log_first_delta(session_id: &str, step: usize, req_sent_at: std::time::Instan
 pub(crate) const AUX_RETRY_BUDGET: Duration = Duration::from_secs(5);
 
 /// 默认档单轮调用共用壳（system+user → 流式汇总全文）；
-/// compaction 摘要与 W3 记忆提炼共用（2026-11-26 单档化：内部辅助
-/// 调用固定走公司默认档 DEFAULT_MODEL_ALIAS——原固定快档 bbc-fast）。
+/// W3 记忆提炼用（2026-11-26 单档化：内部辅助调用固定走公司默认档
+/// DEFAULT_MODEL_ALIAS——原固定快档 bbc-fast）。压缩摘要 2026-12-06 起跟随会话
+/// 模型，走 [`chat_text_model`]。
 /// 瞬时失败（不可达/5xx/断流）按 [`AUX_RETRY_BUDGET`] 小预算重试；鉴权/协议错不重试
 pub(crate) fn chat_text(
     client: &dyn ChatClient,
     system: &str,
     user: &str,
 ) -> Result<String, String> {
+    chat_text_model(client, crate::DEFAULT_MODEL_ALIAS, system, user, None)
+}
+
+/// 单轮辅助调用的通用形态：指定模型 + 可选停止信号。停止信号置位即放弃（流内
+/// 每个事件之间、每次重试之前各查一次），返回 [`AUX_CANCELLED`]
+fn chat_text_model(
+    client: &dyn ChatClient,
+    model: &str,
+    system: &str,
+    user: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
     let req = ChatRequest {
-        model: crate::DEFAULT_MODEL_ALIAS.to_string(),
+        model: model.to_string(),
         messages: vec![
             ChatMessage {
                 role: "system".into(),
@@ -296,19 +351,24 @@ pub(crate) fn chat_text(
         ],
         tools: vec![],
         // 显式关思考（2026-12-02）：此前 None=上游默认，默认档 glm-5.4 默认开思考。
-        // 300 字要点摘要用不上推理，而真机 WAL 实测压缩一次 12~84s，直接体现为
+        // 要点摘要用不上推理，而真机 WAL 实测压缩一次 12~84s，直接体现为
         // 「工具执行完后很久才到下一步」——先把这个最可能的耗时项去掉。与主循环
-        // Low 档同一写法，网关对所有模型已在透传该字段
+        // Low 档同一写法，网关对所有模型已在透传该字段。压缩摘要（2026-12-06）
+        // 沿用：摘要是整理而非推理，关思考既快又避免长思考拖住回合
         thinking: Some(serde_json::json!({ "type": "disabled" })),
     };
     let policy = bbrt_aigw::RetryPolicy::default().with_budget(AUX_RETRY_BUDGET);
     let started = std::time::Instant::now();
     let mut retries_used = 0u32;
     loop {
-        match chat_text_once(client, &req) {
+        if cancelled(cancel) {
+            return Err(AUX_CANCELLED.to_string());
+        }
+        match chat_text_once(client, &req, cancel) {
             Ok(out) if !out.trim().is_empty() => return Ok(out),
             Ok(_) => return Err("空回复".into()),
-            Err(e) => {
+            Err(AuxError::Cancelled) => return Err(AUX_CANCELLED.to_string()),
+            Err(AuxError::Aigw(e)) => {
                 // 等响应头超时：单次等待已耗尽预算，不再重试；鉴权/协议错同
                 let transient =
                     e.is_transient() && !matches!(e, bbrt_aigw::AigwError::HeadTimeout { .. });
@@ -319,24 +379,48 @@ pub(crate) fn chat_text(
                     return Err(e.to_string());
                 }
                 retries_used += 1;
-                std::thread::sleep(delay);
+                // 退避期间同样盯着停止信号
+                let until = std::time::Instant::now() + delay;
+                while std::time::Instant::now() < until {
+                    if cancelled(cancel) {
+                        return Err(AUX_CANCELLED.to_string());
+                    }
+                    std::thread::sleep(
+                        RETRY_POLL.min(until.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
             }
         }
     }
 }
 
-/// chat_text 的单次尝试（无重试；空回复由调用方判定）
+/// chat_text 单次尝试的失败：上游错误 / 被停止信号打断
+enum AuxError {
+    Aigw(bbrt_aigw::AigwError),
+    Cancelled,
+}
+
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// chat_text 的单次尝试（无重试；空回复由调用方判定）。带停止信号时在每个流
+/// 事件之间检查——流正在输出时不必等到流结束
 fn chat_text_once(
     client: &dyn ChatClient,
     req: &ChatRequest,
-) -> Result<String, bbrt_aigw::AigwError> {
+    cancel: Option<&AtomicBool>,
+) -> Result<String, AuxError> {
     let mut out = String::new();
-    let iter = client.chat_once(req)?;
+    let iter = client.chat_once(req).map_err(AuxError::Aigw)?;
     for ev in iter {
+        if cancelled(cancel) {
+            return Err(AuxError::Cancelled);
+        }
         match ev {
             Ok(StreamEvent::TextDelta { text }) => out.push_str(&text),
             Ok(_) => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(AuxError::Aigw(e)),
         }
     }
     Ok(out)
@@ -351,8 +435,8 @@ pub struct SessionRunner {
     pub mode: Arc<RwLock<PermissionMode>>,
     /// 会话级模型直达引用（0023：p:<provider_id>:<model>；None=公司默认档
     /// DEFAULT_MODEL_ALIAS——2026-11-26 单档化：档位字段退役）。
-    /// 仅主循环对话模型；压缩摘要/记忆提炼等辅助调用恒走默认档（探查子 agent
-    /// 与主同模型，见 run_spawn_subagents）
+    /// 主循环对话模型；压缩摘要与探查子 agent 跟随它（见 current_model /
+    /// SessionSummarizer / run_spawn_subagents），仅 W3 记忆提炼恒走默认档
     pub model_override: Option<String>,
     /// 当前模型参与预算的工作窗口 tokens（2026-12-05）：宿主经 model.context_window
     /// 通报——按桌面端上下文注册表（内置预设 + 本机覆盖）解析出的会话当前模型
@@ -582,7 +666,8 @@ const REPORT_MIN_CHARS: usize = 40;
 const REPORT_MIN_WORK_CALLS: usize = 3;
 /// 汇报缺失兜底提醒：以一条 user 轮追加在过短的最终文本之后（只动上下文尾部，
 /// 不破缓存前缀）。产物本身就是汇报，不会把「记账」顶到回答末尾——回合末的
-/// 记录提醒因此另案取消（D42 §3.3）
+/// 记录提醒因此另案取消（D42 §3.3）。开头是 [`HARNESS_NOTE_PREFIX`]（运行时写给
+/// 模型的提醒，不是用户输入——压缩找「最新真实用户消息」时跳过）
 const REPORT_MISSING_NOTE: &str = "[system note from the harness, not the user] This turn did real work but your final message is missing or too short. Give the user the report: conclusion first, then what was done, what was verified and how, and what is left or needs their decision. Do not describe memory bookkeeping.";
 
 /// 计划未完成提醒开关（D42 §4.8）：本回合写过计划且收口时仍有未完成项 → 提醒一次。
@@ -591,9 +676,10 @@ const REPORT_MISSING_NOTE: &str = "[system note from the harness, not the user] 
 const PLAN_OPEN_NUDGE: bool = true;
 
 /// 压缩防抖（2026-12-02，参考 hermes-agent context_compressor 的 anti-thrashing）：
-/// 连续这么多次压缩后判定仍为 true → 不再每步重试。compact 固定保留最近 6 轮，
-/// 压完仍越线只可能是保留窗口本身就超线，再压无益——而每次重试都是一次同步
-/// 摘要调用（真机：每步 12~84s）。计数在压缩确有收效时清零，新回合开始时也清零
+/// 连续这么多次压缩后判定仍为 true → 不再每步重试。压完仍越线只可能是原样保留
+/// 的尾部本身就超线（或旧区只剩上一份摘要、没有可压的内容），再压无益——而每次
+/// 重试在走摘要时都是一次同步模型调用（此前真机：每步 12~84s）。计数在压缩确有
+/// 收效时清零，新回合开始时也清零
 const INEFFECTIVE_COMPACTION_LIMIT: u32 = 2;
 /// 真实 usage 校准系数的夹取区间：上游 usage 口径异常（缺字段/计数方式不同）不该
 /// 让压缩判定走极端。正常范围远窄于此（一条中英混合会话样本约 1.06）
@@ -930,115 +1016,11 @@ impl SessionRunner {
                 report.interrupted = true;
                 break;
             }
-            // ① compaction 判定（D11 §5.2）。只量 history——工具结果以 Round::Tool
-            // 在其中单源计量；判定用真实 usage 校准后的估算（粗估比率写死，中文/
-            // 代码的真实 token 率由系数吸收，见 BudgetReport::needs_compaction_at）。
-            // 窗口按会话当前模型（budget_cfg），不是进程级默认值
+            // ⓪ 固定部分：触发线量的是整个请求（2026-12-08 起，见 bbrt_context::budget）
+            // ——系统提示词、技能、项目、记忆索引、工具 schema 每个请求必带，判定之前
+            // 先备好，② 组装直接复用。文本区块按自身预算截断后再估：超预算的部分
+            // 本来也进不了请求
             let budget = self.budget_cfg(deps);
-            let br = budget_report(&budget, &self.history);
-            let compaction_due = br.needs_compaction_at(self.token_calibration);
-            if compaction_due && self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT {
-                // 防抖：已连续多次压不动（保留窗口本身越线）→ 不再每步重试
-                eprintln!(
-                    "[compaction] session={} 跳过：历史估算 {}×{:.2} 仍 ≥ 软上限 {}，已连续 {} 次压缩无收效（保留窗口本身超线；新回合重试）",
-                    self.session_id,
-                    br.history_est,
-                    self.token_calibration,
-                    br.soft_limit,
-                    self.ineffective_compactions
-                );
-            } else if compaction_due {
-                let started = std::time::Instant::now();
-                emit(deps, &self.session_id, |id| SessionEvent::Compaction {
-                    session_id: id,
-                    phase: "start".into(),
-                    freed_tokens: 0,
-                    degraded: false,
-                });
-                let summarizer = FastSummarizer {
-                    client: deps.model.as_ref(),
-                };
-                match compact(&budget, &self.history, &summarizer) {
-                    Ok(CompactionOutcome {
-                        archived_summary,
-                        kept_rounds,
-                        degraded_to_truncation,
-                        freed_tokens,
-                    }) => {
-                        self.history = kept_rounds;
-                        // compact 返回的归档段已带 [`bbrt_context::ARCHIVE_NOTE`] 标注；
-                        // 可压轮次为空（历史 ≤ keep 窗口）时归档段是空串。此前这里
-                        // 无条件再包一层标注插入——标注叠两层，且空归档也会在历史
-                        // 头部多出一个只有标注、后面空无一物的 user 轮
-                        if !archived_summary.is_empty() {
-                            self.history.insert(
-                                0,
-                                Round::User {
-                                    content: archived_summary,
-                                    attachments: Vec::new(),
-                                },
-                            );
-                        }
-                        emit(deps, &self.session_id, |id| SessionEvent::Compaction {
-                            session_id: id,
-                            phase: "done".into(),
-                            freed_tokens,
-                            degraded: degraded_to_truncation,
-                        });
-                        // 压缩完成落 WAL（2026-12-03）：compaction.done 行供
-                        // session.history 重开回放还原「已压缩」灰条——直播的压缩
-                        // 过程条是瞬态（start 不落盘），重开后凭此行可见该轮压缩过
-                        // 上下文与释放量。recover 不认此行（过程信息不进模型上下文）
-                        deps.wal.append(
-                            &self.session_id,
-                            "compaction.done",
-                            &serde_json::json!({
-                                "freed_tokens": freed_tokens,
-                                "degraded": degraded_to_truncation,
-                            })
-                            .to_string(),
-                        );
-                        // 压缩后复检：判定仍为 true = 本次无收效（compact 已把保留窗口之外
-                        // 全部换成摘要，仍越线只可能是窗口本身超线）。留痕供排障——
-                        // 此前压缩发生在 [timing] 请求发出之前，日志里完全看不见
-                        let after = budget_report(&budget, &self.history);
-                        let still = after.needs_compaction_at(self.token_calibration);
-                        if still {
-                            self.ineffective_compactions += 1;
-                        } else {
-                            self.ineffective_compactions = 0;
-                        }
-                        eprintln!(
-                            "[compaction] session={} step={} 完成：估算 {} → {}（系数 {:.2}，软上限 {}，{}，{}ms）",
-                            self.session_id,
-                            report.steps + 1,
-                            br.history_est,
-                            after.history_est,
-                            self.token_calibration,
-                            br.soft_limit,
-                            if still { "仍越线" } else { "已回到线下" },
-                            started.elapsed().as_millis()
-                        );
-                    }
-                    Err(_) => {
-                        // 上下文超限：不可续跑（重发只会再超限）。收口 idle、错误卡带
-                        // 回合级信息（2026-11-11 起不转 paused：resume 通道已移除）
-                        self.fail_turn(
-                            deps,
-                            report,
-                            8010,
-                            "压缩后仍超上下文上限".into(),
-                            TurnStop::ContextOverflow,
-                            true,
-                            report.steps as u32,
-                        );
-                        break;
-                    }
-                }
-            }
-
-            // ② 组装 + 请求模型
-            report.steps += 1;
             // 技能目录区（D33 §3.1：技能加载改显式 `skill` 工具调用——组装只放
             // 全量目录引导（name：description，正文不漏），隐式触发词注入退役；
             // 空索引=空段零成本。工具面收紧（allowedTools 并集）随显式调用阶段二
@@ -1068,12 +1050,206 @@ impl SessionRunner {
             if self.unattended {
                 system_prompt.push_str(UNATTENDED_NOTE);
             }
+            let project_line = self.project_line();
+            let tools_for_req = pick_tools(tool_specs, &allowed_tools);
+            // 工具 schema 的粗估：几十个工具的 JSON 约 10k token，不进任何区块预算，
+            // 但在请求里——触发线的分母要算它
+            let tools_est = serde_json::to_string(&tools_for_req)
+                .map(|s| bbrt_context::estimate_tokens(&s))
+                .unwrap_or(0);
+            let overhead_est = assemble(
+                &budget,
+                AssembleParts {
+                    system: &system_prompt,
+                    skills: &skills_text,
+                    project: &project_line,
+                    memory_index: self.memory_snapshot.as_deref().unwrap_or(""),
+                    history: &[],
+                    calibration: self.token_calibration,
+                },
+            )
+            .est_tokens
+                + tools_est;
+            // ① compaction 判定（D11 §5.2）。量整个请求：历史（工具结果以 Round::Tool
+            // 在其中单源计量）+ 固定部分；判定用真实 usage 校准后的估算（粗估比率
+            // 写死，中文/代码的真实 token 率由系数吸收，见
+            // BudgetReport::needs_compaction_at）。窗口按会话当前模型（budget_cfg），
+            // 不是进程级默认值
+            let br = budget_report(&budget, &self.history, overhead_est);
+            let compaction_due = br.needs_compaction_at(self.token_calibration);
+            if compaction_due && self.ineffective_compactions >= INEFFECTIVE_COMPACTION_LIMIT {
+                // 防抖：已连续多次压不动（保留窗口本身越线）→ 不再每步重试
+                eprintln!(
+                    "[compaction] session={} 跳过：请求估算 {}（历史 {} + 固定 {}）×{:.2} 仍 ≥ 软上限 {}，已连续 {} 次压缩无收效（保留窗口本身超线；新回合重试）",
+                    self.session_id,
+                    br.request_est,
+                    br.history_est,
+                    br.overhead_est,
+                    self.token_calibration,
+                    br.soft_limit,
+                    self.ineffective_compactions
+                );
+            } else if compaction_due {
+                let started = std::time::Instant::now();
+                let session_id = self.session_id.clone();
+                let summarizer = SessionSummarizer {
+                    client: Arc::clone(&deps.model),
+                    model: self.current_model(),
+                    cancel: Arc::clone(&self.interrupted),
+                    // 只有要走摘要（调模型，可能持续几十秒到几分钟）才发 start
+                    on_start: &|| {
+                        emit(deps, &session_id, |id| SessionEvent::Compaction {
+                            session_id: id,
+                            phase: "start".into(),
+                            mode: Some(CompactionMode::Summarize),
+                            freed_tokens: 0,
+                            kept_rounds: 0,
+                            summary: String::new(),
+                            degraded: false,
+                        })
+                    },
+                };
+                // 三段式（见 bbrt_context::compact）：先清理旧工具结果（不调模型），
+                // 够用即止；不够才生成结构化摘要。停止信号贯通：置位即放弃本次压缩
+                let outcome = compact(
+                    &budget,
+                    &self.history,
+                    overhead_est,
+                    &summarizer,
+                    self.token_calibration,
+                    Some(&self.interrupted),
+                );
+                match outcome {
+                    Ok(Some(out)) => {
+                        let (summary, anchor) = match out.history.first() {
+                            Some(Round::Compaction { body, anchor }) => {
+                                (body.clone(), anchor.clone())
+                            }
+                            _ => (String::new(), String::new()),
+                        };
+                        self.history = out.history;
+                        emit(deps, &self.session_id, |id| SessionEvent::Compaction {
+                            session_id: id,
+                            phase: "done".into(),
+                            mode: Some(out.mode),
+                            freed_tokens: out.freed_tokens,
+                            kept_rounds: out.kept_rounds,
+                            summary: summary.clone(),
+                            degraded: out.degraded,
+                        });
+                        // 压缩态落 WAL（2026-12-06；此前 12-03 的行只有释放量，仅供
+                        // 界面回放灰条）。带摘要正文的行是恢复点：recover() 认它，
+                        // 把内存历史重建成「摘要轮 + 压缩时原样保留的尾部轮次」——
+                        // 重启续会话保持压缩态，不再全量还原后重压。清理方式不落
+                        // 摘要（旧结果原文仍在各自的 tool.result 行里，重启后重清
+                        // 一次即可，毫秒级），行只供界面回放
+                        deps.wal.append(
+                            &self.session_id,
+                            "compaction.done",
+                            &serde_json::json!({
+                                "mode": out.mode,
+                                "freed_tokens": out.freed_tokens,
+                                "degraded": out.degraded,
+                                "kept_rounds": out.kept_rounds,
+                                "summarized_rounds": out.summarized_rounds,
+                                "pruned_results": out.pruned_results,
+                                "summary": summary,
+                                "anchor": anchor,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            })
+                            .to_string(),
+                        );
+                        // 压缩后复检：判定仍为 true = 本次无收效（尾部本身就超线）。
+                        // 留痕供排障——此前压缩发生在 [timing] 请求发出之前，日志里
+                        // 完全看不见
+                        let after = budget_report(&budget, &self.history, overhead_est);
+                        let still = after.needs_compaction_at(self.token_calibration);
+                        if still {
+                            self.ineffective_compactions += 1;
+                        } else {
+                            self.ineffective_compactions = 0;
+                        }
+                        eprintln!(
+                            "[compaction] session={} step={} 完成（{}）：请求估算 {} → {}（系数 {:.2}，软上限 {}，尾部 {} 轮，{}，{}ms）",
+                            self.session_id,
+                            report.steps + 1,
+                            match out.mode {
+                                CompactionMode::Prune => "清理",
+                                CompactionMode::Summarize => "摘要",
+                            },
+                            br.request_est,
+                            after.request_est,
+                            self.token_calibration,
+                            br.soft_limit,
+                            out.kept_rounds,
+                            if still {
+                                "仍越线"
+                            } else if out.degraded {
+                                "已回到线下，摘要器失败走确定性交接"
+                            } else {
+                                "已回到线下"
+                            },
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    Ok(None) => {
+                        // 没有可压的（尾部即全部历史，或旧区只有上一份摘要）：与
+                        // 「压完仍越线」同款计数，防抖后不再每步重试
+                        self.ineffective_compactions += 1;
+                        eprintln!(
+                            "[compaction] session={} step={} 无可压内容：请求估算 {}（历史 {} + 固定 {}）×{:.2} ≥ 软上限 {}（尾部即全部历史），第 {} 次",
+                            self.session_id,
+                            report.steps + 1,
+                            br.request_est,
+                            br.history_est,
+                            br.overhead_est,
+                            self.token_calibration,
+                            br.soft_limit,
+                            self.ineffective_compactions
+                        );
+                    }
+                    Err(ContextError::Cancelled) => {
+                        // 摘要中途被停止：本次压缩作废、历史不动，回合按中断收口。
+                        // 发 cancelled 让界面收掉「压缩中」瞬态条
+                        emit(deps, &self.session_id, |id| SessionEvent::Compaction {
+                            session_id: id,
+                            phase: "cancelled".into(),
+                            mode: Some(CompactionMode::Summarize),
+                            freed_tokens: 0,
+                            kept_rounds: 0,
+                            summary: String::new(),
+                            degraded: false,
+                        });
+                        report.interrupted = true;
+                        break;
+                    }
+                    Err(ContextError::OverLimit { est, limit }) => {
+                        // 上下文超限：不可续跑（重发只会再超限）。收口 idle、错误卡带
+                        // 回合级信息（2026-11-11 起不转 paused：resume 通道已移除）
+                        self.fail_turn(
+                            deps,
+                            report,
+                            8010,
+                            format!(
+                                "压缩后上下文估算 {est} tokens 仍超上限 {limit}（请精简任务、新建会话或更换更大窗口模型）"
+                            ),
+                            TurnStop::ContextOverflow,
+                            true,
+                            report.steps as u32,
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // ② 组装 + 请求模型（固定部分见 ⓪）
+            report.steps += 1;
             let assembled = assemble(
                 &budget,
                 AssembleParts {
                     system: &system_prompt,
                     skills: &skills_text,
-                    project: &self.project_line(),
+                    project: &project_line,
                     memory_index: self.memory_snapshot.as_deref().unwrap_or(""),
                     history: &self.history,
                     calibration: self.token_calibration,
@@ -1099,13 +1275,9 @@ impl SessionRunner {
             // 19 篇 §3.2 + 0023 引用扩展：override 直达引用优先（p:<id>:<model>，
             // 网关校验归属/清单），缺省回落公司默认档
             let model_name = self.current_model();
-            let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 本次请求的完整粗估（真实 usage 校准的分母）：组装五区块 + 工具 schema
             // （几十个工具的 JSON 约 10k token，不记进分母会让系数系统性偏高）
-            let request_est = assembled.est_tokens
-                + serde_json::to_string(&tools_for_req)
-                    .map(|s| bbrt_context::estimate_tokens(&s))
-                    .unwrap_or(0);
+            let request_est = assembled.est_tokens + tools_est;
             let req = ChatRequest {
                 model: model_name,
                 messages,
@@ -1411,8 +1583,10 @@ impl SessionRunner {
                 {
                     let open = plan_open(&self.plan);
                     self.history.push(Round::User {
+                        // 前缀=HARNESS_NOTE_PREFIX：这类 user 轮是运行时写给模型的提醒，
+                        // 压缩找「最新真实用户消息」时据它跳过
                         content: format!(
-                            "[system note from the harness, not the user] Your plan still has {open} open item(s):\n{}\nFinish them, or update the plan with todo if they no longer apply; if you are blocked, say exactly what blocks you.",
+                            "{HARNESS_NOTE_PREFIX} Your plan still has {open} open item(s):\n{}\nFinish them, or update the plan with todo if they no longer apply; if you are blocked, say exactly what blocks you.",
                             plan_open_lines(&self.plan)
                         ),
                         attachments: Vec::new(),
@@ -2900,6 +3074,17 @@ fn to_chat_messages(
                 // 思考原样回传（2026-12-05）：上游给过什么就回什么，逐字节不改
                 reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
             }),
+            // 压缩摘要轮（2026-12-06）：一条 user 角色消息（说明 + 摘要正文 + 逐字
+            // 锚点 + 结束标记，见 bbrt_context::compaction_message）。它不是用户输入，
+            // 但只能是 user 角色——放 system 会破坏缓存前缀，放 assistant 会让模型
+            // 把摘要当成自己说过的话
+            Round::Compaction { body, anchor } => msgs.push(ChatMessage {
+                role: "user".into(),
+                content: bbrt_context::compaction_message(body, anchor).into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                reasoning_content: None,
+            }),
             // 归属 id = 裸调用 id：须与 assistant.tool_calls[].id 逐字相等（严格
             // 上游校验）。此前写成「工具名:调用 id」——当时网关把整个字段丢弃、
             // 上游从没见过；工具名现在随 tool_calls 的 name 可见，不必再前缀
@@ -3117,9 +3302,10 @@ fn distill_memories(
     saved
 }
 
-/// 会话历史 → 提炼转录：仅 User/Assistant 文本轮（工具摘要信噪低不入），
-/// 每轮截 2K 字符；总量超限从头部丢弃（保最近的轮次）——**首条用户消息
-/// 永远保留**（D37：任务目标/需求原话通常在首条，进度提炼的任务归属依据）
+/// 会话历史 → 提炼转录：User/Assistant 文本轮与压缩摘要正文（工具摘要信噪低
+/// 不入），每轮截 2K 字符；总量超限从头部丢弃（保最近的轮次）——**首条永远
+/// 保留**（D37：任务目标/需求原话通常在首条，进度提炼的任务归属依据；压缩后
+/// 首条是摘要，其第一栏就是用户请求逐字）
 fn transcript_of(history: &[Round]) -> String {
     let mut lines: Vec<String> = Vec::new();
     for r in history {
@@ -3131,6 +3317,7 @@ fn transcript_of(history: &[Round]) -> String {
                 }
                 ("助手", content.as_str())
             }
+            Round::Compaction { body, .. } => ("更早对话的摘要", body.as_str()),
             Round::Tool { .. } => continue,
         };
         if content.trim().is_empty() {
@@ -3285,6 +3472,11 @@ fn emit_memory_saved(deps: &LoopDeps, session_id: &str, outcome: &bbrt_memory::S
     }
 }
 
+/// 真实会话 × 真实模型回放探针（2026-12-07；`#[ignore]` + 环境变量门控，说明见文件头）
+#[cfg(test)]
+#[path = "loop_runner_replay_probe.rs"]
+mod replay_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3415,6 +3607,110 @@ mod tests {
         assert!(!wire.contains("reasoningContent"), "{wire}");
     }
 
+    /// 压缩摘要轮的线上形态（2026-12-06；2026-12-07 定位对齐 hermes）：一条 user 角色
+    /// 消息——说明 + 正文 + 结束标记 + 用户原话逐字（原话在结束标记之后，是消息的
+    /// 最后一段）；它之后紧跟的 assistant 轮照常带 tool_calls，不产生「没有归属的
+    /// 工具结果」；提炼转录把摘要正文带进去（任务目标不随压缩丢）
+    #[test]
+    fn to_chat_messages_renders_compaction_as_one_user_message() {
+        let history = vec![
+            Round::Compaction {
+                body: "## User Request and Intent\n\"把日志改成 JSON\"".into(),
+                anchor: "把日志改成 JSON".into(),
+            },
+            Round::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: "call-9".into(),
+                    name: "read_file".into(),
+                    args_digest: "x".into(),
+                    arguments: r#"{"path":"log.rs"}"#.into(),
+                }],
+                thinking: String::new(),
+            },
+            Round::Tool {
+                call_id: "call-9".into(),
+                name: "read_file".into(),
+                summary: "文件内容".into(),
+            },
+        ];
+        let assembled = bbrt_context::Assembled {
+            system: "sys".into(),
+            skills: String::new(),
+            project: String::new(),
+            memory_index: String::new(),
+            history,
+            est_tokens: 0,
+            truncated: false,
+        };
+        let cache = crate::attachments::ImageCache::default();
+        let vision = crate::attachments::VisionState {
+            cache: &cache,
+            unsupported: false,
+            with_images: true,
+        };
+        let msgs = to_chat_messages(&assembled, &vision);
+        assert_eq!(msgs.len(), 4);
+        let s = &msgs[1];
+        assert_eq!(s.role, "user");
+        assert!(
+            s.tool_calls.is_empty() && s.tool_call_id.is_none() && s.reasoning_content.is_none()
+        );
+        assert_eq!(
+            s.content,
+            bbrt_context::compaction_message(
+                "## User Request and Intent\n\"把日志改成 JSON\"",
+                "把日志改成 JSON"
+            )
+            .into()
+        );
+        let text = s.content.text();
+        assert!(text.starts_with(bbrt_context::COMPACTION_PREFIX));
+        assert!(
+            text.ends_with(&format!(
+                "{}\n\n把日志改成 JSON",
+                bbrt_context::COMPACTION_END
+            )),
+            "结束标记之后逐字接用户原话：{text}"
+        );
+        assert!(
+            text.contains("do not redo it"),
+            "说明段带「已完成的不要重做」"
+        );
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].tool_calls[0].id, "call-9");
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call-9"));
+        // 提炼转录：摘要正文以独立角色入转录
+        let transcript = transcript_of(&assembled.history);
+        assert!(transcript.starts_with("更早对话的摘要：## User Request and Intent"));
+        assert!(
+            !transcript.contains("助手"),
+            "空正文的 assistant 轮不进转录"
+        );
+    }
+
+    /// 两条 harness 提醒（计划未完成 / 汇报缺失）都以 HARNESS_NOTE_PREFIX 开头——
+    /// 压缩找「最新真实用户消息」、确定性交接列用户消息时据它跳过
+    #[test]
+    fn harness_notes_carry_the_prefix_compaction_skips() {
+        assert!(REPORT_MISSING_NOTE.starts_with(HARNESS_NOTE_PREFIX));
+        let note = format!("{HARNESS_NOTE_PREFIX} Your plan still has 1 open item(s):");
+        assert_eq!(
+            bbrt_context::latest_user_anchor(&[
+                Round::User {
+                    content: "真实问题".into(),
+                    attachments: vec![],
+                },
+                Round::User {
+                    content: note,
+                    attachments: vec![],
+                },
+            ]),
+            "真实问题"
+        );
+    }
+
     /// 工作窗口来自宿主通报（共享句柄）：没通报走 deps 默认值，通报后按通报值
     #[test]
     fn budget_uses_host_reported_window_or_default() {
@@ -3432,28 +3728,38 @@ mod tests {
         assert!(r.window_budget().is_none());
     }
 
-    /// 用户场景（2026-12-05「6 万就压缩了」）：会话历史 7 万 token——按写死的默认
-    /// 128k 判该压缩（旧）；宿主通报 glm-5.4 的 1M 窗口后不该压缩；同样的历史
-    /// 放到 128k 窗口的模型上照旧压缩（小窗口模型不被殃及）
+    /// 用户场景（2026-12-05「6 万就压缩了」）：会话历史 9.5 万 token——按写死的默认
+    /// 128k 判该压缩；宿主通报 glm-5.4 的 1M 窗口后不该压缩；同样的历史放到 128k
+    /// 窗口的模型上照旧压缩（小窗口模型不被殃及）。软上限 2026-12-08 起按窗口定
+    /// （窗口的 70%，量整个请求，固定部分也计入）
     #[test]
     fn host_window_decides_compaction_threshold() {
-        let history: Vec<Round> = (0..70)
-            .map(|_| Round::User {
-                content: "a".repeat(4_000),
-                attachments: vec![],
-            })
-            .collect();
+        let rounds = |n: usize| {
+            (0..n)
+                .map(|_| Round::User {
+                    content: "a".repeat(4_000),
+                    attachments: vec![],
+                })
+                .collect::<Vec<Round>>()
+        };
+        let history = rounds(95);
         let r = SessionRunner::new("s".into(), "/ws".into(), PermissionMode::Ask, None);
-        let by_default = budget_report(&BudgetConfig::default(), &history);
+        let by_default = budget_report(&BudgetConfig::default(), &history, 0);
         assert!(by_default.needs_compaction_at(1.0));
-        assert_eq!(by_default.soft_limit, 60_480);
+        assert_eq!(by_default.soft_limit, 89_600);
 
         *r.context_window_handle().write().unwrap() = Some(1_048_576);
-        let big = budget_report(&r.window_budget().unwrap(), &history);
-        assert_eq!(big.soft_limit, 495_452);
+        let big = budget_report(&r.window_budget().unwrap(), &history, 0);
+        assert_eq!(big.soft_limit, 734_003);
         assert!(!big.needs_compaction_at(1.0));
 
         *r.context_window_handle().write().unwrap() = Some(128 * 1024);
-        assert!(budget_report(&r.window_budget().unwrap(), &history).needs_compaction_at(1.0));
+        assert!(budget_report(&r.window_budget().unwrap(), &history, 0).needs_compaction_at(1.0));
+
+        // 固定部分计入：7 万的历史不算固定部分时不触发，加上 2 万就触发
+        let short = rounds(70);
+        let cfg = BudgetConfig::default();
+        assert!(!budget_report(&cfg, &short, 0).needs_compaction_at(1.0));
+        assert!(budget_report(&cfg, &short, 20_000).needs_compaction_at(1.0));
     }
 }
