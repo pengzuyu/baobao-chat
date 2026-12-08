@@ -7,15 +7,19 @@
 //! - SSE 流式解析 → [`StreamEvent`]（session 侧转发为 stream.delta / stream.done）；
 //! - 失败归类（`classify.rs`）：每次失败都带类别与「是否可重试」，会话层据此退避
 //!   重发还是立即收口，前端据类别出标题与建议动作；
-//! - 请求体形态自适应：上游以 400 点名 `thinking` / `reasoning_content` /
-//!   `stream_options` 时依次换形态重发并按（供应商, 模型）记住（[`RequestCompat`]）；
-//!   请求默认带 `stream_options.include_usage`——不带它 OpenAI 本家不在流里回用量；
+//! - **供应商适配**（2026-12-07，[`profile`]）：会话层只说思考意图
+//!   （[`ThinkingIntent`]），各家的参数形态、历史思考回传、流式思考字段名、结束原因、
+//!   错误码由一张声明式画像表决定——用户声明优先，否则按地址识别，都不中是「通用
+//!   兼容」。请求体构造、流解析、错误归类是通用引擎，不含厂商名分支；
+//! - 请求体形态自适应：上游以「请求被拒」点名字段时去掉该字段重发，试通的形态按
+//!   （供应商, 地址, 模型）记住（[`RequestCompat`]）；请求默认带
+//!   `stream_options.include_usage`——不带它 OpenAI 本家不在流里回用量；
 //! - 重试：[`AigwClient::chat`]（辅助调用）在「可重试类别且尚未拿到流」时按
 //!   [`RetryPolicy`] 重试（指数退避+抖动+时间预算，`Retry-After` 优先）；会话主循环
 //!   走 [`ChatClient::chat_once`] 自管重试。已拿到流后的断流 →
 //!   [`AigwError::StreamInterrupted`]，本 crate 不重放；
 //! - 测试连接（[`AigwClient::probe`]）：`GET {baseUrl}/models`，与真实调用同一套
-//!   传输、证书与分类器；
+//!   传输、证书与分类器；回执带解析出的画像；
 //! - usage 计量透出（prompt/completion tokens，缺省 0）。
 //!
 //! # 实现口径
@@ -31,7 +35,8 @@
 //! # 模块布局
 //! - `types.rs`    公共请求/事件类型与 OpenAI wire 序列化、请求形态自适应
 //! - `model.rs`    供应商注册表与模型引用解析（密钥掩码）
-//! - `classify.rs` 错误分类器（模式表含中文报错；已知错误码表）
+//! - `profile/`     供应商画像：类型与注册表（`mod.rs`）+ 各家一个数据文件
+//! - `classify.rs` 错误分类器（模式表含中文报错；通用纠偏码表 + 画像码表）
 //! - `error.rs`    [`AigwError`] 与流中断形态
 //! - `http.rs`     手写 HTTP/1.1 + TLS：连接、请求写、响应头解析、三种 body 读法、等待控制
 //! - `sse.rs`      SSE 行解析 → StreamEvent 迭代器
@@ -45,6 +50,7 @@ mod error;
 mod http;
 mod merge;
 mod model;
+pub mod profile;
 mod retry;
 mod sse;
 mod types;
@@ -57,6 +63,7 @@ pub use model::{
     is_model_ref, mask_key, new_registry, parse_model_ref, replace_registry, snapshot_registry,
     ModelRegistry, ModelRegistryHandle, ProviderEntry, ProviderModel, ResolvedModel,
 };
+pub use profile::{ProviderProfile, ThinkingIntent};
 pub use retry::RetryPolicy;
 pub use types::{
     ChatMessage, ChatRequest, ContentPart, FinishReason, ImageUrl, MessageContent, ReasoningMode,

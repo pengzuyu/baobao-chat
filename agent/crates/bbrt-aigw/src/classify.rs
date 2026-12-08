@@ -12,10 +12,15 @@
 //! 4. 5xx 里夹着参数校验措辞的不算服务端故障，不重试（否则一次坏请求变成重试风暴）；
 //! 5. 泛化的 404 不算「模型不存在」——多半是 Base URL 填错，归「接口地址不对」。
 //!
+//! 认得出厂商时先查它的错误码表（`profile/` 各家文件；2026-12-07 供应商适配层）：
+//! 同一个状态码各家含义不同（通义 429 既是限流也是欠费），码比状态码精确。
+//!
 //! 比 hermes 多做对的两点：证书校验失败单列且不重试（它被并进可重试的超时）；
 //! 网络错误细分到连不上 / 超时 / 证书（它只显示一句 Connection error）。
 
 use std::time::Duration;
+
+use crate::profile::CodeRule;
 
 /// 错误类别（线上的稳定标识：前端据此出标题与建议动作，不要随意改拼写）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -369,10 +374,13 @@ fn hits(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| text.contains(p))
 }
 
-/// 已知错误码 →（类别，是否可重试）。**措辞判不出来时才用**（各家数字码空间
-/// 独立、含义可能撞车；而措辞是给人看的，含义自明）。收录的是智谱 bigmodel 的
-/// 数字码与 OpenAI 官方的字符串码——都是文档公开、含义稳定的。
-const KNOWN_CODES: &[(&str, ErrorKind, bool)] = &[
+/// 通用纠偏码表：**没有画像可依、或措辞判不出来时才用**。各家数字码空间独立、含义
+/// 可能撞车，所以只收录文档公开、含义稳定的码——智谱 bigmodel 的数字码与 OpenAI
+/// 官方的字符串码。认得出厂商时以画像自带的码表为准（`profile/` 各家文件）：那张表
+/// 先于措辞与状态码；这张表只在「措辞/状态码判成限流、过载、服务端错误、未知，码
+/// 却说是确定性错误」时用来纠偏（「已达上限，请稍后重试」撞上日配额码——重试只会
+/// 白等）。
+const GENERIC_CODES: &[(&str, ErrorKind, bool)] = &[
     ("1000", ErrorKind::Auth, false),
     ("1001", ErrorKind::Auth, false),
     ("1002", ErrorKind::Auth, false),
@@ -396,17 +404,45 @@ const KNOWN_CODES: &[(&str, ErrorKind, bool)] = &[
     ("overloaded_error", ErrorKind::Overloaded, true),
 ];
 
-fn kind_for_code(code: &str) -> Option<(ErrorKind, bool)> {
+fn generic_code(code: &str) -> Option<(ErrorKind, bool)> {
     let code = code.trim();
     if code.is_empty() {
         return None;
     }
-    KNOWN_CODES
+    GENERIC_CODES
         .iter()
         .find(|(known, _, _)| *known == code)
         .map(|(_, kind, retryable)| (*kind, *retryable))
 }
 
+/// 画像码表查码（码值大小写不敏感：字符串码各家大小写写法不一）
+pub(crate) fn rule_for_code<'a>(codes: &'a [CodeRule], code: &str) -> Option<&'a CodeRule> {
+    let code = code.trim();
+    if code.is_empty() {
+        return None;
+    }
+    codes
+        .iter()
+        .find(|rule| rule.code.eq_ignore_ascii_case(code))
+}
+
+/// 纠偏：判成「可重试」的类别，通用码表却说是确定性错误 → 信码
+fn correct_by_code(kind: ErrorKind, retryable: bool, code: &str) -> (ErrorKind, bool) {
+    if let Some((code_kind, _)) = generic_code(code) {
+        if !code_kind.retryable()
+            && matches!(
+                kind,
+                ErrorKind::RateLimit
+                    | ErrorKind::Overloaded
+                    | ErrorKind::ServerError
+                    | ErrorKind::Unknown
+            )
+        {
+            return (code_kind, false);
+        }
+    }
+    (kind, retryable)
+}
 /// 取错误载荷里的 code / type。有的服务端把 HTTP 状态当 code 填（"400"），对分类
 /// 没有信息量，丢弃。
 fn code_of(v: &serde_json::Value) -> String {
@@ -431,12 +467,15 @@ fn scalar_code(v: Option<&serde_json::Value>) -> String {
 pub(crate) struct UpstreamError {
     pub code: String,
     pub message: String,
+    /// 上游点名的请求参数（OpenAI 形态的 `error.param`；多数厂商不带）
+    pub param: Option<String>,
     /// 响应体是一个完整的 chat completion 对象（接口没按流式返回）
     pub non_stream: bool,
 }
 
 /// 解析上游错误体。兼容常见形态：
-/// - `{"error":{"message":"…","type":"…","code":"…"}}`（OpenAI 风格，code 可为数字或串）
+/// - `{"error":{"message":"…","type":"…","code":"…","param":"…"}}`（OpenAI 风格，
+///   code 可为数字或串，param 可缺）
 /// - `{"error":"…"}`（字符串）
 /// - `{"code":…,"message":"…"}`（扁平；部分服务端流中错误帧）
 /// - 网页 / 纯文本：取去标签后的前 200 字
@@ -447,9 +486,17 @@ pub(crate) fn parse_upstream_error(body: &str) -> UpstreamError {
         if value.get("choices").is_some() {
             out.non_stream = true;
         }
+        let param_of = |obj: &serde_json::Map<String, serde_json::Value>| {
+            obj.get("param")
+                .and_then(|p| p.as_str())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+        };
         match value.get("error") {
             Some(serde_json::Value::Object(err)) => {
                 out.code = scalar_code(err.get("code").or_else(|| err.get("type")));
+                out.param = param_of(err);
                 if let Some(serde_json::Value::String(m)) = err.get("message") {
                     out.message = m.trim().to_string();
                 }
@@ -457,6 +504,9 @@ pub(crate) fn parse_upstream_error(body: &str) -> UpstreamError {
             Some(serde_json::Value::String(s)) => out.message = s.trim().to_string(),
             _ => {
                 out.code = code_of(&value);
+                if let Some(obj) = value.as_object() {
+                    out.param = param_of(obj);
+                }
                 if let Some(serde_json::Value::String(m)) = value.get("message") {
                     out.message = m.trim().to_string();
                 }
@@ -470,10 +520,10 @@ pub(crate) fn parse_upstream_error(body: &str) -> UpstreamError {
     UpstreamError {
         code: String::new(),
         message: summarize_plain_text(trimmed),
+        param: None,
         non_stream: false,
     }
 }
-
 /// 去网页标签、压成单行、截断——错误卡与日志里给人看的原文摘要
 pub(crate) fn summarize_plain_text(raw: &str) -> String {
     let mut text = String::with_capacity(raw.len().min(600));
@@ -529,113 +579,157 @@ fn extract_param(text: &str) -> Option<String> {
     None
 }
 
-/// 状态码分类（响应头已到的 HTTP 错误）。`body` 是错误体原文，`retry_after` 取自
-/// 同名响应头。
+/// 状态码分类（不认厂商时的口径；见 [`classify_http_status_for`]）。
+#[cfg(test)]
 pub fn classify_http_status(
     status: u16,
     body: &str,
     retry_after: Option<Duration>,
 ) -> ClassifiedError {
+    classify_http_status_for(status, body, retry_after, &[])
+}
+
+/// 状态码分类（响应头已到的 HTTP 错误）。`body` 是错误体原文，`retry_after` 取自
+/// 同名响应头，`codes` 是这家供应商画像的错误码表。
+///
+/// 顺序：
+/// 1. **画像码表命中 → 信码**——通义用 429 同时表示限流与欠费，只看状态码会把欠费
+///    当限流重试五次；
+/// 2. 内容安全拦截（先于状态码，防被降格成普通参数错误）；
+/// 3. 状态码管线；
+/// 4. 纠偏：判成限流 / 过载 / 服务端错误，通用码表却说是确定性错误 → 信码。
+pub fn classify_http_status_for(
+    status: u16,
+    body: &str,
+    retry_after: Option<Duration>,
+    codes: &[CodeRule],
+) -> ClassifiedError {
     let upstream = parse_upstream_error(body);
     let text = format!("{} {}", upstream.message, upstream.code).to_lowercase();
-    let param = extract_param(&text);
-    let build = |kind: ErrorKind, retryable: bool| ClassifiedError {
+    let text_param = extract_param(&text);
+    let build = |kind: ErrorKind, retryable: bool, param: Option<String>| ClassifiedError {
         kind,
         http: Some(status),
         upstream_code: upstream.code.clone(),
         upstream_message: upstream.message.clone(),
         retry_after,
-        param: param.clone(),
+        param,
         retryable,
     };
 
-    // 1. 内容安全拦截：同一条请求重发结果不变（先于状态码，防被降格成普通参数错误）
+    // 1. 画像码表
+    if !(200..300).contains(&status) {
+        if let Some(rule) = rule_for_code(codes, &upstream.code) {
+            let param = rule
+                .param
+                .map(str::to_string)
+                .or_else(|| upstream.param.clone())
+                .or_else(|| text_param.clone());
+            return build(rule.kind, rule.retryable, param);
+        }
+    }
+
+    // 2. 内容安全拦截：同一条请求重发结果不变
     if hits(&text, CONTENT_BLOCKED_PATTERNS) {
-        return build(ErrorKind::ContentBlocked, false);
+        return build(ErrorKind::ContentBlocked, false, None);
     }
 
     // 2xx 走到这里只可能是「接口没按流式返回」
     if (200..300).contains(&status) {
-        return build(ErrorKind::BadEndpoint, false);
+        return build(ErrorKind::BadEndpoint, false, None);
     }
 
-    match status {
-        401 => build(ErrorKind::Auth, false),
+    let (kind, retryable) = match status {
+        401 => (ErrorKind::Auth, false),
         403 => {
             if hits(&text, BILLING_PATTERNS) {
-                build(ErrorKind::Billing, false)
+                (ErrorKind::Billing, false)
             } else {
-                build(ErrorKind::Auth, false)
+                (ErrorKind::Auth, false)
             }
         }
         402 => {
             // 有的 402 是伪装成付费错误的周期性配额：「usage limit, try again in 5 minutes」
             if hits(&text, USAGE_LIMIT_PATTERNS) && hits(&text, USAGE_LIMIT_TRANSIENT_SIGNALS) {
-                build(ErrorKind::RateLimit, true)
+                (ErrorKind::RateLimit, true)
             } else {
-                build(ErrorKind::Billing, false)
+                (ErrorKind::Billing, false)
             }
         }
         404 => {
             if hits(&text, BILLING_PATTERNS) {
-                build(ErrorKind::Billing, false)
+                (ErrorKind::Billing, false)
             } else if hits(&text, MODEL_NOT_FOUND_PATTERNS) {
-                build(ErrorKind::ModelNotFound, false)
+                (ErrorKind::ModelNotFound, false)
             } else {
                 // 泛化 404：多半是 Base URL 填错（本地推理服务少写 /v1 最常见），
                 // 不是「模型不存在」——按后者处理会误导用户去改模型名
-                build(ErrorKind::BadEndpoint, false)
+                (ErrorKind::BadEndpoint, false)
             }
         }
-        413 => build(ErrorKind::ContextOverflow, false),
-        429 => build(ErrorKind::RateLimit, true),
-        400 => {
+        413 => (ErrorKind::ContextOverflow, false),
+        429 => (ErrorKind::RateLimit, true),
+        400 if text_param.is_some() || hits(&text, REQUEST_VALIDATION_PATTERNS) => {
             // 参数校验先于上下文超长：`Unsupported parameter: 'max_tokens'` 里含
             // max_tokens 这个超长关键词，顺序反了就会被判成上下文问题
-            if param.is_some() || hits(&text, REQUEST_VALIDATION_PATTERNS) {
-                return build(ErrorKind::BadRequest, false);
-            }
+            (ErrorKind::BadRequest, false)
+        }
+        400 => {
             if hits(&text, CONTEXT_OVERFLOW_PATTERNS) {
-                return build(ErrorKind::ContextOverflow, false);
-            }
-            if hits(&text, MODEL_NOT_FOUND_PATTERNS) {
-                return build(ErrorKind::ModelNotFound, false);
+                (ErrorKind::ContextOverflow, false)
+            } else if hits(&text, MODEL_NOT_FOUND_PATTERNS) {
+                (ErrorKind::ModelNotFound, false)
             }
             // 计费措辞先于限流：「今日调用次数已达上限，请稍后重试」明天才恢复，
             // 当成瞬时限流去重试只会白等
-            if hits(&text, BILLING_PATTERNS) {
-                return build(ErrorKind::Billing, false);
+            else if hits(&text, BILLING_PATTERNS) {
+                (ErrorKind::Billing, false)
+            } else if hits(&text, RATE_LIMIT_PATTERNS) {
+                (ErrorKind::RateLimit, true)
+            } else {
+                (ErrorKind::BadRequest, false)
             }
-            if hits(&text, RATE_LIMIT_PATTERNS) {
-                return build(ErrorKind::RateLimit, true);
-            }
-            build(ErrorKind::BadRequest, false)
         }
         500 | 502 => {
             // 有的网关用 5xx 返回参数校验错误——确定性错误，按服务端故障重试会造成风暴
-            if param.is_some() || hits(&text, REQUEST_VALIDATION_PATTERNS) {
-                build(ErrorKind::BadRequest, false)
+            if text_param.is_some() || hits(&text, REQUEST_VALIDATION_PATTERNS) {
+                (ErrorKind::BadRequest, false)
             } else {
-                build(ErrorKind::ServerError, true)
+                (ErrorKind::ServerError, true)
             }
         }
-        503 | 529 => build(ErrorKind::Overloaded, true),
+        503 | 529 => (ErrorKind::Overloaded, true),
         // 重定向：我们不跟随——接口地址指向了别处（常见于少写/多写路径段），
         // 原样重发只会再吃一次重定向
-        300..=399 => build(ErrorKind::BadEndpoint, false),
+        300..=399 => (ErrorKind::BadEndpoint, false),
         // 服务端等我方请求体超时：瞬时，重发有机会
-        408 => build(ErrorKind::Timeout, true),
+        408 => (ErrorKind::Timeout, true),
         // 该地址不支持 POST / 不收 JSON：多半是 Base URL 指错了接口
-        405 | 415 => build(ErrorKind::BadEndpoint, false),
-        other if (400..500).contains(&other) => build(ErrorKind::BadRequest, false),
-        _ => build(ErrorKind::ServerError, true),
-    }
+        405 | 415 => (ErrorKind::BadEndpoint, false),
+        other if (400..500).contains(&other) => (ErrorKind::BadRequest, false),
+        _ => (ErrorKind::ServerError, true),
+    };
+
+    // 4. 纠偏 + 错误体点名的参数（只在「请求被拒」类上带：其余类别里 param 只是
+    // 附带信息，带出去会被读成「这个参数不被支持」）
+    let (kind, retryable) = correct_by_code(kind, retryable, &upstream.code);
+    let param = match kind {
+        ErrorKind::BadRequest => upstream.param.clone().or(text_param),
+        _ => text_param,
+    };
+    build(kind, retryable, param)
+}
+
+/// 2xx 但响应不是事件流时的分类（不认厂商时的口径；见 [`classify_non_sse_200_for`]）。
+#[cfg(test)]
+pub(crate) fn classify_non_sse_200(body: &str) -> ClassifiedError {
+    classify_non_sse_200_for(body, &[])
 }
 
 /// 2xx 但响应不是事件流时的分类（接口地址不对的三种形态）。`body` 是响应体前若干
 /// 字节：完整回复对象=接口没按流式返回；包着 error 的 200=上游把失败装成功状态；
 /// 其余（网页等）=地址指向了非模型接口。
-pub(crate) fn classify_non_sse_200(body: &str) -> ClassifiedError {
+pub(crate) fn classify_non_sse_200_for(body: &str, codes: &[CodeRule]) -> ClassifiedError {
     let parsed = parse_upstream_error(body);
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim()) {
         if value.get("choices").is_some() {
@@ -645,7 +739,7 @@ pub(crate) fn classify_non_sse_200(body: &str) -> ClassifiedError {
             );
         }
         if value.get("error").is_some() {
-            return classify_stream_error(&parsed.code, &parsed.message);
+            return classify_stream_error_for(&parsed.code, &parsed.message, codes);
         }
     }
     ClassifiedError::local(
@@ -654,9 +748,34 @@ pub(crate) fn classify_non_sse_200(body: &str) -> ClassifiedError {
     )
 }
 
-/// 流中错误帧分类（发生在 200 响应内，没有状态码可依）：先看措辞，措辞归不了类
-/// 再看错误码。
+/// 流中错误帧分类（不认厂商时的口径；见 [`classify_stream_error_for`]）。
+#[cfg(test)]
 pub fn classify_stream_error(code: &str, message: &str) -> ClassifiedError {
+    classify_stream_error_for(code, message, &[])
+}
+
+/// 流中错误帧分类（发生在 200 响应内，没有状态码可依）：先查画像码表（已知厂商
+/// 的码语义精确），再看措辞，措辞归不了类再看通用码表。
+pub fn classify_stream_error_for(code: &str, message: &str, codes: &[CodeRule]) -> ClassifiedError {
+    let trimmed = code.trim();
+    let base = ClassifiedError {
+        kind: ErrorKind::Unknown,
+        http: None,
+        upstream_code: trimmed.to_string(),
+        upstream_message: summarize_plain_text(message),
+        retry_after: None,
+        param: None,
+        retryable: true,
+    };
+    // 画像码表命中：信码
+    if let Some(rule) = rule_for_code(codes, trimmed) {
+        return ClassifiedError {
+            kind: rule.kind,
+            retryable: rule.retryable,
+            param: rule.param.map(str::to_string),
+            ..base
+        };
+    }
     let text = format!("{message} {code}").to_lowercase();
     let overloaded = hits(&text, OVERLOADED_PATTERNS);
     let wording = if hits(&text, CONTENT_BLOCKED_PATTERNS) {
@@ -682,7 +801,7 @@ pub fn classify_stream_error(code: &str, message: &str) -> ClassifiedError {
     } else {
         None
     };
-    let by_code = kind_for_code(code.trim());
+    let by_code = generic_code(code.trim());
     let mut kind = wording
         .or_else(|| by_code.map(|(k, _)| k))
         .unwrap_or(ErrorKind::Unknown);
@@ -710,15 +829,10 @@ pub fn classify_stream_error(code: &str, message: &str) -> ClassifiedError {
     }
     ClassifiedError {
         kind,
-        http: None,
-        upstream_code: code.trim().to_string(),
-        upstream_message: summarize_plain_text(message),
-        retry_after: None,
-        param: None,
         retryable,
+        ..base
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,5 +1129,111 @@ mod tests {
         assert_eq!(ErrorKind::NotConfigured.as_str(), "not_configured");
         assert_eq!(ErrorKind::BadEndpoint.as_str(), "bad_endpoint");
         assert_eq!(ErrorKind::StreamInterrupted.as_str(), "stream_interrupted");
+    }
+
+    /// HTTP 状态码路径按画像码表归类：同一个状态码在各家含义不同时信码。
+    /// 错误体用 2026-12-08 用无效密钥打各家属实拿到的原文（鉴权类）与官方错误码页
+    /// 的码值（限流 / 欠费 / 超长）。
+    #[test]
+    fn http_status_follows_profile_code_table() {
+        let table = |id: &str| crate::profile::by_id(id).unwrap().error_codes;
+        let with = |status: u16, id: &str, body: &str| {
+            classify_http_status_for(status, body, None, table(id))
+        };
+
+        // 通义用 429 同时表示限流与欠费：只看状态码会把欠费当限流重试
+        let arrears = r#"{"error":{"code":"Arrearage","message":"Arrearage. Access denied, please make sure you have enough balance."}}"#;
+        assert_eq!(classify(429, arrears).kind, ErrorKind::RateLimit);
+        assert!(classify(429, arrears).retryable);
+        let c = with(429, "qwen", arrears);
+        assert_eq!(c.kind, ErrorKind::Billing);
+        assert!(!c.retryable);
+        assert_eq!(c.upstream_code, "Arrearage");
+        let c = with(
+            429,
+            "qwen",
+            r#"{"error":{"code":"Throttling.RateQuota","message":"Requests rate-limit exceeded, please retry later."}}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::RateLimit);
+        assert!(c.retryable);
+
+        // 智谱：1113 欠费同样是 HTTP 429；1302 才是限流；1261 是超长
+        let c = with(
+            429,
+            "zhipu",
+            r#"{"error":{"code":"1113","message":"您的账户已欠费，请充值后重试。"}}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::Billing);
+        assert!(!c.retryable);
+        let c = with(
+            429,
+            "zhipu",
+            r#"{"error":{"code":"1302","message":"您当前使用该 API 的并发数过高。"}}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::RateLimit);
+        assert!(c.retryable);
+        assert_eq!(
+            with(
+                400,
+                "zhipu",
+                r#"{"error":{"code":"1261","message":"输入内容超长。"}}"#
+            )
+            .kind,
+            ErrorKind::ContextOverflow
+        );
+
+        // 鉴权类·各家无效密钥的实测原文
+        let c = with(
+            401,
+            "zhipu",
+            r#"{"error":{"code":"401","message":"令牌已过期或验证不正确"}}"#,
+        );
+        assert_eq!((c.kind, c.retryable), (ErrorKind::Auth, false));
+        assert_eq!(c.upstream_code, "401");
+        // 硅基流动：扁平错误体、码是数字；状态码被中间层改写时码表仍能定类
+        let sf = r#"{"code":30014,"data":null,"message":"Token is invalid."}"#;
+        let c = with(401, "siliconflow", sf);
+        assert_eq!(
+            (c.kind, c.retryable, c.upstream_code.as_str()),
+            (ErrorKind::Auth, false, "30014")
+        );
+        let c = with(500, "siliconflow", sf);
+        assert_eq!((c.kind, c.retryable), (ErrorKind::Auth, false));
+        assert_eq!(classify(500, sf).kind, ErrorKind::ServerError);
+        // Kimi：只有 type 没有 code
+        let c = with(
+            401,
+            "kimi",
+            r#"{"error":{"message":"Invalid Authentication","type":"invalid_authentication_error"}}"#,
+        );
+        assert_eq!((c.kind, c.retryable), (ErrorKind::Auth, false));
+        assert_eq!(c.upstream_code, "invalid_authentication_error");
+        let c = with(
+            401,
+            "doubao",
+            r#"{"error":{"code":"AuthenticationError","message":"The API key format is incorrect.","param":"","type":"Unauthorized"}}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::Auth);
+        assert_eq!(c.upstream_code, "AuthenticationError");
+        let c = with(
+            401,
+            "qwen",
+            r#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","param":null,"code":"invalid_api_key"},"request_id":"8e4117e0"}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::Auth);
+        assert_eq!(c.upstream_code, "invalid_api_key");
+
+        // 通义：该模型不认思考开关 → 参数类，并点名字段（请求体自适应的依据）
+        let c = with(
+            400,
+            "qwen",
+            r#"{"error":{"code":"InvalidParameter.NotSupportEnableThinking","message":"The model does not support enable_thinking.","type":"invalid_request_error"}}"#,
+        );
+        assert_eq!(c.kind, ErrorKind::BadRequest);
+        assert_eq!(c.param.as_deref(), Some("enable_thinking"));
+        assert_eq!(
+            with(400, "qwen", r#"{"error":{"code":"context_length_exceeded","message":"The request exceeds the context length."}}"#).kind,
+            ErrorKind::ContextOverflow
+        );
     }
 }

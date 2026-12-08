@@ -247,6 +247,7 @@ fn providers(list: &[(&str, &str, &str, &str)], default: Option<&str>) -> ModelR
                         id: "test-model".to_string(),
                         label: None,
                     }],
+                    profile: String::new(),
                 })
                 .collect(),
             default_model: default.map(str::to_string),
@@ -277,7 +278,7 @@ fn assistant_message(content: &str, reasoning: Option<&str>) -> ChatMessage {
 
 fn sample_request() -> ChatRequest {
     ChatRequest {
-        thinking: None,
+        thinking: bbrt_aigw::ThinkingIntent::Off,
         model: "p:p1:test-model".to_string(),
         messages: vec![user_message("读取 a.rs")],
         tools: vec![ToolSpec {
@@ -671,7 +672,7 @@ fn drops_thinking_after_400_and_remembers() {
     }));
     let client = fast_client(&one_provider(&gw.base_url));
     let mut req = sample_request();
-    req.thinking = Some(serde_json::json!({"type": "disabled"}));
+    req.thinking = bbrt_aigw::ThinkingIntent::Off;
 
     let (_e, err) = collect_events(expect_stream(client.chat(&req), "首次"));
     assert!(err.is_none(), "{err:?}");
@@ -884,7 +885,7 @@ fn gives_up_after_both_forms_rejected() {
     let gw = MockGateway::start(Arc::new(|_idx, _req, mut stream| {
         write_all(
             &mut stream,
-            &bad_request("reasoning_content: something else is wrong"),
+            &bad_request("Unrecognized request argument supplied: reasoning_content"),
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
@@ -895,10 +896,53 @@ fn gives_up_after_both_forms_rejected() {
     let err = expect_chat_err(client.chat(&req), "无解");
     let c = expect_rejected(&err, ErrorKind::BadRequest);
     assert!(
-        c.upstream_message.contains("something else is wrong"),
+        c.upstream_message
+            .contains("Unrecognized request argument supplied"),
         "{c:?}"
     );
     assert_eq!(gw.connection_count(), 3, "首发 + 去掉 + 补占位，之后收口");
+    // 都被拒的形态不记：下一次仍从默认形态出发（记下会把该模型卡死在错误形态）
+    let err = expect_chat_err(client.chat(&req), "无解再来");
+    expect_rejected(&err, ErrorKind::BadRequest);
+    assert_eq!(
+        gw.connection_count(),
+        6,
+        "没记住被拒的形态，仍从默认形态试起"
+    );
+    assert!(
+        gw.body(3).contains("\"reasoning_content\""),
+        "{}",
+        gw.body(3)
+    );
+}
+
+/// 「提到字段」不等于「拒收字段」：400 里出现了 reasoning_content，但说的是别的
+/// 问题——不换形态（此前提到就换，白白多发几次）。
+#[test]
+fn mention_without_rejection_wording_does_not_adapt() {
+    let gw = MockGateway::start(Arc::new(|_idx, _req, mut stream| {
+        write_all(
+            &mut stream,
+            &bad_request("reasoning_content: something else is wrong"),
+        );
+    }));
+    let client = fast_client(&one_provider(&gw.base_url));
+    let mut req = sample_request();
+    req.messages
+        .push(assistant_message("先看看", Some("先读文件")));
+
+    let err = expect_chat_err(client.chat(&req), "只提到");
+    let c = expect_rejected(&err, ErrorKind::BadRequest);
+    assert!(
+        c.upstream_message.contains("something else is wrong"),
+        "{c:?}"
+    );
+    assert_eq!(gw.connection_count(), 1, "不该换形态重发");
+    assert!(
+        gw.body(0).contains("\"reasoning_content\""),
+        "{}",
+        gw.body(0)
+    );
 }
 
 /// 形态记忆按（供应商, 模型）各记各的：同一供应商下另一个模型仍按默认形态首发。
@@ -925,13 +969,14 @@ fn compat_memory_is_per_model() {
                 base_url: gw.base_url.clone(),
                 api_key: KEY.into(),
                 models: vec![],
+                profile: String::new(),
             }],
             default_model: Some("p1:test-model".into()),
         },
     );
     let client = fast_client(&registry);
     let mut req = sample_request();
-    req.thinking = Some(serde_json::json!({"type": "disabled"}));
+    req.thinking = bbrt_aigw::ThinkingIntent::Off;
 
     let (_e, err) = collect_events(expect_stream(client.chat(&req), "test-model"));
     assert!(err.is_none(), "{err:?}");
@@ -1279,6 +1324,7 @@ fn registry_replacement_takes_effect() {
                 base_url: format!("{}/v1", gw_new.base_url),
                 api_key: "rotated-key-000000".into(),
                 models: vec![],
+                profile: String::new(),
             }],
             default_model: Some("p1:test-model".into()),
         },
@@ -1584,7 +1630,7 @@ fn probe_ok_reports_model_count() {
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
-    let result = client.probe(&format!("{}/v1", gw.base_url), KEY);
+    let result = client.probe(&format!("{}/v1", gw.base_url), KEY, "");
     assert_eq!(result.status, ProbeStatus::Ok, "{result:?}");
     assert_eq!(result.model_count, Some(3));
     // 清单随回执带回（界面点选候选；去重保序）
@@ -1612,7 +1658,7 @@ fn probe_rejected_on_bad_key() {
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
-    let result = client.probe(&format!("{}/v1", gw.base_url), "wrong-key-000000");
+    let result = client.probe(&format!("{}/v1", gw.base_url), "wrong-key-000000", "");
     assert_eq!(result.status, ProbeStatus::Rejected, "{result:?}");
     let error = result.error.expect("应有原因");
     assert_eq!(error.reason, "auth");
@@ -1648,7 +1694,7 @@ fn probe_bad_endpoint_suggests_v1_candidate() {
     }));
     let client = fast_client(&one_provider(&gw.base_url));
     // 用户漏写了 /v1
-    let result = client.probe(&gw.base_url, KEY);
+    let result = client.probe(&gw.base_url, KEY, "");
     assert_eq!(result.status, ProbeStatus::BadEndpoint, "{result:?}");
     assert_eq!(
         result.suggested_base_url.as_deref(),
@@ -1657,7 +1703,7 @@ fn probe_bad_endpoint_suggests_v1_candidate() {
     assert_eq!(gw.connection_count(), 2, "原地址一次 + 候选地址一次");
 
     // 反向：用户多写了 /v1（地址本身已含版本前缀）→ 建议去掉
-    let result = client.probe(&format!("{}/v1", gw.base_url), KEY);
+    let result = client.probe(&format!("{}/v1", gw.base_url), KEY, "");
     assert_eq!(result.status, ProbeStatus::Ok, "这次原地址就通：{result:?}");
 }
 
@@ -1676,7 +1722,7 @@ fn probe_bad_endpoint_without_viable_candidate() {
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
-    let result = client.probe(&gw.base_url, KEY);
+    let result = client.probe(&gw.base_url, KEY, "");
     assert_eq!(result.status, ProbeStatus::BadEndpoint, "{result:?}");
     assert!(result.suggested_base_url.is_none(), "{result:?}");
 }
@@ -1689,7 +1735,7 @@ fn probe_unverifiable_when_upstream_unreachable_or_busy() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let client = fast_client(&one_provider("http://127.0.0.1:1/v1"));
-    let result = client.probe(&format!("http://127.0.0.1:{port}/v1"), KEY);
+    let result = client.probe(&format!("http://127.0.0.1:{port}/v1"), KEY, "");
     assert_eq!(result.status, ProbeStatus::Unverifiable, "{result:?}");
     assert_eq!(
         result.error.as_ref().map(|e| e.reason.as_str()),
@@ -1708,7 +1754,7 @@ fn probe_unverifiable_when_upstream_unreachable_or_busy() {
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
-    let result = client.probe(&format!("{}/v1", gw.base_url), KEY);
+    let result = client.probe(&format!("{}/v1", gw.base_url), KEY, "");
     assert_eq!(result.status, ProbeStatus::Unverifiable, "{result:?}");
     assert_eq!(
         result.error.as_ref().map(|e| e.reason.as_str()),
@@ -1724,7 +1770,7 @@ fn probe_invalid_url() {
     }));
     let _ = gw;
     let client = fast_client(&new_registry());
-    let result = client.probe("api.example.com/v1", KEY);
+    let result = client.probe("api.example.com/v1", KEY, "");
     assert_eq!(result.status, ProbeStatus::BadEndpoint, "{result:?}");
     assert!(result.error.expect("应有原因").message.contains("http://"));
     assert!(result.suggested_base_url.is_none());
@@ -1745,7 +1791,7 @@ fn probe_result_serializes_camel_case() {
         );
     }));
     let client = fast_client(&one_provider(&gw.base_url));
-    let result = client.probe(&gw.base_url, KEY);
+    let result = client.probe(&gw.base_url, KEY, "");
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(json["status"], "ok");
     assert_eq!(json["modelCount"], 0);

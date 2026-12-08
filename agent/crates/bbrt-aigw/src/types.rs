@@ -9,15 +9,16 @@
 //!   这层转换在公司网关做；网关退役后由本模块承担（`normalizeToolsForUpstream` /
 //!   `normalizeToolCallIDs` 原样搬入）。响应方向的 chunk DTO 见 `sse.rs`。
 //!
-//! 线上形态还受 [`RequestCompat`] 约束（按供应商+模型记住的自适应结果）：各家
-//! OpenAI 兼容端点对 `thinking`、`reasoning_content`、`stream_options` 的脾气不同
-//! 且方向相反。
-
+//! 线上形态里的思考参数长什么样、历史思考发不发，由供应商画像决定（`profile/`，
+//! 2026-12-07 供应商适配层）：各家 OpenAI 兼容端点对 `thinking`、`reasoning_content`
+//! 的脾气不同且方向相反。[`RequestCompat`] 在此之上叠加「这个模型不认某个参数」的
+//! 现场去掉项。
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
 use crate::classify::{ClassifiedError, ErrorKind};
+use crate::profile::{ProviderProfile, ReasoningReplay, ThinkingIntent};
 
 /// 一条对话消息。role 取值：system / user / assistant / tool。
 ///
@@ -152,14 +153,15 @@ pub struct ChatRequest {
     /// 空时序列化时省略（无工具轮次不占请求体）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolSpec>,
-    /// 思考开关透传（2026-11-11：智谱 GLM 系 `{"thinking":{"type":"enabled"}}`；
-    /// None=不开；思考增量经 SSE reasoning_content 回流 ReasoningDelta）。上游不认
-    /// 该字段时由 [`RequestCompat`] 自动去掉重发。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking: Option<serde_json::Value>,
+    /// 思考意图（2026-12-07 供应商适配层）：会话层只说「关 / 低 / 中 / 高」，翻译成
+    /// 哪个参数由供应商画像决定——此前这里透传智谱形态的裸 JSON，写死在会话层。
+    /// 缺省 = 中（开、强度用厂商默认；与旧形态「不带思考字段」的实际效果一致）。
+    /// 思考增量经 SSE 的思考字段回流 ReasoningDelta
+    #[serde(default)]
+    pub thinking: ThinkingIntent,
 }
-
-/// assistant 消息 `reasoning_content` 的线上处理方式（见 [`RequestCompat`]）。
+/// assistant 消息 `reasoning_content` 的线上处理方式（画像的既定规则，或通用兼容画像
+/// 现场学到的状态；见 [`RequestCompat`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReasoningMode {
     /// 原样回传
@@ -172,13 +174,22 @@ pub enum ReasoningMode {
     Pad,
 }
 
-/// 请求体形态：接替公司网关「按上游 400 现场学」的那层（provider.go 的
-/// reasoningMode）。同一聚合供应商下 GLM 来者不拒、OpenAI 拒收、DeepSeek 缺了就
-/// 400，三种脾气按（供应商, 模型）各记各的，进程内有效（重启后多一次探路往返）。
+/// 现场学到的请求形态：上游拒收了某个字段后「不发它」，按（供应商, 地址, 模型）
+/// 记住，进程内有效；**试通的形态才记住**。
+///
+/// 2026-12-07 供应商适配层起，各家的既定差异由画像决定（`profile/`），不靠试错。
+/// 这层只剩两种用途：
+/// - **通用兼容画像**（认不出厂商）：`thinking` 开关 / `reasoning_content` /
+///   `stream_options` 被拒后换形态重发；
+/// - **所有画像**：「该模型不认这个参数」的一次性去掉（通义的
+///   `InvalidParameter.NotSupportEnableThinking`、个别上游拒收 `stream_options`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestCompat {
-    /// 是否发送顶层 `thinking` 字段
+    /// 是否发思考开关参数（`thinking` / `enable_thinking` / `chat_template_kwargs`）
     pub send_thinking: bool,
+    /// 是否发强度参数（`reasoning_effort`）
+    pub send_effort: bool,
+    /// 通用兼容画像下 `reasoning_content` 的处理方式（其余画像由画像决定，不看它）
     pub reasoning: ReasoningMode,
     /// 是否发送 `stream_options: {"include_usage": true}`。OpenAI 本家等不带它就
     /// 不在流里回用量——token 统计、上下文窗口校准、截断诊断全部失明（公司网关
@@ -191,6 +202,7 @@ impl Default for RequestCompat {
     fn default() -> Self {
         Self {
             send_thinking: true,
+            send_effort: true,
             reasoning: ReasoningMode::Keep,
             stream_options: true,
         }
@@ -198,27 +210,77 @@ impl Default for RequestCompat {
 }
 
 /// 上游报错文本是否点名了某个字段：引号包裹（`'thinking'` / `"body","thinking"`）、
-/// 路径形态（`thinking.type`）、裸词（`Unrecognized request argument supplied:
-/// thinking`）都算。
+/// 路径形态（`thinking.type`、`messages[1].reasoning_content`）、裸词
+/// （`Unrecognized request argument supplied: thinking`）都算。分词只把 ASCII 字母
+/// 数字、下划线、点当作标识符字符——中文紧贴字段名（「参数thinking不存在」）也要
+/// 切得开
 fn mentions_field(text: &str, field: &str) -> bool {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
         .any(|tok| tok == field || tok.starts_with(&format!("{field}.")))
 }
+
+/// 「这个参数本身有问题」的措辞：拒收 / 不支持 / 缺失 / 取值非法。**只有点名字段
+/// 且命中这些措辞才算**——校验类报错提到别的方面（如「thinking 内容过长」）不该
+/// 换形态。中英各收文档与实际报错里出现过的说法
+const PARAM_REJECTION_CUES: &[&str] = &[
+    "unknown parameter",
+    "unknown field",
+    "unknown argument",
+    "unrecognized",
+    "unrecognised",
+    "unsupported parameter",
+    "unsupported request argument",
+    "unsupported value",
+    "not supported",
+    "not allowed",
+    "extra inputs are not permitted",
+    "additional properties",
+    "unexpected",
+    "invalid parameter",
+    "invalidparameter",
+    "invalid value",
+    "invalid ",
+    "not a valid",
+    "does not exist",
+    "no such",
+    "is required",
+    "missing",
+    "must",
+    "参数有误",
+    "参数错误",
+    "参数不正确",
+    "参数非法",
+    "非法参数",
+    "未知参数",
+    "未知",
+    "不支持的参数",
+    "不支持",
+    "参数不存在",
+    "不存在",
+    "无效",
+    "多余",
+    "不合法",
+    "缺少",
+    "缺失",
+    "必须",
+];
 
 fn has_reasoning(req: &ChatRequest) -> bool {
     req.messages.iter().any(|m| m.reasoning_content.is_some())
 }
 
 impl RequestCompat {
-    /// 上游因请求体里的某个字段拒收时，给出下一个可试的形态；None = 与这两个字段
+    /// 上游因请求体里的某个字段拒收时，给出下一个可试的形态；None = 与可去掉的字段
     /// 无关，或都试过了（此时按原错误收口）。
     ///
     /// 只对「请求被拒」类自适应——鉴权、限流、服务端错误与请求形态无关，换形态
-    /// 重发只是白白多发一次。
+    /// 重发只是白白多发一次。`profile` 与 `model` 决定这次请求带了哪些可去掉的字段。
     pub(crate) fn next_after(
         &self,
         err: &ClassifiedError,
         req: &ChatRequest,
+        model: &str,
+        profile: &ProviderProfile,
     ) -> Option<RequestCompat> {
         if err.kind != ErrorKind::BadRequest {
             return None;
@@ -230,9 +292,22 @@ impl RequestCompat {
             err.param.as_deref().unwrap_or("")
         )
         .to_lowercase();
+        // 画像码表里标成「请求被拒」的码：语义就是参数校验失败，不必再对措辞
+        let code_says_rejection = profile.error_codes.iter().any(|rule| {
+            rule.kind == ErrorKind::BadRequest
+                && rule.code.eq_ignore_ascii_case(err.upstream_code.trim())
+        });
+        let rejection =
+            code_says_rejection || PARAM_REJECTION_CUES.iter().any(|cue| text.contains(cue));
+        // 上游点名的参数（错误体 param 字段 / 画像码表里带参数名的码）最准；
+        // 否则要「提到 + 是拒收措辞」
+        let named = |field: &str| {
+            err.param.as_deref() == Some(field) || (mentions_field(&text, field) && rejection)
+        };
 
-        // 依次试「不认该字段→去掉」（请求本就没带时无从去掉）、「要求该字段→补占位」
-        if mentions_field(&text, "reasoning_content") {
+        // 通用兼容：依次试「不认该字段→去掉」（请求本就没带时无从去掉）、「要求该
+        // 字段→补占位」。已知厂商的回传形态由画像定，不在这一项上试错
+        if profile.reasoning_replay == ReasoningReplay::Adaptive && named("reasoning_content") {
             let reasoning = match self.reasoning {
                 ReasoningMode::Keep if has_reasoning(req) => ReasoningMode::Strip,
                 ReasoningMode::Keep | ReasoningMode::Strip => ReasoningMode::Pad,
@@ -240,7 +315,24 @@ impl RequestCompat {
             };
             return Some(Self { reasoning, ..*self });
         }
-        if self.send_thinking && req.thinking.is_some() && mentions_field(&text, "thinking") {
+        // 强度参数被该模型拒收：只去强度，开关保留
+        if self.send_effort
+            && profile.effort_for(model, req.thinking).is_some()
+            && named("reasoning_effort")
+        {
+            return Some(Self {
+                send_effort: false,
+                ..*self
+            });
+        }
+        // 开关参数被拒收（如通义托管的强制思考模型不收 enable_thinking）：去掉。
+        // 请求本就没带开关（ChatTemplateKwarg 的「开」= 不发）时无从去掉
+        if self.send_thinking
+            && profile
+                .thinking_dialect(model)
+                .switch_param()
+                .is_some_and(named)
+        {
             return Some(Self {
                 send_thinking: false,
                 ..*self
@@ -248,7 +340,7 @@ impl RequestCompat {
         }
         // 不认 stream_options（或不认 include_usage）：去掉后这一路再也拿不到用量，
         // 但聊得上比统计重要
-        if self.stream_options && mentions_field(&text, "stream_options") {
+        if self.stream_options && named("stream_options") {
             return Some(Self {
                 stream_options: false,
                 ..*self
@@ -257,7 +349,6 @@ impl RequestCompat {
         None
     }
 }
-
 /// SSE 流式产出的事件（session 侧映射 stream.delta / stream.done）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
@@ -353,13 +444,13 @@ struct WireReq<'a> {
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireTool<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<&'a serde_json::Value>,
+    /// 思考开关与强度参数：形态由供应商画像决定（`profile/`），照单平铺到顶层
+    #[serde(flatten)]
+    thinking: serde_json::Map<String, serde_json::Value>,
     /// 流式用量帧开关（见 [`RequestCompat::stream_options`]）
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<WireStreamOptions>,
 }
-
 #[derive(Serialize)]
 struct WireStreamOptions {
     include_usage: bool,
@@ -396,11 +487,28 @@ fn normalize_tool_call_ids(messages: &[ChatMessage]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// 这次请求里 assistant 消息的思考怎么发：画像的既定规则；通用兼容画像看现场学到
+/// 的状态
+fn reasoning_mode(profile: &ProviderProfile, compat: &RequestCompat) -> ReasoningMode {
+    match profile.reasoning_replay {
+        ReasoningReplay::Keep => ReasoningMode::Keep,
+        ReasoningReplay::KeepPad => ReasoningMode::Pad,
+        ReasoningReplay::Strip => ReasoningMode::Strip,
+        ReasoningReplay::Adaptive => compat.reasoning,
+    }
+}
+
 /// 构造发往上游的请求体：ChatRequest + `stream: true`，OpenAI Chat Completions
 /// 形态。`upstream_model` 是模型引用解析出的上游模型名（`req.model` 是引用）；
-/// `compat` 决定 `thinking` / `reasoning_content` 的去留。
-pub(crate) fn wire_body(req: &ChatRequest, upstream_model: &str, compat: &RequestCompat) -> String {
+/// `profile` 决定思考参数的形态与历史思考的去留，`compat` 叠加现场学到的去掉项。
+pub(crate) fn wire_body(
+    req: &ChatRequest,
+    upstream_model: &str,
+    profile: &ProviderProfile,
+    compat: &RequestCompat,
+) -> String {
     let tool_call_ids = normalize_tool_call_ids(&req.messages);
+    let reasoning = reasoning_mode(profile, compat);
     let messages: Vec<WireMessage<'_>> = req
         .messages
         .iter()
@@ -420,7 +528,7 @@ pub(crate) fn wire_body(req: &ChatRequest, upstream_model: &str, compat: &Reques
                     },
                 })
                 .collect();
-            let reasoning_content = match compat.reasoning {
+            let reasoning_content = match reasoning {
                 ReasoningMode::Keep => m.reasoning_content.as_deref().map(Cow::Borrowed),
                 ReasoningMode::Strip => None,
                 ReasoningMode::Pad if m.role == "assistant" => {
@@ -436,6 +544,18 @@ pub(crate) fn wire_body(req: &ChatRequest, upstream_model: &str, compat: &Reques
                 reasoning_content,
             }
         })
+        .collect();
+    // 思考参数照画像的单发，平铺在顶层；现场学到「这个模型不认」的去掉
+    let switch = profile.thinking_dialect(upstream_model).switch_param();
+    let thinking: serde_json::Map<String, serde_json::Value> = profile
+        .thinking_params(upstream_model, req.thinking)
+        .into_iter()
+        .filter(|(key, _)| match *key {
+            "reasoning_effort" => compat.send_effort,
+            k if Some(k) == switch => compat.send_thinking,
+            _ => true,
+        })
+        .map(|(key, value)| (key.to_string(), value))
         .collect();
     let wire = WireReq {
         model: upstream_model,
@@ -455,25 +575,25 @@ pub(crate) fn wire_body(req: &ChatRequest, upstream_model: &str, compat: &Reques
                 })
                 .collect()
         }),
-        thinking: if compat.send_thinking {
-            req.thinking.as_ref()
-        } else {
-            None
-        },
+        thinking,
         stream_options: compat.stream_options.then_some(WireStreamOptions {
             include_usage: true,
         }),
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::profile::GENERIC_ID;
+
+    fn profile(id: &str) -> &'static ProviderProfile {
+        crate::profile::by_id(id).unwrap_or_else(|| panic!("没有这个画像：{id}"))
+    }
 
     fn sample_request() -> ChatRequest {
         ChatRequest {
-            thinking: None,
+            thinking: ThinkingIntent::Off,
             model: "p:a1:glm-4.7".to_string(),
             messages: vec![
                 ChatMessage {
@@ -538,7 +658,12 @@ mod tests {
     /// 工具调用带 `type`、`tool_call_id` 为裸 id、空 tools 省略。
     #[test]
     fn wire_body_is_openai_shape() {
-        let body = wire_body(&sample_request(), "glm-4.7", &RequestCompat::default());
+        let body = wire_body(
+            &sample_request(),
+            "glm-4.7",
+            profile("openai"),
+            &RequestCompat::default(),
+        );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
             serde_json::json!({
@@ -584,9 +709,14 @@ mod tests {
                 reasoning_content: None,
             }],
             tools: vec![],
-            thinking: None,
+            thinking: ThinkingIntent::Off,
         };
-        let body = wire_body(&req, "default-model", &RequestCompat::default());
+        let body = wire_body(
+            &req,
+            "default-model",
+            profile("openai"),
+            &RequestCompat::default(),
+        );
         assert!(body.contains(r#""stream":true"#), "body={body}");
         assert!(!body.contains("\"tools\""), "空 tools 应省略，body={body}");
         assert!(
@@ -597,7 +727,12 @@ mod tests {
         // 纯文本 content 仍是 JSON 字符串（线上字节不变——prompt cache 前缀稳定）
         assert!(body.contains(r#""content":"hi""#), "body={body}");
 
-        let with_tools = wire_body(&sample_request(), "glm-4.7", &RequestCompat::default());
+        let with_tools = wire_body(
+            &sample_request(),
+            "glm-4.7",
+            profile("openai"),
+            &RequestCompat::default(),
+        );
         assert!(with_tools.contains(r#""stream":true"#));
         assert!(with_tools.contains("\"tools\":[{\"type\":\"function\",\"function\":{"));
         assert!(with_tools.contains("\"parameters\":"));
@@ -610,29 +745,32 @@ mod tests {
         let mut req = sample_request();
         // 后缀形态「read_file:call-1」
         req.messages[2].tool_call_id = Some("read_file:call-1".into());
-        let body = wire_body(&req, "m", &RequestCompat::default());
+        let body = wire_body(&req, "m", profile("openai"), &RequestCompat::default());
         assert!(body.contains(r#""tool_call_id":"call-1""#), "body={body}");
 
         // 前缀形态「call-1:read_file」
         req.messages[2].tool_call_id = Some("call-1:read_file".into());
-        let body = wire_body(&req, "m", &RequestCompat::default());
+        let body = wire_body(&req, "m", profile("openai"), &RequestCompat::default());
         assert!(body.contains(r#""tool_call_id":"call-1""#), "body={body}");
 
         // 无冒号的标准形态不动；对不上已声明集合的不乱改
         req.messages[2].tool_call_id = Some("call-9".into());
         assert!(
-            wire_body(&req, "m", &RequestCompat::default()).contains(r#""tool_call_id":"call-9""#)
+            wire_body(&req, "m", profile("openai"), &RequestCompat::default())
+                .contains(r#""tool_call_id":"call-9""#)
         );
         req.messages[2].tool_call_id = Some("other:call-9".into());
-        assert!(wire_body(&req, "m", &RequestCompat::default())
-            .contains(r#""tool_call_id":"other:call-9""#));
+        assert!(
+            wire_body(&req, "m", profile("openai"), &RequestCompat::default())
+                .contains(r#""tool_call_id":"other:call-9""#)
+        );
     }
 
     /// stream_options：默认带 `include_usage`；上游不认时去掉（字段整个不出现）
     #[test]
     fn wire_body_stream_options_toggle() {
         let req = sample_request();
-        let default = wire_body(&req, "m", &RequestCompat::default());
+        let default = wire_body(&req, "m", profile("openai"), &RequestCompat::default());
         assert!(
             default.contains(r#""stream_options":{"include_usage":true}"#),
             "{default}"
@@ -641,44 +779,47 @@ mod tests {
             stream_options: false,
             ..RequestCompat::default()
         };
-        assert!(!wire_body(&req, "m", &without).contains("stream_options"));
+        assert!(!wire_body(&req, "m", profile("openai"), &without).contains("stream_options"));
     }
 
-    /// thinking 去留：默认透传；`send_thinking=false` 时字段不出现
+    /// 思考参数：按画像翻译意图（通用兼容沿用智谱形态，没有 budget_tokens 这类
+    /// 不属于任何一家的子字段）；`send_thinking=false` 时开关不出现
     #[test]
     fn wire_body_thinking_toggle() {
         let mut req = sample_request();
-        req.thinking = Some(serde_json::json!({"type": "disabled"}));
-        assert!(wire_body(&req, "m", &RequestCompat::default())
-            .contains(r#""thinking":{"type":"disabled"}"#));
+        req.thinking = ThinkingIntent::Off;
+        assert!(
+            wire_body(&req, "m", profile(GENERIC_ID), &RequestCompat::default())
+                .contains(r#""thinking":{"type":"disabled"}"#)
+        );
         let no_thinking = RequestCompat {
             send_thinking: false,
             ..RequestCompat::default()
         };
-        assert!(!wire_body(&req, "m", &no_thinking).contains("\"thinking\""));
+        assert!(!wire_body(&req, "m", profile(GENERIC_ID), &no_thinking).contains("\"thinking\""));
     }
-
     /// reasoning_content 三种方式：Keep 原样、Strip 去掉、Pad 给每条 assistant 消息
     /// （含带工具调用的）补一个空格；非 assistant 消息不受影响。
     #[test]
     fn wire_body_reasoning_modes() {
         let mut req = sample_request();
         req.messages[1].reasoning_content = Some("先读文件".into());
-        let keep = wire_body(&req, "m", &RequestCompat::default());
+        let keep = wire_body(&req, "m", profile(GENERIC_ID), &RequestCompat::default());
         assert!(keep.contains(r#""reasoning_content":"先读文件""#), "{keep}");
 
         let strip = RequestCompat {
             reasoning: ReasoningMode::Strip,
             ..RequestCompat::default()
         };
-        let stripped = wire_body(&req, "m", &strip);
+        let stripped = wire_body(&req, "m", profile(GENERIC_ID), &strip);
         assert!(!stripped.contains("reasoning_content"), "{stripped}");
 
         let pad = RequestCompat {
             reasoning: ReasoningMode::Pad,
             ..RequestCompat::default()
         };
-        let padded: serde_json::Value = serde_json::from_str(&wire_body(&req, "m", &pad)).unwrap();
+        let padded: serde_json::Value =
+            serde_json::from_str(&wire_body(&req, "m", profile(GENERIC_ID), &pad)).unwrap();
         // 已有的保留，缺的补空格；system/tool 消息不带
         assert_eq!(
             padded["messages"][0]["reasoning_content"],
@@ -691,61 +832,294 @@ mod tests {
         );
 
         req.messages[1].reasoning_content = None;
-        let padded: serde_json::Value = serde_json::from_str(&wire_body(&req, "m", &pad)).unwrap();
+        let padded: serde_json::Value =
+            serde_json::from_str(&wire_body(&req, "m", profile(GENERIC_ID), &pad)).unwrap();
         assert_eq!(padded["messages"][1]["reasoning_content"], " ");
     }
 
-    /// 自适应裁决：上游点名 reasoning_content → 依次试 Strip、Pad，都试过为止；
-    /// 点名 thinking → 去掉；非「请求被拒」类不自适应。
+    /// 现场学（通用兼容画像）：上游点名 reasoning_content → 依次试 Strip、Pad，都试过
+    /// 为止；点名 thinking → 去掉；非「请求被拒」类不自适应。
     #[test]
     fn compat_adapts_to_rejected_fields() {
         let mut req = sample_request();
-        req.thinking = Some(serde_json::json!({"type": "enabled"}));
+        req.thinking = ThinkingIntent::Medium;
         let default = RequestCompat::default();
+        let generic = profile(GENERIC_ID);
 
         let reject_thinking = ClassifiedError::local(ErrorKind::BadRequest, "")
             .with_message("Unrecognized request argument supplied: thinking");
-        let step = default.next_after(&reject_thinking, &req).unwrap();
+        let step = default
+            .next_after(&reject_thinking, &req, "m", generic)
+            .unwrap();
         assert!(!step.send_thinking);
         assert_eq!(step.reasoning, ReasoningMode::Keep);
         // 已去掉再被点名 thinking：没有下一手
-        assert!(step.next_after(&reject_thinking, &req).is_none());
+        assert!(step
+            .next_after(&reject_thinking, &req, "m", generic)
+            .is_none());
 
         let reject_reasoning = ClassifiedError::local(ErrorKind::BadRequest, "")
             .with_message("Unknown parameter: 'reasoning_content'");
         // 请求没带 reasoning_content：无从去掉，直接试补占位
-        let pad = default.next_after(&reject_reasoning, &req).unwrap();
+        let pad = default
+            .next_after(&reject_reasoning, &req, "m", generic)
+            .unwrap();
         assert_eq!(pad.reasoning, ReasoningMode::Pad);
-        assert!(pad.next_after(&reject_reasoning, &req).is_none());
+        assert!(pad
+            .next_after(&reject_reasoning, &req, "m", generic)
+            .is_none());
 
         req.messages[1].reasoning_content = Some("先读文件".into());
-        let strip = default.next_after(&reject_reasoning, &req).unwrap();
+        let strip = default
+            .next_after(&reject_reasoning, &req, "m", generic)
+            .unwrap();
         assert_eq!(strip.reasoning, ReasoningMode::Strip);
         assert_eq!(
-            strip.next_after(&reject_reasoning, &req).unwrap().reasoning,
+            strip
+                .next_after(&reject_reasoning, &req, "m", generic)
+                .unwrap()
+                .reasoning,
             ReasoningMode::Pad
         );
 
         // 点名 stream_options → 去掉（只此一手：去掉后再被点名没有下一手）
         let reject_stream_options = ClassifiedError::local(ErrorKind::BadRequest, "")
             .with_message("Unrecognized request argument supplied: stream_options");
-        let no_usage_frame = default.next_after(&reject_stream_options, &req).unwrap();
+        let no_usage_frame = default
+            .next_after(&reject_stream_options, &req, "m", generic)
+            .unwrap();
         assert!(!no_usage_frame.stream_options);
         assert_eq!(no_usage_frame.reasoning, ReasoningMode::Keep);
         assert!(no_usage_frame
-            .next_after(&reject_stream_options, &req)
+            .next_after(&reject_stream_options, &req, "m", generic)
             .is_none());
 
         // 与这些字段无关的 400、以及限流/服务端错误：不自适应
         let other = ClassifiedError::local(ErrorKind::BadRequest, "max_tokens out of range");
-        assert!(default.next_after(&other, &req).is_none());
+        assert!(default.next_after(&other, &req, "m", generic).is_none());
         let limited = ClassifiedError::http(ErrorKind::RateLimit, 429);
-        assert!(default.next_after(&limited, &req).is_none());
+        assert!(default.next_after(&limited, &req, "m", generic).is_none());
         // 报错里没点名 thinking 时不误判（如 max_tokens 的校验）
         let no_mention = ClassifiedError::local(ErrorKind::BadRequest, "stream is required");
-        assert!(default.next_after(&no_mention, &req).is_none());
+        assert!(default
+            .next_after(&no_mention, &req, "m", generic)
+            .is_none());
     }
 
+    /// 「提到字段」不等于「拒收字段」：校验类报错（如思考内容超长）不换形态；中文
+    /// 紧贴字段名也切得开；点名字段以错误体的 param 为准
+    #[test]
+    fn compat_only_adapts_to_param_rejection() {
+        let mut req = sample_request();
+        req.thinking = ThinkingIntent::High;
+        let default = RequestCompat::default();
+        let generic = profile(GENERIC_ID);
+
+        // 提到了 thinking，但说的是内容问题，不是不认这个参数
+        let mention_only =
+            ClassifiedError::local(ErrorKind::BadRequest, "thinking 内容过长，无法处理");
+        assert!(default
+            .next_after(&mention_only, &req, "m", generic)
+            .is_none());
+        // 路径形态 + 路径分隔符里的字段名
+        let zh = ClassifiedError::local(ErrorKind::BadRequest, "参数thinking不存在");
+        assert!(
+            !default
+                .next_after(&zh, &req, "m", generic)
+                .unwrap()
+                .send_thinking
+        );
+
+        // 错误体 param 字段点名（报错文本里没有字段名）
+        let by_param = ClassifiedError {
+            param: Some("stream_options".into()),
+            ..ClassifiedError::local(ErrorKind::BadRequest, "Extra inputs are not permitted")
+        };
+        assert!(
+            !default
+                .next_after(&by_param, &req, "m", generic)
+                .unwrap()
+                .stream_options
+        );
+    }
+
+    /// 已知厂商靠画像、不靠试错：回传形态不现场学；「该模型不认这个参数」的一次性
+    /// 去掉对所有画像生效
+    #[test]
+    fn compat_on_known_profiles() {
+        let mut req = sample_request();
+        req.thinking = ThinkingIntent::High;
+        let default = RequestCompat::default();
+        let zhipu = profile("zhipu");
+
+        // 强度参数被拒：只去强度，开关保留
+        let effort = ClassifiedError::local(
+            ErrorKind::BadRequest,
+            "Unsupported parameter: 'reasoning_effort'",
+        );
+        let next = default.next_after(&effort, &req, "glm-5.4", zhipu).unwrap();
+        assert!(!next.send_effort && next.send_thinking);
+        // 请求本就没带强度（中档）：无从去掉
+        req.thinking = ThinkingIntent::Medium;
+        assert!(default
+            .next_after(&effort, &req, "glm-5.4", zhipu)
+            .is_none());
+
+        // 已知厂商不在回传形态上试错
+        let reject_reasoning = ClassifiedError::local(ErrorKind::BadRequest, "")
+            .with_message("Unknown parameter: 'reasoning_content'");
+        assert!(default
+            .next_after(&reject_reasoning, &req, "glm-5.4", zhipu)
+            .is_none());
+
+        // 画像码表里带参数名的码（通义托管的强制思考模型不收 enable_thinking）：
+        // 点名参数，去掉开关
+        let qwen = profile("qwen");
+        let rejects = ClassifiedError {
+            param: Some("enable_thinking".into()),
+            ..ClassifiedError::local(ErrorKind::BadRequest, "enable_thinking is not supported")
+        };
+        let next = default.next_after(&rejects, &req, "glm-5.3", qwen).unwrap();
+        assert!(!next.send_thinking);
+        assert_eq!(next.reasoning, ReasoningMode::Keep);
+        assert!(next.next_after(&rejects, &req, "glm-5.3", qwen).is_none());
+
+        // 画像码表把码标成「请求被拒」：不必再对措辞（智谱 1210 参数有误）
+        req.thinking = ThinkingIntent::Medium;
+        let coded = ClassifiedError::http(ErrorKind::BadRequest, 400)
+            .with_code("1210")
+            .with_message("thinking 校验失败");
+        assert!(
+            !default
+                .next_after(&coded, &req, "glm-5.4", zhipu)
+                .unwrap()
+                .send_thinking
+        );
+    }
+
+    /// 画像决定历史思考怎么发：Keep 原样、KeepPad 缺的补空格、Strip 不发；现场学的
+    /// reasoning 状态只在通用兼容画像上生效
+    #[test]
+    fn wire_body_reasoning_replay_follows_profile() {
+        let mut req = sample_request();
+        req.messages[1].reasoning_content = None;
+        let keep: serde_json::Value = serde_json::from_str(&wire_body(
+            &req,
+            "m",
+            profile("zhipu"),
+            &RequestCompat::default(),
+        ))
+        .unwrap();
+        assert_eq!(
+            keep["messages"][1]["reasoning_content"],
+            serde_json::Value::Null
+        );
+
+        let pad: serde_json::Value = serde_json::from_str(&wire_body(
+            &req,
+            "m",
+            profile("deepseek"),
+            &RequestCompat::default(),
+        ))
+        .unwrap();
+        assert_eq!(pad["messages"][1]["reasoning_content"], " ");
+        assert_eq!(
+            pad["messages"][0]["reasoning_content"],
+            serde_json::Value::Null
+        );
+
+        req.messages[1].reasoning_content = Some("先读文件".into());
+        let strip: serde_json::Value = serde_json::from_str(&wire_body(
+            &req,
+            "m",
+            profile("openai"),
+            &RequestCompat::default(),
+        ))
+        .unwrap();
+        assert!(
+            strip["messages"][1].get("reasoning_content").is_none(),
+            "{strip}"
+        );
+
+        // 已知厂商不靠试错：现场学的 reasoning 状态对它不生效
+        let forced_strip = RequestCompat {
+            reasoning: ReasoningMode::Strip,
+            ..RequestCompat::default()
+        };
+        assert!(wire_body(&req, "m", profile("zhipu"), &forced_strip)
+            .contains(r#""reasoning_content":"先读文件""#));
+    }
+
+    /// 思考参数落在顶层（tools 之后、stream_options 之前；思考参数之间按键名排序，
+    /// 顺序对上游无意义）；现场学的去掉项（开关 / 强度）叠加在画像之上
+    #[test]
+    fn wire_body_thinking_params_follow_profile() {
+        let mut req = sample_request();
+        req.thinking = ThinkingIntent::High;
+        let body: serde_json::Value = serde_json::from_str(&wire_body(
+            &req,
+            "glm-5.4",
+            profile("zhipu"),
+            &RequestCompat::default(),
+        ))
+        .unwrap();
+        assert_eq!(body["thinking"], serde_json::json!({"type": "enabled"}));
+        assert_eq!(body["reasoning_effort"], "max");
+        // 线上顺序看原始字符串（解析成对象后键是无序的）：思考参数在 tools 之后、
+        // stream_options 之前
+        let raw = wire_body(&req, "glm-5.4", profile("zhipu"), &RequestCompat::default());
+        let at = |key: &str| {
+            raw.find(key)
+                .unwrap_or_else(|| panic!("{key} 不在请求体里：{raw}"))
+        };
+        assert!(at("\"tools\":") < at("\"reasoning_effort\":"));
+        assert!(at("\"reasoning_effort\":") < at("\"thinking\":"));
+        assert!(at("\"thinking\":") < at("\"stream_options\":"));
+
+        // 强度被该模型拒收：只去强度，开关保留
+        let no_effort = RequestCompat {
+            send_effort: false,
+            ..RequestCompat::default()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&wire_body(&req, "glm-5.4", profile("zhipu"), &no_effort))
+                .unwrap();
+        assert_eq!(body["thinking"], serde_json::json!({"type": "enabled"}));
+        assert!(body.get("reasoning_effort").is_none());
+
+        // 开关被拒收：去开关，强度保留
+        let no_switch = RequestCompat {
+            send_thinking: false,
+            ..RequestCompat::default()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&wire_body(&req, "glm-5.4", profile("zhipu"), &no_switch))
+                .unwrap();
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["reasoning_effort"], "max");
+
+        // 不发任何思考参数的画像：四档都不出现
+        for intent in [
+            ThinkingIntent::Off,
+            ThinkingIntent::Low,
+            ThinkingIntent::Medium,
+            ThinkingIntent::High,
+        ] {
+            req.thinking = intent;
+            let body = wire_body(&req, "gpt-5", profile("openai"), &RequestCompat::default());
+            for key in [
+                "thinking",
+                "reasoning_effort",
+                "enable_thinking",
+                "chat_template_kwargs",
+            ] {
+                assert!(
+                    !body.contains(&format!("\"{key}\"")),
+                    "{intent:?} 不应带 {key}：{body}"
+                );
+            }
+        }
+    }
     /// 反序列化容错：历史消息缺失 tool_calls / tool_call_id 字段时按缺省处理。
     #[test]
     fn chat_message_defaults_for_missing_fields() {
@@ -802,9 +1176,10 @@ mod tests {
                 model: String::new(),
                 messages: vec![msg],
                 tools: vec![],
-                thinking: None,
+                thinking: ThinkingIntent::Off,
             },
             "m",
+            profile(GENERIC_ID),
             &RequestCompat::default(),
         );
         assert!(body.contains(r#""type":"image_url""#), "body={body}");
@@ -845,9 +1220,10 @@ mod tests {
                 model: String::new(),
                 messages: vec![msg],
                 tools: vec![],
-                thinking: None,
+                thinking: ThinkingIntent::Off,
             },
             "m",
+            profile(GENERIC_ID),
             &RequestCompat::default(),
         );
         assert!(

@@ -14,13 +14,14 @@
 //! - [`ChatClient::chat_once_cancellable`]——同上，但等待首字与流空闲期间每秒查一次
 //!   取消旗：用户点停止约 1 秒内断开（此前要等上游出下一个事件才有检查点）。
 //!
-//! **请求形态自适应**（接替旧公司网关「按上游 400 现场学」的职能）：上游以 400 点名
-//! `thinking` / `reasoning_content` / `stream_options` 时依次换形态重发（去掉 →
-//! 补占位），并按（供应商, 模型）记住试通的形态（[`RequestCompat`]）。它是同一
-//! 请求的兼容形态，不算失败重试，对调用方不可见。
+//! **请求形态**（2026-12-07 供应商适配层）：思考参数长什么样、历史思考发不发，由
+//! 供应商画像决定（[`crate::profile`]；用户声明优先，否则按地址识别，都不中是
+//! 「通用兼容」）。上游以「请求被拒」点名某个字段时去掉该字段重发，试通的形态按
+//! （供应商, 地址, 模型）记住（[`RequestCompat`]）。它是同一请求的兼容形态，不算
+//! 失败重试，对调用方不可见。
 //!
 //! **测试连接**（[`AigwClient::probe`]）：`GET {baseUrl}/models`，与真实调用共用
-//! 传输、证书与分类器——只有一份实现。
+//! 传输、证书与分类器——只有一份实现；回执带解析出的画像。
 //!
 //! 诊断日志：每次失败一行（供应商名/主机/模型/第几次尝试/类别与上游原文），密钥
 //! 替换为掩码。供应商配置与密钥不落盘、不进日志。
@@ -33,15 +34,18 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::classify::{classify_http_status, classify_non_sse_200, ClassifiedError, ErrorKind};
+use crate::classify::{
+    classify_http_status_for, classify_non_sse_200_for, ClassifiedError, ErrorKind,
+};
 use crate::error::{AigwError, StreamBreak};
 use crate::http::{
     build_request_bytes, connect, parse_base_url, parse_retry_after, read_response_head, tune_conn,
     BodyReader, Conn, ParsedBaseUrl, RequestSpec, CONNECT_TIMEOUT, HEAD_TIMEOUT, IO_TIMEOUT,
 };
 use crate::model::{redact_key, snapshot_registry, ModelRegistryHandle, ResolvedModel};
+use crate::profile::{self, CodeRule, ProviderProfile};
 use crate::retry::RetryPolicy;
-use crate::sse::SseEventIterator;
+use crate::sse::{SseEventIterator, StreamRules};
 use crate::types::{wire_body, ChatRequest, RequestCompat, StreamEvent};
 
 /// 错误体的等待上限（不该像聊天首字那样久等）
@@ -53,9 +57,10 @@ const PROBE_HEAD_WAIT: Duration = Duration::from_secs(30);
 /// 请求写入失败后，读「对端已回的错误响应」的等待上限（见 `exchange_inner`）
 const WRITE_FAIL_WAIT: Duration = Duration::from_secs(3);
 
-/// 一次逻辑尝试里最多换几次请求形态（thinking 一步 + reasoning_content 两步 +
-/// stream_options 一步）
-const MAX_FORM_ADAPTATIONS: u32 = 4;
+/// 一次逻辑尝试里最多换几次请求形态。每一步只朝一个方向前进，实际至多四步
+/// （思考回传两步 + 开关 / 强度 / 用量帧开关里命中的那几步）；这个上限只是防跑飞的
+/// 保险
+const MAX_FORM_ADAPTATIONS: u32 = 5;
 
 /// 探测回执带回的模型 ID 上限：清单是给界面点选的候选，聚合类上游可能回几千个，
 /// 截断即可（`modelCount` 仍报上游真实条数）
@@ -91,8 +96,8 @@ pub trait ChatClient: Send + Sync {
 pub struct AigwClient {
     registry: ModelRegistryHandle,
     retry: RetryPolicy,
-    /// 按（供应商 ID, 模型）记住的请求形态
-    compat: Mutex<HashMap<(String, String), RequestCompat>>,
+    /// 按（供应商 ID, 地址, 模型）记住的请求形态
+    compat: Mutex<HashMap<(String, String, String), RequestCompat>>,
     /// 等响应头上限（缺省 HEAD_TIMEOUT；测试可缩短）
     head_timeout: Duration,
     /// 响应开始后的空闲上限（缺省 IO_TIMEOUT；测试可缩短）
@@ -183,16 +188,19 @@ impl AigwClient {
         self
     }
 
-    fn compat_lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), RequestCompat>> {
+    fn compat_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(String, String, String), RequestCompat>> {
         // 中毒锁里只有形态缓存，照常复用
         self.compat.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 一次逻辑尝试：解析目标 → 按已学形态发请求 → 被上游以 400 点名字段拒绝时
-    /// 换形态重发（依次：`thinking` 开→关；`reasoning_content` 保留→去掉→补占位），
-    /// 没有下一形态即按原错误收口。`attempt_no` 只进日志：辅助调用走 `chat` 自管
-    /// 重试时带序号；会话主循环的单次尝试不带——它自管重试，次数记在它自己的
-    /// 日志里，这里写「第 1 次」五遍只会误导人。
+    /// 一次逻辑尝试：解析目标 → 按画像与已学形态发请求 → 被上游以「请求被拒」点名
+    /// 字段时换形态重发（去掉该字段），没有下一形态即按原错误收口。`attempt_no` 只
+    /// 进日志：辅助调用走 `chat` 自管重试时带序号；会话主循环的单次尝试不带——它
+    /// 自管重试，次数记在它自己的日志里，这里写「第 1 次」五遍只会误导人。
+    ///
+    /// 试通的形态才记住。此前是先记后试：一次误判会把该模型在进程内卡死在错误形态。
     fn send(
         &self,
         req: &ChatRequest,
@@ -203,42 +211,52 @@ impl AigwClient {
             .resolve(&req.model)
             .inspect_err(|e| eprintln!("[model] 请求无法发出：{e}"))?;
         let base = parse_base_url(&target.base_url)?;
-        let key = (target.provider_id.clone(), target.model.clone());
+        let key = (
+            target.provider_id.clone(),
+            target.base_url.clone(),
+            target.model.clone(),
+        );
         let mut compat = self.compat_lock().get(&key).copied().unwrap_or_default();
         let mut adapted = 0u32;
 
         loop {
-            let body = wire_body(req, &target.model, &compat);
+            let body = wire_body(req, &target.model, target.profile, &compat);
             let rejected = match self.exchange(&target, &base, &body, cancel, attempt_no)? {
                 Exchange::Stream(reader) => {
+                    if adapted > 0 {
+                        self.compat_lock().insert(key.clone(), compat);
+                    }
                     return Ok(Box::new(Redacting {
-                        inner: SseEventIterator::new(*reader),
+                        inner: SseEventIterator::with_rules(
+                            *reader,
+                            StreamRules::from(target.profile),
+                        ),
                         api_key: target.api_key.clone(),
-                    }))
+                    }));
                 }
                 Exchange::Rejected(c) => c,
             };
-            let next = match compat.next_after(&rejected, req) {
-                // 形态只朝一个方向前进，至多四步；超出说明自适应判定有误——按原
-                // 错误收口，而不是无限重发
+            let next = match compat.next_after(&rejected, req, &target.model, target.profile) {
+                // 每一步只朝一个方向前进（回传两步 + 开关 / 强度 / 用量帧各一步）；
+                // 超出说明自适应判定有误——按原错误收口，而不是无限重发
                 Some(next) if adapted < MAX_FORM_ADAPTATIONS => next,
                 _ => return Err(rejected.into()),
             };
             eprintln!(
-                "[model] provider={} model={} 上游拒绝了请求体字段，换形态重发（thinking={} reasoning={:?} stream_options={}）：{}",
+                "[model] provider={} model={} profile={} 上游拒绝了请求体字段，去掉后重发（thinking={} effort={} reasoning={:?} stream_options={}）：{}",
                 target.provider_name,
                 target.model,
+                target.profile.id,
                 next.send_thinking,
+                next.send_effort,
                 next.reasoning,
                 next.stream_options,
                 rejected
             );
             adapted += 1;
-            self.compat_lock().insert(key.clone(), next);
             compat = next;
         }
     }
-
     /// 单次 HTTP 交换，失败时打一行诊断日志（密钥掩码）。
     fn exchange(
         &self,
@@ -327,15 +345,19 @@ impl AigwClient {
             reader.set_wait(ERROR_BODY_WAIT, cancel.cloned());
             let bytes = reader.read_body_bytes();
             let retry_after = head.header("retry-after").and_then(parse_retry_after);
-            Some(classify_http_status(
+            Some(classify_http_status_for(
                 head.status,
                 &String::from_utf8_lossy(&bytes),
                 retry_after,
+                target.profile.error_codes,
             ))
         } else if !content_type.contains("text/event-stream") && !content_type.is_empty() {
             reader.set_wait(ERROR_BODY_WAIT, cancel.cloned());
             let bytes = reader.read_body_bytes();
-            Some(classify_non_sse_200(&String::from_utf8_lossy(&bytes)))
+            Some(classify_non_sse_200_for(
+                &String::from_utf8_lossy(&bytes),
+                target.profile.error_codes,
+            ))
         } else {
             None
         };
@@ -352,38 +374,48 @@ impl AigwClient {
     /// 测试连接：`GET {baseUrl}/models`。探测与真实调用共用传输、证书与分类器；
     /// 探测失败不代表密钥错——[`ProbeStatus::Unverifiable`] 只说明「没验成」。
     /// 地址不对时自动试「加或去掉 /v1」的另一个候选，成功只给建议，不替用户改。
-    pub fn probe(&self, base_url: &str, api_key: &str) -> ProbeResult {
+    /// `profile_id` 是用户声明的接口习惯（空 = 按地址识别）；回执带上解析出的画像，
+    /// 界面据此显示「将按某家的习惯处理」。
+    pub fn probe(&self, base_url: &str, api_key: &str, profile_id: &str) -> ProbeResult {
         let started = Instant::now();
         let result = match parse_base_url(base_url) {
-            Err(e) => probe_result(e.classify(), None),
-            Ok(base) => match self.probe_once(&base, api_key) {
-                Ok((count, models)) => ProbeResult {
-                    status: ProbeStatus::Ok,
-                    elapsed_ms: 0,
-                    model_count: Some(count),
-                    models,
-                    error: None,
-                    suggested_base_url: None,
-                },
-                Err(c) if c.kind == ErrorKind::BadEndpoint => {
-                    let c = redact_classified(c, api_key);
-                    let suggestion = alt_base_url(base_url)
-                        .and_then(|alt| parse_base_url(&alt).ok().map(|parsed| (alt, parsed)))
-                        .filter(|(_, parsed)| self.probe_once(parsed, api_key).is_ok())
-                        .map(|(alt, _)| alt);
-                    probe_result(c, suggestion)
+            Err(e) => probe_result(e.classify(), None, profile::resolve(profile_id, "")),
+            Ok(base) => {
+                let profile = profile::resolve(profile_id, &authority(&base));
+                match self.probe_once(&base, api_key, profile.error_codes) {
+                    Ok((count, models)) => ProbeResult {
+                        status: ProbeStatus::Ok,
+                        elapsed_ms: 0,
+                        model_count: Some(count),
+                        models,
+                        error: None,
+                        suggested_base_url: None,
+                        profile: profile.id.to_string(),
+                    },
+                    Err(c) if c.kind == ErrorKind::BadEndpoint => {
+                        let c = redact_classified(c, api_key);
+                        let suggestion = alt_base_url(base_url)
+                            .and_then(|alt| parse_base_url(&alt).ok().map(|parsed| (alt, parsed)))
+                            .filter(|(_, parsed)| {
+                                self.probe_once(parsed, api_key, profile.error_codes)
+                                    .is_ok()
+                            })
+                            .map(|(alt, _)| alt);
+                        probe_result(c, suggestion, profile)
+                    }
+                    Err(c) => probe_result(redact_classified(c, api_key), None, profile),
                 }
-                Err(c) => probe_result(redact_classified(c, api_key), None),
-            },
+            }
         };
         let result = ProbeResult {
             elapsed_ms: started.elapsed().as_millis() as u64,
             ..result
         };
-        // 只记地址与结论，不记密钥
+        // 只记地址、画像与结论，不记密钥
         eprintln!(
-            "[model] 测试连接 base={} → {}（{}ms）{}",
+            "[model] 测试连接 base={} profile={} → {}（{}ms）{}",
             base_url,
+            result.profile,
             result.status.as_str(),
             result.elapsed_ms,
             result
@@ -400,6 +432,7 @@ impl AigwClient {
         &self,
         base: &ParsedBaseUrl,
         api_key: &str,
+        codes: &[CodeRule],
     ) -> Result<(usize, Vec<String>), ClassifiedError> {
         let classified = |e: AigwError| e.classify();
         let mut conn = connect(base, self.connect_timeout, None, None).map_err(classified)?;
@@ -444,10 +477,18 @@ impl AigwClient {
                 )
             });
         }
-        Err(classify_http_status(head.status, &text, None))
+        Err(classify_http_status_for(head.status, &text, None, codes))
     }
 }
 
+/// 地址里的 `主机[:端口]`（默认端口不带端口）——按地址识别画像用
+fn authority(base: &ParsedBaseUrl) -> String {
+    if base.default_port() {
+        base.host.clone()
+    } else {
+        format!("{}:{}", base.host, base.port)
+    }
+}
 /// 上游 `/models` 的 data 数组 → 模型 ID 清单：取各项 id，去重保序，封顶
 /// [`PROBE_MODELS_CAP`]。没有 id 字段的项跳过
 fn collect_model_ids(data: &[serde_json::Value]) -> Vec<String> {
@@ -583,6 +624,9 @@ pub struct ProbeResult {
     /// 地址不对、但「加或去掉 /v1」的候选可用时的建议地址
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_base_url: Option<String>,
+    /// 解析出的接口习惯（画像标识）：界面据此显示「将按某家的习惯处理」
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
 }
 
 /// 探测失败原因：`reason` 是错误类别标识（同错误事件 detail.reason），`message`
@@ -595,7 +639,11 @@ pub struct ProbeError {
 }
 
 /// 归类后的错误 → 四态探测结果。`suggested_base_url` 只在地址不对且候选可用时非空。
-fn probe_result(c: ClassifiedError, suggested_base_url: Option<String>) -> ProbeResult {
+fn probe_result(
+    c: ClassifiedError,
+    suggested_base_url: Option<String>,
+    profile: &ProviderProfile,
+) -> ProbeResult {
     let status = match c.kind {
         ErrorKind::Auth | ErrorKind::Billing | ErrorKind::ModelNotFound => ProbeStatus::Rejected,
         ErrorKind::BadEndpoint => ProbeStatus::BadEndpoint,
@@ -612,5 +660,6 @@ fn probe_result(c: ClassifiedError, suggested_base_url: Option<String>) -> Probe
             message: c.to_string(),
         }),
         suggested_base_url,
+        profile: profile.id.to_string(),
     }
 }

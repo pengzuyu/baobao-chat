@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::ErrorKind;
 use crate::error::AigwError;
+use crate::profile::ProviderProfile;
 
 /// 供应商下的一个模型（`label` 是界面显示名，可为空）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,25 +47,37 @@ pub struct ProviderEntry {
     pub api_key: String,
     #[serde(default)]
     pub models: Vec<ProviderModel>,
+    /// 接口习惯（画像标识）。空 = 按地址识别；见 `profile/mod.rs`
+    #[serde(default)]
+    pub profile: String,
 }
 
 impl ProviderEntry {
-    /// 地址里的主机名（错误卡与日志只显示主机，不显示完整地址与密钥）
-    pub fn host(&self) -> &str {
+    /// 地址里的 `主机[:端口]`（不含路径）——按地址识别画像用
+    fn authority(&self) -> &str {
         let after_scheme = self
             .base_url
             .split_once("://")
             .map(|(_, rest)| rest)
             .unwrap_or(&self.base_url);
-        let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+        after_scheme.split('/').next().unwrap_or(after_scheme)
+    }
+
+    /// 地址里的主机名（错误卡与日志只显示主机，不显示完整地址与密钥）
+    pub fn host(&self) -> &str {
+        let authority = self.authority();
         // [::1]:8080 → [::1]
         match authority.rsplit_once(':') {
             Some((host, _)) if !host.contains(']') => host,
             _ => authority,
         }
     }
-}
 
+    /// 这家供应商按哪个画像处理：用户声明优先，否则按地址识别，都不中是通用兼容
+    pub fn profile(&self) -> &'static ProviderProfile {
+        crate::profile::resolve(&self.profile, self.authority())
+    }
+}
 /// 注册表（一整代供应商清单 + 默认模型引用）
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +98,8 @@ pub struct ResolvedModel {
     pub api_key: String,
     /// 上游模型名（引用的第三段）
     pub model: String,
+    /// 这家供应商的接口习惯（解析供应商记录时定下）
+    pub profile: &'static ProviderProfile,
 }
 
 impl ResolvedModel {
@@ -95,6 +110,7 @@ impl ResolvedModel {
             base_url: self.base_url.clone(),
             api_key: String::new(),
             models: vec![],
+            profile: String::new(),
         }
         .host()
         .to_string()
@@ -155,6 +171,7 @@ impl ModelRegistry {
             base_url: provider.base_url.trim().trim_end_matches('/').to_string(),
             api_key: provider.api_key.trim().to_string(),
             model: model.to_string(),
+            profile: provider.profile(),
         })
     }
 
@@ -250,6 +267,7 @@ mod tests {
                         id: "glm-5.4".into(),
                         label: None,
                     }],
+                    profile: String::new(),
                 },
                 ProviderEntry {
                     id: "b2".into(),
@@ -257,10 +275,28 @@ mod tests {
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     api_key: String::new(),
                     models: vec![],
+                    profile: String::new(),
                 },
             ],
             default_model: Some("p:a1:glm-5.4".into()),
         }
+    }
+
+    /// 解析结果带画像：没声明按地址识别；声明优先（即使地址指向别家）；不认识的
+    /// 声明按没声明处理
+    #[test]
+    fn resolve_carries_profile() {
+        let mut r = registry();
+        assert_eq!(r.resolve("p:a1:glm-5.4").unwrap().profile.id, "zhipu");
+        // 本机 11434 端口 = Ollama
+        assert_eq!(r.providers[1].profile().id, "ollama");
+
+        // 声明优先：聚合网关挂在智谱域名下但按 OpenAI 习惯
+        r.providers[0].profile = "openai".into();
+        assert_eq!(r.resolve("p:a1:glm-5.4").unwrap().profile.id, "openai");
+        // 不认识的声明：回落到按地址识别
+        r.providers[0].profile = "no-such".into();
+        assert_eq!(r.resolve("p:a1:glm-5.4").unwrap().profile.id, "zhipu");
     }
 
     #[test]

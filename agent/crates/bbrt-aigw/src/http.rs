@@ -56,7 +56,7 @@ pub(crate) struct ParsedBaseUrl {
 
 impl ParsedBaseUrl {
     /// 是否用的是协议默认端口
-    fn default_port(&self) -> bool {
+    pub(crate) fn default_port(&self) -> bool {
         self.port == if self.secure { 443 } else { 80 }
     }
 
