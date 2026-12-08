@@ -451,7 +451,14 @@ func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken s
 	return &refreshReq{subject: c.Subject, audience: c.Audience, scopes: c.Scopes, amr: c.AMR, authTime: c.AuthTime, clientID: c.ClientID}, nil
 }
 
+// TerminateSession end_session 收尾：吊销该用户在该 client 下的 refresh token。
+// 请求不带 id_token_hint 时库解析不出用户、userID 为空串——无可吊销对象，直接返回；
+// 此前空串灌进 uuid 列报 22P02 → 500（且浏览器登录态已被前面步骤清掉，用户只看到报错页；
+// 接入指南推荐的「只带 client_id」形态恰好踩中，2026-12-08 修）。
 func (s *Storage) TerminateSession(ctx context.Context, userID string, clientID string) error {
+	if userID == "" {
+		return nil
+	}
 	_, err := s.db.Exec(ctx, `UPDATE oidc_refresh_token SET status='revoked' WHERE user_id=$1 AND client_id=$2`, userID, clientID)
 	return err
 }

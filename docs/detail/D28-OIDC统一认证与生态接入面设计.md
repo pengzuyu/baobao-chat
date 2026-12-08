@@ -303,7 +303,8 @@ URL scheme `bbc://` 注册；深链路由到确认卡；确认卡 UI（antd，�
 3. 内部 HS256 → ES256 统一切换时机（jwt.go:3 既定 TODO，可借本篇密钥基建顺路做）；
 4. 机密客户端（client_secret）形态：一期只开 public client 是否够用（公司内部 web 应用均为前端持有，PKCE 足够）；
 5. Device Code Flow（CLI/电视类设备）：zitadel/oidc 支持，是否纳入二期；
-6. OIDC refresh 与内部 refresh 是否最终合表（一期分表，观察管理面诉求）。
+6. OIDC refresh 与内部 refresh 是否最终合表（一期分表，观察管理面诉求）；
+7. 登出回跳白名单（2026-12-08 拍板「复用回调白名单」）：`post_logout_redirect_uri` 逐字符命中该应用已登记的 `redirect_uris` 即放行，不另设 `post_logout_redirect_uris` 列/登记项、无迁移。代价：登出回跳地址不能是首页等非回调地址，RP 须在回调页按参数分流。若将来 RP 需要登记独立的登出落点，再按 OIDC 规范补列 + 管理后台登记项（迁移 0010）。
 
 ---
 

@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -81,6 +82,32 @@ func TestEndSessionRequiresClient(t *testing.T) {
 				t.Fatalf("status=%d, want 400; body=%s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+// 登出回跳白名单 = 已登记的回调地址（复用回调白名单，不另设登记项）。库侧按逐字符精确匹配
+// 校验 post_logout_redirect_uri；未登记地址必须拒绝——否则任意站点可借登出链接把用户带走。
+func TestEndSessionPostLogoutRedirectUsesRedirectWhitelist(t *testing.T) {
+	const cb = "https://app.example.com/callback"
+	c := clientFromRow(&clientRow{ClientID: "bbc-test", Redirect: []string{cb}})
+	if err := op.ValidateEndSessionPostLogoutRedirectURI(cb, c); err != nil {
+		t.Fatalf("已登记回调地址应可作登出回跳, err=%v", err)
+	}
+	if err := op.ValidateEndSessionPostLogoutRedirectURI("https://app.example.com/", c); err == nil {
+		t.Fatal("未登记的回跳地址应被拒绝")
+	}
+	if err := op.ValidateEndSessionPostLogoutRedirectURI("https://evil.example.com/callback", c); err == nil {
+		t.Fatal("他人域名不得借登出回跳带走用户")
+	}
+}
+
+// 回归：end_session 只带 client_id（不带 id_token_hint）是接入指南推荐的形态，库解析不出
+// 用户、UserID 为空串——此前空串灌进 uuid 列报 22P02 → 500。无 hint 即无可吊销对象，须静默。
+func TestTerminateSessionWithoutUserIsNoop(t *testing.T) {
+	// s.db 为 nil：userID 非空才会触库；空 userID 必须在触库前返回，否则 nil 指针 panic
+	s := &Storage{}
+	if err := s.TerminateSession(context.Background(), "", "bbc-test"); err != nil {
+		t.Fatalf("无 id_token_hint 时不应报错: %v", err)
 	}
 }
 

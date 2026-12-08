@@ -136,7 +136,7 @@ func (m *Module) registerWebRoutes(sub *http.ServeMux) {
 	// userinfo 前置把关（2026-11-30）：库默认 handler 只验签名+exp、不查签发行是否已吊销。
 	// 两者转交库之前都要经 withLibIssuer 补注入 issuer（见其注释）
 	sub.HandleFunc("/userinfo", m.withLibIssuer(m.handleUserinfo))
-	// end_session（RP-initiated logout 最小可用，2026-11-30）：库的 EndSession 只吊销
+	// end_session（RP-initiated logout，2026-11-30）：库的 EndSession 只吊销
 	// id_token_hint 所属用户在该 client 下的 refresh token，不动平台浏览器登录态；落点原为
 	// 等待页（不带 id 直接 400）。见 handleEndSession
 	sub.HandleFunc("/end_session", m.withLibIssuer(m.handleEndSession))
@@ -328,16 +328,18 @@ type loggedOutPageData struct {
 	BrandName string // 产品品牌（D31）
 }
 
-// handleEndSession GET/POST /end_session（RP-initiated logout 最小可用）：
+// handleEndSession GET/POST /end_session（RP-initiated logout）：
 //
 //  1. 请求至少带 client_id 或 id_token_hint 之一，否则 400——不带任何参数的登出链接意味着
 //     任何页面都能把人登出（登出 CSRF，危害仅限被迫重新登录，但不该白送）；
 //  2. 结束当前浏览器的 web 会话（行作废 + 清 cookie）。清的是「这台浏览器上」的登录态，
 //     与 id_token_hint 指向的用户无关——共享电脑上残留的他人会话一并清掉，只会更安全；
-//  3. 交给库：吊销 id_token_hint 所属用户在该 client 下的 refresh token，302 到已登出页。
+//  3. 交给库：吊销 id_token_hint 所属用户在该 client 下的 refresh token，302 到落点——
+//     带 post_logout_redirect_uri 时回跳该地址（须逐字符命中该应用已登记的回调白名单，
+//     见 client.PostLogoutRedirectURIs；state 原样追加），否则到已登出提示页。
 //
-// 未做：post_logout_redirect_uri（登出后回跳应用）需要 client 登记回跳地址，属新功能；
-// 带了该参数会按库行为返回 400。此时第 2 步已生效（登录态已清），属可接受的非原子。
+// post_logout_redirect_uri 未登记时按库行为返回 400。此时第 2 步已生效（登录态已清），
+// 属可接受的非原子。
 func (m *Module) handleEndSession(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil || (r.Form.Get("client_id") == "" && r.Form.Get("id_token_hint") == "") {
 		http.Error(w, "缺少 client_id 或 id_token_hint", http.StatusBadRequest)

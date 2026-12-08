@@ -16,7 +16,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"testing"
@@ -268,5 +270,52 @@ func TestPGOIDCStorageSmoke(t *testing.T) {
 		ClientID: c2.ClientID, RedirectURI: "http://localhost/cb",
 	}, uid); err == nil {
 		t.Fatal("停用应用应拒新授权")
+	}
+
+	// ⑩ end_session 端到端（登出回跳，2026-12-08）：走真实 Handler → 库 op.EndSession。
+	// 回跳白名单=已登记回调地址（client.PostLogoutRedirectURIs 复用 redirect_uris）。
+	sess2, err := st.createWebSession(ctx, uid, "pgsmoke-agent", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("createWebSession#2: %v", err)
+	}
+	do := func(target string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", target, nil)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		req.Host = "pgsmoke.local"
+		rec := httptest.NewRecorder()
+		mod.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	sessCookie := &http.Cookie{Name: sessionCookie, Value: sess2}
+	// 未登记回跳地址 → 400（任意站点不得借登出链接带走用户），且浏览器登录态照常清除
+	rec := do("/end_session?client_id="+created.ClientID+
+		"&post_logout_redirect_uri="+url.QueryEscape("https://evil.example.com/"), sessCookie)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("未登记 post_logout_redirect_uri 应 400: %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := st.webSessionUser(ctx, sess2); got != "" {
+		t.Fatalf("end_session 应已清浏览器登录态（即便回跳被拒）: uid=%q", got)
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie && c.MaxAge >= 0 {
+			t.Fatalf("应下发清 cookie 指令: %+v", c)
+		}
+	}
+	// 已登记回调地址 → 302 回跳，state 原样追加
+	rec = do("/end_session?client_id="+created.ClientID+
+		"&post_logout_redirect_uri="+url.QueryEscape("http://localhost:18080/callback2")+
+		"&state=pgsmoke-logout-state", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("已登记 post_logout_redirect_uri 应 302: %d body=%s", rec.Code, rec.Body.String())
+	}
+	if loc := rec.Header().Get("Location"); loc != "http://localhost:18080/callback2?state=pgsmoke-logout-state" {
+		t.Fatalf("应回跳已登记回调并透传 state, got %q", loc)
+	}
+	// 不带回跳 → 302 已登出提示页（默认落点）
+	rec = do("/end_session?client_id="+created.ClientID, nil)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/oauth2/logged-out" {
+		t.Fatalf("默认落点应为已登出页: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }

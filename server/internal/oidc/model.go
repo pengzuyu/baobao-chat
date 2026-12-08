@@ -68,7 +68,9 @@ type client struct {
 
 func (c *client) GetID() string                { return c.id }
 func (c *client) RedirectURIs() []string       { return c.redirectURIs }
-func (c *client) PostLogoutRedirectURIs() []string { return nil }
+// PostLogoutRedirectURIs 登出回跳白名单 = 已登记的回调地址（redirect_uris，2026-12-08 拍板
+// 「复用回调白名单」）：登出后回跳的地址必须逐字符命中回调白名单之一，不另设登记项。
+func (c *client) PostLogoutRedirectURIs() []string { return c.redirectURIs }
 func (c *client) ApplicationType() op.ApplicationType { return op.ApplicationTypeWeb }
 func (c *client) AuthMethod() oidc.AuthMethod {
 	if c.isPKCEOnly {

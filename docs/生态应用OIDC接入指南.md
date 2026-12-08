@@ -23,7 +23,7 @@
 | 用户信息 | ID Token 内嵌 + UserInfo 接口 | 姓名、工号、邮箱；`org` scope 另带主部门 |
 | 组织目录读取 | 支持（需 `directory.read` scope） | 三个只读接口：组织树、部门成员、人员搜索；**实时、全公司** |
 | 后台定时同步组织目录 | 可行，但须借「某个已登录用户」的身份 | 需 `offline_access`；见 §6.4 |
-| 单点登出 | **最小可用** | `end_session` 可结束当前浏览器上的平台登录态；不支持登出后回跳，见 §3.9 |
+| 单点登出 | 支持 | `end_session` 可结束当前浏览器上的平台登录态并回跳你的应用（`post_logout_redirect_uri` 须为已登记的回调地址），见 §3.9 |
 | 无用户在场的机器凭证（client_credentials、服务账号） | **不支持** | SCIM、变更推送、增量同步接口均无 |
 | 隐式模式、混合模式、设备码、JWT bearer | **不支持** | 发现文档里可能列出，请勿使用 |
 | 令牌内省（introspection） | **不向应用开放** | 判断 access token 是否仍有效，请直接调用目录接口（见 §6.2） |
@@ -87,6 +87,7 @@ curl -s {issuer}/.well-known/openid-configuration
 | 用户信息 | `GET {issuer}/userinfo` | 凭 access token 取用户信息 |
 | 公钥 | `GET {issuer}/keys` | JWKS，用于本地验签 |
 | 撤销 | `POST {issuer}/revoke` | 主动吊销令牌（RFC 7009） |
+| 登出 | `GET {issuer}/end_session` | 退出平台登录态，可回跳你的应用 |
 
 > **注意**：组织目录接口**不在** `issuer` 路径下，而在站点根路径 `/api/v1/directory/...`（见 §6.2）。
 
@@ -323,18 +324,22 @@ token=kVy7cQ1…
 
 **登出**：应用自己的登出只需**清理你本地的会话**（可顺带调用上面的撤销接口）。
 
-平台另提供 `end_session`（最小可用），可让用户在**这台浏览器**上退出平台登录态：
+平台另提供 `end_session`，可让用户在**这台浏览器**上退出平台登录态，并回到你的应用：
 
 ```
-GET {issuer}/end_session?client_id=bbc-3f9a1c7e2b4d
+GET {issuer}/end_session
+    ?client_id=bbc-3f9a1c7e2b4d
+    &post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback%3Flogout%3D1
+    &state=xyz
 ```
 
 规则与效果：
 
 - 请求**至少带 `client_id` 或 `id_token_hint` 之一**（推荐两个都带，`id_token_hint` 用登录时拿到的 ID Token 原文），否则返回 400——不带参数的登出链接等于把「登出任何人」的能力暴露给任意页面；
 - 效果一：清除当前浏览器的平台登录态（7 天单点登录的源头，即 §3.4「共享电脑注意」提到的那个登录态）；
-- 效果二：吊销该用户在**你的应用**下的 refresh token；
-- **不支持** `post_logout_redirect_uri`（登出后回跳你的应用）——带了会返回 400，此时登出本身已生效；
+- 效果二：吊销该用户在**你的应用**下的 refresh token。**注意只在带 `id_token_hint` 时生效**——只带 `client_id` 时平台不知道是哪个用户，只做效果一；
+- **登出后回跳**：带了 `post_logout_redirect_uri` 就 302 回该地址，`state` 原样追加为查询参数。**回跳地址必须是你已登记的回调地址之一**（逐字符精确匹配，与 §4 同一套白名单，不另设登记项）；回跳地址是你回调页上能识别「这是登出回来」的地址即可，例如 `https://app.example.com/callback?logout=1`——登记时把带查询串的完整地址一并登记，回调页按 `logout` 参数分流到「已退出」页而不是去换令牌。未登记的回跳地址返回 400（此时效果一已生效）；
+- 不带 `post_logout_redirect_uri` 则落到平台的「已退出登录」提示页；
 - 用户在**其它接入应用**里的会话不受影响，所以它不是完整的单点登出。
 
 ### 3.10 在你系统里建立账号
@@ -643,7 +648,7 @@ Authorization: Bearer <access_token>
 | PKCE | 开启，方法 `S256`（必须） |
 | 令牌签名算法 | 允许 `ES256` |
 | 自动发现（discovery） | 开启，地址 `{issuer}/.well-known/openid-configuration` |
-| 单点登出 / end session | 可开启（最小可用）：请求须带 `client_id` 或 `id_token_hint`；`post_logout_redirect_uri` 不支持，请置空 |
+| 单点登出 / end session | 可开启：请求须带 `client_id` 或 `id_token_hint`；`post_logout_redirect_uri` 填你已登记的回调地址之一（见 §3.9） |
 
 常见需要留意的库行为：
 
@@ -665,7 +670,7 @@ Authorization: Bearer <access_token>
 - [ ] 换令牌、续期只在后端进行；access token 与 refresh token 不暴露给浏览器端代码
 - [ ] refresh token 加密存储；刷新串行化并原子替换
 - [ ] 目录接口返回全公司数据，展示前在你的应用内做好可见范围控制
-- [ ] 应用登出清理本地会话；如需一并结束平台登录态，调用 `end_session` 并带 `client_id`（不带 `post_logout_redirect_uri`）
+- [ ] 应用登出清理本地会话；如需一并结束平台登录态，调用 `end_session` 并带 `client_id` + `id_token_hint`（要回跳应用就带 `post_logout_redirect_uri`，须为已登记回调地址）
 - [ ] JWKS 按 `kid` 缓存，未命中时重拉一次
 
 **诚实说明安全边界**：ID Token 与 access token 都是离线可验的 JWT，你在本地只能验证「确实由平台签发且未过期」，**无法感知它是否已被吊销**。平台在目录接口与 UserInfo 上都做吊销校验——撤销授权或改密后，已签发的 access token 立即被拒；但这只在你实际调用平台接口时才暴露，本地验签通过的令牌无法提前感知吊销。而你应用自己的会话完全不受平台吊销影响——用户在平台撤销授权或改密后，他在你应用里已建立的会话仍然有效，直到你本地的会话过期或用户主动登出。对安全要求高的应用，请缩短本地会话时长。
