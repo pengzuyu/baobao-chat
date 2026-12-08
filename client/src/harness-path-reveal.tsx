@@ -8,7 +8,9 @@
  *    行内码仍是普通 <code>；无 WorkspaceProvider 时相对路径图标禁用（title 提示）；
  * C. 点击定位图标 → sys_reveal_path（相对路径已拼 workspace；~/ 原样交壳）；右键 →
  *    菜单（定位/复制路径）；文件不存在（壳报错）→ antd message 提示；
- * D. ToolBlock 头行：文件家族 path 参数挂定位，搜索家族 query 不挂。
+ * D. ToolBlock 头行：文件家族 path 参数挂定位，搜索家族 query 不挂；
+ * E. 空 workspace 会话（useResolveWorkspace）：基准回落壳侧 agentWorkspace，同 uid 多处
+ *    挂载只 invoke 一次。
  * 纯浏览器非壳态回落（无 __TAURI_INTERNALS__ → 全部普通 code）由 node 单测覆盖
  * （harness 无法在装了 fake tauri 后再卸）。
  */
@@ -18,7 +20,7 @@ import { createRoot } from 'react-dom/client';
 import { ConfigProvider } from 'antd';
 import { MarkdownText } from './shared/components/MarkdownText';
 import { isPathLike, parsePathToken, resolveForReveal, revealLabel } from './shared/components/pathToken';
-import { WorkspaceProvider } from './shared/components/workspaceContext';
+import { useResolveWorkspace, WorkspaceProvider } from './shared/components/workspaceContext';
 import { ToolBlock } from './features/agent/components/stream/ToolBlock';
 import type { StreamItem } from './features/agent/store/agent';
 import { callsOf, resetCalls, setFakeInvoke } from './harness-fake-tauri';
@@ -36,6 +38,9 @@ setFakeInvoke((cmd, args) => {
     case 'sys_reveal_path':
       if (revealFailFor !== null && args.path === revealFailFor) throw `文件不存在或已被移动：${args.path as string}`;
       return null;
+    // 用户工作空间（空 workspace 会话的相对路径基准；按 uid 分区——这里固定给一个）
+    case 'workspace_root_get':
+      return { agentWorkspace: '/data/u-alice/workspace' };
     default:
       throw new Error(`fake ipc 未配置：${cmd}`);
   }
@@ -145,8 +150,31 @@ async function sectionD() {
   check('D2 工具卡定位 → 绝对路径原样', rv.length === 1 && rv[0].args.path === '/ws/proj/src/a.rs', JSON.stringify(rv));
 }
 
+/** 空 workspace 会话：基准回落用户工作空间（useResolveWorkspace） */
+function UserWsHost({ id }: { id: string }) {
+  const ws = useResolveWorkspace('', 'u-alice');
+  return (
+    <div className="panel" data-testid={id}>
+      <WorkspaceProvider workspace={ws}>
+        <MarkdownText text="产出 `out/a.csv`" />
+      </WorkspaceProvider>
+    </div>
+  );
+}
+
+async function sectionE() {
+  const btns = () => Array.from(document.querySelectorAll<HTMLElement>('[data-testid^=userws-] [data-testid=md-path] .agent-md__path-btn'));
+  check('E1 两处挂载最终都可用（用户工作空间异步到位后）', btns().length === 2 && btns().every((b) => b.getAttribute('aria-disabled') === 'false'), btns().map((b) => b.outerHTML.slice(0, 80)).join(' | '));
+  check('E2 workspace_root_get 只 invoke 一次（同 uid 缓存）', callsOf('workspace_root_get').length === 1, String(callsOf('workspace_root_get').length));
+  resetCalls();
+  btns()[0].click();
+  await sleep(20);
+  const rv = callsOf('sys_reveal_path');
+  check('E3 相对路径拼用户工作空间', rv.length === 1 && rv[0].args.path === '/data/u-alice/workspace/out/a.csv', JSON.stringify(rv));
+}
+
 function App() {
-  const [stage, setStage] = useState<'a' | 'b' | 'c' | 'd'>('a');
+  const [stage, setStage] = useState<'a' | 'b' | 'c' | 'd' | 'e'>('a');
   const done = useRef(false);
   useEffect(() => {
     if (done.current) return;
@@ -160,6 +188,9 @@ function App() {
       setStage('d');
       await sleep(80);
       await sectionD();
+      setStage('e');
+      await sleep(120);
+      await sectionE();
       const fails = results.filter(([, ok]) => !ok).length;
       log(`\n==== ${results.length - fails}/${results.length} 通过${fails ? `，${fails} 失败` : ''} ====`);
       (window as unknown as { __done?: boolean }).__done = true;
@@ -184,6 +215,12 @@ function App() {
             <ToolBlock item={toolItem('edit_file', { path: 'src/a.rs', old: 'a', new: 'b' })} />
           </WorkspaceProvider>
         </div>
+      ) : null}
+      {stage === 'e' ? (
+        <>
+          <UserWsHost id="userws-1" />
+          <UserWsHost id="userws-2" />
+        </>
       ) : null}
       <pre id="log" />
     </ConfigProvider>

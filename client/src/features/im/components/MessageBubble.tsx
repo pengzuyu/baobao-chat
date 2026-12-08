@@ -26,7 +26,8 @@ import { getAgentBridge } from '../../agent/bridge';
 import { currentRoundItems, roundInterrupted, roundLlmCalls, roundQuestionOf, roundReplyRef, stagesFromStream, turnOpen } from '../agent/embedded';
 import { sendBotText } from '../api/im';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
-import { WorkspaceProvider } from '../../../shared/components/workspaceContext';
+import { WorkspaceProvider, useResolveWorkspace } from '../../../shared/components/workspaceContext';
+import { useAuthStore } from '../../auth/store/auth';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -1555,6 +1556,10 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
   // 现 selector 全部 O(1) 取引用，派生计算移入 useMemo（仅相关引用变化时重算）
   const sid = body.session_id ?? null;
   const sessions = useAgentStore((s) => (sid ? s.sessions : undefined));
+  // 输出定位（2026-12-10）：卡内正文相对路径的基准——项目会话=其 workspace，
+  // 空 workspace 的日常会话回落用户工作空间（RT exec_ws 同口径）
+  const uid = useAuthStore((s) => s.user?.uid);
+  const cardWorkspace = useResolveWorkspace(sessions?.find((x) => x.id === sid)?.workspace, uid);
   // 本会话事件流（运行中实时投影数据源；引用仅随本会话事件变化）
   const stream = useAgentStore((s) => (sid ? s.streams[sid] : undefined));
   const respondPermission = useAgentStore((s) => s.respondPermission);
@@ -1808,7 +1813,7 @@ export function AgentCardMsg({ body }: { body: AgentCardBody }) {
     );
   }
   return (
-    <WorkspaceProvider workspace={sessions?.find((x) => x.id === sid)?.workspace}>
+    <WorkspaceProvider workspace={cardWorkspace}>
     <div ref={rootRef} style={{ minWidth: 0 }}>
       <AgentProcessCard
         body={display}

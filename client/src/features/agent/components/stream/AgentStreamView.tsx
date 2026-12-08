@@ -6,7 +6,8 @@
  */
 
 import { Fragment, useMemo } from 'react';
-import { WorkspaceProvider } from '../../../../shared/components/workspaceContext';
+import { WorkspaceProvider, useResolveWorkspace } from '../../../../shared/components/workspaceContext';
+import { useAuthStore } from '../../../auth/store/auth';
 import type { StreamItem } from '../../store/agent';
 import { useAgentStore } from '../../store/agent';
 import type { PermissionDecision } from '../PermissionCard';
@@ -58,8 +59,11 @@ export interface AgentStreamViewProps {
 export function AgentStreamView({ items, onRespond, active = false, onShareTurn, onRetry, onEditMessage, canEditMessages = false, editingUserKey, sessionId }: AgentStreamViewProps) {
   const { head, turns } = useMemo(() => groupTurns(items), [items]);
   // 输出定位（2026-12-10）：流归属会话的工作目录——正文里相对路径的解析基准
-  // （右栏子 agent 流与主会话同 workspace；sessionId 缺省=仅绝对路径可定位）
-  const workspace = useAgentStore((s) => (sessionId ? s.sessions.find((x) => x.id === sessionId)?.workspace : undefined));
+  // （右栏子 agent 流与主会话同 workspace；空 workspace 会话回落用户工作空间；
+  // sessionId 缺省=仅绝对路径可定位）
+  const sessionWorkspace = useAgentStore((s) => (sessionId ? s.sessions.find((x) => x.id === sessionId)?.workspace : undefined));
+  const uid = useAuthStore((s) => s.user?.uid);
+  const workspace = useResolveWorkspace(sessionWorkspace, uid);
   return (
     <WorkspaceProvider workspace={workspace}>
       {/* 首个 user 前的散条（历史残留事件流；正常为空） */}
