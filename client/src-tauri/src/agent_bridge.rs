@@ -916,11 +916,18 @@ impl AgentHost {
     }
 
     /// 模型供应商测试连接（REQ model.probe → model.probe.result）：探测由运行时
-    /// 执行，壳只转发——与真实调用共用传输、证书与错误分类。等待窗见 PROBE_TIMEOUT
-    pub fn probe_model(&self, base_url: &str, api_key: &str) -> Result<Value, String> {
+    /// 执行，壳只转发——与真实调用共用传输、证书与错误分类。等待窗见 PROBE_TIMEOUT。
+    /// `profile`=用户声明的接口习惯（画像标识；空 = 按地址识别）。⚠键名与
+    /// bbrt-protocol `ModelProbe` 的金样逐字对齐（camelCase）
+    pub fn probe_model(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        profile: &str,
+    ) -> Result<Value, String> {
         self.request_with_timeout(
             "model.probe",
-            json!({ "baseUrl": base_url, "apiKey": api_key }),
+            json!({ "baseUrl": base_url, "apiKey": api_key, "profile": profile }),
             PROBE_TIMEOUT,
         )
     }
@@ -3002,6 +3009,9 @@ mod tests {
                         id: "test-model".into(),
                         label: None,
                     }],
+                    // 用户声明的接口习惯（2026-12-07 供应商适配层）：本机地址认不出
+                    // 厂商，声明后按智谱的习惯处理
+                    profile: "zhipu".into(),
                     updated_at: 0,
                 }],
                 default_model: Some("p:p-e2e-1:test-model".into()),
@@ -3061,6 +3071,10 @@ mod tests {
             assert_eq!(body["model"], "test-model", "模型=引用第三段：{body}");
             assert_eq!(body["stream"], true);
             assert_eq!(body["stream_options"]["include_usage"], true, "{body}");
+            // 接口习惯贯通：设置里声明的 zhipu 一路带到发往上游的请求体——思考参数
+            // 是智谱形态（会话默认档=中 → 开），不带强度、没有 budget_tokens
+            assert_eq!(body["thinking"], json!({"type": "enabled"}), "{body}");
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
             assert!(
                 !body.to_string().contains("p:p-e2e-1"),
                 "模型引用不得原样发给上游：{body}"
@@ -3068,15 +3082,18 @@ mod tests {
 
             // 测试连接经壳转发（REQ model.probe）：对密钥 ok、错密钥 rejected·auth
             let ok = host
-                .probe_model(&format!("{upstream}/v1"), DIRECT_KEY)
+                .probe_model(&format!("{upstream}/v1"), DIRECT_KEY, "")
                 .unwrap();
             assert_eq!(ok["type"], "model.probe.result");
             assert_eq!(ok["status"], "ok", "{ok}");
             assert_eq!(ok["modelCount"], 2, "{ok}");
+            // 没声明接口习惯：回执带按地址识别的结果（本机端口不是任何一家 =
+            // 通用兼容）
+            assert_eq!(ok["profile"], "generic", "{ok}");
             // 清单随回执带到前端（界面点选候选；壳只搬运不改形态）
             assert_eq!(ok["models"], json!(["test-model", "other-model"]), "{ok}");
             let bad = host
-                .probe_model(&format!("{upstream}/v1"), "sk-wrong-key-000000")
+                .probe_model(&format!("{upstream}/v1"), "sk-wrong-key-000000", "")
                 .unwrap();
             assert_eq!(bad["status"], "rejected", "{bad}");
             assert_eq!(bad["error"]["reason"], "auth", "{bad}");

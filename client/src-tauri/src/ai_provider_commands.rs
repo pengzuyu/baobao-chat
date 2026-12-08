@@ -2,7 +2,7 @@
 //!
 //! 存储（纯客户端本地，**明文**——用户 2026-12-06 拍板，不再提钥匙串）：
 //!   {用户数据根}/ai-providers.json
-//!     { "providers": [{ id, name, baseUrl, apiKey, models: [{id,label?}], updatedAt }],
+//!     { "providers": [{ id, name, baseUrl, apiKey, models: [{id,label?}], profile?, updatedAt }],
 //!       "defaultModel": "p:<供应商ID>:<模型>" }
 //!
 //! 文件保护（参考 hermes-agent 的做法）：类 Unix 平台文件创建即 0600、所在目录
@@ -57,6 +57,11 @@ pub(crate) struct Provider {
     pub api_key: String,
     #[serde(default)]
     pub models: Vec<Model>,
+    /// 接口习惯（画像标识；2026-12-07 供应商适配层）：思考参数形态、历史思考回传、
+    /// 流式思考字段名、错误码按哪一家的习惯处理。空 = 按地址识别。存量记录没有
+    /// 这个字段，读回为空
+    #[serde(default)]
+    pub profile: String,
     #[serde(default)]
     pub updated_at: u64,
 }
@@ -90,6 +95,9 @@ struct WireProvider<'a> {
     base_url: &'a str,
     #[serde(rename = "apiKey")]
     api_key: &'a str,
+    /// 接口习惯（空 = 按地址识别；键不出现——与协议金样一致）
+    #[serde(rename = "profile", skip_serializing_if = "str::is_empty")]
+    profile: &'a str,
     models: Vec<WireModel<'a>>,
 }
 
@@ -186,6 +194,7 @@ pub(crate) fn registry_wire(user_dir: &Path) -> Result<Value, String> {
             name: &p.name,
             base_url: &p.base_url,
             api_key: &p.api_key,
+            profile: &p.profile,
             models: p
                 .models
                 .iter()
@@ -236,11 +245,33 @@ fn valid_provider_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// 接口习惯标识的字符集（运行时 `profile/` 注册表的标识用小写、数字、下划线）。
+/// 壳只管格式，不维护厂商清单——不认识的标识由运行时按地址识别兜底
+fn valid_profile_id(id: &str) -> bool {
+    id.is_empty()
+        || (id.len() <= 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+}
+
+/// 接口习惯的取值：表单给了就用表单的（去空白、转小写；空串=自动）；没给（旧
+/// 前端）则编辑时保持原值
+fn resolve_profile(input: Option<&str>, existing: Option<&Provider>) -> String {
+    match input {
+        Some(s) => s.trim().to_lowercase(),
+        None => existing.map(|p| p.profile.clone()).unwrap_or_default(),
+    }
+}
+
 /// 条目校验（保存与换默认模型的入口闸门）。密钥只收可见 ASCII：`Authorization`
 /// 头是原样拼请求字节的，换行会拆开请求头——粘贴事故在入口就挡掉
 fn validate(p: &Provider) -> Result<(), String> {
     if !valid_provider_id(&p.id) {
         return Err("供应商 ID 非法".into());
+    }
+    if !valid_profile_id(&p.profile) {
+        return Err("接口习惯标识非法（只允许小写字母、数字、下划线）".into());
     }
     let name = p.name.trim();
     if name.is_empty() {
@@ -326,6 +357,7 @@ fn public_provider(p: &Provider) -> Value {
         "id": p.id,
         "name": p.name,
         "base_url": p.base_url,
+        "profile": p.profile,
         "models": p.models,
         "has_key": !p.api_key.is_empty(),
         "key_hint": if p.api_key.is_empty() { String::new() } else { key_hint(&p.api_key) },
@@ -345,6 +377,10 @@ struct SaveInput {
     base_url: String,
     #[serde(default)]
     api_key: String,
+    /// 接口习惯；None（旧前端不带这个字段）= 编辑时保持原值。空串 = 自动（按地址
+    /// 识别）
+    #[serde(default)]
+    profile: Option<String>,
     #[serde(default)]
     models: Vec<Model>,
 }
@@ -416,13 +452,17 @@ pub fn ai_provider_save(host: Host, provider: Value) -> Result<Value, String> {
             base_url: input.base_url.trim().trim_end_matches('/').to_string(),
             api_key: input.api_key.trim().to_string(),
             models: normalize_models(input.models),
+            profile: String::new(),
             updated_at: now_secs(),
         };
-        if p.api_key.is_empty() {
-            if let Some(old) = store.providers.iter().find(|x| x.id == p.id) {
+        // 密钥留空 = 保持原密钥；接口习惯字段缺失（旧前端）= 保持原值
+        let existing = store.providers.iter().find(|x| x.id == p.id).cloned();
+        if let Some(old) = &existing {
+            if p.api_key.is_empty() {
                 p.api_key = old.api_key.clone();
             }
         }
+        p.profile = resolve_profile(input.profile.as_deref(), existing.as_ref());
         validate(&p)?;
         match store.providers.iter_mut().find(|x| x.id == p.id) {
             Some(slot) => *slot = p.clone(),
@@ -497,6 +537,8 @@ pub fn ai_provider_clear_key(host: Host, id: String) -> Result<(), String> {
 /// 测试连接：转发 REQ model.probe，由运行时执行（与真实调用共用传输、证书与错误
 /// 分类——只有一份实现；壳不自己发请求）。baseUrl 恒取表单现值（编辑态测的是
 /// 正在填的地址）；密钥优先用表单现填的值，没填则取 provider_id 对应的已保存密钥。
+/// `profile`=表单里选的接口习惯（空串=自动）；没带这个参数（旧前端）且测的是已
+/// 保存的供应商时，用它保存时的接口习惯。回执带运行时解析出的接口习惯。
 /// 运行时探测连不上时要等满连接超时，回执等待窗放宽（见 PROBE_TIMEOUT）
 #[tauri::command(async)]
 pub fn ai_provider_probe(
@@ -504,22 +546,28 @@ pub fn ai_provider_probe(
     base_url: String,
     api_key: Option<String>,
     provider_id: Option<String>,
+    profile: Option<String>,
 ) -> Result<Value, String> {
     let typed = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let key = match typed {
-        Some(k) => k,
-        None => {
-            let _guard = STORE_LOCK.lock().unwrap();
-            let store = load(&host.user_data_dir()?)?;
-            provider_id
-                .and_then(|id| store.providers.into_iter().find(|p| p.id == id))
-                .map(|p| p.api_key)
-                .unwrap_or_default()
-        }
+    let (key, profile) = if typed.is_some() && profile.is_some() {
+        (
+            typed.unwrap_or_default(),
+            resolve_profile(profile.as_deref(), None),
+        )
+    } else {
+        let _guard = STORE_LOCK.lock().unwrap();
+        let store = load(&host.user_data_dir()?)?;
+        let existing = provider_id
+            .as_deref()
+            .and_then(|id| store.providers.iter().find(|p| p.id == id));
+        (
+            typed.unwrap_or_else(|| existing.map(|p| p.api_key.clone()).unwrap_or_default()),
+            resolve_profile(profile.as_deref(), existing),
+        )
     };
-    let mut rep = host.probe_model(base_url.trim(), &key)?;
+    let mut rep = host.probe_model(base_url.trim(), &key, &profile)?;
     if rep["type"] == "error" {
         return Err(format!(
             "测试连接失败：{}",
@@ -556,6 +604,7 @@ mod tests {
                     label: None,
                 })
                 .collect(),
+            profile: String::new(),
             updated_at: 0,
         }
     }
@@ -583,6 +632,7 @@ mod tests {
                             label: None,
                         },
                     ],
+                    profile: "zhipu".into(),
                     updated_at: 1,
                 },
                 Provider {
@@ -591,6 +641,7 @@ mod tests {
                     base_url: "http://127.0.0.1:11434/v1".into(),
                     api_key: String::new(),
                     models: vec![],
+                    profile: String::new(),
                     updated_at: 2,
                 },
             ],
@@ -602,7 +653,7 @@ mod tests {
             json!({
                 "providers": [
                     {"id":"3f1c9a2e","name":"智谱","baseUrl":"https://open.bigmodel.cn/api/paas/v4",
-                     "apiKey":"sk-zhipu-test-000000",
+                     "apiKey":"sk-zhipu-test-000000","profile":"zhipu",
                      "models":[{"id":"glm-5.4","label":"GLM-5.4"},{"id":"glm-4.7"}]},
                     {"id":"local-1","name":"本地","baseUrl":"http://127.0.0.1:11434/v1",
                      "apiKey":"","models":[]}
@@ -871,11 +922,66 @@ mod tests {
         let p = provider("a", "sk-abcdefghij123456", &["m"]);
         let v = public_provider(&p);
         assert!(!v.to_string().contains("sk-abcdefghij123456"), "{v}");
+        assert_eq!(v["profile"], "");
         assert_eq!(v["has_key"], true);
         assert_eq!(v["key_hint"], "sk-a…3456");
         let bare = public_provider(&provider("b", "", &[]));
         assert_eq!(bare["has_key"], false);
         assert_eq!(bare["key_hint"], "");
         assert_eq!(key_hint("short"), "***");
+    }
+
+    /// 接口习惯（2026-12-07 供应商适配层）：落盘读回、下发帧、对外视图都带；空 =
+    /// 自动（下发帧里键不出现，与协议金样一致）；存量记录没有这个字段读回为空
+    #[test]
+    fn profile_is_stored_pushed_and_shown() {
+        let d = dir("profile");
+        let mut store = Store {
+            providers: vec![provider("a", "sk-abc", &["m"]), provider("b", "", &["n"])],
+            default_model: Some("p:a:m".into()),
+        };
+        store.providers[0].profile = "qwen".into();
+        save(&d, &store).unwrap();
+        assert_eq!(load(&d).unwrap(), store, "落盘读回应等值");
+        let wire = registry_wire(&d).unwrap();
+        assert_eq!(wire["providers"][0]["profile"], "qwen");
+        assert!(
+            wire["providers"][1].get("profile").is_none(),
+            "空 = 键不出现：{wire}"
+        );
+        assert_eq!(public_provider(&store.providers[0])["profile"], "qwen");
+
+        // 存量记录（没有这个字段）读回为空 = 按地址识别
+        fs::write(
+            providers_path(&d),
+            r#"{"providers":[{"id":"a","name":"旧","baseUrl":"https://open.bigmodel.cn/api/paas/v4","apiKey":"k","models":[],"updatedAt":1}]}"#,
+        )
+        .unwrap();
+        let loaded = load(&d).unwrap();
+        assert_eq!(loaded.providers[0].profile, "");
+        assert!(registry_wire(&d).unwrap()["providers"][0]
+            .get("profile")
+            .is_none());
+    }
+
+    /// 接口习惯的取值与校验：表单给了用表单的（规整成小写）；没给则编辑保持原值；
+    /// 格式只允许小写字母、数字、下划线（壳不维护厂商清单，认不出的交给运行时）
+    #[test]
+    fn profile_resolution_and_validation() {
+        let mut old = provider("a", "k", &["m"]);
+        old.profile = "deepseek".into();
+        assert_eq!(resolve_profile(Some("  Qwen "), Some(&old)), "qwen");
+        assert_eq!(resolve_profile(Some(""), Some(&old)), "");
+        assert_eq!(resolve_profile(None, Some(&old)), "deepseek");
+        assert_eq!(resolve_profile(None, None), "");
+
+        assert!(valid_profile_id(""), "空 = 自动，合法");
+        assert!(valid_profile_id("zhipu_2"));
+        assert!(!valid_profile_id("Zhipu"), "大写不收（规整后才落盘）");
+        assert!(!valid_profile_id("a-b"));
+        assert!(!valid_profile_id("中文"));
+        let mut bad = provider("a", "k", &["m"]);
+        bad.profile = "a b".into();
+        assert!(validate(&bad).unwrap_err().contains("接口习惯"));
     }
 }
