@@ -21,6 +21,9 @@ export interface ModelProvider {
   id: string;
   name: string;
   baseUrl: string;
+  /** 接口习惯（画像标识；2026-12-07 供应商适配层）：思考参数、历史思考回传、流式
+   *  思考字段名、错误码按哪一家处理。空串 = 自动（运行时按地址识别） */
+  profile: string;
   models: ModelProviderModel[];
   /** 是否已保存密钥（明文不出壳） */
   hasKey: boolean;
@@ -44,6 +47,8 @@ export interface ModelProviderInput {
   /** 留空：该 id 已存在 = 保持原密钥；新增 = 无密钥（内网无鉴权上游） */
   apiKey?: string;
   models: ModelProviderModel[];
+  /** 接口习惯（画像标识）；空串 = 自动。不传 = 编辑时保持原值（同 apiKey 的口径） */
+  profile?: string;
 }
 
 /** 测试连接四态 */
@@ -60,6 +65,8 @@ export interface ProbeResult {
   error?: { reason: string; message: string };
   /** status=bad_endpoint 且「加或去掉 /v1」的候选可用时的建议地址，由用户决定是否改用 */
   suggestedBaseUrl?: string;
+  /** 运行时解析出的接口习惯（画像标识）：声明优先，否则按地址识别；认不出是 generic */
+  profile?: string;
 }
 
 export interface ProviderPreset {
@@ -67,26 +74,65 @@ export interface ProviderPreset {
   label: string;
   baseUrl: string;
   name: string;
+  /** 接口习惯（画像标识）；空 = 自动（没核实的厂商不猜，运行时按通用兼容处理） */
+  profile: string;
+}
+
+/** 两个地址是否指向同一个根（只差尾随斜杠算相同） */
+export function sameBaseUrl(a: string, b: string): boolean {
+  return a.trim().replace(/\/+$/, '') === b.trim().replace(/\/+$/, '');
 }
 
 /** 厂商预设（地址均为各家 OpenAI 兼容的模型列表端点，2026-12-07 逐个核对过返回形态；
- *  OpenAI 本机网络不通未列入，走「自定义」）。Base URL 须自带版本路径，运行时不自动补 */
+ *  OpenAI 本机网络不通未列入，走「自定义」）。Base URL 须自带版本路径，运行时不自动补。
+ *  选了预设会落盘对应的接口习惯（profile）——各家对思考参数、历史思考回传、错误码的
+ *  习惯不同，由运行时按它处理 */
 export const PROVIDER_PRESETS: ProviderPreset[] = [
-  { key: 'zhipu', label: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', name: '智谱开放平台' },
-  { key: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', name: 'DeepSeek' },
-  { key: 'qwen', label: '通义千问（阿里云百炼）', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', name: '通义千问' },
-  { key: 'kimi', label: 'Kimi（月之暗面）', baseUrl: 'https://api.moonshot.cn/v1', name: 'Kimi' },
-  { key: 'doubao', label: '豆包（火山方舟）', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', name: '豆包' },
-  { key: 'qianfan', label: '文心（百度千帆）', baseUrl: 'https://qianfan.baidubce.com/v2', name: '百度千帆' },
-  { key: 'siliconflow', label: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', name: 'SiliconFlow' },
-  { key: 'ollama', label: 'Ollama（本机）', baseUrl: 'http://localhost:11434/v1', name: 'Ollama' },
-  { key: 'custom', label: '自定义（OpenAI 兼容）', baseUrl: '', name: '' },
+  { key: 'zhipu', label: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', name: '智谱开放平台', profile: 'zhipu' },
+  { key: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', name: 'DeepSeek', profile: 'deepseek' },
+  { key: 'qwen', label: '通义千问（阿里云百炼）', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', name: '通义千问', profile: 'qwen' },
+  { key: 'kimi', label: 'Kimi（月之暗面）', baseUrl: 'https://api.moonshot.cn/v1', name: 'Kimi', profile: 'kimi' },
+  { key: 'doubao', label: '豆包（火山方舟）', baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', name: '豆包', profile: 'doubao' },
+  // 文心千帆的思考参数口径未核实：不猜，留空 = 运行时按通用兼容处理
+  { key: 'qianfan', label: '文心（百度千帆）', baseUrl: 'https://qianfan.baidubce.com/v2', name: '百度千帆', profile: '' },
+  { key: 'siliconflow', label: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', name: 'SiliconFlow', profile: 'siliconflow' },
+  { key: 'ollama', label: 'Ollama（本机）', baseUrl: 'http://localhost:11434/v1', name: 'Ollama', profile: 'ollama' },
+  { key: 'custom', label: '自定义（OpenAI 兼容）', baseUrl: '', name: '', profile: '' },
 ];
 
 /** 按 baseUrl 反推预设 key（编辑态回显用；不匹配 = custom） */
 export function presetKeyOfBaseUrl(baseUrl: string): string {
-  const hit = PROVIDER_PRESETS.find((p) => p.baseUrl && baseUrl.replace(/\/+$/, '') === p.baseUrl.replace(/\/+$/, ''));
+  const hit = PROVIDER_PRESETS.find((p) => p.baseUrl && sameBaseUrl(baseUrl, p.baseUrl));
   return hit?.key ?? 'custom';
+}
+
+/** 「自动」在界面上的说法 */
+export const AUTO_PROFILE_OPTION = { value: '', label: '自动（按地址识别）' };
+
+/** 接口习惯的可选项（自定义地址用）。`id` 必须与运行时 bbrt-aigw `profile/` 注册表的
+ *  画像标识一致——运行时对不认识的标识按「自动」处理；文案只在前端这一份 */
+export interface ProfileOption {
+  id: string;
+  label: string;
+}
+
+export const PROFILE_OPTIONS: ProfileOption[] = [
+  { id: 'zhipu', label: '智谱' },
+  { id: 'deepseek', label: 'DeepSeek' },
+  { id: 'qwen', label: '通义千问' },
+  { id: 'kimi', label: 'Kimi' },
+  { id: 'doubao', label: '豆包' },
+  { id: 'siliconflow', label: '硅基流动' },
+  { id: 'ollama', label: 'Ollama' },
+  { id: 'vllm', label: 'vLLM（自托管）' },
+  { id: 'openai', label: 'OpenAI 标准' },
+];
+
+/** 接口习惯的展示名：空 = 自动；认不出的标识原样显示 */
+export function profileLabel(id: string | undefined): string {
+  if (!id) return '自动';
+  if (id === 'generic') return '通用兼容';
+  return PROFILE_OPTIONS.find((p) => p.id === id)?.label ?? id;
 }
 
 /** Tauri WebView 注入标记（同 mcp.ts：无则本机链不可用） */
@@ -102,6 +148,8 @@ interface WireProvider {
   models: Array<{ id: string; label?: string | null }>;
   has_key: boolean;
   key_hint: string;
+  /** 旧壳不带这个字段 */
+  profile?: string;
   updated_at: number;
 }
 
@@ -111,6 +159,7 @@ function fromWire(raw: WireProvider): ModelProvider {
     id: raw.id,
     name: raw.name,
     baseUrl: raw.base_url,
+    profile: raw.profile ?? '',
     models: (raw.models ?? []).map((m) => ({ id: m.id, ...(m.label ? { label: m.label } : {}) })),
     hasKey: raw.has_key === true,
     keyHint: raw.key_hint ?? '',
@@ -146,8 +195,9 @@ export async function clearModelProviderKey(id: string): Promise<void> {
 }
 
 /** 测试连接：壳转发给运行时执行（与真实调用共用传输、证书与错误分类）。
- *  baseUrl 恒取表单现值；密钥优先用表单现填的值，没填则取 providerId 对应的已保存密钥 */
-export async function probeModelProvider(baseUrl: string, apiKey?: string, providerId?: string): Promise<ProbeResult> {
+ *  baseUrl 恒取表单现值；密钥优先用表单现填的值，没填则取 providerId 对应的已保存密钥。
+ *  profile=表单里的接口习惯（空串 = 自动）；不传则壳用该供应商保存时的值 */
+export async function probeModelProvider(baseUrl: string, apiKey?: string, providerId?: string, profile?: string): Promise<ProbeResult> {
   const rep = await invoke<{
     status: ProbeStatus;
     elapsed_ms: number;
@@ -155,7 +205,8 @@ export async function probeModelProvider(baseUrl: string, apiKey?: string, provi
     models?: string[];
     error?: { reason: string; message: string };
     suggested_base_url?: string;
-  }>('ai_provider_probe', { baseUrl, apiKey: apiKey || null, providerId: providerId ?? null });
+    profile?: string;
+  }>('ai_provider_probe', { baseUrl, apiKey: apiKey || null, providerId: providerId ?? null, profile: profile ?? null });
   return {
     status: rep.status,
     elapsedMs: rep.elapsed_ms ?? 0,
@@ -163,6 +214,7 @@ export async function probeModelProvider(baseUrl: string, apiKey?: string, provi
     ...(rep.models && rep.models.length > 0 ? { models: rep.models } : {}),
     ...(rep.error ? { error: rep.error } : {}),
     ...(rep.suggested_base_url ? { suggestedBaseUrl: rep.suggested_base_url } : {}),
+    ...(rep.profile ? { profile: rep.profile } : {}),
   };
 }
 

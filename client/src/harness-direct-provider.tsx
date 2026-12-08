@@ -4,7 +4,9 @@
  * （ai_provider_* / agent_switch_model / agent_resume / session_history），断言写进 #log（✅/❌）。
  *   P 纯函数：详情解析两种键名 / 17 类文案与确定性错误提示 / 复制详情掩码 / 引用解析与失效判定
  *   C 错误卡：类别标题、定位行、「原样重试无效」、按钮集合、不可续跑不出重试、旧记录兜底、掩码
- *   U 供应商卡：清单不回明文、星标设默认、测试连接四态、建议地址一键改用、新增后默认顺延
+ *   U 供应商卡（2026-12-08 卡片版）：卡片列表与主/备标记、星标切换主模型、编辑进配置页、
+ *     测试连接四态、建议地址一键改用、新增两步（选厂商卡片 → 配置页）、接口习惯
+ *     （预设落盘 / 自定义可选 / 改了地址回落自动 / 存量记录回显）
  *   G 引导：8013 卡「去配置」定位到供应商卡；建会话页未配置提示条
  *   S 仓库：error 事件与历史回放都带结构化详情、压缩退化原因、失效自愈提示
  */
@@ -48,15 +50,17 @@ const txt = (sel: string) => q(sel)?.textContent ?? '';
 const callsOf = (cmd: string) => calls.filter((c) => c.cmd === cmd);
 
 /* ── 假壳命令：本机供应商清单（线型 snake_case，同 ai_provider_commands public_provider） ── */
-type Wire = { id: string; name: string; base_url: string; models: Array<{ id: string; label?: string | null }>; has_key: boolean; key_hint: string; updated_at: number };
+type Wire = { id: string; name: string; base_url: string; models: Array<{ id: string; label?: string | null }>; has_key: boolean; key_hint: string; profile?: string; updated_at: number };
 let store: { providers: Wire[]; default_model: string | null } = {
   providers: [
+    // prov-a 故意不带 profile：升级前保存的存量记录就是这个形态（读回 = 自动）
     { id: 'prov-a', name: '智谱开放平台', base_url: 'https://open.bigmodel.cn/api/paas/v4', models: [{ id: 'glm-5.3' }, { id: 'glm-4.7-flash', label: 'Flash' }], has_key: true, key_hint: 'sk-a…f9c2', updated_at: 1 },
-    { id: 'prov-b', name: '本地 Ollama', base_url: 'http://localhost:11434/v1', models: [{ id: 'qwen3:8b', label: null }], has_key: false, key_hint: '', updated_at: 1 },
+    { id: 'prov-b', name: '本地 Ollama', base_url: 'http://localhost:11434/v1', models: [{ id: 'qwen3:8b', label: null }], has_key: false, key_hint: '', profile: 'ollama', updated_at: 1 },
   ],
   default_model: 'p:prov-a:glm-5.3',
 };
 let probeMode: 'ok' | 'rejected' | 'unverifiable' | 'bad_endpoint' = 'ok';
+let newSeq = 0;
 let listServedPayload = '';
 /** 初始清单的线型原件（场景间复位用） */
 const WIRE_PROVIDERS: Wire[] = store.providers;
@@ -72,15 +76,25 @@ setFakeInvoke((cmd, args) => {
       store = { ...store, default_model: String(args.model) };
       return null;
     case 'ai_provider_save': {
-      const p = args.provider as { id?: string; name: string; baseUrl: string; apiKey?: string; models: Array<{ id: string }> };
-      const id = p.id || 'p-new';
+      const p = args.provider as { id?: string; name: string; baseUrl: string; apiKey?: string; models: Array<{ id: string }>; profile?: string };
+      // 新增的逐个编号（壳里是 uuid；固定 ID 会让后建的覆盖先建的）
+      const id = p.id || `p-new-${++newSeq}`;
       const prev = store.providers.find((x) => x.id === id);
-      const next: Wire = { id, name: p.name, base_url: p.baseUrl, models: p.models, has_key: !!(p.apiKey || prev?.has_key), key_hint: p.apiKey ? 'sk-n…w123' : prev?.key_hint ?? '', updated_at: 2 };
+      const next: Wire = { id, name: p.name, base_url: p.baseUrl, models: p.models, has_key: !!(p.apiKey || prev?.has_key), key_hint: p.apiKey ? 'sk-n…w123' : prev?.key_hint ?? '', profile: p.profile ?? prev?.profile ?? '', updated_at: 2 };
       store = { providers: [...store.providers.filter((x) => x.id !== id), next], default_model: store.default_model };
       return { provider: next, default_model: store.default_model };
     }
     case 'ai_provider_probe': {
-      if (probeMode === 'ok') return { status: 'ok', elapsed_ms: 123, model_count: 2, models: ['glm-5.3', 'glm-4.7-flash'] };
+      // 回执带运行时解析出的接口习惯：声明优先；没声明按地址识别（智谱域名 → zhipu，
+      // 认不出 → generic）
+      if (probeMode === 'ok')
+        return {
+          status: 'ok',
+          elapsed_ms: 123,
+          model_count: 2,
+          models: ['glm-5.3', 'glm-4.7-flash'],
+          profile: args.profile || (/bigmodel\.cn/.test(String(args.baseUrl)) ? 'zhipu' : 'generic'),
+        };
       if (probeMode === 'rejected') return { status: 'rejected', elapsed_ms: 90, error: { reason: 'auth', message: '密钥无效或无权限（HTTP 401）：Invalid API key' } };
       if (probeMode === 'unverifiable') return { status: 'unverifiable', elapsed_ms: 30004, error: { reason: 'connect_failed', message: '连不上模型服务（连接超时）' } };
       return { status: 'bad_endpoint', elapsed_ms: 40, error: { reason: 'bad_endpoint', message: '接口地址不对（HTTP 404）：404 page not found' }, suggested_base_url: 'https://example.invalid/v1' };
@@ -99,6 +113,7 @@ const FE_PROVIDERS: ModelProvider[] = WIRE_PROVIDERS.map((p) => ({
   id: p.id,
   name: p.name,
   baseUrl: p.base_url,
+  profile: p.profile ?? '',
   models: p.models.map((m) => ({ id: m.id, ...(m.label ? { label: m.label } : {}) })),
   hasKey: p.has_key,
   keyHint: p.key_hint,
@@ -259,75 +274,178 @@ async function runAll() {
 }
 
 async function runProviderCard() {
+  const FORM = '[data-testid=agent-my-prov-form]'; // 弹框第二步：某一家厂商的配置页
+  const formEl = () => q(FORM);
+  const formTxt = () => txt(FORM);
+  const cardTxt = () => txt('[data-testid=agent-my-providers]');
+  const roles = () =>
+    Array.from(document.querySelectorAll('[data-testid=agent-prov-role]'))
+      .map((el) => el.textContent ?? '')
+      .join(' | ');
+
   // ---- G1 8013 卡「去配置」→ 定位到供应商卡 ----
   q('[data-testid=case-8013] [data-testid=model-error-settings]')?.click();
   const g1 = await until(() => g.__loc === '/agent/settings?focus=providers');
   const g1Card = await until(() => !!q('[data-testid=agent-my-providers]'));
   log(`G1 8013「去配置」：跳转带定位参数 ${ok(g1)}（${g.__loc}）· 供应商卡渲染 ${ok(g1Card)}`);
 
-  // ---- U1 清单不回明文、密钥列只显掩码、星标设默认 ----
-  await until(() => document.querySelectorAll('[data-testid=agent-my-providers] .ant-table-row').length === 2);
+  // ---- U1 卡片列表：清单不回明文、密钥只显掩码、主/备标记、星标设主模型 ----
+  await until(() => document.querySelectorAll('[data-testid=agent-my-providers] [data-testid^=agent-prov-card]').length === 2);
   const noKey = !/api_key|apiKey/.test(listServedPayload);
   await sleep(300);
   const onStar = q('[data-testid=agent-prov-default-star-on]');
-  const onStarOk = onStar?.getAttribute('aria-label') === 'glm-5.3 是默认模型';
+  const onStarOk = onStar?.getAttribute('aria-label') === 'glm-5.3 是主模型';
   const starLabels = Array.from(document.querySelectorAll('[data-testid^="agent-prov-default-star"]')).map((b) => `${b.getAttribute('data-testid')}:${b.getAttribute('aria-label')}`);
+  const rolesBefore = roles();
   const flashStar = Array.from(document.querySelectorAll('[data-testid=agent-prov-default-star]')).find(
-    (b) => b.getAttribute('aria-label') === '把 glm-4.7-flash 设为默认模型',
+    (b) => b.getAttribute('aria-label') === '把 glm-4.7-flash 设为主模型',
   ) as HTMLElement | undefined;
   flashStar?.click();
   const setOk = await until(() => callsOf('ai_provider_set_default').length === 1 && store.default_model === 'p:prov-a:glm-4.7-flash');
-  const flipped = await until(() => q('[data-testid=agent-prov-default-star-on]')?.getAttribute('aria-label') === 'glm-4.7-flash 是默认模型');
-  const cardText = txt('[data-testid=agent-my-providers]');
+  const flipped = await until(() => q('[data-testid=agent-prov-default-star-on]')?.getAttribute('aria-label') === 'glm-4.7-flash 是主模型');
+  const text1 = cardTxt();
   const setArgs = JSON.stringify(callsOf('ai_provider_set_default').map((c) => c.args));
   log(
-    `U1 供应商卡：清单载荷不含密钥字段 ${ok(noKey)} · 默认星标 ${ok(onStarOk)} · 点星标设默认 ${ok(setOk && callsOf('ai_provider_set_default')[0]?.args.model === 'p:prov-a:glm-4.7-flash')}（args=${setArgs}）· 界面翻转 ${ok(flipped)} · 密钥列只显掩码 ${ok(cardText.includes('sk-a…f9c2') && cardText.includes('未设置（无鉴权）'))} · 默认模型行 ${ok(cardText.includes('默认模型：'))} · 星标 ${starLabels.join(' | ')}`,
+    `U1 供应商卡片：清单载荷不含密钥字段 ${ok(noKey)} · 初始主模型 ${ok(onStarOk)} · 点星标设主模型 ${ok(setOk && callsOf('ai_provider_set_default')[0]?.args.model === 'p:prov-a:glm-4.7-flash')}（args=${setArgs}）· 界面翻转 ${ok(flipped)} · 密钥只显掩码 ${ok(text1.includes('sk-a…f9c2') && text1.includes('未设置（无鉴权）'))} · 主模型行 ${ok(text1.includes('主模型：'))} · 主/备标记 ${ok(rolesBefore === '主 | 备用 1')}（${rolesBefore}） · 接口习惯（存量记录回显自动、声明过的显示厂商） ${ok(text1.includes('接口习惯：自动') && text1.includes('接口习惯：Ollama'))} · 星标 ${starLabels.join(' | ')}`,
   );
 
-  // ---- U2 编辑抽屉：密钥占位提示掩码、测试连接用盘上密钥、候选点选项 ----
+  /** 在 antd Select 的下拉里按文字点一项。antd Select 靠 **mousedown** 展开（合成的
+   *  click 不触发）；下拉渲染在 body 末尾的浮层里，首次展开后 DOM 常驻（收起时只是
+   *  不可见），所以「是否展开」看 input 的 aria-expanded、选项只取当前可见的 */
+  const pickOption = async (select: HTMLElement | null, text: string) => {
+    select?.querySelector('.ant-select-selector')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, view: window }));
+    const expanded = () => select?.querySelector('input')?.getAttribute('aria-expanded') === 'true';
+    const ready = await until(expanded);
+    const visibleOptions = () => Array.from(document.querySelectorAll('.ant-select-dropdown .ant-select-item-option')).filter((el) => (el as HTMLElement).offsetParent !== null);
+    const opt = visibleOptions().find((el) => (el.textContent ?? '').includes(text)) as HTMLElement | undefined;
+    opt?.click();
+    await sleep(150);
+    return ready && opt !== undefined && !expanded();
+  };
+  /** 配置页里手填一个模型 ID（保存的前置条件） */
+  const addManualModel = async (id: string) => {
+    const manual = formEl()?.querySelector('input[placeholder^="手动输入模型 ID"]') as HTMLInputElement | null;
+    if (manual) setInput(manual, id);
+    await sleep(100);
+    btnByText(formEl(), '添加')?.click();
+    await sleep(100);
+  };
+  /** 右上角「新增供应商」→ 选厂商卡片 → 进配置页 */
+  const openCreateWith = async (vendor: string) => {
+    q('[data-testid=agent-my-prov-new]')?.click();
+    const picker = await until(() => !!q('[data-testid=agent-my-prov-picker]'));
+    q(`[data-testid=agent-my-prov-pick-${vendor}]`)?.click();
+    // 「创建」在弹框底栏（不在配置页容器里）
+    const inForm = await until(() => !!q('[data-testid=agent-my-prov-save]'));
+    return picker && inForm;
+  };
+  const saveForm = async () => {
+    const before = callsOf('ai_provider_save').length;
+    q('[data-testid=agent-my-prov-save]')?.click();
+    const saved = await until(() => callsOf('ai_provider_save').length === before + 1);
+    const payload = callsOf('ai_provider_save').at(-1)?.args.provider as { baseUrl?: string; profile?: string; models?: Array<{ id: string }> } | undefined;
+    const closed = await until(() => {
+      const modal = document.querySelector('.ant-modal');
+      return !modal || modal.className.includes('-leave');
+    });
+    return { saved, payload, closed };
+  };
+
+  // ---- U2 编辑（卡片「编辑」直接进配置页）：密钥占位提示掩码、测试连接用盘上密钥 ----
   btnByText(q('[data-testid=agent-my-providers]'), '编辑')?.click();
-  const drawer = await until(() => !!q('.ant-drawer-open [data-testid=agent-my-prov-probe]'));
+  const opened = await until(() => !!q(`${FORM} [data-testid=agent-my-prov-probe]`));
   await sleep(200);
-  const ph = (document.querySelector('.ant-drawer-open input[type=password]') as HTMLInputElement | null)?.placeholder ?? '';
-  q('.ant-drawer-open [data-testid=agent-my-prov-probe]')?.click();
-  const probed = await until(() => txt('.ant-drawer-open').includes('连接成功'));
+  const ph = (formEl()?.querySelector('input[type=password]') as HTMLInputElement | null)?.placeholder ?? '';
+  q(`${FORM} [data-testid=agent-my-prov-probe]`)?.click();
+  const probed = await until(() => formTxt().includes('连接成功'));
   const probeArgs = callsOf('ai_provider_probe').at(-1)?.args;
-  const tags = document.querySelectorAll('.ant-drawer-open .ant-tag-checkable').length;
+  const tags = formEl()?.querySelectorAll('.ant-tag-checkable').length ?? 0;
+  const habit = formTxt().includes('将按「智谱」的接口习惯处理');
+  const presetNoSelect = q(`${FORM} [data-testid=agent-my-prov-profile]`) === null;
+  const noBackWhenEditing = q(`${FORM} [data-testid=agent-my-prov-back]`) === null;
   log(
-    `U2 编辑态：抽屉打开 ${ok(drawer)} · 密钥占位带掩码 ${ok(ph.includes('sk-a…f9c2') && ph.includes('不改则留空'))} · 测试连接用已存密钥 ${ok(probeArgs?.apiKey === null && probeArgs?.providerId === 'prov-a')} · 拉到候选点选项 ${ok(tags === 2)} · 结果文案 ${ok(probed && txt('.ant-drawer-open').includes('连接成功（123ms · 上游 2 个模型）'))}`,
+    `U2 编辑态：卡片「编辑」进配置页 ${ok(opened)} · 编辑时不出现「重选供应商」 ${ok(noBackWhenEditing)} · 密钥占位带掩码 ${ok(ph.includes('sk-a…f9c2') && ph.includes('不改则留空'))} · 测试连接用已存密钥 ${ok(probeArgs?.apiKey === null && probeArgs?.providerId === 'prov-a')} · 探测带预设的接口习惯 ${ok(probeArgs?.profile === 'zhipu')} · 拉到候选点选项 ${ok(tags === 2)} · 结果文案 ${ok(probed && formTxt().includes('连接成功（123ms · 上游 2 个模型）'))} · 结果显示识别出的习惯 ${ok(habit)} · 预设厂商不出接口习惯下拉 ${ok(presetNoSelect)}`,
   );
 
   // ---- U3 测试连接四态 ----
-  const probeBtn = () => q('.ant-drawer-open [data-testid=agent-my-prov-probe]');
+  const probeBtn = () => q(`${FORM} [data-testid=agent-my-prov-probe]`);
   probeMode = 'rejected';
   probeBtn()?.click();
-  const r1 = await until(() => txt('.ant-drawer-open').includes('连接被拒：密钥无效或无权限'));
-  const r1b = await until(() => txt('.ant-drawer-open').includes('检查 API Key 是否正确'));
+  const r1 = await until(() => formTxt().includes('连接被拒：密钥无效或无权限'));
+  const r1b = await until(() => formTxt().includes('检查 API Key 是否正确'));
   probeMode = 'unverifiable';
   probeBtn()?.click();
-  const r2 = await until(() => txt('.ant-drawer-open').includes('无法验证连接') && txt('.ant-drawer-open').includes('这不等于密钥错误'));
+  const r2 = await until(() => formTxt().includes('无法验证连接') && formTxt().includes('这不等于密钥错误'));
   probeMode = 'bad_endpoint';
   probeBtn()?.click();
-  const r3 = await until(() => txt('.ant-drawer-open').includes('接口地址不对'));
+  const r3 = await until(() => formTxt().includes('接口地址不对'));
   q('[data-testid=agent-my-prov-adopt-url]')?.click();
-  const r4 = await until(() => document.querySelector('.ant-drawer-open input[value="https://example.invalid/v1"]') !== null);
+  const r4 = await until(() => formEl()?.querySelector('input[value="https://example.invalid/v1"]') !== null);
   log(`U3 四态：被拒带类别与建议 ${ok(r1 && r1b)} · 无法验证 ${ok(r2)} · 地址不对 ${ok(r3)} · 一键改用建议地址 ${ok(r4)}`);
 
-  // ---- U4 新增：手填模型后保存，载荷形态 ----
-  g.__nav('/agent/settings');
-  await sleep(200);
-  q('[data-testid=agent-my-prov-new]')?.click();
-  const createDrawer = await until(() => !!q('.ant-drawer-open [data-testid=agent-my-prov-save]'));
-  const manual = q('.ant-drawer-open input[placeholder^="手动输入模型 ID"]') as HTMLInputElement | null;
-  if (manual) setInput(manual, 'glm-5.3');
-  await sleep(100);
-  btnByText(q('.ant-drawer-open'), '添加')?.click();
-  await sleep(100);
-  q('.ant-drawer-open [data-testid=agent-my-prov-save]')?.click();
-  const saved = await until(() => callsOf('ai_provider_save').length === 1);
-  const payload = callsOf('ai_provider_save')[0]?.args.provider;
+  // ---- U4 新增：选厂商卡片 → 配置页 → 手填模型后保存，载荷形态 ----
+  const via4 = await openCreateWith('zhipu');
+  const namePrefilled = (formEl()?.querySelector('input[placeholder="名称（随厂商自动填，可改）"]') as HTMLInputElement | null)?.value;
+  await addManualModel('glm-5.3');
+  const s4 = await saveForm();
   log(
-    `U4 新增保存：抽屉 ${ok(createDrawer)} · 提交 ${ok(saved)} · 载荷（camelCase、未填密钥不带 apiKey） ${ok(JSON.stringify(payload) === JSON.stringify({ name: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', models: [{ id: 'glm-5.3' }] }))}`,
+    `U4 新增保存：选厂商卡片进配置页 ${ok(via4)} · 名称随厂商自动填 ${ok(namePrefilled === '智谱开放平台')} · 提交 ${ok(s4.saved)} · 保存后弹框关闭 ${ok(s4.closed)} · 载荷（camelCase、未填密钥不带 apiKey、选了预设带它的接口习惯） ${ok(JSON.stringify(s4.payload) === JSON.stringify({ name: '智谱开放平台', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', models: [{ id: 'glm-5.3' }], profile: 'zhipu' }))}`,
+  );
+
+  // ---- U5 选厂商弹框：厂商卡片统一尺寸、带图标；自定义地址可选接口习惯并随保存落盘 ----
+  q('[data-testid=agent-my-prov-new]')?.click();
+  const picker = await until(() => document.querySelectorAll('[data-testid^=agent-my-prov-pick-]').length === 9);
+  await sleep(200);
+  const cards = Array.from(document.querySelectorAll('[data-testid^=agent-my-prov-pick-]')) as HTMLElement[];
+  const sizes = new Set(cards.map((c) => {
+    const r = c.getBoundingClientRect();
+    return `${Math.round(r.width)}x${Math.round(r.height)}`;
+  }));
+  const withLogo = cards.filter((c) => ((c.querySelector('[data-testid=agent-prov-logo]') as HTMLElement | null)?.style.mask ?? '').includes('url(')).length;
+  q('[data-testid=agent-my-prov-pick-custom]')?.click();
+  // 点了卡片：选厂商页收起，进到这一家的配置页
+  const via5 = await until(() => q('[data-testid=agent-my-prov-picker]') === null);
+  const customForm = await until(() => !!q(`${FORM} [data-testid=agent-my-prov-profile]`) && !!q('[data-testid=agent-my-prov-save]'));
+  const customDefault = txt(`${FORM} [data-testid=agent-my-prov-profile]`);
+  const hasBack = !!q(`${FORM} [data-testid=agent-my-prov-back]`);
+  const urlInput = () => formEl()?.querySelector('input[placeholder="https://…/v1"]') as HTMLInputElement | null;
+  const customUrl = await until(() => urlInput() !== null);
+  // 自定义没有预设名称：名称必填
+  const nameInput = formEl()?.querySelector('input[placeholder^="名称（必填"]') as HTMLInputElement | null;
+  setInput(nameInput as HTMLInputElement, '内网 vLLM');
+  setInput(urlInput() as HTMLInputElement, 'http://10.0.0.8:8000/v1');
+  await sleep(100);
+  await addManualModel('qwen3-32b');
+  const pickedVllm = await pickOption(q(`${FORM} [data-testid=agent-my-prov-profile]`), 'vLLM');
+  const vllmShown = txt(`${FORM} [data-testid=agent-my-prov-profile]`).includes('vLLM');
+  const s5 = await saveForm();
+  const cardAfter5 = await until(() => cardTxt().includes('接口习惯：vLLM'));
+  const role5 = Array.from(document.querySelectorAll('[data-testid=agent-my-providers] [data-testid^=agent-prov-card]')).find((c) => (c.textContent ?? '').includes('接口习惯：vLLM'))?.querySelector('[data-testid=agent-prov-role]')?.textContent;
+  log(
+    `U5 选厂商弹框：${cards.length} 张厂商卡片 ${ok(picker)} · 尺寸统一 ${ok(sizes.size === 1)}（${[...sizes].join(',')}）· 都带图标、其中 ${withLogo} 张是厂商图标 ${ok(cards.every((c) => c.querySelector('[data-testid=agent-prov-logo]') !== null) && withLogo === 8)} · 点卡片进配置页、可返回重选 ${ok(via5 && hasBack)} · 自定义地址出「接口习惯」下拉、默认自动 ${ok(customForm && customDefault.includes('自动（按地址识别）'))} · 地址输入框切到手填 ${ok(customUrl)} · 名称必填有提示 ${ok(nameInput !== null)} · 选 vLLM ${ok(pickedVllm && vllmShown)} · 随保存落盘 ${ok(s5.saved && s5.payload?.profile === 'vllm' && s5.payload?.baseUrl === 'http://10.0.0.8:8000/v1')}（profile=${JSON.stringify(s5.payload?.profile)}）· 卡片回显 ${ok(cardAfter5)} · 顺位 ${ok(role5 === '备用 3')}（${role5}）`,
+  );
+
+  // ---- U6 预设厂商改了地址：接口习惯回落自动（按改后的地址识别，不替用户猜） ----
+  const via6 = await openCreateWith('zhipu');
+  setInput(formEl()?.querySelector('input[placeholder="随厂商自动填，可改"]') as HTMLInputElement, 'https://example.invalid/v1');
+  await sleep(100);
+  await addManualModel('some-model');
+  const s6 = await saveForm();
+  log(
+    `U6 预设厂商改了地址：接口习惯回落自动 ${ok(via6 && s6.saved && s6.payload?.profile === '' && s6.payload?.baseUrl === 'https://example.invalid/v1')}（profile=${JSON.stringify(s6.payload?.profile)}）`,
+  );
+
+  // ---- U7 切换主模型：点另一家卡片上的星标 → 那家成为主，其余按卡片顺序重排备用 ----
+  const starB = Array.from(document.querySelectorAll('[data-testid=agent-prov-default-star]')).find(
+    (b) => b.getAttribute('aria-label') === '把 qwen3:8b 设为主模型',
+  ) as HTMLElement | undefined;
+  starB?.click();
+  const switched = await until(() => store.default_model === 'p:prov-b:qwen3:8b');
+  await sleep(300);
+  const rolesAfter = roles();
+  const mainCard = txt('[data-testid=agent-prov-card-main]');
+  log(
+    `U7 切换主模型：设为主 ${ok(switched)} · 那家卡片标「主」 ${ok(mainCard.includes('本地 Ollama') && mainCard.includes('qwen3:8b'))} · 其余按顺序标备用 ${ok(rolesAfter === '备用 1 | 主 | 备用 2 | 备用 3 | 备用 4')}（${rolesAfter}）`,
   );
 }
 
