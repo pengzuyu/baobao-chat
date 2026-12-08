@@ -10,6 +10,7 @@ pub mod agent_commands;
 pub mod ai_provider_commands;
 pub mod asset_grants;
 pub mod auth_commands;
+pub mod autostart;
 pub mod badge;
 pub mod brand;
 pub mod downloads;
@@ -302,6 +303,9 @@ pub fn run() {
             http_get_stub,
             win_minimize,
             open_devtools,
+            // 开机自启（2026-12-09）：三平台原生登录项（autostart.rs）
+            autostart::sys_get_autostart,
+            autostart::sys_set_autostart,
             badge::win_set_badge,
             agent_commands::session_list,
             agent_commands::session_history,
