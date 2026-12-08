@@ -3,15 +3,16 @@
  * - **已添加的供应商用卡片列表呈现**，与「新增」里的厂商卡片同一套样式：含主模型
  *   的那张标「主」，其余按清单顺序标「备用 1、2…」。点某个模型的星标把它设为主模型
  *   （换了之后那家就成了主供应商，其余重新按顺序排备用）。
- *   ⚠ 主/备顺序目前只进配置与界面：运行时在主模型失败时是否自动改用备用尚未定
- *   （现网只有「引用失效 → 回退默认模型」一种自愈），这里不做任何自动切换的承诺。
+ *   ⚠ 主/备顺序只进配置与界面：运行时在主模型失败时**不**自动改用备用（2026-12-08 用户
+ *   拍板「先保持这样」；现网只有「引用失效 → 回退默认模型」一种自愈），这里不做任何
+ *   自动切换的承诺。
  * - 右上角「新增供应商」→ 弹框分两步：① 选厂商（统一尺寸的卡片，带厂商图标）
  *   ② 该厂商的配置页（名称 / 地址 / 密钥 / 接口习惯 / 测试连接并拉取模型 / 模型
  *   清单）。编辑已添加的供应商直接进第 ② 步。
  * - 密钥对界面只写不读（明文不出壳，见 api/modelProviders.ts）。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Alert, Card, Form, Input, Modal, Select, Space, Tag, Typography, message, theme } from 'antd';
 import { ArrowLeft, Blocks, KeyRound, Pencil, PlugZap, Plus, Save, Star, Trash2 } from 'lucide-react';
 
@@ -338,6 +339,10 @@ export function ModelProvidersCard({ openProviderId }: { openProviderId: string 
   const defaultLabel = defaultModel ? modelLabelOfRef(defaultModel, mine) : '';
   const editing = mine.find((p) => p.id === form.id);
   const formPreset = PROVIDER_PRESETS.find((p) => p.key === form.vendor);
+  // 卡片套卡片：外层「模型供应商」卡与弹框都是面板底色，内层卡同色时就只剩一圈淡边框
+  // （2026-12-08 走查：每张卡不显眼）。内层取填充色 + 实边框拉开层次；取令牌不取色值，
+  // 五套外观自动跟随（浅色方案连「页面底色」层也是白的，不能靠分层色区分）
+  const insetCard: CSSProperties = { background: token.colorFillTertiary, borderColor: token.colorBorder };
 
   return (
     <>
@@ -385,7 +390,7 @@ export function ModelProvidersCard({ openProviderId }: { openProviderId: string 
                     key={p.id}
                     size="small"
                     data-testid={isMain ? 'agent-prov-card-main' : 'agent-prov-card'}
-                    style={{ display: 'flex', flexDirection: 'column' }}
+                    style={{ display: 'flex', flexDirection: 'column', ...insetCard }}
                     styles={{ body: { flex: 1, display: 'flex', flexDirection: 'column', gap: 6 } }}
                     title={
                       <Space size={8}>
@@ -499,6 +504,7 @@ export function ModelProvidersCard({ openProviderId }: { openProviderId: string 
                   <Card
                     hoverable
                     size="small"
+                    style={insetCard}
                     styles={{
                       body: {
                         height: 124,

@@ -309,6 +309,14 @@ async function runProviderCard() {
     `U1 供应商卡片：清单载荷不含密钥字段 ${ok(noKey)} · 初始主模型 ${ok(onStarOk)} · 点星标设主模型 ${ok(setOk && callsOf('ai_provider_set_default')[0]?.args.model === 'p:prov-a:glm-4.7-flash')}（args=${setArgs}）· 界面翻转 ${ok(flipped)} · 密钥只显掩码 ${ok(text1.includes('sk-a…f9c2') && text1.includes('未设置（无鉴权）'))} · 主模型行 ${ok(text1.includes('主模型：'))} · 主/备标记 ${ok(rolesBefore === '主 | 备用 1')}（${rolesBefore}） · 接口习惯（存量记录回显自动、声明过的显示厂商） ${ok(text1.includes('接口习惯：自动') && text1.includes('接口习惯：Ollama'))} · 星标 ${starLabels.join(' | ')}`,
   );
 
+  // ---- U1b 卡片套卡片：内层供应商卡的底色须与外层容器不同（12-08 走查：同为白底，每张卡不显眼）----
+  const outerBg = getComputedStyle(q('[data-testid=agent-my-providers]')!).backgroundColor;
+  const innerBgs = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^=agent-prov-card]')).map(
+    (el) => getComputedStyle(el).backgroundColor,
+  );
+  const insetOk = innerBgs.length > 0 && innerBgs.every((bg) => bg !== outerBg && bg !== 'rgba(0, 0, 0, 0)');
+  log(`U1b 卡片套卡片：内层 ${innerBgs.length} 张卡的底色都不同于外层容器 ${ok(insetOk)}（外层 ${outerBg}；内层 ${[...new Set(innerBgs)].join(' / ')}）`);
+
   /** 在 antd Select 的下拉里按文字点一项。antd Select 靠 **mousedown** 展开（合成的
    *  click 不触发）；下拉渲染在 body 末尾的浮层里，首次展开后 DOM 常驻（收起时只是
    *  不可见），所以「是否展开」看 input 的 aria-expanded、选项只取当前可见的 */
