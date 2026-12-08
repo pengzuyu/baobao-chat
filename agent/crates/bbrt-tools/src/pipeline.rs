@@ -183,16 +183,23 @@ impl PipelineExecutor {
     }
 
     /// 恒可信读根（2026-12-04 用户拍板，口径按类划：可信读区=用户的工作文件，
-    /// 不含应用内部状态）：用户工作空间 ∪ 工作台已登记项目目录。
+    /// 不含应用内部状态）：用户工作空间 ∪ 工作台已登记项目目录 ∪ agent 自己的记忆
+    /// 目录（2026-12-08 用户拍板）。记忆以文件为载体——系统提示词只注入索引，
+    /// 正文要按文件读；memory_read 仅在项目会话内按名读本项目分区的一条，日常/
+    /// 任务会话与跨项目读记忆只能走 read_file，此前等于读自己的笔记要审批
+    /// （12-04 曾把记忆归进「应用内部状态」，归类有误）。
     ///
     /// 与会话当前工作根无关——项目会话读用户工作空间、A 项目会话读 B 项目、任务
-    /// 会话未采纳先读，都不弹读审批卡；用户数据目录下的运行库/记忆/插件与 MCP
-    /// 配置不在其中。只进读授权的界内判定（`PathPolicy::read_roots`）：写白名单仍
+    /// 会话未采纳先读，都不弹读审批卡；用户数据目录下的运行库/插件与 MCP 配置
+    /// 不在其中。只进读授权的界内判定（`PathPolicy::read_roots`）：写白名单仍
     /// 只有会话当前根+例外目录，项目会话写用户工作空间照旧 8020（「写一次一个」
     /// 不变）。登记表每次取新鲜值（与 list_projects 同口径——用户随时登记/移除
-    /// 项目）；读登记表失败=只少放行不少拦截，读根退化为仅用户工作空间。
+    /// 项目）；读登记表失败=只少放行不少拦截，读根退化为仅用户工作空间与记忆目录。
     fn trusted_read_roots(&self) -> Vec<std::path::PathBuf> {
         let mut roots = vec![self.user_workspace()];
+        if let Some(memory) = &self.config.memory {
+            roots.push(memory.memory_root().to_path_buf());
+        }
         if let Some(store) = &self.config.store {
             if let Ok(rows) = builtin::lock_store(store).list_workspaces() {
                 roots.extend(rows.into_iter().map(|w| std::path::PathBuf::from(w.path)));

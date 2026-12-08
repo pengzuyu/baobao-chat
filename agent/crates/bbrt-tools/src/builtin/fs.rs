@@ -263,8 +263,9 @@ pub fn read_file_def() -> ToolDef {
         description: "Read a text file: returns a numbered excerpt (default 400 lines \
                       or 32KB, whichever comes first); when truncated, continue paging with \
                       offset/limit. Any local path works — reading needs no approval inside \
-                      the session workspace, the user workspace and the projects registered \
-                      in the workbench (list_projects); anywhere else an approval card pops \
+                      the session workspace, the user workspace, the projects registered \
+                      in the workbench (list_projects) and your own memory directory; \
+                      anywhere else an approval card pops \
                       up (files attached by the user are pre-approved; secret/credential-\
                       looking files always ask first)"
             .into(),

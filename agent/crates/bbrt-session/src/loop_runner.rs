@@ -589,12 +589,14 @@ impl SessionRunner {
 /// 2026-12-04 修订读边界（恒可信读区）：读的界内=当前工作根 ∪ 本空间 ∪ 工作台
 /// 已登记项目，与当前工作根无关；写仍只有当前工作根。文案与 read_access 的
 /// 界内判定同口径，不同步会出现「文案说会弹卡、实际不弹」或反之。
+/// 2026-12-08：界内另含 agent 自己的记忆目录（读自己的记忆不走审批）。
 pub(crate) fn user_workspace_line(ws: &std::path::Path) -> String {
     format!(
         "User workspace {} (shared across tasks on this machine; store all outputs here)\n\
          - Operations: read via read_file/list_dir/glob_files/grep_files — reading inside the \
-         current working root, this user workspace and the projects registered in the workbench \
-         (see list_projects) is automatic; reading anywhere else triggers an approval card \
+         current working root, this user workspace, the projects registered in the workbench \
+         (see list_projects) and your own memory directory is automatic; reading anywhere \
+         else triggers an approval card \
          (files the user attaches to a message are pre-approved; in full-auto mode \
          out-of-root reads run without asking; secret/credential-looking files always ask). \
          Write via write_file/edit_file — inside the current working root only (create new \

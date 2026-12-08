@@ -2560,6 +2560,71 @@ fn 可信读区_登记变更即时生效_跨项目读免审批() {
     ));
 }
 
+/// agent 自己的记忆目录在可信读区（2026-12-08 用户拍板）：记忆以文件为载体、正文要
+/// 按文件读——用户级文件与项目分区经 read_file 读取 ask 档不弹卡；用户数据目录其余
+/// 部分照旧弹卡；读根不进写白名单——write_file 写记忆目录仍 8020（写记忆走
+/// memory_save / progress_update）
+#[test]
+fn 可信读区_记忆目录免审批_数据目录其余仍弹卡_写仍被拒() {
+    let data = tempfile::tempdir().expect("data dir");
+    let memory = Arc::new(
+        bbrt_memory::MemoryEngine::open(data.path(), Arc::new(bbrt_memory::SystemClock))
+            .expect("memory"),
+    );
+    let root = memory.memory_root().to_path_buf();
+    let user_md = root.join("global").join("USER.md");
+    let project_note = root.join("projects").join("p-demo").join("progress.md");
+    fs::create_dir_all(project_note.parent().unwrap()).unwrap();
+    fs::write(&project_note, "台账：待办两项").unwrap();
+    // 记忆目录的同级文件（用户数据目录其余部分）：不在可信读区
+    let other = data.path().join("agent").join("other.txt");
+    fs::write(&other, "x").unwrap();
+
+    let ws = tempfile::tempdir().expect("ws");
+    let reg = bbrt_session::SessionWorkspaces::new();
+    reg.set("sess-daily", None);
+    let mut cfg = ToolsConfig::new(ws.path());
+    cfg.policy = Some(ToolPolicy::default());
+    cfg.default_workspace = Some(ws.path().join("user-ws"));
+    cfg.session_workspaces = Some(reg);
+    cfg.memory = Some(Arc::clone(&memory));
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+
+    // 用户级记忆与项目分区：ask 档直接放行
+    for path in [&user_md, &project_note] {
+        assert!(
+            matches!(
+                ex.check(PermissionMode::Ask, &read_call("sess-daily", path)),
+                CheckOutcome::Allow { .. }
+            ),
+            "{}",
+            path.display()
+        );
+    }
+    let (summary, ..) =
+        ok_of(ex.execute(PermissionMode::Ask, &read_call("sess-daily", &project_note)));
+    assert!(summary.contains("台账：待办两项"), "{summary}");
+
+    // 记忆目录之外：照旧弹卡
+    assert!(matches!(
+        ex.check(PermissionMode::Ask, &read_call("sess-daily", &other)),
+        CheckOutcome::NeedConfirm { .. }
+    ));
+
+    // 读根不进写白名单
+    let w = call_in(
+        "write_file",
+        serde_json::json!({
+            "path": project_note.to_string_lossy(),
+            "content": "direct write\n",
+        }),
+        "sess-daily",
+    );
+    let (code, _) = blocked_code(ex.execute(PermissionMode::Ask, &w));
+    assert_eq!(code, 8020);
+    assert_eq!(fs::read_to_string(&project_note).unwrap(), "台账：待办两项");
+}
+
 // ---------------------------------------------------------------------------
 // vision_analyze（2026-12-02）：转述路径看图——会话模型跟随 / region 裁剪 /
 // 读审批复用 / 模型客户端注入（假 ChatClient 捕获请求断言 wire 形态）

@@ -330,6 +330,14 @@ impl MemoryEngine {
         &self.knowledge
     }
 
+    /// 记忆根目录（索引、`global/`、`projects/`、`archive/` 所在；含 BBC_MEMORY_ROOT
+    /// 覆盖后的实际位置）。读授权层据此把记忆目录纳入恒可信读根——agent 读自己的
+    /// 记忆不走审批（2026-12-08 用户拍板：记忆以文件为载体，提示词只注入索引、
+    /// 正文要按文件读；此前 read_file 读记忆文件弹卡）
+    pub fn memory_root(&self) -> &Path {
+        self.knowledge.dir()
+    }
+
     /// D19 取（或惰性初始化）项目分区存储。realpath 归一后作为缓存键与
     /// scope_key 输入（路径别名同分区）。KnowledgeStore 为廉价克隆。
     pub fn project_store(&self, workspace: &Path) -> io::Result<KnowledgeStore> {
