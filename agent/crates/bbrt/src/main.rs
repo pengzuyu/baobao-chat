@@ -999,6 +999,7 @@ fn dispatch(
                                 label: m.label,
                             })
                             .collect(),
+                        profile: p.profile,
                     })
                     .collect(),
                 default_model,
@@ -1026,14 +1027,18 @@ fn dispatch(
         // 30s 连接超时，地址不对还要试 /v1 候选），放后台线程——主循环被占住的话
         // ping 回不上，宿主 5s 就判不健康。回执由该线程直写 stdout（内部自锁），
         // id 与 reply_to 在这里先定好
-        HostToRuntime::ModelProbe { base_url, api_key } => {
+        HostToRuntime::ModelProbe {
+            base_url,
+            api_key,
+            profile,
+        } => {
             let id = format!("r-{}", ids.next_id());
             let reply_to = env.id.clone();
             let model = Arc::clone(model);
             std::thread::Builder::new()
                 .name("model-probe".into())
                 .spawn(move || {
-                    let result = model.probe(&base_url, &api_key);
+                    let result = model.probe(&base_url, &api_key, &profile);
                     let msg = probe_result_message(&result);
                     if let Ok(mut env) = Envelope::wrap(1, id, &msg) {
                         env.reply_to = Some(reply_to);
@@ -1445,6 +1450,7 @@ fn probe_result_message(result: &ProbeResult) -> RuntimeToHost {
             message: e.message.clone(),
         }),
         suggested_base_url: result.suggested_base_url.clone(),
+        profile: result.profile.clone(),
     }
 }
 

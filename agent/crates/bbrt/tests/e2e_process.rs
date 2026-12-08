@@ -203,6 +203,7 @@ fn providers_msg(base_url: &str, api_key: &str) -> HostToRuntime {
             base_url: base_url.into(),
             api_key: api_key.into(),
             models: vec![],
+            profile: String::new(),
         }],
         default_model: Some("p:p1:test-model".into()),
     }
@@ -2078,6 +2079,8 @@ fn e2e_model_probe_reports_status_without_blocking_main_loop() {
         &HostToRuntime::ModelProbe {
             base_url: base_url.clone(),
             api_key: E2E_KEY.into(),
+            // 用户声明的接口习惯；回执原样带回（界面显示「将按智谱的习惯处理」）
+            profile: "zhipu".into(),
         },
     );
     // 探测进行中（上游拖住 800ms）：ping 应先于探测回执照常应答
@@ -2113,6 +2116,12 @@ fn e2e_model_probe_reports_status_without_blocking_main_loop() {
         ok.payload
     );
     assert!(ok.payload.get("error").is_none(), "{}", ok.payload);
+    assert_eq!(
+        ok.payload.get("profile").and_then(|p| p.as_str()),
+        Some("zhipu"),
+        "回执应带解析出的接口习惯：{}",
+        ok.payload
+    );
 
     // 密钥无效 → 被拒，按类别给原因（界面据此出标题与「去设置」）
     send_msg(
@@ -2121,6 +2130,8 @@ fn e2e_model_probe_reports_status_without_blocking_main_loop() {
         &HostToRuntime::ModelProbe {
             base_url,
             api_key: "sk-wrong-key-000000".into(),
+            // 没声明接口习惯：按地址识别，认不出是通用兼容
+            profile: String::new(),
         },
     );
     let bad = until(&pump, "model.probe.result", &mut seen);
@@ -2131,6 +2142,10 @@ fn e2e_model_probe_reports_status_without_blocking_main_loop() {
     );
     let error = bad.payload.get("error").expect("失败应带原因");
     assert_eq!(error.get("reason").and_then(|r| r.as_str()), Some("auth"));
+    assert_eq!(
+        bad.payload.get("profile").and_then(|p| p.as_str()),
+        Some("generic")
+    );
     let message = error
         .get("message")
         .and_then(|m| m.as_str())

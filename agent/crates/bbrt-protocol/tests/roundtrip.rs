@@ -147,12 +147,14 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
                     id: "glm-5.4".into(),
                     label: Some("GLM-5.4".into()),
                 }],
+                profile: "zhipu".into(),
             }],
             default_model: Some("p:3f1c9a2e:glm-5.4".into()),
         },
         HostToRuntime::ModelProbe {
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: "sk-ds-test-0000000".into(),
+            profile: "deepseek".into(),
         },
     ]
 }
@@ -398,6 +400,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             models: vec!["glm-5.4".into(), "glm-4.7".into()],
             error: None,
             suggested_base_url: None,
+            profile: "zhipu".into(),
         },
     ]
 }
@@ -1974,14 +1977,18 @@ fn golden_model_providers() {
                         label: None,
                     },
                 ],
+                // 用户声明的接口习惯（2026-12-07 供应商适配层）
+                profile: "zhipu".into(),
             },
-            // 本地推理服务：无密钥、手填模型清单可为空
+            // 本地推理服务：无密钥、手填模型清单可为空；没声明接口习惯 = 按地址
+            // 识别（键不出现）
             ModelProviderWire {
                 id: "local-1".into(),
                 name: "本地".into(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
                 api_key: String::new(),
                 models: vec![],
+                profile: String::new(),
             },
         ],
         default_model: Some("p:3f1c9a2e:glm-5.4".into()),
@@ -1992,7 +1999,7 @@ fn golden_model_providers() {
             "type":"model.providers",
             "providers":[
                 {"id":"3f1c9a2e","name":"智谱","baseUrl":"https://open.bigmodel.cn/api/paas/v4",
-                 "apiKey":"sk-zhipu-test-000000",
+                 "apiKey":"sk-zhipu-test-000000","profile":"zhipu",
                  "models":[{"id":"glm-5.4","label":"GLM-5.4"},{"id":"glm-4.7"}]},
                 {"id":"local-1","name":"本地","baseUrl":"http://127.0.0.1:11434/v1",
                  "apiKey":"","models":[]}
@@ -2003,7 +2010,7 @@ fn golden_model_providers() {
     // 壳侧手拼形态（snake_case 键名是常见笔误）必须可解析并落对字段
     let parsed: HostToRuntime = serde_json::from_value(json!({
         "type":"model.providers",
-        "providers":[{"id":"a1","name":"n","baseUrl":"http://h/v1","apiKey":"k",
+        "providers":[{"id":"a1","name":"n","baseUrl":"http://h/v1","apiKey":"k","profile":"qwen",
                       "models":[{"id":"m","label":"M"}]}],
         "defaultModel":"p:a1:m"
     }))
@@ -2020,6 +2027,7 @@ fn golden_model_providers() {
                     id: "m".into(),
                     label: Some("M".into()),
                 }],
+                profile: "qwen".into(),
             }],
             default_model: Some("p:a1:m".into()),
         }
@@ -2042,6 +2050,17 @@ fn golden_model_probe_and_result() {
         &HostToRuntime::ModelProbe {
             base_url: "https://api.deepseek.com/v1".into(),
             api_key: "sk-ds".into(),
+            profile: "deepseek".into(),
+        },
+        json!({"type":"model.probe","baseUrl":"https://api.deepseek.com/v1","apiKey":"sk-ds",
+               "profile":"deepseek"}),
+    );
+    // 没声明接口习惯：键不出现（旧壳的形态）
+    golden(
+        &HostToRuntime::ModelProbe {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: "sk-ds".into(),
+            profile: String::new(),
         },
         json!({"type":"model.probe","baseUrl":"https://api.deepseek.com/v1","apiKey":"sk-ds"}),
     );
@@ -2054,11 +2073,13 @@ fn golden_model_probe_and_result() {
         models: vec!["glm-5.4".into(), "glm-4.7".into()],
         error: None,
         suggested_base_url: None,
+        // 回执带解析出的接口习惯：用户没声明时是按地址识别的结果
+        profile: "deepseek".into(),
     };
     golden(
         &ok,
         json!({"type":"model.probe.result","status":"ok","elapsedMs":412,"modelCount":3,
-               "models":["glm-5.4","glm-4.7"]}),
+               "models":["glm-5.4","glm-4.7"],"profile":"deepseek"}),
     );
     let rejected = RuntimeToHost::ModelProbeResult {
         status: ProbeStatus::Rejected,
@@ -2071,6 +2092,7 @@ fn golden_model_probe_and_result() {
             message: "密钥无效或无权限（HTTP 401）：无效的令牌".into(),
         }),
         suggested_base_url: None,
+        profile: String::new(),
     };
     golden(
         &rejected,
@@ -2088,6 +2110,7 @@ fn golden_model_probe_and_result() {
             message: "接口地址不对（HTTP 404）：404 page not found".into(),
         }),
         suggested_base_url: Some("https://api.deepseek.com/v1".into()),
+        profile: String::new(),
     };
     golden(
         &bad_endpoint,
@@ -2106,6 +2129,7 @@ fn golden_model_probe_and_result() {
             message: "连不上模型服务（连接超时）".into(),
         }),
         suggested_base_url: None,
+        profile: String::new(),
     };
     golden(
         &unverifiable,

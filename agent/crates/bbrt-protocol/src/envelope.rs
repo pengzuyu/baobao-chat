@@ -323,6 +323,10 @@ pub struct ModelProviderWire {
     pub api_key: String,
     #[serde(default)]
     pub models: Vec<ModelProviderModelWire>,
+    /// 接口习惯（画像标识；2026-12-07 供应商适配层）：思考参数形态、历史思考回传、
+    /// 流式思考字段名、错误码按哪一家的习惯处理。空 = 按地址识别；旧壳不带此字段
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
 }
 
 /// 测试连接结果四态（`model.probe.result`）
@@ -906,6 +910,9 @@ pub enum HostToRuntime {
         base_url: String,
         #[serde(default)]
         api_key: String,
+        /// 用户声明的接口习惯（画像标识；空 = 按地址识别，键不出现——旧壳的形态）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        profile: String,
     },
 
     /// 会话模型上下文窗口通报（2026-12-05；NTF 无回执）：宿主按桌面端上下文注册表
@@ -1434,6 +1441,10 @@ pub enum RuntimeToHost {
         error: Option<ProbeError>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         suggested_base_url: Option<String>,
+        /// 解析出的接口习惯（画像标识）：用户声明优先，否则按地址识别——界面据此
+        /// 显示「将按某家的习惯处理」。旧运行时不带此字段
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        profile: String,
     },
 
     /// mcp.test 回执（D26 §6：ok=false 时 error 带原因；tools 为短名清单）
