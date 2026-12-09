@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8" /><title>mask probe</title></head>
+<body><div id="root"></div><pre id="log"></pre>
+<script type="module">
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import { theme } from 'antd';
+import { ModelProvidersCard } from '/src/features/agent/components/ModelProvidersCard.tsx';
+import { useAgentStore } from '/src/features/agent/store/agent.ts';
+// 用产物里真实的内联 data URL（与 ModelProvidersCard 的导入同源）——这里直接构造组件并检查 8 张厂商卡的蒙版
+window.__errs = [];
+addEventListener('error', (e) => window.__errs.push(String(e.message)));
+// 假桥：不触壳
+useAgentStore.setState({ providers: [], defaultModel: '', loadProviders: async () => {} });
+function App() {
+  return React.createElement('div', { style: { padding: 24, background: '#fff', width: 900 } },
+    React.createElement(ModelProvidersCard, null));
+}
+createRoot(document.getElementById('root')).render(React.createElement(App));
+// 打开「新增供应商」弹框，数厂商卡的 logo 蒙版
+setTimeout(async () => {
+  const out = [];
+  try {
+    const btn = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('新增供应商'));
+    btn.click();
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const logos = document.querySelectorAll('[data-testid=agent-prov-logo]');
+      if (logos.length >= 9) break;
+    }
+    const logos = [...document.querySelectorAll('[data-testid=agent-prov-logo]')];
+    const masked = logos.filter((l) => getComputedStyle(l).maskImage !== 'none' && getComputedStyle(l).webkitMaskImage !== 'none');
+    const inlineInvalid = logos.filter((l) => l.style.mask === '' && l.style.backgroundColor !== '' && l.style.width === '44px');
+    out.push('logos=' + logos.length + ' masked=' + masked.length);
+    out.push('maskImage sample=' + (logos[0] ? getComputedStyle(logos[0]).maskImage.slice(0, 60) : 'n/a'));
+    out.push('inlineInvalid=' + inlineInvalid.length);
+    out.push('errs=' + JSON.stringify(window.__errs));
+    window.__RESULT = masked.length === 8 && logos.length === 9 && inlineInvalid.length === 0 ? 'PASS' : 'FAIL';
+  } catch (e) { out.push('EXC ' + e); window.__RESULT = 'FAIL'; }
+  document.getElementById('log').textContent = out.join('\n');
+  document.title = 'DONE:' + window.__RESULT;
+}, 300);
+</script></body></html>

@@ -6,3 +6,6 @@ dist/
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/
+
+# ---- 本地走查/esbuild 临时产物（不入库）----
+.harness-tmp/

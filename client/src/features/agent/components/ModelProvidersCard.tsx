@@ -88,7 +88,9 @@ function ProviderLogo({ vendor, size = 36 }: { vendor: string; size?: number }) 
       </span>
     );
   }
-  const mask = `url(${logo.file}) center / contain no-repeat`;
+  // url() 必须加引号：生产构建 Vite 把小 SVG 内联成未编码的 data URL（含空格与单引号），
+  // 不加引号整条声明非法、浏览器丢弃蒙版——图标空白（2026-12-18 Windows 新包走查）
+  const mask = `url("${logo.file}") center / contain no-repeat`;
   return (
     <span
       aria-hidden
