@@ -88,9 +88,11 @@ objc2-foundation = { version = "0.3", features = ["NSString"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 # 任务栏图标未读角标（badge.rs，2026-12-03）：SetOverlayIcon + FlashWindowEx；
-# 版本对齐依赖树既有（tauri→windows 0.62），features 只开 badge 用到的头
+# 版本对齐依赖树既有（tauri→windows 0.62），features 只开 badge/开机自启用到的头
+# （Win32_Security 是 RegCreateKeyExW 的门控 feature，2026-12-09 Windows 包 CI 实测）
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Registry",
     "Win32_Graphics_Gdi",

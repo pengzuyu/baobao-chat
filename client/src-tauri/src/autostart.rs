@@ -79,11 +79,13 @@ fn app_name(app: &tauri::AppHandle) -> String {
 mod platform {
     use super::*;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HKEY};
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    // HKEY 在 Registry 模块（Foundation 没有）；RegCreateKeyExW 被 Win32_Security
+    // feature 门控（windows 0.62 note：found an item that was configured out）
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-        RegSetValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-        REG_SZ,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
