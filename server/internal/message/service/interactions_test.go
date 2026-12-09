@@ -227,7 +227,7 @@ func TestConvStatePatchAndDraftGuard(t *testing.T) {
 	if _, err := svc.UpdateConvState(ctx, "10001", 1, messageapi.ConvStatePatch{Draft: &long}); errx.From(err).Code != errx.CodeIMDraftTooLong {
 		t.Fatalf("草稿超限应 3020: %v", err)
 	}
-	// 草稿在会话列表摘要优先展示（[草稿] 前缀，D03 §3.1）
+	// 草稿存取（3020 上限；列表摘要不再吃草稿——2026-12-18 口径，草稿只在端内未打开会话显示）
 	draft := "写到一半的话"
 	if _, err := svc.UpdateConvState(ctx, "10001", 1, messageapi.ConvStatePatch{Draft: &draft}); err != nil {
 		t.Fatal(err)
@@ -240,7 +240,8 @@ func TestConvStatePatchAndDraftGuard(t *testing.T) {
 			conv1 = &convs[i]
 		}
 	}
-	if conv1 == nil || conv1.My.Draft != draft || conv1.LastMsgDigest != "[草稿] 写到一半的话" {
+	// 夹具未发过消息 → 摘要应为空（不吃草稿）
+	if conv1 == nil || conv1.My.Draft != draft || conv1.LastMsgDigest != "" {
 		t.Fatalf("draft 态=%+v digest=%q", conv1, conv1.LastMsgDigest)
 	}
 	// 清草稿=空串

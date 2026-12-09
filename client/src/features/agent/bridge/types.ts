@@ -562,6 +562,13 @@ export function blockedStatusText(status: SessionStatus | undefined): string {
   return '';
 }
 
+/** 会话是否在跑（running/subagent_fanout）：agent 在忙、不需要人。与 isBlockedStatus
+ *  互补——项目行「N 运行中」徽标与阻塞「N 待处理」徽标共用一套折叠兜底口径
+ *  （2026-12-19 用户报修「折叠了不知道哪个项目中有运行的会话」） */
+export function isRunningStatus(status: SessionStatus | undefined): boolean {
+  return status === 'running' || status === 'subagent_fanout';
+}
+
 /** D11 §3 状态枚举中文（状态徽标/列表状态点共用） */
 export const SESSION_STATUS_LABELS: Record<SessionStatus, string> = {
   idle: '空闲',

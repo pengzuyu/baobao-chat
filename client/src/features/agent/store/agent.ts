@@ -117,7 +117,9 @@ export type StreamItem =
     }
   /** 错误卡（error NTF 投影：8011 模型不可用/流中断、8010 超限等；2026-11-23 起
    *  随 turn.error WAL 行持久化——重开会话回放保留，用户能看到 agent 为何没回复；
-   *  旧 WAL 行无此类型，历史错误轮照旧只剩用户消息） */
+   *  旧 WAL 行无此类型，历史错误轮照旧只剩用户消息）。dismissed=已处置（2026-12-20
+   *  用户报修「重试了错误卡还挂在那」）：点「重试/换模型并重试」续跑即置位，界面
+   *  隐藏整卡；重开回放侧由 wal_history 按续跑起点行（turn.start{resumed}）丢弃 */
   | {
       kind: 'error';
       key: string;
@@ -128,6 +130,8 @@ export type StreamItem =
       /** 模型错误的结构化详情（2026-12-06 模型直连；错误卡据此出类别标题与建议动作。
        *  旧 WAL 行与旧运行时没有） */
       detail?: ErrorDetail;
+      /** 已处置（续跑后消隐，2026-12-20）；回放条目不携带 */
+      dismissed?: boolean;
     };
 
 /**
@@ -584,6 +588,9 @@ function flushDeltaBuffer(): void {
     deltaTimer = null;
   }
   if (deltaBuffer.size === 0) return;
+  // 流式输出也是「有最新 agent 消息」：记进 30s 节流重排表（不在窗口内换位）
+  for (const sid of deltaBuffer.keys()) activityAtBySession.set(sid, Date.now());
+  noteSessionActivity();
   const buffered = [...deltaBuffer.entries()];
   deltaBuffer.clear();
   useAgentStore.setState((s) => {
@@ -775,7 +782,7 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
  *  消息的会话不上浮，列表不是动态排序」）。sessions 数组不变式=最近活动在前：
  *  与桥层 listSessions 的 updated_at 倒序、createSession/pullSessions 的置顶
  *  同口径——此前只刷时间不换位，顺序冻结在拉取时刻。调用点（发消息/回合状态
- *  迁移/改名/切档/结束）与壳侧 updated_at 刷新时机一一对应，提位口径随之对齐。 */
+ *  迁移/改名/切档/结束）与壳侧 updated_at 刷新时机一一对应，提位口径随之对齐 */
 function touchSession(sessions: AgentSessionMeta[], sessionId: string, patch: Partial<AgentSessionMeta>): AgentSessionMeta[] {
   const idx = sessions.findIndex((s) => s.id === sessionId);
   if (idx < 0) return sessions;
@@ -783,6 +790,78 @@ function touchSession(sessions: AgentSessionMeta[], sessionId: string, patch: Pa
   return idx === 0
     ? [touched, ...sessions.slice(1)]
     : [touched, ...sessions.slice(0, idx), ...sessions.slice(idx + 1)];
+}
+
+// ---- 列表按最近活动重排（2026-12-19 用户口径：某会话有最新 agent 消息应上浮，
+// 但不能每条消息实时换位——流式期间秒级重排会让正在点的行跳走）----
+// 口径：30s 节流窗口。窗口内的流式活动（delta flush / stream.done）只记进
+// activityAtBySession（模块级表，不写 store——sessions 引用保持稳定，左栏 memo
+// 在流式期间照常跳过重渲）；窗口到期由下一次活动触发一次稳定重排（updatedAt
+// 新者在前、时间相等保持原序），顺带把窗口内活动回填进行 updatedAt（行末时间
+// 与后续排序的单源）。即时换位调用点（发消息/状态迁移/改名）行为不变。
+const RESORT_INTERVAL_MS = 30_000;
+/** 节流窗口（可经 setResortIntervalForTest 注入短窗口——走查夹具不等 30s 真实钟；
+ *  注入时同步把窗口基线拉到当下，夹具从注入时刻起算，不受此前活动影响） */
+let resortIntervalMs = RESORT_INTERVAL_MS;
+let lastResortAt = 0;
+/** 节流窗口内各会话最近一次流式活动时刻（重排即清空） */
+const activityAtBySession = new Map<string, number>();
+/** 窗口内活动后的到期兜底：活动落在窗口内且随后静默时，到期仍要补一次重排，
+ *  否则该次上浮要等下一次任意活动才兑现 */
+let resortTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 记一笔流式活动：窗口已过期=立即重排；窗口内=记表+安排到期兜底（不换位）。
+ *  delta flush 的记表在 flushDeltaBuffer 内做（那里才知道各 sid），此处只管节流判定 */
+function noteSessionActivity(): void {
+  const now = Date.now();
+  if (now - lastResortAt >= resortIntervalMs) {
+    resortSessions();
+    return;
+  }
+  if (!resortTimer) {
+    resortTimer = setTimeout(() => {
+      resortTimer = null;
+      resortSessions();
+    }, lastResortAt + resortIntervalMs - now);
+  }
+}
+
+/** 稳定重排：有效活动时刻 = updatedAt 与窗口内流式活动取较新。仅当确有行的
+ *  有效时刻比它前面的行新（顺序真的过期）才换 store 引用并回填 updatedAt，
+ *  常态零重渲 */
+function resortSessions(): void {
+  lastResortAt = Date.now();
+  if (resortTimer) {
+    clearTimeout(resortTimer);
+    resortTimer = null;
+  }
+  useAgentStore.setState((s) => {
+    const act = (m: AgentSessionMeta) => Math.max(m.updatedAt, activityAtBySession.get(m.id) ?? 0);
+    let stale = false;
+    for (let i = 1; i < s.sessions.length; i += 1) {
+      if (act(s.sessions[i]) > act(s.sessions[i - 1])) {
+        stale = true;
+        break;
+      }
+    }
+    if (!stale) return s;
+    const sessions = [...s.sessions]
+      .sort((a, b) => act(b) - act(a))
+      .map((m) => (activityAtBySession.has(m.id) ? { ...m, updatedAt: act(m) } : m));
+    return { sessions };
+  });
+  activityAtBySession.clear();
+}
+
+/** 仅走查夹具用：注入短节流窗口并把窗口基线拉到当下（真实应用恒 30s），测完须还原 */
+export function setResortIntervalForTest(ms: number): void {
+  resortIntervalMs = ms;
+  lastResortAt = Date.now();
+  if (resortTimer) {
+    clearTimeout(resortTimer);
+    resortTimer = null;
+  }
+  activityAtBySession.clear();
 }
 
 /** 追加/合并流式增量：尾部同 channel 且未闭合 → 拼接；切换 channel 时闭合上一段（如 reasoning→正文） */
@@ -1372,6 +1451,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   },
 
   resumeTurn: (sessionId) => {
+    // 已处置消隐（2026-12-20 用户报修「重试了错误卡还挂在那」）：续跑受理即隐藏本
+    // 会话未处置的回合级错误卡（最末一张；历史轮的旧卡不在续跑入口旁，保持可见）。
+    // 失败重演时 error 事件会落新卡，不会因为消隐而看不到
+    set((s) => {
+      const list = s.streams[sessionId];
+      if (!list) return s;
+      let idx = -1;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        const it = list[i];
+        if (it.kind === 'error' && !it.dismissed) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) return s;
+      const next = [...list];
+      const hit = next[idx]!;
+      if (hit.kind === 'error') next[idx] = { ...hit, dismissed: true };
+      return { streams: { ...s.streams, [sessionId]: next } };
+    });
     void bridge.resume(sessionId).catch((err: unknown) => {
       const text = err instanceof Error ? err.message : String(err);
       set((s) => ({
@@ -1651,6 +1750,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) => {
       switch (event.type) {
         case 'streamDone': {
+          // 每步收口也是一次会话活动（30s 节流重排表记一笔；长思考/长工具的步进
+          // 由此把会话带上浮）——记表在 reducer 内做（事件泵的流控逻辑不得在
+          // reducer 前 setState，zustand 嵌套 set 会错乱中间态）
+          activityAtBySession.set(event.sessionId, Date.now());
           const list = bumpLlmCalls(closeStreaming(s.streams[event.sessionId] ?? []));
           const prev = s.usageBySession[event.sessionId];
           // D36：cached/model 随 usage 一并替换（同一轮多步=最后一次调用为准）

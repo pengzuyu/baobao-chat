@@ -29,7 +29,7 @@ interface H44 {
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConfigProvider } from 'antd';
-import { useAgentStore } from './features/agent/store/agent';
+import { useAgentStore, setResortIntervalForTest } from './features/agent/store/agent';
 import type { AgentSessionMeta, AgentWorkspaceInfo } from './features/agent/bridge/types';
 import { AgentSessionList } from './features/agent/components/AgentSessionList';
 import { antdThemeFrom, cssVarsFrom, type ThemeScheme } from './shared/ui/themeConstants';
@@ -90,8 +90,16 @@ const BASE_SESSIONS: AgentSessionMeta[] = [
   sess({ id: 'sess-p1a', title: '我需要重新打phebs插件包，url填hf-mirror端点，包名保持 0.3.0', workspace: '/code/baobap-chat-plugin', status: 'running', updatedAt: NOW - 5 * 60_000 }),
   sess({ id: 'sess-p1b', title: '修复清单导出', workspace: '/code/baobap-chat-plugin', updatedAt: NOW - 30 * H }),
   sess({ id: 'sess-p2a', title: '我在内网中部署了这个服务，现在要接 OIDC 单点登录', workspace: '/code/phebs', status: 'waiting_permission', updatedAt: NOW - 20 * 60_000 }),
+  // S13 排序断言用：兜底项目里一条很旧的会话，S14 对它派发 stream.delta（状态不变
+  // =不即时换位）——30s 节流到期前位置不动、updatedAt 已刷新，节流后应上浮到列表首行
   sess({ id: 'sess-fb1', title: '这是只出现在会话里的兜底项目（未登记）', workspace: '/code/fallback-proj', updatedAt: NOW - 8 * H }),
   sess({ id: 'sess-x1a', title: 'hi', workspace: '/code/xiaohailing-aiops', updatedAt: NOW - 3 * 24 * H }),
+  // S13 徽标断言用：phebs 组内深处（「加载更多」之后）挂 running——展开态的
+  // phebs 也应出「1 运行中」徽标（可见性缺口在折叠计数之外还有加载更多）
+  ...Array.from({ length: 5 }, (_, i) =>
+    sess({ id: `sess-p2f${i + 1}`, title: `phebs 历史会话 ${i + 1}`, workspace: '/code/phebs', updatedAt: NOW - (6 + i * 0.2) * H }),
+  ),
+  sess({ id: 'sess-p2b', title: 'phebs 深处的运行会话（加载更多之后）', workspace: '/code/phebs', status: 'running', updatedAt: NOW - 7 * H }),
   sess({ id: 'sess-d1', title: '与张三的对话', form: 'embedded', updatedAt: NOW - 6 * H }),
   ...Array.from({ length: 7 }, (_, i) =>
     sess({ id: `sess-t${i + 1}`, title: `任务会话 ${i + 1}：数据导出脚本`, status: i === 0 ? 'subagent_fanout' : i === 6 ? 'waiting_clarify' : 'idle', updatedAt: NOW - (i + 1) * H }),
@@ -147,17 +155,17 @@ async function runAll(remount: () => void) {
   const projRows = dom.projectRows();
   const monos = dom.monograms();
 
-  // S1 三层结构（2026-12-03 修订：字母块退役、+ 居右——项目行=名称 → + → ⋯ → 折叠箭头）
-  const orderOk = projRows.every(
-    (r) =>
-      r.children[0]?.tagName === 'SPAN' && // 项目名第一
-      r.children[1]?.querySelector('button[title="在本项目新建会话"]') !== null || r.children[1]?.tagName === 'BUTTON',
-  );
+  // S1 三层结构（2026-12-03 修订：字母块退役、+ 居右——项目行=名称 → + → ⋯ → 折叠箭头；
+  // 2026-12-19 起名称与 + 之间可插活动徽标（阻塞/运行），序断言改用按钮相对序）
   const plusIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && c.querySelector('button, [title="在本项目新建会话"]') || (c.tagName === 'BUTTON' && (c as HTMLButtonElement).title === '在本项目新建会话')));
   const dotsIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && (c as HTMLButtonElement).title.startsWith('项目操作')));
-  const orderRight = projRows.every((_, i) => plusIdx[i] > 0 && dotsIdx[i] > plusIdx[i]);
+  const orderOk = projRows.every(
+    (r, i) =>
+      r.children[0]?.tagName === 'SPAN' && // 项目名第一
+      plusIdx[i] > 0 && dotsIdx[i] > plusIdx[i],
+  );
   log(
-    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · 名称在前→+→⋯ ${ok(orderRight && orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
+    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · 名称在前→+→⋯ ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
   );
 
   // S2（修订）：字母块退役后无颜色断言——改为「项目行名称区右键也能出菜单」通道校验
@@ -280,8 +288,12 @@ async function runAll(remount: () => void) {
   await sleep(600);
   log(`S10 ⋯=右键：项目⋯菜单项齐全 ${ok(['reveal', 'new-session', 'copy-path', 'info', 'forget'].every((a) => dotsActs.includes(a)))} · ⋯→项目详情 ${ok(dm.includes('phebs'))}`);
 
-  // S11 加载更多 + 折叠回归（任务区 7 条 → 5+加载更多）
-  const moreLabel = [...document.querySelectorAll('.bbc-agent-menu li.ant-menu-item')].find((li) => li.textContent?.includes('加载更多')); // 限 item 行——分组容器 li.ant-menu-item-group 也含该文字，点它无效
+  // S11 加载更多 + 折叠回归（任务区 7 条 → 5+加载更多；2026-12-19 起 phebs 组也有
+  // 「加载更多」——任务区平铺无 ant-menu-sub 包装，取「任务会话 5」行之后的那个）
+  const allMore = [...document.querySelectorAll('.bbc-agent-menu li.ant-menu-item')].filter((li) => li.textContent?.includes('加载更多'));
+  const taskFiveRow = [...document.querySelectorAll('.bbc-agent-menu li.ant-menu-item')].find((li) => li.textContent?.includes('任务会话 5'));
+  const taskFiveIdx = taskFiveRow ? allMore.findIndex((li) => !!(li.compareDocumentPosition(taskFiveRow) & Node.DOCUMENT_POSITION_PRECEDING)) : -1;
+  const moreLabel = taskFiveIdx >= 0 ? allMore[taskFiveIdx] : allMore[allMore.length - 1];
   const taskRowsBefore = rows.filter((r) => r.textContent?.includes('任务会话')).length;
   (moreLabel as HTMLElement | null)?.click();
   await sleep(600);
@@ -324,8 +336,71 @@ async function runAll(remount: () => void) {
   const t7VisibleAfter = !!dom.sessionRows().find((r) => r.textContent?.includes('任务会话 7'));
   const selAfterTask = calls.select[calls.select.length - 1];
   log(
-    `S12 阻塞汇总：列表头「2 待处理」 ${ok(headText0.startsWith('2 待处理'))} · phebs 展开无徽标 ${ok(phebsBadge0 === 0)} · 折叠后出徽标 ${ok(phebsBadgeText === '1 待处理')} · 点徽标展开+选中 ${ok(phebsReopened && selAfterProject === 'sess-p2a')} · 任务区头徽标 ${ok(!!taskHeadBadge)} · 点击放开第 7 条 ${ok(!t7VisibleBefore && t7VisibleAfter)} +选中 ${ok(selAfterTask === 'sess-t7')} ｜ badges=${headText0} sel=${selAfterProject},${selAfterTask}`,
+    `S12 阻塞汇总：列表头「2 待处理」 ${ok(headText0.startsWith('2 待处理'))} · phebs 展开无阻塞徽标 ${ok(phebsBadge0 === 0)} · 折叠后出徽标 ${ok(phebsBadgeText === '1 待处理')} · 点徽标展开+选中 ${ok(phebsReopened && selAfterProject === 'sess-p2a')} · 任务区头徽标 ${ok(!!taskHeadBadge)} · 点击放开第 7 条 ${ok(!t7VisibleBefore && t7VisibleAfter)} +选中 ${ok(selAfterTask === 'sess-t7')} ｜ badges=${headText0} sel=${selAfterProject},${selAfterTask}`,
   );
+
+  // S13 项目活动徽标（2026-12-19「折叠了不知道哪个项目中有运行的会话」）：
+  // 数据=phebs 组内 sess-p2b(running, updatedAt NOW-7H，第 8 条=「加载更多」之后，
+  // 初始限 5 条不可见) + baobap 组 sess-p1a(running，组内第 1=展开可见)。
+  // ①列表头「1 运行中」主色徽标 ②baobap 展开=行内呼吸点自解释、无运行徽标
+  // ③baobap 折叠→「1 运行中」徽标，与阻塞徽标并排可辨 ④phebs 展开（sess-p2b
+  // 被「加载更多」收起）→ 仍出「1 运行中」 ⑤点 phebs 徽标=放开加载更多、
+  // sess-p2b 行可见且选中 ⑥运行徽标不混入阻塞计数（列表头两徽标并存）
+  await apply('all');
+  remount();
+  await sleep(500);
+  resetCalls();
+  const runBadge = (scope: ParentNode = document) => [...scope.querySelectorAll('[data-testid="agent-run-badge"]')] as HTMLElement[];
+  const runHead = runBadge().find((b) => b.textContent?.includes('运行中'));
+  log(`S13a 全局运行徽标：列表头「1 运行中」 ${ok(runHead?.textContent === '1 运行中')} ｜ ${(runBadge().map((b) => b.textContent)).join(',')}`);
+  const baoRow = dom.projectRows().find((r) => r.textContent?.includes('baobap-chat-plugin'));
+  const baoTitle = baoRow?.closest('.ant-menu-submenu-title') as HTMLElement | null;
+  baoTitle?.click(); // 折叠 baobap（组内 p1a 运行中原本可见）
+  await sleep(500);
+  const baoRowAfter = dom.projectRows().find((r) => r.textContent?.includes('baobap-chat-plugin'));
+  const baoRunBadge = baoRowAfter ? (baoRowAfter.querySelector('[data-testid="agent-run-badge"]') as HTMLElement | null) : null;
+  const baoBlockedBadge = baoRowAfter ? (baoRowAfter.querySelector('[data-testid="agent-blocked-badge"]') as HTMLElement | null) : null;
+  log(`S13b baobap 折叠：出「1 运行中」 ${ok(baoRunBadge?.textContent === '1 运行中')} · 不误出阻塞徽标 ${ok(!baoBlockedBadge)}`);
+  // phebs 展开（初始展开），sess-p2b 在「加载更多」之后——仍应出运行徽标
+  const phebsRowS13 = dom.projectRows().find((r) => r.textContent?.includes('phebs'));
+  const phebsRunBadge0 = phebsRowS13 ? (phebsRowS13.querySelector('[data-testid="agent-run-badge"]') as HTMLElement | null) : null;
+  log(`S13c phebs 展开+深处会话被加载更多收起：仍出「1 运行中」 ${ok(phebsRunBadge0?.textContent === '1 运行中')}`);
+  phebsRunBadge0?.click();
+  await sleep(500);
+  const p2bRow = dom.sessionRows().find((r) => r.textContent?.includes('phebs 深处的运行会话'));
+  log(`S13d 点 phebs 运行徽标：sess-p2b 行放开可见 ${ok(!!p2bRow)} · 且选中 ${ok(calls.select[calls.select.length - 1] === 'sess-p2b')}`);
+
+  // S14 排序节流（2026-12-19「按最新更新时间排序但不能实时」）：短窗口注入后对
+  // 兜底项目旧会话 sess-fb1（列表倒数区）派发 stream.delta——①窗口内位置不动、
+  // updatedAt 不刷新（store 引用稳定，列表不陪跑）②窗口到期一次重排：fb1 上浮到
+  // 会话行首位、updatedAt 已刷新 ③窗口内多次 delta 只重排一次。测完还原 30s 窗口。
+  // 先预热一次空窗口重排（对齐真实应用「窗口在持续消耗」的常态——否则首条 delta
+  // 即触发立即重排，测不出节流）
+  setResortIntervalForTest(600);
+  await apply('all');
+  remount();
+  await sleep(600);
+  // 窗口预热：任何一次活动都会立即重排一次（真实应用窗口在持续消耗，注入点即基线）
+  useAgentStore.getState().handleEvent({ type: 'streamDelta', sessionId: 'sess-d1', seq: 0, delta: 'warm ', channel: 'text' });
+  await sleep(500); // 400 冲刷 + 余量
+  const store = useAgentStore.getState();
+  const fb1Before = store.sessions.find((s) => s.id === 'sess-fb1')!;
+  const fb1IdxBefore = store.sessions.findIndex((s) => s.id === 'sess-fb1');
+  for (let i = 0; i < 3; i += 1) {
+    useAgentStore.getState().handleEvent({ type: 'streamDelta', sessionId: 'sess-fb1', seq: i, delta: `排字节${i} `, channel: 'text' });
+    await sleep(40);
+  }
+  // 窗口内：3 次 delta 已缓冲未冲刷（或在 600ms 窗口内冲刷）——位置与 updatedAt 均未动
+  const storeMid = useAgentStore.getState();
+  const fb1IdxMid = storeMid.sessions.findIndex((s) => s.id === 'sess-fb1');
+  const deltaLines = dom.sessionRows().filter((r) => r.textContent?.includes('兜底项目')).length;
+  log(`S14a 窗口内不实时换位：位置不变 ${ok(fb1IdxMid === fb1IdxBefore)}（${fb1IdxBefore}→${fb1IdxMid}）· updatedAt 未刷新 ${ok(storeMid.sessions[fb1IdxMid].updatedAt === fb1Before.updatedAt)} · 行仍可见 ${ok(deltaLines === 1)}`);
+  await sleep(1200); // 等窗口到期兜底重排（含缓冲的 delta flush 触发）
+  const storeAfter = useAgentStore.getState();
+  const fb1IdxAfter = storeAfter.sessions.findIndex((s) => s.id === 'sess-fb1');
+  const firstRow = dom.sessionRows()[0]?.textContent ?? '';
+  log(`S14b 窗口到期一次上浮：fb1 到会话行首位 ${ok(fb1IdxAfter === 0 && firstRow.includes('兜底项目'))}（idx=${fb1IdxAfter}）· updatedAt 已刷新 ${ok(storeAfter.sessions[0].updatedAt > fb1Before.updatedAt)} · 兜底项目组排最前 ${ok((dom.projectRows()[0]?.textContent ?? '').includes('fallback-proj'))}`);
+  setResortIntervalForTest(30_000);
 
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }

@@ -498,6 +498,24 @@ async function runStore() {
   );
   const e = useAgentStore.getState().streams.s1?.at(-1);
   log(`S1 直播错误事件：结构化详情进流 ${ok(e?.kind === 'error' && e.detail?.reason === 'auth' && e.detail.httpStatus === 401 && e.detail.providerId === 'prov-a')}`);
+  // S5 续跑消隐（2026-12-20 报修「重试了错误卡还挂在那」）：resumeTurn 置 dismissed。
+  // S5c 换模型同步会话模型（输入框 chip 数据源 modelBySession）：switchModelFor 落表
+  useAgentStore.getState().resumeTurn('s1');
+  const dismissed = (useAgentStore.getState().streams.s1 ?? []).find((it) => it.kind === 'error');
+  log(`S5 续跑消隐：错误卡置已处置 ${ok(dismissed?.kind === 'error' && dismissed.dismissed === true)}`);
+  await useAgentStore.getState().switchModelFor('s1', 'p:prov-b:qwen3:8b');
+  const afterSwitch = useAgentStore.getState();
+  log(`S5c 换模型同步：会话模型落表（输入框 chip 数据源） ${ok(afterSwitch.modelBySession.s1 === 'p:prov-b:qwen3:8b')} · 常用模型跟随 ${ok(afterSwitch.modelPref === 'p:prov-b:qwen3:8b')}`);
+  // S5b 续跑失败（运行时拒 8002）：消隐不回滚，出「无法续跑」系统行兜底
+  setFakeInvoke((cmd) => (cmd === 'agent_resume' ? Promise.reject(new Error('8002 上一回合已结束')) : undefined));
+  const s1b = { id: 's1', title: '会话一', workspace: '', mode: 'auto-edit' as const, status: 'idle' as const, createdAt: 1, updatedAt: 1 };
+  const s2b = { ...s2, mode: 'auto-edit' as const, status: 'error' as const };
+  useAgentStore.setState({ sessions: [s1b, s2b], streams: { ...useAgentStore.getState().streams, s1: [{ kind: 'error', key: 'e-1', code: 8011, message: 'x', fatal: false, turn: { reason: 'gateway_rejected', steps: 1, attempts: 0, resumable: true }, detail: { reason: 'timeout' } }] } as never });
+  useAgentStore.getState().resumeTurn('s1');
+  await sleep(200);
+  const s1stream = useAgentStore.getState().streams.s1 ?? [];
+  log(`S5b 续跑被拒：卡已消隐 ${ok((s1stream.find((it) => it.kind === 'error') as { dismissed?: boolean } | undefined)?.dismissed === true)} · 出「无法续跑」提示 ${ok(s1stream.some((it) => it.kind === 'system' && it.text.includes('无法续跑')))}`);
+  setFakeInvoke(null);
   handle({ type: 'compactionEvent', sessionId: 's1', phase: 'done', freedTokens: 1200, degraded: true, degradedReason: '密钥无效或无权限（HTTP 401）' });
   const c = useAgentStore.getState().streams.s1?.at(-1);
   handle({ type: 'modelSwitched', sessionId: 's1', reason: 'stale' });

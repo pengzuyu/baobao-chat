@@ -45,9 +45,9 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Badge, ConfigProvider, Descriptions, Flex, Input, Menu, message, Modal, Tag, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, ShieldAlert, Trash2, Zap } from 'lucide-react';
 import type { AgentSessionMeta, AgentWorkspaceInfo } from '../bridge/types';
-import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS, blockedStatusText, isBlockedStatus } from '../bridge/types';
+import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS, blockedStatusText, isBlockedStatus, isRunningStatus } from '../bridge/types';
 import { Button } from '../../../shared/ui/Button';
 import { revealPath } from '../../../shared/attachments';
 import { formatFullTime, formatListTime } from '../../../shared/utils/time';
@@ -190,6 +190,52 @@ function BlockedBadge({ count, onClick, title }: { count: number; onClick?: () =
     >
       <ShieldAlert size={11} aria-hidden />
       {count} 待处理
+    </span>
+  );
+  return onClick ? (
+    <span
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+    >
+      {body}
+    </span>
+  ) : (
+    body
+  );
+}
+
+/** 「N 运行中」项目活动徽标（2026-12-19 用户报修「折叠了不知道哪个项目中有运行的
+ *  会话」）：与 BlockedBadge 同一套折叠兜底口径，覆盖 running/subagent_fanout——
+ *  阻塞（待审批/待选择）之外的另一半活跃态。主色实底（与行内呼吸点同色系；
+ *  warning 实底留给阻塞徽标，两徽标同行时可辨）。count=0 不渲染；onClick 缺省=
+ *  纯展示 */
+function RunBadge({ count, onClick, title }: { count: number; onClick?: () => void; title?: string }) {
+  const { token } = theme.useToken();
+  if (count <= 0) return null;
+  const body = (
+    <span
+      data-testid="agent-run-badge"
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: 3,
+        flexShrink: 0,
+        padding: '0 6px',
+        borderRadius: 9,
+        lineHeight: '16px',
+        fontSize: 11,
+        fontWeight: 500,
+        color: '#fff',
+        background: token.colorPrimary,
+        whiteSpace: 'nowrap',
+        cursor: onClick ? 'pointer' : 'default',
+      }}
+      title={title ?? `${count} 个会话运行中`}
+    >
+      <Zap size={11} aria-hidden />
+      {count} 运行中
     </span>
   );
   return onClick ? (
@@ -666,6 +712,16 @@ export const AgentSessionList = memo(function AgentSessionList({
   // 定位到行，而不是被选中却藏在「加载更多」后面）。组内顺序=各自原序（最近活动在前）
   const blockedOf = (list: AgentSessionMeta[]) => list.filter((s) => isBlockedStatus(s.status));
   const blockedTotal = sessions.filter((s) => isBlockedStatus(s.status)).length;
+  /** 运行中会话（2026-12-19）：项目行徽标口径——只兜折叠/「加载更多」收起的可见性缺口 */
+  const runningOf = (list: AgentSessionMeta[]) => list.filter((s) => isRunningStatus(s.status));
+  /** 项目行活动徽标直达（与阻塞同款动作）：展开组、放开「加载更多」到目标行、选中 */
+  const goActiveInProject = (g: ProjectGroup, target: AgentSessionMeta) => {
+    setCollapsed((prev) => ({ ...prev, [g.path]: false }));
+    persistProjectFolds({ ...collapsed, [g.path]: false });
+    const idx = g.sessions.indexOf(target);
+    if (idx >= 0) setSessionLimits((prev) => ({ ...prev, [projKey(g.path)]: Math.max(prev[projKey(g.path)] ?? INITIAL_SESSION_LIMIT, idx + 1) }));
+    onSelect(target.id);
+  };
   const goBlocked = (groupKey: string | null, list: AgentSessionMeta[], target?: AgentSessionMeta) => {
     const hit = target ?? blockedOf(list)[0];
     if (!hit) return;
@@ -917,16 +973,33 @@ export const AgentSessionList = memo(function AgentSessionList({
                     >
                       {g.name}
                     </span>
-                    {/* 折叠时项目下的阻塞会话不可见——行右出计数兜住（展开后行内 chip 自解释） */}
-                    {isOpen(g) ? null : (() => {
-                      const blocked = blockedOf(g.sessions);
-                      return blocked.length > 0 ? (
-                        <BlockedBadge
-                          count={blocked.length}
-                          onClick={() => openBlockedInProject(g)}
-                          title={`${blocked.map((s) => `${s.title}（${blockedStatusText(s.status)}）`).join('\n')}`}
-                        />
-                      ) : null;
+                    {/* 折叠时项目下的活跃会话不可见——行右出徽标兜住（2026-12-19）：
+                        阻塞=「N 待处理」warning，运行=「N 运行中」主色；展开后行内
+                        呼吸点/chip 自解释，但「加载更多」收起的运行会话仍不可见——
+                        visibleCut 内仍活跃才出徽标（点击直达该行） */}
+                    {(() => {
+                      const cut = isOpen(g) ? limitOf(projKey(g.path)) : 0;
+                      const hidden = g.sessions.slice(cut);
+                      const blocked = blockedOf(hidden);
+                      const running = runningOf(hidden);
+                      return (
+                        <>
+                          {blocked.length > 0 ? (
+                            <BlockedBadge
+                              count={blocked.length}
+                              onClick={() => openBlockedInProject(g, blocked[0])}
+                              title={`${blocked.map((s) => `${s.title}（${blockedStatusText(s.status)}）`).join('\n')}`}
+                            />
+                          ) : null}
+                          {running.length > 0 ? (
+                            <RunBadge
+                              count={running.length}
+                              onClick={() => goActiveInProject(g, running[0])}
+                              title={`${running.map((s) => `${s.title}（运行中）`).join('\n')}`}
+                            />
+                          ) : null}
+                        </>
+                      );
                     })()}
                     <Button
                       variant="text"

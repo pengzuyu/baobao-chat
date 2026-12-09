@@ -261,6 +261,9 @@ export function renderStreamItems(
       case 'system':
         return <SystemRow key={item.key} text={item.text} summary={item.summary} />;
       case 'error':
+        // 已处置（续跑后消隐，2026-12-20）：不渲染整卡——重试入口在卡上，点了还
+        // 挂着很难看；失败重演时 error 事件另落新卡，不影响可见性
+        if (item.dismissed) return null;
         return (
           <ErrorRow
             key={item.key}
@@ -341,16 +344,17 @@ export const TurnBlock = memo(
     );
     const lastAnswer = lastAnswerIdx >= 0 ? (items[lastAnswerIdx] as Extract<StreamItem, { kind: 'agentText' }>) : null;
 
-    const turnFailed = items.some((it) => it.kind === 'error');
+    const turnFailed = items.some((it) => it.kind === 'error' && !it.dismissed);
     // 用户中断收口（2026-12-02）：流尾的「已停止」提示行带 reason 标记——中断的回合
     // 不是完成，折叠行不打绿勾（与提示行自相矛盾），换停止图标
     const turnInterrupted = items.some((it) => it.kind === 'system' && it.reason === 'user-interrupt');
-    // 未决审批/提问/错误不可折叠藏起（口径延续）
+    // 未决审批/提问/错误不可折叠藏起（口径延续）；已处置（dismissed）的错误卡
+    // 照旧渲染层消隐，不把折叠行钉住
     const hasBlocking = processItems.some(
       (it) =>
         (it.kind === 'permission' && it.outcome === null) ||
         (it.kind === 'clarify' && it.answer === null) ||
-        it.kind === 'error',
+        (it.kind === 'error' && !it.dismissed),
     );
 
     // 统计文案单一来源：stagesFromStream + agentStatsText（与 IM 卡同算法；
