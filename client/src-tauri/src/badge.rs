@@ -22,16 +22,36 @@ const BADGE_SIZE: usize = 32;
 /// 5×7 点阵数字字模（行优先，bit 4=最左列）
 #[cfg(any(target_os = "windows", test))]
 const DIGIT_GLYPHS: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
-    [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111], // 2
-    [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110], // 3
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
-    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], // 6
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ], // 0
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ], // 1
+    [
+        0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+    ], // 2
+    [
+        0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
+    ], // 3
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ], // 4
+    [
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ], // 5
+    [
+        0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+    ], // 6
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ], // 7
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ], // 8
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+    ], // 9
 ];
 
 /// 角标 32×32 RGBA：红圆底 + 白色数字（居中，两位数间 2px 间隙）。
@@ -100,16 +120,16 @@ static LAST_BADGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 
 #[tauri::command]
 pub fn win_set_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String> {
-    use tauri::Manager;
     use std::sync::atomic::Ordering;
+    use tauri::Manager;
     let count = count.min(BADGE_CAP);
     let prev = LAST_BADGE.swap(count, Ordering::Relaxed);
     if count == prev {
         return Ok(()); // 幂等：前端重复调用零副作用
     }
     let flash = count > prev; // 是否真失焦由平台路径用前台窗口复核
-    // 主线程执行：macOS AppKit 必须主线程；Windows 顺带对齐（COM apartment 已由
-    // tao 事件循环初始化，主线程重入拿 S_FALSE 即可）
+                              // 主线程执行：macOS AppKit 必须主线程；Windows 顺带对齐（COM apartment 已由
+                              // tao 事件循环初始化，主线程重入拿 S_FALSE 即可）
     let app = window.app_handle().clone();
     window
         .run_on_main_thread(move || platform_set_badge(&app, count, flash))
@@ -140,8 +160,8 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
     };
     use windows::Win32::UI::Shell::ITaskbarList3;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_ALL,
-        FLASHW_TIMERNOFG, HICON,
+        DestroyIcon, FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG,
+        HICON,
     };
 
     // windows crate 0.62 未生成 shell 类 GUID（老 winapi 才有），手写 CLSID_TaskbarList
@@ -210,8 +230,7 @@ fn platform_set_badge(app: &tauri::AppHandle, count: u32, flash: bool) {
 #[cfg(target_os = "windows")]
 fn icon_from_rgba(rgba: &[u8]) -> Result<windows::Win32::UI::WindowsAndMessaging::HICON, String> {
     use windows::Win32::Graphics::Gdi::{
-        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER,
-        DIB_RGB_COLORS,
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
 

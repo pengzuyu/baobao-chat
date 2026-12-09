@@ -297,7 +297,9 @@ pub fn sys_paths_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
 /// 会话 workspace 拼好绝对路径才调此处）
 fn expand_reveal_target(trimmed: &str) -> PathBuf {
     if trimmed == "~" {
-        return std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/"));
+        return std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/"));
     }
     if let Some(rest) = trimmed.strip_prefix("~/") {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
@@ -312,8 +314,14 @@ mod reveal_tests {
 
     #[test]
     fn absolute_passes_through() {
-        assert_eq!(expand_reveal_target("/Users/x/a b.txt"), std::path::PathBuf::from("/Users/x/a b.txt"));
-        assert_eq!(expand_reveal_target("src/a.rs"), std::path::PathBuf::from("src/a.rs"));
+        assert_eq!(
+            expand_reveal_target("/Users/x/a b.txt"),
+            std::path::PathBuf::from("/Users/x/a b.txt")
+        );
+        assert_eq!(
+            expand_reveal_target("src/a.rs"),
+            std::path::PathBuf::from("src/a.rs")
+        );
     }
 
     #[test]
@@ -325,7 +333,10 @@ mod reveal_tests {
         assert!(got.ends_with("Desktop/a.txt"), "{got:?}");
         assert_eq!(expand_reveal_target("~"), std::path::PathBuf::from(&home));
         // `~user/` 不是本机语义，原样不当波浪线展开
-        assert_eq!(expand_reveal_target("~x/a"), std::path::PathBuf::from("~x/a"));
+        assert_eq!(
+            expand_reveal_target("~x/a"),
+            std::path::PathBuf::from("~x/a")
+        );
     }
 
     #[test]

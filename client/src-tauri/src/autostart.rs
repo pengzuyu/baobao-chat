@@ -204,7 +204,10 @@ mod platform {
 
         #[test]
         fn run_value_quotes_exe_path() {
-            assert_eq!(run_value(r"C:\Apps\BaobaoChat.exe"), r#""C:\Apps\BaobaoChat.exe""#);
+            assert_eq!(
+                run_value(r"C:\Apps\BaobaoChat.exe"),
+                r#""C:\Apps\BaobaoChat.exe""#
+            );
         }
 
         #[test]
@@ -233,7 +236,9 @@ mod platform {
 
     /// XML 文本转义（路径含 & < > 时 plist 才合法）
     fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
 
     /// LaunchAgent plist 正文
@@ -296,9 +301,14 @@ mod platform {
 
         #[test]
         fn launch_agent_runs_exe_at_login_in_gui_session_only() {
-            let body = launch_agent("com.baobaochat.client", "/Applications/BaobaoChat.app/Contents/MacOS/BaobaoChat");
+            let body = launch_agent(
+                "com.baobaochat.client",
+                "/Applications/BaobaoChat.app/Contents/MacOS/BaobaoChat",
+            );
             assert!(body.contains("<key>Label</key>\n\t<string>com.baobaochat.client</string>"));
-            assert!(body.contains("<string>/Applications/BaobaoChat.app/Contents/MacOS/BaobaoChat</string>"));
+            assert!(body.contains(
+                "<string>/Applications/BaobaoChat.app/Contents/MacOS/BaobaoChat</string>"
+            ));
             assert!(body.contains("<key>RunAtLoad</key>\n\t<true/>"));
             assert!(body.contains("<string>Aqua</string>"));
             // 不设 KeepAlive：退出应用后 launchd 不得再拉起
@@ -315,7 +325,8 @@ mod platform {
         /// 删除 → 文件不在；删除幂等（本就不存在不报错）
         #[test]
         fn write_remove_roundtrip_on_real_filesystem() {
-            let tmp = std::env::temp_dir().join(format!("bbc-autostart-test-{}", std::process::id()));
+            let tmp =
+                std::env::temp_dir().join(format!("bbc-autostart-test-{}", std::process::id()));
             let path = tmp.join("Library/LaunchAgents/com.baobaochat.client.plist");
             let exe = "/Applications/BaobaoChat.app/Contents/MacOS/BaobaoChat";
 
@@ -419,7 +430,8 @@ mod platform {
         /// 删除 → 文件不在；删除幂等（本就不存在不报错）
         #[test]
         fn write_remove_roundtrip_on_real_filesystem() {
-            let tmp = std::env::temp_dir().join(format!("bbc-autostart-test-{}", std::process::id()));
+            let tmp =
+                std::env::temp_dir().join(format!("bbc-autostart-test-{}", std::process::id()));
             let path = tmp.join("autostart/com.baobaochat.client.desktop");
 
             remove_entry(&path).unwrap(); // 不存在也成功

@@ -330,7 +330,10 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
     let state = read_state(&root);
     let versions = installed_versions(&root);
     let config = Value::Object(read_plugin_config(&root, &host.current_user().0));
-    let active_version = state.get("activeVersion").and_then(Value::as_str).unwrap_or("");
+    let active_version = state
+        .get("activeVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let (discovered, servers) = (!active_version.is_empty())
         .then(|| crate::agent_bridge::read_plugin_mcp_doc(&root.join(active_version)))
         .flatten()
@@ -687,8 +690,15 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
         return (Value::Array(vec![]), Value::Array(vec![]));
     };
     for (name, def) in map {
-        let kind = if def.get("url").is_some() { "http" } else { "stdio" };
-        let command = def.get("command").and_then(Value::as_str).map(str::to_string);
+        let kind = if def.get("url").is_some() {
+            "http"
+        } else {
+            "stdio"
+        };
+        let command = def
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let args: Vec<String> = def
             .get("args")
             .and_then(Value::as_array)
@@ -719,10 +729,7 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
             "args": args,
         }));
         // headers 值先收（secret=true），其余值后收（secret=false）——同名 headers 优先
-        for (secret, node) in [
-            (true, def.get("headers")),
-            (false, Some(def)),
-        ] {
+        for (secret, node) in [(true, def.get("headers")), (false, Some(def))] {
             let Some(node) = node else { continue };
             collect_config_keys(node, secret, &mut keys);
         }

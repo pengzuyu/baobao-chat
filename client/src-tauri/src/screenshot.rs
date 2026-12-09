@@ -55,7 +55,11 @@ fn load_hotkey_from(path: &std::path::Path) -> String {
     let saved = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("screenshot").and_then(|x| x.as_str()).map(String::from));
+        .and_then(|v| {
+            v.get("screenshot")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+        });
     saved.unwrap_or_else(|| DEFAULT_HOTKEY.to_string())
 }
 
@@ -82,7 +86,9 @@ pub fn register_hotkey(app: &AppHandle) {
     match parse_hotkey(&hotkey) {
         Ok(sc) => {
             if let Err(e) = app.global_shortcut().register(sc) {
-                crate::hlog!("[bbc-shot] 截图快捷键 {hotkey} 注册失败：{e}（可能已被其它应用占用）");
+                crate::hlog!(
+                    "[bbc-shot] 截图快捷键 {hotkey} 注册失败：{e}（可能已被其它应用占用）"
+                );
             }
         }
         Err(e) => crate::hlog!("[bbc-shot] {e}，截图快捷键未注册"),
@@ -137,7 +143,9 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
     //   （Retina 2×）——显示器矩形原样就是逻辑坐标，只有图像尺寸要除 scale；
     // - Windows：DEVMODE 的**物理**像素——矩形要除 scale 才是逻辑
     // Tauri cursor_position 两平台都是「逻辑 × 主屏 scale」的物理值，统一除主屏 scale
-    let cur = app.cursor_position().map_err(|e| format!("读取鼠标位置失败：{e}"))?;
+    let cur = app
+        .cursor_position()
+        .map_err(|e| format!("读取鼠标位置失败：{e}"))?;
     let mons = xcap::Monitor::all().map_err(|e| format!("枚举显示器失败：{e}"))?;
     let primary_sf = app
         .primary_monitor()
@@ -155,7 +163,11 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
         else {
             continue;
         };
-        let sf = if cfg!(target_os = "macos") { 1.0 } else { sf as f64 };
+        let sf = if cfg!(target_os = "macos") {
+            1.0
+        } else {
+            sf as f64
+        };
         let (lx, ly) = (x as f64 / sf, y as f64 / sf);
         let (lw, lh) = (w as f64 / sf, h as f64 / sf);
         if cur_x >= lx && cur_x < lx + lw && cur_y >= ly && cur_y < ly + lh {
@@ -194,9 +206,9 @@ struct Captured {
 fn capture_screen(picked: Option<(xcap::Monitor, f64, f64, f64, f64)>) -> Result<Captured, String> {
     let (mon, mon_x, mon_y, logical_w, logical_h) = picked.ok_or("无法定位鼠标所在的显示器")?;
     // 物理像素抓屏；macOS 未授权屏幕录制时这里得黑图/报错
-    let img = mon
-        .capture_image()
-        .map_err(|e| format!("抓屏失败：{e}（macOS 请到「系统设置 → 隐私与安全性 → 屏幕录制」允许本应用）"))?;
+    let img = mon.capture_image().map_err(|e| {
+        format!("抓屏失败：{e}（macOS 请到「系统设置 → 隐私与安全性 → 屏幕录制」允许本应用）")
+    })?;
     // 落临时 PNG：覆盖窗前端经 asset 协议读（convertFileSrc 走 tauri.localhost，大图
     // 不经 IPC base64——4K 屏一张 30MB+ 的 base64 会把 WebView 卡死）
     let dir = std::env::temp_dir().join("baobaochat-shot");
@@ -309,10 +321,7 @@ pub fn shot_chunk(data_base64: String) -> Result<usize, String> {
 /// `shot://done` 给主窗（只带路径+尺寸——成品字节不再走 IPC，主窗经 readPathFiles 读文件
 /// 插卡，与拖入本机文件同链路）
 #[tauri::command(async)]
-pub fn shot_finish(
-    app: AppHandle,
-    window: tauri::WebviewWindow,
-) -> Result<(), String> {
+pub fn shot_finish(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
     let bytes = std::mem::take(&mut *CHUNKS.lock().unwrap_or_else(|p| p.into_inner()));
     if bytes.is_empty() {
         return Err("截图数据为空".into());
@@ -435,7 +444,11 @@ mod tests {
         let p = dir.join("shortcut.json");
         // 无文件 → 默认
         assert_eq!(load_hotkey_from(&p), DEFAULT_HOTKEY);
-        std::fs::write(&p, serde_json::json!({ "screenshot": "Alt+Shift+KeyQ" }).to_string()).unwrap();
+        std::fs::write(
+            &p,
+            serde_json::json!({ "screenshot": "Alt+Shift+KeyQ" }).to_string(),
+        )
+        .unwrap();
         assert_eq!(load_hotkey_from(&p), "Alt+Shift+KeyQ");
         // 坏 JSON → 回落默认（不因一行坏配置丢键位）
         std::fs::write(&p, "{not json").unwrap();

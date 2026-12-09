@@ -232,7 +232,10 @@ impl Shared {
                     .as_array()
                     .map(|a| a.iter().filter_map(|t| t["audience"].as_str()).collect())
                     .unwrap_or_default();
-                crate::hlog!("[bbc-bridge] agent 票续签完成 {} 张 auds={auds:?}", auds.len());
+                crate::hlog!(
+                    "[bbc-bridge] agent 票续签完成 {} 张 auds={auds:?}",
+                    auds.len()
+                );
             }
             let mut env = json!({
                 "v": 1, "id": "h-renew", "type": "obo.token",
@@ -261,14 +264,15 @@ impl Shared {
         let mut audiences: Vec<Value> = {
             let a = self.audiences.lock().unwrap();
             a.iter()
-                .map(|(aud, scope)| {
-                    json!({ "aud": aud, "scope": scope })
-                })
+                .map(|(aud, scope)| json!({ "aud": aud, "scope": scope }))
                 .collect()
         };
         // 常驻兜底（服务端对重复 audience 1015 拒签 → 先去重再入）
         let resident = "bbc-corp";
-        if !audiences.iter().any(|a| a["aud"].as_str() == Some(resident)) {
+        if !audiences
+            .iter()
+            .any(|a| a["aud"].as_str() == Some(resident))
+        {
             audiences.push(json!({ "aud": resident, "scope": [] }));
         }
         let tickets = self.post_obo(access, audiences)?;
@@ -427,10 +431,10 @@ impl AgentHost {
                 user: Mutex::new((String::new(), String::new())),
                 spawn_lock: Mutex::new(()),
                 halted: AtomicBool::new(false),
-            audiences: Mutex::new(Vec::new()),
+                audiences: Mutex::new(Vec::new()),
                 plugin_tickets: Mutex::new(HashMap::new()),
                 plugin_ticket_lock: Mutex::new(()),
-        }),
+            }),
             bin,
             data_dir,
             gateway,
@@ -543,7 +547,8 @@ impl AgentHost {
         if old_root.exists() {
             std::fs::create_dir_all(new_root).map_err(|e| format!("目标目录创建失败: {e}"))?;
             let mut moved = 0usize;
-            for entry in std::fs::read_dir(&old_root).map_err(|e| format!("旧根读取失败: {e}"))? {
+            for entry in std::fs::read_dir(&old_root).map_err(|e| format!("旧根读取失败: {e}"))?
+            {
                 let entry = entry.map_err(|e| format!("旧根遍历失败: {e}"))?;
                 let name = entry.file_name();
                 if !name.to_string_lossy().starts_with("u-") || !entry.path().is_dir() {
@@ -699,7 +704,10 @@ impl AgentHost {
                     .as_array()
                     .map(|a| a.iter().filter_map(|t| t["audience"].as_str()).collect())
                     .unwrap_or_default();
-                crate::hlog!("[bbc-bridge] agent 票已下发 {} 张 auds={auds:?}", auds.len());
+                crate::hlog!(
+                    "[bbc-bridge] agent 票已下发 {} 张 auds={auds:?}",
+                    auds.len()
+                );
                 if let Err(e) = self.fire("obo.token", json!({ "tokens": tokens })) {
                     crate::hlog!("[bbc-bridge] agent 票下发失败（RT 未起？ready 重推兜底）: {e}");
                 }
@@ -1117,9 +1125,7 @@ impl AgentHost {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             child.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = child
-            .spawn()
-            .map_err(|e| format!("bbrt 启动失败: {e}"))?;
+        let mut child = child.spawn().map_err(|e| format!("bbrt 启动失败: {e}"))?;
         let stdin = child.stdin.take().ok_or("stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("stdout 不可用")?;
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -1559,8 +1565,8 @@ fn resolve_bbrt_bin() -> PathBuf {
         }
     }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")); // client/src-tauri
-    // Windows 产物带 .exe（与 sidecar_file_name 同规则）；不补后缀 exists 恒 false，
-    // Windows 移植后 dev 路径实际可用，漏后缀会误报「二进制不存在」
+                                                              // Windows 产物带 .exe（与 sidecar_file_name 同规则）；不补后缀 exists 恒 false，
+                                                              // Windows 移植后 dev 路径实际可用，漏后缀会误报「二进制不存在」
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     for rel in [
         "../../agent/target/debug/bbrt",
@@ -1983,9 +1989,10 @@ pub(crate) fn mcp_server_wire(
         };
         // 统一身份（D38 §5）：显式 x-bbc-auth 优先；旧 headers TOKEN 写法归一（拍板 12）。
         // 受众=该 server url（目的地即受众）；scope 声明透传（空=服务端按用户全量签）
-        let legacy = headers
-            .values()
-            .any(|v| v.as_str().map_or(false, |s| s.contains("${BBC_USER_TOKEN}")));
+        let legacy = headers.values().any(|v| {
+            v.as_str()
+                .map_or(false, |s| s.contains("${BBC_USER_TOKEN}"))
+        });
         let auth = def.get("x-bbc-auth").map(|a| {
             let scope = a
                 .get("scope")
@@ -2407,10 +2414,7 @@ mod tests {
         assert_eq!(host.user_data_dir().unwrap(), custom.join("u-7"));
         assert!(!crate::workspace_root::is_default_location(&dir));
         if !host.workspace_env_pinned() {
-            assert_eq!(
-                host.user_workspace().unwrap(),
-                custom.join("u-7/workspace")
-            );
+            assert_eq!(host.user_workspace().unwrap(), custom.join("u-7/workspace"));
         }
         assert_eq!(
             *seen.lock().unwrap().last().unwrap(),
@@ -2503,11 +2507,20 @@ mod tests {
             "url": "https://oa.company.internal/mcp",
             "x-bbc-auth": { "type": "obo", "scope": ["oa:read"] }
         });
-        let w = mcp_server_wire("oa", &def, "", &(String::new(), String::new()), &Default::default())
-            .expect("声明统一身份应出 wire");
+        let w = mcp_server_wire(
+            "oa",
+            &def,
+            "",
+            &(String::new(), String::new()),
+            &Default::default(),
+        )
+        .expect("声明统一身份应出 wire");
         let auth = &w["transport"]["auth"];
         assert_eq!(auth["type"], "obo");
-        assert_eq!(auth["audience"], "https://oa.company.internal/mcp", "受众=目的地");
+        assert_eq!(
+            auth["audience"], "https://oa.company.internal/mcp",
+            "受众=目的地"
+        );
         assert_eq!(auth["scope"][0], "oa:read");
     }
 
@@ -2518,12 +2531,20 @@ mod tests {
             "url": "https://hr.company.internal/mcp",
             "headers": { "Authorization": "Bearer ${BBC_USER_TOKEN}" }
         });
-        let w = mcp_server_wire("hr", &def, "", &(String::new(), String::new()), &Default::default())
-            .expect("旧写法应归一出 wire");
-        assert_eq!(w["transport"]["auth"]["audience"], "https://hr.company.internal/mcp");
+        let w = mcp_server_wire(
+            "hr",
+            &def,
+            "",
+            &(String::new(), String::new()),
+            &Default::default(),
+        )
+        .expect("旧写法应归一出 wire");
         assert_eq!(
-            w["transport"]["headers"]["Authorization"],
-            "Bearer ${BBC_USER_TOKEN}",
+            w["transport"]["auth"]["audience"],
+            "https://hr.company.internal/mcp"
+        );
+        assert_eq!(
+            w["transport"]["headers"]["Authorization"], "Bearer ${BBC_USER_TOKEN}",
             "headers 占位保留——RT 按受众票替换"
         );
     }
@@ -2563,13 +2584,11 @@ mod tests {
         )
         .expect("配置值引用平台凭证应出 wire");
         assert_eq!(
-            w["transport"]["headers"]["X-Api-Key"],
-            "k-${BBC_USER_TOKEN}",
+            w["transport"]["headers"]["X-Api-Key"], "k-${BBC_USER_TOKEN}",
             "CONFIG 替换后占位保留——RT 按受众票动态注入"
         );
         assert_eq!(
-            w["transport"]["auth"]["audience"],
-            "https://oa.company.internal/mcp",
+            w["transport"]["auth"]["audience"], "https://oa.company.internal/mcp",
             "配置值引用占位=统一身份意图，归一注入"
         );
     }
@@ -2655,8 +2674,14 @@ mod tests {
             "x-bbc-auth": { "type": "obo" }
         });
         assert!(
-            mcp_server_wire("local", &def, "", &(String::new(), String::new()), &Default::default())
-                .is_none(),
+            mcp_server_wire(
+                "local",
+                &def,
+                "",
+                &(String::new(), String::new()),
+                &Default::default()
+            )
+            .is_none(),
             "stdio + x-bbc-auth 应拒装"
         );
     }
@@ -2682,7 +2707,11 @@ mod tests {
                 "auth": { "type": "obo", "audience": "https://", "scope": [] } } }),
         ];
         let auds = collect_audiences(&assembly);
-        assert_eq!(auds.len(), 3, "无 auth 不进集合；ftp 与空 host https:// 非法剔除，http:// 合法");
+        assert_eq!(
+            auds.len(),
+            3,
+            "无 auth 不进集合；ftp 与空 host https:// 非法剔除，http:// 合法"
+        );
         assert_eq!(auds[0].0, "bbc-corp");
         assert_eq!(auds[1].0, "https://oa.internal/mcp");
         assert_eq!(auds[1].1, vec!["oa:read".to_string()]);
@@ -2711,7 +2740,8 @@ mod tests {
         assert_eq!(rep["sessionId"], "diag-4", "其余字段原样保留");
 
         // 正常回执同理；原信封不被改动
-        let ok = json!({ "type": "session.ready", "reply_to": "h-2", "payload": { "sessionId": "s1" } });
+        let ok =
+            json!({ "type": "session.ready", "reply_to": "h-2", "payload": { "sessionId": "s1" } });
         let rep = reply_payload(&ok);
         assert_eq!(rep["type"], "session.ready");
         assert_eq!(rep["sessionId"], "s1");
@@ -2847,17 +2877,26 @@ mod tests {
                 let Ok(mut s) = stream else { break };
                 let sink = Arc::clone(&sink);
                 std::thread::spawn(move || {
-                    let mut reader = BufReader::new(match s.try_clone() { Ok(s) => s, Err(_) => return });
+                    let mut reader = BufReader::new(match s.try_clone() {
+                        Ok(s) => s,
+                        Err(_) => return,
+                    });
                     let mut first = String::new();
-                    if reader.read_line(&mut first).is_err() { return; }
+                    if reader.read_line(&mut first).is_err() {
+                        return;
+                    }
                     let mut len = 0usize;
                     let mut auth = false;
                     let mut bearer = String::new();
                     loop {
                         let mut line = String::new();
-                        if reader.read_line(&mut line).is_err() || line == "\r\n" { break; }
+                        if reader.read_line(&mut line).is_err() || line == "\r\n" {
+                            break;
+                        }
                         let k: Vec<&str> = line.splitn(2, ':').collect();
-                        if k.len() != 2 { continue; }
+                        if k.len() != 2 {
+                            continue;
+                        }
                         if k[0].eq_ignore_ascii_case("content-length") {
                             len = k[1].trim().parse().unwrap_or(0);
                         }
@@ -2868,7 +2907,9 @@ mod tests {
                         }
                     }
                     let mut buf = vec![0u8; len];
-                    if reader.read_exact(&mut buf).is_err() { return; }
+                    if reader.read_exact(&mut buf).is_err() {
+                        return;
+                    }
                     let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
                     let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
                     let signer = path.ends_with("/auth/obo/token");
@@ -2880,7 +2921,11 @@ mod tests {
                     let auds: Vec<String> = if signer {
                         v["audiences"]
                             .as_array()
-                            .map(|a| a.iter().map(|x| x["aud"].as_str().unwrap_or("").to_string()).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .map(|x| x["aud"].as_str().unwrap_or("").to_string())
+                                    .collect()
+                            })
                             .unwrap_or_default()
                     } else {
                         vec![]
@@ -2902,7 +2947,11 @@ mod tests {
                             .iter()
                             .map(|a| json!({ "audience": a, "token": format!("tok-{a}"), "exp": now_secs() + 900, "scopes": [] }))
                             .collect();
-                        ("200 OK", json!({ "code": 0, "message": "ok", "data": { "tokens": t } }).to_string())
+                        (
+                            "200 OK",
+                            json!({ "code": 0, "message": "ok", "data": { "tokens": t } })
+                                .to_string(),
+                        )
                     } else if chat {
                         if key_ok {
                             ctype = "text/event-stream";
@@ -2922,7 +2971,10 @@ mod tests {
                         }
                     } else if !corp && !auth {
                         // 真 phebs：无凭据 401（握手在此失败，连接不进表）
-                        ("401 Unauthorized", json!({ "error": "authentication required" }).to_string())
+                        (
+                            "401 Unauthorized",
+                            json!({ "error": "authentication required" }).to_string(),
+                        )
                     } else {
                         match v["method"].as_str().unwrap_or("") {
                             "initialize" => ("200 OK", json!({ "jsonrpc": "2.0", "id": v["id"], "result": { "protocolVersion": "2024-11-05", "serverInfo": { "name": "fake" }, "capabilities": { "tools": {} } } }).to_string()),
@@ -2951,7 +3003,8 @@ mod tests {
                 let seen: Arc<Mutex<Vec<Seen>>> = Arc::new(Mutex::new(Vec::new()));
                 let sv = Arc::clone(&seen);
                 std::thread::spawn(move || serve(l, sv));
-                let root = std::env::temp_dir().join(format!("bbc-ticket-e2e-{tag}-{}", std::process::id()));
+                let root = std::env::temp_dir()
+                    .join(format!("bbc-ticket-e2e-{tag}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&root);
                 Rig::install_phebs(&root, uid, port);
                 crate::workspace_root::use_default_root_for_test(Some(root.clone()));
@@ -2962,13 +3015,22 @@ mod tests {
                         .join("../../agent/target/debug/bbrt"),
                 );
                 std::env::set_var("BBC_RT_GATEWAY", format!("http://127.0.0.1:{port}"));
-                Self { host: Some(AgentHost::new(root.clone(), Arc::new(|_| {}))), seen, root, uid: uid.to_string() }
+                Self {
+                    host: Some(AgentHost::new(root.clone(), Arc::new(|_| {}))),
+                    seen,
+                    root,
+                    uid: uid.to_string(),
+                }
             }
 
             fn install_phebs(root: &Path, uid: &str, port: u16) {
                 let base = root.join(format!("u-{uid}/eco/plugins/bbc_plugin_phebs"));
                 std::fs::create_dir_all(base.join("0.3.1")).unwrap();
-                std::fs::write(base.join("plugin-state.json"), r#"{"enabled":true,"activeVersion":"0.3.1"}"#).unwrap();
+                std::fs::write(
+                    base.join("plugin-state.json"),
+                    r#"{"enabled":true,"activeVersion":"0.3.1"}"#,
+                )
+                .unwrap();
                 std::fs::write(
                     base.join("0.3.1/.mcp.json"),
                     json!({ "mcpServers": { "phebs": { "url": format!("http://127.0.0.1:{port}/api/mcp"), "x-bbc-auth": { "type": "obo" } } } }).to_string(),
@@ -2976,13 +3038,17 @@ mod tests {
                 .unwrap();
             }
 
-            pub fn host(&self) -> &AgentHost { self.host.as_ref().unwrap() }
+            pub fn host(&self) -> &AgentHost {
+                self.host.as_ref().unwrap()
+            }
 
             /// 复刻前端 applyLogin：auth_switch_user → auth_set_token
             pub fn login(&self, name: &str) {
                 self.host().switch_user(&self.uid, name);
                 let _ = self.host().set_user(&self.uid, name);
-                let _ = self.host().set_access_token(format!("access-{name}"), i64::MAX);
+                let _ = self
+                    .host()
+                    .set_access_token(format!("access-{name}"), i64::MAX);
             }
 
             /// 首个会话类命令：惰性拉起 RT
@@ -2996,21 +3062,33 @@ mod tests {
 
             /// 假 phebs 自 from 起收到的请求 (method, 是否带头)
             pub fn phebs_requests(&self, from: usize) -> Vec<(String, bool)> {
-                self.seen.lock().unwrap().iter().skip(from)
-                    .filter(|x| !x.path.starts_with("/mcp/corp") && !x.path.ends_with("/auth/obo/token"))
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(from)
+                    .filter(|x| {
+                        !x.path.starts_with("/mcp/corp") && !x.path.ends_with("/auth/obo/token")
+                    })
                     .map(|x| (x.method.clone(), x.auth))
                     .collect()
             }
 
             /// 自 from 起每次换票申请的受众清单
             pub fn signer_audiences(&self, from: usize) -> Vec<Vec<String>> {
-                self.seen.lock().unwrap().iter().skip(from)
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .skip(from)
                     .filter(|x| x.path.ends_with("/auth/obo/token"))
                     .map(|x| x.auds.clone())
                     .collect()
             }
 
-            pub fn mark(&self) -> usize { self.seen.lock().unwrap().len() }
+            pub fn mark(&self) -> usize {
+                self.seen.lock().unwrap().len()
+            }
 
             /// 断言：phebs 收到过带 Authorization 的请求。冷启动/换账号是 initialize；
             /// RT 已在跑时换票连接已在表里，只重发 tools/list——两种形态都算通
@@ -3040,8 +3118,15 @@ mod tests {
             r.login("normal");
             Rig::settle(1500);
             // 根因断言：登录那次换票本身就必须带插件受众（不是靠后续重推补）
-            let first = r.signer_audiences(0).into_iter().next().expect("登录应触发换票");
-            assert!(first.iter().any(|a| a.ends_with("/api/mcp")), "登录换票必须含插件受众: {first:?}");
+            let first = r
+                .signer_audiences(0)
+                .into_iter()
+                .next()
+                .expect("登录应触发换票");
+            assert!(
+                first.iter().any(|a| a.ends_with("/api/mcp")),
+                "登录换票必须含插件受众: {first:?}"
+            );
             r.assert_phebs_request_with_auth(0, "冷启动登录");
             r.done();
         }
@@ -3061,9 +3146,18 @@ mod tests {
             let dst = r.root.join(format!("u-{normal}/eco"));
             std::fs::create_dir_all(&dst).unwrap();
             std::fs::remove_dir_all(&dst).ok(); // cp -R 到已存在的目录会多套一层
-            let st = std::process::Command::new("cp").arg("-R").arg(&src).arg(&dst).status().unwrap();
+            let st = std::process::Command::new("cp")
+                .arg("-R")
+                .arg(&src)
+                .arg(&dst)
+                .status()
+                .unwrap();
             assert!(st.success());
-            assert!(dst.join("plugins/bbc_plugin_phebs/0.3.1/.mcp.json").exists(), "插件应落在 u-{{uid}}/eco/plugins 下");
+            assert!(
+                dst.join("plugins/bbc_plugin_phebs/0.3.1/.mcp.json")
+                    .exists(),
+                "插件应落在 u-{{uid}}/eco/plugins 下"
+            );
 
             let mark = r.mark();
             assert!(r.host().switch_user(normal, "normal"), "换账号应触发切换");
