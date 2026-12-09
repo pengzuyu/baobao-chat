@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="bbc-g-a" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c84f0" />
+      <stop offset="1" stop-color="#2456b8" />
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="9" fill="url(#bbc-g-a)" />
+  <!-- B 字母标：上小下大的双胶囊，留出明显空隙，同时暗合「两只对话气泡」 -->
+  <path d="M10 6.8 h8.2 a4.6 4.6 0 0 1 0 9.2 h-8.2 z" fill="#ffffff" />
+  <path d="M10 19.4 h10.4 a5.0 5.0 0 0 1 0 10.0 h-10.4 z" fill="#ffffff" />
+</svg>

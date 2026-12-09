@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="bbc-g-c" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4c84f0" />
+      <stop offset="1" stop-color="#2456b8" />
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="9" fill="url(#bbc-g-c)" />
+  <!-- 熊猫宝宝：几何熊猫头，大脸盘+粗五官，小尺寸不失真 -->
+  <circle cx="10.4" cy="9.6" r="4.2" fill="#ffffff" />
+  <circle cx="25.6" cy="9.6" r="4.2" fill="#ffffff" />
+  <circle cx="18" cy="19.5" r="10" fill="#ffffff" />
+  <ellipse cx="14.2" cy="17.5" rx="2.8" ry="3.6" fill="#2e6be6" transform="rotate(-14 14.2 17.5)" />
+  <ellipse cx="21.8" cy="17.5" rx="2.8" ry="3.6" fill="#2e6be6" transform="rotate(14 21.8 17.5)" />
+  <ellipse cx="18" cy="22.6" rx="1.9" ry="1.3" fill="#2e6be6" />
+</svg>
