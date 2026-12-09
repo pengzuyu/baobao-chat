@@ -115,16 +115,11 @@ func TestConvCreateSingleDedup(t *testing.T) {
 	if first.ID != second.ID {
 		t.Fatalf("单聊应去重复用: %s vs %s", first.ID, second.ID)
 	}
-	// 参数错误：单聊恰 1 人 / 群名必填校验在 9001
+	// 参数错误：单聊恰 1 人（群名必填校验已退役：未传名自动生成，2026-12-18）
 	if _, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
 		Type: messageapi.ConvSingle, MemberIDs: []string{},
 	}); codeOf(err) != errx.CodeBadRequest {
 		t.Fatalf("单聊 0 人应 9001: %v", err)
-	}
-	if _, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
-		Type: messageapi.ConvGroup, Name: "", MemberIDs: []string{"10002"},
-	}); err == nil {
-		t.Fatalf("群名必填")
 	}
 	// 成员上限：普通群 500（3010）——压低上限注入验证拒绝路径
 	svc.opts.MaxGroupMembers = 2
@@ -175,6 +170,57 @@ func TestConvCreateSelfChat(t *testing.T) {
 	// 自聊会话可正常收发消息
 	if _, err := svc.Send(ctx, "10001", textPayload(convID, "self-1", "记一笔")); err != nil {
 		t.Fatalf("自聊发消息: %v", err)
+	}
+}
+
+// 建群未传群名自动生成（2026-12-18 用户需求）：按成员展示名「、」拼接 +「的群聊」，
+// 超长按 MaxGroupName rune 截断加「…」；显式传名不覆盖。
+func TestConvCreateAutoGroupName(t *testing.T) {
+	svc, _, _, _ := groupFixture(t, Options{})
+	ctx := context.Background()
+	// NameOf 未注入回落 uid 字符串：10002、10003 → 「10002、10003的群聊」
+	detail, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
+		Type: messageapi.ConvGroup, MemberIDs: []string{"10002", "10003"},
+	})
+	if err != nil {
+		t.Fatalf("无群名建群应放行: %v", err)
+	}
+	if detail.Name != "10002、10003的群聊" {
+		t.Fatalf("自动群名不符: %q", detail.Name)
+	}
+	// 注入展示名后再验拼接
+	svc.opts.NameOf = func(id string) string {
+		return map[string]string{"10002": "张三", "10003": "李四", "10004": "王五"}[id]
+	}
+	detail2, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
+		Type: messageapi.ConvGroup, MemberIDs: []string{"10002", "10003", "10004"},
+	})
+	if err != nil {
+		t.Fatalf("注入名建群: %v", err)
+	}
+	if detail2.Name != "张三、李四、王五的群聊" {
+		t.Fatalf("自动群名拼接不符: %q", detail2.Name)
+	}
+	// 超长截断：50 个成员名拼出 >50 字 → MaxGroupName(50)-1+…
+	svc.opts.MaxGroupName = 10
+	detail3, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
+		Type: messageapi.ConvGroup, MemberIDs: []string{"10002", "10003", "10004"},
+	})
+	if err != nil {
+		t.Fatalf("超长建群: %v", err)
+	}
+	if runes := []rune(detail3.Name); len(runes) != 10 || runes[9] != '…' {
+		t.Fatalf("超长群名应截断 10 rune 尾省略号: %q", detail3.Name)
+	}
+	// 空白名按未传处理（TrimSpace 口径一致）
+	detail4, err := svc.CreateConversation(ctx, "10001", messageapi.ConvCreatePayload{
+		Type: messageapi.ConvGroup, Name: "   ", MemberIDs: []string{"10002"},
+	})
+	if err != nil {
+		t.Fatalf("空白名建群: %v", err)
+	}
+	if detail4.Name != "张三的群聊" {
+		t.Fatalf("空白名应按自动生成: %q", detail4.Name)
 	}
 }
 

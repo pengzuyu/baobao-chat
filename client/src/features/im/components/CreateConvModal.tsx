@@ -1,7 +1,8 @@
 /**
  * 建群弹窗（D03 INT-IM-15；M3 2026-11-12 改版）：
  * - 单聊不再走本弹窗——「+」菜单「发起单聊」直达选人器（ChatPage PersonPickerModal）
- * - 群聊：群名 + 通讯录多选人（PersonPickerCore 内嵌，替代手输 uid 兜底）≤499
+ * - 群聊：群名选填（2026-12-18 用户需求：留空由服务端按成员名自动生成「张三、李四的群聊」，
+ *   建后群主/管理员可在详情栏设置 tab 改名）+ 通讯录多选人（PersonPickerCore 内嵌）≤499
  * D26-O5：自研 forward-modal 壳退役，antd Modal+Form vertical 化
  * （群名→Input、已选成员 chip→Tag closable、错误→Alert）。
  */
@@ -28,10 +29,6 @@ export function CreateConvModal({ onClose, onCreated }: CreateConvModalProps) {
 
   const submit = async () => {
     if (busy) return;
-    if (!name.trim()) {
-      setError('群名必填');
-      return;
-    }
     if (members.length === 0) {
       setError('至少选择 1 名成员');
       return;
@@ -41,7 +38,7 @@ export function CreateConvModal({ onClose, onCreated }: CreateConvModalProps) {
     try {
       const conv = await convCreate({
         type: 2,
-        name: name.trim(),
+        name: name.trim() || undefined,
         memberIds: members.map((m) => m.uid),
       });
       onCreated(conv.id);
@@ -70,12 +67,12 @@ export function CreateConvModal({ onClose, onCreated }: CreateConvModalProps) {
       ]}
     >
       <Form layout="vertical">
-        <Form.Item label="群名称（≤50 字）">
+        <Form.Item label="群名称（≤50 字，选填）">
           <Input
             autoFocus
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="如：产品研发群"
+            placeholder="留空则自动用群成员的名字生成"
             onPressEnter={() => void submit()}
             data-testid="create-conv-name"
           />

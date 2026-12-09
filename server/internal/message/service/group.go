@@ -60,6 +60,21 @@ func (s *Service) convMemberCap(convType int) int {
 	return s.opts.MaxGroupMembers
 }
 
+// deriveGroupName 自动群名：按成员展示名「、」拼接（「张三、李四、王五的群聊」），
+// 超过 MaxGroupName 按字节安全截断（rune 不破半）尾部加「…」
+func (s *Service) deriveGroupName(uids []string) string {
+	parts := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		parts = append(parts, s.nameOf(uid))
+	}
+	name := strings.Join(parts, "、") + "的群聊"
+	runes := []rune(name)
+	if len(runes) <= s.opts.MaxGroupName {
+		return name
+	}
+	return string(runes[:s.opts.MaxGroupName-1]) + "…"
+}
+
 // mustActiveGroupConv 群/广播群存在且未解散（3019/3002/9001）
 func (s *Service) mustActiveGroupConv(ctx context.Context, convID int64) (*messagerepo.Conversation, error) {
 	conv, err := s.repo.GetConversation(ctx, convID)
@@ -212,6 +227,9 @@ func (s *Service) buildDetail(ctx context.Context, conv *messagerepo.Conversatio
 		unread = 0
 	}
 	convName, peerUID := s.singlePeer(ctx, conv, viewerID)
+	if conv.Type != messageapi.ConvSingle && convName == "" {
+		convName = "未命名群聊" // 空群名兜底（历史数据）
+	}
 	dto := &messageapi.ConvDetailDTO{
 		ConversationDTO: messageapi.ConversationDTO{
 			ID: strconv.FormatInt(conv.ID, 10), Type: conv.Type, Name: convName, PeerUID: peerUID,
@@ -287,10 +305,7 @@ func (s *Service) CreateConversation(ctx context.Context, userID string, p messa
 	if p.Type == messageapi.ConvSingle && len(p.MemberIDs) != 1 {
 		return nil, errx.New(errx.CodeBadRequest, "单聊 member_ids 恰 1 人")
 	}
-	if p.Type != messageapi.ConvSingle && strings.TrimSpace(p.Name) == "" {
-		return nil, errx.New(errx.CodeBadRequest, "群聊 name 必填")
-	}
-	if len([]rune(p.Name)) > s.opts.MaxGroupName {
+	if p.Type != messageapi.ConvSingle && len([]rune(p.Name)) > s.opts.MaxGroupName {
 		return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("群名 ≤%d 字", s.opts.MaxGroupName))
 	}
 	// 目标有效性（3011）
@@ -314,6 +329,11 @@ func (s *Service) CreateConversation(ctx context.Context, userID string, p messa
 	limit := s.convMemberCap(p.Type)
 	if 1+len(uids) > limit {
 		return nil, errx.New(errx.CodeIMMemberLimit, fmt.Sprintf("成员数超上限 %d", limit))
+	}
+	// 群名自动生成（2026-12-18 用户需求：拉群不强制填名）——未传群名时按成员展示名
+	// 拼接（「张三、李四、王五的群聊」），超长截断加省略号；展示层兜底见 ConvDisplayOf
+	if p.Type != messageapi.ConvSingle && strings.TrimSpace(p.Name) == "" {
+		p.Name = s.deriveGroupName(uids)
 	}
 
 	// 落库：会话 + 成员（创建者 owner/publisher）+ 群设置默认行
