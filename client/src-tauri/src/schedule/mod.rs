@@ -34,8 +34,21 @@ const RUNS_KEEP_PER_TASK: usize = 50;
 const RUNS_KEEP_TOTAL: usize = 5000;
 const ONCE_GRACE_MS: i64 = 24 * 3600 * 1000;
 const MISS_LATE_MS: i64 = 60_000;
+/// 心跳陈旧阈值：持有者进程死亡（崩溃/被杀，Drop 未跑）后，残留锁经心跳停格
+/// 超时回收（兜 pid 复用/旧版锁无边角）。调度线程心跳每轮一次，间隔 = wait_ms
+/// （≤60s）+ tick 时长（同步起会话最长 ~15s，REQ_TIMEOUT）——180s 留足余量；
+/// 正常退出与 holder pid 已死场景走立即回收，不走本阈值
+const LOCK_STALE_MS: i64 = 180_000;
+/// 抢锁失败后的重试周期：持锁实例退出后，本实例自动接管调度的最长延迟
+const LOCK_RETRY_MS: u64 = 60_000;
 /// D40：登出/切换账号时在途 run 的收尾文案（代替「应用重启」口径）
 const SWITCH_INTERRUPTED: &str = "用户已登出或切换账号，运行中断（可在历史里立即重跑）";
+
+/// 当前进程 pid（锁持有者标识：holder pid 已死=残留锁，立即回收，不等心跳超时）。
+/// pid≤0 视为死：kill 的 pid=0/-1 是「本进程组/全部进程」广播语义，不能当探测用
+fn process_alive(pid: i32) -> bool {
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -1060,27 +1073,36 @@ impl Runtime {
     }
 }
 
-// ── 单实例锁（原子目录 + 心跳；无第三方依赖） ───────────────────────────────
+// ── 单实例锁（原子目录 + holder pid + 心跳；无第三方依赖） ───────────────────
 
 struct LockGuard {
     dir: PathBuf,
 }
 
 impl LockGuard {
+    /// 抢锁。目录已存在时：holder pid 可读且进程已死 → 立即回收（覆盖崩溃/强杀，
+    /// Drop 未跑、心跳停格但不用等满超时）；否则按心跳陈旧（LOCK_STALE_MS）兜底，
+    /// 兜 pid 复用/旧版锁/半写 holder 等边角。都不命中 → 真有活实例，抢锁失败
     fn acquire(dir: PathBuf) -> Option<Self> {
         for _ in 0..2 {
             match fs::create_dir(&dir) {
                 Ok(_) => {
                     let guard = Self { dir };
+                    // holder pid + 首次心跳一并落盘（同代产物；旧版锁无 holder，走心跳兜底）
+                    let _ = fs::write(guard.dir.join("holder"), std::process::id().to_string());
                     guard.heartbeat();
                     return Some(guard);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if Self::holder_dead(&dir) {
+                        let _ = fs::remove_dir_all(&dir);
+                        continue;
+                    }
                     let hb = dir.join("heartbeat");
                     let stale = fs::read_to_string(&hb)
                         .ok()
                         .and_then(|s| s.trim().parse::<i64>().ok())
-                        .map(|ts| now_ms() - ts > 180_000)
+                        .map(|ts| now_ms() - ts > LOCK_STALE_MS)
                         .unwrap_or(true); // 读不到心跳视为陈旧
                     if stale {
                         let _ = fs::remove_dir_all(&dir);
@@ -1092,6 +1114,16 @@ impl LockGuard {
             }
         }
         None
+    }
+
+    /// 锁目录持有者是否活着（holder pid 可读且进程存活）。读不到 holder（旧版锁/
+    /// 半写状态）返回 false，交由调用方按心跳陈旧兜底，避免误删活实例的锁
+    fn holder_dead(dir: &Path) -> bool {
+        fs::read_to_string(dir.join("holder"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .map(|pid| !process_alive(pid))
+            .unwrap_or(false)
     }
 
     fn heartbeat(&self) {
@@ -1107,12 +1139,40 @@ impl Drop for LockGuard {
 
 // ── 引擎启动 ────────────────────────────────────────────────────────────────
 
-/// 启动调度线程；返回 false=另一个实例持有调度锁（本实例不跑，任务仍由另一实例执行）
+/// 启动调度线程；抢不到单实例锁不放弃——起后台线程每 LOCK_RETRY_MS 重试，
+/// 持锁实例退出后本实例自动接管（此前只试一次，横幅常驻且任务停摆须重启）。
+/// 返回 false=当前未持锁（重试中），前端显示「等待接管」横幅
 pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
-    // 锁在机器级目录（D40）：单实例语义跨用户，不随 Store 重绑走
-    let Some(lock) = LockGuard::acquire(rt.store.lock_dir()) else {
+    let dir = rt.store.lock_dir();
+    let Some(lock) = LockGuard::acquire(dir) else {
+        rt.set_engine_running(false);
+        let retry_rt = rt.clone();
+        let retry_host = host.clone();
+        let spawned = std::thread::Builder::new()
+            .name("bbc-schedule-lock".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(LOCK_RETRY_MS));
+                if let Some(lock) = LockGuard::acquire(retry_rt.store.lock_dir()) {
+                    crate::hlog!("[bbc-schedule] 持锁实例已退出，本实例接管调度");
+                    // 推事件让前端重探：横幅（engineRunning=false）随即消失
+                    retry_rt.emit("engine_state", json!({ "engineRunning": true }));
+                    run_engine(retry_rt, retry_host, lock);
+                    return; // 引擎线程结束=应用退出
+                }
+            });
+        if spawned.is_err() {
+            crate::hlog!("[bbc-schedule] 锁重试线程启动失败，本实例不跑定时任务");
+        }
         return false;
     };
+    run_engine(rt, host, lock);
+    true
+}
+
+/// 持锁后跑引擎线程：补跑扫描 + tick 循环（每轮开头写心跳）。持锁句柄在线程内，
+/// 线程结束（应用退出）锁目录随 Drop 清理；强杀/崩溃残留由 holder pid 或心跳
+/// 超时兜底回收（见 acquire）
+fn run_engine(rt: Arc<Runtime>, host: Arc<AgentHost>, lock: LockGuard) {
     let (tx, rx) = mpsc::channel::<()>();
     rt.store.set_wake(tx);
     rt.set_engine_running(true);
@@ -1123,22 +1183,18 @@ pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
             let _lock = lock;
             engine_rt.startup_scan();
             loop {
+                _lock.heartbeat();
                 engine_rt.tick(&host);
                 let wait = engine_rt.store.wait_ms();
                 match rx.recv_timeout(Duration::from_millis(wait)) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                _lock.heartbeat();
             }
         });
-    match spawned {
-        Ok(_) => true,
-        Err(e) => {
-            crate::hlog!("[bbc-schedule] 调度线程启动失败: {e}");
-            rt.set_engine_running(false);
-            false
-        }
+    if spawned.is_err() {
+        crate::hlog!("[bbc-schedule] 调度线程启动失败: {}", spawned.unwrap_err());
+        rt.set_engine_running(false);
     }
 }
 
@@ -1487,5 +1543,87 @@ mod tests {
         }))
         .unwrap();
         assert!(legacy.model.is_none(), "旧档位键不得被当成模型引用");
+    }
+
+    // ── 单实例锁：holder pid 死活识别 + 心跳陈旧回收（2026-12-09 修复双缺口）──
+
+    fn tmp_lock_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bbc-sched-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(".scheduler-lock")
+    }
+
+    /// 持有者进程已死（pid 写一个几乎必不存在的值）→ acquire 立即回收重抢成功，
+    /// 不等心跳超时——覆盖崩溃/强杀后残留锁被新实例秒接管的场景
+    #[test]
+    fn lock_reclaims_when_holder_dead() {
+        let dir = tmp_lock_dir();
+        let g = LockGuard::acquire(dir.clone()).unwrap();
+        let holder = fs::read_to_string(dir.join("holder")).unwrap();
+        assert_eq!(holder.trim(), std::process::id().to_string());
+        drop(g);
+        assert!(!dir.exists(), "Drop 应清锁目录");
+
+        // 残留锁：holder=死 pid、心跳新鲜（模拟强杀现场）
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("holder"), "-1").unwrap();
+        fs::write(dir.join("heartbeat"), now_ms().to_string()).unwrap();
+        let g = LockGuard::acquire(dir.clone()).unwrap();
+        let holder = fs::read_to_string(dir.join("holder")).unwrap();
+        assert_eq!(
+            holder.trim(),
+            std::process::id().to_string(),
+            "应换成本进程 pid"
+        );
+        drop(g);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// 持有者活着（holder=本进程 pid）且心跳新鲜 → 抢锁失败，锁不被破坏
+    #[test]
+    fn lock_respects_live_holder() {
+        let dir = tmp_lock_dir();
+        let _g = LockGuard::acquire(dir.clone()).unwrap();
+        assert!(LockGuard::acquire(dir.clone()).is_none());
+        let holder = fs::read_to_string(dir.join("holder")).unwrap();
+        assert_eq!(
+            holder.trim(),
+            std::process::id().to_string(),
+            "败者不得改写 holder"
+        );
+
+        // 心跳停格超阈值（holder 读不到的旧版锁形态）→ 心跳兜底回收
+        fs::write(dir.join("holder"), "").unwrap();
+        fs::write(
+            dir.join("heartbeat"),
+            (now_ms() - LOCK_STALE_MS - 1000).to_string(),
+        )
+        .unwrap();
+        let g = LockGuard::acquire(dir.clone()).unwrap();
+        drop(g);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// 旧版锁（无 holder 文件、心跳新鲜）：不得误删——真双开时旧实例的锁必须保住，
+    /// 由心跳陈旧判断兜底；旧版心跳停格超阈值才回收
+    #[test]
+    fn lock_legacy_without_holder_uses_heartbeat() {
+        let dir = tmp_lock_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("heartbeat"), now_ms().to_string()).unwrap();
+        assert!(
+            LockGuard::acquire(dir.clone()).is_none(),
+            "心跳新鲜=活实例，不得回收"
+        );
+        fs::write(
+            dir.join("heartbeat"),
+            (now_ms() - LOCK_STALE_MS - 1000).to_string(),
+        )
+        .unwrap();
+        let g = LockGuard::acquire(dir.clone()).unwrap();
+        let holder = fs::read_to_string(dir.join("holder")).unwrap();
+        assert_eq!(holder.trim(), std::process::id().to_string());
+        drop(g);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

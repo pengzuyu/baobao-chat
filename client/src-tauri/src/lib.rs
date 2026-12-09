@@ -310,9 +310,10 @@ pub fn run() {
                 let hub_for_switch = hub.clone();
                 host.on_user_switch(Arc::new(move |_| hub_for_switch.clear_tasks()));
             }
-            // 调度线程：抢到单实例锁才跑（双开时只有首个实例执行任务）
+            // 调度线程：抢到单实例锁才跑；抢不到则后台每 60s 重试，持锁实例
+            // 退出后自动接管（不再像旧版只试一次——横幅常驻、任务静默停摆）
             if !schedule::start(schedule_rt.clone(), host.clone()) {
-                crate::hlog!("[bbc-schedule] 另一个实例持有调度锁，本实例不跑定时任务");
+                crate::hlog!("[bbc-schedule] 另一实例持有调度锁，本实例进入待接管重试");
             }
             app.manage(schedule_rt);
             ext_agent::start(app.handle().clone(), hub, data_dir);

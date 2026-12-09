@@ -159,14 +159,15 @@ export function SchedulesPage() {
     }
   }, []);
 
-  // 壳事件 → 刷新（任务变更/运行状态变化）
+  // 壳事件 → 刷新（任务变更/运行状态变化；engine_state=待接管实例抢回锁后横幅自动消失）
   useEffect(() => {
     if (!available) return;
     let un: (() => void) | null = null;
     let disposed = false;
-    void listen('schedule://event', () => {
+    void listen('schedule://event', (e: { payload?: { kind?: string } }) => {
       void reload();
       if (historyTask) void loadRuns(historyTask.id);
+      if (e.payload?.kind === 'engine_state') void reload();
     }).then((off) => {
       if (disposed) off();
       else un = off;
@@ -553,8 +554,8 @@ export function SchedulesPage() {
           <Alert
             type="warning"
             showIcon
-            message="本机已有另一个实例在运行定时调度"
-            description="当前窗口不会重复执行任务；关闭另一实例后重启本应用即可接管。"
+            message="本机已有另一个实例在运行定时调度，等待自动接管"
+            description="定时任务由持锁实例执行，不会重复触发；该实例退出后本应用将在 1 分钟内自动接管，无需重启。"
             style={{ marginBottom: 8 }}
           />
         ) : null}
