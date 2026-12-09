@@ -336,6 +336,26 @@ pub fn auth_login_password_delete(account: String) -> Result<(), String> {
     delete_login_pwd(account.trim())
 }
 
+/// SSO 授权完成让位（2026-12-18 用户拍板）：确认卡点头像成功后调用——macOS 整应用
+/// 隐藏（⌘H 同款，NSApp hide: 由系统自动激活前一个应用=浏览器，用户直接看到回调页）；
+/// Windows/Linux 主窗最小化。失败不拦流程（前端静默忽略，授权已完成）。async 命令走
+/// 工作线程，实际窗口/NSApp 操作经 runtime 消息派发回主线程（tao 要求），不卡 UI
+#[tauri::command(async)]
+pub fn auth_sso_yield(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        app.hide().map_err(|e| format!("隐藏失败: {e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::Manager;
+        app.get_webview_window("main")
+            .ok_or_else(|| "主窗不存在".to_string())?
+            .minimize()
+            .map_err(|e| format!("最小化失败: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

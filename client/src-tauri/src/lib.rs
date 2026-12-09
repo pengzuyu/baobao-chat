@@ -381,6 +381,7 @@ pub fn run() {
             auth_commands::auth_login_password_get,
             auth_commands::auth_login_password_set,
             auth_commands::auth_login_password_delete,
+            auth_commands::auth_sso_yield,
             agent_commands::workspace_register,
             agent_commands::workspace_list,
             agent_commands::workspace_forget,

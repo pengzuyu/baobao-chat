@@ -6,7 +6,9 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Avatar, Modal, Space, Tag, Typography, message } from 'antd';
+import { invoke } from '@tauri-apps/api/core';
 import { useAuthStore } from '../store/auth';
+import { isTauriAvailable } from '../../agent/bridge/tauri';
 import { apiOidcConfirm, apiOidcConfirmInfo, type OidcConfirmInfo } from '../api/oidc';
 import { scopeLabel } from '../scopeLabels';
 import { ApiError } from '../../../shared/api/http';
@@ -72,6 +74,10 @@ export function OidcConfirmCard({ reqId, onClose }: { reqId: string; onClose: ()
     setSubmitting(true);
     try {
       await apiOidcConfirm(reqId, info.covered_by_grant ? '' : info.code);
+      // SSO 让位（2026-12-18）：授权完成 App 自动让出前台（macOS 整应用隐藏=⌘H 同款、
+      // Windows/Linux 最小化）——浏览器随即成为前台，回调页直接可见，不用手动切回。
+      // fire-and-forget：让位是体验增强，失败静默不影响授权成功态展示
+      if (isTauriAvailable()) void invoke('auth_sso_yield').catch(() => undefined);
       setCloseIn(3);
       setPhase('done');
     } catch (e) {
