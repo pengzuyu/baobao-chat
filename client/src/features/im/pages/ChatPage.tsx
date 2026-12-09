@@ -210,8 +210,18 @@ export function ChatPage() {
     if (useImStore.getState().multiSelect.isActive) exitMultiSelect();
     // 离开 /im（卸载）必须清 activeConvId：全局 msg.new 处理器（wsEvents.ts）
     // 据此判定"当前会话可见"才"可见即读"，否则在其它页面收消息被误判不计未读
-    return () => setActiveConv(null);
+    // 离开时若该会话草稿有过输入，补一次服务端上报（flushDraft；2026-12-18 草稿口径）
+    return () => {
+      setActiveConv(null);
+      if (convId) useImStore.getState().flushDraft(convId);
+    };
   }, [convId, setActiveConv, exitMultiSelect]);
+
+  // 打开会话时承接服务端草稿（换端/清缓存回填；端内已有则保持，见 seedDraft）
+  useEffect(() => {
+    const d = convs.find((c) => c.id === convId)?.my?.draft;
+    if (convId && d !== undefined) useImStore.getState().seedDraft(convId, d);
+  }, [convId, convs]);
 
   // 已读时机①：进入会话且消息加载完成 → 上报至最新 seq（INT-IM-12）
   // （WS 事件绑定已上移至 MainLayout 常驻，任意页面均实时入流，见 store/wsEvents.ts）

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：草稿口径（输入不实时上列表/离开才存/回来续写）</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+        document.title = 'ERR:' + String(e.message || e.error).slice(0, 80);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <style>
+      body { font-family: system-ui, sans-serif; margin: 16px; background: #f5f5f5; }
+      #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #111; color: #0f0; padding: 10px; border-radius: 6px; max-height: 320px; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <div id="root" style="height: 100vh"></div>
+    <script type="module" src="/src/harness-im-draft.tsx"></script>
+  </body>
+</html>

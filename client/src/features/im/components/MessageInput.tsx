@@ -352,7 +352,7 @@ export function MessageInput({
         setSlashOpen(false);
         return;
       }
-      onDraftChange(proj);
+      onDraftChange(proj.trim() ? proj : ''); // 纯空白投影归一化为空草稿（删空后残留占位 BR 不算草稿）
       maybeTyping();
       detectMention(proj, caret);
       setSlashOpen(/^\/[a-z]*$/i.test(proj));

@@ -60,11 +60,11 @@ export const MOCK_CONVS: Conversation[] = [
     type: 1,
     name: '测试账号（李雷）',
     latestSeq: 3,
-    lastMsgDigest: '[草稿] 这条演示本地草稿',
+    lastMsgDigest: '明天见',
     lastMsgTs: now - 50 * HOUR,
     memberCount: 2,
     status: 1,
-    my: { pinned: false, mute: false, draft: '这条演示本地草稿', readSeq: 3, unreadBadge: 0, mentionUnread: false },
+    my: { pinned: false, mute: false, draft: '', readSeq: 3, unreadBadge: 0, mentionUnread: false },
   },
 ];
 

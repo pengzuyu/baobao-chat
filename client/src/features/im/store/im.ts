@@ -64,9 +64,16 @@ interface ImState {
   /** 清零本地未读徽标（进会话/已读上报后；服务端真值由 convs 刷新对齐） */
   clearUnread: (convId: string) => void;
 
-  /** 草稿（切换会话即存，INT-IM-10；500ms 防抖 PATCH state 多端同步） */
+  /** 草稿（INT-IM-10，2026-12-18 口径收紧：只做「切走后回来续写」，不做实时多端同步——
+   *  输入即写服务端+列表摘要实时换成草稿，被用户否掉）。本地全量存（回填用）；
+   *  上报只发生在「打开中的会话收到 conv.updated(kind=state)」——离开会话时上报链
+   *  已断（CloseActive/关闭页面），刷新/换端场景由打开会话时的回填承担 */
   drafts: Record<string, string>;
   setDraft: (convId: string, text: string) => void;
+  /** 离开/关闭会话时按当前草稿补一次上报（flush；空串=清除草稿） */
+  flushDraft: (convId: string) => void;
+  /** 打开会话时：服务端有草稿而端内无 → 回填；端内有草稿 → 以上报为准（防回填跳字） */
+  seedDraft: (convId: string, serverDraft: string) => void;
 
   /** 撤回重编原文（2026-12-02 用户拍板「撤回之后应该支持重新编辑」）：本人撤回的
    *  纯文本消息在原地转占位前捕获原文，占位条据此显「重新编辑」（会话级——服务端
@@ -169,9 +176,17 @@ const readLastSent = new Map<string, number>(); // convId → 上次发送时刻
 const readLatestSeq = new Map<string, number>(); // convId → 待上报的最新 seq
 const readTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-// ---- 草稿多端同步防抖（INT-IM-10：500ms 静默后 PATCH state；空串=清除）----
-const DRAFT_SYNC_DEBOUNCE_MS = 500;
-const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// ---- 草稿同步（INT-IM-10）----
+/** 各会话已推送到服务端的草稿基线（seedDraft 登记服务端值、pushDraft 成功后更新；
+ *  与 convs.my.draft 解耦——不依赖 conv.updated 回声到达与否） */
+const draftPushed = new Map<string, string>();
+
+/** 会话草稿上报（PATCH state）：以端内草稿为真值覆盖服务端 */
+function pushDraft(convId: string, draft: string): void {
+  void apiUpdateConvState(convId, { draft })
+    .then(() => draftPushed.set(convId, draft))
+    .catch(() => undefined);
+}
 
 /** 停止 typing 展示的过期阈值（TTL 5s，D03 INT-IM-11） */
 export const TYPING_TTL_MS = 5000;
@@ -375,15 +390,30 @@ export const useImStore = create<ImState>((set, get) => ({
   recallReedit: {},
   setDraft: (convId, text) => {
     set((s) => ({ drafts: { ...s.drafts, [convId]: text } }));
-    clearTimeout(draftTimers.get(convId));
-    draftTimers.set(
-      convId,
-      setTimeout(() => {
-        draftTimers.delete(convId);
-        void apiUpdateConvState(convId, { draft: useImStore.getState().drafts[convId] ?? '' }).catch(() => undefined);
-      }, DRAFT_SYNC_DEBOUNCE_MS),
-    );
+    // 清空=终态动作（发送成功/手动删空/斜杠清屏共用），立即同步服务端防「死草稿」——
+    // 打字路径（非空）只写端内，零 PATCH（2026-12-18 口径）
+    if (text === '') {
+      const baseline = draftPushed.get(convId) ?? '';
+      if (baseline !== '') pushDraft(convId, '');
+    }
   },
+  flushDraft: (convId) => {
+    // 只在端内草稿与已推基线不同才上报（改了才有 delta；未改动/已清空不发）
+    const local = get().drafts[convId];
+    if (local === undefined) return;
+    const baseline = draftPushed.get(convId) ?? '';
+    if (local === baseline) return;
+    pushDraft(convId, local);
+  },
+  seedDraft: (convId, serverDraft) =>
+    set((s) => {
+      // 端内已有草稿（本端切走再回来）→ 保持不动，基线也不动——本端 flush 的 pushDraft
+      // 才是服务端真值，列表 my.draft 可能还没跟上（回声未到/无回声），拿它回刷基线
+      // 会把「已推送」抹成旧值，后续清空误判无 delta。端内没有才回填+登记基线（换端/清缓存）
+      if (s.drafts[convId] !== undefined) return s;
+      draftPushed.set(convId, serverDraft);
+      return { drafts: { ...s.drafts, [convId]: serverDraft } };
+    }),
 
   peerReadSeq: {},
   applyReceipt: (convId, _userId, readSeq) =>

@@ -122,9 +122,10 @@ function ConvItem({
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <Typography.Text type="secondary" ellipsis style={{ fontSize: 13, minWidth: 0 }}>
-            {/* 草稿优先显示，红色「草稿」前缀（INT-IM-10） */}
-            {draft ? <span style={{ color: token.colorError, marginRight: 2 }}>[草稿]</span> : null}
-            {draft || conv.lastMsgDigest || ''}
+            {/* 草稿优先显示，红色「草稿」前缀（INT-IM-10）——只对未打开的会话生效：
+                打开中的会话输入即暂存，实时替换成草稿反而误导读列表（2026-12-18 用户拍板） */}
+            {!active && draft ? <span style={{ color: token.colorError, marginRight: 2 }}>[草稿]</span> : null}
+            {!active && draft ? draft : conv.lastMsgDigest || ''}
           </Typography.Text>
           {/* Agent 阻塞 chip：warning 实底（比摘要文字醒目——它要回答的是「哪个会话在等我」），
               悬停带完整说明；未读徽标在其右照常 */}
