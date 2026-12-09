@@ -4,7 +4,7 @@
  * （结果即注入上下文的完整规范，等宽块滚动预览）。
  */
 
-import { memo, useEffect, useState } from 'react';
+import { memo, useState } from 'react';
 import { Spin, Typography, theme } from 'antd';
 import { ChevronRight, Puzzle } from 'lucide-react';
 import type { StreamItem } from '../../store/agent';
@@ -28,11 +28,7 @@ export const SkillCard = memo(function SkillCard({ item }: { item: ToolItem }) {
   const { token } = theme.useToken();
   const { call, result } = item;
   const running = !result;
-  const [open, setOpen] = useState(false);
-  useEffect(() => {
-    // 加载完成自动展开一次让用户看见正文；再点击收起（运行中展开占位）
-    if (result) setOpen(true);
-  }, [result]);
+  const [open, setOpen] = useState(false); // 默认收缩，正文只在用户点击时展开
   const name = typeof call.args.name === 'string' ? call.args.name : '(未知名)';
   const notFound = result && result.exitCode === 1;
 
