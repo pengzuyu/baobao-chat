@@ -1,22 +1,27 @@
 /**
- * 输出流路径定位（2026-12-10）：markdown 行内码 / 工具卡头行里像文件路径的文本，
- * 悬停浮出「定位」小图标 + 右键菜单（在 Finder/资源管理器中显示 / 复制路径）。
- * 用户口径：方案 3 折中——保留行内码样式不改成链接（点击易误触、流式每 token
- * 重解析），hover 图标做主入口、右键兜底。
+ * 输出流路径定位（2026-12-10）：markdown 行内码 / 工具卡头行里像文件路径的文本
+ * → 文件芯片（常显文件夹图标 + 主色文字），点图标在 Finder/资源管理器中定位，
+ * 右键菜单（定位 / 复制路径）兜底。
+ *
+ * 三态（2026-12-10 用户走查「与普通行内码没区分、示意路径也带图标」后改）：
+ * - 像路径且文件存在 → 芯片（图标常显，不用 hover 才知道哪里能点）
+ * - 像路径但不存在（示意/写错/已删）→ 普通行内码，不出图标——不误导
+ * - 不像路径 → 普通行内码（mdInline 零成本回落）
+ * 存在性经壳 sys_paths_exist 按解析后绝对路径缓存（pathExists.ts）；定位失败
+ * 即作废缓存，芯片下次渲染退回普通行内码。
  *
  * - PathMenuProvider：每个 markdown 块 / 工具卡一个实例，持有菜单状态与 workspace
- *   （相对路径的解析基准；无工作目录的日常对话=相对路径不可解析，菜单项禁用）
- * - PathCode：markdown 行内码专用；不像路径时返回普通 <code>（mdInline 零成本回落）
- * - PathRevealAttach：给任意既有文本节点挂右键 + hover 图标（工具卡头行参数；
- *   子节点样式原样，外层只加定位容器）
- * - 非桌面壳（纯浏览器 dev/preview）：invoke 不可用，整段降级为普通文本
+ *   （相对路径的解析基准；无工作目录=相对路径不可解析）
+ * - PathCode：markdown 行内码专用；PathRevealAttach：工具卡头行参数（子节点样式原样）
+ * - 非桌面壳（纯浏览器 dev/preview）：invoke 不可用，整段降级为普通行内码
  */
 
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
-import { message, theme } from 'antd';
+import { message } from 'antd';
 import { Copy, FolderOpen } from 'lucide-react';
 import { RowContextMenu, type RowMenuAnchor } from './RowContextMenu';
 import { parsePathToken, resolveForReveal, revealLabel } from './pathToken';
+import { invalidatePath, usePathExists } from './pathExists';
 import { useWorkspace } from './workspaceContext';
 
 export interface PathMenuValue {
@@ -30,7 +35,7 @@ function isTauriHost(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-/** 把解析后的路径交给壳定位；失败（文件已删/移走、非本机路径）就地提示不静默 */
+/** 把解析后的路径交给壳定位；失败（文件已删/移走）就地提示 + 作废存在性缓存 */
 async function revealResolved(resolved: string | null): Promise<void> {
   if (!resolved) return;
   try {
@@ -39,6 +44,7 @@ async function revealResolved(resolved: string | null): Promise<void> {
   } catch (e) {
     // 壳命令 Err(String) 经 invoke 以字符串抛出（非 Error 实例），String(e) 取原文
     const detail = typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+    invalidatePath(resolved);
     message.error(detail || '文件不存在或已被移动');
   }
 }
@@ -87,15 +93,29 @@ export function PathMenuProvider({ workspace, children }: { workspace?: string; 
   );
 }
 
-/** 路径文本的定位句柄：解析结果 + 右键/图标按钮。无 Provider/非桌面壳=不可定位 */
+/** 按当前流的工作目录 context 提供定位菜单（工具卡头行等非 markdown 落点用；
+ *  markdown 落点由 MarkdownText 自带 Provider） */
+export function PathRevealRegion({ children }: { children: ReactNode }) {
+  return (
+    <PathMenuProvider workspace={useWorkspace()}>
+      {children}
+    </PathMenuProvider>
+  );
+}
+
+/** 路径文本的定位句柄：解析结果 + 存在性 + 右键/图标动作。
+ *  可定位 = 有 Provider ∧ 桌面壳 ∧ 像路径 ∧ 能解析出绝对路径 ∧ 文件存在 */
 function usePathReveal(raw: string | undefined) {
   const ctx = useContext(PathMenuContext);
   const parsed = ctx && raw && isTauriHost() ? parsePathToken(raw) : null;
   const resolved = parsed && ctx ? resolveForReveal(parsed, ctx.workspace) : null;
+  const exists = usePathExists(resolved);
+  const label = revealLabel();
   return {
-    active: !!(parsed && ctx),
     resolved,
-    label: revealLabel(),
+    /** 文件存在且可解析 → 渲染芯片 */
+    isFile: !!(resolved && exists === 'yes'),
+    label,
     onContextMenu: ctx && raw
       ? (e: React.MouseEvent) => {
           e.preventDefault();
@@ -107,17 +127,16 @@ function usePathReveal(raw: string | undefined) {
   };
 }
 
-function RevealButton({ h }: { h: ReturnType<typeof usePathReveal> }) {
-  const { token } = theme.useToken();
-  // span+role 而非 <button>：工具卡头行整体是 <button>，HTML 不允许嵌套按钮
+/** 芯片上的定位图标（常显；span+role：工具卡头行整体是 <button>，HTML 不允许嵌套按钮）。
+ *  颜色/hover 由 .agent-md__chip-icon 管（不写内联 color，否则 hover 反白被盖） */
+function RevealIcon({ h }: { h: ReturnType<typeof usePathReveal> }) {
   return (
     <span
       role="button"
-      tabIndex={h.resolved ? 0 : -1}
+      tabIndex={0}
       aria-label={h.label}
-      aria-disabled={!h.resolved}
-      className={`agent-md__path-btn${h.resolved ? '' : ' agent-md__path-btn--off'}`}
-      title={h.resolved ? h.label : '无工作目录，无法定位相对路径'}
+      title={h.label}
+      className="agent-md__chip-icon"
       onClick={(e) => {
         e.stopPropagation();
         h.onReveal();
@@ -129,44 +148,33 @@ function RevealButton({ h }: { h: ReturnType<typeof usePathReveal> }) {
           h.onReveal();
         }
       }}
-      style={{ color: token.colorPrimary }}
     >
       <FolderOpen size={12} aria-hidden />
     </span>
   );
 }
 
-/** markdown 行内码：像文件路径 → 可定位（hover 图标 + 右键）；否则普通 <code> */
+/** markdown 行内码：真文件 → 芯片（图标常显 + 主色文字）；否则普通 <code> */
 export function PathCode({ raw }: { raw: string }): ReactNode {
   const h = usePathReveal(raw);
-  if (!h.active) return <code>{raw}</code>;
+  if (!h.isFile) return <code>{raw}</code>;
   return (
-    <span className="agent-md__path" data-testid="md-path" onContextMenu={h.onContextMenu}>
+    <span className="agent-md__chip" data-testid="md-path" onContextMenu={h.onContextMenu}>
+      <RevealIcon h={h} />
       <code>{raw}</code>
-      <RevealButton h={h} />
     </span>
   );
 }
 
-/** 按当前流的工作目录 context 提供定位菜单（工具卡头行等非 markdown 落点用；
- *  markdown 落点由 MarkdownText 自带 Provider） */
-export function PathRevealRegion({ children }: { children: ReactNode }) {
-  return (
-    <PathMenuProvider workspace={useWorkspace()}>
-      {children}
-    </PathMenuProvider>
-  );
-}
-
-/** 工具卡头行参数：子节点（既有样式）原样，外层加定位容器（hover 图标 + 右键）；
- *  不像路径时原样返回 children */
+/** 工具卡头行参数：子节点（既有样式）原样，真文件时前置常显图标 + 右键；
+ *  不像路径/文件不存在时原样返回 children */
 export function PathRevealAttach({ raw, children }: { raw: string | undefined; children: ReactNode }): ReactNode {
   const h = usePathReveal(raw);
-  if (!h.active) return <>{children}</>;
+  if (!h.isFile) return <>{children}</>;
   return (
-    <span className="agent-md__path agent-md__path--attach" data-testid="tool-param-path" onContextMenu={h.onContextMenu}>
+    <span className="agent-md__chip agent-md__chip--attach" data-testid="tool-param-path" onContextMenu={h.onContextMenu}>
+      <RevealIcon h={h} />
       {children}
-      <RevealButton h={h} />
     </span>
   );
 }

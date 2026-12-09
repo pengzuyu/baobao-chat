@@ -4,11 +4,13 @@
  *
  * A. 纯函数：pathToken 识别/解析口径（命令行、URL、版本号落选；绝对/~/相对三态；
  *    相对路径按 workspace 拼接、无工作目录=null）；
- * B. MarkdownText 渲染：像路径的行内码 → .agent-md__path 容器 + 定位图标；不像路径的
- *    行内码仍是普通 <code>；无 WorkspaceProvider 时相对路径图标禁用（title 提示）；
- * C. 点击定位图标 → sys_reveal_path（相对路径已拼 workspace；~/ 原样交壳）；右键 →
- *    菜单（定位/复制路径）；文件不存在（壳报错）→ antd message 提示；
- * D. ToolBlock 头行：文件家族 path 参数挂定位，搜索家族 query 不挂；
+ * B. MarkdownText 渲染三态（2026-12-10 走查改）：像路径且文件存在 → 芯片（常显图标）；
+ *    像路径但不存在 → 普通行内码不出图标；不像路径 → 普通行内码。存在性批量查询
+ *    （同 tick 合并一次 invoke、同路径缓存）；
+ * C. 点图标 → sys_reveal_path（相对路径已拼 workspace；~/ 原样交壳）；右键 → 菜单
+ *    （定位/复制路径）；壳报文件不存在 → 顶部提示 + 作废缓存芯片退回行内码；
+ * D. ToolBlock 头行：文件家族 path 参数（文件存在）挂芯片，搜索家族 query/不存在的
+ *    路径不挂；
  * E. 空 workspace 会话（useResolveWorkspace）：基准回落壳侧 agentWorkspace，同 uid 多处
  *    挂载只 invoke 一次。
  * 纯浏览器非壳态回落（无 __TAURI_INTERNALS__ → 全部普通 code）由 node 单测覆盖
@@ -33,11 +35,22 @@ const log = (s: string) => {
 };
 
 let revealFailFor: string | null = null;
+/** 夹具里的「存在」集合（壳侧 sys_paths_exist 打桩；其余一律不存在） */
+const existing = new Set<string>([
+  '/ws/proj/out/clean.csv',
+  '~/Desktop/a.txt',
+  '/tmp/x.log',
+  '/ws/proj/src/a.rs',
+  '/data/u-alice/workspace/out/a.csv',
+]);
 setFakeInvoke((cmd, args) => {
   switch (cmd) {
     case 'sys_reveal_path':
       if (revealFailFor !== null && args.path === revealFailFor) throw `文件不存在或已被移动：${args.path as string}`;
       return null;
+    case 'sys_paths_exist':
+      // revealFailFor 置位=该文件「已被移走」：存在性同样报 false（与壳侧事实一致）
+      return (args.paths as string[]).map((p) => existing.has(p) && p !== revealFailFor);
     // 用户工作空间（空 workspace 会话的相对路径基准；按 uid 分区——这里固定给一个）
     case 'workspace_root_get':
       return { agentWorkspace: '/data/u-alice/workspace' };
@@ -52,6 +65,11 @@ const check = (name: string, ok: boolean, detail = '') => {
   log(`${ok ? '✅' : '❌'} ${name}${ok ? '' : ` — ${detail}`}`);
 };
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const chips = (host: string) => Array.from(document.querySelectorAll<HTMLElement>(`[data-testid=${host}] [data-testid=md-path]`));
+const hostCodes = (host: string) => Array.from(document.querySelectorAll<HTMLElement>(`[data-testid=${host}] .agent-md code`));
+const chipText = (c: Element) => c.querySelector('code')?.textContent ?? '';
+const icon = (c: Element) => c.querySelector<HTMLElement>('.agent-md__chip-icon');
+const byText = (host: string, t: string) => chips(host).find((c) => chipText(c) === t);
 
 function sectionA() {
   const like: Array<[string, boolean]> = [
@@ -71,62 +89,59 @@ function sectionA() {
 }
 
 async function sectionB() {
-  const paths = () => Array.from(document.querySelectorAll<HTMLElement>('[data-testid=md-host] [data-testid=md-path]'));
-  const codes = () => Array.from(document.querySelectorAll<HTMLElement>('[data-testid=md-host] code'));
-  check('B1 像路径的行内码 → 定位容器（3 个）', paths().length === 3, String(paths().length));
-  check('B2 不像路径的行内码仍是普通 code（无定位容器）', codes().length === 5 && paths().every((p) => p.querySelector('code')), codes().map((c) => c.textContent).join(' | '));
-  const byText = (t: string) => paths().find((p) => p.querySelector('code')?.textContent === t);
-  const rel = byText('out/clean.csv')?.querySelector<HTMLElement>('.agent-md__path-btn');
-  check('B3 相对路径：图标可用，title=平台措辞', rel?.getAttribute('aria-disabled') === 'false' && rel?.getAttribute('title') === revealLabel(), rel?.outerHTML.slice(0, 160));
-  const home = byText('~/Desktop/a.txt')?.querySelector<HTMLElement>('.agent-md__path-btn');
-  check('B4 ~/ 路径：图标可用', home?.getAttribute('aria-disabled') === 'false');
-  const abs = byText('/tmp/x.log')?.querySelector<HTMLElement>('.agent-md__path-btn');
-  check('B5 绝对路径：图标可用', abs?.getAttribute('aria-disabled') === 'false');
-  const noWs = document.querySelector<HTMLElement>('[data-testid=md-nows] [data-testid=md-path] .agent-md__path-btn');
-  check('B6 无 WorkspaceProvider：相对路径图标禁用 + 提示', noWs?.getAttribute('aria-disabled') === 'true' && noWs?.getAttribute('title')?.includes('无工作目录') === true, noWs?.outerHTML.slice(0, 160));
-
-  resetCalls();
-  rel!.click();
-  await sleep(20);
-  home!.click();
-  await sleep(20);
-  abs!.click();
-  await sleep(20);
-  const rv = callsOf('sys_reveal_path');
+  // 正文：5 个行内码——3 个像路径（out/clean.csv、~/Desktop/a.txt、/tmp/x.log），其中
+  // /tmp/x.log 之后被标不存在；外加 1 个示意绝对路径（/Users/xxx/.../x.xlsx）与命令行、版本号
+  const texts = chips('md-host').map(chipText).sort();
+  check('B1 文件存在的像路径行内码 → 芯片（常显图标）', JSON.stringify(texts) === JSON.stringify(['/tmp/x.log', 'out/clean.csv', '~/Desktop/a.txt']) && chips('md-host').every((c) => !!icon(c)), JSON.stringify(texts));
+  check('B2 芯片图标常显（不靠 hover）', chips('md-host').every((c) => getComputedStyle(icon(c)!).display !== 'none'));
+  const all = hostCodes('md-host').map((c) => c.textContent);
   check(
-    'B7 点图标 → sys_reveal_path（相对已拼 workspace，~/ 原样）',
-    rv.length === 3 && rv[0].args.path === '/ws/proj/out/clean.csv' && rv[1].args.path === '~/Desktop/a.txt' && rv[2].args.path === '/tmp/x.log',
-    JSON.stringify(rv),
+    'B3 不存在/不像路径 → 普通行内码（不出图标、不在芯片里）',
+    ['/Users/xxx/.baobaochat/u-01a2…/workspace/reports/x.xlsx', 'python a.py --x b.csv', 'v1.2.3'].every((t) => {
+      const c = hostCodes('md-host').find((x) => x.textContent === t);
+      return !!c && !c.closest('.agent-md__chip');
+    }) && all.length === 6,
+    all.join(' | '),
   );
+  const ex = callsOf('sys_paths_exist');
+  check('B4 存在性批量查询：同 tick 合并为一次 invoke', ex.length === 1 && (ex[0].args.paths as string[]).length === 4, JSON.stringify(ex));
+  const rel = icon(byText('md-host', 'out/clean.csv')!);
+  check('B5 图标 title=平台措辞', rel?.getAttribute('title') === revealLabel(), rel?.outerHTML.slice(0, 120));
 }
 
 async function sectionC() {
-  const target = Array.from(document.querySelectorAll<HTMLElement>('[data-testid=md-host] [data-testid=md-path]')).find((p) => p.querySelector('code')?.textContent === 'out/clean.csv')!;
+  resetCalls();
+  icon(byText('md-host', 'out/clean.csv')!)!.click();
+  await sleep(20);
+  icon(byText('md-host', '~/Desktop/a.txt')!)!.click();
+  await sleep(20);
+  const rv = callsOf('sys_reveal_path');
+  check(
+    'C1 点图标 → sys_reveal_path（相对已拼 workspace，~/ 原样）',
+    rv.length === 2 && rv[0].args.path === '/ws/proj/out/clean.csv' && rv[1].args.path === '~/Desktop/a.txt',
+    JSON.stringify(rv),
+  );
+
+  const target = byText('md-host', 'out/clean.csv')!;
   resetCalls();
   target.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 200 }));
   await sleep(30);
   const menu = document.querySelector('[data-testid=row-context-menu]');
-  check('C1 右键路径 → 菜单弹出（定位/复制路径两项）', !!menu && !!menu.querySelector('[data-testid=path-menu-reveal]') && !!menu.querySelector('[data-testid=path-menu-copy]'), menu?.outerHTML.slice(0, 200));
+  check('C2 右键芯片 → 菜单（定位/复制路径两项）', !!menu && !!menu.querySelector('[data-testid=path-menu-reveal]') && !!menu.querySelector('[data-testid=path-menu-copy]'), menu?.outerHTML.slice(0, 200));
   (menu!.querySelector('[data-testid=path-menu-reveal]') as HTMLElement).click();
   await sleep(30);
-  const rv = callsOf('sys_reveal_path');
-  check('C2 菜单「定位」→ sys_reveal_path 并关菜单', rv.length === 1 && rv[0].args.path === '/ws/proj/out/clean.csv' && !document.querySelector('[data-testid=row-context-menu]'), JSON.stringify(rv));
+  const rv2 = callsOf('sys_reveal_path');
+  check('C3 菜单「定位」→ sys_reveal_path 并关菜单', rv2.length === 1 && rv2[0].args.path === '/ws/proj/out/clean.csv' && !document.querySelector('[data-testid=row-context-menu]'), JSON.stringify(rv2));
 
-  // 无 Provider 场景的右键：菜单项禁用
-  const noWs = document.querySelector<HTMLElement>('[data-testid=md-nows] [data-testid=md-path]')!;
-  noWs.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 300, clientY: 200 }));
-  await sleep(30);
-  const item = document.querySelector<HTMLElement>('[data-testid=path-menu-reveal]');
-  check('C3 无工作目录：菜单「定位」项禁用', item?.closest('.ant-menu-item')?.classList.contains('ant-menu-item-disabled') === true, item?.outerHTML.slice(0, 120));  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-  await sleep(20);
-
-  // 壳报错（文件不存在）→ antd message 提示
+  // 壳报错（文件已不在）→ 顶部提示 + 作废存在性缓存 → 芯片退回普通行内码
   resetCalls();
   revealFailFor = '/ws/proj/out/clean.csv';
-  target.querySelector<HTMLElement>('.agent-md__path-btn')!.click();
-  await sleep(60);
+  icon(target)!.click();
+  await sleep(80);
   const notice = Array.from(document.querySelectorAll('.ant-message-notice-content')).some((n) => (n.textContent ?? '').includes('文件不存在或已被移动'));
   check('C4 壳报文件不存在 → 顶部提示', notice, document.querySelector('.ant-message')?.textContent ?? '(无 message)');
+  const gone = hostCodes('md-host').find((c) => c.textContent === 'out/clean.csv');
+  check('C5 定位失败后作废缓存 → 重查（文件已移走）→ 退回普通行内码', !!gone && !gone.closest('.agent-md__chip') && callsOf('sys_paths_exist').length === 1, `${!!gone} | parent=${gone?.parentElement?.className} | 重查次数=${callsOf('sys_paths_exist').length}`);
   revealFailFor = null;
 }
 
@@ -142,9 +157,9 @@ function toolItem(tool: string, args: Record<string, unknown>): Extract<StreamIt
 async function sectionD() {
   const host = document.querySelector('[data-testid=tool-host]')!;
   const attach = host.querySelectorAll('[data-testid=tool-param-path]');
-  check('D1 ToolBlock：write_file/edit_file 参数挂定位，grep_files query 不挂（2/3）', attach.length === 2, String(attach.length));
+  check('D1 ToolBlock：文件存在的 write_file 参数挂芯片；grep query / 不存在的路径不挂（1/3）', attach.length === 1 && attach[0].textContent === '/ws/proj/src/a.rs', String(attach.length));
   resetCalls();
-  attach[0].querySelector<HTMLElement>('.agent-md__path-btn')!.click();
+  attach[0].querySelector<HTMLElement>('.agent-md__chip-icon')!.click();
   await sleep(20);
   const rv = callsOf('sys_reveal_path');
   check('D2 工具卡定位 → 绝对路径原样', rv.length === 1 && rv[0].args.path === '/ws/proj/src/a.rs', JSON.stringify(rv));
@@ -163,11 +178,11 @@ function UserWsHost({ id }: { id: string }) {
 }
 
 async function sectionE() {
-  const btns = () => Array.from(document.querySelectorAll<HTMLElement>('[data-testid^=userws-] [data-testid=md-path] .agent-md__path-btn'));
-  check('E1 两处挂载最终都可用（用户工作空间异步到位后）', btns().length === 2 && btns().every((b) => b.getAttribute('aria-disabled') === 'false'), btns().map((b) => b.outerHTML.slice(0, 80)).join(' | '));
+  const icons = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^=userws-] [data-testid=md-path] .agent-md__chip-icon'));
+  check('E1 两处挂载最终都出芯片（用户工作空间异步到位后）', icons.length === 2, String(icons.length));
   check('E2 workspace_root_get 只 invoke 一次（同 uid 缓存）', callsOf('workspace_root_get').length === 1, String(callsOf('workspace_root_get').length));
   resetCalls();
-  btns()[0].click();
+  icons[0].click();
   await sleep(20);
   const rv = callsOf('sys_reveal_path');
   check('E3 相对路径拼用户工作空间', rv.length === 1 && rv[0].args.path === '/data/u-alice/workspace/out/a.csv', JSON.stringify(rv));
@@ -182,21 +197,21 @@ function App() {
     (async () => {
       sectionA();
       setStage('b');
-      await sleep(80);
+      await sleep(120);
       await sectionB();
       await sectionC();
       setStage('d');
-      await sleep(80);
+      await sleep(120);
       await sectionD();
       setStage('e');
-      await sleep(120);
+      await sleep(160);
       await sectionE();
       const fails = results.filter(([, ok]) => !ok).length;
       log(`\n==== ${results.length - fails}/${results.length} 通过${fails ? `，${fails} 失败` : ''} ====`);
       (window as unknown as { __done?: boolean }).__done = true;
     })();
   }, []);
-  const md = '产出 `out/clean.csv` 和 `~/Desktop/a.txt`，日志在 `/tmp/x.log`。重跑：`python a.py --x b.csv`，版本 `v1.2.3`。';
+  const md = '产出 `out/clean.csv` 和 `~/Desktop/a.txt`，日志在 `/tmp/x.log`。示意 `/Users/xxx/.baobaochat/u-01a2…/workspace/reports/x.xlsx`。重跑：`python a.py --x b.csv`，版本 `v1.2.3`。';
   return (
     <ConfigProvider>
       <div className="panel" data-testid="md-host">
@@ -204,15 +219,12 @@ function App() {
           <MarkdownText text={md} />
         </WorkspaceProvider>
       </div>
-      <div className="panel" data-testid="md-nows">
-        <MarkdownText text="见 `out/clean.csv`" />
-      </div>
       {stage === 'd' ? (
         <div className="panel" data-testid="tool-host" style={{ display: 'flex', flexDirection: 'column' }}>
           <WorkspaceProvider workspace="/ws/proj">
             <ToolBlock item={toolItem('write_file', { path: '/ws/proj/src/a.rs', content: 'x' })} />
             <ToolBlock item={toolItem('grep_files', { pattern: 'TODO', path: 'src' })} />
-            <ToolBlock item={toolItem('edit_file', { path: 'src/a.rs', old: 'a', new: 'b' })} />
+            <ToolBlock item={toolItem('edit_file', { path: 'src/gone.rs', old: 'a', new: 'b' })} />
           </WorkspaceProvider>
         </div>
       ) : null}

@@ -30,6 +30,15 @@ html[data-theme='dark'] {
   background: var(--bbc-bg-canvas); /* 防 CSS 加载前白闪（与 index.html 内联脚本兜底配合） */
 }
 
+/* 截图覆盖窗（2026-12-09）：与主窗同一 bundle 但走透明窗口（tauri transparent），
+   html/body 必须透明，否则整块主题底色盖住桌面——用户看到的就是「所有软件都不见了」。
+   main.tsx 按 hash #/__shot 分流时给 <html> 打 data-bbc-shot */
+html[data-bbc-shot],
+html[data-bbc-shot] body,
+html[data-bbc-shot] #root {
+  background: transparent !important;
+}
+
 body {
   font-family: var(--bbc-font-family);
   font-size: var(--bbc-font-14);
@@ -1075,59 +1084,68 @@ body.bbc-col-resizing {
   user-select: none;
 }
 
-/* 输出定位（2026-12-10）：路径形态的行内码/工具卡参数——定位小图标仅悬停显示，
-   右键菜单兜底；容器 inline-flex 不改行内排版（code 仍是 .agent-md code 样式） */
-.agent-md__path {
+/* 输出定位（2026-12-10，用户走查「与普通行内码没区分」后改芯片）：像路径且文件
+   存在的行内码/工具卡参数 → 文件芯片：常显文件夹图标（点图标定位）+ 主色文字 +
+   主色描边（::before 取 --bbc-primary 压 35% 透明——accent 运行时注入也跟随，
+   不用 color-mix/静态色值）+ 全圆角。文件不存在/不像路径的保持普通行内码。
+   容器 inline-flex 不改行内排版；code 在芯片内去底色/内边距与芯片合为一体 */
+.agent-md__chip {
   position: relative;
   display: inline-flex;
   align-items: center;
+  gap: 3px;
   max-width: 100%;
   min-width: 0;
+  padding: 0 7px 0 3px;
+  border-radius: 999px;
+  background: var(--bbc-primary-light);
   vertical-align: baseline;
+  line-height: 1.5;
 }
 
-.agent-md__path > code {
+.agent-md__chip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--bbc-primary);
+  border-radius: inherit;
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.agent-md__chip > code,
+.agent-md__chip > .ant-typography {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.agent-md__path-btn {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  margin-left: 2px;
+  background: transparent;
   padding: 0;
   border: none;
-  border-radius: 4px;
-  background: transparent;
-  cursor: pointer;
-  flex-shrink: 0;
-  vertical-align: middle;
 }
 
-.agent-md__path:hover > .agent-md__path-btn,
-.agent-md__path:focus-within > .agent-md__path-btn {
+.agent-md__chip-icon {
+  position: relative;
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  color: var(--bbc-primary);
+  cursor: pointer;
 }
 
-.agent-md__path-btn:hover {
-  background: var(--bbc-primary-light);
+.agent-md__chip-icon:hover {
+  background: var(--bbc-primary);
+  color: #fff;
 }
 
-.agent-md__path-btn--off {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-/* 工具卡头行（PathRevealAttach）：子节点是既有 Typography.Text code 样式，
-   容器只负责 hover 出图标，须能被父级 flex 收缩截断 */
-.agent-md__path--attach {
-  min-width: 0;
-  overflow: hidden;
+/* 工具卡头行（PathRevealAttach）：子节点 Typography.Text code 的内联 flex 截断
+   由容器承担，须能被父级按钮行收缩 */
+.agent-md__chip--attach {
+  flex-shrink: 1;
 }
 
 .agent-md__a {

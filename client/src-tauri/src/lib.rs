@@ -354,6 +354,7 @@ pub fn run() {
             agent_commands::agent_save_attachment,
             agent_commands::agent_asset_revoke_session,
             agent_commands::sys_reveal_path,
+            agent_commands::sys_paths_exist,
             agent_commands::sys_grant_asset_paths,
             // 聊天文件下载落盘 + 本机副本登记（2026-12-03）
             downloads::sys_downloads_dir,

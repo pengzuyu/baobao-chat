@@ -278,6 +278,21 @@ pub fn sys_reveal_path(path: String) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(&resolved).map_err(|e| format!("定位失败：{e}"))
 }
 
+/// 批量存在性查询（2026-12-10 输出定位）：正文里像路径的文本渲染时要区分
+/// 「真文件」与「示意/写错的路径」——真文件出定位芯片，不存在的保持普通行内码。
+/// 只查存在，不授权、不读内容、目录也算存在（list_dir 类产出）；`~/` 同定位展开。
+/// 逐条返回与入参同序的布尔
+#[tauri::command(async)]
+pub fn sys_paths_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
+    Ok(paths
+        .iter()
+        .map(|p| {
+            let t = p.trim();
+            !t.is_empty() && expand_reveal_target(t).exists()
+        })
+        .collect())
+}
+
 /// 定位目标解析：`~`/`~/x` 按 HOME 展开，其余原样（相对路径按进程 cwd——前端已按
 /// 会话 workspace 拼好绝对路径才调此处）
 fn expand_reveal_target(trimmed: &str) -> PathBuf {
@@ -311,6 +326,21 @@ mod reveal_tests {
         assert_eq!(expand_reveal_target("~"), std::path::PathBuf::from(&home));
         // `~user/` 不是本机语义，原样不当波浪线展开
         assert_eq!(expand_reveal_target("~x/a"), std::path::PathBuf::from("~x/a"));
+    }
+
+    #[test]
+    fn paths_exist_keeps_order_and_allows_dirs() {
+        // 存在：本文件所在目录 / 本源文件；不存在：示意路径与空串——同序返回
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let src = format!("{dir}/src/agent_commands.rs");
+        let got = super::sys_paths_exist(vec![
+            "/nonexistent/__bbc_probe__/x.xlsx".into(),
+            dir.into(),
+            src,
+            "   ".into(),
+        ])
+        .unwrap();
+        assert_eq!(got, vec![false, true, true, false]);
     }
 }
 
