@@ -15,13 +15,15 @@ import { ApiError, errText, getErrorText } from '../../../shared/api/http';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
 import { Button } from '../../../shared/ui/Button';
 import { SkeletonList, SkeletonStream } from '../../../shared/ui/Skeleton';
-import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
+import { SplitHandle, SplitCollapseTab, useSplitWidth, useCollapsibleSplit } from '../../../shared/ui/Splitter';
 import { useConnectionStore } from '../../../shared/store/connection';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
 import { dayKey, formatDayDivider } from '../../../shared/utils/time';
 import { useConversationMessages, useConversations, useUnreadNotificationCount } from '../api/hooks';
 import {
   convCreate,
+  convDissolve,
+  convQuit,
   fetchConvDetail,
   fetchMessagesBefore,
   editMessage,
@@ -42,6 +44,7 @@ import { TYPING_TTL_MS, digestOf, useImStore } from '../store/im';
 import { ChatHeader } from '../components/ChatHeader';
 import { ConversationList } from '../components/ConversationList';
 import { ConvInfoSidebar } from '../components/ConvInfoSidebar';
+import { GroupMembersPanel } from '../components/GroupMembersPanel';
 import { CreateConvModal } from '../components/CreateConvModal';
 import { PersonPickerModal } from '../components/PersonPicker';
 import type { DirectoryUser } from '../../contacts/api/contacts';
@@ -96,6 +99,8 @@ export function ChatPage() {
   /** PIM-11 合并转发详情抽屉：点击 merge_forward 气泡打开 */
   const [mergeDrawerMsg, setMergeDrawerMsg] = useState<Message | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  /** 群成员侧栏（2026-12-18 用户需求）：XL/L 常驻可收展，收展态/宽度经 useCollapsibleSplit 持久化 */
+  const membersSplit = useCollapsibleSplit('im-members', 200, 160, 300);
   /** 发起单聊选人器（M3：「+」菜单/搜索框联系人/空态入口共用） */
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
   /**
@@ -1214,6 +1219,36 @@ export function ChatPage() {
           onBack={bp === 'S' ? () => navigate('/im') : undefined}
           onOpenAgent={() => void openAgentWorkbench()}
           onToggleDetail={() => setDetailOpen((v) => !v)}
+          myRole={myRole}
+          onDissolve={() => {
+            if (!convId) return;
+            Modal.confirm({
+              title: '解散后不可恢复，确认解散该群？',
+              okText: '确认解散',
+              okButtonProps: { danger: true },
+              cancelText: '取消',
+              onOk: () =>
+                convDissolve(convId).then(() => {
+                  message.success('群已解散', 2);
+                  navigate('/im');
+                  void queryClient.invalidateQueries({ queryKey: ['im', 'convs'] });
+                }),
+            });
+          }}
+          onQuit={() => {
+            if (!convId) return;
+            Modal.confirm({
+              title: '确认退出该群？',
+              okText: '确认退群',
+              okButtonProps: { danger: true },
+              cancelText: '取消',
+              onOk: () =>
+                convQuit(convId).then(() => {
+                  navigate('/im');
+                  void queryClient.invalidateQueries({ queryKey: ['im', 'convs'] });
+                }),
+            });
+          }}
         />
       ) : null}
 
@@ -1328,6 +1363,24 @@ export function ChatPage() {
     )
   ) : null;
 
+  /** 群成员侧栏（2026-12-18 用户需求）：消息流左侧常驻，XL/L 展开+把手；收起=24px 竖条。
+   *  M/S 不占位（窄屏挤占消息区，成员入口走详情栏成员 tab）；单聊/空会话不出 */
+  const membersNode =
+    activeConv && activeConv.type !== 1 && (bp === 'XL' || bp === 'L') ? (
+      <>
+        {!membersSplit.collapsed ? (
+          <>
+            <aside className="im-members-col" ref={membersSplit.paneRef} style={{ width: membersSplit.width }}>
+              <GroupMembersPanel convId={activeConv.id} memberCount={activeConv.memberCount} myUid={myUid} myRole={activeConv.myRole} active={activeConv.status === 1} />
+            </aside>
+            <SplitCollapseTab collapsed={false} label="群成员" bind={membersSplit.bind} onToggle={membersSplit.collapse} />
+          </>
+        ) : (
+          <SplitCollapseTab collapsed label="群成员" bind={membersSplit.bind} onToggle={membersSplit.expand} />
+        )}
+      </>
+    ) : null;
+
   return (
     <div className="im-page">
       {showList ? (
@@ -1336,6 +1389,7 @@ export function ChatPage() {
           {bp === 'L' || bp === 'XL' ? <SplitHandle bind={listSplit.bind} /> : null}
         </>
       ) : null}
+      {showStream ? membersNode : null}
       {showStream ? streamNode : null}
       {detailNode}
       {/* 消息统一右键菜单（INT-IM-25）：portal 到 body，视口定位+边缘翻转在组件内处理 */}

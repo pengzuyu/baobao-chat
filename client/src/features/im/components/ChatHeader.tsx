@@ -1,17 +1,20 @@
 /**
  * 会话头（D03 §3.2，吸顶 z-100）：
- * 名称+成员数 / 在线状态点（presence.changed 接入点）/ S 档返回 / 详情侧栏开关 / ⋮ 菜单占位。
+ * 名称+成员数 / 在线状态点（presence.changed 接入点）/ S 档返回 / 详情侧栏开关 / ⋮ 菜单。
+ * ⋮ 菜单（2026-12-18 用户反馈占位按钮点不动）：会话信息 + 群生命周期操作
+ * （owner 解散 / 成员退群，确认弹框在 ChatPage）；搜索/置顶/免打扰仍占位（D03 §3.2 TODO）。
  * （通话入口随 rtc 域 2026-11 产品瘦身移除）
  * D26 antd 换装：Flex+Typography+shared Button（icon-btn/chat-header-* 自研类退役）。
  */
 
-import { ArrowLeft, Bot, Info, MoreHorizontal } from 'lucide-react';
-import { Flex, Typography, theme } from 'antd';
+import { ArrowLeft, Bot, Info, LogOut, MoreHorizontal, Trash2 } from 'lucide-react';
+import { Dropdown, Flex, Typography, theme } from 'antd';
+import type { MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
 import { Button } from '../../../shared/ui/Button';
 import { PRESENCE_LABEL, PresenceDot, toPresenceStatus, usePresenceColors } from '../../../shared/ui/PresenceDot';
 import { useAuthStore } from '../../auth/store/auth';
-import type { Conversation } from '../model/types';
+import type { Conversation, MemberRole } from '../model/types';
 
 interface ChatHeaderProps {
   conv: Conversation;
@@ -24,9 +27,14 @@ interface ChatHeaderProps {
   /** 打开本会话的 Agent 工作台会话（2026-11-11：无 embedded 会话则新建后跳转） */
   onOpenAgent?: () => void;
   onToggleDetail: () => void;
+  /** 我的群角色（群聊 ⋮ 菜单权限：owner 显解散、其余显退群） */
+  myRole?: MemberRole;
+  /** ⋮ 菜单动作（群聊生命周期，确认弹框在宿主页；未传不显对应项） */
+  onDissolve?: () => void;
+  onQuit?: () => void;
 }
 
-export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onToggleDetail }: ChatHeaderProps) {
+export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onToggleDetail, myRole, onDissolve, onQuit }: ChatHeaderProps) {
   const { token } = theme.useToken();
   // 表面分层（2026-12-02）：聊天头部属「框架」层，比内容区浅一档
   const surface = useSurface();
@@ -36,6 +44,22 @@ export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onTo
   // 自聊会话（peerUid=自己，2026-11-26）：标题加「（我）」小标识区分备忘录
   const isSelf = conv.type === 1 && !!conv.peerUid && conv.peerUid === myUid;
   const typeName = conv.type === 1 ? '' : conv.type === 2 ? ` (${conv.memberCount})` : ' · 广播群';
+
+  const menuItems: MenuProps['items'] = [
+    { key: 'info', icon: <Info size={14} />, label: '会话信息' },
+  ];
+  if (conv.type !== 1 && conv.status === 1) {
+    if (myRole === 1) {
+      menuItems.push({ type: 'divider' }, { key: 'dissolve', icon: <Trash2 size={14} />, label: '解散群聊', danger: true });
+    } else {
+      menuItems.push({ type: 'divider' }, { key: 'quit', icon: <LogOut size={14} />, label: '退出群聊', danger: true });
+    }
+  }
+  const onMenuClick: MenuProps['onClick'] = ({ key }) => {
+    if (key === 'info') onToggleDetail();
+    else if (key === 'dissolve') onDissolve?.();
+    else if (key === 'quit') onQuit?.();
+  };
 
   return (
     <Flex
@@ -84,8 +108,15 @@ export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onTo
           <Button variant="text" size="small" icon={<Bot size={17} />} onClick={onOpenAgent} title="打开本会话的 Agent 工作台会话" />
         ) : null}
         <Button variant="text" size="small" icon={<Info size={17} />} onClick={onToggleDetail} title="会话信息" />
-        {/* TODO：搜索（Cmd+F）/置顶/免打扰/举报（D03 §3.2 ⋮ 菜单） */}
-        <Button variant="text" size="small" icon={<MoreHorizontal size={17} />} title="更多操作" />
+        {/* 搜索（Cmd+F）/置顶/免打扰仍未做（D03 §3.2 TODO） */}
+        <Dropdown
+          trigger={['click']}
+          placement="bottomRight"
+          menu={{ items: menuItems, onClick: onMenuClick }}
+          disabled={menuItems.length === 0}
+        >
+          <Button variant="text" size="small" icon={<MoreHorizontal size={17} />} title="更多操作" data-testid="chat-more" />
+        </Dropdown>
       </Flex>
     </Flex>
   );
