@@ -44,7 +44,9 @@ type User struct {
 	Status             int  `json:"status"`
 	// DisabledAt 最近一次进入禁用态的时间（删除前置「禁用满 N 天」判定基准；零值=从未禁用）
 	DisabledAt time.Time `json:"-"`
-	Scopes     []string  `json:"scopes,omitempty"` // RBAC 权限点摘要（03 篇 §4.1）
+	// PendingCancelAt 自助注销冷静期截止时间（非零=冷静期中，登录即撤销注销）
+	PendingCancelAt time.Time `json:"-"`
+	Scopes          []string  `json:"scopes,omitempty"` // RBAC 权限点摘要（03 篇 §4.1）
 }
 
 // Dept 部门（树 + 物化路径，03 篇 §3.1；阶段一仅定义占位）

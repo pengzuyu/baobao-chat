@@ -43,6 +43,15 @@ type Options struct {
 	// OnPasswordChanged 改密成功后回调（D28 批3/Q3：oidc 模块挂全吊销——浏览器会话
 	// +全部应用 refresh/access/grant；main 经闭包注入，auth 不反向依赖 oidc）
 	OnPasswordChanged func(ctx context.Context, userID string)
+	// ── 自助注销（2026-12-19 批3：租户开关默认关；提交即断链，冷静期内登录=撤销）──
+	// SelfCancelMarkPending 冷静期标记落库（main 注 orgRepo.SetPendingCancel；at=截止时刻）
+	SelfCancelMarkPending func(ctx context.Context, tenantID int64, userID string, at time.Time) error
+	// SelfCancelBreakLinks 提交后断链（main 注 admin 域同款编排闭包：踢线+双吊销+退群）
+	SelfCancelBreakLinks func(ctx context.Context, userID string)
+	// SelfCancelEnabled 开关读数（main 注 cfg.SelfCancelEnabled；false=端点 4003 拒）
+	SelfCancelEnabled func() bool
+	// SelfCancelCooldown 冷静期时长（main 注 cfg.SelfCancelCooldown；≤0 用默认 48h）
+	SelfCancelCooldown time.Duration
 	// AgentSigner agent 票签发器（D38 批2：ES256 单票制——platform/agentjwt 装配注入，
 	// 与 OIDC 登录票同一把签名密钥；nil=未装配 → IssueOBO 报内部错误）
 	AgentSigner *agentjwt.Issuer
@@ -105,7 +114,9 @@ func newRefreshToken() (raw, hash string) {
 	return raw, sha256hex(raw)
 }
 
-// Login 口令登录：防爆破 → 状态校验 → 口令校验 → 签发对
+// Login 口令登录：防爆破 → 状态校验 → 口令校验 → 签发对。
+// 冷静期撤销：自助注销冷静期内的账号正常登录=撤销注销（Telegram 口径）——清
+// pending_cancel_at，不进终态
 func (s *Service) Login(ctx context.Context, req authapi.LoginReq) (*authapi.TokenPair, error) {
 	// 客户端登录表单无租户概念：缺省走默认租户（阶段二换域名映射，D12）
 	if req.TenantID == 0 {
@@ -128,6 +139,11 @@ func (s *Service) Login(ctx context.Context, req authapi.LoginReq) (*authapi.Tok
 	}
 	if u.Status != orgapi.UserStatusActive {
 		return nil, errx.New(errx.CodeUserDisabled, "用户已禁用")
+	}
+	// 冷静期内登录=撤销注销（口令已验对——GetUserByLogin 在防爆破之后，见下方锁检查；
+	// 撤销幂等，失败不阻断登录——下轮过期扫描兜底，登记）
+	if !u.PendingCancelAt.IsZero() && s.opts.SelfCancelMarkPending != nil {
+		_ = s.opts.SelfCancelMarkPending(ctx, u.TenantID, u.ID, time.Time{})
 	}
 
 	lockKey := strconv.FormatInt(req.TenantID, 10) + "|" + req.LoginAccount()
@@ -472,6 +488,46 @@ func (s *Service) ChangePassword(ctx context.Context, tenantID int64, userID str
 	// OIDC 面全吊销（D28 v0.2 拍板 7：浏览器会话+应用 refresh/access/grant；失败不阻断改密）
 	if s.opts.OnPasswordChanged != nil {
 		s.opts.OnPasswordChanged(ctx, userID)
+	}
+	return nil
+}
+
+// SelfCancel 自助注销（2026-12-19 批3：租户开关默认关；Telegram 式冷静期）：
+// ① 开关闸（关闭 4003 拒）② 口令校验（防误触/借机）③ 冷静期标记（now+Cooldown）④
+// 立即断链（踢线+双吊销+退全部群——提交即下线，期内登录=撤销注销恢复原状；到点
+// 未撤销由 ExpirePendingCancels 扫描转终态）。管理端删除链 DeleteUser 不走这里。
+func (s *Service) SelfCancel(ctx context.Context, tenantID int64, userID, password string) error {
+	if s.opts.SelfCancelEnabled == nil || !s.opts.SelfCancelEnabled() {
+		return errx.New(errx.CodeBadRequest, "自助注销未开放")
+	}
+	if password == "" {
+		return errx.New(errx.CodeBadRequest, "password 必填")
+	}
+	u, err := s.users.GetUser(ctx, userID)
+	if err != nil || u == nil || u.TenantID != tenantID {
+		return errx.New(errx.CodeNotFound, "用户不存在")
+	}
+	if u.Status == orgapi.UserStatusDeleted {
+		return errx.New(errx.CodeUserDeleted, "账号已注销")
+	}
+	if u.Status != orgapi.UserStatusActive {
+		return errx.New(errx.CodeUserDisabled, "用户已禁用")
+	}
+	if !VerifyPassword(u.PasswordHash, password) {
+		return errx.New(errx.CodeAuthPasswordWrong, "口令错误")
+	}
+	cooldown := s.opts.SelfCancelCooldown
+	if cooldown <= 0 {
+		cooldown = 48 * time.Hour
+	}
+	if s.opts.SelfCancelMarkPending == nil {
+		return errx.New(errx.CodeInternal, "注销通道未装配")
+	}
+	if err := s.opts.SelfCancelMarkPending(ctx, tenantID, userID, s.opts.Now().Add(cooldown)); err != nil {
+		return errx.From(err)
+	}
+	if s.opts.SelfCancelBreakLinks != nil {
+		s.opts.SelfCancelBreakLinks(ctx, userID) // best-effort：踢线+双吊销+退群（失败过期扫描兜底）
 	}
 	return nil
 }

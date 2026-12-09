@@ -4,6 +4,9 @@
  * - 个人签名自助编辑：trim 后 ≤100 字、可清空（服务端同口径校验）；
  *   展示位仅单聊会话侧栏对端名片（ConvInfoSidebar），通讯录不展示——用户拍板；
  *   他人被动刷新感知（无 WS 广播）：保存后 invalidate 通讯录缓存即时拉新
+ * - 账号与安全危险区（2026-12-19 批3自助注销）：服务端开关 BBC_SELF_CANCEL 默认关，
+ *   关闭时整个区块不渲染；开启后口令二次确认 → 服务端挂冷静期+断链 → 本地登出。
+ *   冷静期内重新登录即撤销注销（Telegram 口径），冷静期到点未登录转终态
  */
 
 import { useState } from 'react';
@@ -12,6 +15,8 @@ import { Card, Descriptions, Flex, Input, Space, Typography } from 'antd';
 import { fetchAllDirectoryUsers } from '../../contacts/api/contacts';
 import { apiUpdateMyProfile } from '../../auth/api/auth';
 import { useAuthStore } from '../../auth/store/auth';
+import { useSelfCancelEnabled } from '../../../shared/publicConfig';
+import { ApiError, errText } from '../../../shared/api/http';
 import { Avatar as UserAvatar } from '../../../shared/ui/Avatar';
 import { Button } from '../../../shared/ui/Button';
 
@@ -104,6 +109,78 @@ export function ProfileSettingsPage() {
           </Space>
         </Flex>
       </Card>
+
+      <SelfCancelSection />
     </Space>
+  );
+}
+
+/** 账号与安全危险区（2026-12-19 批3）：开关关闭不渲染；口令确认 → cancelAccount 链 */
+function SelfCancelSection() {
+  const enabled = useSelfCancelEnabled();
+  const cancelAccount = useAuthStore((s) => s.cancelAccount);
+  const [pwd, setPwd] = useState('');
+  const [err, setErr] = useState('');
+  const [confirming, setConfirming] = useState(false);
+
+  const m = useMutation({
+    mutationFn: () => cancelAccount(pwd),
+    onSuccess: () => {
+      // cancelAccount 内部走登出清理链→整页重载，到这里即已卸载（兜底清空表单）
+      setPwd('');
+      setConfirming(false);
+    },
+    onError: (e) => {
+      if (e instanceof ApiError) e.claim();
+      setErr(errText(e, '注销失败，请稍后再试'));
+    },
+  });
+
+  if (!enabled) return null;
+  return (
+    <Card size="small" title="账号与安全" style={{ borderColor: 'transparent' }}>
+      <Flex vertical gap={8} data-testid="self-cancel-section">
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          注销后立即全端下线、退出所有群、凭证与手机号擦除；工号释放、聊天历史保留（他人见「已注销」标识）。
+          提交后有冷静期——期内重新登录即自动撤销注销；冷静期到点未登录则永久注销，不可恢复。
+        </Typography.Text>
+        {confirming ? (
+          <Space direction="vertical" size={8} style={{ width: '100%', maxWidth: 480 }}>
+            <Input.Password
+              value={pwd}
+              placeholder="输入登录口令确认注销"
+              onChange={(e) => {
+                setPwd(e.target.value);
+                setErr('');
+              }}
+              onPressEnter={() => pwd && m.mutate()}
+              data-testid="self-cancel-password"
+            />
+            {err ? (
+              <Typography.Text type="danger" data-testid="self-cancel-error">
+                {err}
+              </Typography.Text>
+            ) : null}
+            <Space size={8}>
+              <Button variant="danger" size="small" loading={m.isPending} disabled={!pwd} onClick={() => m.mutate()} data-testid="self-cancel-submit">
+                确认注销
+              </Button>
+              <Button variant="secondary" size="small" onClick={() => { setConfirming(false); setPwd(''); setErr(''); }}>
+                取消
+              </Button>
+            </Space>
+          </Space>
+        ) : (
+          <Space size={8} align="center">
+            <Button variant="danger" size="small" onClick={() => setConfirming(true)} data-testid="self-cancel-open">
+              注销账号
+            </Button>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              不可轻率操作——确认后进入冷静期
+            </Typography.Text>
+          </Space>
+        )}
+      </Flex>
+    </Card>
   );
 }

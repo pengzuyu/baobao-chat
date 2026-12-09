@@ -221,3 +221,12 @@ export async function apiUpdateMyProfile(signature: string): Promise<string> {
   const data = await http.patch<{ signature: string }>('/me/profile', { signature });
   return data.signature ?? signature;
 }
+
+/** 自助注销（2026-12-19 批3：口令二次确认；成功后调用方走登出清理链+删账号记忆） */
+export async function apiCancelAccount(password: string): Promise<void> {
+  if (USE_MOCK) {
+    await delay(400);
+    return;
+  }
+  await http.post('/me/cancel', { password });
+}

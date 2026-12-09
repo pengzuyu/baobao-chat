@@ -119,6 +119,10 @@ func newFixture(t *testing.T, mutate func(o *Options)) *fixture {
 	opts := Options{Now: now, AgentSigner: agentSigner,
 		UserSetPassword: func(ctx context.Context, tenantID int64, userID string, hash string) error {
 			return orgMem.SetPassword(ctx, tenantID, userID, hash)
+		},
+		// 自助注销标记通道统一注入（2026-12-19 批3；开关闭包由各测试经 mutate 补）
+		SelfCancelMarkPending: func(ctx context.Context, tenantID int64, userID string, at time.Time) error {
+			return orgMem.SetPendingCancel(ctx, tenantID, userID, at)
 		}}
 	if mutate != nil {
 		mutate(&opts)
@@ -461,5 +465,70 @@ func TestRefreshDeletedUser(t *testing.T) {
 	_, err = f.svc.Refresh(ctx, authapi.RefreshReq{RefreshToken: p1.RefreshToken, DID: "did-1"})
 	if errx.From(err).Code != errx.CodeUserDeleted {
 		t.Fatalf("已注销应 2008: code=%d msg=%s", errx.From(err).Code, errx.From(err).Msg)
+	}
+}
+
+// ── 自助注销（2026-12-19 批3：开关默认关 + 冷静期；期内登录=撤销）──
+
+// selfCancelFixture 开关注入（mutate 在 newFixture 的 Options 上追加自助注销闭包）
+func selfCancelOpts(enabled bool, cooldown time.Duration) func(o *Options) {
+	return func(o *Options) {
+		o.SelfCancelEnabled = func() bool { return enabled }
+		o.SelfCancelCooldown = cooldown
+	}
+}
+
+func TestSelfCancelDisabled(t *testing.T) {
+	f := newFixture(t, selfCancelOpts(false, 48*time.Hour))
+	err := f.svc.SelfCancel(context.Background(), 1, f.aliceID, "right-pass")
+	if errx.From(err).Code != errx.CodeBadRequest {
+		t.Fatalf("开关关闭应拒: %v", err)
+	}
+}
+
+func TestSelfCancelFlow(t *testing.T) {
+	f := newFixture(t, selfCancelOpts(true, 48*time.Hour))
+	// 口令错 → 1001
+	if errx.From(f.svc.SelfCancel(context.Background(), 1, f.aliceID, "wrong")).Code != errx.CodeAuthPasswordWrong {
+		t.Fatal("口令错应 1001")
+	}
+	// 正常提交：挂冷静期 + active 保持（GetUserByLogin 仍可命中=冷静期内可登录撤销）
+	if err := f.svc.SelfCancel(context.Background(), 1, f.aliceID, "right-pass"); err != nil {
+		t.Fatalf("提交失败: %v", err)
+	}
+	u, err := f.org.GetUser(context.Background(), f.aliceID)
+	if err != nil || u.Status != orgapi.UserStatusActive || u.PendingCancelAt.IsZero() {
+		t.Fatalf("应 active+冷静期标记: %+v err=%v", u, err)
+	}
+	// 冷静期内登录=撤销注销（标记清零、照常签发）
+	pair, err := f.svc.Login(context.Background(), loginReq())
+	if err != nil {
+		t.Fatalf("冷静期内登录应成功: %v", err)
+	}
+	if pair.User == nil || pair.User.UID != f.aliceID {
+		t.Fatal("应签发给本人")
+	}
+	u, _ = f.org.GetUser(context.Background(), f.aliceID)
+	if !u.PendingCancelAt.IsZero() {
+		t.Fatalf("登录应撤销冷静期标记: %+v", u)
+	}
+	// 恢复后再提交、时间推过冷静期 → Login 不得再命中（到期扫描已转终态语义下
+	// 这里直接验证 Expire 语义：手动把标记拨到过去再扫）
+	if err := f.svc.SelfCancel(context.Background(), 1, f.aliceID, "right-pass"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.org.SetPendingCancel(context.Background(), 1, f.aliceID, f.now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	expired, err := f.org.ExpirePendingCancels(context.Background())
+	if err != nil || len(expired) != 1 || expired[0] != f.aliceID {
+		t.Fatalf("到期应转终态: %v %v", expired, err)
+	}
+	u, _ = f.org.GetUser(context.Background(), f.aliceID)
+	if u.Status != orgapi.UserStatusDeleted || u.PasswordHash != "" {
+		t.Fatalf("终态+凭证擦除: %+v", u)
+	}
+	if _, err := f.svc.Login(context.Background(), loginReq()); errx.From(err).Code != errx.CodeAuthPasswordWrong {
+		t.Fatalf("终态后登录应不可命中（工号已释放）: %v", err)
 	}
 }

@@ -16,11 +16,13 @@ BEGIN;
 ALTER TABLE public.users
     ADD COLUMN IF NOT EXISTS disabled_at  timestamp with time zone,
     ADD COLUMN IF NOT EXISTS cancelled_at timestamp with time zone,
-    ADD COLUMN IF NOT EXISTS cancelled_by uuid;
+    ADD COLUMN IF NOT EXISTS cancelled_by uuid,
+    ADD COLUMN IF NOT EXISTS pending_cancel_at timestamp with time zone;
 
 COMMENT ON COLUMN public.users.disabled_at IS '最近一次进入禁用态的时间（删除前置「禁用满 N 天」判定基准；启用不清，再次禁用覆盖）';
 COMMENT ON COLUMN public.users.cancelled_at IS '删除/注销时间；NULL=未注销';
 COMMENT ON COLUMN public.users.cancelled_by IS '执行删除的管理员 uid（00000000-0000-0000-0000-000000000000=本人自助注销）';
+COMMENT ON COLUMN public.users.pending_cancel_at IS '自助注销冷静期截止时间（提交时=now+冷静期；登录撤销/到期转终态时清）；NULL=未在冷静期';
 
 ALTER TABLE public.users DROP CONSTRAINT IF EXISTS uk_users_tenant_empno;
 CREATE UNIQUE INDEX IF NOT EXISTS uk_users_tenant_empno_live

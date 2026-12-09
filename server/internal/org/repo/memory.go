@@ -43,6 +43,12 @@ type Repo interface {
 	DeleteUser(ctx context.Context, tenantID int64, id, byUserID string) error
 	// RestoreUser 恢复已删除用户：回禁用态；非终态/不存在返回 ErrUserNotFound
 	RestoreUser(ctx context.Context, tenantID int64, id string) error
+	// SetPendingCancel 自助注销冷静期标记（at=冷静期截止时间；零值=撤销标记）。
+	// 仅对 active 行生效（终态/禁用行走 DeleteUser/SetUserStatus 链）
+	SetPendingCancel(ctx context.Context, tenantID int64, id string, at time.Time) error
+	// ExpirePendingCancels 冷静期到期未撤销的用户批量转终态（凭证/PII 擦除同 DeleteUser，
+	// cancelled_by=Nil 哨兵=本人自助）；返回转终态的用户 id 列表（调用方做断链）
+	ExpirePendingCancels(ctx context.Context) ([]string, error)
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
 	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
 
@@ -233,6 +239,40 @@ func (m *Memory) RestoreUser(_ context.Context, _ int64, id string) error {
 	}
 	u.Status = orgapi.UserStatusDisabled
 	return nil
+}
+
+// SetPendingCancel 自助注销冷静期标记（零值 at=撤销）
+func (m *Memory) SetPendingCancel(_ context.Context, _ int64, id string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.byID[id]
+	if !ok {
+		return orgapi.ErrUserNotFound
+	}
+	if u.Status != orgapi.UserStatusActive {
+		return orgapi.ErrUserNotFound
+	}
+	u.PendingCancelAt = at
+	return nil
+}
+
+// ExpirePendingCancels 冷静期到期未撤销 → 转终态（擦除同 DeleteUser）；返回 uid 列表
+func (m *Memory) ExpirePendingCancels(_ context.Context) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	out := []string{}
+	for id, u := range m.byID {
+		if u.Status == orgapi.UserStatusActive && !u.PendingCancelAt.IsZero() && u.PendingCancelAt.Before(now) {
+			u.Status = orgapi.UserStatusDeleted
+			u.PendingCancelAt = time.Time{}
+			u.PasswordHash = ""
+			u.Phone = ""
+			u.MustChangePassword = false
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 // SetUserSignature 个人签名更新

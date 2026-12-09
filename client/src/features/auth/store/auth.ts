@@ -11,8 +11,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { setTokenProvider, setUnauthorizedHandler, ApiError } from '../../../shared/api/http';
 import { ensureDeviceId, getDeviceId } from '../../../shared/deviceId';
 import { setUserScopedUidProvider } from '../../../shared/utils/userStorage';
-import { apiChangePassword, apiLogin, apiLogout, apiMyPermissions, apiRefresh, USE_MOCK, type AuthUser, type LoginResult } from '../api/auth';
-import { authAccountsClearAuto, authAccountsList, authAccountsUpsert, authLoginPasswordDelete, authLoginPasswordGet, authLoginPasswordSet } from '../bridge/accounts';
+import { apiCancelAccount, apiChangePassword, apiLogin, apiLogout, apiMyPermissions, apiRefresh, USE_MOCK, type AuthUser, type LoginResult } from '../api/auth';
+import { authAccountsClearAuto, authAccountsList, authAccountsRemove, authAccountsUpsert, authLoginPasswordDelete, authLoginPasswordGet, authLoginPasswordSet } from '../bridge/accounts';
 
 type LoginStatus = 'idle' | 'submitting' | 'locked';
 
@@ -44,6 +44,12 @@ interface AuthState {
   /** 个人签名更新（2026-11-17 个人签名模块）：成功后同步 user.signature */
   setSignature: (signature: string) => void;
   logout: () => Promise<void>;
+  /**
+   * 自助注销（2026-12-19 批3）：服务端口令校验+挂冷静期+断链（踢线/吊销/退群）成功后，
+   * 删除本机账号记忆（logout 是保留记忆，注销=该账号不再出现在登录页）再走登出清理链。
+   * 冷静期内登录即撤销——注销后用户仍可用原口令在冷静期内登回（登录页账号下拉已无此号，手输工号可进）
+   */
+  cancelAccount: (password: string) => Promise<void>;
   clearError: () => void;
   /** 重拉权限摘要（perm.changed 推送后；导航显隐实时收窄，03 篇 §4） */
   refreshPerms: () => Promise<void>;
@@ -232,6 +238,16 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   clearError: () => set({ error: null }),
+
+  cancelAccount: async (password) => {
+    const u = useAuthStore.getState().user;
+    await apiCancelAccount(password);
+    // 服务端已挂冷静期+断链：本机删账号记忆（登录页下拉不再出现；钥匙串口令一并清）
+    if (isTauriHost() && u) {
+      void authAccountsRemove(u.uid).catch(() => undefined);
+    }
+    await useAuthStore.getState().logout(); // 复用 D40 清理链：吊销兜底→清壳态→本地缓存→重载
+  },
 
   refreshPerms: async () => {
     const { token, user } = useAuthStore.getState();

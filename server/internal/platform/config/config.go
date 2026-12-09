@@ -3,28 +3,31 @@ package config
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Config 服务端配置（默认值 < 环境变量；Redis/S3 接入点见各 TODO）
 type Config struct {
-	HTTPAddr            string        // HTTP+WS 监听地址
-	DBDSN               string        // PostgreSQL DSN（空 → 内存仓储回退，测试路径不变；阶段二存储接入）
-	JWTSecret           string        // HS256 密钥（≥32 字节；生产经 KMS 注入，15 篇）
-	AccessTTL           time.Duration // access token 有效期（03 篇 §2.2: 15min）
-	OBOTTL              time.Duration // OBO token 上限（≤15min）
-	RefreshTTL          time.Duration // refresh token 滑动有效期（30 天）
-	SeedDemoData        bool          // 演示种子数据（开发用）
-	WSHeartbeat         time.Duration // 无心跳判定半开时长（14 篇 §2.1: 60s+裕量）
-	LoginMaxFails       int           // 口令错误锁定阈值（03 篇 §2.3: 5 次）
-	LoginLockTTL        time.Duration // 锁定时长（10min）
-	OIDCIssuer          string        // OIDC OP issuer（D28；空=按 HTTPAddr 推导本地默认）
-	OIDCSigningKey      string        // ES256 私钥 PEM（D28 拍板⑩①手工轮换；空=临时密钥仅联调）
-	BrandName           string        // 品牌显示名（D31 白标；OIDC 等待页等文案源）
-	DeepLinkScheme      string        // 桌面端深链 scheme（D31；须与客户端 brand/brand.json 对齐）
-	MailDomain          string        // 生成邮箱后缀（/setup 首超管+批量导入；D31 曾名 BootstrapMailDomain，2026-11-18 通用化改名；2026-11-26 起唯一权威源——brand.json mail_domain 退役，前端经 /config/public 运行时取）
-	PublicBaseURL       string        // 对外可达基址（2026-12-01 im_history 附件票据绝对化用：agent 拿 URL 直接下载；S3 模式预签名本就绝对地址不受影响；空=Local 模式票据保持相对路径）
+	HTTPAddr           string        // HTTP+WS 监听地址
+	DBDSN              string        // PostgreSQL DSN（空 → 内存仓储回退，测试路径不变；阶段二存储接入）
+	JWTSecret          string        // HS256 密钥（≥32 字节；生产经 KMS 注入，15 篇）
+	AccessTTL          time.Duration // access token 有效期（03 篇 §2.2: 15min）
+	OBOTTL             time.Duration // OBO token 上限（≤15min）
+	RefreshTTL         time.Duration // refresh token 滑动有效期（30 天）
+	SeedDemoData       bool          // 演示种子数据（开发用）
+	WSHeartbeat        time.Duration // 无心跳判定半开时长（14 篇 §2.1: 60s+裕量）
+	LoginMaxFails      int           // 口令错误锁定阈值（03 篇 §2.3: 5 次）
+	LoginLockTTL       time.Duration // 锁定时长（10min）
+	OIDCIssuer         string        // OIDC OP issuer（D28；空=按 HTTPAddr 推导本地默认）
+	OIDCSigningKey     string        // ES256 私钥 PEM（D28 拍板⑩①手工轮换；空=临时密钥仅联调）
+	BrandName          string        // 品牌显示名（D31 白标；OIDC 等待页等文案源）
+	DeepLinkScheme     string        // 桌面端深链 scheme（D31；须与客户端 brand/brand.json 对齐）
+	MailDomain         string        // 生成邮箱后缀（/setup 首超管+批量导入；D31 曾名 BootstrapMailDomain，2026-11-18 通用化改名；2026-11-26 起唯一权威源——brand.json mail_domain 退役，前端经 /config/public 运行时取）
+	PublicBaseURL      string        // 对外可达基址（2026-12-01 im_history 附件票据绝对化用：agent 拿 URL 直接下载；S3 模式预签名本就绝对地址不受影响；空=Local 模式票据保持相对路径）
+	SelfCancelEnabled  bool          // 自助注销开关（2026-12-19 用户删除批3；默认关——企业 IM 身份归组织，删号是管理员动作；/config/public 透出，客户端设置页按此显隐入口）
+	SelfCancelCooldown time.Duration // 自助注销冷静期（提交后到点未登录撤销即终态；期间登录=撤销注销）
 }
 
 // DevJWTSecret 开发默认 HS256 密钥（≥32 字节仅为通过长度校验；生产必经
@@ -69,6 +72,14 @@ func Load() *Config {
 	c.DeepLinkScheme = envOr("BBC_DEEP_LINK_SCHEME", "bbc")
 	c.MailDomain = envOr("BBC_MAIL_DOMAIN", "bbc.io")
 	c.PublicBaseURL = os.Getenv("BBC_PUBLIC_BASE_URL")
+	// 自助注销（2026-12-19 批3）：默认关；冷静期默认 48h（Telegram 式——期内登录即撤销）
+	c.SelfCancelEnabled = os.Getenv("BBC_SELF_CANCEL") == "1"
+	c.SelfCancelCooldown = 48 * time.Hour
+	if v := os.Getenv("BBC_SELF_CANCEL_COOLDOWN_HOURS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.SelfCancelCooldown = time.Duration(n) * time.Hour
+		}
+	}
 	return c
 }
 

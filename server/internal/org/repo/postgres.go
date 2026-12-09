@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,12 +30,12 @@ func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 // userCols 列清单（可空列 COALESCE 兜底，避免扫描 NULL 报错）
 const userCols = `id, tenant_id, type, employee_no, display_name,
 	COALESCE(email,''), COALESCE(phone,''), COALESCE(password_hash,''), status, must_change_password,
-	COALESCE(signature,''), COALESCE(disabled_at, to_timestamp(0))`
+	COALESCE(signature,''), COALESCE(disabled_at, to_timestamp(0)), COALESCE(pending_cancel_at, to_timestamp(0))`
 
 func scanUser(row pgx.Row) (*orgapi.User, error) {
 	var u orgapi.User
 	if err := row.Scan(&u.ID, &u.TenantID, &u.Type, &u.EmployeeNo, &u.DisplayName,
-		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature, &u.DisabledAt); err != nil {
+		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature, &u.DisabledAt, &u.PendingCancelAt); err != nil {
 		return nil, err
 	}
 	// Scopes 不落库：权限点归属 role/user_role 表（03 篇 §4），阶段二接 RBAC 查询拼装（TODO）
@@ -186,8 +187,8 @@ func (p *Postgres) DeleteUser(ctx context.Context, tenantID int64, id, byUserID 
 // 非终态/不存在返回 ErrUserNotFound。口令已擦除——恢复后须经 SetPassword 重置才能登录
 func (p *Postgres) RestoreUser(ctx context.Context, tenantID int64, id string) error {
 	tag, err := p.pool.Exec(ctx, `
-		UPDATE users SET status=$3, cancelled_at=NULL, cancelled_by=NULL, updated_at=now()
-		WHERE tenant_id=$1 AND id=$2 AND status=$4`, tenantID, id, orgapi.UserStatusDisabled, orgapi.UserStatusDeleted)
+		UPDATE users SET status=$3::smallint, cancelled_at=NULL, cancelled_by=NULL, pending_cancel_at=NULL, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status=$4::smallint`, tenantID, id, orgapi.UserStatusDisabled, orgapi.UserStatusDeleted)
 	if err != nil {
 		return err
 	}
@@ -195,6 +196,50 @@ func (p *Postgres) RestoreUser(ctx context.Context, tenantID int64, id string) e
 		return orgapi.ErrUserNotFound
 	}
 	return nil
+}
+
+// SetPendingCancel 自助注销冷静期标记（at=冷静期截止；仅 active 行生效）
+func (p *Postgres) SetPendingCancel(ctx context.Context, tenantID int64, id string, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE users SET pending_cancel_at=$3, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status=$4::smallint`, tenantID, id, at, orgapi.UserStatusActive)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return orgapi.ErrUserNotFound
+	}
+	return nil
+}
+
+// ExpirePendingCancels 冷静期到期未撤销 → 批量转终态（擦除同 DeleteUser）；返回 uid 列表
+func (p *Postgres) ExpirePendingCancels(ctx context.Context) ([]string, error) {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE users SET status=$1::smallint, cancelled_at=now(), cancelled_by=$2,
+			pending_cancel_at=NULL, password_hash='', mfa_secret_enc=NULL, phone='', avatar_file_id=NULL,
+			must_change_password=FALSE, updated_at=now()
+		WHERE status=$1::smallint AND pending_cancel_at IS NOT NULL AND pending_cancel_at < now()`,
+		orgapi.UserStatusDeleted, ids.Nil)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return []string{}, nil
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT id FROM users WHERE cancelled_by=$1 AND cancelled_at >= now() - interval '5 seconds'`, ids.Nil)
+	if err != nil {
+		return []string{}, nil // 断链清单尽力而为：取不到就让下轮 TTL 兜底
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
 }
 
 // SetUserSignature 个人签名更新（长度校验在 service；updated_at 一并刷新）

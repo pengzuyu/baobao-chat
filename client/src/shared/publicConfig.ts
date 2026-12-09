@@ -9,17 +9,39 @@
 import { useEffect, useState } from 'react';
 import { http } from './api/http';
 
-let cached: Promise<string> | null = null;
+let cached: Promise<{ mail_domain?: string; self_cancel_enabled?: boolean }> | null = null;
 
-/** 邮箱统一后缀（模块级 Promise 缓存，多组件共享同一次请求；失败回落空串=文案降级） */
-export function fetchMailDomain(): Promise<string> {
+/** 公开配置（模块级 Promise 缓存，多组件共享同一次请求；失败回落空值=文案降级） */
+function fetchPublicConfig(): Promise<{ mail_domain?: string; self_cancel_enabled?: boolean }> {
   if (!cached) {
-    cached = http
-      .get<{ mail_domain?: string }>('/config/public')
-      .then((d) => d.mail_domain ?? '')
-      .catch(() => '');
+    cached = http.get<{ mail_domain?: string; self_cancel_enabled?: boolean }>('/config/public').catch(() => ({}));
   }
   return cached;
+}
+
+/** 邮箱统一后缀（失败回落空串=文案降级） */
+export function fetchMailDomain(): Promise<string> {
+  return fetchPublicConfig().then((d) => d.mail_domain ?? '');
+}
+
+/** 自助注销开关（2026-12-19 批3：服务端 BBC_SELF_CANCEL，默认关；失败回落 false=隐藏入口） */
+export async function fetchSelfCancelEnabled(): Promise<boolean> {
+  return fetchPublicConfig().then((d) => d.self_cancel_enabled === true);
+}
+
+/** React 钩子：挂载时取一次；返回前为 false（入口隐藏） */
+export function useSelfCancelEnabled(): boolean {
+  const [enabled, setEnabled] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void fetchSelfCancelEnabled().then((v) => {
+      if (alive) setEnabled(v);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return enabled;
 }
 
 /** React 钩子：挂载时取一次；返回前为空串（展示层按空降级为通用文案） */

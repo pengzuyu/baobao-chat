@@ -59,5 +59,5 @@ var List = []Migration{
 	{Version: 7, Name: "0007_drop_eco_apps", Probe: "", SQL: dropEcoAppsSQL},
 	{Version: 8, Name: "0008_user_id_uuid", Probe: "", SQL: userIDUUIDSQL},
 	{Version: 9, Name: "0009_plugin_nav_policy", Probe: "", SQL: pluginNavPolicySQL},
-	{Version: 10, Name: "0010_user_delete", Probe: "public.uk_users_tenant_empno_live", SQL: userDeleteSQL},
+	{Version: 10, Name: "0010_user_delete", Probe: "", SQL: userDeleteSQL}, // 全幂等（IF NOT EXISTS/DROP IF EXISTS），外部直灌后重放亦安全
 }

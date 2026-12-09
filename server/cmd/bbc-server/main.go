@@ -188,6 +188,10 @@ func main() {
 	// oidcRevokeOnPwd 改密→OIDC 全吊销回调（D28 批3/Q3）：oidc 模块装配于后段，
 	// 与 agentKillOn 同款 var 前置+闭包回填
 	var oidcRevokeOnPwd func(ctx context.Context, userID string)
+	// selfCancelBreakLinks 自助注销提交后断链（2026-12-19 批3）：admin 域删除编排同款
+	// 三件套（踢线+内部 refresh 吊销+OIDC 全吊销）+退全部群——msgMod/adminSvc 装配于
+	// 后段，var 前置+回填（auth 闭包捕获引用）
+	var selfCancelBreakLinks func(ctx context.Context, userID string)
 	authMod := auth.NewModule(orgMod.API(), signer, cfg, tokenRepo, deviceRepo, attemptRepo,
 		func(o *authservice.Options) {
 			o.ScopesOf = scopesOf
@@ -203,6 +207,15 @@ func main() {
 			o.OnPasswordChanged = func(ctx context.Context, userID string) {
 				if oidcRevokeOnPwd != nil {
 					oidcRevokeOnPwd(ctx, userID)
+				}
+			}
+			// 自助注销（2026-12-19 批3）：开关/冷静期直读配置；标记/断链经闭包
+			o.SelfCancelEnabled = func() bool { return cfg.SelfCancelEnabled }
+			o.SelfCancelCooldown = cfg.SelfCancelCooldown
+			o.SelfCancelMarkPending = orgRepo.SetPendingCancel
+			o.SelfCancelBreakLinks = func(ctx context.Context, userID string) {
+				if selfCancelBreakLinks != nil {
+					selfCancelBreakLinks(ctx, userID)
 				}
 			}
 		})
@@ -439,7 +452,7 @@ func main() {
 	// 目前仅邮箱统一后缀。唯一权威源=cfg.MailDomain（helm config.mailDomain / compose
 	// BBC_MAIL_DOMAIN），前端编译期不再烘死（brand.json mail_domain 字段退役），
 	// 注册页提示/管理员表单运行时取此值，与服务端生成同源永不劈叉
-	mux.HandleFunc("GET /api/v1/config/public", handlePublicConfig(cfg.MailDomain))
+	mux.HandleFunc("GET /api/v1/config/public", handlePublicConfig(cfg.MailDomain, cfg.SelfCancelEnabled))
 
 	// 受保护路由：auth → tenant（D02 §6 链尾两环）。2026-12-19 起挂用户态闸——
 	// access 15min 窗口内被禁用/删除的用户不能再调 HTTP 面（此前只验签不查状态）
@@ -450,6 +463,8 @@ func main() {
 	mux.Handle("POST /api/v1/auth/logout", authed(handleLogout(authAPI)))
 	// 改密（D11：旧密码校验+清首登强制标志）
 	mux.Handle("POST /api/v1/me/password", authed(handleChangePassword(authAPI)))
+	// 自助注销（2026-12-19 批3：body {password}；开关关闭 400；提交后冷静期内登录=撤销）
+	mux.Handle("POST /api/v1/me/cancel", authed(handleSelfCancel(authAPI)))
 	// 个人资料自助更新（2026-11-17 个人签名模块）：目前仅 signature 一项
 	mux.Handle("PATCH /api/v1/me/profile", authed(handleMeProfile(orgMod.DirectoryAPI())))
 	mux.Handle("GET /api/v1/me", authed(handleMe))
@@ -976,6 +991,47 @@ func main() {
 	}
 	adminMod := admin.NewModule(orgAdmin, orgMod.API(), adminStore, roleStore, noticeStore, adminOpts, toolPolicyStore)
 	adminSvc := adminMod.API()
+	// 自助注销断链回填（2026-12-19 批3）：与 admin DeleteUser 编排同一套闭包
+	// （踢线+内部 refresh 吊销+OIDC 全吊销+退全部群；缓存失效由 Login 撤销链与
+	// 管理端动作各自处理——此处提交后用户已下线，缓存 TTL 兜底即可）
+	selfCancelBreakLinks = func(ctx context.Context, userID string) {
+		if adminOpts.KickUser != nil {
+			adminOpts.KickUser(userID)
+		}
+		if adminOpts.RevokeSessions != nil {
+			_ = adminOpts.RevokeSessions(ctx, userID)
+		}
+		if adminOpts.RevokeOIDC != nil {
+			adminOpts.RevokeOIDC(ctx, userID)
+		}
+		if adminOpts.LeaveAllConvs != nil {
+			_, _ = adminOpts.LeaveAllConvs(ctx, userID)
+		}
+	}
+	// 自助注销（2026-12-19 批3）：冷静期到期未撤销 → 批量转终态并断链。
+	// 启动补一遍 + 每 30min 扫描（与配置的冷静期粒度比足够密；多副本重复扫描幂等——
+	// UPDATE ... WHERE pending_cancel_at < now() 只命中一次）
+	sweepExpiredCancels := func(reason string) {
+		expired, err := orgRepo.ExpirePendingCancels(context.Background())
+		if err != nil {
+			log.Printf("[self-cancel] 到期扫描失败（%s）: %v", reason, err)
+			return
+		}
+		for _, uid := range expired {
+			if selfCancelBreakLinks != nil {
+				selfCancelBreakLinks(context.Background(), uid)
+			}
+			log.Printf("[self-cancel] 冷静期到期转终态 uid=%s", uid)
+		}
+	}
+	go func() {
+		sweepExpiredCancels("启动补扫")
+		t := time.NewTicker(30 * time.Minute)
+		defer t.Stop()
+		for range t.C {
+			sweepExpiredCancels("定时")
+		}
+	}()
 	// 自助注册（2026-11-12 用户裁决）：姓名+自设口令 → 工号自动生成（拼音基名+重名
 	// 递增，复用管理端 SuggestEmpno 口径）；不挂部门=虚拟「未分组」（管理员后续调整）；
 	// 注册成功回登录页自行登录（不自动签发——用户拍板）；单租户 v0.1=tenant 1
@@ -1495,12 +1551,13 @@ type setupBootstrapReq struct {
 
 // handlePublicConfig 公开配置快照（免认证；登录/注册页展示所需的最小部署期配置）。
 // 部署期定值、启动后恒定的只读快照——非运行时可切换，客户端无任何修改入口
-func handlePublicConfig(mailDomain string) http.HandlerFunc {
+// handlePublicConfig 公开配置快照（免认证；登录/注册页展示所需的最小部署期配置）。
+// self_cancel_enabled：客户端设置页「注销账号」入口显隐（2026-12-19 批3，默认关）
+func handlePublicConfig(mailDomain string, selfCancelEnabled bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		httpx.OK(w, r, map[string]string{"mail_domain": mailDomain})
+		httpx.OK(w, r, map[string]any{"mail_domain": mailDomain, "self_cancel_enabled": selfCancelEnabled})
 	}
 }
-
 // handleSetupStatus 初始化状态（免认证；仅回布尔）
 func handleSetupStatus(orgs orgrepo.Repo) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -4359,6 +4416,28 @@ func handleChangePassword(svc authapi.AuthService) http.HandlerFunc {
 			return
 		}
 		if err := svc.ChangePassword(r.Context(), httpx.TenantID(r.Context()), uid, req.OldPassword, req.NewPassword); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		httpx.OK(w, r, map[string]any{"ok": true})
+	}
+}
+
+// handleSelfCancel POST /me/cancel（2026-12-19 批3 自助注销）：body {password}；
+// 成功后客户端本地登出（服务端已断链+冷静期标记）
+func handleSelfCancel(svc authapi.AuthService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, err := uidFrom(r)
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		var req authapi.SelfCancelReq
+		if err := decodeJSON(r, &req); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		if err := svc.SelfCancel(r.Context(), httpx.TenantID(r.Context()), uid, req.Password); err != nil {
 			httpx.Fail(w, r, err)
 			return
 		}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/baobaochat/server/internal/org/api"
 	"github.com/baobaochat/server/internal/org/repo"
@@ -56,6 +57,16 @@ func (s *Service) DeleteUser(ctx context.Context, tenantID int64, id, byUserID s
 // RestoreUser 恢复已删除用户（透传仓储）
 func (s *Service) RestoreUser(ctx context.Context, tenantID int64, id string) error {
 	return s.repo.RestoreUser(ctx, tenantID, id)
+}
+
+// SetPendingCancel 自助注销冷静期标记（透传仓储）
+func (s *Service) SetPendingCancel(ctx context.Context, tenantID int64, id string, at time.Time) error {
+	return s.repo.SetPendingCancel(ctx, tenantID, id, at)
+}
+
+// ExpirePendingCancels 冷静期到期批量转终态（透传仓储）
+func (s *Service) ExpirePendingCancels(ctx context.Context) ([]string, error) {
+	return s.repo.ExpirePendingCancels(ctx)
 }
 
 // SetUserStatus 启用/禁用

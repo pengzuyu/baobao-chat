@@ -83,10 +83,18 @@ type AuthService interface {
 	Verify(ctx context.Context, token string) (*authjwt.Claims, error) // gateway/httpx 装配用
 	// ChangePassword 改密（D11：旧密码校验→更新 hash→清 must_change）
 	ChangePassword(ctx context.Context, tenantID int64, userID string, oldPwd, newPwd string) error
+	// SelfCancel 自助注销（2026-12-19 批3：开关默认关+冷静期；口令校验→挂冷静期→断链；
+	// 冷静期内登录=撤销）
+	SelfCancel(ctx context.Context, tenantID int64, userID, password string) error
 }
 
 // ChangePwdReq POST /me/password
 type ChangePwdReq struct {
 	OldPassword string `json:"old_password"`
 	NewPassword string `json:"new_password"`
+}
+
+// SelfCancelReq POST /me/cancel（2026-12-19 批3 自助注销：口令二次确认）
+type SelfCancelReq struct {
+	Password string `json:"password"`
 }
