@@ -283,6 +283,14 @@ export function ScreenshotOverlay() {
     (async () => {
       try {
         const r = await invoke<{ full: string; scale: number; pxWidth: number; pxHeight: number }>('shot_info');
+        const url = convertFileSrc(r.full);
+        // 先 fetch 再交 <img>：fetch 能拿到 HTTP 状态（asset 协议 scope 不匹配是 403、
+        // 路径错是 404），<img> 的 onerror 什么都不说——真机排错全靠这一行文案
+        const probe = await fetch(url);
+        if (!probe.ok) {
+          setErr(`全屏截图读取失败：HTTP ${probe.status}（${r.full}）`);
+          return;
+        }
         const el = new Image();
         el.onload = () => {
           if (disposed) return;
@@ -290,8 +298,8 @@ export function ScreenshotOverlay() {
           setScale(r.scale || 1);
           setImg(el);
         };
-        el.onerror = () => setErr('全屏截图读取失败');
-        el.src = convertFileSrc(r.full);
+        el.onerror = () => setErr(`全屏截图解码失败（${r.full}）`);
+        el.src = url;
       } catch (e) {
         setErr(e instanceof Error ? e.message : String(e));
       }
@@ -336,7 +344,12 @@ export function ScreenshotOverlay() {
     out.width = Math.max(1, Math.round(sel.w * scale));
     out.height = Math.max(1, Math.round(sel.h * scale));
     const ctx = out.getContext('2d');
-    if (!ctx || !fullImgRef.current) return;
+    if (!ctx) return;
+    if (!fullImgRef.current) {
+      // 静默 return 用户只看到「点了没反应」——底图没到位时明说
+      setErr('全屏截图尚未就绪，无法完成（按 Esc 退出重试）');
+      return;
+    }
     ctx.drawImage(fullImgRef.current, sel.x * scale, sel.y * scale, sel.w * scale, sel.h * scale, 0, 0, out.width, out.height);
     // 正在输入的文字一并带上（点「完成」时不先 blur 提交——那样会丢这条）
     const t = textEditing?.value.trim();
@@ -351,7 +364,13 @@ export function ScreenshotOverlay() {
     const dataUrl = out.toDataURL('image/png');
     const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
     try {
-      await invoke('shot_finish', { pngBase64: b64 });
+      // 分块送：Retina 4K 成品 base64 30-60MB，一次 invoke 走 WKWebView postMessage 会被
+      // 静默丢弃（「点完成没反应」）。512KB/块按序 await，壳侧累积后 shot_finish 收尾
+      const CH = 512 * 1024;
+      for (let i = 0; i < b64.length; i += CH) {
+        await invoke('shot_chunk', { dataBase64: b64.slice(i, i + CH) });
+      }
+      await invoke('shot_finish');
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     }
@@ -637,12 +656,15 @@ function Toolbar({
   onFinish: () => void;
   onCancel: () => void;
 }) {
+  // 工具条自适应宽度、单行不换行（此前定宽 460 装不下 30+ 个元素，「完成/退出」被挤到
+  // 可视区外点了没反应，或竖向折行）。用 transform 居中，不用预知宽度；超出屏宽时按
+  // 屏宽收口（flexShrink:0 只收 gap/padding，按钮本体不压）
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const tbW = 460;
-  const left = Math.max(8, Math.min(vw - tbW - 8, sel.x + sel.w / 2 - tbW / 2));
+  const left = Math.min(vw - 8, Math.max(8, sel.x + sel.w / 2));
   const top = sel.y + sel.h + 52 < vh ? sel.y + sel.h + 8 : Math.max(8, sel.y - 48);
   const btn = (active: boolean): React.CSSProperties => ({
+    flexShrink: 0,
     width: 30,
     height: 30,
     display: 'flex',
@@ -656,6 +678,7 @@ function Toolbar({
     fontSize: 14,
     padding: 0,
   });
+  const sep = <span style={{ flexShrink: 0, width: 1, height: 18, background: 'rgba(255,255,255,0.15)', margin: '0 5px' }} />;
   const stop = (e: React.MouseEvent) => e.stopPropagation();
   return (
     <div
@@ -668,13 +691,16 @@ function Toolbar({
         position: 'absolute',
         left,
         top,
-        width: tbW,
+        transform: 'translateX(-50%)',
+        maxWidth: 'calc(100vw - 16px)',
         height: 40,
         display: 'flex',
+        flexWrap: 'nowrap',
         alignItems: 'center',
         gap: 4,
         padding: '0 8px',
         boxSizing: 'border-box',
+        whiteSpace: 'nowrap',
         background: 'rgba(20,22,28,0.92)',
         borderRadius: 8,
         color: '#ddd',
@@ -683,13 +709,13 @@ function Toolbar({
       }}
     >
       <button type="button" data-tool="move" style={btn(tool === null)} title="移动选区（拖动选区内部）" onClick={() => onTool(null)}>✥</button>
-      <span style={{ width: 1, height: 18, background: 'rgba(255,255,255,0.15)', margin: '0 4px' }} />
+      {sep}
       <button type="button" data-tool="rect" style={btn(tool === 'rect')} title="矩形" onClick={() => onTool('rect')}>▭</button>
       <button type="button" data-tool="ellipse" style={btn(tool === 'ellipse')} title="椭圆" onClick={() => onTool('ellipse')}>◯</button>
       <button type="button" data-tool="arrow" style={btn(tool === 'arrow')} title="箭头" onClick={() => onTool('arrow')}>↗</button>
       <button type="button" data-tool="pen" style={btn(tool === 'pen')} title="画笔" onClick={() => onTool('pen')}>✎</button>
       <button type="button" data-tool="text" style={btn(tool === 'text')} title="文字" onClick={() => onTool('text')}>T</button>
-      <span style={{ width: 1, height: 18, background: 'rgba(255,255,255,0.15)', margin: '0 4px' }} />
+      {sep}
       {COLORS.map((c) => (
         <button
           key={c}
@@ -697,6 +723,7 @@ function Toolbar({
           title={c}
           onClick={() => onColor(c)}
           style={{
+            flexShrink: 0,
             width: 18,
             height: 18,
             borderRadius: 9,
@@ -709,20 +736,20 @@ function Toolbar({
           }}
         />
       ))}
-      <span style={{ width: 1, height: 18, background: 'rgba(255,255,255,0.15)', margin: '0 4px' }} />
+      {sep}
       {WIDTHS.map((w) => (
         <button key={w} type="button" style={btn(width === w)} title={`粗细 ${w}px`} onClick={() => onWidth(w)}>
           <span style={{ display: 'block', width: 14, height: w, borderRadius: w, background: width === w ? '#fff' : '#aaa' }} />
         </button>
       ))}
-      <span style={{ width: 1, height: 18, background: 'rgba(255,255,255,0.15)', margin: '0 4px' }} />
-      <button type="button" style={{ ...btn(false), fontSize: 12, width: 'auto', padding: '0 8px' }} disabled={!canUndo} onClick={onUndo} title="撤销上一步（Esc）">
+      {sep}
+      <button type="button" style={{ ...btn(false), fontSize: 12, width: 'auto', padding: '0 8px', flexShrink: 0 }} disabled={!canUndo} onClick={onUndo} title="撤销上一步（Esc）">
         撤销
       </button>
-      <button type="button" style={{ ...btn(false), background: '#2F7CE6', color: '#fff', width: 'auto', padding: '0 10px', marginLeft: 'auto' }} onClick={onFinish} title="完成（双击选区）">
+      <button type="button" style={{ ...btn(false), background: '#2F7CE6', color: '#fff', width: 'auto', padding: '0 12px', flexShrink: 0, marginLeft: 6 }} onClick={onFinish} title="完成（双击选区）">
         完成
       </button>
-      <button type="button" style={{ ...btn(false), width: 'auto', padding: '0 8px' }} onClick={onCancel} title="退出（Esc）">
+      <button type="button" style={{ ...btn(false), width: 'auto', padding: '0 8px', flexShrink: 0 }} onClick={onCancel} title="退出（Esc）">
         退出
       </button>
     </div>

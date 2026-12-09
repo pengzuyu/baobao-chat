@@ -98,6 +98,10 @@ fn emit_main(app: &AppHandle, payload: serde_json::Value) {
 
 /// 本轮截图会话（覆盖窗前端经 shot_info 取；start 覆盖、finish/cancel 清空）
 static SESSION: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+/// 成品字节累积（shot_chunk 按序追加；shot_finish 取走清空）。成品 PNG 在 Retina 4K 下
+/// 30-60MB base64，一次 invoke 走 WKWebView postMessage 这么大的字符串会被静默丢弃
+/// （表现为「点完成没反应」），分块 512KB 送
+static CHUNKS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn with_session<R>(f: impl FnOnce(&mut Option<serde_json::Value>) -> R) -> R {
     let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
@@ -239,11 +243,15 @@ fn open_overlay(app: &AppHandle, c: Captured) -> Result<serde_json::Value, Strin
             return Err(format!("截图窗口创建失败：{e}"));
         }
     };
-    // 覆盖窗自身读全屏图：asset scope 授权（只放这一张临时图）
-    let _ = win.asset_protocol_scope().allow_file(&c.full);
+    // 覆盖窗自身读全屏图：asset scope 授权（只放这一张临时图）。
+    // 路径先 canonicalize：macOS 的 temp_dir 是 /var/folders/…（符号链接到 /private/var/…），
+    // asset 协议校验 scope 时会解析真实路径——授权用未解析路径就对不上，图片 403 加载失败
+    // （表现为「拖动前只见桌面、拖动后才有暗罩」——底图从来没显示出来）
+    let full = std::fs::canonicalize(&c.full).unwrap_or_else(|_| c.full.clone());
+    let _ = win.asset_protocol_scope().allow_file(&full);
     let _ = win.set_focus();
     let info = serde_json::json!({
-        "full": c.full.to_string_lossy(),
+        "full": full.to_string_lossy(),
         "width": c.logical_w,
         "height": c.logical_h,
         "scale": c.scale,
@@ -265,6 +273,7 @@ pub fn shot_info(window: tauri::WebviewWindow) -> Result<serde_json::Value, Stri
 
 /// 关覆盖窗 + 清临时图 + 主窗回来（finish/cancel 共用尾段）
 fn close_overlay(app: &AppHandle, window: &tauri::WebviewWindow) {
+    CHUNKS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     // 临时全屏图随会话清掉（4K 屏一张 30MB+，不清会越积越多）
     let full = with_session(|s| s.take())
         .and_then(|v| v.get("full").and_then(|f| f.as_str()).map(String::from));
@@ -285,34 +294,53 @@ pub fn shot_cancel(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), S
     Ok(())
 }
 
-/// 完成截图：成品 PNG（base64）写系统剪贴板 → 关覆盖窗 → 广播 `shot://done` 给主窗
-/// （输入框据此插卡；成品字节随事件带上，主窗不再回读剪贴板——WKWebView 读剪贴板
-/// 图片对自家刚写的 PNG 不稳定）
+/// 成品分块（前端按序 await 调用，天然有序；512KB/块）
+#[tauri::command(async)]
+pub fn shot_chunk(data_base64: String) -> Result<usize, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("截图分块解码失败：{e}"))?;
+    let mut buf = CHUNKS.lock().unwrap_or_else(|p| p.into_inner());
+    buf.extend_from_slice(&bytes);
+    Ok(buf.len())
+}
+
+/// 完成截图：累积的成品 PNG 写系统剪贴板 → 落用户工作空间 inbox/ → 关覆盖窗 → 广播
+/// `shot://done` 给主窗（只带路径+尺寸——成品字节不再走 IPC，主窗经 readPathFiles 读文件
+/// 插卡，与拖入本机文件同链路）
 #[tauri::command(async)]
 pub fn shot_finish(
     app: AppHandle,
     window: tauri::WebviewWindow,
-    png_base64: String,
 ) -> Result<(), String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(png_base64.as_bytes())
-        .map_err(|e| format!("截图数据解码失败：{e}"))?;
+    let bytes = std::mem::take(&mut *CHUNKS.lock().unwrap_or_else(|p| p.into_inner()));
+    if bytes.is_empty() {
+        return Err("截图数据为空".into());
+    }
     let img = decode_png_rgba(&bytes)?;
-    let (w_before, h_before) = (img.width, img.height);
+    let (w, h) = (img.width, img.height);
     let mut cb = Clipboard::new().map_err(|e| format!("打开系统剪贴板失败：{e}"))?;
     cb.set_image(img)
         .map_err(|e| format!("写入系统剪贴板失败：{e}"))?;
+    // 落盘到用户工作空间 inbox/（与粘贴图同目录；主窗据此读文件插卡，机器人模式也走同一路径）
+    let path = match app.try_state::<crate::agent_bridge::AgentHost>() {
+        Some(host) => {
+            let inbox = host.user_workspace()?.join("inbox");
+            std::fs::create_dir_all(&inbox).map_err(|e| format!("inbox 目录创建失败：{e}"))?;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or_default();
+            let p = inbox.join(format!("shot-{ts}.png"));
+            std::fs::write(&p, &bytes).map_err(|e| format!("截图落盘失败：{e}"))?;
+            Some(p.to_string_lossy().to_string())
+        }
+        None => None,
+    };
     close_overlay(&app, &window);
-    // 成品字节随事件下发（PNG base64；主窗转 File 插入混排编辑器——不依赖主窗读
-    // 系统剪贴板，WKWebView 对自家刚写的 PNG 读回不稳定）
     emit_main(
         &app,
-        serde_json::json!({
-            "type": "done",
-            "pngBase64": base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "width": w_before,
-            "height": h_before,
-        }),
+        serde_json::json!({ "type": "done", "path": path, "width": w, "height": h }),
     );
     Ok(())
 }

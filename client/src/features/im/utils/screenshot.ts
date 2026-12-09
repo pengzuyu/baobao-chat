@@ -17,7 +17,8 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 export const SHOT_IMAGE_EVENT = 'bbc:shot-image';
 
 export interface ShotImagePayload {
-  bytes: Uint8Array;
+  /** 成品 PNG 本机路径（工作空间 inbox/shot-<ts>.png） */
+  path: string;
   width: number;
   height: number;
 }
@@ -36,13 +37,6 @@ function stamp(): string {
   const d = new Date();
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
 }
 
 /** 快捷键唤醒：收起浮层 + 抓屏开覆盖窗（失败 toast） */
@@ -70,14 +64,13 @@ export function bindScreenshotEvents(): () => void {
         }),
       );
       unsubs.push(
-        await listen<{ type?: string; pngBase64?: string; width?: number; height?: number }>('shot://done', (e) => {
+        await listen<{ type?: string; path?: string | null; width?: number; height?: number }>('shot://done', (e) => {
           const p = e.payload;
-          if (!p?.pngBase64) return;
-          const payload: ShotImagePayload = {
-            bytes: base64ToBytes(p.pngBase64),
-            width: p.width ?? 0,
-            height: p.height ?? 0,
-          };
+          if (p?.type !== 'done' || !p.path) return;
+          // 成品已落盘到工作空间 inbox/（壳侧写），只传路径——字节不走 IPC（Retina 4K 一张
+          // base64 30-60MB 经 WKWebView postMessage 会被静默丢弃）；输入框经 readPathFiles
+          // 读文件，与拖入本机文件同链路（带 localPath，气泡卡片显示定位）
+          const payload: ShotImagePayload = { path: p.path, width: p.width ?? 0, height: p.height ?? 0 };
           // 当前会话输入框消费（消费者 preventDefault 表示「已插卡」）；无人消费=只在
           // 剪贴板，toast 提示用户自行粘贴
           const consumed = !window.dispatchEvent(

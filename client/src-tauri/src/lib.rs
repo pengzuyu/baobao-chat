@@ -425,6 +425,7 @@ pub fn run() {
             // 截图（2026-12-09）：start 供主窗按钮/菜单手动唤起；finish/cancel 由覆盖窗调
             screenshot::shot_start,
             screenshot::shot_info,
+            screenshot::shot_chunk,
             screenshot::shot_finish,
             screenshot::shot_cancel,
             screenshot::shot_get_hotkey,

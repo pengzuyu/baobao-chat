@@ -248,23 +248,35 @@ export function MessageInput({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSignal]);
 
-  // 截图成品（2026-12-09）：覆盖窗双击完成 → 壳 shot://done → utils/screenshot 广播本事件。
-  // 当前挂载的输入框（即当前会话）直接插卡并 preventDefault 标记已消费；机器人模式与
-  // 粘贴同口径——字节落盘转路径引用（零痕迹）；禁用态（只读/多选）不消费，留在剪贴板
+  // 截图成品（2026-12-09）：覆盖窗双击完成 → 壳 shot://done（只带路径）→ utils/screenshot
+  // 广播本事件。当前挂载的输入框（即当前会话）直接插卡并 preventDefault 标记已消费；
+  // 机器人模式与粘贴同口径——路径引用（零痕迹）；普通模式读文件成内存 File 发送时上传，
+  // 带 localPath 登记本机副本。禁用态（只读/多选）不消费，留在剪贴板
   useEffect(() => {
     const onShot = (e: Event) => {
       if (disabled) return;
       const p = (e as CustomEvent<ShotImagePayload>).detail;
       e.preventDefault();
-      const file = new File([p.bytes.buffer as ArrayBuffer], shotImageName(), { type: 'image/png' });
+      const name = shotImageName();
       if (agentMode) {
-        void savePastedFile(file, MAX_FILE_MB * 1024 * 1024)
-          .then((path) => addAgentPaths([path]))
+        void statAttachments([p.path])
+          .then((metas) => {
+            // 展示名用「截图-时间戳」（落盘名 shot-<ts>.png 对用户无意义）
+            for (const m of metas) rich.insertPath({ ...m, name });
+            onRichInput();
+            focusTa();
+          })
           .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
-      } else {
-        insertRichFiles([file]);
+        return;
       }
-      focusTa();
+      void readPathFiles([p.path])
+        .then((list) => {
+          const f = list[0]?.file;
+          if (!f) return;
+          insertRichFiles([new File([f], name, { type: 'image/png' })], [p.path]);
+          focusTa();
+        })
+        .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
     };
     window.addEventListener(SHOT_IMAGE_EVENT, onShot);
     return () => window.removeEventListener(SHOT_IMAGE_EVENT, onShot);

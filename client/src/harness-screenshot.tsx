@@ -27,6 +27,11 @@ Object.defineProperty(window, 'innerWidth', { value: 800, configurable: true });
 Object.defineProperty(window, 'innerHeight', { value: 500, configurable: true });
 
 /** 假全屏图：800×500 逻辑（scale=2 → 1600×1000 物理），纯灰底 + 左上角红块（成品裁切对位用） */
+// 组件改为先 fetch 探活再交 <img>（拿 HTTP 状态排错）：夹具把 asset:// 的 fetch 桩成 200 空体
+const realFetch = window.fetch.bind(window);
+window.fetch = (input: RequestInfo | URL, init?: RequestInit) =>
+  String(input).startsWith('asset://') ? Promise.resolve(new Response(new Blob([makeFullImage()], { type: 'image/png' }), { status: 200 })) : realFetch(input, init);
+
 let _fullCache = '';
 function makeFullImage(): string {
   if (_fullCache) return _fullCache;
@@ -43,13 +48,21 @@ function makeFullImage(): string {
 }
 
 let finishPng = '';
+let finishChunks = 0;
+const chunks: string[] = [];
 
 setFakeInvoke((cmd, args) => {
   if (cmd === 'shot_info') {
-    return { full: '/fake/full.png', width: 800, height: 500, scale: 2, pxWidth: 1600, pxHeight: 1000 };
+    return { full: '/private/var/folders/xx/T/baobaochat-shot/full-1.png', width: 800, height: 500, scale: 2, pxWidth: 1600, pxHeight: 1000 };
+  }
+  if (cmd === 'shot_chunk') {
+    chunks.push(String(args.dataBase64));
+    return 0;
   }
   if (cmd === 'shot_finish') {
-    finishPng = String(args.pngBase64);
+    finishPng = chunks.join('');
+    finishChunks = chunks.length;
+    chunks.length = 0;
     return null;
   }
   if (cmd === 'shot_cancel') return null;
@@ -95,8 +108,18 @@ async function run() {
   drag(host(), 100, 100, 400, 300);
   await sleep(30);
   const c2 = dims() === '300 × 200';
-  const toolbar = document.querySelector('[data-testid="shot-toolbar"]');
-  log(`2 选区 300×200 ${ok(c2)} 工具条出现 ${ok(!!toolbar)}`);
+  const toolbar = document.querySelector('[data-testid="shot-toolbar"]') as HTMLElement | null;
+  // 工具条布局：单行（高度≈40）、完成/退出按钮在工具条可视矩形内（此前定宽 460 把它们挤出可视区）
+  let layoutOk = false;
+  if (toolbar) {
+    const tr = toolbar.getBoundingClientRect();
+    const fin = Array.from(toolbar.querySelectorAll('button')).find((b) => b.title.startsWith('完成'))!;
+    const can = Array.from(toolbar.querySelectorAll('button')).find((b) => b.title.startsWith('退出'))!;
+    const fr = fin.getBoundingClientRect();
+    const cr = can.getBoundingClientRect();
+    layoutOk = tr.height <= 44 && fr.right <= tr.right + 0.5 && cr.right <= tr.right + 0.5 && fr.width > 20 && cr.width > 20 && fr.top === cr.top;
+  }
+  log(`2 选区 300×200 ${ok(c2)} 工具条出现 ${ok(!!toolbar)} 单行且完成/退出在可视区 ${ok(layoutOk)}`);
 
   // ③ 拖选区内部（默认 tool=null=移动）→ 平移 50,40
   drag(host(), 250, 200, 300, 240);
@@ -177,7 +200,8 @@ async function run() {
   await sleep(20);
   host().dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
   await sleep(120);
-  const c9 = callsOf('shot_finish').length === 1;
+  const finCall = callsOf('shot_finish')[0];
+  const c9 = callsOf('shot_finish').length === 1 && !('pngBase64' in (finCall?.args ?? {})) && callsOf('shot_chunk').length >= 1 && finishChunks >= 1;
   // 解码成品：尺寸 + 左上角应有红色标注像素
   let imgW = 0;
   let imgH = 0;
@@ -203,10 +227,10 @@ async function run() {
     }
   }
   const c10 = imgW === 400 && imgH === 300;
-  log(`7 双击完成 shot_finish ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
+  log(`7 双击完成 shot_finish(无大 payload, ${finishChunks} 块分送) ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
 
   const errs = (window as unknown as { __errs: string[] }).__errs;
-  log(`\n结果：${errs.length === 0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
+  log(`\n结果：${errs.length === 0 && c1 && c2 && layoutOk && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
 }
 
 function App() {
