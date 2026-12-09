@@ -59,8 +59,10 @@ const rootEl = document.getElementById('root');
 if (!rootEl) throw new Error('缺少 #root 挂载点');
 
 // 截图覆盖窗（2026-12-09）：壳侧 WebviewUrl 带 hash `#/__shot`，与主窗同一 bundle 但
-// 不走 App 路由/认证/WS——独立一棵小树（透明背景、全屏、自绘选区）
+// 不走 App 路由/认证/WS——独立一棵小树（透明背景、全屏、自绘选区）。<html> 打标让
+// global.css 把 html/body 底色置透明（否则主题底色盖住整个桌面）
 if (window.location.hash === '#/__shot') {
+  document.documentElement.dataset.bbcShot = '';
   createRoot(rootEl).render(
     <StrictMode>
       <ScreenshotOverlay />

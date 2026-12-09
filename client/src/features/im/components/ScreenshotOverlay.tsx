@@ -390,7 +390,7 @@ export function ScreenshotOverlay() {
   }, [textEditing, cancel]);
 
   const onPointerDown = (e: RPointerEvent<HTMLDivElement>) => {
-    if (!img) return;
+    // 不以 img 为门槛：图片加载慢/失败时也要能选区与完成（finish 自己判 fullImgRef）
     const px = e.clientX;
     const py = e.clientY;
     // 指针捕获：拖出窗口也不丢 move/up（合成事件下 capture 会抛，吞掉即可）
@@ -512,6 +512,12 @@ export function ScreenshotOverlay() {
 
   return (
     <div
+      ref={(el) => {
+        // 覆盖窗拿键盘焦点（Esc 逐层退出）；macOS 上窗口刚建时 WebView 不一定是 key，
+        // 挂载后主动 focus 一次（tabIndex 让 div 可聚焦）
+        el?.focus({ preventScroll: true });
+      }}
+      tabIndex={-1}
       role="presentation"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}

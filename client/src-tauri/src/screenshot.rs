@@ -22,6 +22,7 @@
 //! canvas 合成（物理像素），壳只做剪贴板写入，不再二次裁切。多屏只抓鼠标所在屏（覆盖窗
 //! 也只铺那一屏），跨屏选区不做（与微信/QQ 行为一致）。
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use arboard::{Clipboard, ImageData};
@@ -117,7 +118,12 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
             let _ = std::fs::remove_file(f);
         }
     }
-    if let Some(main) = app.get_webview_window("main") {
+    // 主窗先隐（微信/QQ 同款：否则自己会出现在截图里）。只隐到抓屏结束——抓完立即
+    // show 回来（覆盖窗 always_on_top 盖在它上面）：若一直隐着，本应用因无可见窗口被
+    // 系统切到后台，覆盖窗拿不到键盘焦点（Esc 失效），用户看到的就是「整个桌面被一块
+    // 色块盖住、退不出去」
+    let main_win = app.get_webview_window("main");
+    if let Some(main) = &main_win {
         let _ = main.hide();
         // 给合成器时间把窗口撤下（macOS/Windows 都实测需要；少了会拍到半透明残影）
         std::thread::sleep(std::time::Duration::from_millis(180));
@@ -153,21 +159,35 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
             break;
         }
     }
-    let r = capture_and_open(&app, picked);
-    if r.is_err() {
-        // 抓屏/开窗失败：主窗得回来，否则用户面前一片空（临时图由 capture_and_open 自清）
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.show();
-        }
+    // 抓屏（主窗此刻是隐着的）
+    let captured = capture_screen(picked);
+    // 抓完立即把主窗放回来：保持本应用在前台，覆盖窗才能拿到键盘焦点（Esc/双击）
+    if let Some(main) = &main_win {
+        let _ = main.show();
     }
-    r
+    match captured {
+        Ok(info) => {
+            // 开覆盖窗（always_on_top，盖在刚 show 回来的主窗上面）；失败只报错，主窗已在
+            open_overlay(&app, info)
+        }
+        Err(e) => Err(e),
+    }
 }
 
-/// 抓屏 + 开覆盖窗（shot_start 的主体；失败已由调用方恢复主窗）
-fn capture_and_open(
-    app: &AppHandle,
-    picked: Option<(xcap::Monitor, f64, f64, f64, f64)>,
-) -> Result<serde_json::Value, String> {
+/// 本轮截图信息（抓屏产物 + 屏参；open_overlay 存进会话）
+struct Captured {
+    full: PathBuf,
+    logical_w: f64,
+    logical_h: f64,
+    scale: f64,
+    px_w: u32,
+    px_h: u32,
+    mon_x: f64,
+    mon_y: f64,
+}
+
+/// 抓鼠标所在屏 → 临时 PNG（不碰窗口；shot_start 在抓屏前后自己管主窗显隐）
+fn capture_screen(picked: Option<(xcap::Monitor, f64, f64, f64, f64)>) -> Result<Captured, String> {
     let (mon, mon_x, mon_y, logical_w, logical_h) = picked.ok_or("无法定位鼠标所在的显示器")?;
     // 物理像素抓屏；macOS 未授权屏幕录制时这里得黑图/报错
     let img = mon
@@ -185,35 +205,50 @@ fn capture_and_open(
     img.save(&full).map_err(|e| format!("截图落盘失败：{e}"))?;
     let (px_w, px_h) = (img.width(), img.height());
     // 覆盖窗逻辑尺寸 = 显示器逻辑尺寸；scale = 物理/逻辑（前端成品合成用）
-    let scale = px_w as f64 / logical_w;
-    // 开覆盖窗：透明 + 置顶 + 无装饰 + 铺鼠标所在屏
+    Ok(Captured {
+        full,
+        logical_w,
+        logical_h,
+        scale: px_w as f64 / logical_w,
+        px_w,
+        px_h,
+        mon_x,
+        mon_y,
+    })
+}
+
+/// 开覆盖窗（透明 + 置顶 + 无装饰 + 铺鼠标所在屏）并把信息存进会话；开窗失败清临时图
+fn open_overlay(app: &AppHandle, c: Captured) -> Result<serde_json::Value, String> {
     let win = WebviewWindowBuilder::new(app, WIN_LABEL, WebviewUrl::App(SHOT_ROUTE.into()))
         .title("BaobaoChat 截图")
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
+        // 全屏 Space 之上也能盖（否则用户在别的应用全屏时按快捷键，覆盖窗落到另一个
+        // Space，看起来像「桌面被切走/什么都没发生」）
+        .visible_on_all_workspaces(true)
         .resizable(false)
         .skip_taskbar(true)
-        .position(mon_x, mon_y)
-        .inner_size(logical_w, logical_h)
+        .position(c.mon_x, c.mon_y)
+        .inner_size(c.logical_w, c.logical_h)
         .build();
     let win = match win {
         Ok(w) => w,
         Err(e) => {
-            let _ = std::fs::remove_file(&full);
+            let _ = std::fs::remove_file(&c.full);
             return Err(format!("截图窗口创建失败：{e}"));
         }
     };
     // 覆盖窗自身读全屏图：asset scope 授权（只放这一张临时图）
-    let _ = win.asset_protocol_scope().allow_file(&full);
+    let _ = win.asset_protocol_scope().allow_file(&c.full);
     let _ = win.set_focus();
     let info = serde_json::json!({
-        "full": full.to_string_lossy(),
-        "width": logical_w,
-        "height": logical_h,
-        "scale": scale,
-        "pxWidth": px_w,
-        "pxHeight": px_h,
+        "full": c.full.to_string_lossy(),
+        "width": c.logical_w,
+        "height": c.logical_h,
+        "scale": c.scale,
+        "pxWidth": c.px_w,
+        "pxHeight": c.px_h,
     });
     with_session(|s| *s = Some(info.clone()));
     Ok(info)
