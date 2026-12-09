@@ -20,12 +20,14 @@ const listeners = new Map<string, number>();
 const callbacks = new Map<number, (raw: unknown) => void>();
 let seq = 0;
 
-/** 夹具自定义的命令分派（未命中=抛错） */
-export let fakeInvoke: (cmd: string, args: Record<string, unknown>) => unknown = () => {
+/** 夹具自定义的命令分派（未命中=抛错）；返回 Promise.reject 模拟业务拒绝。
+ *  setFakeInvoke(null) 复位到装配时的缺省分派 */
+const defaultFakeInvoke: (cmd: string, args: Record<string, unknown>) => unknown = () => {
   throw new Error('fake ipc 未配置');
 };
-export function setFakeInvoke(fn: (cmd: string, args: Record<string, unknown>) => unknown): void {
-  fakeInvoke = fn;
+export let fakeInvoke: (cmd: string, args: Record<string, unknown>) => unknown = defaultFakeInvoke;
+export function setFakeInvoke(fn: ((cmd: string, args: Record<string, unknown>) => unknown) | null): void {
+  fakeInvoke = fn ?? defaultFakeInvoke;
 }
 
 export function installFakeTauri(): void {

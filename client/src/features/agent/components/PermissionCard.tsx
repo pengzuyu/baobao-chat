@@ -96,13 +96,18 @@ export function riskTagColor(risk: string): 'success' | 'warning' | 'error' {
 }
 
 /** 审批控件核心（等待中渲染）：工作目录 + 命令（可编辑）+ 判定说明 +
- *  粒度三选 + 允许/拒绝（不超时——等用户处理或中断） */
+ *  粒度三选 + 允许/拒绝（不超时——等用户处理或中断）。
+ *  footer=true（GateDock 门控卡）：命令/参数/判定/粒度进内部滚动区，允许/拒绝
+ *  固定卡底不参与滚动（2026-12-18 用户口径）；缺省 false=原平铺布局（兜底卡） */
 export const PermissionControls = memo(function PermissionControls({
   item,
   onRespond,
+  footer = false,
 }: {
   item: PermissionItem;
   onRespond: (d: PermissionDecision) => void;
+  /** true=允许/拒绝固定底栏，其余内容独立滚动（GateDock 用）；缺省 false=平铺 */
+  footer?: boolean;
 }) {
   const { token } = theme.useToken();
   const { request, outcome } = item;
@@ -130,8 +135,8 @@ export const PermissionControls = memo(function PermissionControls({
     return <PermissionSettled item={item} />;
   }
 
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
+  const body = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0, minHeight: 0 }}>
       {commandPreview ? (
         <>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 13 }}>
@@ -218,7 +223,23 @@ export const PermissionControls = memo(function PermissionControls({
         ) : null}
       </div>
 
-      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+      <div style={{ display: 'flex', gap: 8, marginTop: 4, flexShrink: 0 }}>
+        <Button onClick={doAllow}>允许</Button>
+        <Button variant="secondary" onClick={doDeny}>
+          拒绝
+        </Button>
+      </div>
+    </div>
+  );
+
+  if (!footer) return body;
+  // 固定底栏形态：判定/粒度滚动，允许/拒绝常驻（footer 标记供走查夹具定位）
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0 }}>
+      <div data-testid="gate-scrollable" style={{ minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain' }}>
+        {body}
+      </div>
+      <div data-testid="gate-actions" style={{ flexShrink: 0, display: 'flex', gap: 8 }}>
         <Button onClick={doAllow}>允许</Button>
         <Button variant="secondary" onClick={doDeny}>
           拒绝

@@ -35,6 +35,7 @@ import { useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { ConfigProvider } from 'antd';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getAgentBridge } from './features/agent/bridge';
 import { useAgentStore, type StreamItem } from './features/agent/store/agent';
 import type { AgentSessionMeta } from './features/agent/bridge/types';
@@ -243,6 +244,17 @@ async function runAll() {
     `P2 占位不遮挡：滚动区底=对话框顶 ${ok(geomOk)} （${r1(sc?.getBoundingClientRect().bottom ?? -1)} vs ${r1(dk?.getBoundingClientRect().top ?? -1)}） · 滚动容器非 absolute ${ok(!!dk && getComputedStyle(dk).position === 'static')} · 内容层 padding-bottom=28 ${ok(padBottom === '28px')} （${padBottom}）`,
   );
 
+  // P2b 允许/拒绝固定卡底（2026-12-18 用户口径）：在 gate-actions 层、不被卷进
+  // gate-body 滚动层，完全可见恒可点
+  const acts = () => document.querySelector('[data-testid="gate-actions"]') as HTMLElement | null;
+  const body2 = dom.body()!;
+  const a0 = acts();
+  const inBodyScroller = !!a0 && !!body2.querySelector('[data-testid="gate-scrollable"]')?.contains(a0);
+  const fullyVisible = !!a0 && a0.getBoundingClientRect().bottom <= dk!.getBoundingClientRect().bottom + 0.5;
+  log(
+    `P2b 允许/拒绝固定卡底：按钮层独立于滚动层 ${ok(!!a0 && !inBodyScroller)} · 完全可见 ${ok(fullyVisible)} · gate-scrollable 在位 ${ok(!!body2.querySelector('[data-testid="gate-scrollable"]'))}`,
+  );
+
   // P3 吸底：最新输出（工具卡指引行）完整可见且在对话框上方
   const stuck = await until(() => {
     const s = dom.scroll();
@@ -317,20 +329,41 @@ async function runAll() {
   await collapse(false);
   log(`C2 折叠保留已选选项：选中 ${ok(pickedBefore)} · 展开后仍选中 ${ok(opt(1)?.getAttribute('aria-selected') === 'true')}`);
 
-  // C3 矮窗口限高：页面区 480px → 展开态卡 ≤ 消息区一半，卡内滚动，标题栏常驻可见
+  // C2b 未限高时底栏固定同样成立：补充输入+提交同行、滚动层只包选项区
+  const freeRow0 = document.querySelector('[aria-label="补充说明"]') as HTMLElement | null;
+  const lb0 = document.querySelector('[data-testid="gate-body"] [role="listbox"]') as HTMLElement | null;
+  const scroller0 = lb0?.closest('[data-testid="gate-scrollable"]') as HTMLElement | null;
+  log(
+    `C2b 补充+提交固定卡底：补充输入在位 ${ok(!!freeRow0)} · 选项区即滚动层且不含补充行 ${ok(!!lb0 && !!scroller0 && scroller0 === lb0 && !scroller0.contains(freeRow0!))} · 提交钮与输入同行 ${ok(!!freeRow0?.parentElement?.textContent?.includes('提交回答'))}`,
+  );
+
+  // C3 矮窗口限高：页面区 480px → 展开态卡 ≤ 消息区一半，滚动收进内层滚动层
+  // （2026-12-18 起 gate-body 不再自带滚动，内容层 gate-scrollable/选项区滚动，
+  // 底栏固定），标题栏常驻可见
   dim(480);
   await sleep(350);
   const outer = dom.dock()!.parentElement!;
   const oh = outer.getBoundingClientRect().height;
   const ch = dom.card()!.getBoundingClientRect().height;
-  const bd = dom.body()!;
+  const inner = document.querySelector('[data-testid="gate-scrollable"]') as HTMLElement | null;
   const tg = dom.toggle()!.getBoundingClientRect();
   const scr = dom.scroll()!.getBoundingClientRect();
   const cqh = typeof CSS !== 'undefined' && CSS.supports('height', '1cqh');
   // 页面区调矮=非对话框来源的流区变矮（窗口缩放同款）：宿主页 RO 观察的是滚动
   // 容器本身，同样应保持贴底
   log(
-    `C3 矮窗口限高（cqh ${cqh ? '支持' : '不支持→跳过'}）：消息区高 ${r1(oh)} · 卡高 ${r1(ch)} ≤ 一半 ${ok(!cqh || ch <= oh / 2 + 1)} · 卡内滚动 ${ok(!cqh || bd.scrollHeight > bd.clientHeight)} （body ${bd.clientHeight}/${bd.scrollHeight}） · 标题栏在视口内 ${ok(tg.top >= 0 && tg.bottom <= window.innerHeight)} · 消息流仍有可视高度 ${ok(scr.height > 60)} （${r1(scr.height)}px） · 页面区调矮后仍吸底 ${ok(atBottom())} （gap=${gapNow()}）`,
+    `C3 矮窗口限高（cqh ${cqh ? '支持' : '不支持→跳过'}）：消息区高 ${r1(oh)} · 卡高 ${r1(ch)} ≤ 一半 ${ok(!cqh || ch <= oh / 2 + 1)} · 内层滚动 ${ok(!cqh || (!!inner && inner.scrollHeight > inner.clientHeight))} （inner ${inner?.clientHeight ?? -1}/${inner?.scrollHeight ?? -1}） · 标题栏在视口内 ${ok(tg.top >= 0 && tg.bottom <= window.innerHeight)} · 消息流仍有可视高度 ${ok(scr.height > 60)} （${r1(scr.height)}px） · 页面区调矮后仍吸底 ${ok(atBottom())} （gap=${gapNow()}）`,
+  );
+  // C3b 限高下固定底栏仍成立：补充输入+提交行、单选提示在滚动层之外、完全可见；
+  // 且「其他/补充说明…」展开钮不再出现在滚动层里（footer 形态由 Input 替代）
+  const freeRow = document.querySelector('[aria-label="补充说明"]') as HTMLElement | null;
+  const scrollableEl = document.querySelector('[data-testid="gate-body"] [role="listbox"]')?.closest('[data-testid="gate-scrollable"]');
+  const outsideScroll = !!freeRow && !scrollableEl?.contains(freeRow);
+  const submitBtn = !!freeRow?.parentElement?.textContent?.includes('提交回答');
+  const hintEl = [...document.querySelectorAll('[data-testid="gate-body"] span')].find((s) => (s.textContent ?? '').includes('可多选') || (s.textContent ?? '').includes('单选'));
+  const hintVisible = !!hintEl && hintEl.getBoundingClientRect().bottom <= dom.card()!.getBoundingClientRect().bottom + 0.5;
+  log(
+    `C3b 限高下底栏固定：补充输入在滚动层外 ${ok(outsideScroll)} · 提交钮同行在位 ${ok(submitBtn)} · 单选/多选提示可见 ${ok(hintVisible)} · 选项 listbox 在滚动层内 ${ok(!!scrollableEl && scrollableEl.contains(document.querySelector('[data-testid="gate-body"] [role="listbox"]')!))}`,
   );
   dim(null);
   await sleep(250);
@@ -368,24 +401,27 @@ window.__gate = {
 };
 
 const root = createRoot(document.getElementById('root')!);
+const queryClient = new QueryClient();
 root.render(
-  <MemoryRouter initialEntries={[`/agent/s/${SID}`]}>
-    <ConfigProvider theme={antdThemeFrom('light')}>
-      <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
-        <div className="scene-bar">
-          <span>门控对话框走查 · 场景：</span>
-          {['permission', 'clarify', 'running'].map((k) => (
-            <button key={k} data-scene={k} onClick={() => void apply(k)}>
-              {k}
-            </button>
-          ))}
+  <QueryClientProvider client={queryClient}>
+    <MemoryRouter initialEntries={[`/agent/s/${SID}`]}>
+      <ConfigProvider theme={antdThemeFrom('light')}>
+        <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
+          <div className="scene-bar">
+            <span>门控对话框走查 · 场景：</span>
+            {['permission', 'clarify', 'running'].map((k) => (
+              <button key={k} data-scene={k} onClick={() => void apply(k)}>
+                {k}
+              </button>
+            ))}
+          </div>
+          <div id="page" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <AgentWorkbenchPage />
+          </div>
+          <pre id="log" />
         </div>
-        <div id="page" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          <AgentWorkbenchPage />
-        </div>
-        <pre id="log" />
-      </div>
-    </ConfigProvider>
-    <AutoRun />
-  </MemoryRouter>,
+      </ConfigProvider>
+      <AutoRun />
+    </MemoryRouter>
+  </QueryClientProvider>,
 );

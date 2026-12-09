@@ -15,6 +15,9 @@
  * - 吸底联动不在本组件：对话框出没/折叠改变的是消息滚动区的高度，宿主页的
  *   ResizeObserver 直接观察滚动容器统一贴底（一处覆盖窗口缩放等全部来源）
  * - 控件复用：PermissionControls（审批）/ ClarifyForm（提问），与流内落定态同款
+ *   ——门控卡走 footer 固定底栏形态：「其他/补充说明+提交」「允许/拒绝」常驻卡底
+ *   不随 gate-body 滚动（2026-12-18 用户口径；滚动只发生在内容层 gate-scrollable
+ *   / ClarifyForm 选项区），未限高时布局与原平铺一致
  * - IM 聊天页形态不同（antd Modal 居中，EmbeddedAgentSync），不经本组件
  */
 
@@ -133,12 +136,14 @@ const GateCard = memo(function GateCard({
         </Button>
         {collapsed ? <ChevronUp size={14} aria-hidden style={{ flexShrink: 0, color: token.colorTextTertiary }} /> : <ChevronDown size={14} aria-hidden style={{ flexShrink: 0, color: token.colorTextTertiary }} />}
       </div>
-      {/* 控件区：折叠=隐藏不卸载（已选选项/改过的命令/粒度选择保留），展开再回来
-          原样。限高后卡内滚动——overscroll contain 阻断滚动链：滚到底继续滚不得
-          串到上方消息流（会被判成用户上滚而退出贴底） */}
-      <div data-testid="gate-body" style={{ display: collapsed ? 'none' : 'block', padding: 14, overflowY: 'auto', overscrollBehavior: 'contain', minHeight: 0 }}>
+      {/* 控件区（2026-12-18 用户口径：补充输入/提交、允许/拒绝固定卡底，不参与
+          滚动）：折叠=隐藏不卸载（已选选项/改过的命令/粒度选择保留），展开再回来
+          原样。卡限高时滚动收进控件区内部的滚动层（gate-scrollable）——
+          overscroll contain 阻断滚动链：滚到底继续滚不得串到上方消息流（会被判
+          成用户上滚而退出贴底）；gate-actions=固定底栏（flexShrink 0，按钮恒可点） */}
+      <div data-testid="gate-body" style={{ display: collapsed ? 'none' : 'flex', flexDirection: 'column', padding: 14, minHeight: 0, flex: '1 1 auto', overscrollBehavior: 'contain' }}>
         {isPerm ? (
-          <PermissionControls item={item} onRespond={onRespond} />
+          <PermissionControls item={item} onRespond={onRespond} footer />
         ) : (
           <ClarifyForm
             question={item.request.question}
@@ -146,6 +151,7 @@ const GateCard = memo(function GateCard({
             options={item.request.options}
             multiSelect={item.request.multiSelect}
             onSubmit={(s) => onClarify(item.request.questionId, s)}
+            footer
           />
         )}
       </div>
