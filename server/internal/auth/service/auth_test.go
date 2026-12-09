@@ -446,3 +446,20 @@ func TestChangePassword(t *testing.T) {
 	}
 	_ = pair
 }
+
+// 已注销用户（status=3）refresh 拒 2008（2026-12-19 用户删除功能：区别于禁用 2005）
+func TestRefreshDeletedUser(t *testing.T) {
+	f := newFixture(t, nil)
+	ctx := context.Background()
+	p1, err := f.svc.Login(ctx, loginReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.org.SetUserStatus(ctx, f.aliceID, orgapi.UserStatusDeleted); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.svc.Refresh(ctx, authapi.RefreshReq{RefreshToken: p1.RefreshToken, DID: "did-1"})
+	if errx.From(err).Code != errx.CodeUserDeleted {
+		t.Fatalf("已注销应 2008: code=%d msg=%s", errx.From(err).Code, errx.From(err).Msg)
+	}
+}

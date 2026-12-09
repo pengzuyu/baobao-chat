@@ -48,6 +48,16 @@ func (s *Service) CountUsers(ctx context.Context, tenantID int64) (int64, error)
 	return s.repo.CountUsers(ctx, tenantID)
 }
 
+// DeleteUser 删除/注销终态（透传仓储，业务约束由 admin 域施加）
+func (s *Service) DeleteUser(ctx context.Context, tenantID int64, id, byUserID string) error {
+	return s.repo.DeleteUser(ctx, tenantID, id, byUserID)
+}
+
+// RestoreUser 恢复已删除用户（透传仓储）
+func (s *Service) RestoreUser(ctx context.Context, tenantID int64, id string) error {
+	return s.repo.RestoreUser(ctx, tenantID, id)
+}
+
 // SetUserStatus 启用/禁用
 func (s *Service) SetUserStatus(ctx context.Context, id string, status int) error {
 	return s.repo.SetUserStatus(ctx, id, status)

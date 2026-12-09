@@ -249,6 +249,13 @@ type AdminService interface {
 	ListUsers(ctx context.Context, tenantID int64, keyword string, status int, cursor string, limit int) (*UserPage, error)
 	// SetUserStatus 启用/禁用（禁用=踢线+吊销 refresh+审计；enable 幂等恢复）
 	SetUserStatus(ctx context.Context, tenantID int64, operatorID, targetUserID string, status int) (*AdminUser, error)
+	// DeleteUser 删除用户（终态注销，2026-12-19 拍板）：前置=已禁用满 DeleteHoldDays
+	// 且名下群主群清零；执行=状态落库+凭证/PII 擦除+踢线+全令牌吊销（内部 refresh 与
+	// OIDC web/grant）+自动退全部群+审计 user.delete。幂等：已终态直接成功返回
+	DeleteUser(ctx context.Context, tenantID int64, operatorID, targetUserID, reason string) (*AdminUser, error)
+	// RestoreUser 恢复已删除用户（管理端显式动作）：回禁用态；口令已擦除须重置才能登录。
+	// 审计 user.restore
+	RestoreUser(ctx context.Context, tenantID int64, operatorID, targetUserID string) (*AdminUser, error)
 	// RenameUser 改名并按注册同款规则重置登录账号（工号=新姓名全拼重名递增、
 	// 邮箱=新工号@MailDomain；审计 user.rename；返回含新登录账号）
 	RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string) (*AdminUser, error)

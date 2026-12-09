@@ -411,6 +411,51 @@ func (s *Service) QuitConversation(ctx context.Context, userID string, convID in
 	return nil
 }
 
+// ── 用户删除编排支撑（2026-12-19 用户删除功能；main 经闭包供 admin 域）──
+
+// OwnedGroupConvs 用户名下仍为群主的群（删除前置校验+清单展示；active 群聊）。
+// 返回 orgapi 类型经 main 适配（message 域不反向依赖 org 包，D02 §4）
+func (s *Service) OwnedGroupConvs(ctx context.Context, userID string) []messagerepo.Conversation {
+	convs, err := s.repo.ListUserConversations(ctx, userID)
+	if err != nil {
+		return nil
+	}
+	out := make([]messagerepo.Conversation, 0, len(convs))
+	for _, c := range convs {
+		if c.Type == messageapi.ConvGroup && c.Status == messageapi.ConvActive && c.OwnerID == userID {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// LeaveAllConvs 自动退全部群（用户删除编排）：服务端身份逐群退出（QuitMember +
+// member.quit 系统消息 + conv.updated 扇出），历史消息按 uid 保留。群主群不入此列
+// （删除前置已清零）；返回实际退出的群数
+func (s *Service) LeaveAllConvs(ctx context.Context, userID string) (int, error) {
+	convs, err := s.repo.ListUserConversations(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	left := 0
+	for _, c := range convs {
+		if c.Type != messageapi.ConvGroup || c.Status != messageapi.ConvActive || c.OwnerID == userID {
+			continue
+		}
+		members, _ := s.repo.MembersOf(ctx, c.ID)
+		if err := s.repo.QuitMember(ctx, c.ID, userID); err != nil {
+			return left, err
+		}
+		s.sendSystem(ctx, c.ID, userID, messageapi.SystemBody{Kind: messageapi.SysKindMemberQuit})
+		fresh, _ := s.repo.GetConversation(ctx, c.ID)
+		s.publishConvUpdated(ctx, fresh, "member", userID, []messageapi.MemberDelta{
+			{UID: userID, Role: messageapi.MemberMember, Status: 2},
+		}, members, nil)
+		left++
+	}
+	return left, nil
+}
+
 // ── conv.member.add（INT-IM-16 邀请）──
 
 // AddMembers 邀请入群：invite_policy 校验（member 无权 → 3015）；批量 ≤100/次；

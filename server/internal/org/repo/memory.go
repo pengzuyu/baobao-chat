@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/baobaochat/server/internal/org/api"
 	"github.com/baobaochat/server/internal/platform/ids"
@@ -37,6 +38,11 @@ type Repo interface {
 	// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
 	// 规则生成）；行不存在返回 ErrUserNotFound
 	RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error
+	// DeleteUser 删除/注销终态（orgapi.UserStatusDeleted）：凭证/PII 擦除，行保留墓碑；
+	// 已终态幂等 no-op；不存在返回 ErrUserNotFound
+	DeleteUser(ctx context.Context, tenantID int64, id, byUserID string) error
+	// RestoreUser 恢复已删除用户：回禁用态；非终态/不存在返回 ErrUserNotFound
+	RestoreUser(ctx context.Context, tenantID int64, id string) error
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
 	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
 
@@ -112,12 +118,13 @@ func (m *Memory) GetUser(_ context.Context, id string) (*orgapi.User, error) {
 	return nil, orgapi.ErrUserNotFound
 }
 
-// GetUserByLogin 登录名查（工号/邮箱/手机号）
+// GetUserByLogin 登录名查（工号/邮箱/手机号）。已注销行不可登录也不可被占用检查命中——
+// 索引摘除在 DeleteUser 内完成（工号释放口径，0010）
 func (m *Memory) GetUserByLogin(_ context.Context, tenantID int64, username string) (*orgapi.User, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if id, ok := m.byLogin[loginKey(tenantID, username)]; ok {
-		if u, ok2 := m.byID[id]; ok2 {
+		if u, ok2 := m.byID[id]; ok2 && u.Status != orgapi.UserStatusDeleted {
 			cp := *u
 			return &cp, nil
 		}
@@ -178,7 +185,7 @@ func (m *Memory) CountUsers(_ context.Context, tenantID int64) (int64, error) {
 	return n, nil
 }
 
-// SetUserStatus 状态变更（启用/禁用）
+// SetUserStatus 状态变更（启用/禁用）；进入禁用态记 disabled_at
 func (m *Memory) SetUserStatus(_ context.Context, id string, status int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -187,6 +194,44 @@ func (m *Memory) SetUserStatus(_ context.Context, id string, status int) error {
 		return orgapi.ErrUserNotFound
 	}
 	u.Status = status
+	if status == orgapi.UserStatusDisabled {
+		u.DisabledAt = time.Now()
+	}
+	return nil
+}
+
+// DeleteUser 删除/注销终态：status=3 + cancelled_* + 凭证/PII 擦除；幂等（已终态 no-op）
+func (m *Memory) DeleteUser(_ context.Context, _ int64, id, byUserID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.byID[id]
+	if !ok {
+		return orgapi.ErrUserNotFound
+	}
+	if u.Status == orgapi.UserStatusDeleted {
+		return nil
+	}
+	if byUserID == "" {
+		byUserID = ids.Nil
+	}
+	u.Status = orgapi.UserStatusDeleted
+	u.PasswordHash = ""
+	u.Phone = ""
+	u.MustChangePassword = false
+	// 内存版无 cancelled_at/by 字段（User 不透出）——byUserID 仅 PG 落库；此处保留参数对齐接口
+	_ = byUserID
+	return nil
+}
+
+// RestoreUser 恢复已删除用户：回禁用态；非终态/不存在返回 ErrUserNotFound
+func (m *Memory) RestoreUser(_ context.Context, _ int64, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.byID[id]
+	if !ok || u.Status != orgapi.UserStatusDeleted {
+		return orgapi.ErrUserNotFound
+	}
+	u.Status = orgapi.UserStatusDisabled
 	return nil
 }
 

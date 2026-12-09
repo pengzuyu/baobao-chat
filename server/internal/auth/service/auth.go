@@ -123,6 +123,9 @@ func (s *Service) Login(ctx context.Context, req authapi.LoginReq) (*authapi.Tok
 		// 不变量：不暴露"用户是否存在"，防账号枚举
 		return nil, errx.New(errx.CodeAuthPasswordWrong, "账号或口令错误")
 	}
+	if u.Status == orgapi.UserStatusDeleted {
+		return nil, errx.New(errx.CodeUserDeleted, "账号已注销")
+	}
 	if u.Status != orgapi.UserStatusActive {
 		return nil, errx.New(errx.CodeUserDisabled, "用户已禁用")
 	}
@@ -250,6 +253,9 @@ func (s *Service) Refresh(ctx context.Context, req authapi.RefreshReq) (*authapi
 	u, err := s.users.GetUser(ctx, rt.UserID)
 	if err != nil {
 		return nil, errx.New(errx.CodeAuthTokenRevoked, "用户不存在")
+	}
+	if u.Status == orgapi.UserStatusDeleted {
+		return nil, errx.New(errx.CodeUserDeleted, "账号已注销")
 	}
 	if u.Status != orgapi.UserStatusActive {
 		return nil, errx.New(errx.CodeUserDisabled, "用户已禁用")

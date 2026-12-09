@@ -63,7 +63,7 @@ var permDictionary = []PermGroup{
 	}},
 	{"admin", "租户管理", []PermPoint{
 		{"admin:org:manage", "admin", "组织树维护"},
-		{"admin:user:manage", "admin", "用户生命周期（新建/禁用/导入）"},
+		{"admin:user:manage", "admin", "用户生命周期（新建/禁用/删除/恢复/导入）"},
 		{"admin:role:manage", "admin", "角色 CRUD/编辑器"},
 		{"admin:role:assign", "admin", "成员授权/收回"},
 		{"admin:app:publish", "admin", "应用发布/下架"},

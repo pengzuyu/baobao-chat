@@ -39,6 +39,8 @@ const (
 	CodeUserDisabled             Code = 2005 // 用户禁用
 	CodeDeptHasChildrenOrMembers Code = 2006 // 部门存在子部门或成员不可删
 	CodeDeptMoveCycle            Code = 2007 // 部门移动成环
+	CodeUserDeleted              Code = 2008 // 账号已注销（终态：登录/刷新/发消息均拒）
+	CodeUserDeletePreflight      Code = 2009 // 删除前置不满足（未禁用满 N 天 / 名下仍有群主群）
 )
 
 // ───────────────────────── 3xxx IM（04 篇 §6.3） ─────────────────────────

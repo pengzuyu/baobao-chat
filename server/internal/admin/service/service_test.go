@@ -24,6 +24,10 @@ type effectCounter struct {
 	notified       map[string]string // perm.changed 单播记录（NotifyUser 闭包写入）
 	kicked         []string
 	revoked        []string
+	oidcRevoked    []string
+	stateChanged   []string
+	leftConvs      map[string]int // uid → 退群数（LeaveAllConvs 闭包写入）
+	ownedConvs     map[string][]orgapi.OwnedConv
 }
 
 func (c *effectCounter) kick(uid string) int { c.kicked = append(c.kicked, uid); return 1 }
@@ -91,8 +95,25 @@ func newFixture(adminAccounts []string) (*Service, *orgrepo.Memory, adminrepo.Re
 		FileBytes:        func(context.Context, int64) (int64, error) { return 1024, nil },
 		KickUser:         fx.kick,
 		RevokeSessions:   fx.revoke,
-		AdminAccounts:    adminAccounts,
-		NotifyUser:       fx.notify,
+		RevokeOIDC: func(ctx context.Context, uid string) {
+			fx.oidcRevoked = append(fx.oidcRevoked, uid)
+		},
+		OwnedConvs: func(ctx context.Context, uid string) ([]orgapi.OwnedConv, error) {
+			return fx.ownedConvs[uid], nil
+		},
+		LeaveAllConvs: func(ctx context.Context, uid string) (int, error) {
+			n := fx.leftConvs[uid]
+			if fx.leftConvs == nil {
+				fx.leftConvs = map[string]int{}
+			}
+			fx.leftConvs[uid] = 0 // 消费后清零
+			return n, nil
+		},
+		OnUserStateChange: func(uid string) {
+			fx.stateChanged = append(fx.stateChanged, uid)
+		},
+		AdminAccounts: adminAccounts,
+		NotifyUser:    fx.notify,
 	})
 	return svc, orgRepo, store, fx
 }
@@ -733,5 +754,109 @@ func TestRenameUser(t *testing.T) {
 	}
 	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, "no-such-uid", "张三"); err == nil {
 		t.Fatal("用户不存在应拒绝")
+	}
+}
+
+// ── 用户删除/恢复（2026-12-19 拍板：active→disabled→满7天→deleted 终态；可恢复）──
+
+// disableForDelete 走既有禁用链把 bob 置 disabled，disabled_at 按 daysAgo 拨回
+// （CreateUser 带 DisabledAt 落库，语义=「导入即禁用」同源；再经 SetUserStatus 置态）
+func disableForDelete(t *testing.T, orgRepo *orgrepo.Memory, uid string, daysAgo int) {
+	t.Helper()
+	ctx := context.Background()
+	u, err := orgRepo.GetUser(ctx, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Duration(daysAgo) * 24 * time.Hour)
+	if _, err := orgRepo.CreateUser(ctx, orgapi.User{
+		ID: u.ID, TenantID: u.TenantID, Type: u.Type, EmployeeNo: u.EmployeeNo,
+		DisplayName: u.DisplayName, Status: orgapi.UserStatusDisabled, DisabledAt: at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteUserFlow(t *testing.T) {
+	svc, orgRepo, _, fx := newFixture(nil)
+	ctx := context.Background()
+
+	// 未禁用直接删 → 2009
+	if _, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.bobID, ""); errx.From(err).Code != errx.CodeUserDeletePreflight {
+		t.Fatalf("未禁用应拒 2009: %v", err)
+	}
+	// 禁用但不满 7 天 → 2009（含等待提示）
+	disableForDelete(t, orgRepo, fx.bobID, 3)
+	if _, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.bobID, ""); errx.From(err).Code != errx.CodeUserDeletePreflight {
+		t.Fatalf("禁用不满 7 天应拒 2009: %v", err)
+	}
+	// 名下仍有群主群 → 2009 且 details 带群清单
+	disableForDelete(t, orgRepo, fx.bobID, 8)
+	fx.ownedConvs = map[string][]orgapi.OwnedConv{fx.bobID: {{ID: 42, Name: "项目群"}}}
+	_, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.bobID, "离职")
+	if errx.From(err).Code != errx.CodeUserDeletePreflight {
+		t.Fatalf("群主未清零应拒 2009: %v", err)
+	}
+	if d, ok := errx.From(err).Details.(map[string]any); !ok || d["owned_convs"] == nil {
+		t.Fatalf("应带群主群清单: %+v", errx.From(err).Details)
+	}
+	// 清零后删除成功：终态 + 断链三件套 + 退群 + 审计
+	fx.ownedConvs = map[string][]orgapi.OwnedConv{}
+	fx.leftConvs = map[string]int{fx.bobID: 3}
+	out, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.bobID, "离职")
+	if err != nil {
+		t.Fatalf("删除失败: %v", err)
+	}
+	if out.Status != orgapi.UserStatusDeleted {
+		t.Fatalf("应终态 3: %+v", out)
+	}
+	if len(fx.kicked) != 1 || fx.kicked[0] != fx.bobID {
+		t.Fatalf("应踢线: %v", fx.kicked)
+	}
+	if len(fx.revoked) != 1 || len(fx.oidcRevoked) != 1 {
+		t.Fatalf("应双通道吊销: internal=%v oidc=%v", fx.revoked, fx.oidcRevoked)
+	}
+	if fx.leftConvs[fx.bobID] != 0 {
+		t.Fatalf("应退群 3 个: %v", fx.leftConvs)
+	}
+	page, _ := svc.ListAudit(ctx, 1, 0, 20)
+	if len(page.Items) == 0 || page.Items[0].Action != "user.delete" {
+		t.Fatalf("应审计 user.delete: %+v", page.Items)
+	}
+
+	// 幂等：重复删除成功且无新副作用/审计
+	n1 := len(fx.kicked)
+	if _, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.bobID, ""); err != nil {
+		t.Fatalf("重复删除应幂等: %v", err)
+	}
+	if len(fx.kicked) != n1 {
+		t.Fatal("幂等删除不应重复踢线")
+	}
+
+	// 防自锁
+	if _, err := svc.DeleteUser(ctx, 1, fx.aliceID, fx.aliceID, ""); err == nil {
+		t.Fatal("不能删除自己")
+	}
+	// 工号释放：注销后 GetUserByLogin 查不到（可被注册/建户复用）
+	if u, err := orgRepo.GetUserByLogin(ctx, 1, "bob"); err == nil && u != nil {
+		t.Fatal("已注销用户不应可按登录名查到（工号应释放）")
+	}
+	// 恢复：回禁用态 + 审计 user.restore；再启用回 active
+	if _, err := svc.RestoreUser(ctx, 1, fx.aliceID, fx.bobID); err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	u, _ := orgRepo.GetUser(ctx, fx.bobID)
+	if u.Status != orgapi.UserStatusDisabled {
+		t.Fatalf("恢复应回禁用态: %d", u.Status)
+	}
+	if _, err := svc.RestoreUser(ctx, 1, fx.aliceID, fx.bobID); err == nil {
+		t.Fatal("非终态恢复应拒绝")
+	}
+	if _, err := svc.SetUserStatus(ctx, 1, fx.aliceID, fx.bobID, orgapi.UserStatusActive); err != nil {
+		t.Fatal(err)
+	}
+	page2, _ := svc.ListAudit(ctx, 1, 0, 20)
+	if page2.Items[0].Action != "user.enable" || page2.Items[1].Action != "user.restore" {
+		t.Fatalf("审计序应 enable→restore: %s / %s", page2.Items[0].Action, page2.Items[1].Action)
 	}
 }

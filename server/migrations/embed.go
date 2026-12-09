@@ -45,6 +45,9 @@ var userIDUUIDSQL string
 //go:embed 0009_plugin_nav_policy.sql
 var pluginNavPolicySQL string
 
+//go:embed 0010_user_delete.sql
+var userDeleteSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -56,4 +59,5 @@ var List = []Migration{
 	{Version: 7, Name: "0007_drop_eco_apps", Probe: "", SQL: dropEcoAppsSQL},
 	{Version: 8, Name: "0008_user_id_uuid", Probe: "", SQL: userIDUUIDSQL},
 	{Version: 9, Name: "0009_plugin_nav_policy", Probe: "", SQL: pluginNavPolicySQL},
+	{Version: 10, Name: "0010_user_delete", Probe: "public.uk_users_tenant_empno_live", SQL: userDeleteSQL},
 }

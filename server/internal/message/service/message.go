@@ -65,6 +65,10 @@ type Options struct {
 	// msg.send type=sticker 时校验 body.sticker_id 可见性（个人集 owner=sender /
 	// 公共集启用）并核对 file_id 一致；main 注入 sticker 域闭包；nil=跳过（未装配）
 	StickerCheck func(ctx context.Context, senderID string, stickerID, fileID int64) error
+
+	// PeerStateCheck 单聊对端用户态（2026-12-19 用户删除功能）：对已注销对端拒发
+	// （2008「对方账号已注销」）；main 注 org 域闭包；返回 error 非 nil 即拒；nil=跳过
+	PeerStateCheck func(ctx context.Context, peerUID string) error
 }
 
 func (o *Options) fillDefaults() {
@@ -256,6 +260,23 @@ func parseConvID(s messageapi.ConvID) (int64, error) {
 	return id, nil
 }
 
+// Send 发送消息（幂等：client_msg_id 命中直接返回原结果，14 篇 §5.3）// convPeerID 单聊对端 uid（恒 2 席；查失败/群聊返回空串——群聊不闸，删除编排已退群）
+func (s *Service) convPeerID(ctx context.Context, conv *messagerepo.Conversation, senderID string) string {
+	if conv.Type != messageapi.ConvSingle {
+		return ""
+	}
+	ids, err := s.repo.MembersOf(ctx, conv.ID)
+	if err != nil {
+		return ""
+	}
+	for _, id := range ids {
+		if id != senderID {
+			return id
+		}
+	}
+	return ""
+}
+
 // Send 发送消息（幂等：client_msg_id 命中直接返回原结果，14 篇 §5.3）
 func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPayload) (*messageapi.SendResult, error) {
 	convID, err := parseConvID(p.ConvID)
@@ -286,6 +307,14 @@ func (s *Service) Send(ctx context.Context, senderID string, p messageapi.SendPa
 	// 广播群只读：仅 publisher 可发（04 篇 §4.5.4）
 	if conv.Type == messageapi.ConvBroadcast && member.Role != messageapi.MemberPublisher {
 		return nil, errx.New(errx.CodeIMBroadcastReadOnly, "广播群仅 publisher 可发言")
+	}
+	// 单聊对端已注销 → 拒发（2008；历史消息仍可读）。群聊不在此闸——删除编排已退群
+	if conv.Type == messageapi.ConvSingle && s.opts.PeerStateCheck != nil {
+		if peer := s.convPeerID(ctx, conv, senderID); peer != "" {
+			if err := s.opts.PeerStateCheck(ctx, peer); err != nil {
+				return nil, err
+			}
+		}
 	}
 	// 禁言（04 篇 §4.5.3）：单人禁言；群聊叠加全员禁言（owner/admin 恒可发言）
 	now := s.opts.Now()
@@ -563,10 +592,9 @@ func (s *Service) ListUserConversations(ctx context.Context, userID string) ([]m
 				ReadSeq: r.ReadSeq, UnreadBadge: unread,
 			},
 		}
-		// 摘要：草稿优先（D03 §3.1 列表项规则），否则取最后一条消息类型化文案
-		if st.Draft != "" {
-			dto.LastMsgDigest = "[草稿] " + truncateRunes(st.Draft, 30)
-		} else if last, err := s.repo.LastMessage(ctx, c.ID); err == nil && last != nil {
+		// 摘要：最后一条消息类型化文案（2026-12-18 口径：草稿不再实时顶掉摘要——
+		// 列表实时展示输入框内容被用户否掉；草稿只在该会话未打开时由端内显示）
+		if last, err := s.repo.LastMessage(ctx, c.ID); err == nil && last != nil {
 			dto.LastMsgDigest = digestOf(*last)
 		}
 		out = append(out, dto)

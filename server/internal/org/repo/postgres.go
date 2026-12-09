@@ -29,12 +29,12 @@ func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 // userCols 列清单（可空列 COALESCE 兜底，避免扫描 NULL 报错）
 const userCols = `id, tenant_id, type, employee_no, display_name,
 	COALESCE(email,''), COALESCE(phone,''), COALESCE(password_hash,''), status, must_change_password,
-	COALESCE(signature,'')`
+	COALESCE(signature,''), COALESCE(disabled_at, to_timestamp(0))`
 
 func scanUser(row pgx.Row) (*orgapi.User, error) {
 	var u orgapi.User
 	if err := row.Scan(&u.ID, &u.TenantID, &u.Type, &u.EmployeeNo, &u.DisplayName,
-		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature); err != nil {
+		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature, &u.DisabledAt); err != nil {
 		return nil, err
 	}
 	// Scopes 不落库：权限点归属 role/user_role 表（03 篇 §4），阶段二接 RBAC 查询拼装（TODO）
@@ -53,9 +53,9 @@ func (p *Postgres) CreateUser(ctx context.Context, u orgapi.User) (orgapi.User, 
 		u.ID = ids.NewUserID()
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO users (id, tenant_id, type, employee_no, display_name, signature, email, phone, password_hash, status, must_change_password)
-		VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11)`,
-		u.ID, u.TenantID, u.Type, u.EmployeeNo, u.DisplayName, u.Signature, u.Email, u.Phone, u.PasswordHash, u.Status, u.MustChangePassword); err != nil {
+		INSERT INTO users (id, tenant_id, type, employee_no, display_name, signature, email, phone, password_hash, status, must_change_password, disabled_at)
+		VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),NULLIF($8,''),$9,$10,$11,$12)`,
+		u.ID, u.TenantID, u.Type, u.EmployeeNo, u.DisplayName, u.Signature, u.Email, u.Phone, u.PasswordHash, u.Status, u.MustChangePassword, u.DisabledAt); err != nil {
 		return orgapi.User{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -76,12 +76,13 @@ func (p *Postgres) GetUser(ctx context.Context, id string) (*orgapi.User, error)
 	return u, nil
 }
 
-// GetUserByLogin 登录名查（工号/邮箱/手机号任一命中，03 篇 §2.1）
+// GetUserByLogin 登录名查（工号/邮箱/手机号任一命中，03 篇 §2.1）。
+// 已注销（status=3）行不可登录也不可被占用检查命中——工号释放口径（0010）
 func (p *Postgres) GetUserByLogin(ctx context.Context, tenantID int64, username string) (*orgapi.User, error) {
 	u, err := scanUser(p.pool.QueryRow(ctx, `
 		SELECT `+userCols+` FROM users
-		WHERE tenant_id=$1 AND (employee_no=$2 OR email=$2 OR phone=$2)
-		LIMIT 1`, tenantID, username))
+		WHERE tenant_id=$1 AND status<>$3 AND (employee_no=$2 OR email=$2 OR phone=$2)
+		LIMIT 1`, tenantID, username, orgapi.UserStatusDeleted))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, orgapi.ErrUserNotFound
 	}
@@ -139,10 +140,54 @@ func (p *Postgres) CountUsers(ctx context.Context, tenantID int64) (int64, error
 	return n, nil
 }
 
-// SetUserStatus 状态变更（启用/禁用；updated_at 一并刷新）
+// SetUserStatus 状态变更（启用/禁用；updated_at 一并刷新）。进入禁用态记 disabled_at
+// （删除前置「禁用满 N 天」基准；启用不清，再次禁用覆盖）
 func (p *Postgres) SetUserStatus(ctx context.Context, id string, status int) error {
 	tag, err := p.pool.Exec(ctx,
-		`UPDATE users SET status=$2, updated_at=now() WHERE id=$1`, id, status)
+		`UPDATE users SET status=$2::smallint, updated_at=now(),
+			disabled_at=CASE WHEN $2::smallint=$3::smallint THEN now() ELSE disabled_at END
+		WHERE id=$1`, id, status, orgapi.UserStatusDisabled)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return orgapi.ErrUserNotFound
+	}
+	return nil
+}
+
+// DeleteUser 删除/注销终态（0010）：status=3 + cancelled_* 落库 + 凭证/PII 擦除；
+// 只对非终态行生效（RowsAffected=0 → 调用方按「已终态/不存在」区分，接口语义为幂等）
+func (p *Postgres) DeleteUser(ctx context.Context, tenantID int64, id, byUserID string) error {
+	if byUserID == "" {
+		byUserID = ids.Nil
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE users SET status=$3, cancelled_at=now(), cancelled_by=$4,
+			password_hash='', mfa_secret_enc=NULL, phone='', avatar_file_id=NULL, must_change_password=FALSE,
+			updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status<>$3`, tenantID, id, orgapi.UserStatusDeleted, byUserID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// 区分「不存在」与「已终态」：幂等口径下已终态视为成功
+		var exists bool
+		if err := p.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE id=$1 AND status=$2)`,
+			id, orgapi.UserStatusDeleted).Scan(&exists); err == nil && exists {
+			return nil
+		}
+		return orgapi.ErrUserNotFound
+	}
+	return nil
+}
+
+// RestoreUser 恢复已删除用户（管理端显式动作）：回禁用态 + 清 cancelled_*；
+// 非终态/不存在返回 ErrUserNotFound。口令已擦除——恢复后须经 SetPassword 重置才能登录
+func (p *Postgres) RestoreUser(ctx context.Context, tenantID int64, id string) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE users SET status=$3, cancelled_at=NULL, cancelled_by=NULL, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND status=$4`, tenantID, id, orgapi.UserStatusDisabled, orgapi.UserStatusDeleted)
 	if err != nil {
 		return err
 	}

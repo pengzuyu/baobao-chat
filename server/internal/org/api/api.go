@@ -5,6 +5,7 @@ package orgapi
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ErrUserNotFound 用户不存在（服务内 sentinel；对外映射 9002/2005 由调用方决定）
@@ -14,6 +15,9 @@ var ErrUserNotFound = errors.New("orgapi: user not found")
 const (
 	UserStatusActive   = 1
 	UserStatusDisabled = 2
+	// UserStatusDeleted 已注销终态（2026-12-19 拍板）：行保留墓碑供审计与历史消息署名
+	// 解析，不物理删；工号释放可复用（GetUserByLogin 查不到本态），凭证/PII 已擦除
+	UserStatusDeleted = 3
 )
 
 // 用户类型（users.type 预埋列：v0.1 仅 human）
@@ -24,11 +28,11 @@ const (
 // User 用户实体（口令哈希仅 auth 域消费；其余模块不得读取）。
 // ID = UUIDv7 字符串（2026-11-30 拍板：用户身份单标识打穿 DB/sub/uid，防序号枚举）
 type User struct {
-	ID           string `json:"id"`
-	TenantID     int64  `json:"tenant_id"`
-	Type         int    `json:"type"`
-	EmployeeNo   string `json:"employee_no"`
-	DisplayName  string `json:"display_name"`
+	ID          string `json:"id"`
+	TenantID    int64  `json:"tenant_id"`
+	Type        int    `json:"type"`
+	EmployeeNo  string `json:"employee_no"`
+	DisplayName string `json:"display_name"`
 	// 个人签名（2026-11-17 个人签名模块）：≤100 字，空串=未设置；
 	// 自助改（PATCH /me/profile），展示位仅单聊会话侧栏名片
 	Signature    string `json:"signature,omitempty"`
@@ -36,9 +40,11 @@ type User struct {
 	Phone        string `json:"phone,omitempty"`
 	PasswordHash string `json:"-"` // 不序列化外泄
 	// 首登强制改密（0029/D11）：批量导入用户置位；me/登录链路透出，改密成功清位
-	MustChangePassword bool     `json:"must_change_password,omitempty"`
-	Status             int      `json:"status"`
-	Scopes             []string `json:"scopes,omitempty"` // RBAC 权限点摘要（03 篇 §4.1）
+	MustChangePassword bool `json:"must_change_password,omitempty"`
+	Status             int  `json:"status"`
+	// DisabledAt 最近一次进入禁用态的时间（删除前置「禁用满 N 天」判定基准；零值=从未禁用）
+	DisabledAt time.Time `json:"-"`
+	Scopes     []string  `json:"scopes,omitempty"` // RBAC 权限点摘要（03 篇 §4.1）
 }
 
 // Dept 部门（树 + 物化路径，03 篇 §3.1；阶段一仅定义占位）
@@ -91,6 +97,26 @@ type UserAdminReader interface {
 	// RenameUser 改名并重置登录账号（工号/邮箱联动重生成，值由 admin 域按注册
 	// 规则生成后传入）；不存在返回 ErrUserNotFound
 	RenameUser(ctx context.Context, tenantID int64, id, displayName, employeeNo, email string) error
+	// DeleteUser 删除/注销（终态 UserStatusDeleted）：status=3 + cancelled_at/by 落库 +
+	// 凭证与 PII 擦除（password_hash/mfa_secret_enc/phone/avatar_file_id）；行保留墓碑。
+	// 不存在返回 ErrUserNotFound；已是终态=幂等 no-op
+	DeleteUser(ctx context.Context, tenantID int64, id, byUserID string) error
+	// RestoreUser 恢复已删除用户（管理端显式动作，2026-12-19 拍板）：status 回禁用态
+	// （口令已擦除须重置后才能登录）、清 cancelled_*；非终态/不存在返回 ErrUserNotFound
+	RestoreUser(ctx context.Context, tenantID int64, id string) error
+}
+
+// UserDeletePreflight 删除前置校验所需的名下资源清单（admin 域 DeleteUser 消费；
+// 各域闭包在 main 装配）
+type UserDeletePreflight struct {
+	// OwnedConvs 仍为群主的群（id/名称）——须先转让或解散
+	OwnedConvs []OwnedConv
+}
+
+// OwnedConv 用户名下的群（群主身份）
+type OwnedConv struct {
+	ID   int64  `json:"id,string"`
+	Name string `json:"name"`
 }
 
 // ── 组织树（D10 PAD-04 / D12 §3；物化路径 /1/7/23/ 前缀匹配"本部门及以下"） ──

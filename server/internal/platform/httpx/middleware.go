@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/baobaochat/server/internal/platform/authjwt"
@@ -111,6 +112,15 @@ func TenantID(ctx context.Context) int64 {
 
 // Auth Bearer 校验：过期拒 1003，其余无效拒 1004（D02 §6）
 func Auth(verify TokenVerifier) Middleware {
+	return AuthWithState(verify, nil)
+}
+
+// AuthWithState Bearer 校验 + 用户态闸：签名通过后经 gate 查用户状态，非活跃即拒
+// （2026-12-19 用户删除功能：access 15min 窗口内被禁用/删除的用户不能再调 HTTP 面，
+// 与 WS 链 wsVerify 同口径——此前只有 WS 有态闸）。gate=nil 退化为纯验签。
+// 状态判定 fail-closed：查库失败按「不活跃」处理（宁可多拒一次登录态请求，不放行
+// 已删除用户）——与 wsVerify 的 fail-open 不同：那是既有行为，删除场景不能沿用。
+func AuthWithState(verify TokenVerifier, gate UserStateGate) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h := r.Header.Get("Authorization")
@@ -128,9 +138,74 @@ func Auth(verify TokenVerifier) Middleware {
 				}
 				return
 			}
+			if gate != nil {
+				switch state := gate(r.Context(), claims.Subject); state {
+				case UserStateDeleted:
+					Fail(w, r, errx.New(errx.CodeUserDeleted, "账号已注销"))
+					return
+				case UserStateDisabled:
+					Fail(w, r, errx.New(errx.CodeUserDisabled, "用户已禁用"))
+					return
+				}
+			}
 			next.ServeHTTP(w, r.WithContext(ClaimsContext(r.Context(), claims)))
 		})
 	}
+}
+
+// 用户态（AuthWithState 的 gate 返回值）
+type UserState int
+
+const (
+	UserStateActive   UserState = iota // 活跃（或未装配 gate）
+	UserStateDisabled                  // 禁用
+	UserStateDeleted                   // 已注销终态
+)
+
+// UserStateGate 按 uid 判定用户状态（main 注入 orgRepo.GetUser 薄缓存版；nil=不校验）
+type UserStateGate func(ctx context.Context, userID string) UserState
+
+// NewUserStateCache 用户态薄缓存：TTL 内的「活跃」判定直接放行；非活跃恒回源（避免
+// 禁用/删除后缓存内仍放行）。状态变更时经 Invalidate 主动失效。
+func NewUserStateCache(ttl time.Duration, lookup UserStateGate) *UserStateCache {
+	return &UserStateCache{ttl: ttl, lookup: lookup, entries: map[string]time.Time{}}
+}
+
+// UserStateCache 用户态缓存（authed 中间件与 WS wsVerify 共用同一实例）
+type UserStateCache struct {
+	ttl     time.Duration
+	lookup  UserStateGate
+	mu      sync.Mutex
+	entries map[string]time.Time // uid → 「活跃」判定的过期时刻（只缓存活跃态）
+}
+
+// Gate 返回接入 AuthWithState 的 gate 函数
+func (c *UserStateCache) Gate() UserStateGate {
+	return c.Check
+}
+
+// Check 命中「活跃」缓存直接放行；否则回源，活跃则回填
+func (c *UserStateCache) Check(ctx context.Context, userID string) UserState {
+	c.mu.Lock()
+	exp, ok := c.entries[userID]
+	c.mu.Unlock()
+	if ok && time.Now().Before(exp) {
+		return UserStateActive
+	}
+	st := c.lookup(ctx, userID)
+	if st == UserStateActive {
+		c.mu.Lock()
+		c.entries[userID] = time.Now().Add(c.ttl)
+		c.mu.Unlock()
+	}
+	return st
+}
+
+// Invalidate 状态变更后主动失效（禁用/删除/恢复各一处调用）
+func (c *UserStateCache) Invalidate(uid string) {
+	c.mu.Lock()
+	delete(c.entries, uid)
+	c.mu.Unlock()
 }
 
 // Tenant 租户注入占位：从 claims 取 tenant 进 ctx。

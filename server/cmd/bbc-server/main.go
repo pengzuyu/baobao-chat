@@ -314,6 +314,17 @@ func main() {
 			}
 			return ""
 		},
+		// 单聊对端用户态（2026-12-19 用户删除功能）：已注销对端拒发 2008
+		PeerStateCheck: func(ctx context.Context, peerUID string) error {
+			u, err := orgRepo.GetUser(ctx, peerUID)
+			if err != nil || u == nil {
+				return nil // 用户不存在保持既有行为（不在此闸扩大语义）
+			}
+			if u.Status == orgapi.UserStatusDeleted {
+				return errx.New(errx.CodeUserDeleted, "对方账号已注销")
+			}
+			return nil
+		},
 		// 文件消息校验/回填（D06 阶段一：msg.send type=file/image 的 body.file_id）
 		FileCheck:    fileSvc.CheckSendable,
 		FileMarkSent: fileSvc.MarkSent,
@@ -339,14 +350,35 @@ func main() {
 	})
 
 	hub := gateway.NewHub()
-	// WS 鉴权链追加用户态校验（D10 禁用即踢线的承接环）：JWT 通过但用户已禁用 → 拒绝，
-	// 客户端重连风暴收敛为持续 offline（refresh 已吊销，静默刷新失败登出兜底）
+	// 用户态薄缓存（2026-12-19 用户删除功能）：authed 中间件与 WS 鉴权链共用同一实例——
+	// 「活跃」判定 TTL 内免查库；非活跃恒回源；禁用/删除/恢复时主动失效。
+	// fail-closed：GetUser 失败按「禁用」处理（删除场景宁可多拒，不放行已注销用户）
+	userState := httpx.NewUserStateCache(30*time.Second, func(ctx context.Context, uid string) httpx.UserState {
+		u, err := orgRepo.GetUser(ctx, uid) // sub 直通（uuid v7）
+		if err != nil {
+			return httpx.UserStateDisabled
+		}
+		switch u.Status {
+		case orgapi.UserStatusDeleted:
+			return httpx.UserStateDeleted
+		case orgapi.UserStatusActive:
+			return httpx.UserStateActive
+		default:
+			return httpx.UserStateDisabled
+		}
+	})
+	// WS 鉴权链追加用户态校验（D10 禁用即踢线的承接环 + 删除终态 2008）：JWT 通过但
+	// 用户非活跃 → 拒绝，客户端重连风暴收敛为持续 offline（refresh 已吊销，静默刷新
+	// 失败登出兜底）。经 userState 缓存回源，与 HTTP 面同一份事实
 	wsVerify := func(ctx context.Context, token string) (*authjwt.Claims, error) {
 		c, err := authMod.API().Verify(ctx, token)
 		if err != nil {
 			return nil, err
 		}
-		if u, uerr := orgRepo.GetUser(ctx, c.Subject); uerr == nil && u.Status != orgapi.UserStatusActive { // sub 直通（uuid v7）
+		switch userState.Check(ctx, c.Subject) {
+		case httpx.UserStateDeleted:
+			return nil, errx.New(errx.CodeUserDeleted, "账号已注销")
+		case httpx.UserStateDisabled:
 			return nil, errx.New(errx.CodeUserDisabled, "用户已禁用")
 		}
 		return c, nil
@@ -409,9 +441,10 @@ func main() {
 	// 注册页提示/管理员表单运行时取此值，与服务端生成同源永不劈叉
 	mux.HandleFunc("GET /api/v1/config/public", handlePublicConfig(cfg.MailDomain))
 
-	// 受保护路由：auth → tenant（D02 §6 链尾两环）
+	// 受保护路由：auth → tenant（D02 §6 链尾两环）。2026-12-19 起挂用户态闸——
+	// access 15min 窗口内被禁用/删除的用户不能再调 HTTP 面（此前只验签不查状态）
 	authed := func(h http.HandlerFunc) http.Handler {
-		return httpx.Chain(h, httpx.Auth(authAPI.Verify), httpx.Tenant)
+		return httpx.Chain(h, httpx.AuthWithState(authAPI.Verify, userState.Gate()), httpx.Tenant)
 	}
 	mux.Handle("POST /api/v1/auth/obo/token", authed(handleOBO(authAPI)))
 	mux.Handle("POST /api/v1/auth/logout", authed(handleLogout(authAPI)))
@@ -823,8 +856,25 @@ func main() {
 		OnlineNow:      func() int64 { return int64(hub.OnlineCount()) },
 		KickUser:       hub.KickUser,
 		RevokeSessions: func(ctx context.Context, userID string) error { return authAPI.Logout(ctx, userID, "", true) },
-		ScopesOf:       scopesOf,
-		AdminAccounts:  adminAccounts,
+		// 用户删除链（2026-12-19）：OIDC 全吊销（web 会话+生态凭证——禁用链此前未挂，
+		// 这里一并补上）+ 群主群清单 + 自动退全部群 + 用户态闸缓存失效
+		RevokeOIDC: func(ctx context.Context, userID string) {
+			if oidcRevokeOnPwd != nil {
+				oidcRevokeOnPwd(ctx, userID)
+			}
+		},
+		OwnedConvs: func(ctx context.Context, userID string) ([]orgapi.OwnedConv, error) {
+			convs := msgMod.OwnedGroupConvs(ctx, userID)
+			out := make([]orgapi.OwnedConv, 0, len(convs))
+			for _, c := range convs {
+				out = append(out, orgapi.OwnedConv{ID: c.ID, Name: c.Name})
+			}
+			return out, nil
+		},
+		LeaveAllConvs:     msgMod.LeaveAllConvs,
+		OnUserStateChange: userState.Invalidate,
+		ScopesOf:          scopesOf,
+		AdminAccounts:     adminAccounts,
 		NotifyUser: func(tenantID int64, userID string, event string, payload map[string]any) {
 			hub.PushToUser(userID, gateway.NewPush(event, payload)) // perm.changed 单播（14 篇 §3.2）
 		},
@@ -952,7 +1002,7 @@ func main() {
 					return
 				}
 				h(w, r)
-			}), httpx.Auth(authAPI.Verify), httpx.Tenant)
+			}), httpx.AuthWithState(authAPI.Verify, userState.Gate()), httpx.Tenant)
 		}
 	}
 	// requirePerm 单权限点守卫工厂（映射 D10 §1.3 / 12 篇 §6.1）
@@ -1027,6 +1077,9 @@ func main() {
 	mux.Handle("PATCH /api/v1/admin/users/{id}", requirePerm("admin:user:manage")(handleAdminUserPatch(adminSvc)))
 	mux.Handle("POST /api/v1/admin/users/{id}/disable", requirePerm("admin:user:manage")(handleAdminUserStatus(adminSvc, orgapi.UserStatusDisabled)))
 	mux.Handle("POST /api/v1/admin/users/{id}/enable", requirePerm("admin:user:manage")(handleAdminUserStatus(adminSvc, orgapi.UserStatusActive)))
+	// 用户删除/恢复（2026-12-19 拍板：删除前置=禁用满 7 天+群主清零；恢复回禁用态）
+	mux.Handle("POST /api/v1/admin/users/{id}/delete", requirePerm("admin:user:manage")(handleAdminUserDelete(adminSvc)))
+	mux.Handle("POST /api/v1/admin/users/{id}/restore", requirePerm("admin:user:manage")(handleAdminUserRestore(adminSvc)))
 	mux.Handle("GET /api/v1/admin/policies/agent", requirePerm("admin:policy:manage")(handleAdminAgentPolicy(adminSvc)))
 	// Agent 工具策略行级编辑（D7：PUT upsert/DELETE 回落默认；热更事件随 Agent 域阶段二）
 	mux.Handle("PUT /api/v1/admin/policies/agent/tools", requirePerm("admin:policy:manage")(handleAdminUpdateToolPolicy(adminSvc)))
@@ -3086,6 +3139,55 @@ func handleAdminUserStatus(svc adminapi.AdminService, status int) http.HandlerFu
 			return
 		}
 		resp, err := svc.SetUserStatus(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, status)
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		httpx.OK(w, r, resp)
+	}
+}
+
+// handleAdminUserDelete 删除用户终态端点（2026-12-19）：body {reason?} 可选；
+// 2009=前置不满足（details.owned_convs 带群清单/剩余等待天数）
+func handleAdminUserDelete(svc adminapi.AdminService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		operatorID, err := adminActor(r)
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		targetID, err := pathUID(r, "id")
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+		resp, err := svc.DeleteUser(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, body.Reason)
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		httpx.OK(w, r, resp)
+	}
+}
+
+// handleAdminUserRestore 恢复已删除用户端点（2026-12-19）：回禁用态（须重置口令）
+func handleAdminUserRestore(svc adminapi.AdminService) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		operatorID, err := adminActor(r)
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		targetID, err := pathUID(r, "id")
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		resp, err := svc.RestoreUser(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return

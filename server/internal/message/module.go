@@ -2,6 +2,8 @@
 package message
 
 import (
+	"context"
+
 	"github.com/baobaochat/server/internal/message/api"
 	"github.com/baobaochat/server/internal/message/repo"
 	"github.com/baobaochat/server/internal/message/service"
@@ -20,3 +22,14 @@ func NewModule(r messagerepo.Repo, bus eventbus.Bus, opts messageservice.Options
 
 // API 对外服务接口（gateway 依赖）
 func (m *Module) API() messageapi.MessageService { return m.svc }
+
+// OwnedGroupConvs 用户名下仍为群主的群（2026-12-19 用户删除功能：main 经闭包供
+// admin 域前置校验；不走 gateway API）
+func (m *Module) OwnedGroupConvs(ctx context.Context, userID string) []messagerepo.Conversation {
+	return m.svc.OwnedGroupConvs(ctx, userID)
+}
+
+// LeaveAllConvs 自动退全部群（用户删除编排；返回退出群数）
+func (m *Module) LeaveAllConvs(ctx context.Context, userID string) (int, error) {
+	return m.svc.LeaveAllConvs(ctx, userID)
+}

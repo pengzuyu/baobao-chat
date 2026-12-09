@@ -38,6 +38,19 @@ type Options struct {
 	KickUser func(userID string) int
 	// RevokeSessions 吊销该用户全部 refresh token（禁用后阻止静默续期；auth 域 Logout(all)）
 	RevokeSessions func(ctx context.Context, userID string) error
+	// RevokeOIDC 吊销该用户全部 OIDC 凭证（web 会话+生态应用 refresh/access/grant；
+	// main 注入 oidc Mod.RevokeAllForUser——禁用链此前未挂，删除链补齐）
+	RevokeOIDC func(ctx context.Context, userID string)
+	// OwnedConvs 用户名下仍为群主的群（删除前置校验+清单展示；main 注 message 域）
+	OwnedConvs func(ctx context.Context, userID string) ([]orgapi.OwnedConv, error)
+	// LeaveAllConvs 自动退全部群（删除编排；main 注 message 域——服务端身份逐群退出，
+	// 历史消息按 uid 保留；main 注入；nil=跳过）
+	LeaveAllConvs func(ctx context.Context, userID string) (int, error)
+	// OnUserStateChange 用户状态变更后回调（main 注入 httpx 缓存失效——authed/wsVerify
+	// 用户态闸立即感知，不等 TTL）
+	OnUserStateChange func(userID string)
+	// DeleteHoldDays 删除前置「禁用满 N 天」（2026-12-19 拍板：默认 7，0=用默认）
+	DeleteHoldDays int
 
 	// ── 管理员判定（RBAC 阶段二起主口径=权限点）──
 	// ScopesOf RBAC 权限聚合闭包（main 注入 roleStore.PermissionPointsOf；nil=退回
@@ -82,6 +95,9 @@ func (o *Options) fillDefaults() {
 	}
 	if o.MailDomain == "" {
 		o.MailDomain = "bbc.io"
+	}
+	if o.DeleteHoldDays <= 0 {
+		o.DeleteHoldDays = 7 // 2026-12-19 拍板：禁用满 7 天方可删除（可配）
 	}
 }
 
@@ -281,6 +297,9 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID,
 			return nil, errx.From(err)
 		}
 	}
+	if s.opts.OnUserStateChange != nil {
+		s.opts.OnUserStateChange(targetUserID) // 用户态闸缓存失效（authed/wsVerify 立即感知）
+	}
 
 	action := "user.enable"
 	detail := map[string]any{"user_id": targetUserID, "employee_no": u.EmployeeNo, "status": status}
@@ -294,6 +313,9 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID,
 			if s.opts.RevokeSessions != nil {
 				_ = s.opts.RevokeSessions(ctx, targetUserID) // 吊销 refresh（best-effort，失败不阻断）
 			}
+			if s.opts.RevokeOIDC != nil {
+				s.opts.RevokeOIDC(ctx, targetUserID) // OIDC web 会话+生态凭证全吊销（与改密同口径）
+			}
 		}
 		detail["kicked_conns"] = kicked
 	}
@@ -303,6 +325,123 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID,
 
 	after := *u
 	after.Status = status
+	out := toAdminUser(after)
+	return &out, nil
+}
+
+// DeleteUser 删除用户（终态注销，2026-12-19 拍板）：
+//
+//	active ──禁用──► disabled ──(满 DeleteHoldDays 天)──► deleted(终态)
+//
+// 前置（任一不满足拒 2009，details 带处置清单——对齐部门删除 2006「先清后删」口径）：
+//  1. 目标已禁用（status=2）且 disabled_at 距今 ≥ DeleteHoldDays 天——不可逆动作
+//     必须经可逆态过渡，两个动作、两个时点、两条审计；
+//  2. 名下群主群清零（OwnedConvs 闭包回非空 → 拒并列群清单，先转让/解散）。
+//
+// 执行：落库终态+凭证/PII 擦除（org repo 单语句）→ 缓存失效 → 踢线 → 内部 refresh
+// 与 OIDC 全吊销 → 自动退全部群（历史消息按 uid 保留）→ 审计 user.delete。
+// 幂等：已终态直接返回现值（不重复副作用/审计）；防自锁：不能删自己。
+func (s *Service) DeleteUser(ctx context.Context, tenantID int64, operatorID, targetUserID, reason string) (*adminapi.AdminUser, error) {
+	if targetUserID == operatorID {
+		return nil, errx.New(errx.CodeBadRequest, "不能删除自己") // 防自锁（同 SetUserStatus）
+	}
+	u, err := s.same.GetUser(ctx, targetUserID)
+	if err != nil || u == nil {
+		return nil, errx.New(errx.CodeNotFound, "用户不存在")
+	}
+	if u.Status == orgapi.UserStatusDeleted {
+		after := *u
+		out := toAdminUser(after)
+		return &out, nil // 幂等：已终态
+	}
+	// 前置 1：禁用满 N 天
+	hold := time.Duration(s.opts.DeleteHoldDays) * 24 * time.Hour
+	if u.Status != orgapi.UserStatusDisabled || u.DisabledAt.IsZero() ||
+		s.opts.Now().Before(u.DisabledAt.Add(hold)) {
+		wait := ""
+		if u.Status == orgapi.UserStatusDisabled && !u.DisabledAt.IsZero() {
+			wait = fmt.Sprintf("，还需等待 %d 天",
+				int(hold.Hours()/24)-int(s.opts.Now().Sub(u.DisabledAt).Hours()/24))
+		}
+		return nil, errx.NewWithDetails(errx.CodeUserDeletePreflight, "须先禁用满 "+strconv.Itoa(s.opts.DeleteHoldDays)+" 天方可删除"+wait,
+			map[string]any{"status": u.Status})
+	}
+	// 前置 2：名下群主群清零
+	if s.opts.OwnedConvs != nil {
+		owned, oerr := s.opts.OwnedConvs(ctx, targetUserID)
+		if oerr != nil {
+			return nil, errx.From(oerr)
+		}
+		if len(owned) > 0 {
+			names := make([]string, 0, len(owned))
+			for _, c := range owned {
+				names = append(names, c.Name)
+			}
+			return nil, errx.NewWithDetails(errx.CodeUserDeletePreflight,
+				"该用户仍为群主，请先转让或解散",
+				map[string]any{"owned_convs": names})
+		}
+	}
+	// 落库终态（凭证/PII 擦除在 org repo 单语句内）
+	if err := s.users.DeleteUser(ctx, tenantID, targetUserID, operatorID); err != nil {
+		return nil, errx.From(err)
+	}
+	// 断链：缓存失效（HTTP/WS 用户态闸立即生效）→ 踢线 → 全令牌吊销
+	if s.opts.OnUserStateChange != nil {
+		s.opts.OnUserStateChange(targetUserID)
+	}
+	kicked := 0
+	if s.opts.KickUser != nil {
+		kicked = s.opts.KickUser(targetUserID)
+	}
+	if s.opts.RevokeSessions != nil {
+		_ = s.opts.RevokeSessions(ctx, targetUserID)
+	}
+	if s.opts.RevokeOIDC != nil {
+		s.opts.RevokeOIDC(ctx, targetUserID)
+	}
+	// 自动退全部群（owner 前置已清零，QuitConversation 3016 不会再触发；历史消息保留）
+	left := 0
+	if s.opts.LeaveAllConvs != nil {
+		left, _ = s.opts.LeaveAllConvs(ctx, targetUserID)
+	}
+	_ = s.audit(ctx, tenantID, operatorID, "user.delete", "user:"+targetUserID, map[string]any{
+		"user_id": targetUserID, "employee_no": u.EmployeeNo, "display_name": u.DisplayName,
+		"reason": reason, "kicked_conns": kicked, "left_convs": left,
+	})
+	after := *u
+	after.Status = orgapi.UserStatusDeleted
+	out := toAdminUser(after)
+	return &out, nil
+}
+
+// RestoreUser 恢复已删除用户（管理端显式动作，2026-12-19 拍板）：回禁用态（恢复后
+// 须重置口令才能登录——删除时凭证已擦除）；清缓存失效 + 审计 user.restore。
+// 非终态 400；恢复后管理员可用既有「启用」链回 active
+func (s *Service) RestoreUser(ctx context.Context, tenantID int64, operatorID, targetUserID string) (*adminapi.AdminUser, error) {
+	u, err := s.same.GetUser(ctx, targetUserID)
+	if err != nil || u == nil {
+		return nil, errx.New(errx.CodeNotFound, "用户不存在")
+	}
+	if u.Status != orgapi.UserStatusDeleted {
+		return nil, errx.New(errx.CodeBadRequest, "仅已注销用户可恢复")
+	}
+	// 工号复用守卫：注销期间工号可被新账号占用（0010 部分唯一索引同语义）——被占用
+	// 时直接恢复会撞 uk_users_tenant_empno_live，前置给出可行动文案
+	if cur, err := s.same.GetUserByLogin(ctx, u.TenantID, u.EmployeeNo); err == nil && cur != nil && cur.ID != targetUserID {
+		return nil, errx.New(errx.CodeBadRequest, "工号 "+u.EmployeeNo+" 已被新账号占用，无法恢复；请先为新账号改名腾出工号")
+	}
+	if err := s.users.RestoreUser(ctx, tenantID, targetUserID); err != nil {
+		return nil, errx.From(err)
+	}
+	if s.opts.OnUserStateChange != nil {
+		s.opts.OnUserStateChange(targetUserID)
+	}
+	_ = s.audit(ctx, tenantID, operatorID, "user.restore", "user:"+targetUserID, map[string]any{
+		"user_id": targetUserID, "employee_no": u.EmployeeNo,
+	})
+	after := *u
+	after.Status = orgapi.UserStatusDisabled
 	out := toAdminUser(after)
 	return &out, nil
 }

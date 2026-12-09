@@ -204,3 +204,90 @@ func TestPGOrgSmoke(t *testing.T) {
 		t.Fatalf("DetachUser(幂等): %v", err)
 	}
 }
+
+// 用户删除/恢复终态链（2026-12-19 用户删除功能）：disabled_at 落库/终态擦除/
+// 工号释放（部分唯一索引 status<>3）/ 恢复回禁用态。须真库验证——
+// uk_users_tenant_empno_live 部分唯一索引与 UPDATE ... status<>3 语义在内存版无法覆盖
+func TestPGUserDeleteRestore(t *testing.T) {
+	dsn := os.Getenv("BBC_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("BBC_PG_TEST_DSN 未设置，跳过 PG 集成测试")
+	}
+	ctx := context.Background()
+	pool, err := bbcpg.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("建池: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := bbcpg.Migrate(ctx, pool); err != nil {
+		t.Fatalf("迁移: %v", err)
+	}
+	sfx := strconv.FormatInt(time.Now().UnixNano(), 10)
+	base := "pgsmoke-org-" + sfx
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE employee_no LIKE $1`, base+"%")
+	})
+	r := NewPostgres(pool)
+
+	empno := base + "-del"
+	u, err := r.CreateUser(ctx, orgapi.User{
+		TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: empno,
+		DisplayName: "Del-" + sfx, PasswordHash: "x",
+		Status: orgapi.UserStatusActive, DisabledAt: time.Now().Add(-8 * 24 * time.Hour), // 导入即禁用（8 天前）
+	})
+	if err != nil {
+		t.Fatalf("CreateUser(带 disabled_at): %v", err)
+	}
+	if got, _ := r.GetUser(ctx, u.ID); got.DisabledAt.IsZero() {
+		t.Fatalf("disabled_at 应回读非零: %+v", got)
+	}
+	// 删除：终态 + 凭证/PII 擦除
+	if err := r.DeleteUser(ctx, 1, u.ID, u.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	got, err := r.GetUser(ctx, u.ID)
+	if err != nil || got.Status != orgapi.UserStatusDeleted {
+		t.Fatalf("应终态 3: %v %+v", err, got)
+	}
+	if got.PasswordHash != "" || got.Phone != "" {
+		t.Fatalf("凭证/PII 应擦除: %+v", got)
+	}
+	// 工号释放：GetUserByLogin 查不到；同工号新用户可建（部分唯一索引放行）
+	if dup, err := r.GetUserByLogin(ctx, 1, empno); err == nil && dup != nil {
+		t.Fatalf("已注销行不应被登录名命中: %+v", dup)
+	}
+	u2, err := r.CreateUser(ctx, orgapi.User{
+		TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: empno,
+		DisplayName: "Reuse-" + sfx, PasswordHash: "y", Status: orgapi.UserStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("注销后同工号应可复用（部分唯一索引）: %v", err)
+	}
+	if u2.ID == u.ID {
+		t.Fatal("新用户应为新 uid")
+	}
+	// 上面已建同工号新账号：此时恢复 u 必须失败（uk_users_tenant_empno_live 守卫）
+	if err := r.RestoreUser(ctx, 1, u.ID); err == nil {
+		t.Fatal("工号已被复用时恢复应失败")
+	}
+	// 工号未复用场景：临时让位（删 u2 的占用行不可行——删行非本功能语义；改用新工号
+	// 验证恢复主路径）：把 u2 改到独立工号后 u 恢复应成功
+	if err := r.RenameUser(ctx, 1, u2.ID, "Reuse2-"+sfx, base+"-reuse2", base+"-reuse2@bbc.io"); err != nil {
+		t.Fatalf("RenameUser(腾工号): %v", err)
+	}
+	if err := r.RestoreUser(ctx, 1, u.ID); err != nil {
+		t.Fatalf("RestoreUser(工号空闲): %v", err)
+	}
+	if got, _ := r.GetUser(ctx, u.ID); got.Status != orgapi.UserStatusDisabled {
+		t.Fatalf("恢复应回禁用态: %+v", got)
+	}
+	if err := r.DeleteUser(ctx, 1, u.ID, u.ID); err != nil {
+		t.Fatalf("二次删除: %v", err)
+	}
+	if err := r.DeleteUser(ctx, 1, u.ID, u.ID); err != nil {
+		t.Fatalf("重复删除应幂等: %v", err)
+	}
+	if err := r.DeleteUser(ctx, 1, "11111111-1111-7111-8111-999999999999", u.ID); err != orgapi.ErrUserNotFound {
+		t.Fatalf("不存在应 ErrUserNotFound: %v", err)
+	}
+}
