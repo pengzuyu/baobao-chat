@@ -1954,7 +1954,9 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1, "续跑那一发应打到上游");
 
-    // 重开回放：8013 的 turn.error 带结构化详情（错误卡与直播同源）
+    // 重开回放：续跑成功消费掉了 8013 错误卡（recovery 的 resumed 消隐）——
+    // 历史里不再还原已处置的错误卡，只剩续跑成功的新回答；错误卡直播时已
+    // 见过（本测试上文 ④ 的 error 事件），此处验「消隐」而非「带 detail 回放」
     send_msg(
         &mut stdin,
         "h-6",
@@ -1969,17 +1971,17 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let replayed: Vec<&serde_json::Value> = items
+    let kinds: Vec<String> = items
         .iter()
-        .filter(|it| it.get("kind").and_then(|k| k.as_str()) == Some("error"))
+        .filter_map(|it| it.get("kind").and_then(|k| k.as_str()).map(String::from))
         .collect();
     assert!(
-        replayed.iter().any(|it| it
-            .get("detail")
-            .and_then(|d| d.get("reason"))
-            .and_then(|r| r.as_str())
-            == Some("not_configured")),
-        "历史投影的错误条目应带 detail：{items:?}"
+        !kinds.iter().any(|k| k == "error"),
+        "续跑成功后错误卡应消隐不再回放：{items:?}"
+    );
+    assert!(
+        items.iter().any(|it| it.get("kind").and_then(|k| k.as_str()) == Some("assistant")),
+        "续跑成功的新回答应在历史里：{items:?}"
     );
 
     let _ = child.kill();

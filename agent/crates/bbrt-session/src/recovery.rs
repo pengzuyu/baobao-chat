@@ -440,7 +440,17 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                 .map(str::to_string)
         };
         match ev.type_.as_str() {
-            "turn.start" => turn_started_at = Some(ev.created_at),
+            // 续跑起点（resume_turn 的 turn.start{resumed} 行）：之前的「回合已中断」
+            // 错误卡已处置（用户重试/换模型续跑），重开回放不再还原——只留后续
+            // turn.start 之后的条目（续跑成功的新回答/新失败的新错误卡）
+            "turn.start" => {
+                turn_started_at = Some(ev.created_at);
+                if payload.get("resumed").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    while matches!(items.last(), Some(HistoryItem::Error { .. })) {
+                        items.pop();
+                    }
+                }
+            }
             "user.text" => {
                 if let Some(text) = str_field("text") {
                     items.push(HistoryItem::User {
@@ -1159,6 +1169,59 @@ mod history_tests {
                 },
             ]
         );
+    }
+
+    /// 2026-12-20 错误卡消隐：turn.error 后紧跟 turn.start{resumed:true}（续跑）——
+    /// 重开回放不再还原已处置的错误卡；旧格式 turn.start（无 resumed 旗）照常保留
+    /// （旧 WAL 的回合起点行不带该键，历史回放不受影响）
+    #[test]
+    fn wal_history_resumed_turn_drops_settled_error_card() {
+        // 续跑成功：错误卡被消费，只剩新回合的条目
+        let events = vec![
+            ev(1, "session.start", r#"{"workspace":""}"#),
+            ev_at(2, 1_000, "turn.start", r#"{"text_len":3}"#),
+            ev(3, "user.text", r#"{"text":"帮我查"}"#),
+            ev(
+                4,
+                "turn.error",
+                r#"{"code":8011,"message":"超时","fatal":false,"turn":{"reason":"gateway_rejected","steps":1,"attempts":0,"resumable":true},"detail":{"reason":"timeout","retryable":true}}"#,
+            ),
+            ev_at(5, 4_000, "turn.end", r#"{"steps":1,"paused":false,"interrupted":false}"#),
+            ev_at(6, 6_000, "turn.start", r#"{"resumed":true}"#),
+            ev(
+                7,
+                "assistant.done",
+                r#"{"finish":"stop","usage_in":5,"usage_out":3,"text":"续跑完成"}"#,
+            ),
+            ev_at(8, 8_000, "turn.end", r#"{"steps":1,"paused":false,"interrupted":false}"#),
+        ];
+        let items = wal_history(&events);
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], HistoryItem::User { text, .. } if text == "帮我查"));
+        assert!(matches!(&items[1], HistoryItem::Assistant { text } if text == "续跑完成"));
+        // 错误尚未处置（无续跑起点行）：错误卡照常回放
+        let open = vec![
+            ev(1, "session.start", r#"{"workspace":""}"#),
+            ev_at(2, 1_000, "turn.start", r#"{"text_len":3}"#),
+            ev(3, "user.text", r#"{"text":"帮我查"}"#),
+            ev(
+                4,
+                "turn.error",
+                r#"{"code":8011,"message":"超时","fatal":false,"turn":{"reason":"gateway_rejected","steps":1,"attempts":0,"resumable":true},"detail":{"reason":"timeout","retryable":true}}"#,
+            ),
+            ev_at(5, 4_000, "turn.end", r#"{"steps":1,"paused":false,"interrupted":false}"#),
+        ];
+        assert!(matches!(wal_history(&open).last(), Some(HistoryItem::Error { code: 8011, .. })));
+        // 旧格式 turn.start（无 resumed 键）不触发丢弃
+        let legacy = vec![
+            ev(1, "turn.error", r#"{"code":8011,"message":"x","fatal":false}"#),
+            ev(2, "turn.start", r#"{"text_len":1}"#),
+            ev(3, "user.text", r#"{"text":"新回合"}"#),
+        ];
+        let items = wal_history(&legacy);
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], HistoryItem::Error { .. }));
+        assert!(matches!(&items[1], HistoryItem::User { text, .. } if text == "新回合"));
     }
 
     /// 2026-11-23 修「错误信息不保留」：turn.error → Error——错误轮重开回放
