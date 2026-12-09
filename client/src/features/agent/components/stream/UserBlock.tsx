@@ -110,13 +110,15 @@ export const UserBlock = memo(function UserBlock({
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >
-      <div style={{ position: 'relative', maxWidth: '88%', minWidth: 0 }}>
+      {/* 操作条在气泡外的下方：容器的 paddingBottom 2 把缝隙纳入悬停判定区——
+          鼠标从气泡滑到图标上不经过判定区外的空档，不会在半路消失；条 top 改 100% 视觉位置不变 */}
+      <div style={{ position: 'relative', maxWidth: '88%', minWidth: 0, paddingBottom: 2 }}>
         {showActions ? (
           <div
             style={{
               position: 'absolute',
               right: 0,
-              top: 'calc(100% + 2px)',
+              top: '100%',
               display: 'flex',
               alignItems: 'center',
               gap: 2,
@@ -133,6 +135,7 @@ export const UserBlock = memo(function UserBlock({
           </div>
         ) : null}
         <div
+          data-bbc-bubble
           style={{
             padding: '8px 12px',
             borderRadius: token.borderRadiusLG,

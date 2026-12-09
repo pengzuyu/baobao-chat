@@ -26,6 +26,7 @@ import { useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { ConfigProvider } from 'antd';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getAgentBridge } from './features/agent/bridge';
 import { useAgentStore, draftKeyForSession, type StreamItem } from './features/agent/store/agent';
 import type { AgentSessionMeta } from './features/agent/bridge/types';
@@ -175,6 +176,19 @@ async function runAll() {
   log(
     `S4 运行中悬停：复制钮 ${ok(!!dom.inRow(dom.userRows()[0], 'agent-user-copy'))} · 编辑钮隐藏 ${ok(!dom.inRow(dom.userRows()[0], 'agent-user-edit'))} ${rows4 && noEdit ? '' : '（未就位）'}`,
   );
+  // S5 悬停后鼠标从气泡滑到操作条（跨 2px 缝隙）——操作条不应消失（2026-12-18 修复：
+  // 此前条在悬停判定区外 2px，鼠标一离开气泡 leave 先触发条就没了，鼠标还没到按钮上）
+  await apply('idle');
+  await until(() => dom.userRows().length === 2);
+  const row5 = dom.userRows()[0] as HTMLElement;
+  dom.fireHover(row5);
+  await until(() => !!dom.inRow(row5, 'agent-user-copy'));
+  const bubble5 = row5.querySelector('[data-bbc-bubble]') as HTMLElement | null;
+  const copy5 = dom.inRow(row5, 'agent-user-copy') as HTMLElement;
+  const copyRect = copy5.getBoundingClientRect();
+  const bubbleRect = bubble5?.getBoundingClientRect();
+  const gapOk = !!bubbleRect && copyRect.top - bubbleRect.bottom >= 0 && copyRect.top - bubbleRect.bottom <= 3;
+  log(`S5 判定区连续性：气泡底→复制钮顶 ${ok(gapOk)} gap=${bubbleRect ? copyRect.top - bubbleRect.bottom : '?'}px`);
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
 
@@ -203,23 +217,26 @@ window.__msgEdit = {
 };
 
 const root = createRoot(document.getElementById('root')!);
+const queryClient = new QueryClient();
 root.render(
   <MemoryRouter initialEntries={[`/agent/s/${SID}`]}>
     <ConfigProvider theme={antdThemeFrom('light')}>
-      <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
-        <div className="scene-bar">
-          <span>消息复制/编辑重发走查 · 场景：</span>
-          {['idle', 'running'].map((k) => (
-            <button key={k} data-scene={k} onClick={() => void apply(k)}>
-              {k}
-            </button>
-          ))}
+      <QueryClientProvider client={queryClient}>
+        <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
+          <div className="scene-bar">
+            <span>消息复制/编辑重发走查 · 场景：</span>
+            {['idle', 'running'].map((k) => (
+              <button key={k} data-scene={k} onClick={() => void apply(k)}>
+                {k}
+              </button>
+            ))}
+          </div>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <AgentWorkbenchPage />
+          </div>
+          <pre id="log" />
         </div>
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          <AgentWorkbenchPage />
-        </div>
-        <pre id="log" />
-      </div>
+      </QueryClientProvider>
     </ConfigProvider>
     <AutoRun />
   </MemoryRouter>,

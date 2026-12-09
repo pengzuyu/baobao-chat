@@ -443,10 +443,12 @@ export const TurnBlock = memo(
         {!active && lastAnswer ? (
           <div
             data-testid="agent-answer-wrap"
-            style={{ position: 'relative', minWidth: 0 }}
+            style={{ position: 'relative', minWidth: 0, paddingBottom: 2 }}
             onMouseEnter={() => setAnswerHover(true)}
             onMouseLeave={() => setAnswerHover(false)}
           >
+            {/* 复制钮在正文外的下方：wrap 的 paddingBottom 2 把缝隙纳入悬停判定区——
+                鼠标从正文滑到钮上不经过判定区外的空档，不会在半路消失；钮 top 改 100% 视觉位置不变 */}
             {!lastAnswer.streaming && (answerHover || answerCopied) ? (
               <Tooltip title={answerCopied ? '已复制' : '复制回答'} mouseEnterDelay={0.3}>
                 <button
@@ -457,7 +459,7 @@ export const TurnBlock = memo(
                   style={{
                     position: 'absolute',
                     right: 0,
-                    top: 'calc(100% + 2px)',
+                    top: '100%',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
