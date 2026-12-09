@@ -434,11 +434,44 @@ export function AgentWorkbenchPage() {
       });
       return () => cancelAnimationFrame(raf);
     }
-    // 上滚浏览过的会话：恢复离开时的位置（共享容器此刻停在上一会话的位置上）
+    // 上滚浏览过的会话：恢复离开时的位置（共享容器此刻停在上一会话的位置上）。
+    // 位置在流容器重挂（六态 loading→ok 换树、StateView 骨架屏期容器卸载）后会丢——
+    // 容器在新会话历史回填完成才出现的路径由下方 items effect 二次恢复兜住
     const el = streamRef.current;
     if (el) el.scrollTop = scrollPosBySessionRef.current[sid] ?? 0;
     return undefined;
   }, [activeSessionId, pinBottom]);
+  // 历史回填晚于恢复 effect 的兜底（真机主路径）：切到流未装载的会话先走六态 loading
+  // （StateView 骨架屏，流容器卸载），loadHistoryIfEmpty 回填完 items 才首次渲染——
+  // 上面的恢复 effect 已跑过、写了不存在的节点。items 首次非空（本会话本次进入）时
+  // 重演恢复 effect 的三条路径：fresh=立即+两帧写底（骨架屏期上方 effect 的 pin 写在
+  // 卸载节点上，白写）；已看过=恢复吸底或恢复落表位置。restoredForSessionRef 只在
+  // 离开会话时重置，同一进入期内 items 增量不重入
+  const restoredForSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sid = activeSessionId;
+    if (!sid) {
+      restoredForSessionRef.current = null;
+      return;
+    }
+    if (restoredForSessionRef.current === sid) return; // 本会话本次进入已恢复过
+    if (items.length === 0) return; // 还在 loading/真空会话
+    if (stickBySessionRef.current[sid] === undefined) return; // 首次进入由上方 effect 管（其 rAF 链仍活着）
+    restoredForSessionRef.current = sid;
+    const remembered = stickBySessionRef.current[sid];
+    stickBottomRef.current = remembered;
+    setAtBottom(remembered);
+    if (remembered) {
+      pinBottom();
+      const raf2 = requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (stickBottomRef.current) pinBottom();
+      }));
+      return () => cancelAnimationFrame(raf2);
+    }
+    const el = streamRef.current;
+    if (el) el.scrollTop = scrollPosBySessionRef.current[sid] ?? 0;
+    return undefined;
+  }, [items, activeSessionId, pinBottom]);
   // 离底计数（声明序在重置之后：切会话时基线已重置、差值为零不误计）：仅计
   // items 净增（新块挂载计 1；流式 delta 原地长高不增条目——由 RO 吸底与
   // 运行中红点表达）
@@ -479,7 +512,6 @@ export function AgentWorkbenchPage() {
   const handleSelect = useCallback(
     (id: string) => {
       selectSession(id);
-      stickBottomRef.current = true;
       navigate(`/agent/s/${id}`);
     },
     [selectSession, navigate],

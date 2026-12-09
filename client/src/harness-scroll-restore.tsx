@@ -72,6 +72,8 @@ const mkSession = (id: string, title: string): AgentSessionMeta => ({
 
 const streamA = mkStream(A, 14);
 const streamB = mkStream(B, 14);
+/** 真机口径：会话流不预置 store（streams 只有 A），B 首开走六态 loading→历史回填链 */
+const streamBLoaded = { loaded: false };
 
 /** 列表行点击（左栏 antd Menu item，key=session:<id>） */
 async function clickSession(id: string) {
@@ -100,14 +102,28 @@ const dom = {
 async function setup() {
   const bridge = getAgentBridge();
   bridge.listSessions = async () => [mkSession(A, '走查会话A（长流）'), mkSession(B, '走查会话B（长流）')];
-  const load = async (sid: string): Promise<{ items: HistoryItem[] }> => ({ items: (sid === A ? streamA : streamB) as unknown as HistoryItem[] });
+  // loadHistory 带 400ms 延迟模拟真机 IPC；回执按 HistoryItem 协议形状给（与
+  // store historyToStreamItem 映射对齐——非 StreamItem）
+  const toHist = (items: StreamItem[]): HistoryItem[] =>
+    items.map((it): HistoryItem => {
+      if (it.kind === 'user') return { kind: 'user', text: it.text, ts: it.ts, turnDoneAt: it.turnDoneAt };
+      if (it.kind === 'agentText') return { kind: 'assistant', text: it.text };
+      if (it.kind === 'reasoning') return { kind: 'reasoning', text: it.text };
+      if (it.kind === 'tool') return { kind: 'tool', callId: it.call.callId, tool: it.call.tool, ok: it.result?.ok, summary: it.result?.summary, args: JSON.stringify(it.call.args) };
+      return { kind: 'turnTruncated' };
+    });
+  const load = async (sid: string): Promise<{ items: HistoryItem[] }> => {
+    await sleep(400);
+    streamBLoaded.loaded = true;
+    return { items: toHist(sid === A ? streamA : streamB) };
+  };
   bridge.loadHistory = load;
   useAgentStore.setState({
     ready: true,
     sessionsLoading: false,
     sessions: [mkSession(A, '走查会话A（长流）'), mkSession(B, '走查会话B（长流）')],
-    streams: { [A]: streamA, [B]: streamB },
-    historyLoadedBySession: { [A]: true, [B]: true },
+    streams: { [A]: streamA },
+    historyLoadedBySession: { [A]: true },
     runsBySession: {},
     dockTabs: [],
     dockCollapsed: true,
@@ -138,20 +154,43 @@ async function run() {
   const m0 = metrics();
   log(`S0 打开 A：scrollTop=${m0.top} max=${m0.max} 内容=${m0.h} 视口=${m0.view} 吸底 ${ok(m0.max - m0.top < 20)}`);
 
-  // A：用户上滚到顶（模拟浏览历史）
+  // S5：用户报修的字面场景——A 一直在底部（从未滚动），切 B 再切回，应仍在底部
+  await clickSession(B);
+  await sleep(400);
+  await clickSession(A);
+  await sleep(500);
+  const m5 = metrics();
+  log(`S5 底部→切B→切回A 仍在底部：${ok(m5.max - m5.top < 20)} ｜ scrollTop=${m5.top} max=${m5.max}`);
+
+  // S1：A 上滚到顶（模拟浏览历史）
   sc()!.scrollTop = 0;
   sc()!.dispatchEvent(new Event('scroll', { bubbles: true }));
   await sleep(120);
   const m1 = metrics();
   log(`S1 A 上滚到顶：scrollTop=${m1.top} 离底 ${ok(m1.max - m1.top > 200)}`);
 
-  // 切 B：B 首次打开应吸底——行为断言：挂载落定后贴底（等待 RO/两帧补钉链落定；
-  // 不用 rAF 对齐——headless 的 --virtual-time-budget 与 rAF 互锁会卡死，见台账 12-12）
+  // 切 B：B 首次打开应吸底——真机路径：B 无流 → 六态 loading（骨架屏）→ 历史回填
+  // （400ms）→ 容器重挂 → 应吸底。等回填完成再断言（条件轮询，对齐 harness-live-chips）
   await clickSession(B);
+  const untilB = async (cond: () => boolean, ms = 8000) => {
+    const t0 = performance.now();
+    while (!cond() && performance.now() - t0 < ms) await sleep(100);
+    return cond();
+  };
+  await untilB(() => (useAgentStore.getState().streams[B] ?? []).length > 0);
   await sleep(400);
   const m2 = metrics();
+  const bLoaded = (useAgentStore.getState().streams[B] ?? []).length;
   const near2 = m2.max - m2.top < 20;
-  log(`S2 切到 B 首次打开吸底：${ok(near2)} ｜ scrollTop=${m2.top} max=${m2.max}`);
+  log(`S2 切到 B 首开（loading→回填链）吸底：${ok(near2)} ｜ 回填=${bLoaded}条 scrollTop=${m2.top} max=${m2.max}`);
+
+  // S6：快速连切（120ms 间隔，B 的两帧补钉还没跑完就切回）——A 应保持在上滚位
+  await clickSession(B);
+  await sleep(120);
+  await clickSession(A);
+  await sleep(500);
+  const m6 = metrics();
+  log(`S6 快速连切后 A 保持上滚位：${ok(Math.abs(m6.top - m1.top) < 40 && m6.max - m6.top > 200)} ｜ scrollTop=${m6.top}（期望≈${m1.top}）`);
 
   // 切回 A：报修点——应保持 A 离开时的位置（顶部附近），而不是跳回底部
   const trace2: string[] = [];
@@ -167,7 +206,30 @@ async function run() {
   const kept = Math.abs(m3.top - m1.top) < 40;
   log(`S3 切回 A 保持位置：scrollTop=${m3.top}（期望≈${m1.top}）保持 ${ok(kept)} · 不吸底 ${ok(m3.max - m3.top > 200)} ｜ 轨迹 ${trace2.slice(0, 10).join(' → ') || '（无 scroll 事件）'}`);
 
+  // S7：双方都上滚交叉——B 也滚到中间，再 A↔B 来回，各自位置互不串
+  sc()!.scrollTop = 800;
+  sc()!.dispatchEvent(new Event('scroll', { bubbles: true }));
+  await sleep(120);
+  const m7a = metrics();
+  await clickSession(B);
+  await sleep(300);
+  sc()!.scrollTop = 600;
+  sc()!.dispatchEvent(new Event('scroll', { bubbles: true }));
+  await sleep(120);
+  const m7b = metrics();
+  await clickSession(A);
+  await sleep(400);
+  const m7a2 = metrics();
+  await clickSession(B);
+  await sleep(400);
+  const m7b2 = metrics();
+  log(
+    `S7 双方上滚交叉不串位：A≈800 ${ok(Math.abs(m7a2.top - m7a.top) < 40)} · B≈600 ${ok(Math.abs(m7b2.top - m7b.top) < 40)} ｜ A=${m7a2.top} B=${m7b2.top}`,
+  );
+
   // 回归口径：A 底部发出新消息的吸底不受影响——点回底浮标后应吸底
+  await clickSession(A);
+  await sleep(300);
   const fab = [...document.querySelectorAll('.ant-float-btn')] as HTMLElement[];
   if (fab.length > 0) {
     fab[0].click();
