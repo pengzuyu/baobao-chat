@@ -16,7 +16,7 @@ export interface AdminDashboard {
 }
 
 /** 用户状态（org 域口径：1 启用 2 禁用） */
-export type AdminUserStatus = 1 | 2;
+export type AdminUserStatus = 1 | 2 | 3;
 
 /** 用户行内角色引用（ListUsers 聚合；点击开角色权限只读抽屉） */
 export interface AdminUserRoleRef {
@@ -31,6 +31,8 @@ export interface AdminUser {
   display_name: string;
   email?: string;
   status: AdminUserStatus;
+  /** 最近禁用时间（RFC3339；缺省=从未禁用）——删除按钮「禁用满 7 天才亮」判定 */
+  disabled_at?: string;
   scopes: string[];
   /** 角色引用（服务端恒非 null 空数组；mock/旧响应兜 ?? []） */
   roles?: AdminUserRoleRef[];

@@ -45,6 +45,7 @@ export async function fetchUsers(params: { keyword?: string; status?: number; cu
       [
         { id: '10001', employee_no: 'alice', display_name: 'Alice', email: 'alice@bbc.io', status: 1, scopes: ['admin', 'im:message:send'], roles: [{ role_id: '1', role_name: '管理员' }] },
         { id: '10002', employee_no: 'bob', display_name: 'Bob', email: 'bob@bbc.io', status: 1, scopes: ['im:message:send'], roles: [] },
+        { id: '10003', employee_no: 'carol', display_name: 'Carol（已注销示例）', email: '', status: 3, scopes: [], roles: [] },
       ] as AdminUser[]
     ).filter((u) => (!params.status || u.status === params.status) && (!params.keyword || u.employee_no.includes(params.keyword) || u.display_name.toLowerCase().includes(params.keyword.toLowerCase())));
     return { items, has_more: false, next_cursor: '' };
@@ -73,6 +74,24 @@ export async function postUserStatus(userId: string, action: 'disable' | 'enable
     return { id: userId, employee_no: 'bob', display_name: 'Bob', status: action === 'disable' ? 2 : 1, scopes: [] };
   }
   return http.post<AdminUser>(`/admin/users/${encodeURIComponent(userId)}/${action}`);
+}
+
+/** 删除用户终态（2026-12-19：前置=禁用满 7 天+名下群主群清零；2009 时 details.owned_convs 带群清单） */
+export async function deleteUser(userId: string, reason?: string): Promise<AdminUser> {
+  if (USE_MOCK) {
+    await delay(300);
+    return { id: userId, employee_no: 'bob', display_name: 'Bob', status: 3, scopes: [] };
+  }
+  return http.post<AdminUser>(`/admin/users/${encodeURIComponent(userId)}/delete`, reason ? { reason } : {});
+}
+
+/** 恢复已删除用户（回禁用态；口令已擦除须重置；工号被复用时 400 带文案） */
+export async function restoreUser(userId: string): Promise<AdminUser> {
+  if (USE_MOCK) {
+    await delay(300);
+    return { id: userId, employee_no: 'bob', display_name: 'Bob', status: 2, scopes: [] };
+  }
+  return http.post<AdminUser>(`/admin/users/${encodeURIComponent(userId)}/restore`);
 }
 
 /** 改名并按注册同款规则重置登录账号（PATCH {display_name}；服务端重生成工号/邮箱，响应含新登录账号） */

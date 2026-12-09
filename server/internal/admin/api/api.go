@@ -34,7 +34,9 @@ type AdminUser struct {
 	EmployeeNo  string        `json:"employee_no"`
 	DisplayName string        `json:"display_name"`
 	Email       string        `json:"email,omitempty"`
-	Status      int           `json:"status"` // 1 启用 2 禁用
+	Status      int           `json:"status"` // 1 启用 2 禁用 3 已注销（终态）
+	// DisabledAt 最近禁用时间（RFC3339；零值省略）——端侧判「禁用满 7 天才可删」按钮态
+	DisabledAt  string        `json:"disabled_at,omitempty"`
 	Scopes      []string      `json:"scopes"`
 	Roles       []UserRoleRef `json:"roles"` // 角色引用聚合（ListUsers 行内展示；恒非 nil）
 }

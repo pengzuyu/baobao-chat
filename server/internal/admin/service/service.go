@@ -746,12 +746,17 @@ func (s *Service) RecordAudit(ctx context.Context, tenantID int64, operatorID st
 	return s.audit(ctx, tenantID, operatorID, action, target, detail)
 }
 
-// toAdminUser org 用户 → 管理端行（ID uuid 串直通）
+// toAdminUser org 用户 → 管理端行（ID uuid 串直通；disabled_at RFC3339 供端侧
+// 判「禁用满 7 天才可删」，零值省略）
 func toAdminUser(u orgapi.User) adminapi.AdminUser {
-	return adminapi.AdminUser{
+	out := adminapi.AdminUser{
 		ID: u.ID, EmployeeNo: u.EmployeeNo,
 		DisplayName: u.DisplayName, Email: u.Email, Status: u.Status, Scopes: nonNilScopes(u.Scopes),
 	}
+	if !u.DisabledAt.IsZero() && u.DisabledAt.After(time.Unix(0, 0)) {
+		out.DisabledAt = u.DisabledAt.UTC().Format(time.RFC3339)
+	}
+	return out
 }
 
 // nonNilScopes nil → 空切片（JSON [] 而非 null；Scopes 无 omitempty 的响应字段统一走此口径）

@@ -33,6 +33,7 @@ import {
   FolderPlus,
   FolderTree,
   RefreshCw,
+  RotateCcw,
   Trash2,
   UserPlus,
   UserRound,
@@ -63,7 +64,7 @@ import {
   type PermPointsDoc,
 } from '../api/admin';
 import type { AdminUser } from '../model/types';
-import { useUsers, useUserStatus } from '../api/hooks';
+import { useUsers, useUserDelete, useUserRestore, useUserStatus } from '../api/hooks';
 
 /** 用户叶子节点 key（`u-` 前缀与部门 id 区隔；onSelect/titleRender 按前缀分派） */
 const userNodeKey = (uid: string) => `u-${uid}`;
@@ -533,6 +534,8 @@ export function OrgDirectoryPage() {
 
   const query = useUsers(keyword, status);
   const statusMutation = useUserStatus();
+  const deleteMutation = useUserDelete();
+  const restoreMutation = useUserRestore();
   const items: AdminUser[] = query.data?.pages.flatMap((p) => p.items) ?? [];
   const lastPage = query.data?.pages[query.data.pages.length - 1];
 
@@ -695,6 +698,91 @@ export function OrgDirectoryPage() {
         onError: (err) => setActionError(errText(err, '操作失败，请稍后再试')),
       },
     );
+  };
+
+  /** 删除用户终态（2026-12-19：不可逆——确认弹框列后果+原因选填；2009 群清单就地展示） */
+  const removeUser = (u: AdminUser) => {
+    setActionError('');
+    setActionOk('');
+    let reason = '';
+    Modal.confirm({
+      title: `删除用户「${u.display_name}（${u.employee_no}）」？`,
+      width: 480,
+      okText: '删除（不可逆）',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      content: (
+        <Space direction="vertical" size={8} style={{ marginTop: 8 }} data-testid="user-delete-confirm">
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            终态操作：全端下线、全部令牌吊销、自动退出所有群、凭证与手机号擦除；工号释放可被新账号复用；聊天历史保留、他人看到「已注销」标识。禁用满
+            7 天方可删除；删除后可在本页「恢复」回禁用态（口令需重置）。
+          </Typography.Text>
+          <Input.TextArea
+            placeholder="删除原因（选填，记入审计）"
+            rows={2}
+            onChange={(e) => {
+              reason = e.target.value;
+            }}
+          />
+        </Space>
+      ),
+      onOk: async () => {
+        try {
+          await deleteMutation.mutateAsync({ userId: u.id, reason: reason.trim() || undefined });
+          setActionOk(`已删除 ${u.display_name}：全端下线并退群（已记审计 user.delete）`);
+          if (selected) void reloadMembers(selected);
+          refreshDirectory();
+        } catch (e) {
+          // 2009 前置不满足：details.owned_convs 群清单展开成可行动文案
+          if (e instanceof ApiError && e.code === 2009 && e.details) {
+            const convs = (e.details as { owned_convs?: string[] }).owned_convs;
+            if (Array.isArray(convs) && convs.length > 0) {
+              setActionError(`删除失败：${u.display_name} 仍为 ${convs.length} 个群的群主——请先转让或解散：${convs.join('、')}`);
+              return;
+            }
+          }
+          setActionError(errText(e, '删除失败'));
+        }
+      },
+    });
+  };
+
+  /** 恢复已删除用户（回禁用态；工号被复用时服务端 400 带可行动文案） */
+  const restore = (u: AdminUser) => {
+    setActionError('');
+    setActionOk('');
+    Modal.confirm({
+      title: `恢复「${u.display_name}（${u.employee_no}）」？`,
+      okText: '恢复',
+      cancelText: '取消',
+      content: (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          恢复到禁用态（登录口令已随删除擦除，须先重置口令才能登录）；工号若已被新账号占用将无法恢复。
+        </Typography.Text>
+      ),
+      onOk: async () => {
+        try {
+          await restoreMutation.mutateAsync(u.id);
+          setActionOk(`已恢复 ${u.display_name} 到禁用态——重置口令并启用后可重新登录（已记审计 user.restore）`);
+          if (selected) void reloadMembers(selected);
+          refreshDirectory();
+        } catch (e) {
+          setActionError(errText(e, '恢复失败'));
+        }
+      },
+    });
+  };
+
+  /** 删除按钮可用性：禁用满 7 天（disabled_at 由服务端透出；缺省不可删） */
+  const HOLD_DAYS = 7;
+  const deleteReady = (u: AdminUser): { ok: boolean; tip: string } => {
+    if (u.status !== 2 || !u.disabled_at) return { ok: false, tip: '须先禁用' };
+    const held = Date.now() - new Date(u.disabled_at).getTime();
+    if (held < HOLD_DAYS * 24 * 3600 * 1000) {
+      const left = Math.ceil(HOLD_DAYS - held / (24 * 3600 * 1000));
+      return { ok: false, tip: `禁用满 ${HOLD_DAYS} 天方可删除（还需 ${left} 天）` };
+    }
+    return { ok: true, tip: '删除（不可逆终态）' };
   };
 
   const attach = async () => {
@@ -908,38 +996,63 @@ export function OrgDirectoryPage() {
       title: '状态',
       dataIndex: 'status',
       width: 80,
-      render: (v: number) => <Tag color={v === 1 ? 'green' : 'red'}>{v === 1 ? '启用' : '禁用'}</Tag>,
+      render: (v: number) => (v === 3 ? <Tag data-testid="user-status-deleted">已注销</Tag> : <Tag color={v === 1 ? 'green' : 'red'}>{v === 1 ? '启用' : '禁用'}</Tag>),
     },
     {
       title: '操作',
       key: 'ops',
-      width: 220,
-      render: (_, u) => (
-        <Space size={4}>
-          <Button variant="secondary" size="small" onClick={() => setRenameTarget(u)} data-testid="user-rename-btn">
-            改名
-          </Button>
-          {u.status === 1 ? (
-            <Button
-              variant="danger"
-              size="small"
-              loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
-              onClick={() => toggle(u.id, u.display_name, u.status)}
-            >
-              禁用
+      width: 260,
+      render: (_, u) => {
+        // 已注销行：仅恢复（回禁用态，之后走启用链）
+        if (u.status === 3) {
+          return (
+            <Space size={4}>
+              <Button variant="secondary" size="small" icon={<RotateCcw size={12} />} onClick={() => restore(u)} data-testid="user-restore-btn">
+                恢复
+              </Button>
+            </Space>
+          );
+        }
+        const d = deleteReady(u);
+        return (
+          <Space size={4}>
+            <Button variant="secondary" size="small" onClick={() => setRenameTarget(u)} data-testid="user-rename-btn">
+              改名
             </Button>
-          ) : (
-            <Button
-              variant="secondary"
+            {u.status === 1 ? (
+              <Button
+                variant="danger"
+                size="small"
+                loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
+                onClick={() => toggle(u.id, u.display_name, u.status)}
+              >
+                禁用
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                size="small"
+                loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
+                onClick={() => toggle(u.id, u.display_name, u.status)}
+              >
+                启用
+              </Button>
+            )}
+            <AntdButton
+              type="text"
               size="small"
-              loading={statusMutation.isPending && statusMutation.variables?.userId === u.id}
-              onClick={() => toggle(u.id, u.display_name, u.status)}
+              danger
+              title={d.tip}
+              disabled={!d.ok}
+              icon={<Trash2 size={12} />}
+              onClick={() => removeUser(u)}
+              data-testid="user-delete-btn"
             >
-              启用
-            </Button>
-          )}
-        </Space>
-      ),
+              删除
+            </AntdButton>
+          </Space>
+        );
+      },
     },
   ];
 
@@ -952,7 +1065,7 @@ export function OrgDirectoryPage() {
       title: '状态',
       dataIndex: 'status',
       width: 80,
-      render: (v: number | null) => <Tag color={v === 1 ? 'green' : v === 2 ? 'red' : 'default'}>{v === 1 ? '启用' : v === 2 ? '禁用' : '—'}</Tag>,
+      render: (v: number | null) => (v === 3 ? <Tag>已注销</Tag> : <Tag color={v === 1 ? 'green' : v === 2 ? 'red' : 'default'}>{v === 1 ? '启用' : v === 2 ? '禁用' : '—'}</Tag>),
     },
     {
       title: '操作',
@@ -1100,6 +1213,7 @@ export function OrgDirectoryPage() {
                   { value: 0, label: '全部' },
                   { value: 1, label: '启用' },
                   { value: 2, label: '禁用' },
+                  { value: 3, label: '已注销' },
                 ]}
               />
             </Space>

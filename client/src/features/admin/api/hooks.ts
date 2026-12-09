@@ -9,6 +9,7 @@ import { qk } from '../../../shared/api/keys';
 import {
   addWord,
   deleteWord,
+  deleteUser,
   fetchAgentPolicy,
   fetchAudit,
   fetchDashboard,
@@ -16,6 +17,7 @@ import {
   fetchWords,
   patchUserStatus,
   postUserStatus,
+  restoreUser,
 } from './admin';
 import type { AdminUserStatus } from '../model/types';
 
@@ -57,6 +59,31 @@ export function useUserPatch() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ userId, status }: { userId: string; status: AdminUserStatus }) => patchUserStatus(userId, status),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
+      void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
+    },
+  });
+}
+
+/** 删除用户终态（2026-12-19；失效口径同 useUserStatus——users/audit/dashboard） */
+export function useUserDelete() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ userId, reason }: { userId: string; reason?: string }) => deleteUser(userId, reason),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
+      void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
+      void qc.invalidateQueries({ queryKey: qk.admin.dashboard });
+    },
+  });
+}
+
+/** 恢复已删除用户（2026-12-19；失效口径同 useUserPatch） */
+export function useUserRestore() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (userId: string) => restoreUser(userId),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['admin', 'users'] });
       void qc.invalidateQueries({ queryKey: ['admin', 'audit'] });
