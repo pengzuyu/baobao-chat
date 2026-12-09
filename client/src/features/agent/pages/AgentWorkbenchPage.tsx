@@ -346,6 +346,13 @@ export function AgentWorkbenchPage() {
     let raf = 0;
     const ro = new ResizeObserver((entries) => {
       if (!stickBottomRef.current) return;
+      // 跨会话 RO 事件守卫（2026-12-12）：RO 在容器节点上观察，切会话瞬间旧会话
+      // 卸载/新会话挂载都会派发容器尺寸回调——此刻按会话记忆表里「新会话」的跟随
+      // 态判定，不能被上一会话留下的 stick 单例连坐（A 上滚浏览 → 切 B 的挂载事件
+      // 把 A 冲回底部）。会话恢复 effect 先于本回调落表（同一次 commit 内 effect
+      // 先跑、RO 回调异步），读表即新会话的态
+      const sid = useAgentStore.getState().activeSessionId;
+      if (sid && stickBySessionRef.current[sid] === false) return;
       // 容器自身尺寸变化（2026-12-03 门控对话框占位化）：门控对话框出现/折叠/展开、
       // 输入区出没、窗口缩放都会改滚动区高度——变矮时 scrollTop 不会自己跟到底
       // （变高浏览器自动夹到最大值），同步贴底不等 rAF，免得露一帧「没贴住」；
@@ -388,17 +395,49 @@ export function AgentWorkbenchPage() {
       follow();
     };
   }, [followDuringTurn, pinBottom]);
-  // 切会话重置跟随态 + 首跳兜底：新会话历史全量在 DOM（无上翻分页），进入即
-  // 底部；rAF 直跳兜「两会话内容等高、RO 无变化不触发」的极端情况
+  // 切会话跟随态与滚动位置按会话记忆（2026-12-12 用户报修「切走再切回来不保持」）：
+  // 流容器是两会话共享的同一个 DOM 节点（React 原地复用，只换子内容），scrollTop 不随
+  // 会话切换复位——切走时 B 的吸底/浏览位置会原样带给 A（B 底部≠A 底部，内容不等高时
+  // 错位肉眼可见）。两个记忆表：
+  // - stickBySession：会话离开时的跟随态。回来=贴底的继续贴底（RO 兜高度差）；上滚
+  //   浏览的恢复位置，不再被「进入即底部」冲走
+  // - scrollPosBySession：上滚会话离开时的 scrollTop（onStreamScroll 随事件落表）。
+  //   回来时同步写回（effect 在 paint 前，无闪烁），不写则残留上一会话的位置
+  // 没记过的会话（首次打开/路由直达）维持「进入即底部」。回底浮标/发送/onStreamScroll
+  // 照常随时改写当前会话的跟随态并落表
+  const stickBySessionRef = useRef<Record<string, boolean>>({});
+  const scrollPosBySessionRef = useRef<Record<string, number>>({});
   useEffect(() => {
-    stickBottomRef.current = true;
-    setAtBottom(true);
-    setAwayCount(0);
-    prevLenRef.current = items.length; // 计数基线换会话重置（跨会话差值不计数）
-    const raf = requestAnimationFrame(() => {
-      if (stickBottomRef.current) pinBottom();
-    });
-    return () => cancelAnimationFrame(raf);
+    const sid = activeSessionId;
+    if (!sid) return;
+    const remembered = stickBySessionRef.current[sid];
+    prevLenRef.current = useAgentStore.getState().streams[sid]?.length ?? 0; // 计数基线换会话重置
+    if (remembered === undefined) {
+      stickBySessionRef.current[sid] = true;
+      stickBottomRef.current = true;
+      setAtBottom(true);
+      setAwayCount(0);
+      // 立即 + 两帧补钉：立即写兜「进入首帧前历史已可量高」（同步布局读 scrollHeight
+      // 此时可靠），两帧补钉兜字体/图片引发的最终布局（两帧全等高时 RO 不会再触发）
+      pinBottom();
+      const raf2 = requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (stickBottomRef.current) pinBottom();
+      }));
+      return () => cancelAnimationFrame(raf2);
+    }
+    stickBottomRef.current = remembered;
+    setAtBottom(remembered);
+    if (remembered) {
+      // 离开期间内容增高/容器变化由 RO 写底；rAF 直跳兜「等高无 RO 触发」的极端情况
+      const raf = requestAnimationFrame(() => {
+        if (stickBottomRef.current) pinBottom();
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    // 上滚浏览过的会话：恢复离开时的位置（共享容器此刻停在上一会话的位置上）
+    const el = streamRef.current;
+    if (el) el.scrollTop = scrollPosBySessionRef.current[sid] ?? 0;
+    return undefined;
   }, [activeSessionId, pinBottom]);
   // 离底计数（声明序在重置之后：切会话时基线已重置、差值为零不误计）：仅计
   // items 净增（新块挂载计 1；流式 delta 原地长高不增条目——由 RO 吸底与
@@ -426,9 +465,13 @@ export function AgentWorkbenchPage() {
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
     const stick = near || spurious;
     stickBottomRef.current = stick;
+    if (activeSessionId) {
+      stickBySessionRef.current[activeSessionId] = stick; // 跟随态按会话落表
+      scrollPosBySessionRef.current[activeSessionId] = el.scrollTop; // 位置随事件落表（切回恢复用）
+    }
     setAtBottom((v) => (v === stick ? v : stick)); // 同值不重渲染
     if (stick) setAwayCount(0);
-  }, []);
+  }, [activeSessionId]);
 
   // ---- 动作 ----
   // 回调 useCallback 化（2026-11-11 卡顿修复）：流式期间本页每 delta 重渲，
@@ -648,6 +691,7 @@ export function AgentWorkbenchPage() {
       }
       onClick={() => {
         stickBottomRef.current = true;
+        if (activeSessionId) stickBySessionRef.current[activeSessionId] = true;
         setAtBottom(true);
         setAwayCount(0);
         pinBottom();
@@ -714,6 +758,7 @@ export function AgentWorkbenchPage() {
     // 返回 false 时 Composer 快照还原草稿
     onSend: (text: string, attachments: AttachmentPayload[]) => {
       stickBottomRef.current = true;
+      if (activeSessionId) stickBySessionRef.current[activeSessionId] = true;
       setAtBottom(true);
       setAwayCount(0);
       pinBottom();
