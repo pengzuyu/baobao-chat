@@ -459,6 +459,7 @@ pub fn glob_files_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -492,6 +493,7 @@ pub fn grep_files_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 

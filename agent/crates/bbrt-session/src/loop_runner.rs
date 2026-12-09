@@ -1204,14 +1204,22 @@ impl SessionRunner {
             if self.unattended {
                 tool_specs.retain(|s| s.name != "ask_user");
             }
+            let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 场景段（2026-11-23 三区块）：基底共用，末尾按 scene 追加；
-            // 会话内恒定（conv_id 是会话常量）→ 不动缓存前缀
+            // 会话内恒定（conv_id 是会话常量）→ 不动缓存前缀。
+            // 派发策略段（[Delegation]）只在派发入口在工具面时追加——工具面
+            // 由注册期决定、会话内不变，同为会话级常量
             let mut system_prompt = format!("{}{}", system_prompt_base(), self.scene.system_note());
             if self.unattended {
                 system_prompt.push_str(UNATTENDED_NOTE);
             }
+            if tools_for_req
+                .iter()
+                .any(|t| t.name == crate::subagent::SPAWN_SUBAGENTS_TOOL)
+            {
+                system_prompt.push_str(DELEGATION_NOTE);
+            }
             let project_line = self.project_line();
-            let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 工具 schema 的粗估：几十个工具的 JSON 约 10k token，不进任何区块预算，
             // 但在请求里——触发线的分母要算它
             let tools_est = serde_json::to_string(&tools_for_req)
@@ -2618,12 +2626,12 @@ impl SessionRunner {
             .into_iter()
             .take(crate::subagent::PROBE_MAX_CONCURRENCY)
             .collect();
-        // 按类型分派——目前登记表里只有探查（主的分身），全部转探查执行体；
-        // 新类型在 subagent::SUBAGENT_KINDS 登记后于此接分支
+        // 类型随任务进 ProbeSpec：explorer/general_purpose 共用 run_probe 执行体，
+        // 工具面与任务约束段按 kind 分（subagent.rs）
         let kinds: Vec<&str> = specs.iter().map(|(k, _)| *k).collect();
         let subs: Vec<crate::subagent::ProbeSpec> = specs
             .into_iter()
-            .map(|(_, task)| crate::subagent::ProbeSpec { task })
+            .map(|(kind, task)| crate::subagent::ProbeSpec { kind, task })
             .collect();
         let started = std::time::Instant::now();
         self.state = crate::subagent::transition_fanout(self.state);
@@ -2665,7 +2673,6 @@ impl SessionRunner {
                 model_name,
                 wait_window: self.subagent_wait_window,
                 hub: self.bg_hub.clone(),
-                unattended: self.unattended,
                 interrupt: Some(self.interrupted.as_ref()),
                 thinking: self
                     .last_thinking
@@ -3176,6 +3183,18 @@ pub(crate) fn system_prompt_base() -> String {
 /// D35 定时任务无人值守追加段（append 在 SYSTEM_PROMPT 后）：ask_user 已从
 /// 工具面移除，此处再明确行为约束——不提问、按合理默认继续、结论说明假设。
 pub(crate) const UNATTENDED_NOTE: &str = "\n\n[Unattended scheduled run] This run was triggered automatically by a scheduled task and the user is not present: do NOT ask the user anything (ask_user is unavailable); when information is uncertain, proceed with the most reasonable default and clearly state the assumptions made in your final conclusion.";
+
+/// 子 agent 派发策略段（2026-12-22 用户拍板：主 agent 要学会「不要自己做所有
+/// 事情」）：只写「为什么派 / 何时派 / 怎么分」的策略层，不含类型清单——
+/// 「怎么写任务 / 能派什么 / 回来的是什么」的手册层在 spawn_subagents 工具
+/// 描述（subagent::spawn_subagents_description）。只在 spawn_subagents 在工具面
+/// 时追加（会话级常量，不动缓存前缀；子 agent 的 system 是 base 不含本段——
+/// 它的工具面没有派发入口，不该被告知「去派」）。
+///
+/// 写法口径：具体触发模式优先于抽象规则（「可拆」要模型先抽象再判断，多数
+/// 不做这步）；收益归属写给主 agent 自己（上下文是它的稀缺资源）；负面清单
+/// 防过度派发
+pub(crate) const DELEGATION_NOTE: &str = "\n\n[Delegation] You have subagents (the spawn_subagents tool) — treat them as the way to keep your own context clean and to move in parallel, not as a last resort. Decide at the very start of the turn, before any tool call: list what you need to know or get done, and split off whatever is independent.\nDelegate when — you are about to open a third file to answer a question that is separate from the main goal; the user asks how/where something works in code you do not already know; you listed three or more things to check; a well-specified piece of implementation or a multi-step job would bloat your context. Dispatch independent pieces in one call (batching is the point; one-at-a-time is slower than doing it yourself).\nDo it yourself when — a single focused lookup answers it; the answer is one line; the work needs back-and-forth with the user or tight coupling with what you are editing.\nWhat comes back is a summary, not the work itself: read it, then verify what matters (open the cited lines, run the tests) before you act on it.";
 
 /// 会话场景（2026-11-23 三区块场景提示词）。三区块共用 SYSTEM_PROMPT 基底，
 /// 末尾按场景追加场景段（同 UNATTENDED_NOTE 机制）。写法口径（用户拍板）：

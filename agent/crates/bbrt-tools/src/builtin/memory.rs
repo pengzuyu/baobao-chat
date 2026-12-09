@@ -192,6 +192,7 @@ pub fn memory_save_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::FileEdit,
+        read_only: false,
     }
 }
 
@@ -318,6 +319,7 @@ pub fn memory_forget_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::FileEdit,
+        read_only: false,
     }
 }
 
@@ -340,6 +342,7 @@ pub fn memory_read_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -442,6 +445,7 @@ pub fn progress_update_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::FileEdit,
+        read_only: false,
     }
 }
 
@@ -465,6 +469,7 @@ pub fn subagent_adjust_def() -> ToolDef {
         }),
         risk: RiskLevel::Medium,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -491,6 +496,7 @@ pub fn task_wait_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -510,5 +516,6 @@ pub fn subagent_cancel_def() -> ToolDef {
         }),
         risk: RiskLevel::Medium,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }

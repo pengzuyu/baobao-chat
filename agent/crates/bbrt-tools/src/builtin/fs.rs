@@ -280,6 +280,7 @@ pub fn read_file_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -297,6 +298,7 @@ pub fn list_dir_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -315,6 +317,7 @@ pub fn write_file_def() -> ToolDef {
         }),
         risk: RiskLevel::Medium,
         category: bbrt_sec::gate::ActionCategory::FileEdit,
+        read_only: false,
     }
 }
 
@@ -335,5 +338,6 @@ pub fn edit_file_def() -> ToolDef {
         }),
         risk: RiskLevel::Medium,
         category: bbrt_sec::gate::ActionCategory::FileEdit,
+        read_only: false,
     }
 }

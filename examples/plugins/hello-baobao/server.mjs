@@ -23,12 +23,15 @@ import { createInterface } from 'node:readline';
 
 const env = process.env;
 
-/** 工具清单（inputSchema = JSON Schema；宿主据此生成模型侧 tool 定义） */
+/** 工具清单（inputSchema = JSON Schema；宿主据此生成模型侧 tool 定义）
+ *  annotations.readOnlyHint（MCP 标准）：不改状态的工具声明 true——只读调查
+ *  子 agent（explorer）的工具面按它筛，未声明的调查任务用不到本插件 */
 const TOOLS = [
   {
     name: 'hello_time',
     description: '获取当前时间与时段问候（上午好/下午好/晚上好）',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'roll_dice',
@@ -40,11 +43,13 @@ const TOOLS = [
       },
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: true },
   },
   {
     name: 'who_am_i',
     description: '回显宿关注入的用户身份与配置（演示变量族注入）',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true },
   },
 ];
 

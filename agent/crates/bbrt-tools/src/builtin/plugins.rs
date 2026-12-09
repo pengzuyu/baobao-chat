@@ -43,6 +43,7 @@ pub fn list_plugins_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 

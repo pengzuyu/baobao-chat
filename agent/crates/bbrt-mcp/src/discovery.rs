@@ -1,5 +1,9 @@
 //! 工具发现：list_tools 结果 → `mcp.{server}.{tool}` 命名空间条目。
 //!
+//! 只读声明（MCP 标准 `annotations.readOnlyHint`，缺省 false）：工具不改环境的
+//! 自述——只读子 agent（explorer）的工具面按它筛，未声明的工具不进。规范口径
+//! 这是 server 的提示而非安全边界，审批档位另走 `x-bbc-risk`/九步门控。
+//!
 //! 风险级：server 清单可经 tool.annotations["x-bbc-risk"] 声明
 //! （low|medium|high），缺失默认 **Medium**（D14 §6.1：MCP 工具风险级
 //! 默认"中"，治理属性仍以 09 篇 §3.1 表为权威源）。
@@ -18,6 +22,8 @@ pub struct ToolEntry {
     /// jsonschema inputSchema
     pub input_schema: serde_json::Value,
     pub risk: RiskLevel,
+    /// 标准 `annotations.readOnlyHint`（缺省 false）
+    pub read_only: bool,
 }
 
 impl ToolEntry {
@@ -28,8 +34,8 @@ impl ToolEntry {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let risk = tool
-            .get("annotations")
+        let annotations = tool.get("annotations");
+        let risk = annotations
             .and_then(|a| a.get("x-bbc-risk"))
             .and_then(|v| v.as_str())
             .map(|s| match s {
@@ -52,6 +58,10 @@ impl ToolEntry {
                 .cloned()
                 .unwrap_or(serde_json::json!({"type": "object"})),
             risk,
+            read_only: annotations
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         }
     }
 }

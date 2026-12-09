@@ -43,5 +43,6 @@ pub fn spawn_subagents_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::Subagent,
+        read_only: false,
     }
 }

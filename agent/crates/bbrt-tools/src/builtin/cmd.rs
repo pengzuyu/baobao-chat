@@ -501,6 +501,7 @@ pub fn run_command_def() -> ToolDef {
         }),
         risk: RiskLevel::High,
         category: ActionCategory::ArbitraryCommand,
+        read_only: false,
     }
 }
 

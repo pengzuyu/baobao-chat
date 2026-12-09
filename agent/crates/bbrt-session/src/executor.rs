@@ -79,6 +79,12 @@ pub enum CommandHandoff {
 pub trait ToolExecutor: Send + Sync {
     /// 门控判定（不执行、不发审批；mode 来自会话当前档位）
     fn check(&self, mode: PermissionMode, call: &ToolInvocation) -> CheckOutcome;
+    /// 工具是否不改环境（只读子 agent 的工具面按它筛）。builtin 按 ToolDef 声明，
+    /// MCP 按 server 标准 `annotations.readOnlyHint`。default=false（测试桩
+    /// 默认不进只读面，需要时显式实现）
+    fn tool_read_only(&self, _name: &str) -> bool {
+        false
+    }
     /// 逐调用风险级（tool.call / permission.request 事件的 risk 字段）。
     /// P0 显示层对齐：真实执行器按 gate 分类逐调用判定（bbrt-sec
     /// ActionCategory::risk_level），旧「按工具名静态表」（run_command 一律

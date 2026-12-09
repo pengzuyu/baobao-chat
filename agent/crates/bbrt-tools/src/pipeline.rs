@@ -876,6 +876,15 @@ impl ToolExecutor for PipelineExecutor {
             .specs()
     }
 
+    fn tool_read_only(&self, name: &str) -> bool {
+        self.registry
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .map(|d| d.read_only)
+            .unwrap_or(false)
+    }
+
     /// 用户随消息附带登记（2026-11-26：附件=用户亲自授权，工作区外读不弹卡）
     fn register_attachments(&self, session_id: &str, attachments: &[bbrt_context::AttachmentRef]) {
         self.read_access
@@ -928,6 +937,11 @@ fn build_registry(config: &ToolsConfig) -> ToolRegistry {
 /// （缺失默认 Medium）；动作类别按风险粗映射——Low→ReadOnly（矩阵放行）、
 /// Medium→NetworkEgress（远程调用语义，ask/确认档）、High→CorpWrite
 /// （公司域写全模式确认；09 §3.1 治理属性权威源不变）
+/// MCP 条目 → ToolDef。风险级按 discovery 的 x-bbc-risk 保真；动作类别：
+/// 标准 `readOnlyHint=true` 归 ReadOnly（只读子 agent 工具面的筛选依据，
+/// 优先于风险粗映射），否则 Low→ReadOnly / Medium→NetworkEgress / High→
+/// CorpWrite（原映射不变；09 §3.1 治理属性权威源不变）。审批链不读本类别
+/// （走 permission_gate 的 static_category），本映射只影响分类元数据与子 agent 筛选
 fn mcp_tool_def(t: bbrt_mcp::ToolEntry) -> crate::registry::ToolDef {
     crate::registry::ToolDef {
         name: t.full_name.clone(),
@@ -938,11 +952,16 @@ fn mcp_tool_def(t: bbrt_mcp::ToolEntry) -> crate::registry::ToolDef {
             bbrt_protocol::RiskLevel::Medium => crate::registry::RiskLevel::Medium,
             bbrt_protocol::RiskLevel::High => crate::registry::RiskLevel::High,
         },
-        category: match t.risk {
-            bbrt_protocol::RiskLevel::Low => bbrt_sec::gate::ActionCategory::ReadOnly,
-            bbrt_protocol::RiskLevel::Medium => bbrt_sec::gate::ActionCategory::NetworkEgress,
-            bbrt_protocol::RiskLevel::High => bbrt_sec::gate::ActionCategory::CorpWrite,
+        category: if t.read_only {
+            bbrt_sec::gate::ActionCategory::ReadOnly
+        } else {
+            match t.risk {
+                bbrt_protocol::RiskLevel::Low => bbrt_sec::gate::ActionCategory::ReadOnly,
+                bbrt_protocol::RiskLevel::Medium => bbrt_sec::gate::ActionCategory::NetworkEgress,
+                bbrt_protocol::RiskLevel::High => bbrt_sec::gate::ActionCategory::CorpWrite,
+            }
         },
+        read_only: t.read_only,
     }
 }
 
@@ -1054,16 +1073,19 @@ mod registry_reload_tests {
             description: format!("{name} desc"),
             input_schema: serde_json::json!({"type": "object"}),
             risk,
+            read_only: false,
         }
     }
 
-    /// mcp_tool_def 纯映射（打真函数）：Low→ReadOnly / Medium→NetworkEgress /
-    /// High→CorpWrite；全名/描述/schema 保真
+    /// mcp_tool_def 映射（打真函数）：风险粗映射 Low→ReadOnly / Medium→
+    /// NetworkEgress / High→CorpWrite；全名/描述/schema 保真；未声明 readOnlyHint
+    /// 的 read_only=false（哪怕 risk=low——只读子 agent 只认标准声明）
     #[test]
     fn mcp_tool_def_maps_risk_to_category() {
         let low = mcp_tool_def(entry("low_op", bbrt_protocol::RiskLevel::Low));
         assert_eq!(low.risk, RiskLevel::Low);
         assert_eq!(low.category, ActionCategory::ReadOnly);
+        assert!(!low.read_only, "risk=low 不等于只读声明");
 
         let mid = mcp_tool_def(entry("mid_op", bbrt_protocol::RiskLevel::Medium));
         assert_eq!(mid.risk, RiskLevel::Medium);
@@ -1074,6 +1096,18 @@ mod registry_reload_tests {
         assert_eq!(high.risk, RiskLevel::High);
         assert_eq!(high.category, ActionCategory::CorpWrite);
         assert_eq!(high.input_schema, serde_json::json!({"type": "object"}));
+    }
+
+    /// 标准 readOnlyHint=true：read_only=true 且类别归 ReadOnly（优先于风险粗映射
+    /// ——声明只读的 high 风险工具也进只读面）
+    #[test]
+    fn mcp_tool_def_read_only_hint_wins() {
+        let mut e = entry("search", bbrt_protocol::RiskLevel::High);
+        e.read_only = true;
+        let d = mcp_tool_def(e);
+        assert!(d.read_only);
+        assert_eq!(d.category, ActionCategory::ReadOnly);
+        assert_eq!(d.risk, RiskLevel::High, "风险级保真不受只读声明影响");
     }
 
     /// mcp 未装配：reload_mcp 幂等无 panic，注册表=纯内建

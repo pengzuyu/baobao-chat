@@ -48,6 +48,7 @@ pub fn list_projects_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 
@@ -77,6 +78,7 @@ pub fn use_project_def() -> ToolDef {
         }),
         risk: RiskLevel::Low,
         category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: true,
     }
 }
 

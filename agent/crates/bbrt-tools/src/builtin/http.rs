@@ -95,5 +95,6 @@ pub fn http_fetch_def() -> ToolDef {
         }),
         risk: RiskLevel::Medium,
         category: ActionCategory::NetworkEgress,
+        read_only: false,
     }
 }

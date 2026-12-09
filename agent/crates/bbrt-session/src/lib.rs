@@ -67,4 +67,7 @@ pub use state::{
     permission_resolved, request_permission, resume, retry_from_error, SessionState,
     TransitionError,
 };
-pub use subagent::{ProbeResult, ProbeSpec, SubagentKindDef, SPAWN_SUBAGENTS_TOOL, SUBAGENT_KINDS};
+pub use subagent::{
+    ProbeResult, ProbeSpec, SubagentKindDef, KIND_EXPLORER, KIND_GENERAL, SPAWN_SUBAGENTS_TOOL,
+    SUBAGENT_KINDS,
+};

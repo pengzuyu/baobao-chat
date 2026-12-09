@@ -2,20 +2,24 @@
 //! **system prompt、技能、记忆侧写、工具、MCP、模型全部与主会话一致**，
 //! 唯一区别是上下文历史清零 + 收到主 Agent 派发的任务提示词。
 //!
-//! 用途：上下文污染防治（独立窗口）、并行调查/执行。原"只读探查"
-//! 白名单形态并入任务写法（主 Agent 派活时写明"只调查不改"）——
-//! 写操作经与主同一九步门控管线，该弹审批弹审批。
+//! 用途：上下文污染防治（独立窗口）、并行调查/执行。两种类型（2026-12-22
+//! 用户拍板）：`explorer` 只读调查（工具面只含只读工具；写操作靠工具面硬
+//! 边界 + run_command 提示词约束）、`general_purpose` 通用执行（读写/命令
+//! 全量，经与主同一九步门控管线，该弹审批弹审批）。
 //!
-//! 护栏（与时长无关，D16 §2）：独立上下文窗口、步数上限（缺省 60，可配）、
-//! 摘要 ≤2k tokens 回填、并发 ≤3。执行体落 agent_run（kind=probe，
-//! def_ref=builtin.probe，D16 §3.1）。
+//! 护栏（与时长无关，D16 §2）：独立上下文窗口、步数上限（与主同源
+//! loop_runner::MAX_STEPS，超步软化不标 fail）、摘要 ≤PROBE_SUMMARY_TOKENS
+//! 回填、并发 ≤3。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
+//! D16 §3.1——审计值不随工具参数名走）。
 //!
 //! 派发入口（2026-11-26）：`spawn_subagents` 通用工具——要不要派子 Agent、
-//! 每个任务用哪种类型，全由主 Agent 自己判断（引导与类型清单见
-//! [`spawn_subagents_description`]，类型登记见 [`SUBAGENT_KINDS`]）；以一次
-//! 工具调用发起，loop_runner 专用路径承接 → 本模块 [`fanout_probes`]。
-//! 原「每条消息先跑一次隐藏模型调用判定要不要拆」的前置 planner 已退役：
-//! 判定藏在主请求之前，用户只见「正在处理」，首字平白多等一次完整往返。
+//! 每个任务用哪种类型，全由主 Agent 自己判断；「想不想派」的策略层在主
+//! system prompt 的 [Delegation] 段（loop_runner::DELEGATION_NOTE），「怎么
+//! 派对」的手册层在 [`spawn_subagents_description`]；类型登记见
+//! [`SUBAGENT_KINDS`]）。以一次工具调用发起，loop_runner 专用路径承接 →
+//! 本模块 [`fanout_probes`]。原「每条消息先跑一次隐藏模型调用判定要不要
+//! 拆」的前置 planner 已退役：判定藏在主请求之前，用户只见「正在处理」，
+//! 首字平白多等一次完整往返。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,11 +35,13 @@ use crate::loop_runner::{BgHostMsg, EventLog};
 use crate::state::{self, SessionState};
 use bbrt_sec::gate::PermissionMode;
 
-/// 单子任务步数上限（通用化后调大；超步自杀返回部分结果 + fail 标注）
-pub const SUBAGENT_MAX_STEPS: usize = 60;
+/// 单子任务步数上限：与主 agent 同源（loop_runner::MAX_STEPS）——子 agent 是主的
+/// 分身，一份调查/执行该走多远不该比主短；超步口径同主（软化：不标 fail，
+/// 摘要头说明已达上限，主 agent 可针对未完成部分补派）
+pub use crate::loop_runner::MAX_STEPS as SUBAGENT_MAX_STEPS;
 
-/// 摘要上限（token 估算；超限截断尾部）
-pub const PROBE_SUMMARY_TOKENS: usize = 2000;
+/// 摘要上限（token 估算；超限截断尾部并附补派指引）
+pub const PROBE_SUMMARY_TOKENS: usize = 4000;
 
 /// 并发上限（通用派发入口沿用：一次调用最多派这么多子 Agent）
 pub const PROBE_MAX_CONCURRENCY: usize = 3;
@@ -43,6 +49,8 @@ pub const PROBE_MAX_CONCURRENCY: usize = 3;
 /// 子任务简报（独立上下文：仅此文本 + 与主同构的 system 组装，无主历史）
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeSpec {
+    /// 子 agent 类型（SUBAGENT_KINDS 登记的 id；决定工具面与任务提示词）
+    pub kind: &'static str,
     pub task: String,
 }
 
@@ -59,12 +67,17 @@ pub struct ProbeResult {
 /// loop_runner 专用路径承接）。子 Agent 自身的工具面剔除本工具，防嵌套派发
 pub const SPAWN_SUBAGENTS_TOOL: &str = "spawn_subagents";
 
-/// 类型 id：探查（主的分身）
-pub const KIND_PROBE: &str = "probe";
+/// 类型 id：只读调查（不改环境——工具面只含只读工具，run_command 只跑只读命令）
+pub const KIND_EXPLORER: &str = "explorer";
+/// 类型 id：通用执行（主的分身——读写/命令全量，经同一审批与沙箱）
+pub const KIND_GENERAL: &str = "general_purpose";
 
 /// 子 agent 类型（通用派发入口的「有哪些」单源）：工具描述由本表渲染，主
 /// Agent 据此为每个任务选类型；执行侧按本表校验。新增类型=在此登记一行，
-/// 并在 loop_runner 的派发路径接执行分支
+/// 并在 loop_runner 的派发路径接执行分支。
+///
+/// summary 写法规范（进工具描述，≤2 行 ≈60 token——类型多了清单会撑大每轮
+/// 请求、也会被模型读粗）：**能力 + 适用场景 + 一句话边界**，不展开机制
 pub struct SubagentKindDef {
     /// 类型 id（工具参数 tasks[].kind 的取值）
     pub kind: &'static str,
@@ -73,20 +86,32 @@ pub struct SubagentKindDef {
 }
 
 /// 已登记的子 agent 类型
-pub const SUBAGENT_KINDS: &[SubagentKindDef] = &[SubagentKindDef {
-    kind: KIND_PROBE,
-    summary: "a general-purpose investigator with the same tools, skills and knowledge as you. \
-              Use it to search code, read across many files or trace how something works, \
-              without filling your own context",
-}];
+pub const SUBAGENT_KINDS: &[SubagentKindDef] = &[
+    SubagentKindDef {
+        kind: KIND_EXPLORER,
+        summary: "read-only investigator: searches, reads, runs diagnostic commands (git log, \
+                  tests, curl) and read-only MCP tools; never modifies anything. Returns \
+                  findings with file:line evidence. Use for any \"find out how / where / \
+                  whether\" question or to trace code across many files",
+    },
+    SubagentKindDef {
+        kind: KIND_GENERAL,
+        summary: "your full-capable counterpart in a separate context — reads, writes files, \
+                  runs commands under the same approvals and sandbox. Completes a whole \
+                  well-specified piece of work and reports what was done and verified. Use to \
+                  offload an implementation or a multi-step job that would bloat your context",
+    },
+];
 
 /// 按 id 查已登记类型
 pub fn subagent_kind(kind: &str) -> Option<&'static SubagentKindDef> {
     SUBAGENT_KINDS.iter().find(|k| k.kind == kind)
 }
 
-/// 通用派发入口的工具描述：何时判断、什么情况该派、任务怎么写、有哪些类型。
-/// 判断全交给主 Agent，这段文案是唯一的引导——漏拆/过度拆靠调它，不是硬保证
+/// 通用派发入口的工具描述（手册层）：怎么写任务、能派什么、回来的是什么。
+/// 「为什么要派 / 何时派」的策略层在主 system prompt 的 [Delegation] 段
+/// （loop_runner::DELEGATION_NOTE），两处分工：策略段管「想不想派」，
+/// 本描述管「怎么派对」
 pub fn spawn_subagents_description() -> String {
     let kinds = SUBAGENT_KINDS
         .iter()
@@ -94,18 +119,26 @@ pub fn spawn_subagents_description() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Launch subagents to handle parts of a task in parallel. Each subagent works in its own \
-         context window, cannot see this conversation, does one task and returns a summary; the \
-         summaries come back as this tool's result.\n\
-         When to call — decide at the very start of the turn, before any other work. Launch \
-         subagents when the task spans multiple directories, files or information sources and \
-         splits into independent pieces (up to {}); skip it for a single focused question and do \
-         that yourself. Subtasks are for investigation only: keep every write operation in the \
-         main task and say so in each task.\n\
-         Writing a task — each one must stand alone (the subagent has none of this conversation): \
-         state the goal, where to look, and what to report back.\n\
+        "Launch subagents to handle parts of a task in parallel (up to {} per call). Each \
+         subagent works in its own context window with the same model, skills and memory \
+         index as you, but none of this conversation; it returns a summary (≤{} tokens), \
+         and the summaries come back as this tool's result.\n\
+         Writing a task — the subagent starts from zero, so each task must be \
+         self-contained:\n\
+         - State the goal, where to look, and what to report back.\n\
+         - Include every name, path, and constant the task references — never refer to \
+         \"the file\", \"the function\" or \"the error\" without naming them.\n\
+         - For a code task, name the relevant entry points, the symbols to start from, and \
+         the behavior or constraint that matters.\n\
+         - State constraints the subagent cannot infer: only investigate, don't modify; \
+         test commands; environment facts; what counts as done.\n\
+         - State the expected form of the answer: a list of file:line references, a yes/no \
+         with reasons, a diff summary, or a short analysis.\n\
+         - Batch: list everything you need to know first, then dispatch independent pieces \
+         in one call instead of one at a time.\n\
          Subagent kinds — choose one per task:\n{kinds}",
-        PROBE_MAX_CONCURRENCY
+        PROBE_MAX_CONCURRENCY,
+        PROBE_SUMMARY_TOKENS
     )
 }
 
@@ -126,17 +159,37 @@ pub struct ProbeCtx {
     pub model_name: String,
     /// 运行中枢（D16 决策⑧：注册补充指令/取消通道；None=未装配仅本地跑）
     pub hub: Option<Arc<BgHub>>,
-    /// D35 定时任务：无人值守（工具面剔除 ask_user）
-    pub unattended: bool,
     /// 思考档位：跟随主会话当前档位（2026-12-07 供应商适配层；此前是「厂商
     /// 默认」，主会话选「低」时子任务照样思考）
     pub thinking: bbrt_aigw::ThinkingIntent,
 }
 
+/// 只读调查（explorer）的任务约束段：工具面已剔除写工具（硬边界），这里补
+/// run_command 的口径——它按 args 动态分类，执行层无法按工具名判只读，靠
+/// 提示词约束 + 审批链兜底
+const EXPLORER_NOTE: &str = "\n\n[Read-only subagent] You are a read-only investigator: never \
+modify files, never change any state. run_command may only run read-only commands (ls, cat, \
+git log/status/diff, grep, test runs, curl GET) — no writes, no installs, no git commit/push, \
+no deletes. If the task seems to require a change, do not attempt it: report what would need \
+to change and stop. Do not write memories or progress ledgers — report back, the main agent \
+decides what to keep. Your final message is the report the main agent reads: lead with the \
+answer, cite file:line, list what remains unknown.";
+
+/// 通用执行（general_purpose）的任务约束段：写操作走与主同一审批/沙箱（硬边界
+/// 在管线），这里补「分身不该越权」的口径——不沉淀记忆、不替用户做决定
+const GENERAL_NOTE: &str = "\n\n[Subagent] You are the main agent's counterpart working in a \
+separate context. File changes and commands go through the same approvals and sandbox as the \
+main agent — a permission prompt the user sees belongs to your task. Do not write memories or \
+progress ledgers (the main agent decides what to keep); do not ask the user questions — if a \
+decision is needed, stop and report it as an open point. Your final message is the report the \
+main agent reads: what was done (files as file:line), what was verified and how, what was left \
+undone and why, decisions needed.";
+
 /// 与主 to_chat_messages 同构的 system 组装（[技能]/[项目]/[记忆] 三段；
 /// D19：记忆召回随主会话工作区分级——项目会话注用户+项目两段。
-/// D33：技能目录区与主同口径（显式 skill 工具加载，隐式注入退役））
-fn probe_system(ctx: &ProbeCtx, task: &str) -> String {
+/// D33：技能目录区与主同口径（显式 skill 工具加载，隐式注入退役））。
+/// 末尾按类型追加任务约束段（EXPLORER_NOTE / GENERAL_NOTE）
+fn probe_system(ctx: &ProbeCtx, spec: &ProbeSpec) -> String {
     let skills_text = {
         let idx = ctx.skills.lock().unwrap_or_else(|p| p.into_inner());
         idx.render_catalog()
@@ -149,7 +202,7 @@ fn probe_system(ctx: &ProbeCtx, task: &str) -> String {
     let memory_index = ctx
         .memory
         .as_ref()
-        .map(|m| m.recall_scoped(ws, task))
+        .map(|m| m.recall_scoped(ws, &spec.task))
         .unwrap_or_default();
     let project_line = if ctx.workspace.is_empty() {
         // 2026-11-23 三规范文案与主会话 project_line 共用单源（防漂移）
@@ -157,8 +210,12 @@ fn probe_system(ctx: &ProbeCtx, task: &str) -> String {
     } else {
         format!("workspace: {}", ctx.workspace)
     };
+    let kind_note = match spec.kind {
+        KIND_GENERAL => GENERAL_NOTE,
+        _ => EXPLORER_NOTE,
+    };
     format!(
-        "{}\n\n[Skills]\n{}\n\n[Project]\n{}\n\n[Memory]\n{}",
+        "{}\n\n[Skills]\n{}\n\n[Project]\n{}\n\n[Memory]\n{}{kind_note}",
         ctx.system, skills_text, project_line, memory_index
     )
 }
@@ -216,18 +273,39 @@ pub fn run_probe(
         ),
     );
 
-    let system_full = probe_system(&ctx, &spec.task);
-    // 子 agent 工具面：恒剔除 spawn_subagents（派发入口只属主 Agent，防嵌套——
-    // 执行体也只承接主循环）与 todo（会话级计划只属主 agent，D42 §4.8；执行体
-    // 也只承接主循环）；D35 无人值守另剔 ask_user（无执行体，防误调）
+    let system_full = probe_system(&ctx, spec);
+    // 子 agent 工具面（按类型）：两者恒剔除 spawn_subagents（派发入口只属主
+    // Agent，防嵌套）与 todo（会话级计划只属主 agent，D42 §4.8）及主 Agent
+    // 控制面（操纵子 agent 的 subagent.*/task.wait、切工作根 use_project——
+    // 子 agent 的 workspace 由派发决定）；D35 无人值守另剔 ask_user。
+    // 记忆写入（memory_save/memory_forget/progress_update）两者均剔：子 agent
+    // 无主会话全局视角，沉淀由主 agent 看过报告决定。
+    // explorer 另只留只读工具（ToolExecutor::tool_read_only：builtin 按声明、
+    // MCP 按标准 readOnlyHint）——写工具不进面；run_command 因需跑诊断命令
+    // 保留，只读口径由 EXPLORER_NOTE 约束
+    let main_only = [
+        SPAWN_SUBAGENTS_TOOL,
+        "todo",
+        "ask_user",
+        "subagent.adjust",
+        "subagent.cancel",
+        "task.wait",
+        "use_project",
+        "memory_save",
+        "memory_forget",
+        "progress_update",
+    ];
     let tools = ctx
         .tools
         .tool_specs()
         .into_iter()
+        .filter(|s| !main_only.contains(&s.name.as_str()))
         .filter(|s| {
-            s.name != SPAWN_SUBAGENTS_TOOL
-                && s.name != "todo"
-                && (!ctx.unattended || s.name != "ask_user")
+            if spec.kind == KIND_EXPLORER {
+                s.name == "run_command" || ctx.tools.tool_read_only(&s.name)
+            } else {
+                true
+            }
         })
         .collect::<Vec<_>>();
     let mut history: Vec<Round> = vec![];
@@ -281,13 +359,17 @@ pub fn run_probe(
             };
         }
         if steps >= SUBAGENT_MAX_STEPS {
+            // 步数上限=防失控兜底，口径同主（2026-12-01 软化）：不标 fail——
+            // 已有产出是有效调查，摘要头说明「部分完成」，主 agent 可针对
+            // 未完成部分补派
             break ProbeResult {
                 run_id: run_id.to_string(),
-                ok: false,
-                summary: format!(
-                    "超步自杀（>{SUBAGENT_MAX_STEPS}），部分结果：{}",
+                ok: true,
+                summary: clamp_summary(&format!(
+                    "[step limit reached ({SUBAGENT_MAX_STEPS}) — partial result; re-dispatch \
+                     for the unfinished part] {}",
                     last_text(&history)
-                ),
+                )),
             };
         }
         steps += 1;
@@ -525,7 +607,6 @@ pub fn fanout_probes(
             workspace: env.workspace.to_string(),
             model_name: env.model_name.clone(),
             hub: env.hub.clone(),
-            unattended: env.unattended,
             thinking: env.thinking,
         };
         let tx = tx.clone();
@@ -627,8 +708,6 @@ pub struct FanoutEnv<'a> {
     pub interrupt: Option<&'a std::sync::atomic::AtomicBool>,
     /// 后台产物 parking（None=无 manager 装配：后台收口仅发事件不注入）
     pub hub: Option<Arc<crate::bg_hub::BgHub>>,
-    /// D35 定时任务：无人值守（子 agent 工具面剔除 ask_user）
-    pub unattended: bool,
     /// 主会话当前思考档位（子任务跟随）
     pub thinking: bbrt_aigw::ThinkingIntent,
 }
@@ -705,7 +784,9 @@ pub(crate) fn trace_out(
     }
 }
 
-/// 摘要 token 上限截断（按 CJK≈4:1 保守起步，char boundary 对齐）
+/// 摘要 token 上限截断（estimate_tokens 口径：CJK 1:1、ASCII 4:1；char boundary
+/// 对齐）。尾注说明上限与补派路径——主 agent 看到知道该针对具体文件/符号补派，
+/// 而不是以为子 agent 没查完
 pub(crate) fn clamp_summary(text: &str) -> String {
     if estimate_tokens(text) <= PROBE_SUMMARY_TOKENS {
         return text.to_string();
@@ -720,7 +801,11 @@ pub(crate) fn clamp_summary(text: &str) -> String {
             end -= 1;
         }
     }
-    format!("{}…[truncated]", &text[..end])
+    format!(
+        "{}…[summary limit {PROBE_SUMMARY_TOKENS} tokens reached, rest omitted — \
+         re-dispatch targeting the specific files/symbols you need]",
+        &text[..end]
+    )
 }
 
 pub(crate) fn truncate_chars(s: &str, n: usize) -> String {
@@ -924,20 +1009,38 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), SUBAGENT_KINDS.len(), "类型 id 重复");
-        assert_eq!(subagent_kind(KIND_PROBE).map(|k| k.kind), Some(KIND_PROBE));
+        assert_eq!(
+            subagent_kind(KIND_EXPLORER).map(|k| k.kind),
+            Some(KIND_EXPLORER)
+        );
+        assert_eq!(
+            subagent_kind(KIND_GENERAL).map(|k| k.kind),
+            Some(KIND_GENERAL)
+        );
+        assert!(subagent_kind("probe").is_none(), "旧名 probe 不再登记");
         assert!(subagent_kind("no-such-kind").is_none());
     }
 
-    /// clamp_summary：超限截断且落在 char 边界（中文字符不被劈开）。
+    /// 摘要上限与步数上限的口径：步数与主同源（loop_runner::MAX_STEPS）、
+    /// 摘要上限 4000——改数字时此处跟着改，防止无声漂移
+    #[test]
+    fn limits_align_with_main_loop() {
+        assert_eq!(SUBAGENT_MAX_STEPS, crate::loop_runner::MAX_STEPS);
+        assert_eq!(PROBE_SUMMARY_TOKENS, 4000);
+    }
+
+    /// clamp_summary：超限截断且落在 char 边界（中文字符不被劈开）；尾注
+    /// 带上限值与补派指引（主 agent 看到知道该针对具体文件补派）
     #[test]
     fn clamp_summary_respects_boundary() {
         let long = "中".repeat(9000); // ≈9000 tokens（CJK 1:1 估算）
         let out = clamp_summary(&long);
-        assert!(out.ends_with("…[truncated]"));
+        assert!(out.contains(&format!("summary limit {PROBE_SUMMARY_TOKENS} tokens")));
+        assert!(out.contains("re-dispatch"));
         assert!(estimate_tokens(&out) <= PROBE_SUMMARY_TOKENS + 64);
         let mixed = format!("{}{}", "abc".repeat(3000), long);
         let out2 = clamp_summary(&mixed);
-        assert!(out2.contains('…') || estimate_tokens(&mixed) <= PROBE_SUMMARY_TOKENS);
+        assert!(out2.contains("summary limit") || estimate_tokens(&mixed) <= PROBE_SUMMARY_TOKENS);
     }
 
     /// 流收集中断（2026-12-03 停止立即生效）：宿主 Cancel 经 drain 逐事件泵

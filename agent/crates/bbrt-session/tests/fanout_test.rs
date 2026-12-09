@@ -51,6 +51,11 @@ impl ToolExecutor for AllowTools {
             source: "matrix".into(),
         }
     }
+    /// 只读声明（与真实注册表口径一致）：grep_files 只读，write_file/
+    /// memory_save/ask_user/spawn_subagents 不是
+    fn tool_read_only(&self, name: &str) -> bool {
+        name == "grep_files"
+    }
     fn execute(&self, _m: PermissionMode, c: &ToolInvocation) -> ToolOutcome {
         self.0.lock().unwrap().push(c.name.clone());
         ToolOutcome::Ok {
@@ -69,11 +74,27 @@ impl ToolExecutor for AllowTools {
         Ok(())
     }
     fn tool_specs(&self) -> Vec<ToolSpec> {
-        // 与真实注册表同形：派发入口在主 Agent 工具面里
+        // 与真实注册表同形：派发入口在主 Agent 工具面里；另放一个写工具、
+        // 一个记忆写入与 ask_user——供子 agent 工具面按类型筛选的断言用
         vec![
             ToolSpec {
                 name: "grep_files".into(),
                 description: "检索".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            },
+            ToolSpec {
+                name: "write_file".into(),
+                description: "写文件".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            },
+            ToolSpec {
+                name: "memory_save".into(),
+                description: "记忆写入".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            },
+            ToolSpec {
+                name: "ask_user".into(),
+                description: "问用户".into(),
                 input_schema: serde_json::json!({"type":"object"}),
             },
             ToolSpec {
@@ -168,7 +189,7 @@ fn spawn_call_with(args: &str) -> Round {
     ]
 }
 
-const TWO_TASKS_ARGS: &str = r#"{"tasks":[{"kind":"probe","task":"查认证模块结构"},{"kind":"probe","task":"查配置加载链路"}]}"#;
+const TWO_TASKS_ARGS: &str = r#"{"tasks":[{"kind":"explorer","task":"查认证模块结构"},{"kind":"explorer","task":"查配置加载链路"}]}"#;
 
 /// 主模型一轮：纯文本收尾
 fn text_round(text: &str) -> Round {
@@ -192,7 +213,7 @@ fn main_round(req: &ChatRequest, text: &str) -> Round {
     }
 }
 
-/// 请求角色判定：探查子 agent 的 user=任务指令（含任务关键词）；主请求的
+/// 请求角色判定：子 agent 的 user=任务指令（含任务关键词）；主请求的
 /// user=用户原话
 fn is_probe_req(req: &ChatRequest) -> bool {
     let m1 = req
@@ -200,7 +221,7 @@ fn is_probe_req(req: &ChatRequest) -> bool {
         .get(1)
         .map(|m| m.content.text().to_string())
         .unwrap_or_default();
-    m1.contains("查认证模块") || m1.contains("查配置加载")
+    m1.contains("查认证模块") || m1.contains("查配置加载") || m1.contains("实现登录页")
 }
 
 fn texts_of(messages: &[ChatMessage]) -> Vec<String> {
@@ -238,9 +259,7 @@ impl ChatClient for ProbeModel {
             .push((is_probe, req.tools.iter().map(|t| t.name.clone()).collect()));
         if !is_probe {
             self.main_seen.lock().unwrap().push(texts_of(&req.messages));
-            return Ok(Box::new(
-                main_round(req, "探查汇总收到，开始处理。").into_iter(),
-            ));
+            return Ok(Box::new(self.pick_main_round(req).into_iter()));
         }
         let m0 = req
             .messages
@@ -379,7 +398,7 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
     }
     assert!(wal
         .iter()
-        .any(|(_, t, p)| t == "subagent.fanout" && p.contains("sp-1") && p.contains("\"probe\"")));
+        .any(|(_, t, p)| t == "subagent.fanout" && p.contains("sp-1") && p.contains("\"explorer\"")));
     drop(wal);
 
     // 主模型第二轮看得到探查结论（工具结果进了主上下文）：两轮=发起派发+见结果收尾
@@ -401,6 +420,95 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
         .iter()
         .filter(|(p, _)| *p)
         .all(|(_, names)| !names.iter().any(|n| n == "spawn_subagents")));
+    // explorer 工具面=只读：grep_files 在；write_file（写）/memory_save（记忆
+    // 写入）/ask_user（无用户对话面）不在；主控制面不在
+    for (_, names) in tools_seen.iter().filter(|(p, _)| *p) {
+        assert!(names.iter().any(|n| n == "grep_files"), "explorer 应有只读工具");
+        for banned in ["write_file", "memory_save", "ask_user", "todo"] {
+            assert!(
+                !names.iter().any(|n| n == banned),
+                "explorer 工具面不该有 {banned}: {names:?}"
+            );
+        }
+    }
+    // explorer system 带只读约束段、不带通用执行段
+    assert!(seen
+        .iter()
+        .all(|(s, _)| s.contains("[Read-only subagent]") && !s.contains("[Subagent] You are the main agent's counterpart")));
+
+    // 主 system 带派发策略段（[Delegation] 只在派发入口在工具面时追加）；
+    // 子 agent system 是 base，不含
+    let main_seen = probe_model.main_seen.lock().unwrap();
+    assert!(main_seen
+        .iter()
+        .all(|rounds| rounds.first().map(|s| s.contains("[Delegation]")).unwrap_or(false)));
+    assert!(seen.iter().all(|(s, _)| !s.contains("[Delegation]")));
+}
+
+/// 工具面按类型分（2026-12-22）：general_purpose 是主的分身——写工具在面、
+/// 主控制面与记忆写入仍剔除；system 带通用执行段
+#[test]
+fn general_purpose_keeps_write_tools_but_not_memory_or_control_plane() {
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = SharedLog::default();
+    let tools = fresh_tools();
+    let model = Arc::new(ProbeModel {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(vec![]),
+        tools_seen: Mutex::new(vec![]),
+        main_seen: Mutex::new(vec![]),
+    });
+    let deps = deps_for(model.clone(), tools.clone(), sink, log);
+
+    let mut runner = new_runner("s-general");
+    runner.run_turn("把登录页实现一下", &deps, None);
+
+    let tools_seen = model.tools_seen.lock().unwrap().clone();
+    let sub_rounds: Vec<_> = tools_seen.iter().filter(|(p, _)| *p).collect();
+    assert!(!sub_rounds.is_empty(), "应派出了子 agent: {tools_seen:?}");
+    for (_, names) in sub_rounds {
+        assert!(names.iter().any(|n| n == "write_file"), "general 应有写工具: {names:?}");
+        assert!(names.iter().any(|n| n == "grep_files"));
+        for banned in ["memory_save", "ask_user", "spawn_subagents", "todo"] {
+            assert!(
+                !names.iter().any(|n| n == banned),
+                "general 工具面不该有 {banned}: {names:?}"
+            );
+        }
+    }
+    let seen = model.seen.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .all(|(s, _)| s.contains("[Subagent] You are the main agent's counterpart") && !s.contains("[Read-only subagent]")));
+}
+
+/// 主模型一轮：派一个 general_purpose 任务
+fn spawn_general_round() -> Round {
+    spawn_call_with(
+        r#"{"tasks":[{"kind":"general_purpose","task":"实现登录页：src/login.tsx，表单+提交，跑 npm test 验证"}]}"#,
+    )
+}
+
+/// 主模型行为按用户原话分：登录页任务派 general，其它走默认两任务 explorer
+impl ProbeModel {
+    fn pick_main_round(&self, req: &ChatRequest) -> Round {
+        let user_text = req
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.text().to_string())
+            .unwrap_or_default();
+        if user_text.contains("登录页") {
+            let has_tool_result = req.messages.iter().any(|m| m.role == "tool");
+            if has_tool_result {
+                text_round("登录页已完成。")
+            } else {
+                spawn_general_round()
+            }
+        } else {
+            main_round(req, "探查汇总收到，开始处理。")
+        }
+    }
 }
 
 /// 主模型不调派发工具：一条消息只有一次模型请求（主请求之前没有任何隐藏的
@@ -776,7 +884,7 @@ fn spawn_subagents_rejects_bad_tasks() {
         assert!(summary.contains(expect), "{args} → {summary}");
         // 未知类型：把可用类型列出来，模型据此纠正
         if expect == "未知子 agent 类型" {
-            assert!(summary.contains("probe"), "应列出可用类型：{summary}");
+            assert!(summary.contains("explorer") && summary.contains("general_purpose"), "应列出可用类型：{summary}");
         }
         assert!(
             !log.0

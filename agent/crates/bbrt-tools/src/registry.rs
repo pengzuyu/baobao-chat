@@ -46,6 +46,9 @@ pub struct ToolDef {
     pub risk: RiskLevel,
     /// 动作类别（D13-A2 矩阵行；run_command 为 args 依赖的展示默认档）
     pub category: ActionCategory,
+    /// 不改环境（只读子 agent explorer 的工具面按它筛）：builtin 按 ToolDef 声明，
+    /// MCP 来源按 server 标准 `annotations.readOnlyHint`（未声明=false）
+    pub read_only: bool,
 }
 
 /// 工具注册表：注册/查询/specs 导出（BTreeMap 保持名称字典序稳定）
@@ -126,6 +129,7 @@ mod tests {
             input_schema: json!({"type": "object"}),
             risk: RiskLevel::Low,
             category: ActionCategory::ReadOnly,
+            read_only: true,
         }
     }
 
