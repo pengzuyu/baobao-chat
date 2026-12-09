@@ -995,8 +995,10 @@ export const AgentSessionList = memo(function AgentSessionList({
       label: sectionHead(
         <ListTodo size={12} aria-hidden />,
         '任务',
-        headBlocked(TASKS_GROUP_KEY, taskSessions),
+        // 与项目区头同款：+ 新建在分区头最右（extra），阻塞徽标贴标题（after）——
+        // 059cae6 加徽标时把 + 挤到标题旁，2026-12-18 用户报修换回
         headAct('新建任务会话', onNewTask),
+        headBlocked(TASKS_GROUP_KEY, taskSessions),
       ),
       // 任务会话（+ 新建即落此区）；子 agent run 记录不在左栏（右栏内容坞按会话归属展示）
       // 2026-11-19：超过 5 条折叠，点「加载更多」逐次展开
