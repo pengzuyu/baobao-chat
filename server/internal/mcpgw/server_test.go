@@ -6,8 +6,8 @@ package mcpgw
 import (
 	"context"
 	"encoding/base64"
-	"fmt"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,28 +30,28 @@ const (
 )
 
 type fixture struct {
-	gw        *Gateway
-	agentSigner *agentjwt.Issuer
-	kbArgs    []map[string]any // KBQuery 闭包收到的调用参数
-	imSends   []map[string]any // ImSend 闭包收到的参数
+	gw             *Gateway
+	agentSigner    *agentjwt.Issuer
+	kbArgs         []map[string]any // KBQuery 闭包收到的调用参数
+	imSends        []map[string]any // ImSend 闭包收到的参数
 	imHistoryCalls []map[string]any // ImHistory 闭包收到的调用参数
-	upLoads   []map[string]any // FileUpload 闭包收到的参数
-	audits    []AuditEntry
-	mailReads []map[string]any
-	mailSends []map[string]any
+	upLoads        []map[string]any // FileUpload 闭包收到的参数
+	audits         []AuditEntry
+	mailReads      []map[string]any
+	mailSends      []map[string]any
 	// B1 只读九件的调用记录
-	orgSearches    []map[string]any
-	imConvsCalls   []map[string]any
-	imSearchCalls  []map[string]any
-	docReads       []map[string]any
-	kbSpacesCalls  []map[string]any
-	kbNodesCalls   []map[string]any
-	calendarCalls  []map[string]any
-	fileListCalls  []map[string]any
-	presenceCalls  int
-	docWrites      []map[string]any
-	groupCreates   []map[string]any
-	groupInvites   []map[string]any
+	orgSearches   []map[string]any
+	imConvsCalls  []map[string]any
+	imSearchCalls []map[string]any
+	docReads      []map[string]any
+	kbSpacesCalls []map[string]any
+	kbNodesCalls  []map[string]any
+	calendarCalls []map[string]any
+	fileListCalls []map[string]any
+	presenceCalls int
+	docWrites     []map[string]any
+	groupCreates  []map[string]any
+	groupInvites  []map[string]any
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -270,6 +270,38 @@ func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 		if got[name] != risk {
 			t.Fatalf("%s 风险级应为 %s，得到 %v（全集: %v）", name, risk, got[name], got)
 		}
+	}
+}
+
+// TestToolsListDeclaresReadOnlyHint 2026-12-22：MCP 标准 annotations.readOnlyHint
+// 随 tools/list 下发——只读调查子 agent（explorer）工具面按它筛（bbrt-mcp
+// discovery 读）。查询/检索/读取类 true，写类/触人类 false；与客户端 gate.rs
+// static_category 只读表同源口径
+func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
+	f := newFixture(t)
+	tok := f.mint(t, testUID7, false)
+	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`, tok)
+	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
+	want := map[string]bool{
+		"kb_query": true, "im_send": false, "im_history": true, "file_upload": false,
+		"mail_read": true, "mail_send": false,
+		"org_search": true, "im_convs": true, "im_search": true, "doc_read": true,
+		"kb_spaces": true, "kb_nodes": true, "calendar_query": true,
+		"file_list": true, "presences": true, "doc_write": false,
+		"group_create": false, "group_invite": false,
+	}
+	got := map[string]bool{}
+	for _, tl := range tools {
+		m := tl.(map[string]any)
+		got[m["name"].(string)] = m["annotations"].(map[string]any)["readOnlyHint"].(bool)
+	}
+	for name, ro := range want {
+		if got[name] != ro {
+			t.Fatalf("%s readOnlyHint 应为 %v，得到 %v（全集: %v）", name, ro, got[name], got)
+		}
+	}
+	if len(got) != 18 {
+		t.Fatalf("应逐工具下发 readOnlyHint（18 项），得到 %d", len(got))
 	}
 }
 
@@ -703,7 +735,7 @@ func TestCallPresences(t *testing.T) {
 	if len(v.Items) != 3 || v.Items[0]["uid"] != testUID3 || v.Items[2]["uid"] != testUID12 {
 		t.Fatalf("presences 全量应 3 条 uid 升序: %+v", v.Items)
 	}
-	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"presences","arguments":{"uids":["` + testUID7 + `"]}}}`, tok)
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"presences","arguments":{"uids":["`+testUID7+`"]}}}`, tok)
 	text = decode(t, rec)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if err := json.Unmarshal([]byte(text), &v); err != nil || len(v.Items) != 1 || v.Items[0]["uid"] != testUID7 {
 		t.Fatalf("presences uids 过滤应仅 1 条: %+v err=%v", v.Items, err)

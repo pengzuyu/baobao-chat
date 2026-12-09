@@ -31,6 +31,9 @@ type ToolDef struct {
 	InputSchema map[string]any
 	// Risk 风险级（09 篇权威；经 annotations["x-bbc-risk"] 下发，客户端缺失默认"中"）
 	Risk string
+	// ReadOnly 不改环境（MCP 标准 annotations.readOnlyHint 下发；2026-12-22 只读
+	// 子 agent explorer 的工具面按它筛，未声明=false）。查询/检索/读取类 true
+	ReadOnly bool
 	// Scope OBO scope（空=无要求；仅 OBO 令牌校验——用户本人 JWT 走域服务自身权限）
 	Scope string
 }
@@ -61,8 +64,9 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"keyword"},
 			},
-			Risk:  "low",
-			Scope: "kb:query:use",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "kb:query:use",
 		},
 		{
 			// 09 篇 §3.2.6：外发不可撤回影响他人 → 全模式确认（永不全自动）——
@@ -100,8 +104,9 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"conv_id"},
 			},
-			Risk:  "low",
-			Scope: "",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "",
 		},
 		{
 			// 22 篇 §4.7 mail.read：低风险全模式自动；仅本人邮箱（共享邮箱
@@ -118,8 +123,9 @@ func corpTools() []ToolDef {
 					"limit":       map[string]any{"type": "integer", "description": "条数（默认 10，≤50）"},
 				},
 			},
-			Risk:  "low",
-			Scope: "mail:agent_tool",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "mail:agent_tool",
 		},
 		{
 			// 22 篇 §4.7 mail.send：高危永不全自动（外发影响他人不可撤回，
@@ -174,8 +180,9 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"query"},
 			},
-			Risk:  "low",
-			Scope: "org:directory:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "org:directory:read",
 		},
 		{
 			Name:        "im_convs",
@@ -186,8 +193,9 @@ func corpTools() []ToolDef {
 					"query": map[string]any{"type": "string", "description": "按会话名/单聊对端姓名过滤（可选，≤64 字）"},
 				},
 			},
-			Risk:  "low",
-			Scope: "im:conv:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "im:conv:read",
 		},
 		{
 			Name:        "im_search",
@@ -195,8 +203,8 @@ func corpTools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"keyword": map[string]any{"type": "string", "description": "关键词（必填，≤64 字）"},
-					"conv_id": map[string]any{"type": "integer", "description": "限定会话（可选）"},
+					"keyword":  map[string]any{"type": "string", "description": "关键词（必填，≤64 字）"},
+					"conv_id":  map[string]any{"type": "integer", "description": "限定会话（可选）"},
 					"from_uid": map[string]any{"type": "string", "description": "限定发送人 uid（可选；uuid 串，org_search 反查）"},
 					"type":     map[string]any{"type": "string", "description": "限定消息类型（可选，如 text）"},
 					"from_ts":  map[string]any{"type": "integer", "description": "起始时间 ms 含边界（可选）"},
@@ -206,8 +214,9 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"keyword"},
 			},
-			Risk:  "low",
-			Scope: "im:message:search",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "im:message:search",
 		},
 		{
 			// 09 篇 §3.1 原条目（OBO doc:file:view）兑现：旧文档中心域移除后
@@ -221,19 +230,21 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"doc_id"},
 			},
-			Risk:  "low",
-			Scope: "doc:file:view",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "doc:file:view",
 		},
 		{
 			Name:        "kb_spaces",
 			Description: "列出我可见的知识库空间（公司库+个人库，含文档数与用量）。kb_query 定向检索前先看有哪些空间。",
 			InputSchema: map[string]any{
-				"type": "object",
-				"properties":          map[string]any{},
+				"type":                 "object",
+				"properties":           map[string]any{},
 				"additionalProperties": false,
 			},
-			Risk:  "low",
-			Scope: "kb:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "kb:read",
 		},
 		{
 			Name:        "kb_nodes",
@@ -246,8 +257,9 @@ func corpTools() []ToolDef {
 				},
 				"required": []string{"space_id"},
 			},
-			Risk:  "low",
-			Scope: "kb:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "kb:read",
 		},
 		{
 			Name:        "calendar_query",
@@ -259,8 +271,9 @@ func corpTools() []ToolDef {
 					"month": map[string]any{"type": "integer", "description": "月份 1-12（可选，0=全年）"},
 				},
 			},
-			Risk:  "low",
-			Scope: "calendar:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "calendar:read",
 		},
 		{
 			Name:        "file_list",
@@ -271,20 +284,22 @@ func corpTools() []ToolDef {
 					"conv_id": map[string]any{"type": "integer", "description": "会话文件（>0 生效；0/缺省=我的云盘）"},
 				},
 			},
-			Risk:  "low",
-			Scope: "file:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "file:read",
 		},
 		{
-		Name:        "presences",
-		Description: "查同事在线状态快照（online/away/busy/offline；隐身对观察者呈现 offline）。uids 可选过滤指定同事。",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"uids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "指定 uid 过滤（uuid 串，空=全量）"},
+			Name:        "presences",
+			Description: "查同事在线状态快照（online/away/busy/offline；隐身对观察者呈现 offline）。uids 可选过滤指定同事。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"uids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "指定 uid 过滤（uuid 串，空=全量）"},
+				},
 			},
-		},
-			Risk:  "low",
-			Scope: "presence:read",
+			ReadOnly: true,
+			Risk:     "low",
+			Scope:    "presence:read",
 		},
 
 		// ── B2 写批（2026-11-23）：agent 产出沉淀回 app；写权限校验（getSpaceFor
@@ -319,7 +334,7 @@ func corpTools() []ToolDef {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"name":       map[string]any{"type": "string", "description": "群名（必填，≤64 字）"},
+					"name":        map[string]any{"type": "string", "description": "群名（必填，≤64 字）"},
 					"member_uids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "成员 uid 列表（1-499 人，发起人自动入群）"},
 				},
 				"required": []string{"name", "member_uids"},
@@ -372,7 +387,7 @@ func listToolsMessage() map[string]any {
 			"name":        t.Name,
 			"description": t.Description,
 			"inputSchema": t.InputSchema,
-			"annotations": map[string]any{"x-bbc-risk": t.Risk},
+			"annotations": map[string]any{"x-bbc-risk": t.Risk, "readOnlyHint": t.ReadOnly},
 		})
 	}
 	return map[string]any{"tools": tools}
