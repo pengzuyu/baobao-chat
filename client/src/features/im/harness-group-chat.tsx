@@ -1,9 +1,9 @@
 /**
- * 走查夹具：群聊三处改动（2026-12-18 用户反馈）
+ * 走查夹具：群聊三处改动（2026-12-18 用户反馈；同日群成员栏改右侧——用户拍板）
  * S1 ChatHeader ⋯ 菜单：点击打开 Dropdown，菜单含「会话信息」；owner 群含「解散群聊」、member 群含「退出群聊」
  * S2 ⋯「会话信息」→ 触发 onToggleDetail（计数）
- * S3 GroupMembersPanel：渲染成员行（含我标注/群主徽标）、collapsed=false 把手文案「收起群成员」
- * S4 SplitCollapseTab 点击收起 → collapsed=true 把手文案「展开群成员」
+ * S3 GroupMembersPanel：渲染成员行（含我标注/群主徽标）、collapsed=false 把手文案「收起群成员」（右侧栏，箭头朝右）
+ * S4 SplitCollapseTab 点击收起 → collapsed=true 把手文案「展开群成员」（箭头朝左）
  * S5 CreateConvModal：无群名可提交（按钮不因空名禁用）、有成员+空名提交调用 convCreate 且 name 为 undefined
  * headless：--headless=new --disable-gpu --no-sandbox --allow-file-access-from-files
  *           --virtual-time-budget=15000 --dump-dom file://…/harness-group-chat.html
@@ -75,20 +75,20 @@ function HeaderMemberCase() {
   );
 }
 
-// ── S3/S4：成员栏 + 收展把手 ──
+// ── S3/S4：成员栏 + 收展把手（右侧栏口径：折叠箭头朝左/展开朝右） ──
 function MembersCase() {
-  const split = useCollapsibleSplit('harness-members', 200, 160, 300);
+  const split = useCollapsibleSplit('harness-members', 200, 160, 300, 'right');
   return (
     <div style={{ display: 'flex' }} data-testid="case-members">
       {!split.collapsed ? (
         <>
+          <SplitCollapseTab collapsed={false} label="群成员" side="right" bind={split.bind} onToggle={split.collapse} />
           <div style={{ width: 200 }}>
             <GroupMembersPanel convId="c1" memberCount={3} myUid="me" myRole={1} active />
           </div>
-          <SplitCollapseTab collapsed={false} label="群成员" bind={split.bind} onToggle={split.collapse} />
         </>
       ) : (
-        <SplitCollapseTab collapsed label="群成员" bind={split.bind} onToggle={split.expand} />
+        <SplitCollapseTab collapsed label="群成员" side="right" bind={split.bind} onToggle={split.expand} />
       )}
     </div>
   );

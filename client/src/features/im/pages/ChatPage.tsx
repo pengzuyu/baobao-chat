@@ -99,8 +99,9 @@ export function ChatPage() {
   /** PIM-11 合并转发详情抽屉：点击 merge_forward 气泡打开 */
   const [mergeDrawerMsg, setMergeDrawerMsg] = useState<Message | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  /** 群成员侧栏（2026-12-18 用户需求）：XL/L 常驻可收展，收展态/宽度经 useCollapsibleSplit 持久化 */
-  const membersSplit = useCollapsibleSplit('im-members', 200, 160, 300);
+  /** 群成员侧栏（2026-12-18 用户需求）：XL/L 常驻右侧（用户反馈：群员列表应在右边），
+   *  可拖宽可收展，收展态/宽度经 useCollapsibleSplit 持久化 */
+  const membersSplit = useCollapsibleSplit('im-members', 200, 160, 300, 'right');
   /** 发起单聊选人器（M3：「+」菜单/搜索框联系人/空态入口共用） */
   const [dmPickerOpen, setDmPickerOpen] = useState(false);
   /**
@@ -1363,8 +1364,8 @@ export function ChatPage() {
     )
   ) : null;
 
-  /** 群成员侧栏（2026-12-18 用户需求）：消息流左侧常驻，XL/L 展开+把手；收起=24px 竖条。
-   *  M/S 不占位（窄屏挤占消息区，成员入口走详情栏成员 tab）；单聊/空会话不出 */
+  /** 群成员侧栏（2026-12-18 用户需求，同日用户拍板放右侧）：消息流与详情栏之间，XL/L 展开+把手；
+   *  收起=24px 竖条。M/S 不占位（窄屏挤占消息区，成员入口走详情栏成员 tab）；单聊/空会话不出 */
   const membersNode =
     activeConv && activeConv.type !== 1 && (bp === 'XL' || bp === 'L') ? (
       <>
@@ -1373,10 +1374,10 @@ export function ChatPage() {
             <aside className="im-members-col" ref={membersSplit.paneRef} style={{ width: membersSplit.width }}>
               <GroupMembersPanel convId={activeConv.id} memberCount={activeConv.memberCount} myUid={myUid} myRole={activeConv.myRole} active={activeConv.status === 1} />
             </aside>
-            <SplitCollapseTab collapsed={false} label="群成员" bind={membersSplit.bind} onToggle={membersSplit.collapse} />
+            <SplitCollapseTab collapsed={false} label="群成员" side="right" bind={membersSplit.bind} onToggle={membersSplit.collapse} />
           </>
         ) : (
-          <SplitCollapseTab collapsed label="群成员" bind={membersSplit.bind} onToggle={membersSplit.expand} />
+          <SplitCollapseTab collapsed label="群成员" side="right" bind={membersSplit.bind} onToggle={membersSplit.expand} />
         )}
       </>
     ) : null;
@@ -1389,8 +1390,8 @@ export function ChatPage() {
           {bp === 'L' || bp === 'XL' ? <SplitHandle bind={listSplit.bind} /> : null}
         </>
       ) : null}
-      {showStream ? membersNode : null}
       {showStream ? streamNode : null}
+      {showStream ? membersNode : null}
       {detailNode}
       {/* 消息统一右键菜单（INT-IM-25）：portal 到 body，视口定位+边缘翻转在组件内处理 */}
       {menuMsg ? (

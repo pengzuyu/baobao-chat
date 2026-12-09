@@ -194,10 +194,10 @@ body {
   min-height: 0;
 }
 
-/* 群成员侧栏（2026-12-18 用户需求）：消息流左侧常驻（宽度经 useCollapsibleSplit 注入） */
+/* 群成员侧栏（2026-12-18 用户需求，同日拍板放右侧）：消息流与详情栏之间（宽度经 useCollapsibleSplit 注入） */
 .im-members-col {
   flex-shrink: 0;
-  border-right: 1px solid var(--bbc-gray-3);
+  border-left: 1px solid var(--bbc-gray-3);
   background: var(--bbc-bg-chrome);
   overflow: hidden;
   min-height: 0;

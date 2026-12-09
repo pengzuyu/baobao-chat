@@ -129,7 +129,7 @@ export function SplitHandle({ bind, style }: { bind: SplitBind; style?: CSSPrope
 
 /* ── 可折叠变体（2026-11-18 组织用户管理页）── */
 
-/** 拖过 min 后继续左拖的松手折叠阈值（px）——拖动中显示仍 clamp 到 min，松手判折叠 */
+/** 拖过 min 后继续同向拖的松手折叠阈值（px）——拖动中显示仍 clamp 到 min，松手判折叠 */
 const OVERSHRINK = 24;
 
 const clampW = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
@@ -138,10 +138,12 @@ const clampW = (v: number, min: number, max: number) => Math.min(max, Math.max(m
  * useCollapsibleSplit：useSplitWidth 的可折叠增强（现有 6 处使用零影响，独立实现）。
  * - 宽度持久化复用 bbc:split:{key}（纯数字，与 useSplitWidth 同格式可互换）；
  *   折叠态独立 key bbc:split:{key}:c（'1'/'0'）——不破坏既有纯数字解析
- * - 折叠：拖动 raw < min - OVERSHRINK 松手，或主动 collapse()；展开 expand() 恢复
+ * - 折叠：拖过 min 后继续同向拖松手，或主动 collapse()；展开 expand() 恢复
  *   折叠前宽度（clamp min~max，width state 折叠期间不动=天然记忆）
+ * - side（2026-12-18 群成员栏进右侧）：'left'=调左栏（默认，向右拖变宽，向左拖过 min 折叠）；
+ *   'right'=调右栏（向左拖变宽，向右拖过 min 折叠）
  */
-export function useCollapsibleSplit(storageKey: string, initialWidth: number, min: number, max: number) {
+export function useCollapsibleSplit(storageKey: string, initialWidth: number, min: number, max: number, side: 'left' | 'right' = 'left') {
   const [width, setWidth] = useState<number>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_PREFIX + storageKey);
@@ -199,7 +201,7 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
       setDragging(true);
       document.body.classList.add('bbc-col-resizing');
       const onMove = (ev: PointerEvent) => {
-        raw = startW + (ev.clientX - startX);
+        raw = startW + (side === 'right' ? -(ev.clientX - startX) : ev.clientX - startX);
         const w = clampW(raw, min, max);
         widthRef.current = w;
         if (liveElRef.current) liveElRef.current.style.width = `${w}px`; // 直写不重渲
@@ -220,7 +222,7 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
       document.addEventListener('pointermove', onMove);
       document.addEventListener('pointerup', onUp);
     },
-    [storageKey, min, max, collapse, persist],
+    [storageKey, min, max, side, collapse, persist],
   );
 
   return { width, collapsed, dragging, paneRef, expand, collapse, bind: { onPointerDown } satisfies SplitBind };
@@ -230,24 +232,29 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
  * 分界缝上的窄竖条把手（图例口径：浅灰缝底 + 主色箭头 + 竖排文字，垂直居中于左右栏之间）。
  * 点击=折叠/展开（文案随态：收起×/展开×）；拖动=调宽（bind 接 useCollapsibleSplit——
  * 位移 <4px 的松手才算点击，拖拽后不误触折叠）。
+ * side（2026-12-18 群成员栏进右侧）：'left'=栏在左侧（默认，折叠箭头朝右）；'right'=栏在右侧
+ * （折叠箭头朝左=向右展开，与 useCollapsibleSplit 的 side 配对使用）。
  */
 export function SplitCollapseTab({
   collapsed,
   label,
   bind,
   onToggle,
+  side = 'left',
 }: {
   collapsed: boolean;
   /** 竖排文案主体（如「组织树」→ 展开态「收起组织树」/折叠态「展开组织树」） */
   label: string;
   bind: SplitBind;
   onToggle: () => void;
+  side?: 'left' | 'right';
 }) {
   const { token } = theme.useToken();
   const [hover, setHover] = useState(false);
   const startX = useRef<number | null>(null);
   const text = `${collapsed ? '展开' : '收起'}${label}`;
-  const Icon = collapsed ? ChevronsRight : ChevronsLeft;
+  // 箭头指向展开方向：左侧栏展开=向左（ChevronsLeft）、右侧栏展开=向右（ChevronsRight）
+  const Icon = collapsed ? (side === 'left' ? ChevronsRight : ChevronsLeft) : side === 'left' ? ChevronsLeft : ChevronsRight;
   const fg = hover ? token.colorPrimaryHover : token.colorPrimary;
   return (
     <div
