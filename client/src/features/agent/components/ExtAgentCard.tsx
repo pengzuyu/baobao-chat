@@ -132,7 +132,7 @@ export function ExtAgentCard() {
         ② 挂载（-s user 全局，任意目录可用）：
       </Typography.Paragraph>
       <Typography.Paragraph code copyable style={{ fontSize: 11, whiteSpace: 'pre-wrap', marginBottom: 6 }}>
-        {`claude mcp add -s user --transport http bbc http://127.0.0.1:${port}/mcp \\\n  --header "Authorization: Bearer ${token}"`}
+        {`claude mcp add -s user --transport http bbc http://127.0.0.1:${port}/mcp --header "Authorization: Bearer ${token}"`}
       </Typography.Paragraph>
       <Typography.Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 2 }}>
         ③ 卸载（撤销并重发 token 后也需先卸载再重新挂载）：
