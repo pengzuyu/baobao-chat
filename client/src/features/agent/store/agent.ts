@@ -302,7 +302,8 @@ interface AgentState {
   /** 覆盖/删除（tokens<=0 或 null=删除；键归一为小写） */
   setModelContextOverride: (modelId: string, tokens: number | null) => void;
 
-  /** D19 项目登记表（workspace.list；last_opened_at 倒序） */
+  /** D19 项目登记表（workspace.list；顺序=壳侧 last_opened_at 倒序，仅作加载初序——
+   *  左栏项目区排序由 utils/projectOrder 决定：加入顺序 + 用户拖动序，不随时序换位） */
   workspaces: AgentWorkspaceInfo[];
   workspacesLoading: boolean;
 
@@ -1552,8 +1553,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   registerProject: async (path, name) => {
     const item = await bridge.registerWorkspace(path, name);
+    // 新登记项目按加入顺序落位（2026-12-22）：不再按 lastOpenedAt 前插——左栏
+    // 项目区排序由 utils/projectOrder 决定（createdAt 升序 + 拖动序），这里只
+    // 保证行存在且不重复
     set((s) => ({
-      workspaces: [item, ...s.workspaces.filter((w) => w.id !== item.id)].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt),
+      workspaces: s.workspaces.some((w) => w.id === item.id)
+        ? s.workspaces.map((w) => (w.id === item.id ? item : w))
+        : [...s.workspaces, item],
     }));
     return item;
   },

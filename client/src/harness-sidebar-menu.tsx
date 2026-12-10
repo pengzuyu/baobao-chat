@@ -16,8 +16,12 @@ interface H44 {
   apply: (scene: string) => Promise<void>;
   /** 右键第 i 个可见会话行（.bbc-agent-session-row 顺序） */
   ctxSession: (i: number) => Promise<void>;
+  /** 右键文本含 title 片段的会话行（2026-12-22 项目序改加入顺序后首行不再是 baobap 组） */
+  ctxSessionNamed: (title: string) => Promise<void>;
   /** 右键第 i 个项目行 */
   ctxProject: (i: number) => Promise<void>;
+  /** 右键名字包含 name 的项目行（2026-12-22 项目序=加入顺序后按名定位） */
+  ctxProjectNamed: (name: string) => Promise<void>;
   /** 点当前菜单里 data-action 匹配的项 */
   act: (action: string) => Promise<boolean>;
   /** 点第 i 个 ⋯ 钮（kind=project|session） */
@@ -139,6 +143,7 @@ async function apply(scene: string) {
       ready: true,
       sessionsLoading: false,
       sessions: BASE_SESSIONS,
+      workspaces: WORKSPACES,
       activeSessionId: 'sess-p2a',
       unreadBySession: { 'sess-x1a': Date.now() },
       dockTabs: [],
@@ -156,20 +161,20 @@ async function runAll(remount: () => void) {
   const monos = dom.monograms();
 
   // S1 三层结构（2026-12-03 修订：字母块退役、+ 居右——项目行=名称 → + → ⋯ → 折叠箭头；
-  // 2026-12-19 起名称与 + 之间可插活动徽标（阻塞/运行），序断言改用按钮相对序）
-  const plusIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && c.querySelector('button, [title="在本项目新建会话"]') || (c.tagName === 'BUTTON' && (c as HTMLButtonElement).title === '在本项目新建会话')));
+  // 2026-12-19 起名称与 + 之间可插活动徽标（阻塞/运行），序断言改用按钮相对序；
+  // 2026-12-22 起登记行名称前多一个拖动把手 span，兜底行无把手）
+  const plusIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && (c as HTMLButtonElement).title === '在本项目新建会话'));
   const dotsIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && (c as HTMLButtonElement).title.startsWith('项目操作')));
-  const orderOk = projRows.every(
-    (r, i) =>
-      r.children[0]?.tagName === 'SPAN' && // 项目名第一
-      plusIdx[i] > 0 && dotsIdx[i] > plusIdx[i],
-  );
+  const orderOk = plusIdx.every((_, i) => plusIdx[i] > 0 && dotsIdx[i] > plusIdx[i]);
+  const grips = projRows.map((r) => !!r.querySelector('[data-testid="agent-project-grip"]'));
   log(
-    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · 名称在前→+→⋯ ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
+    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · +在⋯前 ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 把手=登记行有/兜底无 ${ok(grips[0] && grips[1] && grips[2] && !grips[3])} · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
   );
 
   // S2（修订）：字母块退役后无颜色断言——改为「项目行名称区右键也能出菜单」通道校验
-  const nameArea = projRows[0].children[0] as HTMLElement;
+  // （2026-12-22 起项目序=加入顺序，按名取行不按索引）
+  const rowByName = (name: string) => projRows.find((r) => r.textContent?.includes(name));
+  const nameArea = (rowByName('baobap-chat-plugin') ?? projRows[0]).children[1] as HTMLElement;
   const r = nameArea.getBoundingClientRect();
   nameArea.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: Math.round(r.left + 10), clientY: Math.round(r.top + r.height / 2) }));
   await sleep(150);
@@ -188,7 +193,7 @@ async function runAll(remount: () => void) {
 
   // S4 会话右键菜单（有工作目录的会话行）
   resetCalls();
-  await h.ctxSession(0);
+  await h.ctxSessionNamed('重新打');
   await sleep(150);
   const items = dom.menuItems();
   const acts = items.map((i) => i.action);
@@ -200,11 +205,11 @@ async function runAll(remount: () => void) {
   await h.act('open');
   await sleep(100);
   const openedClosed = !dom.menu() && calls.select[0] === 'sess-p1a';
-  await h.ctxSession(0);
+  await h.ctxSessionNamed('重新打');
   await sleep(120);
   await h.act('copy-id');
   await sleep(80);
-  await h.ctxSession(0);
+  await h.ctxSessionNamed('重新打');
   await sleep(120);
   await h.act('rename');
   await sleep(150);
@@ -219,14 +224,14 @@ async function runAll(remount: () => void) {
     editingInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await sleep(120);
   }
-  await h.ctxSession(0);
+  await h.ctxSessionNamed('重新打');
   await sleep(120);
   await h.act('delete');
   await sleep(80);
   log(`S5 动作：打开会话→回调 ${ok(openedClosed)} · 复制 ID=${ok(clipboardText === 'sess-p1a')}（${clipboardText}）· 重命名拉起行内编辑 ${ok(!!editingInput)} · 提交回调 ${ok(calls.rename.length === 1 && calls.rename[0][0] === 'sess-p1a' && calls.rename[0][1] === '改名后的标题')} · 删除回调 ${ok(calls.delete[0] === 'sess-p1a')}`);
 
   // S6 会话详情弹窗（项目会话）
-  await h.ctxSession(0);
+  await h.ctxSessionNamed('重新打');
   await sleep(120);
   await h.act('info');
   await sleep(250);
@@ -251,24 +256,24 @@ async function runAll(remount: () => void) {
     await sleep(200);
   }
 
-  // S8 项目菜单 + 兜底项目无移除登记
+  // S8 项目菜单 + 兜底项目无移除登记（按名定位：2026-12-22 项目序=加入顺序）
   resetCalls();
-  await h.ctxProject(0);
+  await h.ctxProjectNamed('baobap-chat-plugin');
   await sleep(150);
   const pActs = dom.menuItems().map((i) => i.action);
   await h.act('new-session');
   await sleep(80);
-  await h.ctxProject(0);
+  await h.ctxProjectNamed('baobap-chat-plugin');
   await sleep(120);
   await h.act('copy-path');
   await sleep(80);
-  await h.ctxProject(2);
+  await h.ctxProjectNamed('fallback-proj');
   await sleep(150);
   const fbActs = dom.menuItems().map((i) => i.action);
   log(`S8 项目菜单：登记行项齐全 ${ok(['reveal', 'new-session', 'copy-path', 'info', 'forget'].every((a) => pActs.includes(a)))} · 新建会话回调=${ok(calls.newProjectSession[0] === '/code/baobap-chat-plugin')} · 复制路径=${ok(clipboardText === '/code/baobap-chat-plugin')} · 兜底项目无移除登记 ${ok(!fbActs.includes('forget') && fbActs.includes('info'))}`);
 
   // S9 项目详情弹窗
-  await h.ctxProject(0);
+  await h.ctxProjectNamed('baobap-chat-plugin');
   await sleep(120);
   await h.act('info');
   await sleep(250);
@@ -277,8 +282,8 @@ async function runAll(remount: () => void) {
   (dom.modal()?.querySelector('.ant-modal-close') as HTMLButtonElement | null)?.click();
   await sleep(600);
 
-  // S10 ⋯ 与右键同菜单
-  await h.dots('project', 1);
+  // S10 ⋯ 与右键同菜单（⋯ 钮顺序=项目行顺序，第 2 个=phebs）
+  await h.dots('project', 0);
   await sleep(150);
   const dotsActs = dom.menuItems().map((i) => i.action);
   await h.act('info');
@@ -399,8 +404,47 @@ async function runAll(remount: () => void) {
   const storeAfter = useAgentStore.getState();
   const fb1IdxAfter = storeAfter.sessions.findIndex((s) => s.id === 'sess-fb1');
   const firstRow = dom.sessionRows()[0]?.textContent ?? '';
-  log(`S14b 窗口到期一次上浮：fb1 到会话行首位 ${ok(fb1IdxAfter === 0 && firstRow.includes('兜底项目'))}（idx=${fb1IdxAfter}）· updatedAt 已刷新 ${ok(storeAfter.sessions[0].updatedAt > fb1Before.updatedAt)} · 兜底项目组排最前 ${ok((dom.projectRows()[0]?.textContent ?? '').includes('fallback-proj'))}`);
+  log(`S14b 窗口到期一次上浮：store.sessions fb1 到首位 ${ok(fb1IdxAfter === 0)}（idx=${fb1IdxAfter}）· updatedAt 已刷新 ${ok(storeAfter.sessions[0].updatedAt > fb1Before.updatedAt)} · 项目行序不跟随会话上浮（兜底仍沉底） ${ok((dom.projectRows().at(-1)?.textContent ?? '').includes('fallback-proj'))}（末位=${dom.projectRows().at(-1)?.textContent?.slice(0, 16)}；会话首行=${firstRow.slice(0, 10)}）`);
   setResortIntervalForTest(30_000);
+
+  // S15 项目区排序 + 拖动换位（2026-12-22 用户报修「项目列表按加入顺序、可拖动、
+  // 不跟随会话时序」）。夹具数据 createdAt：phebs(60d) < baobap(30d) < xiaohailing(10d)，
+  // 兜底 fallback-proj 无登记沉底。①默认序=加入顺序、兜底沉底 ②兜底行无把手、
+  // 登记行有把手 ③拖 baobap 到 phebs 位→序变 baobap/phebs/xiaohailing/fallback，
+  // 落 localStorage ④拖动后 store.sessions 再活动项目序也不变（显式序优先）
+  localStorage.removeItem('bbc:agent-project-order');
+  await apply('all');
+  remount();
+  await sleep(500);
+  const names0 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
+  log(`S15a 默认序=加入顺序：${ok(names0.join('|') === 'phebs|baobap-chat-plugin|xiaohailing-aiops|fallback-proj')}（${names0.join(' → ')}）· 兜底沉底 ${ok(names0[3] === 'fallback-proj')}`);
+
+  // HTML5 DnD：dragstart 在源行、dragover+drop 在目标行（React 合成事件走原生派发）
+  const rows1 = dom.projectRows();
+  const src = rows1[1]; // baobap
+  const dst = rows1[0]; // phebs
+  const dt = new DataTransfer();
+  src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(50);
+  dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(50);
+  const highlighted = getComputedStyle(dst).backgroundColor !== 'rgba(0, 0, 0, 0)';
+  dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(300);
+  src.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  await sleep(200);
+  const names1 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
+  const stored = JSON.parse(localStorage.getItem('bbc:agent-project-order') ?? '[]') as string[];
+  log(
+    `S15b 拖动换位：悬停目标高亮 ${ok(highlighted)} · 序变 baobap 首位 ${ok(names1.join('|') === 'baobap-chat-plugin|phebs|xiaohailing-aiops|fallback-proj')}（${names1.join(' → ')}） · localStorage 落显式序 ${ok(stored[0] === '/code/baobap-chat-plugin' && stored[1] === '/code/phebs' && !stored.includes('/code/fallback-proj'))}（${stored.join(',')}）`,
+  );
+
+  // ④ 显式序下会话再活动：项目行序不动（S14 已证 sessions 会重排，这里只看项目行）
+  useAgentStore.getState().handleEvent({ type: 'streamDelta', sessionId: 'sess-x1a', seq: 0, delta: 'x ', channel: 'text' });
+  await sleep(700);
+  const names2 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
+  log(`S15c 显式序优先于会话活动：序不变 ${ok(names2.join('|') === names1.join('|'))}（${names2.join(' → ')}）`);
+  localStorage.removeItem('bbc:agent-project-order');
 
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
@@ -418,8 +462,18 @@ const h: H44 = {
     if (el) ctxAt(el);
     await sleep(120);
   },
+  ctxSessionNamed: async (title) => {
+    const el = dom.sessionRows().find((r) => r.textContent?.includes(title));
+    if (el) ctxAt(el);
+    await sleep(120);
+  },
   ctxProject: async (i) => {
     const el = dom.projectRows()[i];
+    if (el) ctxAt(el);
+    await sleep(120);
+  },
+  ctxProjectNamed: async (name) => {
+    const el = dom.projectRows().find((r) => r.textContent?.includes(name));
     if (el) ctxAt(el);
     await sleep(120);
   },
@@ -458,6 +512,9 @@ function AutoRun() {
   // 订阅式取值（getState 快照不会随 setState 重渲——apply('all') 预置后会话列表不出现）
   const sessions = useAgentStore((s) => s.sessions);
   const activeId = useAgentStore((s) => s.activeSessionId);
+  // 项目登记表同样订阅 store（2026-12-22 拖动排序）：拖动换位写回 store.workspaces，
+  // 常量传参测不到重排
+  const workspaces = useAgentStore((s) => s.workspaces);
   const [listKey, setListKey] = useState(0);
   useEffect(() => {
     if (ran.current) return;
@@ -486,7 +543,7 @@ function AutoRun() {
             <AgentSessionList
               key={listKey}
               sessions={sessions}
-              workspaces={WORKSPACES}
+              workspaces={workspaces}
               activeId={activeId}
               createError={null}
               onSelect={(id) => calls.select.push(id)}

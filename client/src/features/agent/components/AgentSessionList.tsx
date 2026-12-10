@@ -45,13 +45,14 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Badge, ConfigProvider, Descriptions, Flex, Input, Menu, message, Modal, Tag, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, ShieldAlert, Trash2, Zap } from 'lucide-react';
+import { Bot, ChevronDown, Copy, ExternalLink, Folder, FolderOpen, GripVertical, Info, ListTodo, MessageSquare, MoreHorizontal, PanelLeftClose, Pencil, Plus, ShieldAlert, Trash2, Zap } from 'lucide-react';
 import type { AgentSessionMeta, AgentWorkspaceInfo } from '../bridge/types';
 import { AGENT_MODE_OPTIONS, SESSION_STATUS_LABELS, blockedStatusText, isBlockedStatus, isRunningStatus } from '../bridge/types';
 import { Button } from '../../../shared/ui/Button';
 import { revealPath } from '../../../shared/attachments';
 import { formatFullTime, formatListTime } from '../../../shared/utils/time';
 import { displayPath } from '../utils/displayPath';
+import { moveProject, persistProjectOrder, readProjectOrder, sortProjects } from '../utils/projectOrder';
 import { embeddedSessionIds } from '../../im/agent/embedded';
 import { useAgentStore } from '../store/agent';
 import { RowContextMenu, type RowMenuAnchor } from '../../../shared/components/RowContextMenu';
@@ -495,6 +496,8 @@ interface ProjectGroup {
   id?: string;
   name: string;
   path: string;
+  /** 加入时间（登记行 created_at；兜底行 undefined） */
+  createdAt?: number;
   sessions: AgentSessionMeta[];
 }
 
@@ -652,12 +655,16 @@ export const AgentSessionList = memo(function AgentSessionList({
   const [info, setInfo] = useState<InfoTarget>(null);
   const [renameRequest, setRenameRequest] = useState<RenameRequest | null>(null);
 
-  // 项目分组：登记表 ∪ 会话出现的路径（登记表顺序优先=最近打开在前）
+  // 项目分组：登记表 ∪ 会话出现的路径。排序（2026-12-22 用户报修「项目列表不该
+  // 跟随会话时序」）=加入顺序（created_at 升序）+ 用户拖动序覆盖；兜底项目（未登记）
+  // 沉底按路径名排、不参与拖动。此前两层时序排序退役：workspace.list 的
+  // last_opened_at 倒序（最近打开在前）+ 组内会话 updatedAt 倒序
   const { projectGroups, dailySessions } = useMemo(() => {
     const daily: AgentSessionMeta[] = [];
     const byPath = new Map<string, ProjectGroup>();
+    const registered = new Set(workspaces.map((w) => w.path));
     for (const w of workspaces) {
-      byPath.set(w.path, { id: w.id, name: w.name, path: w.path, sessions: [] });
+      byPath.set(w.path, { id: w.id, name: w.name, path: w.path, createdAt: w.createdAt, sessions: [] });
     }
     for (const s of sessions) {
       if (!s.workspace) {
@@ -670,12 +677,16 @@ export const AgentSessionList = memo(function AgentSessionList({
       group.sessions.push(s);
       byPath.set(s.workspace, group);
     }
-    const groups = [...byPath.values()].sort((a, b) => {
-      const at = a.sessions[0]?.updatedAt ?? 0;
-      const bt = b.sessions[0]?.updatedAt ?? 0;
-      return bt - at;
-    });
-    return { projectGroups: groups, dailySessions: daily };
+    const order = readProjectOrder();
+    const regGroups = sortProjects(
+      workspaces.map((w) => byPath.get(w.path)!),
+      order,
+      (g) => g.createdAt,
+    );
+    const fallbackGroups = [...byPath.values()]
+      .filter((g) => !registered.has(g.path))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    return { projectGroups: [...regGroups, ...fallbackGroups], dailySessions: daily };
   }, [sessions, workspaces]);
 
   // 空 workspace 会话二分（2026-11-17 用户报修：任务区「+」新建的会话发送消息后落进
@@ -701,6 +712,11 @@ export const AgentSessionList = memo(function AgentSessionList({
   // 「加载更多」展开量（key=proj:<path> / tasks）：未记录=初始 5 条；
   // 项目分组收起时清回初始态（重新展开回到最近 5 条，用户口径 2026-11-19）
   const [sessionLimits, setSessionLimits] = useState<Record<string, number>>({});
+  // 项目行拖动换位（2026-12-22）：只登记项目可拖（兜底沉底不参与）；dragIdx=正在拖的
+  // 项目行索引，overIdx=悬停目标行索引（出落点指示线）；松手落 localStorage 显式序
+  const [dragState, setDragState] = useState<{ dragIdx: number; overIdx: number } | null>(null);
+  /** 当前有效项目序（登记行）——拖动落点的计算基准 */
+  const registeredPaths = useMemo(() => projectGroups.filter((g) => g.id).map((g) => g.path), [projectGroups]);
   const activeIn = (g: ProjectGroup) => g.sessions.some((s) => s.id === activeId);
   const isOpen = (g: ProjectGroup) => (collapsed[g.path] === undefined ? true : !collapsed[g.path]);
 
@@ -714,6 +730,32 @@ export const AgentSessionList = memo(function AgentSessionList({
   const blockedTotal = sessions.filter((s) => isBlockedStatus(s.status)).length;
   /** 运行中会话（2026-12-19）：项目行徽标口径——只兜折叠/「加载更多」收起的可见性缺口 */
   const runningOf = (list: AgentSessionMeta[]) => list.filter((s) => isRunningStatus(s.status));
+  /** 项目行拖动换位（2026-12-22 用户口径「支持用户自己拖动来排序」）：登记行可拖，
+   *  兜底行沉底不参与。松手即落 localStorage 显式序（覆盖加入顺序） */
+  const dragProjectHandlers = (idx: number) => ({
+    draggable: true,
+    onDragStart: (e: React.DragEvent) => {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', projectGroups[idx].path);
+      setDragState({ dragIdx: idx, overIdx: idx });
+    },
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      if (dragState && dragState.overIdx !== idx) setDragState({ ...dragState, overIdx: idx });
+    },
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      if (!dragState) return;
+      const { dragIdx } = dragState;
+      setDragState(null);
+      if (dragIdx === idx) return;
+      const next = moveProject(registeredPaths, dragIdx, idx);
+      persistProjectOrder(next);
+      useAgentStore.setState({ workspaces: next.map((p) => workspaces.find((w) => w.path === p)!) });
+    },
+    onDragEnd: () => setDragState(null),
+  });
   /** 项目行活动徽标直达（与阻塞同款动作）：展开组、放开「加载更多」到目标行、选中 */
   const goActiveInProject = (g: ProjectGroup, target: AgentSessionMeta) => {
     setCollapsed((prev) => ({ ...prev, [g.path]: false }));
@@ -939,7 +981,7 @@ export const AgentSessionList = memo(function AgentSessionList({
       children:
         projectGroups.length === 0
           ? [hintItem('hint:no-proj', '还没有项目——点「打开项目」选一个代码目录')]
-          : projectGroups.map((g) => {
+          : projectGroups.map((g, idx) => {
               return {
                 key: projKey(g.path),
                 title: g.path,
@@ -951,7 +993,23 @@ export const AgentSessionList = memo(function AgentSessionList({
                   // 名称 → + → ⋯ → 折叠/展开箭头（antd 箭头恒最右）
                   <span
                     className="bbc-agent-project-row"
-                    style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', gap: 2, minWidth: 0, width: '100%', paddingInlineEnd: 16, lineHeight: 1.4 }}
+                    style={{
+                      display: 'inline-flex',
+                      verticalAlign: 'middle',
+                      alignItems: 'center',
+                      gap: 2,
+                      minWidth: 0,
+                      width: '100%',
+                      paddingInlineEnd: 16,
+                      lineHeight: 1.4,
+                      // 拖动反馈（2026-12-22）：源行半透明；悬停目标行淡主色底=「松手换到
+                      // 这个位置」（不画前/后插入线——moveProject 是换位语义，画线会误导）
+                      ...(dragState && dragState.dragIdx !== idx && dragState.overIdx === idx
+                        ? { background: token.colorPrimaryBg }
+                        : {}),
+                      ...(dragState?.dragIdx === idx ? { opacity: 0.4 } : {}),
+                    }}
+                    {...(g.id ? dragProjectHandlers(idx) : {})}
                     title={displayPath(g.path)}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -959,6 +1017,16 @@ export const AgentSessionList = memo(function AgentSessionList({
                       setCtx({ kind: 'project', g, anchor: { x: e.clientX, y: e.clientY } });
                     }}
                   >
+                    {/* 拖动把手（2026-12-22）：登记行可拖换位；兜底行无把手 */}
+                    {g.id ? (
+                      <span
+                        data-testid="agent-project-grip"
+                        title="拖动调整项目顺序"
+                        style={{ display: 'inline-flex', color: token.colorTextQuaternary, flexShrink: 0, cursor: 'grab', marginInlineEnd: 2 }}
+                      >
+                        <GripVertical size={13} aria-hidden />
+                      </span>
+    ) : null}
                     <span
                       style={{
                         fontWeight: 600,
