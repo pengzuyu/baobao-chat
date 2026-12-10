@@ -62,7 +62,7 @@ fn process_alive(pid: i32) -> bool {
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) {
             Ok(h) => {
                 let mut code: u32 = 0;
-                let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE as u32;
+                let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
                 CloseHandle(h);
                 alive
             }
