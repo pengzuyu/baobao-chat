@@ -12,7 +12,7 @@ import { useEffect, useMemo } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { qk } from '../../../shared/api/keys';
 import { ApiError } from '../../../shared/api/http';
-import { fetchLocalPluginsStrict, fetchNavPolicies, listenPluginChanged, type LocalPlugin } from '../api/plugins';
+import { countPluginUpdates, fetchLocalPluginsStrict, fetchNavPolicies, listenPluginChanged, type LocalPlugin } from '../api/plugins';
 import { pluginUiDirUrl, pluginUiUrl } from './pluginUiUrl';
 import { viewKey, type NavPolicy, type PluginViewRegistry, type RegisteredView } from './types';
 
@@ -91,6 +91,8 @@ export function usePluginChangedListener(): void {
     void listenPluginChanged(() => {
       void queryClient.invalidateQueries({ queryKey: qk.eco.pluginViews });
       void queryClient.invalidateQueries({ queryKey: qk.eco.navPolicies });
+      // 可更新数与装机状态同源：装 / 卸 / 启禁后本机版本目录变了，红点跟着重算
+      void queryClient.invalidateQueries({ queryKey: qk.eco.pluginUpdates });
     }).then((off) => {
       if (disposed) off();
       else un = off;
@@ -129,6 +131,29 @@ export function usePluginViews() {
 }
 
 const EMPTY_LOCAL: LocalPlugin[] = [];
+
+/**
+ * 可更新插件数（二级导航「插件」红点，2026-12-22）：只在有可更新项时出数字，0 / 加载中 / 失败都不出。
+ * 服务端拿不到时不弹错（红点是提醒不是主内容）；refetchOnWindowFocus 关——与注册表同一口径，
+ * 靠 plugin://changed 与插件页写操作后的显式失效保持新鲜
+ */
+export function usePluginUpdateCount(): number {
+  usePluginChangedListener();
+  return useQuery({
+    queryKey: qk.eco.pluginUpdates,
+    queryFn: async () => {
+      try {
+        return await countPluginUpdates();
+      } catch (e) {
+        if (e instanceof ApiError) e.claim();
+        return 0;
+      }
+    },
+    staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  }).data ?? 0;
+}
 
 /** 取某条视图（直达地址 / 右坞 tab 反查）；没装、已停用、视图不存在都是 undefined */
 export function findView(registry: PluginViewRegistry, pluginId: string, viewId: string): RegisteredView | undefined {

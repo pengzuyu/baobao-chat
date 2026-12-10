@@ -11,8 +11,9 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
-  Alert, Card, Checkbox, Drawer, Flex, Form, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
+  Alert, Badge, Card, Checkbox, Drawer, Flex, Form, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
 } from 'antd';
 import type { UploadFile } from 'antd';
 import {
@@ -37,6 +38,7 @@ import { useFileDrop } from '../../../shared/attachments/hooks';
 import { useAgentStore } from '../../agent/store/agent';
 import { ViewIcon } from '../ui/ViewIcon';
 import { pluginViewPath } from '../ui/types';
+import { qk } from '../../../shared/api/keys';
 
 /** 桌面端才有本机安装目录；web 预览不做对账（否则已装的全被误标本机未装） */
 const DESKTOP = isTauriAvailable();
@@ -240,6 +242,7 @@ export function PluginPage() {
   // 配置表单
   const [configDraft, setConfigDraft] = useState<Record<string, string>>({});
   const searchTimer = useRef<number | null>(null);
+  const queryClient = useQueryClient();
 
   // keepMsg：调用方刚 setNotice 的场景（上传成功）跳过清空——reload 同步
   // setNotice('') 会在渲染前把提示吃掉（2026-11-25 真机反馈修复）
@@ -264,7 +267,9 @@ export function PluginPage() {
     // 本机安装目录独立拉取（对账用）：自降级空不拒——服务端列表失败时本机
     // 已装的仍可见可管，错误语义照旧由上面的主列表决定
     void fetchLocalPlugins().then(setLocalPlugins);
-  }, [q, category, component, tab]);
+    // 二级导航「插件」红点与这里的安装记录同源：写操作后随 reload 一起失效重算
+    void queryClient.invalidateQueries({ queryKey: qk.eco.pluginUpdates });
+  }, [q, category, component, tab, queryClient]);
   useEffect(reload, [reload]);
 
   // 详情打开时拉本地态（启禁开关对照 + 配置草稿回填）
@@ -311,6 +316,11 @@ export function PluginPage() {
     const known = new Set(entries.map((e) => e.plugin_id));
     return [...entries, ...localPlugins.filter((p) => !known.has(p.pluginId)).map(localToEntry)].map(reconcile);
   }, [entries, localPlugins, tab, reconcile]);
+  /** 已安装页签计数（2026-12-22）：常显不挑页签——服务端安装记录 ∪ 本机目录 ∪「本机未装」 */
+  const installedCount = useMemo(
+    () => new Set([...(entries ?? []).filter((e) => e.installed).map((e) => e.plugin_id), ...localPlugins.map((p) => p.pluginId)]).size,
+    [entries, localPlugins],
+  );
   // 抽屉当前插件在本机确有安装（activeVersion 空=卸载保留配置的骨架目录）
   const localInstalled = !!local?.activeVersion;
 
@@ -672,7 +682,7 @@ export function PluginPage() {
             label: (
               <Space size={4}>
                 <CheckCircle2 size={14} /> 已安装
-                {tab === 'installed' && shown ? `（${shown.length}）` : ''}
+                {installedCount > 0 ? <Badge count={installedCount} size="small" style={{ boxShadow: 'none' }} /> : null}
               </Space>
             ),
           },

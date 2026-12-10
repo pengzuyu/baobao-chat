@@ -461,6 +461,27 @@ export async function fetchMyPlugins(): Promise<PluginEntry[]> {
   return data.items ?? [];
 }
 
+/**
+ * 可更新插件数（Agent 二级导航「插件」红点，2026-12-22）：与插件页卡片同一判定——
+ * 服务端 has_update（已装版本 ≠ 在售最新版，仅 published 条目为真）∪ 本机对账
+ * （本机 activeVersion ≠ 服务端当前版：升级落盘失败/换台机器跑旧版，服务端已记成新版）。
+ * 只数 published：下架的点了服务端也拒，不算可更新
+ */
+export async function countPluginUpdates(): Promise<number> {
+  const mine = await fetchMyPlugins();
+  if (!isTauriAvailable()) return mine.filter((p) => p.has_update).length;
+  const local = await fetchLocalPlugins();
+  const activeById = new Map(local.map((p) => [p.pluginId, p.activeVersion]));
+  return mine.filter((p) => {
+    if (p.status !== 'published') return false;
+    // 与插件页卡片同一口径：服务端 has_update 即算（本机没目录的卡片给的是「更新」钮）；
+    // 本机对账只对装在本机的条目做——没目录的没有 activeVersion 可比，那是「装到本机」不是「更新」
+    const active = activeById.get(p.plugin_id);
+    if (p.has_update) return true;
+    return active !== undefined && active !== p.current_version;
+  }).length;
+}
+
 // ---- 安装全链（服务端 install → 下载 → 解压 → 复跑校验 → 壳落盘）----
 
 /** 清单识别（三目录名，兼容顶层单目录；服务端 Go 校验器同口径的轻量子集） */

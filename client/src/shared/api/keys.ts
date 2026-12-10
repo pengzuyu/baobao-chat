@@ -90,6 +90,8 @@ export const qk = {
     pluginViews: ['eco', 'pluginViews'] as const,
     /** 导航策略 ['eco','navPolicies']（D45 §5.2；失败按「随清单」降级，不走全局失效） */
     navPolicies: ['eco', 'navPolicies'] as const,
+    /** 可更新插件数 ['eco','pluginUpdates']（二级导航「插件」红点；plugin://changed 与插件页写操作后失效） */
+    pluginUpdates: ['eco', 'pluginUpdates'] as const,
   },
 } as const;
 
