@@ -1035,10 +1035,16 @@ func main() {
 	// 自助注册（2026-11-12 用户裁决）：姓名+自设口令 → 工号自动生成（拼音基名+重名
 	// 递增，复用管理端 SuggestEmpno 口径）；不挂部门=虚拟「未分组」（管理员后续调整）；
 	// 注册成功回登录页自行登录（不自动签发——用户拍板）；单租户 v0.1=tenant 1
-	mux.HandleFunc("POST /api/v1/auth/register", handleAuthRegister(orgRepo, adminSvc.SuggestEmpno, cfg.MailDomain))
+	mux.HandleFunc("POST /api/v1/auth/register", handleAuthRegister(orgRepo, func(ctx context.Context, tenantID int64, name string, choices []int) (string, error) {
+		sug, err := adminSvc.SuggestEmpnoReading(ctx, tenantID, name, choices)
+		if err != nil {
+			return "", err
+		}
+		return sug.Empno, nil
+	}, cfg.MailDomain))
 	// 工号/邮箱预览（2026-11-26 注册表单动态展示）：预登录公开只读——姓名防抖取「将分配」
 	// 值（真实查重递增），预览不占用，注册瞬间以回执为准
-	mux.HandleFunc("GET /api/v1/auth/empno-preview", handleAuthEmpnoPreview(adminSvc.SuggestEmpno, cfg.MailDomain))
+	mux.HandleFunc("GET /api/v1/auth/empno-preview", handleAuthEmpnoPreview(adminSvc, cfg.MailDomain))
 	// D9 回填：平台总闸（auth OBO 签发处；网关每请求拦截随网关退役）
 	agentKillOn = adminSvc.AgentKillOn
 	// 管理路由守卫（RBAC 阶段二）：auth → tenant → per-route 权限点判定。
@@ -1418,11 +1424,12 @@ func handleOrgDirectoryUsers(svc *orgservice.Service) http.HandlerFunc {
 }
 
 // handleAuthRegister 自助注册（预登录公开）：姓名+口令 → 工号自动生成后落库；
-// 口令规则与改密一致（≥8 位且含字母与数字，03 篇 §5）；自设口令不置首登强制改密；
-// 邮箱=工号@BBC_MAIL_DOMAIN 自动生成（与批量导入/单建同口径；OIDC email claim 依赖非空邮箱——
-// 空邮箱用户过不了 phebs 类 RP 的 verified email 校验）；成功返回工号+邮箱（前端展示后回登录页，
-// 不签发 token——用户拍板）
-func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, tenantID int64, name string) (string, error), mailDomain string) http.HandlerFunc {
+// 可选 readings=多音字读音选择（工号预览候选选择器回传，nil=默认读音——姓氏表
+// 优先于字典序，2026-12-24）；口令规则与改密一致（≥8 位且含字母与数字，03 篇 §5）；
+// 自设口令不置首登强制改密；邮箱=工号@BBC_MAIL_DOMAIN 自动生成（与批量导入/单建同
+// 口径；OIDC email claim 依赖非空邮箱——空邮箱用户过不了 phebs 类 RP 的 verified
+// email 校验）；成功返回工号+邮箱（前端展示后回登录页，不签发 token——用户拍板）
+func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, tenantID int64, name string, choices []int) (string, error), mailDomain string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 空系统防占位：首个用户必须走 /setup 向导建管理员——否则自助注册会占住
 		// 「租户内已有用户」条件，把 bootstrap 永久关闭（1014）锁死管理面
@@ -1433,6 +1440,8 @@ func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, te
 		var req struct {
 			DisplayName string `json:"display_name"`
 			Password    string `json:"password"`
+			// Readings 多音字读音选择（工号预览候选选择器回传；nil/空=默认读音）
+			Readings []int `json:"readings,omitempty"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			httpx.Fail(w, r, err)
@@ -1460,7 +1469,7 @@ func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, te
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "密码须同时包含字母与数字"))
 			return
 		}
-		empno, err := suggest(r.Context(), 1, name)
+		empno, err := suggest(r.Context(), 1, name, req.Readings)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -1488,21 +1497,37 @@ func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, te
 // 动态展示）：输入姓名防抖拉取「将分配」的工号与邮箱——复用 SuggestEmpno（拼音基名
 // +查重两位递增）与注册同一条路径，重名场景预览即真实值。预览仅供参考不占用：并发
 // 注册同名窗口以注册回执为准；生僻字/超 99 同名透出错误由前端降级占位。
-// 单租户 v0.1=tenant 1（与 handleAuthRegister 同口径）。
-func handleAuthEmpnoPreview(suggest func(ctx context.Context, tenantID int64, name string) (string, error), mailDomain string) http.HandlerFunc {
+// readings=多音字读音选择（候选选择器回传，nil=默认读音）；响应带 chars 候选供前端
+// 渲染每个多音字的读音选择器（2026-12-24）。单租户 v0.1=tenant 1（与 handleAuthRegister 同口径）。
+func handleAuthEmpnoPreview(svc adminapi.AdminService, mailDomain string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
 		if name == "" || len([]rune(name)) > 50 {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "姓名非法（非空 ≤50 字）"))
 			return
 		}
-		empno, err := suggest(r.Context(), 1, name)
+		choices := parseReadings(r.URL.Query()["readings"])
+		sug, err := svc.SuggestEmpnoReading(r.Context(), 1, name, choices)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
 		}
-		httpx.OK(w, r, map[string]any{"employee_no": empno, "email": empno + "@" + mailDomain})
+		httpx.OK(w, r, map[string]any{
+			"employee_no": sug.Empno, "email": sug.Empno + "@" + mailDomain, "chars": sug.Chars,
+		})
 	}
+}
+
+// parseReadings 查询串 readings=0&readings=1 → []int{0,1}（多音字读音选择下标；
+// 非数字项跳过——只读预览端点，非法值不报错回退默认）
+func parseReadings(vals []string) []int {
+	var out []int
+	for _, v := range vals {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func handleLogin(svc authapi.AuthService) http.HandlerFunc {
@@ -3152,6 +3177,8 @@ func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
 		var req struct {
 			Status      int     `json:"status"`
 			DisplayName *string `json:"display_name"`
+			// Readings 多音字读音选择（改名弹窗候选选择器回传；nil/空=默认读音）
+			Readings []int `json:"readings,omitempty"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			httpx.Fail(w, r, err)
@@ -3163,7 +3190,7 @@ func handleAdminUserPatch(svc adminapi.AdminService) http.HandlerFunc {
 		}
 		var resp *adminapi.AdminUser
 		if req.DisplayName != nil {
-			renamed, err := svc.RenameUser(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, *req.DisplayName)
+			renamed, err := svc.RenameUser(r.Context(), httpx.TenantID(r.Context()), operatorID, targetID, *req.DisplayName, req.Readings)
 			if err != nil {
 				httpx.Fail(w, r, err)
 				return
@@ -3859,7 +3886,8 @@ func handleAdminCreateUser(svc adminapi.AdminService) http.HandlerFunc {
 	}
 }
 
-// handleAdminSuggestEmpno 工号建议（姓名→全拼；重名两位补零递增）
+// handleAdminSuggestEmpno 工号建议（姓名→全拼；重名两位补零递增）。readings=多音字
+// 读音选择（候选选择器回传）；响应带 chars 候选供单建弹窗渲染读音选择器（2026-12-24）
 func handleAdminSuggestEmpno(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
@@ -3867,12 +3895,13 @@ func handleAdminSuggestEmpno(svc adminapi.AdminService) http.HandlerFunc {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "name 必填"))
 			return
 		}
-		empno, err := svc.SuggestEmpno(r.Context(), httpx.TenantID(r.Context()), name)
+		choices := parseReadings(r.URL.Query()["readings"])
+		sug, err := svc.SuggestEmpnoReading(r.Context(), httpx.TenantID(r.Context()), name, choices)
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
 		}
-		httpx.OK(w, r, map[string]any{"empno": empno})
+		httpx.OK(w, r, map[string]any{"empno": sug.Empno, "chars": sug.Chars})
 	}
 }
 

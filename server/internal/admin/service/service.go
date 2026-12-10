@@ -448,9 +448,10 @@ func (s *Service) RestoreUser(ctx context.Context, tenantID int64, operatorID, t
 
 // RenameUser 改名并按注册同款规则重置登录账号：工号=新姓名全拼（重名两位补零
 // 递增，本人旧工号不阻塞候选——同名改名可保号）、邮箱=新工号@MailDomain（与
-// 批量导入同源）。改动即登录账号变更——票据走 uid，已登录会话不受影响，
+// 批量导入同源）。choices=多音字读音选择（注册表单候选选择器回传；nil=默认读音）。
+// 改动即登录账号变更——票据走 uid，已登录会话不受影响，
 // 不踢线不吊销；下次登录用新工号/新邮箱。
-func (s *Service) RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string) (*adminapi.AdminUser, error) {
+func (s *Service) RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string, choices []int) (*adminapi.AdminUser, error) {
 	name := strings.TrimSpace(displayName)
 	if name == "" || len([]rune(name)) > 50 {
 		return nil, errx.New(errx.CodeBadRequest, "姓名非法（非空 ≤50 字）")
@@ -459,7 +460,7 @@ func (s *Service) RenameUser(ctx context.Context, tenantID int64, operatorID, ta
 	if err != nil || u == nil {
 		return nil, errx.New(errx.CodeNotFound, "用户不存在")
 	}
-	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, targetUserID)
+	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, targetUserID, choices)
 	if err != nil {
 		return nil, err
 	}
@@ -1128,21 +1129,36 @@ func (s *Service) BatchImportUsers(ctx context.Context, tenantID int64, operator
 
 /* ── 单建用户（2026-11-12 通讯录合并页：组织树上直接开人）── */
 
-// pinyinBase 姓名→工号基名（实现抽至 platform/pinyinutil 供登录页搜人共用；此处薄委托）
-func pinyinBase(name string) string {
+// pinyinBase 姓名→工号基名（实现抽至 platform/pinyinutil 供登录页搜人共用；此处薄委托）。
+// choices 非空时按用户所选读音拼回（多音字场景：注册/改名表单让用户从候选里选，
+// 2026-12-24）；空=默认读音（姓氏表优先于字典序）
+func pinyinBase(name string, choices []int) string {
+	if len(choices) > 0 {
+		return pinyinutil.ResolveReading(name, choices)
+	}
 	return pinyinutil.Pinyin(name)
 }
 
 // SuggestEmpno 工号建议：基名重名两位补零递增（zhangsan→zhangsan02→zhangsan03，
 // 用户拍板口径；首号无后缀）。查重经 UserReader.GetByLogin（与导入同口径）。
 func (s *Service) SuggestEmpno(ctx context.Context, tenantID int64, name string) (string, error) {
-	return s.suggestEmpnoExcluding(ctx, tenantID, name, "")
+	return s.suggestEmpnoExcluding(ctx, tenantID, name, "", nil)
+}
+
+// SuggestEmpnoReading 工号建议（带读音候选）：返回姓名每个字的读音候选供前端渲染
+// 选择器，empno 按传入 choices 拼出；多音字场景注册/改名共用
+func (s *Service) SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int) (*adminapi.EmpnoSuggestion, error) {
+	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, "", choices)
+	if err != nil {
+		return nil, err
+	}
+	return &adminapi.EmpnoSuggestion{Chars: pinyinutil.PinyinCandidates(name), Empno: empno}, nil
 }
 
 // suggestEmpnoExcluding 工号建议内部版：selfUID 非空时占用者即本人视为可用
 // （改名重生成场景——本人旧工号不阻塞候选，同名改名可保号）。
-func (s *Service) suggestEmpnoExcluding(ctx context.Context, tenantID int64, name, selfUID string) (string, error) {
-	base := pinyinBase(strings.TrimSpace(name))
+func (s *Service) suggestEmpnoExcluding(ctx context.Context, tenantID int64, name, selfUID string, choices []int) (string, error) {
+	base := pinyinBase(strings.TrimSpace(name), choices)
 	if base == "" {
 		return "", errx.New(errx.CodeBadRequest, "姓名无法生成拼音工号（生僻字/纯符号），请手填")
 	}

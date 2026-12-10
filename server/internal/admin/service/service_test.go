@@ -618,7 +618,7 @@ func TestPinyinBase(t *testing.T) {
 		"···":    "",
 	}
 	for in, want := range cases {
-		if got := pinyinBase(in); got != want {
+		if got := pinyinBase(in, nil); got != want {
 			t.Fatalf("pinyinBase(%q)=%q want %q", in, got, want)
 		}
 	}
@@ -700,7 +700,7 @@ func TestRenameUser(t *testing.T) {
 	ctx := context.Background()
 
 	// bob（英文注册名 Bob）改中文名 → 工号/邮箱按全拼重生成
-	u, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "鲍博")
+	u, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "鲍博", nil)
 	if err != nil {
 		t.Fatalf("改名失败: %v", err)
 	}
@@ -718,7 +718,7 @@ func TestRenameUser(t *testing.T) {
 	}
 
 	// 重名递增：bob 再改名 Alice → alice 被 alice 用户占用 → alice02
-	u2, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "Alice")
+	u2, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "Alice", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -731,7 +731,7 @@ func TestRenameUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u3, err := svc.RenameUser(ctx, 1, fx.aliceID, jack.ID, "张三")
+	u3, err := svc.RenameUser(ctx, 1, fx.aliceID, jack.ID, "张三", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -746,14 +746,68 @@ func TestRenameUser(t *testing.T) {
 	}
 
 	// 非法输入：空名 / 生僻字纯符号 / 用户不存在
-	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "  "); err == nil {
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "  ", nil); err == nil {
 		t.Fatal("空名应拒绝")
 	}
-	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "···"); err == nil {
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "···", nil); err == nil {
 		t.Fatal("无法生成拼音工号应拒绝")
 	}
-	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, "no-such-uid", "张三"); err == nil {
+	if _, err := svc.RenameUser(ctx, 1, fx.aliceID, "no-such-uid", "张三", nil); err == nil {
 		t.Fatal("用户不存在应拒绝")
+	}
+}
+
+// TestSuggestEmpnoReading 多音字读音候选（2026-12-24）：默认读音=姓氏表优先
+//（曾→zeng 而非字典 ceng）；候选列出每个字的全部读音；choices 选字典读音时按所选拼回并查重递增
+func TestSuggestEmpnoReading(t *testing.T) {
+	svc, _, _, _ := newFixture(nil)
+	ctx := context.Background()
+
+	sug, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sug.Empno != "zengyi" {
+		t.Fatalf("默认应姓氏读音 zengyi: %+v", sug)
+	}
+	if len(sug.Chars) != 2 || sug.Chars[0].Char != "曾" || sug.Chars[0].Readings[0] != "zeng" {
+		t.Fatalf("曾 候选首项应 zeng: %+v", sug.Chars)
+	}
+	// 选字典读音 ceng（候选第二项）→ cengyi
+	cengIdx := -1
+	for i, p := range sug.Chars[0].Readings {
+		if p == "ceng" {
+			cengIdx = i
+		}
+	}
+	if cengIdx < 0 {
+		t.Fatalf("曾 候选应含 ceng: %+v", sug.Chars[0].Readings)
+	}
+	sug2, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", []int{cengIdx})
+	if err != nil || sug2.Empno != "cengyi" {
+		t.Fatalf("选 ceng 应 cengyi: %+v err=%v", sug2, err)
+	}
+}
+
+// TestRenameUserReading 改名带读音选择：多音字姓氏按用户所选读音重生成工号
+func TestRenameUserReading(t *testing.T) {
+	svc, orgRepo, _, fx := newFixture(nil)
+	ctx := context.Background()
+	// 默认：姓氏表 zeng
+	u, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "曾毅", nil)
+	if err != nil || u.EmployeeNo != "zengyi" {
+		t.Fatalf("默认应 zengyi: %+v err=%v", u, err)
+	}
+	// 选字典读音 ceng → cengyi
+	u2, err := svc.RenameUser(ctx, 1, fx.aliceID, fx.bobID, "曾毅", []int{1})
+	if err != nil || u2.EmployeeNo != "cengyi" || u2.Email != "cengyi@corp.io" {
+		t.Fatalf("选 ceng 应 cengyi: %+v err=%v", u2, err)
+	}
+	if got, err := orgRepo.GetUserByLogin(ctx, 1, "cengyi"); err != nil || got == nil || got.ID != fx.bobID {
+		t.Fatalf("新工号 cengyi 应可登录命中本人: %v %+v", err, got)
+	}
+	if _, err := orgRepo.GetUserByLogin(ctx, 1, "zengyi"); err == nil {
+		t.Fatal("旧工号 zengyi 应已释放")
 	}
 }
 

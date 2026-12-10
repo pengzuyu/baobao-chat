@@ -9,6 +9,8 @@ package adminapi
 
 import (
 	"context"
+
+	"github.com/baobaochat/server/internal/platform/pinyinutil"
 )
 
 // ── 仪表盘（API-ADM-01 务实版）──
@@ -172,6 +174,13 @@ type CreateUserReq struct {
 	RoleID      int64  `json:"role_id,omitempty"` // >0 建成即授予角色（scope=4 全租户）
 }
 
+// EmpnoSuggestion 工号建议结果（注册/改名表单多音字场景）：姓名每个字的读音候选供
+// 前端渲染选择器（复姓整体一个单元），empno 按当前所选拼出（已查重递增）
+type EmpnoSuggestion struct {
+	Chars []pinyinutil.CharReading `json:"chars"`
+	Empno string                    `json:"empno"`
+}
+
 // ImportRow 导入行结果（PAD-06；成功行回填生成的工号/邮箱供管理员分发首登凭据）
 type ImportRow struct {
 	Row   int    `json:"row"` // 1 起行号（不含表头）
@@ -226,6 +235,9 @@ type AdminService interface {
 	CreateUser(ctx context.Context, tenantID int64, operatorID string, req CreateUserReq) (*AdminUser, error)
 	// SuggestEmpno 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增；前端预填可改）
 	SuggestEmpno(ctx context.Context, tenantID int64, name string) (string, error)
+	// SuggestEmpnoReading 工号建议（带多音字读音候选）：返回每个字的候选读音供前端
+	// 渲染选择器，empno 按 choices 拼出（注册/改名表单共用）
+	SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int) (*EmpnoSuggestion, error)
 	// ── 平台公告（PAD-15；admin:notice:publish）──
 	PublishNotice(ctx context.Context, tenantID int64, operatorID string, title, content string) (*NoticeDTO, error)
 	ListNotices(ctx context.Context, tenantID int64, cursor int64, limit int) ([]NoticeDTO, bool, error)
@@ -259,8 +271,9 @@ type AdminService interface {
 	// 审计 user.restore
 	RestoreUser(ctx context.Context, tenantID int64, operatorID, targetUserID string) (*AdminUser, error)
 	// RenameUser 改名并按注册同款规则重置登录账号（工号=新姓名全拼重名递增、
-	// 邮箱=新工号@MailDomain；审计 user.rename；返回含新登录账号）
-	RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string) (*AdminUser, error)
+	// 邮箱=新工号@MailDomain；choices=多音字读音选择 nil 默认；审计 user.rename；
+	// 返回含新登录账号）
+	RenameUser(ctx context.Context, tenantID int64, operatorID, targetUserID, displayName string, choices []int) (*AdminUser, error)
 	// AgentPolicy agent 工具策略只读快照
 	AgentPolicy(ctx context.Context, tenantID int64) (*AgentPolicySnapshot, error)
 	// UpdateAgentToolPolicy 行级 upsert（D7：快照 source 切 table；热更事件随 Agent 域阶段二）
