@@ -29,7 +29,8 @@ export const MODEL_CONTEXT_PRESETS: ReadonlyArray<readonly [model: string, token
   ['o4-mini', 200 * K],
   // Anthropic
   ['claude', 200 * K],
-  // DeepSeek
+  // DeepSeek（deepseek-v4.1 系列 1M；其余按 128K）
+  ['deepseek-v4.1', 1024 * K],
   ['deepseek', 128 * K],
   // 智谱 GLM
   ['glm-5.4', 1024 * K],
