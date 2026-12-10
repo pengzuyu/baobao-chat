@@ -45,9 +45,30 @@ const LOCK_RETRY_MS: u64 = 60_000;
 const SWITCH_INTERRUPTED: &str = "用户已登出或切换账号，运行中断（可在历史里立即重跑）";
 
 /// 当前进程 pid（锁持有者标识：holder pid 已死=残留锁，立即回收，不等心跳超时）。
-/// pid≤0 视为死：kill 的 pid=0/-1 是「本进程组/全部进程」广播语义，不能当探测用
+/// pid≤0 视为死：kill 的 pid=0/-1 是「本进程组/全部进程」广播语义，不能当探测用。
+/// Windows 无 kill(pid,0)：OpenProcess 成功且 GetExitCodeProcess 非 STILL_ACTIVE=死
+#[cfg(not(target_os = "windows"))]
 fn process_alive(pid: i32) -> bool {
     pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(target_os = "windows")]
+fn process_alive(pid: i32) -> bool {
+    pid > 0 && unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE};
+        // OpenProcess 失败=进程不存在（或无权限——同用户进程不会发生）；拿到句柄后
+        // GetExitCodeProcess 仍报 STILL_ACTIVE 才算活
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) {
+            Ok(h) => {
+                let mut code: u32 = 0;
+                let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE as u32;
+                CloseHandle(h);
+                alive
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 fn now_ms() -> i64 {

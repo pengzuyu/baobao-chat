@@ -91,12 +91,15 @@ objc2-foundation = { version = "0.3", features = ["NSString"] }
 keyring = { version = "3", features = ["windows-native"] }
 # 任务栏图标未读角标（badge.rs，2026-12-03）：SetOverlayIcon + FlashWindowEx；
 # 版本对齐依赖树既有（tauri→windows 0.62），features 只开 badge/开机自启用到的头
-# （Win32_Security 是 RegCreateKeyExW 的门控 feature，2026-12-09 Windows 包 CI 实测）
+# （Win32_Security 是 RegCreateKeyExW 的门控 feature，2026-12-09 Windows 包 CI 实测；
+#  Win32_System_Threading 是 OpenProcess/GetExitCodeProcess 的门控 feature，2026-12-10 定时调度锁
+#  Windows 编译修复时补——libc::kill 在 Windows 目标不存在）
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Registry",
+    "Win32_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
