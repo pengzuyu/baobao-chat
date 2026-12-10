@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	adminapi "github.com/baobaochat/server/internal/admin/api"
 	"github.com/baobaochat/server/internal/platform/agentjwt"
 	"github.com/baobaochat/server/internal/platform/authjwt"
 )
@@ -302,6 +303,30 @@ func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
 	}
 	if len(got) != 18 {
 		t.Fatalf("应逐工具下发 readOnlyHint（18 项），得到 %d", len(got))
+	}
+}
+
+// TestScopeRegistry 锁 ToolDef.Scope 字面量与权限点字典的登记关系（2026-12-23
+// scope 分级拍板）：非空 Scope 必须是 adminapi.KnownPermPoint 已登记项——OBO 票的
+// scope 来自管理端按字典勾点下发，字面量写了字典没有的点等于永远拒（-32002）且
+// 管理端无从授权；此前 doc:file:edit / im:conv:manage 即此状态（字典 v4 补齐）。
+// 分级口径：只对内容敏感/写类设点（mail 两件、im_send、file_upload、doc_write、
+// group 两件、kb_query）；低敏只读件不设（防线三在域服务按 uid 过滤兜底）
+func TestScopeRegistry(t *testing.T) {
+	for _, tool := range corpTools() {
+		if tool.Scope == "" {
+			continue
+		}
+		if !adminapi.KnownPermPoint(tool.Scope) {
+			t.Errorf("%s 的 Scope %q 未在权限点字典登记（adminapi.permDictionary），OBO 票永远拿不到该 scope", tool.Name, tool.Scope)
+		}
+	}
+	// 写类/敏感件必设点（防止后续改动把闸拆没）：ReadOnly=false 的工具，以及
+	// mail_read（只读但内容敏感，22 篇默认关）
+	for _, tool := range corpTools() {
+		if tool.Scope == "" && (!tool.ReadOnly || tool.Name == "mail_read") {
+			t.Errorf("%s 属写类/内容敏感件，必须设 Scope 闸", tool.Name)
+		}
 	}
 }
 

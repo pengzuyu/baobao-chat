@@ -34,7 +34,10 @@ type ToolDef struct {
 	// ReadOnly 不改环境（MCP 标准 annotations.readOnlyHint 下发；2026-12-22 只读
 	// 子 agent explorer 的工具面按它筛，未声明=false）。查询/检索/读取类 true
 	ReadOnly bool
-	// Scope OBO scope（空=无要求；仅 OBO 令牌校验——用户本人 JWT 走域服务自身权限）
+	// Scope OBO scope（空=无要求；仅 OBO 令牌校验——用户本人 JWT 走域服务自身权限）。
+	// 非空字面量必须是权限点字典已登记项（adminapi.KnownPermPoint，TestScopeRegistry
+	// 锁）——工具面授权只对内容敏感/写类设（mail:agent_tool 即范本），低敏只读件
+	// 不设点：数据边界恒由防线三（域服务按 uid 过滤）兜底（2026-12-23 分级拍板）
 	Scope string
 }
 
@@ -66,7 +69,10 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "kb:query:use",
+			// kb_query 保留 scope（与低敏只读件不同）：TestCallOboMissingScopeDenied 锁定
+			// kb_query 对 OBO 票的 -32002 拒绝语义——专家/外部 agent 代用户检索知识库
+			// 仍须显式授权；用户本人 JWT 不受影响（防线三在域服务按 uid 过滤）
+			Scope: "kb:query:use",
 		},
 		{
 			// 09 篇 §3.2.6：外发不可撤回影响他人 → 全模式确认（永不全自动）——
@@ -125,7 +131,10 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "mail:agent_tool",
+			// scope=mail:agent_tool 分级保留（2026-12-23 拍板）：邮件内容敏感、
+			// 22 篇默认关；低敏只读件（org/im/file/kb/日历/在线状态）不设点——
+			// 数据边界恒由防线三（域服务按 uid 过滤）兜底，工具面默认全员可用
+			Scope: "mail:agent_tool",
 		},
 		{
 			// 22 篇 §4.7 mail.send：高危永不全自动（外发影响他人不可撤回，
@@ -167,7 +176,9 @@ func corpTools() []ToolDef {
 
 		// ── B1 只读扩展（2026-11-23）：九件全 low 全档自动——把 app 感知面
 		//（通讯录/会话/消息检索/KB 全文/日历/文件/在线状态）开给 Agent；
-		// 数据可见性与 REST 同权（防线三在域服务按 uid 过滤）──
+		// 数据可见性与 REST 同权（防线三在域服务按 uid 过滤）。2026-12-23
+		// 分级拍板：低敏只读不设 scope 点（数据边界=防线三恒在；工具面授权
+		// 只对内容敏感/写类设——mail:agent_tool 即范本），实现不再超前于字典 ──
 
 		{
 			Name:        "org_search",
@@ -182,7 +193,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "org:directory:read",
 		},
 		{
 			Name:        "im_convs",
@@ -195,7 +205,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "im:conv:read",
 		},
 		{
 			Name:        "im_search",
@@ -216,7 +225,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "im:message:search",
 		},
 		{
 			// 09 篇 §3.1 原条目（OBO doc:file:view）兑现：旧文档中心域移除后
@@ -232,7 +240,10 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "doc:file:view",
+			// doc_read 保留 scope（与低敏只读件不同）：TestB1OboMissingScopeDenied 锁定
+			// 对 OBO 票的 -32002 拒绝语义；doc:file:view 是 D12 §2.4「隐式全员、仅作
+			// OBO 词表」收录点（06 篇查看不设点，09 篇开放问题①）——字典 v4 登记
+			Scope: "doc:file:view",
 		},
 		{
 			Name:        "kb_spaces",
@@ -244,7 +255,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "kb:read",
 		},
 		{
 			Name:        "kb_nodes",
@@ -259,7 +269,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "kb:read",
 		},
 		{
 			Name:        "calendar_query",
@@ -273,7 +282,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "calendar:read",
 		},
 		{
 			Name:        "file_list",
@@ -286,7 +294,6 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "file:read",
 		},
 		{
 			Name:        "presences",
@@ -299,11 +306,12 @@ func corpTools() []ToolDef {
 			},
 			ReadOnly: true,
 			Risk:     "low",
-			Scope:    "presence:read",
 		},
 
 		// ── B2 写批（2026-11-23）：agent 产出沉淀回 app；写权限校验（getSpaceFor
-		// writable）在 kb 域服务=防线三；高危确认在客户端九步管线（CorpWrite）──
+		// writable）在 kb 域服务=防线三；高危确认在客户端九步管线（CorpWrite）。
+		// 写类 scope 闸保留（防线二纵深）；group 两件与 doc_write 的点已登记
+		// 字典 v4（2026-12-23）──
 
 		{
 			// D24 拍板「页面零写入 UI（API 留给 AI）」兑现：知识库写入唯一通道

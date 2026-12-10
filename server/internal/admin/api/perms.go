@@ -1,7 +1,9 @@
 // perms.go —— 权限点字典（RBAC 阶段二）。
 // 权威清单：D12 §2.4 + 12 篇 §6.3 admin:notice:publish + 22 篇 mail 域 2 项；
 // rtc/meeting 域 5 项与 file:share:create 随 2026-11 产品瘦身二阶段移除；
-// admin:user:offboard 随离职交接功能下线移除（2026-11-18，v3）。
+// admin:user:offboard 随离职交接功能下线移除（2026-11-18，v3）；
+// doc 域 v4 回补 doc:file:edit / doc:file:view 两点（2026-12-23，Agent doc_write /
+// doc_read 工具 OBO scope）。
 // 服务端内嵌（D02 §10），经 GET /api/v1/admin/perm-points 下发；前端不硬编码（D10 PAD-08）。
 // 新增权限点必须先在 D12 §2.4 与 03 篇 §4.1 登记（14 篇同款规则）。
 package adminapi
@@ -33,6 +35,7 @@ var permDictionary = []PermGroup{
 		{"im:message:send", "im", "发消息"},
 		{"im:group:create", "im", "建群"},
 		{"im:group:manage", "im", "群管理（改名/成员/解散）"},
+		{"im:conv:manage", "im", "Agent 会话管理工具（建群/拉人；OBO scope，09 篇 §3.1）"},
 		{"im:message:recall_any", "im", "撤回他人消息"},
 		{"im:group:create_broadcast", "im", "创建全员/部门广播群"},
 		{"im:broadcast:publish", "im", "广播群发帖（publisher）"},
@@ -40,6 +43,10 @@ var permDictionary = []PermGroup{
 	{"file", "文件", []PermPoint{
 		{"file:upload", "file", "上传文件"},
 		{"file:manage_all", "file", "管理全域文件"},
+	}},
+	{"doc", "文档", []PermPoint{
+		{"doc:file:edit", "doc", "编辑文档（Agent 知识库写入工具 doc_write 的 OBO scope，D24）"},
+		{"doc:file:view", "doc", "查看文档（隐式全员；仅作 Agent doc_read 工具的 OBO scope 词表，D12 §2.4 开放问题①）"},
 	}},
 	{"kb", "知识库", []PermPoint{
 		{"kb:space:create", "kb", "创建空间"},
@@ -102,9 +109,12 @@ func init() {
 }
 
 // PermPoints 字典文档（只读快照；version 随字典内容演进手动 +1；
-// v3=2026-11-18 删 admin:user:offboard——离职交接功能整域下线）
+// v3=2026-11-18 删 admin:user:offboard——离职交接功能整域下线；
+// v4=2026-12-23 补 Agent 工具 OBO scope 三点——im:conv:manage（group_create/
+// group_invite）、doc:file:edit（doc_write）与 doc:file:view（doc_read），此前
+// tools.go 字面量已引用但字典未登记，KnownPermPoint 校验与 TestScopeRegistry 锁不住）
 func PermPoints() PermPointsDoc {
-	return PermPointsDoc{Version: 3, Total: permDocTotal, Groups: permDictionary}
+	return PermPointsDoc{Version: 4, Total: permDocTotal, Groups: permDictionary}
 }
 
 // KnownPermPoint 权限点是否在权威字典内（角色保存校验用）
