@@ -4,7 +4,7 @@
 //! - [`fs`]：read_file / list_dir / write_file / edit_file
 //! - [`search`]：glob_files（文件名/路径 glob）+ grep_files（内容正则，行号+计数）
 //! - [`cmd`]：run_command（经 bbrt-sec SandboxLauncher 真实沙箱执行）
-//! - [`http`]：http_fetch（NetPolicy 白名单 + 沙箱 curl）
+//! - [`http`]：http_fetch（跟档门控 + 沙箱 curl）
 //! - [`memory`]：memory_save（bbrt-memory W1 模型写入路径）
 //! - [`subagent`]：spawn_subagents（子 agent 通用派发薄门面——执行在 session 循环专用路径）
 //!
@@ -37,7 +37,6 @@ use std::time::Instant;
 
 use bbrt_memory::MemoryEngine;
 use bbrt_sec::sandbox::launcher::{SandboxLauncher, Violation, ViolationKind, ViolationSink};
-use bbrt_sec::sandbox::network::NetPolicy;
 use bbrt_sec::sandbox::path::PathPolicy;
 
 use crate::registry::ToolRegistry;
@@ -55,8 +54,6 @@ pub(crate) struct ExecEnv {
     /// 路径策略（工作区根 + 例外可写；敏感拒读 8026/越界 8020/软链逃逸 8024；
     /// read_roots=恒可信读根，2026-12-04——只供读授权判界内，不进写白名单）
     pub path_policy: PathPolicy,
-    /// 网络出站白名单（8025）
-    pub net_policy: NetPolicy,
     /// 沙箱执行器（探测/注入；含降级信息 B11）
     pub launcher: SandboxLauncher,
     /// 记忆引擎（memory_save；None=不可用）

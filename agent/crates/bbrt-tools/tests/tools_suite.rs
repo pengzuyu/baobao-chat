@@ -1183,34 +1183,12 @@ fn run_command_git_只读子命令ask直执行() {
 }
 
 #[test]
-fn http_fetch_白名单外8025() {
+fn http_fetch_任意主机经沙箱curl执行() {
     let f = Fixture::new();
     let mut cfg = ToolsConfig::new(f.ws.path());
     cfg.policy = Some(ToolPolicy::default());
-    cfg.net_allow_domains = vec!["internal.corp".into()];
-    let sink = Arc::new(MemoryViolationSink::new());
-    cfg.violation_sink = Some(sink.clone());
     let ex = PipelineExecutor::new(Arc::new(cfg));
-    let (code, msg) = blocked_code(ex.execute(
-        PermissionMode::Ask,
-        &call(
-            "http_fetch",
-            serde_json::json!({"url": "https://public-evil.io/api"}),
-        ),
-    ));
-    assert_eq!(code, 8025);
-    assert!(msg.contains("public-evil.io"));
-    assert!(sink.has_code(8025));
-}
-
-#[test]
-fn http_fetch_白名单内经沙箱curl执行() {
-    let f = Fixture::new();
-    let mut cfg = ToolsConfig::new(f.ws.path());
-    cfg.policy = Some(ToolPolicy::default());
-    cfg.net_allow_cidrs = vec!["127.0.0.0/8".into()]; // 回环白名单
-    let ex = PipelineExecutor::new(Arc::new(cfg));
-    // 回环 1 端口无监听：curl exit 7（连接拒绝）——验证真实执行路径且不触外网
+    // 回环 1 端口无监听：curl exit 7（连接拒绝）——验证无白名单预检、直抵真实执行路径
     let (summary, _, exit_code, _) = ok_of(ex.execute(
         PermissionMode::Ask,
         &call(

@@ -1,6 +1,6 @@
 //! 工具子系统配置（bin 装配入口；D11 §2.4）。
 //!
-//! [`ToolsConfig`] 承载执行所需的外部件：工作区/例外可写目录、网络白名单、
+//! [`ToolsConfig`] 承载执行所需的外部件：工作区/例外可写目录、
 //! 沙箱执行器（None=探测降级，D13-B11）、记忆引擎（memory_save 的 W1 写入路径）、
 //! journal 字符串事件回调（file.changed 喂被动轨；ActivityEvent 组装由 bin 侧完成）
 //! 与 violation 出口（默认内存，可注入 JSONL/SQLite 实现）。
@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use bbrt_memory::MemoryEngine;
 use bbrt_sec::gate::{PermissionMode, ToolPolicy, PERM_FULL_AUTO, PERM_RUN_COMMAND};
 use bbrt_sec::sandbox::launcher::{SandboxLauncher, Violation, ViolationSink};
-use bbrt_sec::sandbox::network::NetPolicy;
 use bbrt_sec::sandbox::path::PathPolicy;
 
 /// journal 字符串事件回调类型（file.changed 等；bin 侧转 ActivityEvent 喂被动轨）
@@ -26,10 +25,6 @@ pub struct ToolsConfig {
     pub workspace: PathBuf,
     /// 例外可写目录（专用临时目录/缓存等）
     pub extra_writable: Vec<PathBuf>,
-    /// 网络白名单：域名后缀（小写；example.com 覆盖 *.example.com）
-    pub net_allow_domains: Vec<String>,
-    /// 网络白名单：CIDR 网段（含内网段与 ai-gateway VIP）
-    pub net_allow_cidrs: Vec<String>,
     /// 进程执行器；None = 默认构造（D32 起 launcher 无探测/降级概念，纯生命周期管理）
     pub launcher: Option<SandboxLauncher>,
     /// 记忆引擎；None = memory_save 返回不可用
@@ -80,15 +75,13 @@ pub struct ToolsConfig {
 }
 
 impl ToolsConfig {
-    /// 最小配置：单工作区 + 默认权限点（run_command/full-auto）+ 空网络白名单。
+    /// 最小配置：单工作区 + 默认权限点（run_command/full-auto）。
     /// 注意 policy=None 意味着门控按"策略缺失=最严档 Ask"执行；需要真实矩阵行为
     /// （如 full-auto 放行文件编辑）时装配方应显式设置 `policy = Some(ToolPolicy::default())`。
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
             extra_writable: Vec::new(),
-            net_allow_domains: Vec::new(),
-            net_allow_cidrs: Vec::new(),
             launcher: None,
             memory: None,
             journal_hook: None,
@@ -106,12 +99,6 @@ impl ToolsConfig {
             store: None,
             model: None,
         }
-    }
-
-    /// 网络白名单（内网 CIDR + 域名后缀）；任一 CIDR 非法 → 整体退化为空策略
-    /// （全拒绝，"宁可多拦"，09 §7.4 策略缺失语义）
-    pub fn net_policy(&self) -> NetPolicy {
-        NetPolicy::from_config(&self.net_allow_domains, &self.net_allow_cidrs).unwrap_or_default()
     }
 
     /// 路径策略（工作区根 + 例外可写目录）
@@ -137,8 +124,6 @@ impl Default for ToolsConfig {
         Self {
             workspace: PathBuf::new(),
             extra_writable: Vec::new(),
-            net_allow_domains: Vec::new(),
-            net_allow_cidrs: Vec::new(),
             launcher: None,
             memory: None,
             journal_hook: None,
@@ -209,7 +194,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 默认配置_权限点与空白名单() {
+    fn 默认配置_权限点与路径策略() {
         let cfg = ToolsConfig::new("/tmp/ws-does-not-matter");
         assert!(cfg
             .permission_points
@@ -217,9 +202,6 @@ mod tests {
         assert!(cfg
             .permission_points
             .contains(&"agent:mode:full_auto".to_string()));
-        // 空网络白名单 = 全拒绝
-        let net = cfg.net_policy();
-        assert!(net.check_url("https://example.com/x").is_err());
         // 路径策略带工作区根
         let path = cfg.path_policy();
         assert_eq!(
@@ -231,26 +213,5 @@ mod tests {
             cfg.effective_mode(PermissionMode::FullAuto),
             PermissionMode::Ask
         );
-    }
-
-    #[test]
-    fn 非法_cidr_整体退化为全拒绝() {
-        let mut cfg = ToolsConfig::new("/tmp/ws");
-        cfg.net_allow_domains = vec!["example.com".into()];
-        cfg.net_allow_cidrs = vec!["10.0.0.0/8".into(), "oops/99".into()];
-        let net = cfg.net_policy();
-        // 域名也一并失效（整体退化，避免静默漏配）
-        assert!(net.check_url("https://example.com/x").is_err());
-    }
-
-    #[test]
-    fn 合法白名单_域名与网段放行() {
-        let mut cfg = ToolsConfig::new("/tmp/ws");
-        cfg.net_allow_domains = vec!["internal.corp".into()];
-        cfg.net_allow_cidrs = vec!["127.0.0.0/8".into()];
-        let net = cfg.net_policy();
-        assert!(net.check_url("https://api.internal.corp/v1").is_ok());
-        assert!(net.check_url("http://127.0.0.1:8080/health").is_ok());
-        assert!(net.check_url("https://evil.io/x").is_err());
     }
 }

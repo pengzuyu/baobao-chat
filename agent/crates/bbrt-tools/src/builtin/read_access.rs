@@ -302,7 +302,6 @@ mod tests {
         let env = ExecEnv {
             workspace: ws.path().to_path_buf(),
             path_policy: PathPolicy::with_roots(vec![ws.path().to_path_buf()], vec![]),
-            net_policy: bbrt_sec::sandbox::network::NetPolicy::new(),
             launcher: bbrt_sec::sandbox::launcher::SandboxLauncher::new(),
             memory: None,
             journal_hook: None,

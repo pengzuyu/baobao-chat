@@ -9,7 +9,7 @@
 //! | 2 矩阵检查（gate ①→③） | [`PipelineExecutor::check`] ② | sec::gate::permission_gate |
 //! | 3 三级记忆（gate ④） | [`PipelineExecutor::check`] ② | gate 内部第④步（GrantStore） |
 //! | 4 需确认 → permission.request | session loop_runner | check 返回 NeedConfirm{preview,options} |
-//! | 5 沙箱校验（路径/网络） | [`PipelineExecutor::execute`] | 各 builtin 内 PathPolicy/NetPolicy（8020/8024/8025/8026）+ cmd 词法预检 |
+//! | 5 沙箱校验（路径） | [`PipelineExecutor::execute`] | 各 builtin 内 PathPolicy（8020/8024/8026）+ cmd 词法预检 |
 //! | 6 执行 | [`PipelineExecutor::execute`] | builtin 分发（沙箱真实执行） |
 //! | 7 结果脱敏 | [`PipelineExecutor::execute`] | masking::mask 统一打码 |
 //! | 8 审计 JSONL | session/store 层 | args_digest 已由 session 回填（§6 步骤 0） |
@@ -98,7 +98,6 @@ impl PipelineExecutor {
             workspace: std::fs::canonicalize(&config.workspace)
                 .unwrap_or_else(|_| config.workspace.clone()),
             path_policy: config.path_policy(),
-            net_policy: config.net_policy(),
             launcher,
             memory: config.memory.clone(),
             journal_hook: config.journal_hook.clone(),
