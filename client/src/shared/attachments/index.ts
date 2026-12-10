@@ -29,8 +29,6 @@ export type AttachmentPayload = AttachmentMeta & { mime?: string };
 
 /** 每条消息附件上限（壳侧同步校验） */
 export const MAX_ATTACHMENTS = 20;
-/** 单文件上限（MB，壳侧同步校验） */
-export const MAX_FILE_MB = 100;
 
 /** 文件选择对话框（多选；返回本机绝对路径） */
 export async function pickAttachmentPaths(title = '选择要发送给 Agent 的文件'): Promise<string[]> {
@@ -112,13 +110,10 @@ export async function savePastedImage(bytes: Uint8Array): Promise<string> {
  * 原路径（WKWebView 实测 types=["Files"]、text/plain 为空），只能把字节落到用户自己的
  * 工作空间 inbox/ 后按路径引用——零痕迹口径不变。图片沿用 agent_paste_image（嗅探格式、
  * paste-<ts> 命名）；嗅探不认的图片格式（bmp/heic/svg…）与其它类型走 agent_save_attachment
- * 保留原文件名。空文件/超限外抛给调用方提示
+ * 保留原文件名。空文件外抛给调用方提示；大小不设限（2026-12-23 与壳侧同步放开）
  */
-export async function savePastedFile(file: File, maxBytes: number): Promise<string> {
+export async function savePastedFile(file: File): Promise<string> {
   if (file.size <= 0) throw new Error(`「${file.name || '粘贴内容'}」是空文件`);
-  if (file.size > maxBytes) {
-    throw new Error(`「${file.name || '粘贴内容'}」超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`);
-  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (file.type.startsWith('image/')) {
     try {

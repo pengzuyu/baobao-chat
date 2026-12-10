@@ -996,6 +996,25 @@ function noteUnknownSession(event: AgentEvent): void {
   void pullSessions();
 }
 
+/** 发送被拒的乐观提问行撤回（2026-12-23 真机「发文件给 agent 毫无反应」：壳侧
+ *  agent_input 校验失败（附件不存在/非普通文件/RT 拒收）时此前只 delete localTurns
+ *  再外抛——工作台两处调用点都是 `void sendText()` 不接 Promise，异常成 unhandled
+ *  rejection，用户看到自己的消息挂在流里却永远没有回复、也没有任何报错）。
+ *  撤掉乐观行（消息没发出去不该留在流里）+ 落一条系统行把原因显示出来；异常继续
+ *  外抛，Composer 快照还原草稿（文字与附件回输入框） */
+function withdrawRejectedMessage(sid: string, optimisticKey: string, err: unknown): void {
+  const detail = err instanceof Error ? err.message : String(err);
+  useAgentStore.setState((s) => ({
+    streams: {
+      ...s.streams,
+      [sid]: [
+        ...(s.streams[sid] ?? []).filter((it) => it.key !== optimisticKey),
+        { kind: 'system' as const, key: nextKey('sys'), text: `发送失败：${detail}` },
+      ],
+    },
+  }));
+}
+
 /** 回合开始对账提问气泡：外部驱动回合（外部智能体/CLI/定时任务，含对既有会话的
  *  续聊）流里没有本轮 user 行 → 按 WAL 历史的 user 行数补齐尾部差额（本地发送路径
  *  已乐观上屏，行数相等即无操作）。流尚未初始化（从未打开/刚补发现的外部会话）先走
@@ -1274,16 +1293,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
     // 乐观上屏（与 sendText 同款；embedded 会话在 im 聊天卡消费，工作台打开时同样可见）
     // origin=im：EmbeddedAgentSync 只落流聊天页发起的回合（工作台发起不进 IM 消息流）
+    // 本地回合登记（回合开始的提问行对账据此跳过）；IPC 失败作废
+    const optimisticKey = nextKey('u');
     set((s) => ({
-      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: nextKey('u'), text, ts: Date.now(), origin: 'im', attachments, localQId }] },
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'im', attachments, localQId }] },
       sessions: touchSession(s.sessions, sid, {}),
     }));
-    // 本地回合登记（回合开始的提问行对账据此跳过）；IPC 失败作废
     localTurns.add(sid);
     try {
       await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
     } catch (err) {
       localTurns.delete(sid);
+      withdrawRejectedMessage(sid, optimisticKey, err);
       throw err;
     }
     // 首条用户消息自动命名（2026-11-11：标题以用户所问为准，对齐 zcode 感觉）。
@@ -1299,8 +1320,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
     // 乐观上屏（D08：agent_input 发送后 UI 乐观追加）；origin=workbench 不落 IM 卡；
     // 附件随条目上屏（气泡附件段；历史回放从 WAL attachments 同构渲染）
+    const optimisticKey = nextKey('u');
     set((s) => ({
-      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: nextKey('u'), text, ts: Date.now(), origin: 'workbench', attachments }] },
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'workbench', attachments }] },
       sessions: touchSession(s.sessions, sid, {}),
     }));
     localTurns.add(sid);
@@ -1308,6 +1330,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
     } catch (err) {
       localTurns.delete(sid);
+      withdrawRejectedMessage(sid, optimisticKey, err);
       throw err;
     }
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);

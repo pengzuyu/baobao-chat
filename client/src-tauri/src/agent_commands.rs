@@ -98,9 +98,9 @@ pub fn agent_input(
     thinking: Option<String>,
     attachments: Option<Value>,
 ) -> Result<Value, String> {
-    // 附件校验：路径存在且是普通文件；单文件 ≤100MB（大于此值用户该走 IM 文件
-    // 或压缩）；每条消息 ≤20 个。校验失败外抛（前端可还原输入）
-    const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+    // 附件校验：路径存在且是普通文件；每条消息 ≤20 个。单文件大小不设限
+    // （2026-12-23 用户拍板：附件只是本机路径引用交给 RT，不读字节不上传，
+    // 358MB 的包此前被 100MB 旧限拦死且前端无感知）。校验失败外抛（前端可还原输入）
     const MAX_ATTACHMENTS: usize = 20;
     let atts = attachments.unwrap_or(Value::Null);
     let empty = Vec::new();
@@ -117,12 +117,6 @@ pub fn agent_input(
         let meta = std::fs::metadata(path).map_err(|_| format!("附件不存在：{path}"))?;
         if !meta.is_file() {
             return Err(format!("附件不是普通文件：{path}"));
-        }
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(format!(
-                "附件过大（{} MB，上限 100MB）：{path}",
-                meta.len() / 1024 / 1024
-            ));
         }
         if a["kind"].as_str() == Some("image") {
             image_paths.push(path.to_string());

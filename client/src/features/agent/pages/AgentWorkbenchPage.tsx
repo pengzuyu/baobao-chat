@@ -795,7 +795,9 @@ export function AgentWorkbenchPage() {
       setAwayCount(0);
       pinBottom();
       if (editingHere) return submitEdit(activeSessionId ?? '', text, attachments);
-      void sendText(text, attachments);
+      // 返回 Promise 给 Composer：拒绝时 Composer 还原草稿（catch 吞掉——撤回+系统行
+      // 已在 store withdrawRejectedMessage 做，这里只防 unhandled rejection）
+      return sendText(text, attachments).catch(() => false);
     },
     onStop: stopActive,
     notice: editingHere ? (

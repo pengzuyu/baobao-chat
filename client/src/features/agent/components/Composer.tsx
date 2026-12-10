@@ -26,7 +26,6 @@ import { useImeGuard } from '../../../shared/hooks/useImeGuard';
 import { renderCommand, type PluginCommand } from '../../eco/api/plugins';
 import {
   MAX_ATTACHMENTS,
-  MAX_FILE_MB,
   pickAttachmentPaths,
   savePastedFile,
   statAttachments,
@@ -108,7 +107,7 @@ export function Composer({ draftKey, disabled, disabledHint, centered = false, a
   // 粘贴任意类型文件（2026-12-03 从「只认图片」放宽——此前非图片文件粘贴无任何反应）：
   // 剪贴板不暴露原路径，字节落盘 inbox/ 后按路径引用；图片沿用嗅探命名，其它类型保留原名
   usePastedFiles(!disabled, (file) => {
-    void savePastedFile(file, MAX_FILE_MB * 1024 * 1024)
+    void savePastedFile(file)
       .then((path) => addPaths([path]))
       .catch((e: unknown) => antdMessage.error(e instanceof Error ? e.message : String(e)));
   });

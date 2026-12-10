@@ -139,7 +139,9 @@ export function AgentComposeView({ workspace, pluginCommands }: AgentComposeView
           mode,
           model: modelChoice === DEFAULT_MODEL_KEY ? null : modelChoice,
         });
-        void sendText(text, attachments); // createSession 已置 activeSessionId；同步段先乐观上屏再跳转
+        // createSession 已置 activeSessionId；同步段先乐观上屏再跳转。拒绝时系统行落
+        // 新会话流（跳转后可见）；catch 只防 unhandled rejection，不动本页发送态
+        sendText(text, attachments).catch(() => {});
         navigate(`/agent/s/${meta.id}`);
         return true;
       } catch (err: unknown) {

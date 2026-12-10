@@ -10,8 +10,9 @@ import { uploadFileSmart, type UploadResult } from '../api/files';
 import { sendFileMessage } from '../api/im';
 import type { SendAck } from '../model/types';
 
-/** 聊天发送单文件上限（2026-11-30 用户拍板放开至 3GB；agent 附件另有 100MB 壳侧限制
- *  MAX_FILE_MB 不受影响；服务端 S3 模式同值 3GB，relay 中转路径仅服务 ≤8MB 小文件）。
+/** 聊天发送单文件上限（2026-11-30 用户拍板放开至 3GB；agent 附件不设大小限——
+ *  只是本机路径引用交给 RT 不读字节；服务端 S3 模式同值 3GB，relay 中转路径仅服务
+ *  ≤8MB 小文件）。
  *  ⚠ 字节数用乘法算（3GB 超 int32，`MB<<20` 位运算回绕成负数——曾致所有文件含
  *  截图被误判「超过 3GB 上限」，2026-11-30 真机复现） */
 export const MAX_SEND_FILE_BYTES = 3 * 1024 * 1024 * 1024;

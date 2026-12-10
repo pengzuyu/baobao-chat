@@ -303,9 +303,9 @@ async function sectionE() {
   const png = new File([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], 'image.png', { type: 'image/png' });
   const bmp = new File([new Uint8Array([66, 77, 1, 2])], 'pic.bmp', { type: 'image/bmp' });
   const doc = new File(['abc'], 'readme.md', { type: 'text/markdown' });
-  const p1 = await savePastedFile(png, 100 * 1024 * 1024);
-  const p2 = await savePastedFile(bmp, 100 * 1024 * 1024);
-  const p3 = await savePastedFile(doc, 100 * 1024 * 1024);
+  const p1 = await savePastedFile(png);
+  const p2 = await savePastedFile(bmp);
+  const p3 = await savePastedFile(doc);
   const names = callsOf('agent_save_attachment').map((c) => c.args.name);
   check(
     'E2 savePastedFile 分流：png 走嗅探命名；bmp 嗅探不认 → 保留原名落盘；非图片保留原名',
@@ -314,7 +314,7 @@ async function sectionE() {
   );
   let emptyErr = '';
   try {
-    await savePastedFile(new File([], 'empty.txt', { type: 'text/plain' }), 100 * 1024 * 1024);
+    await savePastedFile(new File([], 'empty.txt', { type: 'text/plain' }));
   } catch (e) {
     emptyErr = e instanceof Error ? e.message : String(e);
   }

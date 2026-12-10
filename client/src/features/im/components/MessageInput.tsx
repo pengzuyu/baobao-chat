@@ -21,7 +21,6 @@ import { Alert, Flex, Popover, Tooltip, Typography, message, theme } from 'antd'
 import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
 import {
   MAX_ATTACHMENTS,
-  MAX_FILE_MB,
   pickAttachmentPaths,
   readPathFiles,
   savePastedFile,
@@ -439,8 +438,8 @@ export function MessageInput({
       e.preventDefault();
       if (agentMode) {
         for (const f of files) {
-          // 零痕迹：字节落盘 → 路径引用卡片（附件上限与发送链路同口径：100MB）
-          void savePastedFile(f, MAX_FILE_MB * 1024 * 1024)
+          // 零痕迹：字节落盘 → 路径引用卡片（大小不设限，与发送链路同口径）
+          void savePastedFile(f)
             .then((path) => addAgentPaths([path]))
             .catch((err: unknown) => message.error(err instanceof Error ? err.message : String(err)));
         }
