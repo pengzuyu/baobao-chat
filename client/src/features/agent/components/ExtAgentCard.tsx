@@ -120,10 +120,25 @@ export function ExtAgentCard() {
         把 {APP_NAME} agent 当子智能体调用——知识检索/记忆/专家/公司工具按你的权限执行；审批卡会在本窗口弹出，请留意确认。
       </Typography.Paragraph>
       <Typography.Paragraph style={{ fontSize: 12, marginBottom: 2 }}>
-        Claude Code 挂载：
+        Claude Code 挂载步骤：
+      </Typography.Paragraph>
+      <Typography.Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 2 }}>
+        ① 调超时到 10 分钟（agent 一次任务常超 Claude Code 缺省 1 分钟首字节超时，须先调）——把下面的 env 块合并进 ~/.claude/settings.json（Windows 为 %USERPROFILE%\.claude\settings.json；已有 env 块则只加这两行），重开 claude 生效：
       </Typography.Paragraph>
       <Typography.Paragraph code copyable style={{ fontSize: 11, whiteSpace: 'pre-wrap', marginBottom: 6 }}>
-        {`claude mcp add --transport http bbc http://127.0.0.1:${port}/mcp \\\n  --header "Authorization: Bearer ${token}"`}
+        {`{\n  "env": {\n    "MCP_TOOL_TIMEOUT": "600000",\n    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "600000"\n  }\n}`}
+      </Typography.Paragraph>
+      <Typography.Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 2 }}>
+        ② 挂载（-s user 全局，任意目录可用）：
+      </Typography.Paragraph>
+      <Typography.Paragraph code copyable style={{ fontSize: 11, whiteSpace: 'pre-wrap', marginBottom: 6 }}>
+        {`claude mcp add -s user --transport http bbc http://127.0.0.1:${port}/mcp \\\n  --header "Authorization: Bearer ${token}"`}
+      </Typography.Paragraph>
+      <Typography.Paragraph type="secondary" style={{ fontSize: 11, marginBottom: 2 }}>
+        ③ 卸载（撤销并重发 token 后也需先卸载再重新挂载）：
+      </Typography.Paragraph>
+      <Typography.Paragraph code copyable style={{ fontSize: 11, whiteSpace: 'pre-wrap', marginBottom: 6 }}>
+        {`claude mcp remove bbc -s user`}
       </Typography.Paragraph>
       <Typography.Paragraph style={{ fontSize: 12, marginBottom: 2 }}>
         CLI（bbc ask）：

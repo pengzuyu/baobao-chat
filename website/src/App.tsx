@@ -331,14 +331,19 @@ const INTEGRATE_STEPS: { title: string; body: ReactNode }[] = [
     ),
   },
   {
-    title: '复制挂载命令',
+    title: '调超时并复制挂载命令',
     body: (
       <>
-        在 App 内打开 <strong>设置 → Agent → 外部 Agent 接入</strong>，复制现成命令（token 已带好）。
+        在 App 内打开 <strong>设置 → Agent → 外部 Agent 接入</strong>，按三步操作：先把 Claude Code 的 MCP 工具超时调到 10 分钟（agent 一次任务常超其缺省 1 分钟首字节超时），再复制现成挂载命令（token 已带好）。
         手动配置形态如下：
         <code className="step-code">
-          claude mcp add --transport http bbc http://127.0.0.1:8791/mcp \
+          # ① 超时 10 分钟：把 env 块合并进 ~/.claude/settings.json，重开 claude 生效
+          <br/>&#123;"env": &#123;"MCP_TOOL_TIMEOUT": "600000", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "600000"&#125;&#125;
+          <br /># ② 挂载（全局）
+          <br />claude mcp add -s user --transport http bbc http://127.0.0.1:8791/mcp \
           <br /> &nbsp;--header "Authorization: Bearer &lt;本机 token&gt;"
+          <br /># ③ 卸载
+          <br />claude mcp remove bbc -s user
         </code>
       </>
     ),
