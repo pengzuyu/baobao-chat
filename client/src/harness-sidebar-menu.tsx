@@ -419,25 +419,47 @@ async function runAll(remount: () => void) {
   const names0 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
   log(`S15a 默认序=加入顺序：${ok(names0.join('|') === 'phebs|baobap-chat-plugin|xiaohailing-aiops|fallback-proj')}（${names0.join(' → ')}）· 兜底沉底 ${ok(names0[3] === 'fallback-proj')}`);
 
-  // HTML5 DnD：dragstart 在源行、dragover+drop 在目标行（React 合成事件走原生派发）
+  // 指针拖拽（2026-12-23 真机报修「拖拽无用」后改 pointer 事件自实现——Tauri 窗口吞
+  // HTML5 dragover/drop，夹具须走同一套事件才是真验证）：pointerdown 在源把手 →
+  // pointermove 位移超阈值进拖动态、坐标落目标行上 → pointerup 换位
   const rows1 = dom.projectRows();
-  const src = rows1[1]; // baobap
-  const dst = rows1[0]; // phebs
-  const dt = new DataTransfer();
-  src.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
-  await sleep(50);
-  dst.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
-  await sleep(50);
-  const highlighted = getComputedStyle(dst).backgroundColor !== 'rgba(0, 0, 0, 0)';
-  dst.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+  const gripOf = (row: HTMLElement) => row.querySelector('[data-testid="agent-project-grip"]') as HTMLElement | null;
+  const srcGrip = gripOf(rows1[1]); // baobap 的把手
+  const dstRow = rows1[0]; // phebs 行
+  const gs = srcGrip!.getBoundingClientRect();
+  const gd = dstRow.getBoundingClientRect();
+  const pe = (el: Element, type: string, x: number, y: number) =>
+    el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'mouse', button: 0, buttons: 1, clientX: Math.round(x), clientY: Math.round(y) }));
+  pe(srcGrip!, 'pointerdown', gs.left + 4, gs.top + 4);
+  await sleep(40);
+  pe(srcGrip!, 'pointermove', gs.left + 4, gs.top + 10); // 超 4px 阈值进拖动态
+  await sleep(40);
+  const dragOn = !!document.querySelector('[data-project-idx][style*="opacity"]');
+  pe(srcGrip!, 'pointermove', gd.left + 40, gd.top + 8); // 指针落 phebs 行上
+  await sleep(120);
+  const hitIdx = (document.elementsFromPoint(gd.left + 40, gd.top + 8).find((el) => el.classList?.contains('bbc-agent-project-row')) as HTMLElement | undefined)?.dataset.projectIdx;
+  const highlighted = getComputedStyle(dstRow).backgroundColor !== 'rgba(0, 0, 0, 0)';
+  pe(srcGrip!, 'pointerup', gd.left + 40, gd.top + 8);
   await sleep(300);
-  src.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
-  await sleep(200);
   const names1 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
   const stored = JSON.parse(localStorage.getItem('bbc:agent-project-order') ?? '[]') as string[];
   log(
-    `S15b 拖动换位：悬停目标高亮 ${ok(highlighted)} · 序变 baobap 首位 ${ok(names1.join('|') === 'baobap-chat-plugin|phebs|xiaohailing-aiops|fallback-proj')}（${names1.join(' → ')}） · localStorage 落显式序 ${ok(stored[0] === '/code/baobap-chat-plugin' && stored[1] === '/code/phebs' && !stored.includes('/code/fallback-proj'))}（${stored.join(',')}）`,
+    `S15b 拖动换位：进拖动态 ${ok(dragOn)} · 命中目标行 idx=${hitIdx} · 悬停目标高亮 ${ok(highlighted)} · 序变 baobap 首位 ${ok(names1.join('|') === 'baobap-chat-plugin|phebs|xiaohailing-aiops|fallback-proj')}（${names1.join(' → ')}） · localStorage 落显式序 ${ok(stored[0] === '/code/baobap-chat-plugin' && stored[1] === '/code/phebs' && !stored.includes('/code/fallback-proj'))}（${stored.join(',')}）`,
   );
+
+  // S15b2 把手点击（未位移）不换位：pointerdown+up 同点，序不变
+  const rowsB2 = dom.projectRows();
+  const g2 = gripOf(rowsB2[2])!; // xiaohailing 把手
+  const r2 = g2.getBoundingClientRect();
+  pe(g2, 'pointerdown', r2.left + 2, r2.top + 2);
+  await sleep(30);
+  pe(g2, 'pointerup', r2.left + 2, r2.top + 2);
+  await sleep(200);
+  const namesB2 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
+  log(`S15b2 把手点击不换位：序不变 ${ok(namesB2.join('|') === names1.join('|'))}`);
+
+  // S15b3 兜底行无把手不可拖（pointer 事件挂在把手上，兜底行没有把手=天然不可拖）
+  log(`S15b3 兜底行无把手 ${ok(!gripOf(dom.projectRows()[3]))}`);
 
   // ④ 显式序下会话再活动：项目行序不动（S14 已证 sessions 会重排，这里只看项目行）
   useAgentStore.getState().handleEvent({ type: 'streamDelta', sessionId: 'sess-x1a', seq: 0, delta: 'x ', channel: 'text' });

@@ -730,32 +730,70 @@ export const AgentSessionList = memo(function AgentSessionList({
   const blockedTotal = sessions.filter((s) => isBlockedStatus(s.status)).length;
   /** 运行中会话（2026-12-19）：项目行徽标口径——只兜折叠/「加载更多」收起的可见性缺口 */
   const runningOf = (list: AgentSessionMeta[]) => list.filter((s) => isRunningStatus(s.status));
-  /** 项目行拖动换位（2026-12-22 用户口径「支持用户自己拖动来排序」）：登记行可拖，
-   *  兜底行沉底不参与。松手即落 localStorage 显式序（覆盖加入顺序） */
-  const dragProjectHandlers = (idx: number) => ({
-    draggable: true,
-    onDragStart: (e: React.DragEvent) => {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', projectGroups[idx].path);
-      setDragState({ dragIdx: idx, overIdx: idx });
-    },
-    onDragOver: (e: React.DragEvent) => {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'move';
-      if (dragState && dragState.overIdx !== idx) setDragState({ ...dragState, overIdx: idx });
-    },
-    onDrop: (e: React.DragEvent) => {
-      e.preventDefault();
-      if (!dragState) return;
-      const { dragIdx } = dragState;
-      setDragState(null);
-      if (dragIdx === idx) return;
-      const next = moveProject(registeredPaths, dragIdx, idx);
-      persistProjectOrder(next);
-      useAgentStore.setState({ workspaces: next.map((p) => workspaces.find((w) => w.path === p)!) });
-    },
-    onDragEnd: () => setDragState(null),
-  });
+  /** 项目行拖动换位（2026-12-22 用户口径「支持用户自己拖动来排序」；2026-12-23 真机
+   *  报修「拖拽无用」改指针事件：Tauri 窗口缺省 dragDropEnabled=true 吞掉 HTML5
+   *  dragover/drop——夹具是 headless Chrome 没这层拦截所以假绿，见
+   *  shared/attachments/hooks.ts 同族注释）：登记行可拖，兜底行沉底不参与。
+   *  pointerdown 在把手上按下、位移超 4px 才进入拖动态（点击不误触）；move 时按指针
+   *  位置命中的项目行算 overIdx（不依赖 dragover 事件）；up 换位并落 localStorage
+   *  显式序（覆盖加入顺序） */
+  const dragRef = useRef<{ idx: number; startY: number; active: boolean; pointerId: number; over: number } | null>(null);
+  /** 列表滚动容器（拖动中自动滚动用） */
+  const scrollRef = useRef<HTMLDivElement>(null);
+  /** 拖动中指针贴容器上/下边缘时按贴近程度比例滚动（项目多时目标行常在视口外，
+   *  HTML5 DnD 自带这行为，指针自实现得补上） */
+  const autoScroll = (clientY: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const edge = 28;
+    let dy = 0;
+    if (clientY < r.top + edge) dy = -Math.ceil(((r.top + edge - clientY) / edge) * 12);
+    else if (clientY > r.bottom - edge) dy = Math.ceil(((clientY - (r.bottom - edge)) / edge) * 12);
+    if (dy !== 0) el.scrollTop += dy;
+  };
+  const onGripPointerDown = (idx: number) => (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    // 捕获指针：移出把手/窗口也能收到 move/up。合成事件（走查夹具）的 pointerId 无
+    // 对应活跃指针会抛 NotFoundError——捕获失败不影响拖拽逻辑（handler 挂在把手上，
+    // 夹具直接往把手派发），吞掉即可
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      /* 非真实指针 */
+    }
+    dragRef.current = { idx, startY: e.clientY, active: false, pointerId: e.pointerId, over: idx };
+  };
+  const onGripPointerMove = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    if (!d.active) {
+      if (Math.abs(e.clientY - d.startY) < 4) return; // 位移阈值：未超不进拖动态
+      d.active = true;
+      setDragState({ dragIdx: d.idx, overIdx: d.idx });
+    }
+    autoScroll(e.clientY);
+    // 按指针位置命中的项目行算目标（行 rect 含折叠会话区，用行头 span 命中更准）
+    const hit = (document.elementsFromPoint(e.clientX, e.clientY).find((el) => el.classList?.contains('bbc-agent-project-row')) as HTMLElement | undefined)
+      ?.dataset.projectIdx;
+    const over = hit === undefined ? -1 : Number(hit);
+    if (over >= 0 && over !== d.over) {
+      d.over = over;
+      setDragState({ dragIdx: d.idx, overIdx: over });
+    }
+  };
+  const onGripPointerUp = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d || d.pointerId !== e.pointerId) return;
+    if (!d.active) return; // 没进拖动态=点击，什么都不做
+    setDragState(null);
+    if (d.over === d.idx) return;
+    const next = moveProject(registeredPaths, d.idx, d.over);
+    persistProjectOrder(next);
+    useAgentStore.setState({ workspaces: next.map((p) => workspaces.find((w) => w.path === p)!) });
+  };
   /** 项目行活动徽标直达（与阻塞同款动作）：展开组、放开「加载更多」到目标行、选中 */
   const goActiveInProject = (g: ProjectGroup, target: AgentSessionMeta) => {
     setCollapsed((prev) => ({ ...prev, [g.path]: false }));
@@ -993,6 +1031,7 @@ export const AgentSessionList = memo(function AgentSessionList({
                   // 名称 → + → ⋯ → 折叠/展开箭头（antd 箭头恒最右）
                   <span
                     className="bbc-agent-project-row"
+                    data-project-idx={idx}
                     style={{
                       display: 'inline-flex',
                       verticalAlign: 'middle',
@@ -1009,7 +1048,6 @@ export const AgentSessionList = memo(function AgentSessionList({
                         : {}),
                       ...(dragState?.dragIdx === idx ? { opacity: 0.4 } : {}),
                     }}
-                    {...(g.id ? dragProjectHandlers(idx) : {})}
                     title={displayPath(g.path)}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -1017,12 +1055,19 @@ export const AgentSessionList = memo(function AgentSessionList({
                       setCtx({ kind: 'project', g, anchor: { x: e.clientX, y: e.clientY } });
                     }}
                   >
-                    {/* 拖动把手（2026-12-22）：登记行可拖换位；兜底行无把手 */}
+                    {/* 拖动把手（2026-12-22）：登记行可拖换位；兜底行无把手。指针事件
+                        自实现拖拽（2026-12-23 真机报修「拖拽无用」：Tauri 窗口缺省
+                        dragDropEnabled 吞 HTML5 dragover/drop）；touch-action none 防触控
+                        滚动抢事件，user-select none 防拖动中选中文字 */}
                     {g.id ? (
                       <span
                         data-testid="agent-project-grip"
                         title="拖动调整项目顺序"
-                        style={{ display: 'inline-flex', color: token.colorTextQuaternary, flexShrink: 0, cursor: 'grab', marginInlineEnd: 2 }}
+                        style={{ display: 'inline-flex', color: token.colorTextQuaternary, flexShrink: 0, cursor: 'grab', marginInlineEnd: 2, touchAction: 'none', userSelect: 'none' }}
+                        onPointerDown={onGripPointerDown(idx)}
+                        onPointerMove={onGripPointerMove}
+                        onPointerUp={onGripPointerUp}
+                        onPointerCancel={onGripPointerUp}
                       >
                         <GripVertical size={13} aria-hidden />
                       </span>
@@ -1201,7 +1246,7 @@ export const AgentSessionList = memo(function AgentSessionList({
         ) : null}
       </Flex>
       {createError ? <Alert type="error" showIcon message={createError} style={{ margin: '8px 12px 0' }} /> : null}
-      <div style={{ flex: 1, overflowY: 'auto', minHeight: 0, padding: '4px 0' }}>
+      <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', minHeight: 0, padding: '4px 0' }}>
         <ConfigProvider
           theme={{
             components: {
