@@ -222,13 +222,6 @@ export const PermissionControls = memo(function PermissionControls({
           </Typography.Text>
         ) : null}
       </div>
-
-      <div style={{ display: 'flex', gap: 8, marginTop: 4, flexShrink: 0 }}>
-        <Button onClick={doAllow}>允许</Button>
-        <Button variant="secondary" onClick={doDeny}>
-          拒绝
-        </Button>
-      </div>
     </div>
   );
 

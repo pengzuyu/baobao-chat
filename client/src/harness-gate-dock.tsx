@@ -251,8 +251,11 @@ async function runAll() {
   const a0 = acts();
   const inBodyScroller = !!a0 && !!body2.querySelector('[data-testid="gate-scrollable"]')?.contains(a0);
   const fullyVisible = !!a0 && a0.getBoundingClientRect().bottom <= dk!.getBoundingClientRect().bottom + 0.5;
+  // 「允许/拒绝」全卡只出一行（2026-12-22 用户报修「两行」）：旧平铺按钮行随 footer
+  // 形态漏删会残留在滚动层里，与固定底栏成对出现
+  const allowBtns = [...dk!.querySelectorAll('button')].filter((b) => (b.textContent ?? '').replace(/\s+/g, '') === '允许');
   log(
-    `P2b 允许/拒绝固定卡底：按钮层独立于滚动层 ${ok(!!a0 && !inBodyScroller)} · 完全可见 ${ok(fullyVisible)} · gate-scrollable 在位 ${ok(!!body2.querySelector('[data-testid="gate-scrollable"]'))}`,
+    `P2b 允许/拒绝固定卡底：按钮层独立于滚动层 ${ok(!!a0 && !inBodyScroller)} · 完全可见 ${ok(fullyVisible)} · gate-scrollable 在位 ${ok(!!body2.querySelector('[data-testid="gate-scrollable"]'))} · 「允许」全卡仅一行 ${ok(allowBtns.length === 1)} （${allowBtns.length} 个）`,
   );
 
   // P3 吸底：最新输出（工具卡指引行）完整可见且在对话框上方
