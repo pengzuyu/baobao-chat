@@ -13,14 +13,37 @@ function safeHref(url: string): string | null {
   return null;
 }
 
+/** 剥离 URL 尾部的包裹符号与句读标点，返回 (干净 URL, 余尾)。收尾 `)`/`]` 若在
+ * URL 内无配对（wiki 类 a_(b) 路径配对括号保留）剥出；引号/中文标点恒剥出。 */
+function trimBareUrl(url: string): [string, string] {
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if ('"\'）】》」』。，、；：！？'.includes(ch)) { end -= 1; continue; }
+    if (ch === ')' || ch === ']') {
+      // 含收尾括号在内计数，open < 0 = 该括号在 URL 内无配对 → 属外层包裹
+      let open = 0;
+      for (let k = 0; k < end; k += 1) {
+        const c = url[k];
+        if (c === '(' || c === '[') open += 1;
+        else if (c === ')' || c === ']') open -= 1;
+      }
+      if (open < 0) { end -= 1; continue; }
+    }
+    break;
+  }
+  return [url.slice(0, end), url.slice(end)];
+}
+
 /** 行内标记渲染：`code` → <code>，**bold** → <strong>，*em* → <em>，
- * ~~del~~ → <del>，[text](url) → <a target=_blank>，![alt](url) → <img>（D24）。
+ * ~~del~~ → <del>，[text](url) → <a target=_blank>，![alt](url) → <img>（D24），
+ * 裸 URL（https://… 无包装）→ 自动成链（safeHref 白名单同款锚）。
  * em 的环视断言（lookbehind）拒绝 `2*3*4` 类运算式误判：开/闭星号紧邻单词字符不匹配。
  * blockImages=true 时图片渲染为占位块不加载（D39：插件 readme 防 beacon——
  * 不可信内容的远程图片一拉即回拨第三方，安装意愿/IP 泄露）。 */
 export function renderInline(text: string, keyPrefix: string, blockImages = false): ReactNode[] {
   const out: ReactNode[] = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|(?<![\w*])\*(?!\s)([^*]+?)(?<!\s)\*(?![\w*])|!?\[[^\]]*\]\([^)\s]+\))/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|(?<![\w*])\*(?!\s)([^*]+?)(?<!\s)\*(?![\w*])|!?\[[^\]]*\]\([^)\s]+\)|https?:\/\/[A-Za-z0-9\-._~!$&'()*+,;=:@/?#%[\]]+)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let i = 0;
@@ -50,7 +73,7 @@ export function renderInline(text: string, keyPrefix: string, blockImages = fals
         out.push(token);
       }
     } else {
-      // 链接 [text](url)
+      // 链接 [text](url)；不命中即裸 URL（token 由主正则保证 https?:// 开头）
       const lm = /^\[([^\]]*)\]\(([^)\s]+)\)$/.exec(token);
       if (lm) {
         const href = safeHref(lm[2]);
@@ -58,7 +81,12 @@ export function renderInline(text: string, keyPrefix: string, blockImages = fals
           ? <a key={`${keyPrefix}-a${i}`} className="agent-md__a" href={href} target="_blank" rel="noreferrer noopener">{lm[1] || href}</a>
           : token);
       } else {
-        out.push(token);
+        const [u, tail] = trimBareUrl(token);
+        const href = safeHref(u);
+        out.push(href
+          ? <a key={`${keyPrefix}-a${i}`} className="agent-md__a" href={href} target="_blank" rel="noreferrer noopener">{u}</a>
+          : token);
+        if (tail) out.push(tail);
       }
     }
     last = m.index + token.length;

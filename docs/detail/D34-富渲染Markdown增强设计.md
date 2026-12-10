@@ -35,7 +35,7 @@
 
 ### 3.4 行内渲染共用（mdInline.tsx）
 
-renderInline/safeHref 自 MarkdownText 抽出（MdTable 单元格复用），避免 MdTable↔MarkdownText 循环依赖。
+renderInline/safeHref 自 MarkdownText 抽出（MdTable 单元格复用），避免 MdTable↔MarkdownText 循环依赖。裸 URL 自动成链（2026-12-22）：agent 常直接输出不带 `[text](url)` 包装的 `https://…`，主正则补 RFC3986 字符集备选分支，复用 safeHref 白名单与 `.agent-md__a` 样式；尾部剥离中文引号/句读标点与收尾无配对括号（wiki 类 `a_(b)` 配对保留）；裸 CJK 非法 URL 字符故截断（百分号编码的完整成链）。走查夹具 harness-md-links 14 断言。
 
 ### 3.5 hljs 主题（global.css）
 

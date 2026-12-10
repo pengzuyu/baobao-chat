@@ -1160,6 +1160,8 @@ body.bbc-col-resizing {
 .agent-md__a {
   color: var(--bbc-primary);
   text-decoration: none;
+  /* agent 输出的长链接（无空格可断行点）不撑破容器 */
+  word-break: break-all;
 }
 
 .agent-md__a:hover {
