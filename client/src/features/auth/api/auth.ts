@@ -5,6 +5,7 @@
 
 import { ApiError, getErrorText, http } from '../../../shared/api/http';
 import { DEVICE_NAME } from '../../../shared/brand';
+import type { CharReading } from '../../../shared/ui/ReadingPicker';
 
 /** 是否使用内置桩数据（默认连真实后端；显式 VITE_USE_MOCK=1 才走桩——D18 翻转） */
 export const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK === '1';
@@ -133,15 +134,18 @@ export async function apiSearchUsers(q: string, cursor?: string, limit = 20): Pr
 
 /**
  * 自助注册：姓名+自设口令 → 服务端自动生成工号（拼音基名+重名递增）；
+ * readings=多音字读音选择（预览候选选择器回传，省略=默认读音）；
  * 注册用户不挂部门=虚拟「未分组」（管理员后续调整）。返回分配的工号（登录账号）。
  */
 export interface RegisterResult {
   employee_no: string;
   /** 邮箱=工号@BBC_MAIL_DOMAIN（服务端自动生成，与批量导入/单建同口径） */
   email: string;
+  /** 姓名每个字的读音候选（多音字选择器渲染；符号跳过、复姓整体一个单元） */
+  chars?: CharReading[];
 }
 
-export async function apiRegister(displayName: string, password: string): Promise<RegisterResult> {
+export async function apiRegister(displayName: string, password: string, readings?: number[]): Promise<RegisterResult> {
   if (USE_MOCK) {
     await delay(400);
     const empno = `mock-${displayName.toLowerCase()}`;
@@ -151,19 +155,22 @@ export async function apiRegister(displayName: string, password: string): Promis
   return http.post<RegisterResult>('/auth/register', {
     display_name: displayName,
     password,
+    ...(readings && readings.length ? { readings } : {}),
   });
 }
 
 /** 工号/邮箱预览（2026-11-26 注册表单动态展示）：输入姓名防抖调用——服务端按当前库内
  *  同名情况给出「将分配」值（真实查重递增，与注册同路径）。预览不占用：并发同名窗口
- *  以注册回执为准；生僻字等场景 4xx，前端降级占位 */
-export async function apiEmpnoPreview(name: string): Promise<RegisterResult> {
+ *  以注册回执为准；生僻字等场景 4xx，前端降级占位。readings=读音选择（多音字选择器回传）；
+ *  响应带 chars 候选供选择器渲染（2026-12-24） */
+export async function apiEmpnoPreview(name: string, readings?: number[]): Promise<RegisterResult> {
   if (USE_MOCK) {
     await delay(150);
     const empno = `mock-${name.toLowerCase()}`;
     return { employee_no: empno, email: `${empno}@bbc.io` };
   }
   const params = new URLSearchParams({ name });
+  readings?.forEach((r) => params.append('readings', String(r)));
   return http.get<RegisterResult>(`/auth/empno-preview?${params}`);
 }
 

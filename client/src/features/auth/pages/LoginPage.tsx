@@ -31,6 +31,7 @@ import type { InputRef } from 'antd';
 import { Navigate } from 'react-router-dom';
 import { errText, getErrorText } from '../../../shared/api/http';
 import { Logo } from '../../../shared/ui/Logo';
+import { ReadingPicker, hasMultiReading } from '../../../shared/ui/ReadingPicker';
 import { APP_NAME, COPYRIGHT, TAGLINE } from '../../../shared/brand';
 import { useAuthStore } from '../store/auth';
 import { apiEmpnoPreview, apiRegister, apiSetupStatus, type RegisterResult, type UserCard } from '../api/auth';
@@ -197,6 +198,12 @@ export function LoginPage() {
   // 工号/邮箱动态预览（2026-11-26）：输入姓名防抖拉取「将分配」值（服务端真实查重），
   // 生僻字/请求失败降级 null 占位；注册瞬间仍以服务端回执为准（并发同名窗口）
   const [empnoPreview, setEmpnoPreview] = useState<RegisterResult | null>(null);
+  // 多音字读音选择（2026-12-24）：null=未选（姓名变了即作废，回默认读音）；用户在候选
+  // 选择器里选定后随预览/注册一起回传，服务端按所选拼回工号。只选不改——不开放手填
+  const [readings, setReadings] = useState<number[] | null>(null);
+  useEffect(() => {
+    setReadings(null);
+  }, [regName]);
   useEffect(() => {
     const name = regName.trim();
     if (!name) {
@@ -205,7 +212,7 @@ export function LoginPage() {
     }
     let alive = true;
     const timer = setTimeout(() => {
-      apiEmpnoPreview(name)
+      apiEmpnoPreview(name, readings ?? undefined)
         .then((r) => {
           if (alive) setEmpnoPreview(r);
         })
@@ -217,7 +224,7 @@ export function LoginPage() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [regName]);
+  }, [regName, readings]);
 
   const submitRegister = async () => {
     if (regBusy) return;
@@ -237,7 +244,7 @@ export function LoginPage() {
     setRegBusy(true);
     setRegError('');
     try {
-      const result = await apiRegister(name, regPwd);
+      const result = await apiRegister(name, regPwd, readings ?? undefined);
       setRegisteredEmpno(result.employee_no);
       setRegisteredEmail(result.email);
       setMode('registered');
@@ -374,6 +381,13 @@ export function LoginPage() {
                 data-testid="register-name"
               />
             </Form.Item>
+            {/* 多音字读音候选（2026-12-24）：姓名里有多音字才出行——每字一个下拉、默认姓氏读音；
+                用户只选不改，工号/邮箱随所选拼回。无多音字整行不渲染 */}
+            {hasMultiReading(empnoPreview?.chars) ? (
+              <Form.Item label="多音字读音（按实际读法选）" style={{ marginBottom: 12 }}>
+                <ReadingPicker chars={empnoPreview?.chars} choices={readings} onChange={setReadings} />
+              </Form.Item>
+            ) : null}
             {/* 工号/邮箱预览入框（2026-11-26）：输入姓名即动态显示「将分配」的真实值
                 （服务端查重递增），只读不可改；预览仅供参考——并发同名以注册回执为准 */}
             <Form.Item label="工号（自动生成，登录账号）">

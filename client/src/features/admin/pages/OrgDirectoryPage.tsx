@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { ApiError, getErrorText, errText } from '../../../shared/api/http';
 import { useMailDomain } from '../../../shared/publicConfig';
+import { ReadingPicker, hasMultiReading, type CharReading } from '../../../shared/ui/ReadingPicker';
 import { Button } from '../../../shared/ui/Button';
 import { ImportUsersModal, flattenTree } from '../components/ImportUsersModal';
 import { SplitCollapseTab, SplitHandle, useCollapsibleSplit } from '../../../shared/ui/Splitter';
@@ -100,6 +101,10 @@ function CreateUserModal({
   const [name, setName] = useState('');
   const [empno, setEmpno] = useState('');
   const [empnoDirty, setEmpnoDirty] = useState(false);
+  // 多音字读音（2026-12-24）：候选随工号建议一起回来；管理员选定后重取建议覆盖工号
+  // （手改过工号则不动——手改仍兜底生僻字/非拼音场景）
+  const [readings, setReadings] = useState<number[] | null>(null);
+  const [readingChars, setReadingChars] = useState<CharReading[] | null>(null);
   // 邮箱前缀（统一后缀制：前缀@部署后缀；未手改时前缀跟随工号）
   const [emailPrefix, setEmailPrefix] = useState('');
   // 统一后缀（2026-11-26 部署侧单源）：运行时取；未取到时提交不发邮箱字段
@@ -119,22 +124,31 @@ function CreateUserModal({
     void fetchRoles().then(setRoles).catch(() => setRoles([]));
   }, [open, deptId]);
 
-  // 工号建议：姓名变化且管理员未手改工号时跟随刷新（多音字/生僻字手改兜底）
+  // 工号建议：姓名变化且管理员未手改工号时跟随刷新（多音字读音选定同样触发）；
+  // 生僻字/纯符号手改兜底。姓名变了读音选择作废回默认
+  useEffect(() => {
+    setReadings(null);
+  }, [name]);
   useEffect(() => {
     if (!open || empnoDirty) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setEmpno('');
+      setReadingChars(null);
       return;
     }
     let alive = true;
-    void suggestEmpno(trimmed)
-      .then((s) => alive && setEmpno(s))
+    void suggestEmpno(trimmed, readings ?? undefined)
+      .then((r) => {
+        if (!alive) return;
+        setEmpno(r.empno);
+        setReadingChars(r.chars ?? null);
+      })
       .catch(() => alive && setEmpno(''));
     return () => {
       alive = false;
     };
-  }, [open, name, empnoDirty]);
+  }, [open, name, empnoDirty, readings]);
 
   // 邮箱前缀默认跟随工号（工号建议刷新/重新生成/手改均联动；手改过前缀则不再跟随）
   useEffect(() => {
@@ -143,8 +157,9 @@ function CreateUserModal({
 
   const regenerate = () => {
     setEmpnoDirty(false);
+    setReadings(null);
     const trimmed = name.trim();
-    if (trimmed) void suggestEmpno(trimmed).then(setEmpno).catch(() => undefined);
+    if (trimmed) void suggestEmpno(trimmed).then((r) => setEmpno(r.empno)).catch(() => undefined);
   };
 
   const submit = async () => {
@@ -194,6 +209,11 @@ function CreateUserModal({
       <Space direction="vertical" size={4} style={{ width: '100%', marginTop: 8 }}>
         <Typography.Text>姓名 *</Typography.Text>
         <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="真实姓名（≤50 字）" data-testid="create-user-name" />
+        {/* 多音字读音候选（2026-12-24）：姓名含多音字才出行，每字一个下拉默认姓氏读音；
+            管理员只选不改，选定即按所选拼回工号（手改过工号则不联动） */}
+        {hasMultiReading(readingChars) ? (
+          <ReadingPicker chars={readingChars} choices={readings} onChange={setReadings} />
+        ) : null}
         <Flex align="center" gap={8}>
           <Typography.Text>工号 *（登录账号）</Typography.Text>
           <AntdButton type="text" size="small" onClick={regenerate} title="按姓名重新生成拼音建议">
@@ -351,6 +371,33 @@ function RenameUserModal({
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [err, setErr] = useState('');
+  // 新工号预览 + 多音字读音候选（2026-12-24）：姓名变化防抖取「将重置为」的工号，
+  // 管理员在候选里选定读音即按所选拼回；保存时 readings 一并回传服务端
+  const [readings, setReadings] = useState<number[] | null>(null);
+  const [preview, setPreview] = useState<{ empno: string; chars?: CharReading[] } | null>(null);
+  // 统一邮箱后缀（单建弹窗同源）：新邮箱前端拼 = 新工号@后缀，不另拉服务端
+  const mailDomain = useMailDomain();
+  useEffect(() => {
+    setReadings(null);
+  }, [name]);
+  useEffect(() => {
+    if (!open) return;
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setPreview(null);
+      return;
+    }
+    let alive = true;
+    const timer = setTimeout(() => {
+      suggestEmpno(trimmed, readings ?? undefined)
+        .then((r) => alive && setPreview(r))
+        .catch(() => alive && setPreview(null));
+    }, 300);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [open, name, readings]);
 
   useEffect(() => {
     if (!open) return;
@@ -363,7 +410,7 @@ function RenameUserModal({
     setErr('');
     setSubmitting(true);
     try {
-      const u = await renameUser(user.id, name.trim());
+      const u = await renameUser(user.id, name.trim(), readings ?? undefined);
       onRenamed(u);
     } catch (e) {
       setErr(errText(e, '改名失败，请稍后重试'));
@@ -403,9 +450,30 @@ function RenameUserModal({
           onPressEnter={() => name.trim() && void submit()}
           data-testid="rename-user-name"
         />
+        {/* 多音字读音候选（2026-12-24）：姓名含多音字才出行，每字一个下拉默认姓氏读音；
+            管理员只选不改，选定即按所选拼回新工号 */}
+        {hasMultiReading(preview?.chars) ? (
+          <ReadingPicker chars={preview?.chars} choices={readings} onChange={setReadings} />
+        ) : null}
+        {/* 新工号/邮箱只读预览（与注册页同款）：工号随姓名+读音联动（服务端查重递增、
+            本人旧工号不阻塞候选），邮箱=工号@统一后缀前端拼 */}
+        <Typography.Text>新工号（登录账号，自动重置）</Typography.Text>
+        <Input
+          value={preview?.empno ?? ''}
+          placeholder="输入姓名后自动生成"
+          disabled
+          data-testid="rename-user-empno-preview"
+        />
+        <Typography.Text>新邮箱（自动重置）</Typography.Text>
+        <Input
+          value={preview?.empno && mailDomain ? `${preview.empno}@${mailDomain}` : ''}
+          placeholder="输入姓名后自动生成"
+          disabled
+          data-testid="rename-user-email-preview"
+        />
         <Typography.Text type="secondary">
-          保存后按注册同款规则自动重置：工号=姓名全拼（重名两位补零递增）、邮箱=工号@统一后缀。
-          工号即登录账号——改后需用新工号登录（已登录会话不受影响），旧工号将释放。
+          工号=姓名全拼（重名两位补零递增）、邮箱=工号@统一后缀。工号即登录账号——改后需用新工号登录
+          （已登录会话不受影响），旧工号将释放。
         </Typography.Text>
         {err ? <Alert type="error" showIcon message={err} /> : null}
       </Space>

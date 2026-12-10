@@ -8,6 +8,7 @@
  */
 
 import { ApiError, http } from '../../../shared/api/http';
+import type { CharReading } from '../../../shared/ui/ReadingPicker';
 import type {
   AdminDashboard,
   AdminUser,
@@ -94,14 +95,18 @@ export async function restoreUser(userId: string): Promise<AdminUser> {
   return http.post<AdminUser>(`/admin/users/${encodeURIComponent(userId)}/restore`);
 }
 
-/** 改名并按注册同款规则重置登录账号（PATCH {display_name}；服务端重生成工号/邮箱，响应含新登录账号） */
-export async function renameUser(userId: string, displayName: string): Promise<AdminUser> {
+/** 改名并按注册同款规则重置登录账号（PATCH {display_name, readings?}；服务端按所选
+ *  读音重生成工号/邮箱，响应含新登录账号）。readings=多音字读音选择（弹窗候选选择器回传） */
+export async function renameUser(userId: string, displayName: string, readings?: number[]): Promise<AdminUser> {
   if (USE_MOCK) {
     await delay(300);
     const pinyin = displayName.trim().toLowerCase() || 'user';
     return { id: userId, employee_no: pinyin, display_name: displayName.trim(), email: `${pinyin}@bbc.io`, status: 1, scopes: [] };
   }
-  return http.patch<AdminUser>(`/admin/users/${encodeURIComponent(userId)}`, { display_name: displayName });
+  return http.patch<AdminUser>(`/admin/users/${encodeURIComponent(userId)}`, {
+    display_name: displayName,
+    ...(readings && readings.length ? { readings } : {}),
+  });
 }
 
 /** Agent 工具策略只读快照 */
@@ -533,11 +538,14 @@ export async function createUser(input: CreateUserInput): Promise<AdminUser> {
   return http.post<AdminUser>('/admin/users', input);
 }
 
-/** 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增） */
-export async function suggestEmpno(name: string): Promise<string> {
-  if (USE_MOCK) return `suggest${Date.now() % 1000}`;
-  const data = await http.get<{ empno: string }>(`/admin/users/empno-suggest?name=${encodeURIComponent(name)}`);
-  return data.empno;
+/** 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增）。readings=多音字读音选择；
+ *  响应带 chars 候选供弹窗渲染读音选择器（2026-12-24） */
+export async function suggestEmpno(name: string, readings?: number[]): Promise<{ empno: string; chars?: CharReading[] }> {
+  if (USE_MOCK) return { empno: `suggest${Date.now() % 1000}` };
+  const params = new URLSearchParams({ name });
+  readings?.forEach((r) => params.append('readings', String(r)));
+  const data = await http.get<{ empno: string; chars?: CharReading[] }>(`/admin/users/empno-suggest?${params}`);
+  return { empno: data.empno, chars: data.chars };
 }
 
 // ── 部门成员管理（D10：user_dept 挂/卸/查）──
