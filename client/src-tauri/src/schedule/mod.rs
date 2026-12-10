@@ -55,8 +55,8 @@ fn process_alive(pid: i32) -> bool {
 #[cfg(target_os = "windows")]
 fn process_alive(pid: i32) -> bool {
     pid > 0 && unsafe {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE};
+        use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
         // OpenProcess 失败=进程不存在（或无权限——同用户进程不会发生）；拿到句柄后
         // GetExitCodeProcess 仍报 STILL_ACTIVE 才算活
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) {
