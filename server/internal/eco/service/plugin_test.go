@@ -666,6 +666,124 @@ func TestPluginManifestJSONRoundtrip(t *testing.T) {
 	}
 }
 
+// voicePack 纯扩展块包（无传统组件）：只有清单 + ui/ 下音频，声明 bbc.ext.voice
+func voicePack(ext string) map[string]string {
+	manifest := `{"name":"voice-cute","version":"1.0.0","description":"可爱风语音包",
+		"bbc":{"displayName":"可爱风","ext":` + ext + `}}`
+	return map[string]string{
+		".bbc-plugin/plugin.json": manifest,
+		"ui/sounds/msg.mp3":       "ID3fake",
+		"ui/sounds/done.mp3":      "ID3fake",
+	}
+}
+
+// bbc.ext 透传（2026-12-24 拍板「市场只管最关键的，其余客户端自己来」）：
+// 纯 ext 包可发布、快照原样带 ext、components.ext 计数、传统组件全 0
+func TestValidatePluginPackage_ExtPassThrough(t *testing.T) {
+	ext := `{"voice":{"assets":true,"events":{"message":"ui/sounds/msg.mp3","done":"ui/sounds/done.mp3"}}}`
+	vr, err := validatePluginPackage(zipOf(t, voicePack(ext)))
+	if err != nil {
+		t.Fatalf("纯 ext 包被拒: %v", err)
+	}
+	m := vr.Manifest
+	if m.Components.Ext != 1 || m.Components.Skills+m.Components.McpServers+m.Components.UI != 0 {
+		t.Fatalf("components 统计错: %+v", m.Components)
+	}
+	voice, ok := m.Ext["voice"]
+	if !ok || !strings.Contains(string(voice), `"assets":true`) {
+		t.Fatalf("ext.voice 未原样透传: %s", string(voice))
+	}
+	// 往返：Ext 经 jsonb 文本列存取不丢
+	b, _ := json.Marshal(m)
+	var back PluginManifest
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if len(back.Ext) != 1 || string(back.Ext["voice"]) != string(voice) {
+		t.Fatalf("ext 往返不一致: %+v", back.Ext)
+	}
+}
+
+// ext 块的硬边界：kind 非法 / 值非对象 / 超条数——这些是「夹带通道」防线，不是类型白名单
+func TestValidatePluginPackage_ExtRejects(t *testing.T) {
+	badKind := `{"Bad Kind":{"a":1}}`
+	notObject := `{"voice":"just a string"}`
+	nullBody := `{"voice":null}`
+	many := "{"
+	for i := 0; i < pluginMaxExtBlocks+1; i++ {
+		if i > 0 {
+			many += ","
+		}
+		many += fmt.Sprintf(`"k%d":{"x":1}`, i)
+	}
+	many += "}"
+	cases := []struct {
+		name string
+		ext  string
+		want string
+	}{
+		{"kind非法", badKind, "kind 非法"},
+		{"值非对象", notObject, "须为 JSON 对象"},
+		{"值为null", nullBody, "须为 JSON 对象"},
+		{"块数超限", many, "块数超限"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := validatePluginPackage(zipOf(t, voicePack(c.ext)))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("应拒「%s」: %v", c.want, err)
+			}
+		})
+	}
+	// 空 ext 对象 = 没有组件（与「空插件」同拒）
+	if _, err := validatePluginPackage(zipOf(t, voicePack(`{}`))); err == nil || !strings.Contains(err.Error(), "未携带任何组件") {
+		t.Fatalf("空 ext 应按空插件拒: %v", err)
+	}
+}
+
+// ext.assets=true 的包走大档：同一份 11MB 音频，不带 assets 被小档静默截断（旧行为），
+// 带 assets 完整解包入库——资源完整性是放宽档存在的意义
+func TestValidatePluginPackage_ExtAssetsTier(t *testing.T) {
+	big := strings.Repeat("A", 11<<20) // 11MB 原始，deflate 后很小；小档 LimitReader 截到 10MB
+	files := func(assets bool) map[string]string {
+		ext := `{"voice":{"events":{}}}`
+		if assets {
+			ext = `{"voice":{"assets":true,"events":{}}}`
+		}
+		m := voicePack(ext)
+		m["ui/sounds/big.mp3"] = big
+		return m
+	}
+	if _, err := validatePluginPackage(zipOf(t, files(false))); err != nil {
+		t.Fatal("小档应放行（超限文件被静默截断，旧行为）: " + err.Error())
+	}
+	if _, err := validatePluginPackage(zipOf(t, files(true))); err != nil {
+		t.Fatalf("assets=true 应走大档放行: %v", err)
+	}
+}
+
+// catalog component=<ext kind>：纯语音包能被 component=voice 检索到；非法标识 400
+func TestPluginCatalog_ComponentExtKind(t *testing.T) {
+	svc := newPluginSvc(t)
+	ctx := context.Background()
+	ext := `{"voice":{"assets":true,"events":{"message":"ui/sounds/msg.mp3"}}}`
+	if _, err := svc.UploadPlugin(ctx, 1, "9", zipOf(t, voicePack(ext)), "首版", PluginPolicyRecommend); err != nil {
+		t.Fatalf("语音包上传失败: %v", err)
+	}
+	if err := svc.PublishPluginVersion(ctx, 1, "voice-cute", "1.0.0"); err != nil {
+		t.Fatalf("发布失败: %v", err)
+	}
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "voice"); len(l) != 1 || l[0].PluginID != "voice-cute" {
+		t.Fatalf("component=voice 应命中语音包: %+v", l)
+	}
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "skill"); len(l) != 0 {
+		t.Fatal("component=skill 不应命中纯语音包")
+	}
+	if _, err := svc.PluginCatalog(ctx, 1, "7", "", "", "bad kind"); err == nil {
+		t.Fatal("component 非法标识应 400")
+	}
+}
+
 // 方案 A（2026-11-13 拍板）：个人插件可见性/归属/审核流转
 func TestPluginPersonalSandbox(t *testing.T) {
 	svc := newPluginSvc(t)

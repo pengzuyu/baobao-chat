@@ -4,14 +4,20 @@
  * 通知（notify.ts 静默），红点保留；IM 桌面通知触发点随通知中心深度接（登记）。
  * 六态：loading / error 重试 / ok 服务端态即时保存（乐观更新+失败回滚）。
  * D26-O3：卡片壳→Card、行→List.Item、错误条→Alert（settings-* 退役）。
+ * 2026-12-24 加「语音提醒」卡：设备级偏好（localStorage，shared/voice/voicePref），
+ * 不走服务端——开关/语音包下拉/逐事件试听。
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Card, List, Select, Space, Switch, Typography } from 'antd';
+import { Volume2 } from 'lucide-react';
 import { ApiError, getErrorText, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { fetchNotifyPref, patchNotifyPref, type NotifyPref } from '../api/notifyPref';
+import { useVoicePref } from '../../../shared/voice/voicePref';
+import { useVoicePacksSync, playVoice } from '../../../shared/voice/playVoice';
+import { VOICE_EVENTS, VOICE_EVENT_LABELS, voiceDeclOf } from '../../../shared/voice/voicePack';
 
 const DEFAULT_PREF: NotifyPref = { msg_notify: true, mention_notify: true, dnd_range: 'off' };
 
@@ -144,6 +150,84 @@ export function NotificationSettingsPage() {
           )}
         />
       </Card>
+
+      <VoiceCard />
     </div>
+  );
+}
+
+/** 语音提醒卡（设备级，localStorage）：开关 + 语音包下拉 + 逐事件试听 */
+function VoiceCard() {
+  const { enabled, pack, setEnabled, setPack } = useVoicePref();
+  const packs = useVoicePacksSync();
+
+  const options = [
+    { value: 'default', label: '默认提示音' },
+    ...packs.map((p) => ({
+      value: p.pluginId,
+      label: voiceDeclOf(p.manifest)?.title ?? p.manifest.displayName ?? p.pluginId,
+    })),
+  ];
+  const selected = packs.find((p) => p.pluginId === pack);
+  const missing = pack !== 'default' && !selected;
+
+  return (
+    <Card size="small" style={{ marginTop: 16 }} data-testid="voice-card">
+      <List
+        size="small"
+        split
+        dataSource={[
+          {
+            key: 'voice-enabled',
+            name: '语音提醒',
+            desc: '新消息 / 需要审批 / Agent 提问 / 会话完成时播放提示音',
+            control: <Switch checked={enabled} size="small" onChange={setEnabled} data-testid="voice-enabled" />,
+          },
+          {
+            key: 'voice-pack',
+            name: '语音包',
+            desc: missing
+              ? '所选语音包已卸载，播放时回落默认提示音'
+              : '插件市场「语音包」分类可安装更多；包缺某事件的音时回落默认',
+            control: (
+              <Select
+                size="small"
+                style={{ width: 200 }}
+                value={missing ? 'default' : pack}
+                onChange={setPack}
+                options={options}
+                disabled={!enabled}
+                data-testid="voice-pack-select"
+              />
+            ),
+          },
+        ]}
+        renderItem={(row) => (
+          <List.Item key={row.key} actions={[row.control]}>
+            <div>
+              <div>{row.name}</div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {row.desc}
+              </Typography.Text>
+            </div>
+          </List.Item>
+        )}
+      />
+      <Space size={4} wrap style={{ marginTop: 8 }}>
+        {VOICE_EVENTS.map((ev) => (
+          <Button
+            key={ev}
+            variant="secondary"
+            size="small"
+            disabled={!enabled}
+            onClick={() => playVoice(ev)}
+            icon={<Volume2 size={13} aria-hidden />}
+            data-testid={`voice-preview-${ev}`}
+          >
+            {VOICE_EVENT_LABELS[ev]}
+          </Button>
+        ))}
+      </Space>
+    </Card>
   );
 }

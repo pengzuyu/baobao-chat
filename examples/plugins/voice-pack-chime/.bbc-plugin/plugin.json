@@ -1,0 +1,22 @@
+{
+  "name": "voice-pack-chime",
+  "version": "0.1.0",
+  "description": "清脆铃声语音包：新消息/需要审批/Agent 提问/会话完成四种事件音（示例——语音包 = 一个带 bbc.ext.voice 声明的普通插件）",
+  "author": { "name": "BaobaoChat" },
+  "bbc": {
+    "displayName": "铃声语音包",
+    "category": "other",
+    "ext": {
+      "voice": {
+        "title": "清脆铃声",
+        "assets": true,
+        "events": {
+          "message": "ui/sounds/message.mp3",
+          "permission": "ui/sounds/permission.mp3",
+          "clarify": "ui/sounds/clarify.mp3",
+          "done": "ui/sounds/done.mp3"
+        }
+      }
+    }
+  }
+}

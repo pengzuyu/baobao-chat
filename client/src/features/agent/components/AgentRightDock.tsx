@@ -8,14 +8,16 @@
  *   直播 sideStreams[runId] / run.history 回放
  * - 右上角（tab 条尾部）收起按钮 → dockCollapsed；展开入口在中栏 header 最右
  * - 宽度由页面拖拽分界条控制（useSplitWidth side='right'），本组件不管宽
- * - **插件视图 tab（D45 §5.3）**：工作台级、不属于任何会话，切会话保留；tab 条尾部带「+」
- *   列出可开的视图。切 tab 不销毁只隐藏，隐藏实例上限 3 个，超出的按最近可见淘汰
- *   （淘汰前让视图存状态）。没有 tab 时可从工作台头部按钮展开「添加视图」空态
+ * - **插件视图 tab（D45 §5.3）**：工作台级、不属于任何会话，切会话保留；tab 条尾部带「+」。
+ *   2026-12-24 用户口径：「+」不再弹小下拉（插件多了放不下）——点开右坞整面板的
+ *   视图清单（与「没有 tab 时的空态」同内容同面积），选中开 tab、返回钮/选中后回页签。
+ *   切 tab 不销毁只隐藏，隐藏实例上限 3 个，超出的按最近可见淘汰
+ *   （淘汰前让视图存状态）。没有 tab 时可从工作台头部按钮展开同一空态
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Dropdown, Tabs, Tag, Typography, theme, type MenuProps } from 'antd';
-import { PanelRightClose, Plus } from 'lucide-react';
+import { Button, Tabs, Tag, Typography, theme } from 'antd';
+import { ArrowLeft, PanelRightClose, Plus } from 'lucide-react';
 import { dockTabInSession, useAgentStore, type DockTab, type StreamItem } from '../store/agent';
 import type { AgentSessionMeta, RunInfo } from '../bridge/types';
 import { RUN_KIND_LABELS, RUN_STATUS_LABELS } from '../bridge/types';
@@ -197,9 +199,19 @@ function PluginTabLabel({ tab, pluginName, iconDataUrl }: { tab: PluginTab; plug
   );
 }
 
-/** 可添加的视图清单（按插件分组；tab 条「+」与空态面板共用） */
+/** 可添加的视图清单（tab 条「+」整面板与无 tab 空态共用；2026-12-24 卡片行加大版） */
 function DockViewList({ onPick }: { onPick: (pluginId: string, viewId: string, title: string) => void }) {
+  const { token } = theme.useToken();
   const { dock } = usePluginViews();
+  const byPlugin = useMemo(() => {
+    const m = new Map<string, typeof dock>();
+    for (const v of dock) {
+      const list = m.get(v.pluginId);
+      if (list) list.push(v);
+      else m.set(v.pluginId, [v]);
+    }
+    return m;
+  }, [dock]);
   return (
     <div data-testid="bbc-dock-picker" style={{ padding: 12 }}>
       <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
@@ -210,26 +222,42 @@ function DockViewList({ onPick }: { onPick: (pluginId: string, viewId: string, t
           没有可添加的视图——安装带界面的插件后出现在这里
         </Typography.Text>
       ) : (
-        dock.map((v) => (
-          <div
-            key={v.key}
-            role="button"
-            tabIndex={0}
-            data-testid={`bbc-dock-pick-${v.pluginId}-${v.view.id}`}
-            onClick={() => onPick(v.pluginId, v.view.id, v.view.title)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                onPick(v.pluginId, v.view.id, v.view.title);
-              }
-            }}
-            style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 6, cursor: 'pointer' }}
-          >
-            <ViewIcon iconDataUrl={v.view.iconDataUrl} size={16} />
-            <span style={{ fontSize: 13 }}>{v.view.title}</span>
-            <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
-              {v.pluginName}
+        [...byPlugin].map(([pluginId, views]) => (
+          <div key={pluginId} style={{ marginBottom: 12 }}>
+            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 4 }}>
+              {views[0].pluginName}
             </Typography.Text>
+            {views.map((v) => (
+              <div
+                key={v.key}
+                role="button"
+                tabIndex={0}
+                data-testid={`bbc-dock-pick-${v.pluginId}-${v.view.id}`}
+                onClick={() => onPick(v.pluginId, v.view.id, v.view.title)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onPick(v.pluginId, v.view.id, v.view.title);
+                  }
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: '10px 12px',
+                  borderRadius: token.borderRadiusLG,
+                  border: `1px solid ${token.colorBorderSecondary}`,
+                  cursor: 'pointer',
+                  marginBottom: 6,
+                }}
+              >
+                <ViewIcon iconDataUrl={v.view.iconDataUrl} size={18} />
+                <span style={{ fontSize: 13 }}>{v.view.title}</span>
+                <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }} ellipsis>
+                  {pluginId}
+                </Typography.Text>
+              </div>
+            ))}
           </div>
         ))
       )}
@@ -247,7 +275,6 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
   const closeDockTab = useAgentStore((s) => s.closeDockTab);
   const setDockActive = useAgentStore((s) => s.setDockActive);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
-  const openPluginDockTab = useAgentStore((s) => s.openPluginDockTab);
   const pickerOpen = useAgentStore((s) => s.dockPickerOpen);
   const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
   const { dock: dockViews, all: viewById } = usePluginViews();
@@ -342,25 +369,15 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
     };
   });
 
-  // 「+」：可开的视图按插件分组
-  const addGroups = new Map<string, { label: string; children: NonNullable<MenuProps['items']> }>();
-  for (const v of dockViews) {
-    let group = addGroups.get(v.pluginId);
-    if (!group) {
-      group = { label: v.pluginName, children: [] };
-      addGroups.set(v.pluginId, group);
-    }
-    group.children.push({
-      key: v.key,
-      icon: <ViewIcon iconDataUrl={v.view.iconDataUrl} size={14} />,
-      label: v.view.title,
-    });
-  }
-  const addItems: MenuProps['items'] = [...addGroups].map(([pluginId, g]) => ({
-    key: `g:${pluginId}`,
-    label: g.label,
-    children: g.children,
-  }));
+  // 「+」整面板模式（2026-12-24 用户口径：不再弹小下拉）：点开右坞整面板视图清单，
+  // 选中开 tab 或点返回钮即回页签
+  const [pickerOverlay, setPickerOverlay] = useState(false);
+  // 可开的视图都没了（卸载/停用）：整面板不悬空
+  useEffect(() => {
+    if (pickerOverlay && dockViews.length === 0) setPickerOverlay(false);
+  }, [pickerOverlay, dockViews.length]);
+
+  if (pickerOverlay) return <DockPickerOverlay onClose={() => setPickerOverlay(false)} />;
 
   return (
     <Tabs
@@ -376,18 +393,15 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       tabBarExtraContent={
         <>
           {dockViews.length ? (
-            <Dropdown
-              trigger={['click']}
-              menu={{
-                items: addItems,
-                onClick: ({ key }) => {
-                  const v = dockViews.find((x) => x.key === key);
-                  if (v) openPluginDockTab(v.pluginId, v.view.id, v.view.title);
-                },
-              }}
-            >
-              <Button variant="text" size="small" icon={<Plus size={15} aria-hidden />} title="添加视图" aria-label="添加视图" data-testid="bbc-dock-add" />
-            </Dropdown>
+            <Button
+              variant="text"
+              size="small"
+              icon={<Plus size={15} aria-hidden />}
+              onClick={() => setPickerOverlay(true)}
+              title="添加视图"
+              aria-label="添加视图"
+              data-testid="bbc-dock-add"
+            />
           ) : null}
           <Button
             variant="text"
@@ -400,6 +414,52 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       }
       items={items}
     />
+  );
+}
+
+/** 「+」整面板视图清单（2026-12-24）：与无 tab 空态同一清单，多一个返回钮回页签 */
+function DockPickerOverlay({ onClose }: { onClose: () => void }) {
+  const { token } = theme.useToken();
+  const openPluginDockTab = useAgentStore((s) => s.openPluginDockTab);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+      <div
+        style={{
+          flexShrink: 0,
+          height: 36,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          paddingInline: 4,
+          borderBottom: `1px solid ${token.colorBorderSecondary}`,
+        }}
+      >
+        <Button
+          variant="text"
+          size="small"
+          icon={<ArrowLeft size={15} aria-hidden />}
+          onClick={onClose}
+          title="返回"
+          aria-label="返回页签"
+          data-testid="bbc-dock-picker-back"
+        />
+        <Button
+          variant="text"
+          size="small"
+          icon={<PanelRightClose size={15} aria-hidden />}
+          onClick={() => useAgentStore.getState().setDockCollapsed(true)}
+          title="收起右栏"
+        />
+      </div>
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+        <DockViewList
+          onPick={(pluginId, viewId, title) => {
+            openPluginDockTab(pluginId, viewId, title);
+            onClose();
+          }}
+        />
+      </div>
+    </div>
   );
 }
 

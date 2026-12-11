@@ -29,6 +29,10 @@ zip -qr my-plugin.zip my-plugin -x "*.DS_Store"
 或插件页「从本地目录加载」直接指向一个含 `.bbc-plugin/plugin.json` 与 `ui/` 的目录免打包调试
 （只有这一模式放行 `127.0.0.1` 这类本机后端地址，见「⑤ 视图 ui/」）。
 
+**语音包**：拷 `examples/plugins/voice-pack-chime`——在清单里声明 `bbc.ext.voice` 块（四种事件音 → `ui/sounds/*.mp3`）。服务端不解析这个块（透传进快照），播放/试听全在
+客户端：安装后到 设置→通知→语音提醒 里选用；缺某个事件的音回落内置默认提示音。
+> 声明格式与事件口径详见 [D46-插件语音包设计](../../docs/detail/D46-插件语音包设计.md)。
+
 ## 包结构
 
 ```

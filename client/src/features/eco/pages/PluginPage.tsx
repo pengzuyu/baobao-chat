@@ -18,7 +18,7 @@ import {
 import type { UploadFile } from 'antd';
 import {
   Bot, CheckCircle2, Download, FolderOpen, KeyRound, LayoutGrid, Package, Puzzle, RefreshCw, Search, ShieldAlert, Sparkles, Terminal, Trash2,
-  Upload as UploadIcon, Wrench,
+  Upload as UploadIcon, Volume2, Wrench,
 } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -55,6 +55,7 @@ const COMPONENTS: { value: NonNullable<CatalogQuery['component']>; label: string
   { value: 'command', label: '带命令' },
   { value: 'agent', label: '带专家' },
   { value: 'app', label: '带界面' },
+  { value: 'voice', label: '语音包' },
 ];
 
 const POLICY_META: Record<number, { label: string; color: string }> = {
@@ -82,6 +83,9 @@ function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench; 
   if (c.ui) out.push({ label: `界面×${c.ui}`, icon: LayoutGrid, title: '带界面：安装后左栏 / 工作台右坞出现视图' });
   // 宿主没有 hooks 执行器：包内 hooks 文件只做 JSON 校验、不会运行——如实标注
   if (c.hooks) out.push({ label: 'hooks（暂不生效）', icon: Puzzle, title: '包内携带 hooks 文件，但当前宿主不支持执行 hooks' });
+  // 客户端扩展块（bbc.ext，2026-12-24 透传口径）：认识的 kind 出徽标，不认识的原样计数
+  const ext = e.manifest?.ext as Record<string, unknown> | undefined;
+  if (ext?.voice) out.push({ label: '语音包', icon: Volume2, title: '安装后可在 设置→通知 里选用' });
   return out;
 }
 

@@ -86,6 +86,8 @@ export interface PluginManifest {
   configSecrets?: string[];
   /** 界面声明（D45 §4）：带视图的插件才有 */
   ui?: PluginUi;
+  /** 客户端扩展块（bbc.ext，2026-12-24 透传口径）：kind → 任意 JSON 对象，语义由消费方解释 */
+  ext?: Record<string, unknown>;
 }
 
 export interface PluginEntry {
@@ -355,7 +357,7 @@ export interface LocalPlugin {
 export interface CatalogQuery {
   q?: string;
   category?: string;
-  component?: '' | 'tool' | 'skill' | 'command' | 'agent' | 'app';
+  component?: '' | 'tool' | 'skill' | 'command' | 'agent' | 'app' | (string & {});
 }
 
 export async function fetchPluginCatalog(query: CatalogQuery = {}): Promise<PluginEntry[]> {

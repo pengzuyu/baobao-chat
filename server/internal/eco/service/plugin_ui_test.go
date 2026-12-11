@@ -262,15 +262,19 @@ func TestPluginUI_CatalogAndNavPolicy(t *testing.T) {
 	if err := svc.PublishPluginVersion(ctx, 1, "expense-plus", "1.0.0"); err != nil {
 		t.Fatalf("发布失败: %v", err)
 	}
-	// 目录检索：带界面 → component=app 命中、component=tool 不命中
+	// 目录检索：带界面 → component=app 命中、component=tool 不命中；
+	// 未知标识仍拒（须为合法标识——新插件类型走 bbc.ext 声明，kind 同规则）
 	if l, err := svc.PluginCatalog(ctx, 1, "7", "", "", "app"); err != nil || len(l) != 1 {
 		t.Fatalf("component=app 应 1 条: %v %d", err, len(l))
 	}
 	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "tool"); len(l) != 0 {
 		t.Fatalf("component=tool 不应命中只带界面的插件: %d", len(l))
 	}
-	if _, err := svc.PluginCatalog(ctx, 1, "7", "", "", "widget"); err == nil {
-		t.Fatal("未知 component 应拒")
+	if l, _ := svc.PluginCatalog(ctx, 1, "7", "", "", "widget"); len(l) != 0 {
+		t.Fatalf("合法但未声明的 component 应空结果: %d", len(l))
+	}
+	if _, err := svc.PluginCatalog(ctx, 1, "7", "", "", "bad kind"); err == nil {
+		t.Fatal("非法 component 标识应拒")
 	}
 	// 详情快照带 ui
 	e, _, err := svc.PluginDetail(ctx, 1, "7", "expense-plus")

@@ -1,0 +1,30 @@
+{
+  "name": "model-usage",
+  "version": "0.1.0",
+  "description": "模型使用情况统计：按天/按模型的 token 用量与调用次数一览（demo 数据）",
+  "author": { "name": "BaobaoChat" },
+  "bbc": {
+    "category": "other",
+    "ui": {
+      "views": [
+        {
+          "id": "dashboard",
+          "title": "模型用量",
+          "icon": "ui/icons/usage.svg",
+          "placement": "dock",
+          "entry": "ui/usage/index.html",
+          "order": 5,
+          "defaultVisible": true
+        },
+        {
+          "id": "report",
+          "title": "用量报表",
+          "icon": "ui/icons/usage.svg",
+          "placement": "nav",
+          "entry": "ui/usage/index.html",
+          "order": 5
+        }
+      ]
+    }
+  }
+}

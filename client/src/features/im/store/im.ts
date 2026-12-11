@@ -10,6 +10,7 @@ import { emit } from '../../../shared/bus';
 import { wsClient } from '../../../shared/api/ws';
 import { ApiError } from '../../../shared/api/http';
 import { sendTextMessage, updateConvState as apiUpdateConvState } from '../api/im';
+import { playVoice } from '../../../shared/voice/playVoice';
 import { uploadFileSmart, type UploadResult } from '../api/files';
 import { rememberLocalCopy } from '../utils/fileDownload';
 import { sendKindOf, sendStandaloneMessage } from '../utils/sendAttachment';
@@ -493,6 +494,8 @@ export const useImStore = create<ImState>((set, get) => ({
         if (c.id !== msg.convId) return c;
         // 非当前会话新消息 → 未读 +1（当前会话应触发 msg.read 上报，TODO INT-IM-12）
         const inActive = c.id === s.activeConvId;
+        // 语音提醒：别人发的消息进非当前会话才响（自己的消息/当前会话静默）
+        if (!inActive && msg.senderId !== s.myUid) playVoice('message');
         return {
           ...c,
           latestSeq: Math.max(c.latestSeq, msg.seq),

@@ -290,16 +290,21 @@ func (s *Service) ListPluginVersionsAdmin(ctx context.Context, tenantID int64, p
 // PluginCatalog 用户 catalog（published 全集 + 检索/过滤 + 安装态 + force 置顶）
 //
 //	q：name/description/plugin_id 模糊（不分大小写）；category：精确；
-//	component：tool|skill|command|agent|app（manifest 组件统计 >0 过滤；app=带界面）。
+//	component：tool|skill|command|agent|app 五个传统值（manifest 组件统计 >0 过滤；
+//	app=带界面），或任意 bbc.ext 块 kind（声明了该块即命中）。
 func (s *Service) PluginCatalog(ctx context.Context, tenantID int64, userID string, q, category, component string) ([]PluginCatalogEntry, error) {
 	repo, err := s.plugins()
 	if err != nil {
 		return nil, err
 	}
+	// component：五个传统值之外只做标识合法性校验（与 bbc.ext kind 同规则），不枚举——
+	// 新插件类型由客户端声明 ext 块即可被检索，服务端不维护类型清单（2026-12-24 拍板）
 	switch component {
 	case "", "tool", "skill", "command", "agent", "app":
 	default:
-		return nil, errx.New(errx.CodeBadRequest, "component ∈ tool|skill|command|agent|app")
+		if !rePluginID.MatchString(component) {
+			return nil, errx.New(errx.CodeBadRequest, "component 须为 tool|skill|command|agent|app 或合法扩展块标识")
+		}
 	}
 	// 方案 A：公共 published ∪ 本人个人插件（draft+published）
 	pub, err := repo.ListPlugins(ctx, tenantID, "published")
@@ -554,7 +559,8 @@ func visibleTo(p *ecorepo.Plugin, userID string) bool {
 	return p.OwnerUserID == userID
 }
 
-// matchComponent 组件类型过滤（tool=mcpServers）
+// matchComponent 组件类型过滤（tool=mcpServers）。前五个是服务端认识的传统组件；
+// 其余值按 bbc.ext 的 kind 查（voice 等新类型不经服务端枚举，声明了即可检索）
 func matchComponent(m *PluginManifest, component string) bool {
 	if component == "" || m == nil {
 		return true
@@ -571,7 +577,8 @@ func matchComponent(m *PluginManifest, component string) bool {
 	case "app":
 		return m.Components.UI > 0
 	}
-	return true
+	_, ok := m.Ext[component]
+	return ok
 }
 
 // UpdatePluginNavPolicy 管理面：导航策略（按插件，其全部 nav 视图同策略）

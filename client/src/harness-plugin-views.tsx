@@ -584,8 +584,29 @@ async function runSceneAssertions() {
   log(`${ok(!!missing && missing.textContent?.includes('没有安装'))} 直达未装视图 → 占位页「没有安装」`);
   // 场景三：右坞 tab 条
   const tab = document.querySelector('[data-testid="bbc-dock-plugin-tab-exp-app-board"]');
-  const addBtn = document.querySelector('[data-testid="bbc-dock-add"]');
+  const addBtn = document.querySelector('[data-testid="bbc-dock-add"]') as HTMLButtonElement | null;
   log(`${ok(!!tab && tab.textContent?.includes('看板') && !!addBtn)} 右坞：插件 tab 在（图标+标题）、tab 条带「+」`);
+  // 场景四（2026-12-24 用户口径）：「+」= 整面板视图清单（不再弹小下拉）
+  const panelHeight = (sel: string) => document.querySelector(sel)?.getBoundingClientRect().height ?? 0;
+  const tabbarHeight = panelHeight('.agent-dock-tabs > .ant-tabs-nav');
+  addBtn?.click();
+  await sleep(300);
+  const picker = document.querySelector('[data-testid="bbc-dock-picker"]');
+  const back = document.querySelector('[data-testid="bbc-dock-picker-back"]') as HTMLButtonElement | null;
+  const pickRow = document.querySelector('[data-testid="bbc-dock-pick-todo-app-list"]') as HTMLElement | null;
+  log(`${ok(!!picker && !document.querySelector('[data-testid="bbc-dock-add"]') && !!back)} 「+」→ 整面板：清单在、返回钮在、tab 条退场`);
+  log(`${ok(picker ? panelHeight('[data-testid="bbc-dock-picker"]') > tabbarHeight * 4 : false)} 清单面积远大于原下拉（面板高 ${(panelHeight('[data-testid="bbc-dock-picker"]') | 0)}px vs tab 条 ${(tabbarHeight | 0)}px）`);
+  // 选中清单里的视图 → 开 tab 并回到页签
+  pickRow?.click();
+  await sleep(300);
+  const sideTab = document.querySelector('[data-testid="bbc-dock-plugin-tab-todo-app-list"]');
+  log(`${ok(!!sideTab && !document.querySelector('[data-testid="bbc-dock-picker-back"]'))} 清单点视图 → tab 打开且回到页签`);
+  // 返回钮：再进清单、点返回
+  (document.querySelector('[data-testid="bbc-dock-add"]') as HTMLButtonElement | null)?.click();
+  await sleep(300);
+  (document.querySelector('[data-testid="bbc-dock-picker-back"]') as HTMLButtonElement | null)?.click();
+  await sleep(300);
+  log(`${ok(!document.querySelector('[data-testid="bbc-dock-picker-back"]') && !!document.querySelector('[data-testid="bbc-dock-plugin-tab-todo-app-list"]'))} 返回钮 → 回页签（tab 不动）`);
 }
 
 function App() {

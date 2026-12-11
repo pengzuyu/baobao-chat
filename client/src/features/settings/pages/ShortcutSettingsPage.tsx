@@ -10,11 +10,14 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { Card, Flex, Table, Typography, message } from 'antd';
+import { RotateCcw } from 'lucide-react';
 import { isTauriHost } from '../../im/utils/fileDownload';
-import { getShotHotkey, setShotHotkey } from '../../im/utils/screenshot';
+import { getShotHotkey, resetShotHotkey, setShotHotkey } from '../../im/utils/screenshot';
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const MOD = isMac ? '⌘' : 'Ctrl';
+/** 与壳侧 DEFAULT_HOTKEY 对应的展示串（重置钮判断「是否已自定义」用） */
+const DEFAULT_HOTKEY = 'Ctrl+Alt+A';
 
 /** 壳侧键位串（Ctrl+Alt+A）→ 展示用符号（mac ⌃⌥A / win Ctrl+Alt+A） */
 function displayHotkey(h: string): string {
@@ -68,10 +71,11 @@ function hotkeyFromEvent(e: React.KeyboardEvent): string | null {
   return [...mods, code].join('+');
 }
 
-/** 可录制的键位框：点击进入录制态，下一次合法组合即保存（Esc 取消录制） */
+/** 可录制的键位框：点击进入录制态，下一次合法组合即保存（Esc 取消录制）；已自定义时出「重置」钮 */
 function HotkeyRecorder() {
   const [hotkey, setHotkey] = useState('');
   const [recording, setRecording] = useState(false);
+  const customized = !!hotkey && hotkey !== DEFAULT_HOTKEY;
   useEffect(() => {
     if (!isTauriHost()) return;
     void getShotHotkey().then(setHotkey);
@@ -85,6 +89,16 @@ function HotkeyRecorder() {
     }
     setHotkey(next);
     message.success(`截图快捷键已设为 ${displayHotkey(next)}`);
+  };
+
+  const onReset = async () => {
+    const err = await resetShotHotkey();
+    if (err) {
+      message.warning(err);
+      return;
+    }
+    setHotkey(DEFAULT_HOTKEY);
+    message.success(`截图快捷键已重置为 ${displayHotkey(DEFAULT_HOTKEY)}`);
   };
 
   const style: React.CSSProperties = {
@@ -139,6 +153,15 @@ function HotkeyRecorder() {
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         全局生效（应用在后台也可唤醒）；与微信 ⌥⌘A / QQ ⌃⌘A 等同占一个组合时后注册者失效，被占用会提示
       </Typography.Text>
+      {customized && (
+        <Typography.Link
+          data-testid="shot-hotkey-reset"
+          onClick={() => void onReset()}
+          style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}
+        >
+          <RotateCcw size={12} /> 重置为默认
+        </Typography.Link>
+      )}
     </Flex>
   );
 }

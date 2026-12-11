@@ -41,11 +41,22 @@ const PluginMaxReadmeBytes = 64 << 10
 // 带界面插件（bbc.ui.views 非空）的放宽上限（D41 决策 5 / D45 §4）：含图表、
 // 编辑器、字体的企业 SPA 很容易超 4MB 单文件。不带视图的包沿用 10MB / 64MB 一档。
 // 收包时先按大档收，读完清单知道不带视图再按小档补判（validatePluginPackage）
+//
+// 2026-12-24 起放宽档也覆盖「带静态资源的扩展块」：`bbc.ext.<kind>.assets == true`
+// 的包（语音包等纯资源型插件）与带视图同档——资源型插件不该因为宿主没画界面
+// 就被卡在 10MB；判档只看「包要带大文件」这个事实，不看它属于哪种插件
 const (
 	PluginMaxPackageBytesUI = 32 << 20
 	PluginMaxTotalBytesUI   = 128 << 20
 	PluginMaxFileBytesUI    = 16 << 20
 	PluginMaxUiEntries      = 2000
+)
+
+// bbc.ext 扩展块上限（防把 ext 当无限制的夹带通道）：kind 数 ≤8、单块原始 JSON
+// ≤64KB——ext 是「声明」，大资源放包内文件（ui/ 等）由体积档管，不放声明里
+const (
+	pluginMaxExtBlocks = 8
+	pluginMaxExtBytes  = 64 << 10
 )
 
 // 视图入口 / 图标上限（D45 §4）
@@ -73,6 +84,8 @@ type PluginComponents struct {
 	Hooks      bool `json:"hooks"`
 	// UI 视图数（D45：带界面的插件，目录检索 component=app）
 	UI int `json:"ui"`
+	// Ext 客户端扩展块种类数（bbc.ext 下去重后的 kind 数；目录检索 component=<kind>）
+	Ext int `json:"ext"`
 }
 
 // PluginManifest 校验器产出的清单快照（存 pkg/version.manifest 列）
@@ -96,6 +109,12 @@ type PluginManifest struct {
 	DisplayName string `json:"displayName,omitempty"`
 	// UI 界面块快照（D45 §4）：带视图时才有
 	UI *PluginUI `json:"ui,omitempty"`
+	// Ext 客户端扩展块（2026-12-24 拍板「市场只管最关键的，其余客户端自己来」）：
+	// `bbc.ext.<kind>` 原样透传进快照，服务端不解析语义、不按 kind 加白名单——
+	// 新插件类型（语音包等）只改客户端。kind 须合法标识（同 plugin id 规则），
+	// 值须是 JSON 对象；上限条数与单块字节数见 pluginMaxExt*。装了没人消费的
+	// ext 块=装了没反应，与 hooks 同款语义（宿主能力由客户端决定，不由市场把关）
+	Ext map[string]json.RawMessage `json:"ext,omitempty"`
 }
 
 // PluginUIView 视图摘要（图标路径不进快照——客户端从包内读并转 data URL）
@@ -131,20 +150,25 @@ type pluginJSONRaw struct {
 	Agents      json.RawMessage `json:"agents"`
 	McpServers  json.RawMessage `json:"mcpServers"` // string=路径 | object=内联
 	Hooks       json.RawMessage `json:"hooks"`
-	BBC         *struct {
-		Risk        string   `json:"risk"`
-		Category    string   `json:"category"`
-		DisplayName string   `json:"displayName"`
-		NetAllow    []string `json:"netAllow"`
-		Config      []struct {
-			Key      string `json:"key"`
-			Label    string `json:"label"`
-			Type     string `json:"type"`
-			Required bool   `json:"required"`
-		} `json:"config"`
-		// UI 界面块（D45 §4）：views 视图清单；api / bbcApi 插件级、各视图共用
-		UI *pluginUIRaw `json:"ui"`
-	} `json:"bbc"`
+	BBC         *pluginBBCRaw   `json:"bbc"`
+}
+
+// pluginBBCRaw bbc 扩展块原始形态
+type pluginBBCRaw struct {
+	Risk        string   `json:"risk"`
+	Category    string   `json:"category"`
+	DisplayName string   `json:"displayName"`
+	NetAllow    []string `json:"netAllow"`
+	Config      []struct {
+		Key      string `json:"key"`
+		Label    string `json:"label"`
+		Type     string `json:"type"`
+		Required bool   `json:"required"`
+	} `json:"config"`
+	// UI 界面块（D45 §4）：views 视图清单；api / bbcApi 插件级、各视图共用
+	UI *pluginUIRaw `json:"ui"`
+	// Ext 客户端扩展块（透传，语义由客户端解释；服务端只管 kind 合法 + 值是对象 + 体积）
+	Ext map[string]json.RawMessage `json:"ext"`
 }
 
 // pluginUIRaw bbc.ui 原始形态。order / defaultVisible 用指针区分「没写」与「写了 0 / false」
@@ -229,9 +253,13 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		return nil, errx.New(errx.CodeBadRequest,
 			"未找到插件清单（.bbc-plugin/.claude-plugin/.zcode-plugin/plugin.json 任一）")
 	}
+	// 判档：带视图（bbc.ui.views 非空）或带静态资源的扩展块（bbc.ext.<kind>.assets=true）
+	// 走大档；两者都是「包里有大文件」的信号。ext 块本身的合法性在下面 bbc 扩展段校验，
+	// 这里只看 assets 标志定上限（坏 ext 块最终仍会被拒，不会因先放大档而放过）
 	hasViews := raw.BBC != nil && raw.BBC.UI != nil && len(raw.BBC.UI.Views) > 0
+	bigTier := hasViews || extHasAssets(raw.BBC)
 	maxPkg, maxTotal, maxFile := PluginMaxPackageBytes, PluginMaxTotalBytes, PluginMaxPackageBytes
-	if hasViews {
+	if bigTier {
 		maxPkg, maxTotal, maxFile = PluginMaxPackageBytesUI, PluginMaxTotalBytesUI, PluginMaxFileBytesUI
 	}
 	if len(pkg) > maxPkg {
@@ -260,12 +288,12 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		if len(name) > 255 {
 			return nil, errx.New(errx.CodeBadRequest, "包内路径过长: "+f.Name)
 		}
-		// 单文件上限只对带视图的包显式拒（16MB）；不带的沿用旧行为（读到 10MB 截止）
-		if hasViews && f.UncompressedSize64 > uint64(maxFile) {
+		// 单文件上限只对大档的包显式拒（16MB）；小档沿用旧行为（读到 10MB 截止）
+		if bigTier && f.UncompressedSize64 > uint64(maxFile) {
 			return nil, errx.New(errx.CodeBadRequest,
 				fmt.Sprintf("单文件超限（>%dMB）: %s", maxFile>>20, name))
 		}
-		if hasViews && strings.HasPrefix(name, uiPrefix) {
+		if bigTier && strings.HasPrefix(name, uiPrefix) {
 			uiFiles++
 			if uiFiles > PluginMaxUiEntries {
 				return nil, errx.New(errx.CodeBadRequest,
@@ -281,7 +309,7 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		if rerr != nil {
 			return nil, errx.New(errx.CodeBadRequest, "包内文件读取失败: "+f.Name)
 		}
-		if hasViews && len(data) > maxFile {
+		if bigTier && len(data) > maxFile {
 			return nil, errx.New(errx.CodeBadRequest,
 				fmt.Sprintf("单文件超限（>%dMB）: %s", maxFile>>20, name))
 		}
@@ -498,10 +526,35 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		m.UI, m.Components.UI = ui, n
 	}
 
-	// 至少携带一类可执行组件（空插件拒绝）。hooks 不算：宿主侧没有 hooks 执行器
-	// （文件只做 JSON 合法性校验），仅 hooks 的包能发布但装了什么都不会发生
-	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents+m.Components.UI == 0 {
-		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家/界面至少其一；hooks 暂不支持执行，不能单独成包）")
+	// 扩展块（bbc.ext）：透传不解释——kind 合法标识、值是 JSON 对象、条数/字节有上限。
+	// 这里不做任何「宿主认不认识这个 kind」的判断：客户端装了不认识的块只是没反应
+	if raw.BBC != nil && len(raw.BBC.Ext) > 0 {
+		if len(raw.BBC.Ext) > pluginMaxExtBlocks {
+			return nil, errx.New(errx.CodeBadRequest, fmt.Sprintf("bbc.ext 块数超限（>%d）", pluginMaxExtBlocks))
+		}
+		ext := map[string]json.RawMessage{}
+		for kind, body := range raw.BBC.Ext {
+			if !rePluginID.MatchString(kind) {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.ext kind 非法: "+kind)
+			}
+			if len(body) > pluginMaxExtBytes {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.ext."+kind+" 超限（>64KB）")
+			}
+			var probe map[string]json.RawMessage
+			if err := json.Unmarshal(body, &probe); err != nil || probe == nil {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.ext."+kind+" 须为 JSON 对象")
+			}
+			ext[kind] = body
+		}
+		m.Ext = ext
+		m.Components.Ext = len(ext)
+	}
+
+	// 至少携带一类组件（空插件拒绝）。组件 = 服务端认识的传统组件 ∪ 任意 bbc.ext 块。
+	// hooks 不算：它只是 JSON 合法性校验、无宿主执行器语义——但 ext 块算：它是客户端
+	// 自己声明自己消费的东西，市场不替宿主判断「这个能不能用」（2026-12-24 拍板）
+	if m.Components.Skills+m.Components.McpServers+m.Components.Commands+m.Components.Agents+m.Components.UI+m.Components.Ext == 0 {
+		return nil, errx.New(errx.CodeBadRequest, "插件未携带任何组件（skills/工具/命令/专家/界面/bbc.ext 至少其一；hooks 暂不支持执行，不能单独成包）")
 	}
 
 	// README 提取（D39 §3.2）：包根优先 → 命中的清单目录内次之；命中即止
@@ -529,6 +582,23 @@ func parsePluginJSON(data []byte) (pluginJSONRaw, error) {
 		return raw, errx.New(errx.CodeBadRequest, "plugin.json 解析失败: "+err.Error())
 	}
 	return raw, nil
+}
+
+// extHasAssets 任一扩展块声明 assets:true（判体积档用，见 bigTier）。块本身坏不坏
+// 不在这里管——只认这个标志；坏块后面 bbc.ext 段会拒
+func extHasAssets(bbc *pluginBBCRaw) bool {
+	if bbc == nil {
+		return false
+	}
+	for _, body := range bbc.Ext {
+		var probe struct {
+			Assets bool `json:"assets"`
+		}
+		if json.Unmarshal(body, &probe) == nil && probe.Assets {
+			return true
+		}
+	}
+	return false
 }
 
 // parseMcpServers 两形态归一：文件形态（{"mcpServers":{...}}）→ 内联形态

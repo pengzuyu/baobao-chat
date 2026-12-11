@@ -56,6 +56,15 @@ export function useSplitWidth(
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       e.preventDefault();
+      // setPointerCapture：之后所有指针事件（含松手）都派发给把手，不跟指针走——
+      // 插件视图是 iframe，拖进 iframe 上方再松手时 pointerup 会被跨域 iframe 吞掉，
+      // document 收不到 → 拖拽态卡死（2026-12-24 用户报修「一直能拖动」）。合成指针
+      // （走查夹具）没有活跃指针会抛 NotFoundError，try/catch 兜住
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {
+        /* 合成事件：按原 document 监听兜底 */
+      }
       const startX = e.clientX;
       const startW = widthRef.current;
       setDragging(true);
@@ -70,6 +79,7 @@ export function useSplitWidth(
       const onUp = () => {
         document.removeEventListener('pointermove', onMove);
         document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onUp);
         document.body.classList.remove('bbc-col-resizing');
         setDragging(false);
         setWidth(widthRef.current); // 一次性落盘（与直写值一致无跳变）
@@ -81,6 +91,8 @@ export function useSplitWidth(
       };
       document.addEventListener('pointermove', onMove);
       document.addEventListener('pointerup', onUp);
+      // 系统打断拖拽（窗口切换/手势等）也要收尾，否则残留 resizing 态
+      document.addEventListener('pointercancel', onUp);
     },
     [storageKey, min, max, side],
   );
@@ -195,6 +207,12 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
   const onPointerDown = useCallback(
     (e: React.PointerEvent) => {
       e.preventDefault();
+      // 同 useSplitWidth：捕获指针防 iframe 上方松手丢失 pointerup（夹具合成指针 try/catch）
+      try {
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      } catch {
+        /* 合成事件：按原 document 监听兜底 */
+      }
       const startX = e.clientX;
       const startW = widthRef.current;
       let raw = startW; // 原始指针宽度（不 clamp）：松手判拖过头折叠
@@ -210,6 +228,7 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
       const onUp = () => {
         document.removeEventListener('pointermove', onMove);
         document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onUp);
         document.body.classList.remove('bbc-col-resizing');
         setDragging(false);
         if (raw < min - OVERSHRINK) {
@@ -221,6 +240,8 @@ export function useCollapsibleSplit(storageKey: string, initialWidth: number, mi
       };
       document.addEventListener('pointermove', onMove);
       document.addEventListener('pointerup', onUp);
+      // 系统打断拖拽（窗口切换/手势等）也要收尾，否则残留 resizing 态
+      document.addEventListener('pointercancel', onUp);
     },
     [storageKey, min, max, side, collapse, persist],
   );

@@ -7,8 +7,19 @@
       "version": "1.0.0",
       "description": "生态形态示例插件：Claude Code / zcode 兼容写法（双清单目录 + CLAUDE_PLUGIN_ROOT），三家通装",
       "displayName": "Hello Eco",
-      "displayName_i18n": { "zh-CN": "生态示例" },
-      "description_i18n": { "zh-CN": "生态形态示例插件：Claude Code / zcode 兼容写法（双清单目录 + CLAUDE_PLUGIN_ROOT），三家通装" }
+      "displayName_i18n": {
+        "zh-CN": "生态示例"
+      },
+      "description_i18n": {
+        "zh-CN": "生态形态示例插件：Claude Code / zcode 兼容写法（双清单目录 + CLAUDE_PLUGIN_ROOT），三家通装"
+      }
+    },
+    {
+      "name": "voice-pack-chime",
+      "source": "./voice-pack-chime",
+      "version": "0.1.0",
+      "description": "清脆铃声语音包：四种事件音（示例——语音包 = 带 bbc.ext.voice 声明的普通插件）",
+      "displayName": "铃声语音包"
     }
   ]
 }

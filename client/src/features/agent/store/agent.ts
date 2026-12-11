@@ -9,6 +9,7 @@
 import { create } from 'zustand';
 import { getAgentBridge } from '../bridge';
 import { notifyAgentDone, reportAgentTask, sendSystemNotification, workbenchVisible } from '../bridge/notify';
+import { playVoice } from '../../../shared/voice/playVoice';
 import type {
   AgentEvent,
   AgentSessionMeta,
@@ -1890,6 +1891,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           if (event.state === 'idle' && wasRunning && s.viewingSessionId !== event.sessionId) {
             unreadBySession = { ...s.unreadBySession, [event.sessionId]: Date.now() };
             persistUnread(unreadBySession);
+            // 语音提醒：回合在没在看的会话里干净收口（「agent 停下等你看」同口径）
+            playVoice('done');
           }
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
@@ -1939,6 +1942,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 表现为"很久没响应"）——跨页面可见。审批不超时（2026-11-25 拍板）：
           // 无自动拒绝，等用户处理或中断
           void sendSystemNotification('Agent 请求审批', `${event.tool}（等待人工审批，不超时）`);
+          playVoice('permission');
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
         case 'permissionResponse': {
@@ -1961,6 +1965,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           const list = s.streams[event.sessionId] ?? [];
           const item: StreamItem = { kind: 'clarify', key: `q-${event.questionId}`, request: event, answer: null };
           void sendSystemNotification('Agent 有问题问你', event.question.slice(0, 80));
+          playVoice('clarify');
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
         case 'clarifyResponse': {

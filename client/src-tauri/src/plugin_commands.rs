@@ -542,6 +542,16 @@ pub(crate) fn local_manifest(
         },
         "usesIdentity": uses_identity,
     });
+    // 客户端扩展块（bbc.ext）原样透传（2026-12-24「市场只管最关键的」）：本地清单
+    // 与服务端快照同口径——语音包等纯 ext 包在「已安装」页与市场一致可见、可被消费。
+    // 这里不做 kind 白名单；值非对象的坏块原样透传（服务端发布侧已拒，本地目录加载
+    // 的调试包由消费方自己兜底）
+    if let Some(ext) = bbc.and_then(|b| b.get("ext")).and_then(Value::as_object) {
+        if !ext.is_empty() {
+            m["components"]["ext"] = json!(ext.len());
+            m["ext"] = Value::Object(ext.clone());
+        }
+    }
     // 界面块（D45 §4）：视图清单逐项带默认值下发，图标转 data URL（读不到就省略）。
     // 不合法的视图（缺 id / entry、落位不认识）这里直接丢——注册表只认合法项，
     // 一个坏插件不拖垮导航栏

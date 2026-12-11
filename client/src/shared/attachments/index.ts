@@ -82,11 +82,40 @@ export async function readPathFiles(paths: string[]): Promise<Array<{ file: File
   const out: Array<{ file: File; path: string }> = [];
   for (const p of paths) {
     const name = p.split(/[\\/]/).pop() || p;
+    // 图片走 <img> 加载再 canvas 取 blob：WKWebView 对 asset:// 的 fetch 抛
+    // 「The operation is insecure.」（自定义协议不是安全来源），<img> 加载自定义 scheme 不受限。
+    // 截图成品插卡（2026-12-11 真机报修「点完成报 this operation is insecure」）正是
+    // 卡在这一行 fetch 上；非图片仍走 fetch（文档/压缩包等没有 <img> 路径）
+    if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(name)) {
+      const blob = await loadImageBlob(convertFileSrc(p));
+      if (blob) {
+        out.push({ file: new File([blob], name, { type: blob.type || 'image/png' }), path: p });
+        continue;
+      }
+    }
     const res = await fetch(convertFileSrc(p));
     if (!res.ok) throw new Error(`读取拖入文件失败：HTTP ${res.status}（${name}）`);
     out.push({ file: new File([await res.blob()], name), path: p });
   }
   return out;
+}
+
+/** <img src=asset://…> 加载 → canvas → Blob（加载失败返回 null，调用方回落 fetch） */
+function loadImageBlob(url: string): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext('2d');
+      if (!ctx) return resolve(null);
+      ctx.drawImage(img, 0, 0);
+      c.toBlob((b) => resolve(b), 'image/png');
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }
 
 /** 在文件管理器中定位 */
