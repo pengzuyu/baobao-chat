@@ -3,6 +3,9 @@
   "bundle": {
     "externalBin": [
       "binaries/bbrt"
-    ]
+    ],
+    "macOS": {
+      "signingIdentity": "-"
+    }
   }
 }

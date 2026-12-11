@@ -137,6 +137,67 @@ for TRIPLE in $TRIPLES_STR; do
   # .app 目录不收——updater 走 .app.tar.gz、官网直链给 .dmg。
   BUNDLE="$ROOT/client/src-tauri/target/$TRIPLE/release/bundle"
   mkdir -p "$OUT"
+
+  # macOS ad-hoc 重签（2026-12-11 截图 TCC 重复授权）：链接器自带的 ad-hoc 签名
+  # Identifier 是「crate 名-哈希」且 Info.plist=not bound，TCC 只能按 cdhash 识别 app——
+  # 每次出包二进制变（版本号串）cdhash 就变，系统视为新 app、屏幕录制权限每次重弹，
+  # 授权框里显示的还是可执行文件名 baobaochat-client。重签指定 bundle id 并绑定
+  # Info.plist 后，TCC 按 identifier 记、显示名取 CFBundleName=「BaobaoChat」。
+  # tauri.macos.conf.json 已配 signingIdentity="-"（Tauri 在 bundle 阶段 ad-hoc 签），
+  # 这里只在 Tauri 签出的 identifier 不是 bundle id 时补一刀（幂等；已是则跳过）
+  # 注意：这不能 100% 根治（无 Apple Developer ID 时 TCC 仍可能按 cdhash 回退），要根治
+  # 须 Developer ID 签名——有证书后换成 codesign --sign "Developer ID Application: …"
+  case "$(uname -s)" in
+    Darwin)
+      APP_BUNDLE="$BUNDLE/macos/BaobaoChat.app"
+      CUR_ID="$(codesign -dv "$APP_BUNDLE" 2>&1 | sed -n 's/^Identifier=//p')"
+      if [ -d "$APP_BUNDLE" ] && [ "$CUR_ID" != "com.baobaochat.client" ]; then
+        echo "[build-desktop] macOS ad-hoc 重签（当前 identifier=$CUR_ID → com.baobaochat.client）"
+        codesign --force --deep --sign - --identifier com.baobaochat.client "$APP_BUNDLE" 2>&1 \
+          | grep -v "replacing existing signature" || true
+        RESIGN_NEEDED=1
+      else
+        RESIGN_NEEDED=0
+      fi
+      if [ "$RESIGN_NEEDED" = 1 ]; then
+        # 重签后 .app 变了：updater 用的 .app.tar.gz 要重打并重签、dmg 要重打（原 dmg 里是重签前的 app）
+        (cd "$BUNDLE/macos" && rm -f BaobaoChat.app.tar.gz BaobaoChat.app.tar.gz.sig \
+           && tar -czf BaobaoChat.app.tar.gz BaobaoChat.app)
+        # tauri signer 的 -f 与 TAURI_SIGNING_PRIVATE_KEY 环境变量互斥（二者只能给其一）；
+        # 变量值既可能是私钥内容也可能是路径——是文件就用 -f，否则靠环境变量
+        if [ -f "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+          SIGN_ENV=(env -u TAURI_SIGNING_PRIVATE_KEY)
+          SIGN_ARGS=(-f "$TAURI_SIGNING_PRIVATE_KEY")
+        else
+          SIGN_ENV=(env)
+          SIGN_ARGS=()
+        fi
+        if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+          (cd "$ROOT/client" && "${SIGN_ENV[@]}" ./node_modules/.bin/tauri signer sign "${SIGN_ARGS[@]}" \
+             --app-version "$VERSION" "$BUNDLE/macos/BaobaoChat.app.tar.gz" >/dev/null 2>&1) \
+             && echo "[build-desktop] 重签后已重打并重签 BaobaoChat.app.tar.gz" \
+             || echo "[build-desktop] ⚠ updater 产物重签失败（本地试装不受影响）" >&2
+        else
+          rm -f "$BUNDLE/macos/BaobaoChat.app.tar.gz.sig"
+        fi
+        # dmg 重打走 Tauri 自己的 bundle_dmg.sh（保留「拖入 Applications」背景与快捷方式；
+        # hdiutil 糙打只有裸 .app）。参数对齐 Tauri bundler 的调用形态
+        DMG_DIR="$BUNDLE/dmg"
+        DMG_NAME="BaobaoChat_${VERSION}_aarch64.dmg"
+        [ -f "$DMG_DIR/$DMG_NAME" ] || DMG_NAME="BaobaoChat_${VERSION}_x64.dmg"
+        if [ -f "$DMG_DIR/bundle_dmg.sh" ] && [ -f "$DMG_DIR/$DMG_NAME" ]; then
+          rm -f "$DMG_DIR/$DMG_NAME"
+          (cd "$DMG_DIR" && bash bundle_dmg.sh \
+             --volname "BaobaoChat" --icon "BaobaoChat.app" 180 170 --app-drop-link 320 170 \
+             --window-size 500 350 --hide-extension BaobaoChat.app \
+             --volicon "$DMG_DIR/icon.icns" \
+             "$DMG_NAME" "$BUNDLE/macos" >/dev/null 2>&1) \
+            && echo "[build-desktop] 重签后已用 bundle_dmg.sh 重打 dmg（含拖入 Applications）" \
+            || echo "[build-desktop] ⚠ dmg 重打失败（裸 .app 无拖入样式，功能不受影响）" >&2
+        fi
+      fi
+      ;;
+  esac
   shopt -s nullglob
   for f in "$BUNDLE/macos/"*.app.tar.gz "$BUNDLE/macos/"*.app.tar.gz.sig \
            "$BUNDLE/dmg/"*.dmg \

@@ -430,7 +430,8 @@ pub fn run() {
             screenshot::shot_finish,
             screenshot::shot_cancel,
             screenshot::shot_get_hotkey,
-            screenshot::shot_set_hotkey
+            screenshot::shot_set_hotkey,
+            screenshot::shot_reset_hotkey
         ])
         .on_window_event(|window, event| {
             // 截图覆盖窗被系统/快捷键直接关掉（Alt+F4、⌘Q 之外的窗口关闭路径）时主窗

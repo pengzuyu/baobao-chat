@@ -1,6 +1,6 @@
 [package]
 name = "baobaochat-client"
-version = "0.1.39"
+version = "0.1.47"
 description = "BaobaoChat 客户端（Tauri 2 壳）"
 authors = ["BaobaoChat"]
 edition = "2021"
@@ -82,6 +82,11 @@ tiny_http = "0.12"
 # 提供方；缺库的平台删掉该段即回落 mock（启动期 keyring_self_check 会打告警）
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
+# 屏幕录制权限预检（2026-12-11 截图）：CGPreflightScreenCaptureAccess 只查不弹框——
+# 未授权时直接报「去系统设置开启」，不再触发系统弹框（CGWindowListCreateImage 每次调用
+# 都弹）。xcap 用的是旧 CGWindowListCreateImage，对 ad-hoc 签名 app 用户没在系统设置里
+# 「关掉再开」一次之前预检恒 false；版本对齐依赖树既有（xcap→core-graphics 0.25）
+core-graphics = "0.25"
 # dock 图标未读角标（badge.rs，2026-12-03）：版本对齐依赖树既有（tauri→objc2 链）
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile"] }

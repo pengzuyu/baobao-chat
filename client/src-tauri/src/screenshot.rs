@@ -14,6 +14,7 @@
 //!   给主窗（输入框插卡用，不自动发送；成品字节随事件带上）。
 //! - **`shot_cancel`**：Esc 退出，关覆盖窗不写剪贴板，主窗回来。
 //! - **`shot_set_hotkey`**：改键（校验能解析 + 能注册；注册失败回滚到旧键）。
+//!   `shot_reset_hotkey`：重置回默认键位（同一条链路）。
 //!
 //! macOS 屏幕录制权限：首次抓屏系统弹授权框（TCC），拒绝时抓屏得黑屏/空图——返回
 //! 明确错误文案让前端提示「系统设置 → 隐私与安全性 → 屏幕录制」。
@@ -205,6 +206,21 @@ struct Captured {
 /// 抓鼠标所在屏 → 临时 PNG（不碰窗口；shot_start 在抓屏前后自己管主窗显隐）
 fn capture_screen(picked: Option<(xcap::Monitor, f64, f64, f64, f64)>) -> Result<Captured, String> {
     let (mon, mon_x, mon_y, logical_w, logical_h) = picked.ok_or("无法定位鼠标所在的显示器")?;
+    // macOS 屏幕录制权限：**不用 CGPreflightScreenCaptureAccess 做闸门**——对 ad-hoc 签名
+    // app 它恒返回 false（tccd 按 cdhash 记、换包即失效，无证书无法让它变 true），但用户在
+    // 系统设置里开了开关后 CGWindowListCreateImage 实际能抓到完整画面（2026-12-11 探针实测：
+    // preflight=false 且抓到 2880×1800 真实桌面）。只在首次抓屏时主动 request 一次触发授权
+    // 弹框（之后不再弹），授权与否以抓屏结果判（全黑/纯色=未授权）
+    #[cfg(target_os = "macos")]
+    {
+        let access = core_graphics::access::ScreenCaptureAccess::default();
+        if !access.preflight() {
+            static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !REQUESTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                access.request();
+            }
+        }
+    }
     // 物理像素抓屏；macOS 未授权屏幕录制时这里得黑图/报错
     let img = mon.capture_image().map_err(|e| {
         format!("抓屏失败：{e}（macOS 请到「系统设置 → 隐私与安全性 → 屏幕录制」允许本应用）")
@@ -220,6 +236,26 @@ fn capture_screen(picked: Option<(xcap::Monitor, f64, f64, f64, f64)>) -> Result
     let full = dir.join(format!("full-{ts}.png"));
     img.save(&full).map_err(|e| format!("截图落盘失败：{e}"))?;
     let (px_w, px_h) = (img.width(), img.height());
+    // 授权与否以抓屏结果判（预检对 ad-hoc 签名 app 不可信）：macOS 未授权时
+    // CGWindowListCreateImage 给的是纯黑/纯色图（没有窗口内容）。采样网格统计不同颜色数，
+    // 少于 8 种视为未授权——真实桌面不可能只有几种颜色
+    #[cfg(target_os = "macos")]
+    {
+        let mut colors = std::collections::HashSet::new();
+        let step_x = (px_w as usize / 24).max(1);
+        let step_y = (px_h as usize / 24).max(1);
+        for y in (0..px_h as usize).step_by(step_y) {
+            for x in (0..px_w as usize).step_by(step_x) {
+                colors.insert(img.get_pixel(x as u32, y as u32).0);
+            }
+        }
+        if colors.len() < 8 {
+            let _ = std::fs::remove_file(&full);
+            return Err(
+                "未获得屏幕录制权限（抓到的是纯色画面）：请在「系统设置 → 隐私与安全性 → 屏幕录制」开启 BaobaoChat，并完全退出 app（⌘Q）后重开".into(),
+            );
+        }
+    }
     // 覆盖窗逻辑尺寸 = 显示器逻辑尺寸；scale = 物理/逻辑（前端成品合成用）
     Ok(Captured {
         full,
@@ -262,6 +298,10 @@ fn open_overlay(app: &AppHandle, c: Captured) -> Result<serde_json::Value, Strin
     let full = std::fs::canonicalize(&c.full).unwrap_or_else(|_| c.full.clone());
     let _ = win.asset_protocol_scope().allow_file(&full);
     let _ = win.set_focus();
+    // 文件存在性与大小随会话下发（覆盖窗显示状态角标——真机排错用：底图 403/404 时
+    // 角标直接写出 HTTP 码，不用猜）
+    let file_ok = full.is_file();
+    let file_len = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
     let info = serde_json::json!({
         "full": full.to_string_lossy(),
         "width": c.logical_w,
@@ -269,6 +309,8 @@ fn open_overlay(app: &AppHandle, c: Captured) -> Result<serde_json::Value, Strin
         "scale": c.scale,
         "pxWidth": c.px_w,
         "pxHeight": c.px_h,
+        "fileOk": file_ok,
+        "fileLen": file_len,
     });
     with_session(|s| *s = Some(info.clone()));
     Ok(info)
@@ -331,21 +373,21 @@ pub fn shot_finish(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), S
     let mut cb = Clipboard::new().map_err(|e| format!("打开系统剪贴板失败：{e}"))?;
     cb.set_image(img)
         .map_err(|e| format!("写入系统剪贴板失败：{e}"))?;
-    // 落盘到用户工作空间 inbox/（与粘贴图同目录；主窗据此读文件插卡，机器人模式也走同一路径）
-    let path = match app.try_state::<crate::agent_bridge::AgentHost>() {
-        Some(host) => {
-            let inbox = host.user_workspace()?.join("inbox");
-            std::fs::create_dir_all(&inbox).map_err(|e| format!("inbox 目录创建失败：{e}"))?;
+    // 落盘到用户工作空间 inbox/（与粘贴图同目录；主窗据此读文件插卡，机器人模式也走同
+    // 一路径）。落盘失败**不阻断**：剪贴板已写成功，主窗只是没法自动插卡（用户自己粘即可）
+    let path = app
+        .try_state::<crate::agent_bridge::AgentHost>()
+        .and_then(|host| {
+            let inbox = host.user_workspace().ok()?.join("inbox");
+            std::fs::create_dir_all(&inbox).ok()?;
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or_default();
             let p = inbox.join(format!("shot-{ts}.png"));
-            std::fs::write(&p, &bytes).map_err(|e| format!("截图落盘失败：{e}"))?;
+            std::fs::write(&p, &bytes).ok()?;
             Some(p.to_string_lossy().to_string())
-        }
-        None => None,
-    };
+        });
     close_overlay(&app, &window);
     emit_main(
         &app,
@@ -400,6 +442,29 @@ pub fn shot_set_hotkey(app: AppHandle, hotkey: String) -> Result<String, String>
                 "快捷键 {hotkey} 注册失败（可能已被其它应用占用）：{e}"
             ))
         }
+    }
+}
+
+/// 重置回默认键位（已注册当前键且当前键≠默认才走注册；失败回滚旧键并报错）
+#[tauri::command]
+pub fn shot_reset_hotkey(app: AppHandle) -> Result<String, String> {
+    let old = load_hotkey(&app);
+    if old == DEFAULT_HOTKEY {
+        return Ok(old);
+    }
+    let old_sc = parse_hotkey(&old).ok();
+    let default_sc = parse_hotkey(DEFAULT_HOTKEY)?;
+    match app.global_shortcut().register(default_sc) {
+        Ok(()) => {
+            if let Some(o) = old_sc {
+                let _ = app.global_shortcut().unregister(o);
+            }
+            save_hotkey(&app, DEFAULT_HOTKEY)?;
+            Ok(DEFAULT_HOTKEY.to_string())
+        }
+        Err(e) => Err(format!(
+            "默认快捷键 {DEFAULT_HOTKEY} 注册失败（可能已被其它应用占用）：{e}"
+        )),
     }
 }
 

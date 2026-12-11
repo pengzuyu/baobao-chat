@@ -18,7 +18,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type KeyboardEvent } from 'react';
 import { Alert, Flex, Popover, Tooltip, Typography, message, theme } from 'antd';
-import { AtSign, Bot, Mic, Paperclip, Smile, Square, Trash2, X } from 'lucide-react';
+import { AtSign, Bot, Mic, Paperclip, Scissors, Smile, Square, Trash2, X } from 'lucide-react';
 import {
   MAX_ATTACHMENTS,
   pickAttachmentPaths,
@@ -36,7 +36,7 @@ import { downloadUrl, getDownloadTicket } from '../api/files';
 import { MAX_SEND_FILE_BYTES } from '../utils/sendAttachment';
 import { parseRichPasteHtml } from '../utils/richClipboard';
 import { isTauriHost } from '../utils/fileDownload';
-import { SHOT_IMAGE_EVENT, shotImageName, type ShotImagePayload } from '../utils/screenshot';
+import { SHOT_IMAGE_EVENT, shotImageName, startScreenshot, type ShotImagePayload } from '../utils/screenshot';
 import type { ContentSeg, Message, RichSendPlan } from '../model/types';
 import { useRichEditor } from './useRichEditor';
 import { EmojiPicker } from './EmojiPicker';
@@ -830,6 +830,21 @@ export function MessageInput({
             </Button>
           </Tooltip>
         </Popover>
+        {/* 截图（2026-12-11 各大 IM 同款入口）：只在桌面壳显示——纯浏览器没有系统能力。
+            与 ⌃⌥A / Ctrl+Alt+A 全局快捷键同一链路（startScreenshot），完成品插回本输入框 */}
+        {isTauriHost() ? (
+          <Tooltip title="截图（快捷键见设置 → 快捷键）">
+            <Button
+              variant="text"
+              size="small"
+              data-testid="shot-btn"
+              style={{ width: 28, height: 28, padding: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: token.colorTextSecondary }}
+              onClick={() => void startScreenshot()}
+            >
+              <Scissors size={16} />
+            </Button>
+          </Tooltip>
+        ) : null}
         <Tooltip title="提及 @（输入 @ 也触发）">
           <Button
             variant="text"

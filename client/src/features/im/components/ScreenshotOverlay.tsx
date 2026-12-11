@@ -194,6 +194,8 @@ export function ScreenshotOverlay() {
   const [color, setColor] = useState(COLORS[0]);
   const [width, setWidth] = useState(WIDTHS[0]);
   const [err, setErr] = useState('');
+  /** 底图装载状态角标（真机排错用：加载中/就绪/失败三态常显左上角） */
+  const [loadStatus, setLoadStatus] = useState('加载中…');
   /** 文字输入框（screen 坐标） */
   const [textEditing, setTextEditing] = useState<{ x: number; y: number; value: string } | null>(null);
 
@@ -218,7 +220,11 @@ export function ScreenshotOverlay() {
     ctx.setTransform(window.devicePixelRatio || 1, 0, 0, window.devicePixelRatio || 1, 0, 0);
     ctx.clearRect(0, 0, W, H);
     if (!sel) {
-      // 未选区：只画十字线与放大镜
+      // 未选区：整屏淡暗罩 + 十字线 + 放大镜。暗罩是「已进入截图态」的视觉信号——
+      // 覆盖窗本身透明、底图就是桌面，不加暗罩看着和真桌面一模一样（真机报修：
+      // 「开启截图后整个 app 隐藏只剩桌面，拖动之后才显示出来」）
+      ctx.fillStyle = 'rgba(0,0,0,0.28)';
+      ctx.fillRect(0, 0, W, H);
       const [mx, my] = cursorRef.current;
       ctx.strokeStyle = 'rgba(255,255,255,0.6)';
       ctx.lineWidth = 1;
@@ -282,25 +288,32 @@ export function ScreenshotOverlay() {
     let disposed = false;
     (async () => {
       try {
-        const r = await invoke<{ full: string; scale: number; pxWidth: number; pxHeight: number }>('shot_info');
-        const url = convertFileSrc(r.full);
-        // 先 fetch 再交 <img>：fetch 能拿到 HTTP 状态（asset 协议 scope 不匹配是 403、
-        // 路径错是 404），<img> 的 onerror 什么都不说——真机排错全靠这一行文案
-        const probe = await fetch(url);
-        if (!probe.ok) {
-          setErr(`全屏截图读取失败：HTTP ${probe.status}（${r.full}）`);
+        const r = await invoke<{ full: string; scale: number; pxWidth: number; pxHeight: number; fileOk?: boolean; fileLen?: number }>('shot_info');
+        if (r.fileOk === false) {
+          setLoadStatus('底图文件不存在');
+          setErr(`全屏截图文件不存在：${r.full}`);
           return;
         }
+        setLoadStatus(`文件 ${(r.fileLen ?? 0) / 1024 / 1024 | 0}MB · 读取中`);
+        // 直接交 <img>，不 fetch 探活：WKWebView 对 asset:// 的 fetch 抛
+        // 「The operation is insecure.」（自定义协议不是安全来源），上一版正是这行把底图
+        // 拦死了（真机：角标停在读取中、点完成报「尚未就绪」）。<img> 的 onerror 不带状态码，
+        // 但配合 shot_info 下发的 fileOk/fileLen 已足够定位
         const el = new Image();
         el.onload = () => {
           if (disposed) return;
           fullImgRef.current = el;
           setScale(r.scale || 1);
           setImg(el);
+          setLoadStatus(`就绪 ${el.naturalWidth}×${el.naturalHeight}`);
         };
-        el.onerror = () => setErr(`全屏截图解码失败（${r.full}）`);
-        el.src = url;
+        el.onerror = () => {
+          setLoadStatus('解码失败');
+          setErr(`全屏截图加载失败（${r.full}）——按 Esc 退出重试`);
+        };
+        el.src = convertFileSrc(r.full);
       } catch (e) {
+        setLoadStatus('异常');
         setErr(e instanceof Error ? e.message : String(e));
       }
     })();
@@ -337,41 +350,71 @@ export function ScreenshotOverlay() {
     ctx.drawImage(img, 0, 0, window.innerWidth, window.innerHeight);
   }, [img]);
 
+  /** 完成中标记：双击 pointerup 与按钮 click/pointerup 可能都触发，只走一次 */
+  const finishingRef = useRef(false);
   const finish = useCallback(async () => {
-    if (!sel || sel.w < 2 || sel.h < 2) return;
-    // 合成：物理像素画布 = 选区尺寸 × scale；标注按 scale 放大重画
-    const out = document.createElement('canvas');
-    out.width = Math.max(1, Math.round(sel.w * scale));
-    out.height = Math.max(1, Math.round(sel.h * scale));
-    const ctx = out.getContext('2d');
-    if (!ctx) return;
-    if (!fullImgRef.current) {
-      // 静默 return 用户只看到「点了没反应」——底图没到位时明说
-      setErr('全屏截图尚未就绪，无法完成（按 Esc 退出重试）');
+    if (finishingRef.current) return;
+    if (!sel || sel.w < 2 || sel.h < 2) {
+      setErr('选区太小，无法完成（重新拖一个选区）');
       return;
     }
-    ctx.drawImage(fullImgRef.current, sel.x * scale, sel.y * scale, sel.w * scale, sel.h * scale, 0, 0, out.width, out.height);
-    // 正在输入的文字一并带上（点「完成」时不先 blur 提交——那样会丢这条）
-    const t = textEditing?.value.trim();
-    const all = t
-      ? [...shapes, { kind: 'text', color, width, x1: textEditing!.x, y1: textEditing!.y, x2: textEditing!.x, y2: textEditing!.y, text: t, fontSize: FONT_PX } as Shape]
-      : shapes;
-    ctx.save();
-    ctx.scale(scale, scale);
-    ctx.translate(-sel.x, -sel.y);
-    for (const s of all) drawShape(ctx, s);
-    ctx.restore();
-    const dataUrl = out.toDataURL('image/png');
-    const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    finishingRef.current = true;
+    setLoadStatus(`完成 ${Math.round(sel.w)}×${Math.round(sel.h)}`);
+    // 整段合成+发送都包在 try 里：此前 drawImage/toDataURL 在 try 之外，任何一步抛异常
+    // 都是未捕获 rejection——覆盖窗停着不动、没有任何错误显示（真机「点完成没反应、
+    // 无错误日志」的根因之一）
     try {
+      // 合成：物理像素画布 = 选区尺寸 × scale；标注按 scale 放大重画
+      const out = document.createElement('canvas');
+      out.width = Math.max(1, Math.round(sel.w * scale));
+      out.height = Math.max(1, Math.round(sel.h * scale));
+      const ctx = out.getContext('2d');
+      if (!ctx) throw new Error(`无法创建画布（${out.width}×${out.height}）——选区太大，换个小一点的选区`);
+      const full = fullImgRef.current;
+      if (!full) throw new Error('全屏截图尚未就绪，无法完成（按 Esc 退出重试）');
+      // 源矩形 clamp 到图片边界：WebKit 对越界源矩形抛 IndexSizeError（Chrome 只是静默
+      // 裁剪），scale 取整/窗口与显示器逻辑尺寸差 1px 都可能让右下边缘越界
+      const sx = Math.max(0, Math.min(full.naturalWidth - 1, sel.x * scale));
+      const sy = Math.max(0, Math.min(full.naturalHeight - 1, sel.y * scale));
+      const sw = Math.max(1, Math.min(full.naturalWidth - sx, sel.w * scale));
+      const sh = Math.max(1, Math.min(full.naturalHeight - sy, sel.h * scale));
+      ctx.drawImage(full, sx, sy, sw, sh, 0, 0, out.width, out.height);
+      // 正在输入的文字一并带上（点「完成」时不先 blur 提交——那样会丢这条）
+      const t = textEditing?.value.trim();
+      const all = t
+        ? [...shapes, { kind: 'text', color, width, x1: textEditing!.x, y1: textEditing!.y, x2: textEditing!.x, y2: textEditing!.y, text: t, fontSize: FONT_PX } as Shape]
+        : shapes;
+      ctx.save();
+      ctx.scale(scale, scale);
+      ctx.translate(-sel.x, -sel.y);
+      for (const s of all) drawShape(ctx, s);
+      ctx.restore();
+      const dataUrl = out.toDataURL('image/png');
+      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      if (!b64 || b64.length < 100) {
+        // WKWebView 对超大画布 toDataURL 会返回 "data:,"（Safari 系已知）——明说而不是
+        // 送个空串让壳侧报「数据为空」
+        throw new Error(`截图导出失败（画布 ${out.width}×${out.height}，toDataURL 返回空）——换个小一点的选区试试`);
+      }
       // 分块送：Retina 4K 成品 base64 30-60MB，一次 invoke 走 WKWebView postMessage 会被
       // 静默丢弃（「点完成没反应」）。512KB/块按序 await，壳侧累积后 shot_finish 收尾
       const CH = 512 * 1024;
       for (let i = 0; i < b64.length; i += CH) {
+        setLoadStatus(`发送 ${Math.round((i + CH) / b64.length * 100)}%`);
         await invoke('shot_chunk', { dataBase64: b64.slice(i, i + CH) });
       }
       await invoke('shot_finish');
+      finishingRef.current = false;
+      // 壳侧 shot_finish 已 close 覆盖窗；这里兜底再关一次（Windows 上 WebviewWindow::close
+      // 偶发不生效时用户面前只剩一块冻结画面，表现为「点了没反应」）
+      setTimeout(() => {
+        void import('@tauri-apps/api/window')
+          .then(({ getCurrentWindow }) => getCurrentWindow().close())
+          .catch(() => undefined);
+      }, 300);
     } catch (e) {
+      finishingRef.current = false;
+      setLoadStatus('完成失败');
       setErr(e instanceof Error ? e.message : String(e));
     }
   }, [sel, shapes, scale, color, width, textEditing]);
@@ -500,9 +543,28 @@ export function ScreenshotOverlay() {
     }
   };
 
-  const onPointerUp = () => {
+  /** 手动双击检测（2026-12-09 真机报修「点完成没反应」：WKWebView/WebView2 在 pointer capture
+   *  + 透明置顶窗下原生 dblclick 事件不可靠，两次 pointerup 自己算——300ms 内同点(≤6px)两次） */
+  const lastUpRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const onPointerUp = (e: RPointerEvent<HTMLDivElement>) => {
     const d = dragRef.current;
     dragRef.current = null;
+    // 双击判定只在「没有位移」的纯点击上：移动/缩放/画标注只要动过就不算（按起点距离判）；
+    // 选区内在移动态下的「按下-原地抬起」也算一次点击（tool=null 时按下即进 move 态）
+    const stationary = !d || (Math.abs(e.clientX - d.sx) <= 6 && Math.abs(e.clientY - d.sy) <= 6 && (d.kind === 'move' || d.kind === 'select'));
+    if (stationary && selRef.current && inside(selRef.current, e.clientX, e.clientY)) {
+      const now = performance.now();
+      const last = lastUpRef.current;
+      if (last && now - last.t < 300 && Math.abs(last.x - e.clientX) <= 6 && Math.abs(last.y - e.clientY) <= 6) {
+        lastUpRef.current = null;
+        dragRef.current = null;
+        void finish();
+        return;
+      }
+      lastUpRef.current = { x: e.clientX, y: e.clientY, t: now };
+    } else {
+      lastUpRef.current = null;
+    }
     if (!d) return;
     // 太小的选区视为点击：退回未选态
     const s0 = selRef.current;
@@ -541,9 +603,6 @@ export function ScreenshotOverlay() {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onDoubleClick={(e) => {
-        if (sel && inside(sel, e.clientX, e.clientY)) void finish();
-      }}
       onContextMenu={(e) => e.preventDefault()}
       style={{ position: 'fixed', inset: 0, cursor: sel ? undefined : 'crosshair', userSelect: 'none', background: err ? '#111' : 'transparent' }}
     >
@@ -586,6 +645,13 @@ export function ScreenshotOverlay() {
           }}
         />
       )}
+
+      <div
+        data-testid="shot-status"
+        style={{ position: 'absolute', left: 8, top: 8, background: 'rgba(0,0,0,0.6)', color: img ? '#7be495' : '#ffd666', padding: '3px 8px', borderRadius: 4, fontSize: 11, pointerEvents: 'none', fontFamily: 'ui-monospace, monospace' }}
+      >
+        截图 · {loadStatus}
+      </div>
 
       {err && (
         <div style={{ position: 'absolute', left: '50%', top: '40%', transform: 'translateX(-50%)', background: 'rgba(0,0,0,0.85)', color: '#fff', padding: '12px 18px', borderRadius: 8, fontSize: 13, maxWidth: 480 }}>
@@ -746,7 +812,15 @@ function Toolbar({
       <button type="button" style={{ ...btn(false), fontSize: 12, width: 'auto', padding: '0 8px', flexShrink: 0 }} disabled={!canUndo} onClick={onUndo} title="撤销上一步（Esc）">
         撤销
       </button>
-      <button type="button" style={{ ...btn(false), background: '#2F7CE6', color: '#fff', width: 'auto', padding: '0 12px', flexShrink: 0, marginLeft: 6 }} onClick={onFinish} title="完成（双击选区）">
+      <button
+        type="button"
+        style={{ ...btn(false), background: '#2F7CE6', color: '#fff', width: 'auto', padding: '0 12px', flexShrink: 0, marginLeft: 6 }}
+        onClick={onFinish}
+        // 真机 click 在透明置顶窗上偶发不派发（WKWebView/WebView2 都报过）——pointerup 兜底，
+        // onFinish 自身幂等（finishing 标记）
+        onPointerUp={onFinish}
+        title="完成（双击选区）"
+      >
         完成
       </button>
       <button type="button" style={{ ...btn(false), width: 'auto', padding: '0 8px', flexShrink: 0 }} onClick={onCancel} title="退出（Esc）">

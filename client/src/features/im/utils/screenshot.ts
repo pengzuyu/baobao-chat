@@ -47,7 +47,19 @@ export async function startScreenshot(): Promise<void> {
   try {
     await invoke('shot_start');
   } catch (e) {
-    toast(`截图失败：${e instanceof Error ? e.message : String(e)}`);
+    // 常驻通知（不走几秒就消失的 toast）：权限类报错用户需要照着文案去系统设置操作
+    const msg = e instanceof Error ? e.message : String(e);
+    void import('antd')
+      .then(({ notification }) => {
+        notification.warning({
+          key: 'shot-error',
+          duration: null,
+          message: '截图无法启动',
+          description: msg,
+          style: { width: 460 },
+        });
+      })
+      .catch(() => toast(`截图失败：${msg}`));
   }
 }
 
@@ -101,6 +113,17 @@ export async function setShotHotkey(hotkey: string): Promise<string | null> {
   if (!isTauriHost()) return '当前环境不支持';
   try {
     await invoke<string>('shot_set_hotkey', { hotkey });
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** 重置截图快捷键回默认（设置页）；返回壳侧报错文案（被占用等） */
+export async function resetShotHotkey(): Promise<string | null> {
+  if (!isTauriHost()) return '当前环境不支持';
+  try {
+    await invoke<string>('shot_reset_hotkey');
     return null;
   } catch (e) {
     return e instanceof Error ? e.message : String(e);

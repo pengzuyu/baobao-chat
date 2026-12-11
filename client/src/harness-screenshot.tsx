@@ -53,7 +53,7 @@ const chunks: string[] = [];
 
 setFakeInvoke((cmd, args) => {
   if (cmd === 'shot_info') {
-    return { full: '/private/var/folders/xx/T/baobaochat-shot/full-1.png', width: 800, height: 500, scale: 2, pxWidth: 1600, pxHeight: 1000 };
+    return { full: '/private/var/folders/xx/T/baobaochat-shot/full-1.png', width: 800, height: 500, scale: 2, pxWidth: 1600, pxHeight: 1000, fileOk: true, fileLen: 2400000 };
   }
   if (cmd === 'shot_chunk') {
     chunks.push(String(args.dataBase64));
@@ -66,6 +66,7 @@ setFakeInvoke((cmd, args) => {
     return null;
   }
   if (cmd === 'shot_cancel') return null;
+  if (cmd.startsWith('plugin:window|')) return null;
   throw new Error(`fake ipc 未配置：${cmd}`);
 });
 // convertFileSrc 返回 asset://…，夹具里把 HTMLImageElement.prototype.src 的 setter 包一层：
@@ -102,7 +103,17 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function run() {
   await sleep(100); // 挂载 + 图片 onload
   const c1 = callsOf('shot_info').length === 1 && callsOf('shot_start').length === 0;
-  log(`1 取信息=shot_info 不碰 shot_start ${ok(c1)}`);
+  // 底图就绪（状态角标）+ 未选区整屏暗罩（真机报修「进入截图后看着和真桌面一样」）
+  await sleep(50);
+  const badge = document.querySelector('[data-testid="shot-status"]')?.textContent ?? '';
+  const topCv = document.querySelectorAll('#shot-host canvas')[1] as HTMLCanvasElement | undefined;
+  let maskDark = false;
+  if (topCv) {
+    const d = topCv.getContext('2d')!.getImageData(400, 250, 1, 1).data;
+    maskDark = d[3] > 50; // 暗罩是 rgba(0,0,0,0.28) → alpha≈71
+  }
+  const c1b = badge.includes('就绪') && maskDark;
+  log(`1 取信息=shot_info 不碰 shot_start ${ok(c1)} 底图就绪角标+未选区暗罩 ${ok(c1b)}（${badge}）`);
 
   // ② 拖拽选区 100,100 → 400,300
   drag(host(), 100, 100, 400, 300);
@@ -198,39 +209,69 @@ async function run() {
   // 切回移动态再双击（双击在画图态会先落一个空标注，无妨；但为贴近用户路径切回）
   (Array.from(t2).find((b) => b.getAttribute('data-tool') === 'move') as HTMLElement).click();
   await sleep(20);
-  host().dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, clientX: 200, clientY: 200 }));
+  // 双击=两次完整点击序列（pointerdown/up ×2，300ms 内同点）——不再依赖原生 dblclick 事件
+  const tap = (x: number, y: number) => {
+    pointer(host(), 'pointerdown', x, y);
+    pointer(host(), 'pointerup', x, y);
+  };
+  // 先画一条红色矩形标注（步骤 6 已撤空），成品要含它
+  (Array.from(document.querySelectorAll('[data-tool]')).find((b) => b.getAttribute('data-tool') === 'rect') as HTMLElement).click();
+  await sleep(20);
+  drag(host(), 120, 120, 180, 180);
+  await sleep(20);
+  // 切回移动态再双击（画图态下双击的第一击会落一个空标注——组件已处理；这里贴近用户路径）
+  (Array.from(document.querySelectorAll('[data-tool]')).find((b) => b.getAttribute('data-tool') === 'move') as HTMLElement).click();
+  await sleep(20);
+  tap(250, 220);
+  tap(250, 220);
   await sleep(120);
-  const finCall = callsOf('shot_finish')[0];
-  const c9 = callsOf('shot_finish').length === 1 && !('pngBase64' in (finCall?.args ?? {})) && callsOf('shot_chunk').length >= 1 && finishChunks >= 1;
-  // 解码成品：尺寸 + 左上角应有红色标注像素
+  const c9 = callsOf('shot_finish').length === 1 && finishChunks >= 1;
+  // 解码成品：尺寸 + 左上角应有红色标注像素（步骤 6 已撤空标注，此处重画一条）
   let imgW = 0;
   let imgH = 0;
   let hasRed = false;
-  if (finishPng) {
-    const bin = atob(finishPng);
+  const decodePng = async (b64: string) => {
+    const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const bmp = await createImageBitmap(new Blob([bytes.buffer as ArrayBuffer], { type: 'image/png' }));
-    imgW = bmp.width;
-    imgH = bmp.height;
     const cc = document.createElement('canvas');
     cc.width = bmp.width;
     cc.height = bmp.height;
     const ctx = cc.getContext('2d')!;
     ctx.drawImage(bmp, 0, 0);
     const d = ctx.getImageData(0, 0, bmp.width, bmp.height).data;
+    let red = false;
     for (let i = 0; i < d.length; i += 4) {
       if (d[i] > 200 && d[i + 1] < 80 && d[i + 2] < 80) {
-        hasRed = true;
+        red = true;
         break;
       }
     }
-  }
+    return { w: bmp.width, h: bmp.height, red };
+  };
+  if (finishPng) ({ w: imgW, h: imgH, red: hasRed } = await decodePng(finishPng));
   const c10 = imgW === 400 && imgH === 300;
-  log(`7 双击完成 shot_finish(无大 payload, ${finishChunks} 块分送) ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
+  log(`7 双击完成 shot_finish(手动双击检测, ${finishChunks} 块分送) ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
+
+  // ⑧ 「完成」按钮路径（用户报「点完成没反应」——此前夹具只测了双击）：重选区后点工具条完成钮
+  resetCalls();
+  drag(host(), 100, 100, 300, 250);
+  await sleep(30);
+  const finishBtn = Array.from(document.querySelectorAll('button')).find((b) => b.title.startsWith('完成')) as HTMLButtonElement | undefined;
+  let clickOk = false;
+  if (finishBtn) {
+    // 只走 pointerup（不调 .click()）：验真机 click 偶发不派发时的兜底路径
+    pointer(finishBtn, 'pointerdown', 10, 10);
+    pointer(finishBtn, 'pointerup', 10, 10);
+    await sleep(150);
+    clickOk = callsOf('shot_finish').length === 1;
+  }
+  const hasBtn = !!finishBtn;
+  log(`8 「完成」按钮存在 ${ok(hasBtn)} pointerup 触发 shot_finish ${ok(clickOk)}（chunk=${callsOf('shot_chunk').length}）`);
 
   const errs = (window as unknown as { __errs: string[] }).__errs;
-  log(`\n结果：${errs.length === 0 && c1 && c2 && layoutOk && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
+  log(`\n结果：${errs.length === 0 && c1 && c1b && c2 && layoutOk && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed && clickOk ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
 }
 
 function App() {

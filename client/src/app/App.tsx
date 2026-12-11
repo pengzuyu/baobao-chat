@@ -12,6 +12,7 @@ import { useAuthStore, isTauriHost } from '../features/auth/store/auth';
 import { WorkspaceSetupGate } from '../features/auth/pages/WorkspaceSetupGate';
 import { ensureDeviceId } from '../shared/deviceId';
 import { OidcConfirmCard } from '../features/auth/components/OidcConfirmCard';
+import { useVoicePacksSync, playVoice } from '../shared/voice/playVoice';
 import { LoginPage } from '../features/auth/pages/LoginPage';
 import { SetupPage } from '../features/auth/pages/SetupPage';
 import { ChatPage } from '../features/im/pages/ChatPage';
@@ -207,6 +208,7 @@ function useWsLifecycle(): void {
         `任务${outcome}${t.title ? `：${t.title}` : ''}`,
         (t.summary ?? t.run_id).slice(0, 80),
       );
+      playVoice('done');
       if (window.location.pathname.startsWith('/agent')) {
         useAgentStore.getState().loadRuns(t.session_id);
       }
@@ -294,6 +296,7 @@ function useWsLifecycle(): void {
 
 export function App() {
   useWsLifecycle();
+  useVoicePacksSync(); // 语音提醒：已装语音包快照（playVoice 读；plugin://changed 失效）
   // OIDC 深链确认请求（D28 批2/Q2b）：bbc://auth?req= 唤起 → Rust emit → 确认卡
   const [oidcConfirmReq, setOidcConfirmReq] = useState<string | null>(null);
   useEffect(() => {
