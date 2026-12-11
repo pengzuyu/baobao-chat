@@ -11,7 +11,7 @@
 declare global {
   interface Window {
     __errs: string[];
-    __rm: { patchBody: () => unknown };
+    __rm: { patchBody: () => unknown; lastExclude?: string };
   }
 }
 import { useEffect } from 'react';
@@ -56,7 +56,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.includes('/admin/users/empno-suggest')) {
     const u = new URL(url, location.href);
     const r0 = u.searchParams.get('readings');
-    const empno = r0 === '1' ? 'cengyi' : 'zengyi';
+    const excl = u.searchParams.get('exclude');
+    // 模拟服务端：曾毅 默认 zengyi（重名占位 zengyi02）；改名本人（exclude=u-zeng）占用自己的
+    // 旧工号 zengyi → 保号 zengyi（预览=落库值，2026-12-24 报修口径）
+    // exclude=本人且选了 ceng（r0=1）也按所选拼回 cengyi——读音选择优先于保号
+    const empno = r0 === '1' ? 'cengyi' : excl === 'u-zeng' ? 'zengyi' : 'zengyi02';
+    (window.__rm as { lastExclude?: string }).lastExclude = excl ?? undefined;
     return json({
       empno,
       chars: [
@@ -102,7 +107,8 @@ function Harness() {
       const mail = m('[data-testid="rename-user-email-preview"]');
       const picker = modal()?.querySelector('[data-testid="reading-picker"]');
       log(`${emp && mail ? '✅' : '❌'} M1 弹窗出「新工号」「新邮箱」两行: emp=${!!emp} mail=${!!mail}`);
-      log(`${emp?.value === 'zengyi' && mail?.value === 'zengyi@corp.io' ? '✅' : '❌'} M2 打开即预填现名默认读音: emp="${emp?.value}" mail="${mail?.value}"`);
+      log(`${emp?.value === 'zengyi' && mail?.value === 'zengyi@corp.io' ? '✅' : '❌'} M2 打开即预填（本人占旧工号应保号 zengyi 非 zengyi02）: emp="${emp?.value}" mail="${mail?.value}"`);
+      log(`${(window.__rm as { lastExclude?: string }).lastExclude === 'u-zeng' ? '✅' : '❌'} M2b 预览请求带 exclude=本人 uid: exclude=${(window.__rm as { lastExclude?: string }).lastExclude}`);
       log(`${picker ? '✅' : '❌'} M3a 多音字出读音行: picker=${!!picker}`);
       log(`${emp?.disabled && mail?.disabled ? '✅' : '❌'} M4 两行只读: emp.disabled=${emp?.disabled} mail.disabled=${mail?.disabled}`);
 

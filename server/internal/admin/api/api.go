@@ -236,8 +236,9 @@ type AdminService interface {
 	// SuggestEmpno 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增；前端预填可改）
 	SuggestEmpno(ctx context.Context, tenantID int64, name string) (string, error)
 	// SuggestEmpnoReading 工号建议（带多音字读音候选）：返回每个字的候选读音供前端
-	// 渲染选择器，empno 按 choices 拼出（注册/改名表单共用）
-	SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int) (*EmpnoSuggestion, error)
+	// 渲染选择器，empno 按 choices 拼出（注册/改名表单共用）；excludeUID 非空=查重排除
+	// 该用户（改名场景传本人 uid——同名改名保号，预览值即落库值）
+	SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int, excludeUID string) (*EmpnoSuggestion, error)
 	// ── 平台公告（PAD-15；admin:notice:publish）──
 	PublishNotice(ctx context.Context, tenantID int64, operatorID string, title, content string) (*NoticeDTO, error)
 	ListNotices(ctx context.Context, tenantID int64, cursor int64, limit int) ([]NoticeDTO, bool, error)

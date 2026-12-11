@@ -540,9 +540,10 @@ export async function createUser(input: CreateUserInput): Promise<AdminUser> {
 
 /** 工号建议（姓名→全拼小写；重名 zhangsan02 两位补零递增）。readings=多音字读音选择；
  *  响应带 chars 候选供弹窗渲染读音选择器（2026-12-24） */
-export async function suggestEmpno(name: string, readings?: number[]): Promise<{ empno: string; chars?: CharReading[] }> {
+export async function suggestEmpno(name: string, readings?: number[], excludeUID?: string): Promise<{ empno: string; chars?: CharReading[] }> {
   if (USE_MOCK) return { empno: `suggest${Date.now() % 1000}` };
   const params = new URLSearchParams({ name });
+  if (excludeUID) params.set('exclude', excludeUID); // 改名场景传本人 uid——查重排除本人（同名改名保号，预览=落库值）
   readings?.forEach((r) => params.append('readings', String(r)));
   const data = await http.get<{ empno: string; chars?: CharReading[] }>(`/admin/users/empno-suggest?${params}`);
   return { empno: data.empno, chars: data.chars };

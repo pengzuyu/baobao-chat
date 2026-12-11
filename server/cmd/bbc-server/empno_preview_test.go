@@ -19,7 +19,7 @@ type empnoPreviewStub struct {
 	gotChoices []int
 }
 
-func (s *empnoPreviewStub) SuggestEmpnoReading(_ context.Context, _ int64, _ string, choices []int) (*adminapi.EmpnoSuggestion, error) {
+func (s *empnoPreviewStub) SuggestEmpnoReading(_ context.Context, _ int64, _ string, choices []int, _ string) (*adminapi.EmpnoSuggestion, error) {
 	s.gotChoices = choices
 	return &adminapi.EmpnoSuggestion{
 		Chars: []pinyinutil.CharReading{

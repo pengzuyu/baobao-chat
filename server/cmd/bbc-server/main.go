@@ -1036,7 +1036,7 @@ func main() {
 	// 递增，复用管理端 SuggestEmpno 口径）；不挂部门=虚拟「未分组」（管理员后续调整）；
 	// 注册成功回登录页自行登录（不自动签发——用户拍板）；单租户 v0.1=tenant 1
 	mux.HandleFunc("POST /api/v1/auth/register", handleAuthRegister(orgRepo, func(ctx context.Context, tenantID int64, name string, choices []int) (string, error) {
-		sug, err := adminSvc.SuggestEmpnoReading(ctx, tenantID, name, choices)
+		sug, err := adminSvc.SuggestEmpnoReading(ctx, tenantID, name, choices, "")
 		if err != nil {
 			return "", err
 		}
@@ -1507,7 +1507,7 @@ func handleAuthEmpnoPreview(svc adminapi.AdminService, mailDomain string) http.H
 			return
 		}
 		choices := parseReadings(r.URL.Query()["readings"])
-		sug, err := svc.SuggestEmpnoReading(r.Context(), 1, name, choices)
+		sug, err := svc.SuggestEmpnoReading(r.Context(), 1, name, choices, "")
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return
@@ -3887,7 +3887,9 @@ func handleAdminCreateUser(svc adminapi.AdminService) http.HandlerFunc {
 }
 
 // handleAdminSuggestEmpno 工号建议（姓名→全拼；重名两位补零递增）。readings=多音字
-// 读音选择（候选选择器回传）；响应带 chars 候选供单建弹窗渲染读音选择器（2026-12-24）
+// 读音选择（候选选择器回传）；exclude=改名对象 uid（查重排除本人——同名改名保号，
+// 预览值即落库值，2026-12-24 用户报修：pengzuyu 改中文名预览显 pengzuyu02 实际落库
+// 保号 pengzuyu）；响应带 chars 候选供单建弹窗渲染读音选择器
 func handleAdminSuggestEmpno(svc adminapi.AdminService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
@@ -3896,7 +3898,8 @@ func handleAdminSuggestEmpno(svc adminapi.AdminService) http.HandlerFunc {
 			return
 		}
 		choices := parseReadings(r.URL.Query()["readings"])
-		sug, err := svc.SuggestEmpnoReading(r.Context(), httpx.TenantID(r.Context()), name, choices)
+		sug, err := svc.SuggestEmpnoReading(r.Context(), httpx.TenantID(r.Context()), name, choices,
+			strings.TrimSpace(r.URL.Query().Get("exclude")))
 		if err != nil {
 			httpx.Fail(w, r, err)
 			return

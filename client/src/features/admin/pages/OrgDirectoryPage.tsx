@@ -389,7 +389,9 @@ function RenameUserModal({
     }
     let alive = true;
     const timer = setTimeout(() => {
-      suggestEmpno(trimmed, readings ?? undefined)
+      // exclude=本人 uid：查重排除本人旧工号——同名改名（pengzuyu→彭祖宇基名同串）
+      // 预览即保号值，与服务端 RenameUser 落库一致（2026-12-24 用户报修）
+      suggestEmpno(trimmed, readings ?? undefined, user?.id)
         .then((r) => alive && setPreview(r))
         .catch(() => alive && setPreview(null));
     }, 300);
@@ -397,7 +399,7 @@ function RenameUserModal({
       alive = false;
       clearTimeout(timer);
     };
-  }, [open, name, readings]);
+  }, [open, name, readings, user?.id]);
 
   useEffect(() => {
     if (!open) return;

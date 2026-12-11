@@ -1146,9 +1146,10 @@ func (s *Service) SuggestEmpno(ctx context.Context, tenantID int64, name string)
 }
 
 // SuggestEmpnoReading 工号建议（带读音候选）：返回姓名每个字的读音候选供前端渲染
-// 选择器，empno 按传入 choices 拼出；多音字场景注册/改名共用
-func (s *Service) SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int) (*adminapi.EmpnoSuggestion, error) {
-	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, "", choices)
+// 选择器，empno 按传入 choices 拼出；多音字场景注册/改名共用。excludeUID 非空=查重
+// 排除该用户（改名场景传本人 uid——同名改名保号，预览值即落库值）
+func (s *Service) SuggestEmpnoReading(ctx context.Context, tenantID int64, name string, choices []int, excludeUID string) (*adminapi.EmpnoSuggestion, error) {
+	empno, err := s.suggestEmpnoExcluding(ctx, tenantID, name, excludeUID, choices)
 	if err != nil {
 		return nil, err
 	}

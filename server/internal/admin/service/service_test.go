@@ -763,7 +763,7 @@ func TestSuggestEmpnoReading(t *testing.T) {
 	svc, _, _, _ := newFixture(nil)
 	ctx := context.Background()
 
-	sug, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", nil)
+	sug, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,9 +783,36 @@ func TestSuggestEmpnoReading(t *testing.T) {
 	if cengIdx < 0 {
 		t.Fatalf("曾 候选应含 ceng: %+v", sug.Chars[0].Readings)
 	}
-	sug2, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", []int{cengIdx})
+	sug2, err := svc.SuggestEmpnoReading(ctx, 1, "曾毅", []int{cengIdx}, "")
 	if err != nil || sug2.Empno != "cengyi" {
 		t.Fatalf("选 ceng 应 cengyi: %+v err=%v", sug2, err)
+	}
+}
+
+// TestSuggestEmpnoExcludeSelf 改名预览排除本人（2026-12-24 用户报修）：原工号与
+// 新名拼音相同（pengzuyu 改中文名「彭祖宇」基名仍 pengzuyu）时，excludeUID=本人
+// 预览即保号 pengzuyu（=RenameUser 落库值）；不带 exclude 则递增 pengzuyu02
+func TestSuggestEmpnoExcludeSelf(t *testing.T) {
+	svc, orgRepo, _, _ := newFixture(nil)
+	ctx := context.Background()
+	self, err := orgRepo.CreateUser(ctx, orgapi.User{TenantID: 1, EmployeeNo: "pengzuyu", DisplayName: "pengzuyu", Status: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 不带 exclude：撞上本人旧工号 → 递增
+	prev, err := svc.SuggestEmpno(ctx, 1, "彭祖宇")
+	if err != nil || prev != "pengzuyu02" {
+		t.Fatalf("无 exclude 应 pengzuyu02: %q err=%v", prev, err)
+	}
+	// 带 exclude=本人：保号（与 RenameUser 落库一致）
+	sug, err := svc.SuggestEmpnoReading(ctx, 1, "彭祖宇", nil, self.ID)
+	if err != nil || sug.Empno != "pengzuyu" {
+		t.Fatalf("exclude 本人应保号 pengzuyu: %+v err=%v", sug, err)
+	}
+	// 落库一致性：RenameUser 同场景保号
+	u, err := svc.RenameUser(ctx, 1, "", self.ID, "彭祖宇", nil)
+	if err != nil || u.EmployeeNo != "pengzuyu" {
+		t.Fatalf("RenameUser 应保号 pengzuyu: %+v err=%v", u, err)
 	}
 }
 
