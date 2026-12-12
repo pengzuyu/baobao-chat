@@ -35,8 +35,10 @@
 | 鉴权 | 同主（OBO 同用户，act=agent:{session}） | 同主＋act=expert:{personaId}:{runId} | 零凭证，简报文本注入 |
 | 审计 | run(kind=probe) | run(kind=expert, def_ref=id@ver) | —（kind=delegate 已删除；terminal 见下） |
 | 等待窗 | 120s → 转后台 | 120s → 转后台 | 直接后台 |
-| 产物 | 摘要回填主上下文（subagent.join） | 摘要/产物回填 | diff 审查卡＋checkpoint 回滚 |
+| 产物 | 报告回填主上下文（subagent.join；≤1 万字符，超限全文落盘+存根，见下 2026-12-25 修订） | 摘要/产物回填 | diff 审查卡＋checkpoint 回滚 |
 | 时长上限 | 无（max_steps/token 预算防循环失控，非限时） | 无（同左） | 无（仅用户 cancel） |
+
+> **2026-12-25 修订（用户拍板）：子 agent 报告回填不丢弃。** 此前口径=报告 clamp 到 4000 token，join 回填主上下文与 `agent_run.summary` 再各自硬切 400 字（无标注）——主 agent 只见开头、以为子 agent 没查完，`task.wait` 取回的同样是 400 字、无路可补（真机报修「两个子报告都返回了但被截断」）。现口径：回填主 agent 的报告上限 **1 万字符**（`subagent::SUBAGENT_REPORT_CHARS`；用户：现 agent 普遍 1M 窗口，4000 token 太少）；超限时**全文落盘** `<用户工作空间>/subagents/<run_id>.md`（恒可信读根——主/子 agent `read_file` 免审批，用户也能直接打开），回填的是存根：头部预览（存根总长仍 ≤上限）+ 落盘路径 + 「`read_file` offset/limit 分页读、先 `grep_files` 定位再读片段」指引；落盘失败退化为仅头部预览不阻断会话。join 摘要与 `agent_run.summary` 给全文（或存根）不再截 400。口径参考 change-my-life `ToolResultShrinkMiddleware`（单条超限 TOOL 消息存根+落盘）。子 agent 自身上下文内的过程文本/工具结果仍走 `clamp_summary` 4000 token（UI trace 同），是另一回事。
 
 **编排准则**（非硬编码）：只读任务可并行 fan-out，写任务串行并走审批；子 agent 的审批卡上行时标注来源 run，经同一 permission 通道路由。
 
@@ -56,7 +58,7 @@ CREATE TABLE agent_run (
     status           TEXT NOT NULL,      -- running | done | failed | cancelled | interrupted
     eta_hint_ms      INTEGER NOT NULL DEFAULT 0,
     eta_actual_ms    INTEGER NOT NULL DEFAULT 0,
-    summary          TEXT NOT NULL DEFAULT '',  -- 结果摘要（join 回填内容的截断快照）
+    summary          TEXT NOT NULL DEFAULT '',  -- 结果摘要（join 回填内容全文：≤1 万字符，超限为落盘存根；2026-12-25 前截 400 字）
     -- （原 child_session_ref 委派续接句柄列已随 005 迁移删除）
     actor            TEXT NOT NULL DEFAULT '',  -- OBO subject 快照（鉴权审计）
     created_at       INTEGER NOT NULL,

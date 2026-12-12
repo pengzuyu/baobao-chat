@@ -22,7 +22,7 @@ import { memo, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Spin, Tooltip, Typography, theme } from 'antd';
 import { AlertCircle, Check, CheckCircle2, ChevronRight, CircleStop, Copy, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
-import { agentStatsText, Elapsed, isPlanTool, isRecordTool } from '../../../../shared/components/AgentProcessCard';
+import { agentStatsText, Elapsed, isDispatchTool, isPlanTool, isRecordTool } from '../../../../shared/components/AgentProcessCard';
 import { stagesFromStream } from '../../../im/agent/embedded';
 import type { TurnEndInfo } from '../../bridge/types';
 import { useAgentStore, type StreamItem } from '../../store/agent';
@@ -46,6 +46,12 @@ const isPlanItem = (it: StreamItem): boolean => it.kind === 'tool' && isPlanTool
 /** 记账条目（D42 §4.6）：记忆/台账工具调用 + 自动轨记忆回执 */
 const isRecordItem = (it: StreamItem): boolean =>
   it.kind === 'record' || (it.kind === 'tool' && isRecordTool(it.call.tool));
+
+/** 派发子 agent 的工具调用（2026-12-26 用户口径「调到哪个子 agent 就展示那个子 agent」）：
+ *  成功/进行中不进过程区——每个子 agent 各有子任务行（SubagentCard），派发卡只是把
+ *  tasks JSON 再列一遍；派发失败（参数错/未知类型）仍出卡，看得出为什么没派出去 */
+const isDispatchItem = (it: StreamItem): boolean =>
+  it.kind === 'tool' && isDispatchTool(it.call.tool) && it.result?.ok !== false;
 
 /** 系统提示行（记忆沉淀/子任务汇总等；居中灰条）。
  *
@@ -329,10 +335,12 @@ export const TurnBlock = memo(
     const tailItems = items.slice(tailStart);
     // 记账条目与计划条目抽出过程区（D42 §4.6/§4.8）：记账回合末归并成一行，计划由
     // 回合内常驻的计划块展示（运行中也一样——都不在过程里逐张展开）。
+    // 派发子 agent 的工具卡同样不进过程区（2026-12-26）：子任务行各自代表。
     // 运行中最后一条正文不切出（2026-12-03 正文按序下铺：留在顺序位置，AnswerInPlace
     // 就地渲染）；收口后才切出落块底（最终回答常开，过程折叠）——现状不变
     const processItems = items.filter(
-      (it, i) => i < tailStart && !isRecordItem(it) && !isPlanItem(it) && (active || i !== lastAnswerIdx),
+      (it, i) =>
+        i < tailStart && !isRecordItem(it) && !isPlanItem(it) && !isDispatchItem(it) && (active || i !== lastAnswerIdx),
     );
     const recordItems = useMemo(() => items.filter(isRecordItem), [items]);
     const planItems = useMemo(() => items.filter(isPlanItem), [items]);

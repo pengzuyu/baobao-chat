@@ -44,12 +44,12 @@
 - 持久化：每个 trace 同步 `wal.append_run(session_id, run_id, "subagent.trace", payload)`（agent_event.run_id 列既有）。
 - bridge.rs 映射：risk `medium→mid` 与 tool.call 同口径；events.rs 加 SessionEvent::SubagentTrace。
 - 范围：v0.1 仅 probe（探查是 fan-out 主力）；expert 登记阶段二（expert.rs 循环同构可后续套用；原 team 随协作图退役 2026-11-19）。
-- 前端路由：trace 按 runId 进 `sideStreams`，**不进主时间线**（主流仍只有 spawn 卡+done 摘要，防噪音）。
+- 前端路由：trace 按 runId 进 `sideStreams`，**不进主时间线**（主流只有子任务行——派发卡成功不出，2026-12-26；防噪音）。
 
 ### 3.3 run.history 回放 REQ
 
 - `HostToRuntime::RunHistory { run_id }` → `RuntimeToHost::RunHistoryResult { run_id, items: Vec<HistoryItem> }`（照 session.history 模式：main.rs 分发 + store `events_by_run(run_id)` 查询 + 投影）。
-- 投影 `wal_run_history(events)`：`subagent.spawn` 行 → `User{task}`（payload 已含 task 截断 60 字）；`subagent.trace` text → `Assistant{text}`；tool_call/tool_result 按 call_id 配对 → `Tool{call_id, tool, ok, summary, args}`；其余行忽略。
+- 投影 `wal_run_history(events)`：`subagent.spawn` 行 → `User{task}`（payload.task=**完整任务原文**，2026-12-26 起；此前截断 60 字且 `format!` 直拼 JSON——任务含引号/换行即整行坏 JSON、回放丢种子，现 `serde_json::json!` 转义）；`subagent.trace` text → `Assistant{text}`；tool_call/tool_result 按 call_id 配对 → `Tool{call_id, tool, ok, summary, args}`；其余行忽略。
 - 透传链：Tauri command `run_history`（agent_commands.rs 照 session_history）→ bridge `runHistory(runId)` → store `loadRunHistory`。
 - 运行详情：probe/expert/terminal 统一走 run.history 回放（原 delegate 的 childSessionRef 子会话历史随委派域退役 2026-11-19；原 team 随协作图退役同日）。
 
@@ -73,7 +73,7 @@
 | agentText（最终） | 正文 | 全宽 MarkdownText + 流式光标 |
 | tool | `ToolBlock`（家族分流） | 见下表 |
 | skill | `SkillCard` | tool='skill' 专属：🧩 技能名 + 已加载正文摘要（展开看全文） |
-| subagent | `SubagentCard`（改造） | 折叠头行 + 状态/耗时 + **「查看过程」入口**→右栏运行详情 tab；运行中补充指令/取消保留 |
+| subagent | `SubagentCard`（改造） | 2026-11-26 行式：单行（主题色图标 + 「子任务」+ 60 字摘要 + 状态 + **「查看过程」入口**→右栏运行详情 tab；运行中出「取消」）。**无行内展开**（2026-12-26 用户口径：子 agent 的完整任务提示词/过程/结果只在右坞 tab 看） |
 | permission/clarify | `PermissionCard/ClarifyCard`（平铺化） | 交互不变，容器去卡套 |
 | system/error | `SystemRow/ErrorRow`（迁移） | 居中灰条 / 红字行，不变 |
 
@@ -91,6 +91,7 @@
 | memory | memory_* | — | 「记忆」+动作词 | 参数+结果 |
 | mcp | mcp.{server}.{tool} | mcp__s__t | server 徽标「MCP · {server}」+工具名 | 参数+结果 |
 | internal | subagent.adjust/cancel、task.wait | 「内部」+工具名 | 参数+结果 |
+| dispatch | spawn_subagents | 「派发子 agent」+N 个子任务 | 参数 JSON+结果。**成功不出卡**（2026-12-26 用户口径「调到哪个子 agent 就展示那个子 agent」：TurnBlock 与 IM `stagesFromStream` 同口径剔除，统计不计「工具执行」——子 agent 数由子任务行另计）；**派发失败**（参数错/未知类型）照旧出卡 |
 | generic | 兜底 | 兜底 | 图标+工具名+关键参数（现 ToolCard 形态） | 参数 JSON+结果 |
 
 头行统一：图标+动作词+关键参数（单行截断）+ 状态（运行中 Spin/ok·耗时/失败·exit/blocked 红条带）；**运行中自动展开、落定折叠**（D19 口径延续）；blocked 8020-8026 文案映射沿用 ToolCard 现表。
@@ -103,7 +104,7 @@
 - **会话归属/隔离（硬口径）**：每个 `DockTab` 带 `sessionId`（调用子 agent 的主会话）+ `key=subagent:<runId>`；内容坞**只渲染 `sessionId === 当前会话` 的 tab**——切会话=整条 tab 条与激活 tab 一起换（`dockActiveBySession` 按会话记忆），A 会话的 tab 绝不出现在 B 会话下（含 IM 内嵌/定时任务等后台会话），子 agent 过程始终可追溯到发起它的会话；tab tooltip 另带「所属会话标题」双保险。
 - **入口（点击才开）**：① 中栏子任务卡「查看过程」→ `openRunTab(sessionId, runId, taskDigest)`；② 中栏头部「历史子任务」下拉（仅当前会话有 run 记录时出现，最近 20 条）——覆盖重启后子任务卡不在会话流里的历史 run 回看（`subagent.spawn` 不入 session.history 投影）。**2026-12-02 [D43](D43-工作台会话动态入口设计.md)：② 并入头部右上角「子任务」chip 的面板**（同数据源 `runsBySession`，运行中在前、其余按时间倒序、点行开右坞），头部不再有独立下拉。
 - **tab 形态**：antd `Tabs type="editable-card"`（可关闭、无 + 号）；label=类型标签（探查/专家/终端，按 `runsBySession` 反查）+ 摘要截断 + 运行中圆点；关闭激活 tab 回落同会话最后一个，全关即坞隐藏。
-- **数据**：直播 `sideStreams[runId]`（`subagentSpawn` 播种 user 条目=taskDigest；`subagentTrace` 投影：text→agentText、tool_call/result→tool 条目按 callId 配对）；打开时若空 → `loadRunHistory(runId)` 回放（run.history REQ，D33 §3.3 不变）。
+- **数据**：直播 `sideStreams[runId]`（`subagentSpawn` 播种 user 条目=**完整任务提示词 `task`**——2026-12-26 起事件带原文，此前只有 60 字 taskDigest、看不出主 agent 到底派了什么；`subagentTrace` 投影：text→agentText、tool_call/result→tool 条目按 callId 配对）；打开时若空 → `loadRunHistory(runId)` 回放（run.history REQ，D33 §3.3 不变；WAL `subagent.spawn` 行同步带完整 task）。**终态结果说明**（2026-12-26）：失败/取消/中断的原因只在 run 终态摘要里，过程流没有对应行——tab 底部出「失败：…」说明块；完成态流里已有最终报告不重复（专家等不记过程的类型摘要即唯一结果）。
 - **布局**：`useSplitWidth('agent-dock', 400, 280, 760, 'right')` + `SplitHandle`（中栏与坞之间；右侧栏向右拖=变窄）+ `paneRef` 拖动直写；**收起/展开**：展开态按钮在坞 tab 条最右（右上角），收起态按钮在中栏 header 最右（运行中 tab 带圆点）。原「运行详情激活即 304→480」动态加宽退役。
 - **扩展点**：`DockTab.type` 当前仅 `'subagent'`；未来 browser/文件打开等内容增 type 后同坞渲染（内容区通用化，对齐 zcode 右栏定位）。
 - **输入框状态条**（上下文消耗/占比/缓存命中率）见 **D36**（2026-11-19）：上限知识在桌面端本地注册表，服务端零改动；`Composer` 经 `statusInfo` 插槽承载。

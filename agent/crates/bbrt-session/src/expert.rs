@@ -575,6 +575,7 @@ pub fn run_expert(
         session_id: session_id.to_string(),
         sub_id: run_id.clone(),
         task_digest: truncate_chars(&format!("{}：{}", assembled.manifest.display, task), 60),
+        task: task.to_string(),
         tool_subset: assembled.tool_names.clone(),
     });
     wal.append_run(

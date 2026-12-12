@@ -139,11 +139,13 @@ pub enum SessionEvent {
         model_override: Option<String>,
         reason: String,
     },
-    /// subagent.spawn（08 §4.5 探查子 Agent 派生）
+    /// subagent.spawn（08 §4.5 探查子 Agent 派生）。task=完整任务原文
+    /// （右栏 run 流用户条目；task_digest 只是主流子任务行的单行摘要）
     SubagentSpawned {
         session_id: String,
         sub_id: String,
         task_digest: String,
+        task: String,
         tool_subset: Vec<String>,
     },
     /// subagent.event（探查生命周期；phase: spawn|delta|done|fail）

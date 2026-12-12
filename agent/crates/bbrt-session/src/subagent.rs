@@ -8,8 +8,10 @@
 //! 全量，经与主同一九步门控管线，该弹审批弹审批）。
 //!
 //! 护栏（与时长无关，D16 §2）：独立上下文窗口、步数上限（与主同源
-//! loop_runner::MAX_STEPS，超步软化不标 fail）、摘要 ≤PROBE_SUMMARY_TOKENS
-//! 回填、并发 ≤3。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
+//! loop_runner::MAX_STEPS，超步软化不标 fail）、回填主 agent 的报告
+//! ≤SUBAGENT_REPORT_CHARS 字（超限不丢弃：全文落盘用户工作空间 subagents/，
+//! 回填「头部预览 + 落盘路径 + read_file 分页指引」存根，2026-12-25）、
+//! 并发 ≤3。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
 //! D16 §3.1——审计值不随工具参数名走）。
 //!
 //! 派发入口（2026-11-26）：`spawn_subagents` 通用工具——要不要派子 Agent、
@@ -40,7 +42,15 @@ use bbrt_sec::gate::PermissionMode;
 /// 摘要头说明已达上限，主 agent 可针对未完成部分补派）
 pub use crate::loop_runner::MAX_STEPS as SUBAGENT_MAX_STEPS;
 
-/// 摘要上限（token 估算；超限截断尾部并附补派指引）
+/// 回填主 agent 的报告字符上限（2026-12-25 用户拍板：原 4000 token 太少——
+/// 现 agent 普遍 1M 窗口，改按字符计一万字）。超限不丢弃：全文落盘用户工作
+/// 空间 subagents/，回填存根见 [`spill_summary`]（change-my-life
+/// ToolResultShrinkMiddleware 同款口径）
+pub const SUBAGENT_REPORT_CHARS: usize = 10_000;
+
+/// 子 agent 过程文本 / 内部工具结果进入自身上下文与 UI trace 的 token 上限
+/// （estimate_tokens 口径；与回填主 agent 的报告上限 SUBAGENT_REPORT_CHARS
+/// 是两回事——这里只管子 agent 自己看到的过程流）
 pub const PROBE_SUMMARY_TOKENS: usize = 4000;
 
 /// 并发上限（通用派发入口沿用：一次调用最多派这么多子 Agent）
@@ -121,8 +131,11 @@ pub fn spawn_subagents_description() -> String {
     format!(
         "Launch subagents to handle parts of a task in parallel (up to {} per call). Each \
          subagent works in its own context window with the same model, skills and memory \
-         index as you, but none of this conversation; it returns a summary (≤{} tokens), \
-         and the summaries come back as this tool's result.\n\
+         index as you, but none of this conversation; it returns a report (up to {} \
+         characters; a longer report is saved in full under your user workspace's \
+         subagents/ directory and you get a head preview plus the file path — read_file \
+         it with offset/limit when you need more), and the reports come back as this \
+         tool's result.\n\
          Writing a task — the subagent starts from zero, so each task must be \
          self-contained:\n\
          - State the goal, where to look, and what to report back.\n\
@@ -138,7 +151,7 @@ pub fn spawn_subagents_description() -> String {
          in one call instead of one at a time.\n\
          Subagent kinds — choose one per task:\n{kinds}",
         PROBE_MAX_CONCURRENCY,
-        PROBE_SUMMARY_TOKENS
+        SUBAGENT_REPORT_CHARS
     )
 }
 
@@ -261,16 +274,16 @@ pub fn run_probe(
         session_id: session_id.to_string(),
         sub_id: run_id.to_string(),
         task_digest: truncate_chars(&spec.task, 60),
+        task: spec.task.clone(),
         tool_subset: tool_names,
     });
+    // spawn 行带完整任务原文（run.history 回放的 User 种子；serde 转义——此前
+    // format! 直拼，任务里带引号/换行即整行坏 JSON、回放丢种子）
     wal.append_run(
         session_id,
         run_id,
         "subagent.spawn",
-        &format!(
-            "{{\"run_id\":\"{run_id}\",\"eta_hint_ms\":{eta_hint},\"task\":\"{}\"}}",
-            truncate_chars(&spec.task, 60)
-        ),
+        &serde_json::json!({ "run_id": run_id, "eta_hint_ms": eta_hint, "task": spec.task }).to_string(),
     );
 
     let system_full = probe_system(&ctx, spec);
@@ -365,7 +378,7 @@ pub fn run_probe(
             break ProbeResult {
                 run_id: run_id.to_string(),
                 ok: true,
-                summary: clamp_summary(&format!(
+                summary: spill_summary(&spill_dir(), run_id, &format!(
                     "[step limit reached ({SUBAGENT_MAX_STEPS}) — partial result; re-dispatch \
                      for the unfinished part] {}",
                     last_text(&history)
@@ -460,7 +473,9 @@ pub fn run_probe(
             break ProbeResult {
                 run_id: run_id.to_string(),
                 ok: true,
-                summary: clamp_summary(&text),
+                // 回填主 agent 的报告：≤SUBAGENT_REPORT_CHARS 字原样，超限全文落盘
+                // + 存根（2026-12-25；此前 clamp 到 4000 token 后 join 侧再丢到 400 字）
+                summary: spill_summary(&spill_dir(), run_id, &text),
             };
         }
         for tc in tool_calls {
@@ -543,7 +558,9 @@ pub fn run_probe(
                 "failed"
             },
             eta_actual_ms: started.elapsed().as_millis() as i64,
-            summary: &truncate_chars(&result.summary, 400),
+            // 全文（已 ≤SUBAGENT_REPORT_CHARS 字或为落盘存根）：task.wait /
+            // subagent.wait 据此取回完整报告（此前再截 400 字，主 agent 无路可补）
+            summary: &result.summary,
         },
     );
     if let Some(hub) = ctx.hub.as_ref() {
@@ -739,12 +756,10 @@ pub fn join_summary(
     results
         .iter()
         .map(|r| {
-            format!(
-                "- [{}] {}：{}",
-                if r.ok { "ok" } else { "fail" },
-                r.run_id,
-                truncate_chars(&r.summary, 400)
-            )
+            // 报告全文回填（已 ≤SUBAGENT_REPORT_CHARS 字或为落盘存根）——此前
+            // truncate_chars(…, 400) 把每份子报告硬切到 400 字且无标注，主 agent
+            // 只能看到开头、以为子 agent 没查完（2026-12-25 用户报修）
+            format!("- [{}] {}：{}", if r.ok { "ok" } else { "fail" }, r.run_id, r.summary)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -784,9 +799,9 @@ pub(crate) fn trace_out(
     }
 }
 
-/// 摘要 token 上限截断（estimate_tokens 口径：CJK 1:1、ASCII 4:1；char boundary
-/// 对齐）。尾注说明上限与补派路径——主 agent 看到知道该针对具体文件/符号补派，
-/// 而不是以为子 agent 没查完
+/// 子 agent 过程文本 / 内部工具结果的 token 上限截断（estimate_tokens 口径：CJK
+/// 1:1、ASCII 4:1；char boundary 对齐）——用于 UI trace 与子 agent 自身上下文。
+/// 回填主 agent 的报告不走这里，走 [`spill_summary`]（超限落盘不丢弃）
 pub(crate) fn clamp_summary(text: &str) -> String {
     if estimate_tokens(text) <= PROBE_SUMMARY_TOKENS {
         return text.to_string();
@@ -812,24 +827,99 @@ pub(crate) fn truncate_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// 子任务按取消收口的结果（保留已产出的内容）
+/// 子任务按取消收口的结果（保留已产出的内容；超限同样落盘 + 存根）
 fn cancelled_result(run_id: &str, history: &[Round]) -> ProbeResult {
     ProbeResult {
         run_id: run_id.to_string(),
         ok: false,
-        summary: format!("已按指令取消，部分结果：{}", last_text(history)),
+        summary: spill_summary(
+            &spill_dir(),
+            run_id,
+            &format!("已按指令取消，部分结果：{}", last_text(history)),
+        ),
     }
 }
 
+/// 最近一条非空模型正文（原样——超限由调用方经 spill_summary 落盘）
 fn last_text(history: &[Round]) -> String {
     history
         .iter()
         .rev()
         .find_map(|r| match r {
-            Round::Assistant { content, .. } if !content.is_empty() => Some(clamp_summary(content)),
+            Round::Assistant { content, .. } if !content.is_empty() => Some(content.clone()),
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// 超限报告全文落盘目录：用户工作空间 subagents/（恒可信读根——主/子 agent
+/// read_file 免审批；用户也能直接打开看全文）。与主会话 [项目] 行的默认用户
+/// 工作空间同一解析（BBC_RT_DEFAULT_WORKSPACE > ~/.baobaochat/workspace）
+fn spill_dir() -> std::path::PathBuf {
+    bbrt_sec::sandbox::default_user_workspace().join("subagents")
+}
+
+/// 回填主 agent 的报告收缩（2026-12-25 用户拍板，change-my-life
+/// ToolResultShrinkMiddleware 同款口径）：≤SUBAGENT_REPORT_CHARS 字原样；超限
+/// 全文落盘 `<dir>/<tag>.md`（tag=run id，同一次 run 只落一个文件），回填存根 =
+/// 头部预览 + 落盘路径 + read_file 分页指引，存根总长仍 ≤上限。落盘失败退化为
+/// 仅头部预览（不阻断会话）——此前是直接丢尾部，主 agent 以为子 agent 没查完
+pub(crate) fn spill_summary(dir: &std::path::Path, tag: &str, text: &str) -> String {
+    let total = text.chars().count();
+    if total <= SUBAGENT_REPORT_CHARS {
+        return text.to_string();
+    }
+    let path = dir.join(format!("{}.md", safe_file_stem(tag)));
+    let saved = std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(&path, text))
+        .map(|()| path);
+    let head_line = match &saved {
+        Ok(p) => format!(
+            "[子任务报告超过 {SUBAGENT_REPORT_CHARS} 字已收缩] 原始约 {total} 字，全文已保存 {}\n\
+             — 全文用 read_file 按行分页读取（offset/limit）；要找具体内容先 grep_files \
+             该文件再读片段。\n— 头部预览:\n",
+            p.display()
+        ),
+        Err(e) => format!(
+            "[子任务报告超过 {SUBAGENT_REPORT_CHARS} 字已收缩] 原始约 {total} 字（全文落盘失败：{e}，\
+             以下仅头部预览）。\n— 头部预览:\n"
+        ),
+    };
+    // 存根总长不超上限：预览按「上限 − 头注 − 尾注余量」取（尾注 ≤ 64 字）
+    let head_len = SUBAGENT_REPORT_CHARS
+        .saturating_sub(head_line.chars().count() + 64)
+        .min(total);
+    let head: String = text.chars().take(head_len).collect();
+    let rest_where = if saved.is_ok() {
+        "见上述文件"
+    } else {
+        "未能保留"
+    };
+    format!(
+        "{head_line}{head}\n…[已收缩，其余 {} 字{rest_where}]",
+        total - head_len
+    )
+}
+
+/// 文件名安全化（tag=run id / run id + call id：模型产出的 call id 只含安全字符，
+/// 这里兜底替换其余字符并限长，防越界与怪名）
+fn safe_file_stem(tag: &str) -> String {
+    let s: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    if s.is_empty() {
+        "report".into()
+    } else {
+        s
+    }
 }
 
 /// 流收集的取消上下文（2026-12-03 停止立即生效）：逐事件泵宿主通道——
@@ -1021,12 +1111,57 @@ mod tests {
         assert!(subagent_kind("no-such-kind").is_none());
     }
 
-    /// 摘要上限与步数上限的口径：步数与主同源（loop_runner::MAX_STEPS）、
-    /// 摘要上限 4000——改数字时此处跟着改，防止无声漂移
+    /// 上限口径：步数与主同源（loop_runner::MAX_STEPS）、回填主 agent 的报告
+    /// 上限 1 万字符（2026-12-25）——改数字时此处跟着改，防止无声漂移
     #[test]
     fn limits_align_with_main_loop() {
         assert_eq!(SUBAGENT_MAX_STEPS, crate::loop_runner::MAX_STEPS);
-        assert_eq!(PROBE_SUMMARY_TOKENS, 4000);
+        assert_eq!(SUBAGENT_REPORT_CHARS, 10_000);
+    }
+
+    /// 回填报告收缩（2026-12-25）：≤上限原样且不落盘；超限全文落盘
+    /// <dir>/<tag>.md（文件名安全化）、存根带落盘路径与 read_file 分页指引、
+    /// 预览是原文前缀、尾部只在文件里、存根总长仍 ≤上限
+    #[test]
+    fn spill_summary_keeps_full_text_in_file_and_stub_within_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = "结论：认证逻辑在 auth.rs。";
+        assert_eq!(spill_summary(dir.path(), "r-1", short), short);
+        assert!(!dir.path().join("r-1.md").exists(), "未超限不落盘");
+
+        let tail = "结尾标记";
+        let text = format!("{}{tail}", "字".repeat(SUBAGENT_REPORT_CHARS + 500));
+        let total = text.chars().count();
+        let stub = spill_summary(dir.path(), "r-1/..:x", &text);
+        let file = dir.path().join("r-1_.._x.md");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "落盘须是全文");
+        assert!(stub.contains(&file.display().to_string()), "存根带落盘路径: {stub}");
+        assert!(stub.contains("read_file") && stub.contains("offset/limit"), "{stub}");
+        assert!(stub.chars().count() <= SUBAGENT_REPORT_CHARS, "存根 {} 字", stub.chars().count());
+        let marker = "— 头部预览:\n";
+        let head_start = stub.find(marker).unwrap() + marker.len();
+        let head_end = stub.rfind("\n…[已收缩").unwrap();
+        let head = &stub[head_start..head_end];
+        assert!(text.starts_with(head), "预览须是原文前缀");
+        assert!(
+            stub.contains(&format!("其余 {} 字见上述文件", total - head.chars().count())),
+            "{stub}"
+        );
+        assert!(!stub.contains(tail), "尾部只在文件里");
+    }
+
+    /// 落盘失败（目录不可建）退化为仅头部预览：不 panic、存根仍 ≤上限、明说未能保留
+    #[test]
+    fn spill_summary_degrades_when_dir_unwritable() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let text = "字".repeat(SUBAGENT_REPORT_CHARS + 100);
+        let stub = spill_summary(&blocker, "r-2", &text);
+        assert!(stub.contains("落盘失败") && stub.contains("未能保留"), "{stub}");
+        assert!(stub.chars().count() <= SUBAGENT_REPORT_CHARS);
+        let head: String = text.chars().take(1000).collect();
+        assert!(stub.contains(&head), "头部预览仍在");
     }
 
     /// clamp_summary：超限截断且落在 char 边界（中文字符不被劈开）；尾注

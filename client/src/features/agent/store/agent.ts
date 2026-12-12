@@ -2056,9 +2056,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             taskDigest: event.taskDigest,
             status: 'running',
           };
-          // D33：侧栏过程流播种（user 条目=任务摘要；trace 在其上追加）
+          // D33：侧栏过程流播种（user 条目=主 agent 发给子 agent 的完整任务提示词——
+          // 2026-12-26 起带 task 原文，此前只有 60 字摘要；trace 在其上追加）
           const side = s.sideStreams[event.runId] ?? [
-            { kind: 'user' as const, key: `su-${event.runId}`, text: event.taskDigest, ts: Date.now() },
+            { kind: 'user' as const, key: `su-${event.runId}`, text: event.task || event.taskDigest, ts: Date.now() },
           ];
           return {
             streams: { ...s.streams, [event.sessionId]: [...list, item] },

@@ -72,12 +72,22 @@ interface AgentRightDockProps {
   runs: RunInfo[];
 }
 
-/** tab 内容：单个子 agent 过程（kind/状态/摘要头 + 同款流渲染，内容区自滚动） */
+/** tab 内容：单个子 agent 过程（kind/状态/摘要头 + 同款流渲染，内容区自滚动）。
+ *  流顶部 user 条目=主 agent 发给子 agent 的完整任务提示词（2026-12-26 起 spawn 带
+ *  task 原文；此前只有 60 字摘要，看不出到底派了什么）；过程明细与结果也只在这里看
+ *  （聊天流里的子任务行不再行内展开） */
 function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunInfo; sessionId: string }) {
   const { token } = theme.useToken();
   const items = useAgentStore((s) => s.sideStreams[runId]) ?? EMPTY_ITEMS;
   const running = run?.status === 'running';
   const taskText = items[0]?.kind === 'user' ? items[0].text : (run?.summary ?? '');
+  // 终态结果说明：失败/取消/中断的原因只在 run 终态摘要里（过程流没有对应行）；
+  // 完成态流里已有最终报告正文（trace text）不重复——没有正文的 run 类型（专家）
+  // 摘要就是唯一结果
+  const resultNote =
+    run && !running && run.summary && (run.status !== 'done' || !items.some((it) => it.kind === 'agentText'))
+      ? { text: `${RUN_STATUS_LABELS[run.status]}：${run.summary}`, failed: run.status === 'failed' }
+      : null;
 
   // ---- 滚动跟随（2026-11-24 对齐中栏口径：贴底跟随新输出，用户上滚即停跟）----
   // RO 观察内容层增高吸底（内容层恒挂载，观察器一次注册即稳）+ 运行中 300ms 兜底
@@ -134,7 +144,7 @@ function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunIn
             {RUN_KIND_LABELS[run.kind]}
           </Tag>
         ) : null}
-        <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, flex: 1, minWidth: 0 }} title={taskText}>
+        <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, flex: 1, minWidth: 0 }} title={taskText.slice(0, 200)}>
           {taskText || '（子任务过程）'}
         </Typography.Text>
         <span
@@ -160,6 +170,27 @@ function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunIn
           )}
         </div>
       </div>
+      {resultNote ? (
+        <div
+          data-testid="bbc-dock-run-result"
+          style={{
+            flexShrink: 0,
+            fontSize: 12,
+            lineHeight: 1.6,
+            color: resultNote.failed ? token.colorError : token.colorWarning,
+            background: resultNote.failed ? token.colorErrorBg : token.colorWarningBg,
+            border: `1px solid ${resultNote.failed ? token.colorErrorBorder : token.colorWarningBorder}`,
+            borderRadius: token.borderRadius,
+            padding: '6px 10px',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            maxHeight: 160,
+            overflowY: 'auto',
+          }}
+        >
+          {resultNote.text}
+        </div>
+      ) : null}
     </div>
   );
 }

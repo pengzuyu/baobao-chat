@@ -529,6 +529,7 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         sessionId: sid,
         runId: str(raw.sub_id),
         taskDigest: str(raw.task_digest),
+        task: str(raw.task) || str(raw.task_digest),
         toolSubset: (raw.tool_subset as string[] | undefined) ?? [],
       };
     case 'subagent.event':

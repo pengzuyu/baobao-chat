@@ -1318,6 +1318,11 @@ pub enum RuntimeToHost {
         session_id: String,
         sub_id: String,
         task_digest: String,
+        /// 完整任务提示词（主 Agent 发给子 agent 的 task 原文）：右栏 run 过程流
+        /// 顶部的用户条目用它——此前只带 60 字摘要，用户看不出主 agent 到底派了
+        /// 什么。旧行缺省空串 → 宿主回落 task_digest
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        task: String,
         #[serde(default)]
         tool_subset: Vec<String>,
     },

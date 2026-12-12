@@ -92,8 +92,10 @@ export function classifyTool(tool: string): ToolFamilyMeta {
       // 留回合内计划块（PlanBlock）记录，不逐张出卡；右栏子 agent 流里没有这个工具
       return { family: 'plan', label: '计划', icon: ListChecks };
     case 'spawn_subagents':
-      // 子 agent 通用派发入口（2026-11-26 起由主 Agent 显式工具调用发起）：
-      // 卡上动作词用「派发子 agent」，子任务过程走子 Agent 卡/侧栏 run 流
+      // 子 agent 通用派发入口（2026-11-26 起由主 Agent 显式工具调用发起）。成功不出卡
+      // （2026-12-26 用户口径「调到哪个子 agent 就展示那个子 agent」：TurnBlock 与 IM
+      // stagesFromStream 剔除，子任务行各自代表）；这里只服务派发失败（参数错/未知
+      // 类型）的卡——动作词「派发子 agent」，头部关键参数=任务条数
       return { family: 'generic', label: '派发子 agent', icon: Radar };
     case 'vision_analyze':
       // 图片识别（2026-12-02 转述路径）：结果=图片的文字描述，走 generic 展开

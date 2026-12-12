@@ -9,7 +9,7 @@
 
 import { localMetaGet, localMetaSet } from '../../../shared/api/localdb';
 import { getAgentBridge } from '../../agent/bridge';
-import { toolCallCommand, type AgentCardBody, type AgentStage } from '../../../shared/components/AgentProcessCard';
+import { isDispatchTool, toolCallCommand, type AgentCardBody, type AgentStage } from '../../../shared/components/AgentProcessCard';
 import type { StreamItem } from '../../agent/store/agent';
 import { useImStore } from '../store/im';
 import type { ContentSeg, Message } from '../model/types';
@@ -384,6 +384,9 @@ export function stagesFromStream(items: StreamItem[]): { stages: AgentStage[]; s
         break;
       case 'tool': {
         const r = it.result;
+        // 派发子 agent 成功不出行（2026-12-26，与工作台同口径）：每个子 agent 各有
+        // 「子任务」行；派发失败（参数错/未知类型）照旧出行
+        if (isDispatchTool(it.call.tool) && r?.ok !== false) break;
         stages.push({
           t: 'tool',
           name: it.call.tool,

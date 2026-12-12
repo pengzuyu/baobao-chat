@@ -325,7 +325,7 @@ bbrt-mcp/src/
 | RT→宿主 | checkpoint.restored | 恢复回执 | ok, newCheckpointId, error | 同上 | REQ 成对回执 |
 | RT→宿主 | compaction.event | 压缩通知 | sessionId, phase(start/done/cancelled), mode(prune/summarize), freedTokens, keptRounds, degraded, summary（后四项 done 才有；2026-12-06 起） | §5.2 | UNT |
 | RT→宿主 | model.switched | 档位切换 | sessionId, from, to, **model?(0023 切换后直达引用，None=档位别名)**, reason(auto/user/降档) | §路由规则 | UNT |
-| RT→宿主 | subagent.spawn ★ | 子 Agent 派生 | sessionId, subId, taskDigest, toolSubset | §7 fan-out | UNT |
+| RT→宿主 | subagent.spawn ★ | 子 Agent 派生 | sessionId, subId, taskDigest, **task（完整任务原文，2026-12-26；旧行缺省空→宿主回落 taskDigest）**, toolSubset | §7 fan-out | UNT |
 | RT→宿主 | subagent.event | 子 Agent 事件 | subId, phase(spawn/delta/done/fail), summary | 子循环内 | UNT |
 | RT→宿主 | subagent.join ★ | 汇总完成 | sessionId, results[{subId, ok, summary≤2k}] | 全部 join/自杀 | UNT |
 | 宿主→RT | session.pause / session.resume | 暂停/恢复 | sessionId | 用户/宿主 | REQ |
@@ -520,7 +520,7 @@ function fanout(session, subtasks):        # 触发：快模型判定 complex（
   for s in subs:
      ctx = 独立上下文 = system(只读探查角色) + 任务指令（仅 s，无主历史） 
          + 工具子集 {read_file, list_dir, glob_files, grep_files, kb_query, doc_read}
-     emit(subagent.spawn, subId, taskDigest, toolSubset)
+     emit(subagent.spawn, subId, taskDigest, task, toolSubset)   # task=完整任务原文（右坞过程流顶部用户条目）
      spawn(sub_loop, steps_limit=15, model=快)
   join:                                    # 任一失败不阻塞
      done → summary ≤2k tokens（不回传原文）

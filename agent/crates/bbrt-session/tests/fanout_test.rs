@@ -399,6 +399,16 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
     assert!(wal
         .iter()
         .any(|(_, t, p)| t == "subagent.fanout" && p.contains("sp-1") && p.contains("\"explorer\"")));
+    // spawn 行=完整任务原文且合法 JSON（run.history 回放的 User 种子；右栏过程流
+    // 顶部用户条目据此显示主 agent 发的整段提示词，不再是 60 字摘要）
+    for (_, _, p) in wal.iter().filter(|(_, t, _)| t == "subagent.spawn") {
+        let v: serde_json::Value = serde_json::from_str(p).unwrap_or_else(|e| panic!("spawn 行坏 JSON: {e}: {p}"));
+        let task = v["task"].as_str().unwrap_or_default();
+        assert!(
+            task == "查认证模块结构" || task == "查配置加载链路",
+            "spawn 行应带完整任务原文: {task}"
+        );
+    }
     drop(wal);
 
     // 主模型第二轮看得到探查结论（工具结果进了主上下文）：两轮=发起派发+见结果收尾
@@ -895,4 +905,83 @@ fn spawn_subagents_rejects_bad_tasks() {
             "{args}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 回填不截 400 字（2026-12-25 用户报修「两个子报告都返回了但被截断」）
+// ---------------------------------------------------------------------------
+
+/// 子报告：600+ 字，超旧 join 侧 400 字硬切线、未超回填上限（1 万字符）
+fn long_report() -> String {
+    format!("探查结论：{}", "细节".repeat(300))
+}
+
+/// 子 agent 首轮直接交长报告（不走工具轮）；主请求按 main_round 剧本
+struct LongReportModel;
+impl ChatClient for LongReportModel {
+    fn chat(
+        &self,
+        req: &ChatRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>, AigwError> {
+        if is_probe_req(req) {
+            return Ok(Box::new(text_round(&long_report()).into_iter()));
+        }
+        Ok(Box::new(main_round(req, "两份报告已收到").into_iter()))
+    }
+}
+
+/// 留存 run 终态摘要的 WAL 假件（EventLog 默认 run_end 丢；agent_run.summary
+/// 口径要断言）
+#[derive(Clone, Default)]
+struct RunEndLog {
+    inner: SharedLog,
+    ends: Arc<Mutex<Vec<String>>>,
+}
+impl EventLog for RunEndLog {
+    fn append(&self, session_id: &str, type_: &str, payload: &str) {
+        self.inner.append(session_id, type_, payload);
+    }
+    fn run_end(&self, _run_id: &str, end: &bbrt_session::loop_runner::RunEnd<'_>) {
+        self.ends.lock().unwrap().push(end.summary.to_string());
+    }
+}
+
+/// 子报告超 400 字但未超上限：join 摘要（工具结果）与 agent_run 终态摘要都给
+/// 全文——此前 join 侧 truncate_chars(…, 400) 硬切且无标注，主 agent 只见开头、
+/// 以为子 agent 没查完，task.wait 取回的同样是 400 字，无路可补
+#[test]
+fn join_digest_and_run_summary_carry_long_reports_in_full() {
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let tools = fresh_tools();
+    let log = RunEndLog::default();
+    let deps = LoopDeps {
+        model: Arc::new(LongReportModel),
+        tools,
+        memory: None,
+        wal: Arc::new(log.clone()),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(SkillIndex::default())),
+        budget: BudgetConfig::default(),
+    };
+    let mut runner = new_runner("s-fan-long");
+    runner.run_turn("梳理这个项目的认证与配置", &deps, None);
+
+    let report = long_report();
+    assert!(report.chars().count() > 400, "夹具须超旧 400 字截断线");
+    let evs = sink.0.lock().unwrap().clone();
+    let (ok, blocked_code, summary) = tool_result_of(&evs);
+    assert!(ok && blocked_code.is_none());
+    assert_eq!(
+        summary.matches(&report).count(),
+        2,
+        "两份子报告全文回填（摘要共 {} 字）",
+        summary.chars().count()
+    );
+    let ends = log.ends.lock().unwrap().clone();
+    assert_eq!(ends.len(), 2, "两条 run 终态");
+    assert!(
+        ends.iter().all(|s| s == &report),
+        "agent_run.summary 须是全文: {:?}",
+        ends.iter().map(|s| s.chars().count()).collect::<Vec<_>>()
+    );
 }

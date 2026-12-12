@@ -195,6 +195,14 @@ export function isPlanTool(tool: string): boolean {
   return tool === 'todo';
 }
 
+/** 派发子 agent 的工具（2026-12-26 用户口径「调到哪个子 agent 就展示那个子 agent」）：
+ *  spawn_subagents 成功调用不出卡也不计「工具执行」——每个子 agent 各有子任务行
+ *  （统计单列「N 个子agent」），派发卡只是把 tasks JSON 再列一遍；派发失败
+ *  （参数错/未知类型）照旧出卡，用户看得出为什么没派出去 */
+export function isDispatchTool(tool: string): boolean {
+  return tool === 'spawn_subagents';
+}
+
 /** 统计覆盖值（均可选）：权威数据源在场时给定，缺省按 stages 推算 */
 export interface AgentStatsOverrides {
   /** 记录条数（工作台把自动轨回执也算进去，不在 stages 里） */
@@ -243,9 +251,9 @@ export function agentStatsText(
       if (name.startsWith('子任务')) {
         subs += 1;
         // 透明：不打断文本段（对齐 items 级口径——子任务卡不属 LLM 调用段）
-      } else if (name.startsWith('错误 ')) {
-        // 错误行透明：不计工具也不打断文本段（与子任务行同款特判——错误行只是
-        // 借工具行 fail 样式进卡，不是真实工具执行）
+      } else if (name.startsWith('错误 ') || isDispatchTool(name)) {
+        // 错误行/派发行透明：不计工具也不打断文本段（错误行只是借工具行 fail 样式
+        // 进卡；派发子 agent 由子任务行另计——旧落流卡里仍留着派发工具行）
       } else {
         // 记账行/计划行：不计工具执行；调用段口径与普通工具行相同。「记录」只数
         // 记忆保存（含更新）——移除、台账与计划不算记录条数

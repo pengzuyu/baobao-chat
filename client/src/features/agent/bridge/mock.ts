@@ -830,7 +830,7 @@ export class MockAgentBridge implements AgentBridge {
         { runId: 'r-42', task: '核对报销制度里的票据要求与审批链' },
       ];
       for (const sub of subs) {
-        this.emit({ type: 'subagentSpawn', sessionId: sid, runId: sub.runId, taskDigest: sub.task, toolSubset: ['read_file', 'glob_files'] });
+        this.emit({ type: 'subagentSpawn', sessionId: sid, runId: sub.runId, taskDigest: sub.task, task: sub.task, toolSubset: ['read_file', 'glob_files'] });
       }
       for (const sub of subs) {
         this.emit({

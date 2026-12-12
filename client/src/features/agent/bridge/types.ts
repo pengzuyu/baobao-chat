@@ -438,9 +438,11 @@ export type AgentEvent =
   | { type: 'modelSwitched'; sessionId: string; modelOverride?: string; reason: string }
   /**
    * 子 Agent（D16 类型 1：探查/通用子 agent）。sub_id 即持久任务 id（agent- 前缀+32hex）；
-   * spawn 携 session 归属，event 按 runId 定位会话流内卡片
+   * spawn 携 session 归属，event 按 runId 定位会话流内卡片。task=完整任务提示词
+   * （主 agent 发给子 agent 的原文，右栏过程流顶部用户条目用）；taskDigest=60 字
+   * 单行摘要（主流子任务行用）。旧运行时缺 task → 回落 taskDigest
    */
-  | { type: 'subagentSpawn'; sessionId: string; runId: string; taskDigest: string; toolSubset: string[] }
+  | { type: 'subagentSpawn'; sessionId: string; runId: string; taskDigest: string; task: string; toolSubset: string[] }
   | { type: 'subagentEvent'; sessionId: string; runId: string; phase: 'spawn' | 'delta' | 'done' | 'fail'; summary?: string }
   | { type: 'subagentJoin'; sessionId: string; results: Array<{ runId: string; ok: boolean; summary: string }> }
   /**
