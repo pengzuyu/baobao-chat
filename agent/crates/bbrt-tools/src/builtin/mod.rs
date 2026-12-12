@@ -25,6 +25,7 @@ pub mod plugins;
 pub mod projects;
 pub(crate) mod read_access;
 pub mod search;
+pub(crate) mod secrets;
 pub mod sessions;
 pub mod skill;
 pub mod subagent;
@@ -69,9 +70,25 @@ pub(crate) struct ExecEnv {
     /// 会话当前是否 full-auto（execute 时由 pipeline 按 mode 覆写；工作区外
     /// 非敏感读在 full-auto 放行——2026-11-26 拍板）
     pub full_auto: bool,
+    /// 用户级凭据文件（D47 §1：`eco/secrets.env`）。None=未装配（凭据工具降级
+    /// 拒绝、沙箱命令不透传）——壳侧按 BBC_RT_DATA_DIR/eco/secrets.env 装配
+    pub secrets_path: Option<PathBuf>,
 }
 
 impl ExecEnv {
+    /// D47 §1.3：沙箱命令 env 透传——每次 spawn 现读凭据文件（无缓存），键值
+    /// 并入 RunSpec.env（launcher 只设这些键，不继承 RT 进程 env）。读失败=空表
+    /// （少透传不少拦截；文件坏行解析侧跳过）
+    pub(crate) fn secret_env(&self) -> Vec<(String, String)> {
+        match &self.secrets_path {
+            Some(p) => bbrt_sec::secrets::load(p)
+                .into_iter()
+                .map(|e| (e.key, e.value))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// 记录一条沙箱违规（detail 先打码再落 sink；09 §5.1 agent_sandbox_violation）
     pub(crate) fn record_violation(
         &self,
@@ -243,6 +260,10 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由
     // 主 Agent 以工具调用显式发起——前置隐藏判定 planner 退役）
     registry.register(subagent::spawn_subagents_def());
+    // 用户级凭据三件（D47 §1：写/删高危双确认、list 只回键名——无 get，值不经模型）
+    registry.register(secrets::secret_set_def());
+    registry.register(secrets::secret_del_def());
+    registry.register(secrets::secret_list_def());
     // 图片识别（2026-12-02）：转述路径——图片经会话附件管线转 data URL 后发给
     // 会话当前模型看图转文字（执行体在 pipeline dispatch——模型客户端经
     // ToolsConfig.model 注入，模型按会话登记表路由）

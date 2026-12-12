@@ -29,7 +29,7 @@ fn live_go_gateway_handshake_discover_call() {
         meta: None,
     };
     let tokens: bbrt_mcp::TokenProvider = Arc::new(move |_: &str| Some(token.clone()));
-    let (client, results) = McpClient::connect(&[cfg], tokens);
+    let (client, results) = McpClient::connect(&[cfg], tokens, std::sync::Arc::new(Vec::new));
     let r = results[0].1.as_ref().err().map(|e| e.to_string());
     assert!(r.is_none(), "真实网关握手应成功: {r:?}");
 

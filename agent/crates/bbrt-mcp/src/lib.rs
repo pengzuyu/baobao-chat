@@ -29,7 +29,8 @@ pub use conn::McpConnection;
 pub use discovery::ToolEntry;
 pub use policy::PolicyFilter;
 pub use transport::{
-    HttpTransport, McpServerConfig, ServerMeta, StdioTransport, Transport, TransportConfig,
+    HttpTransport, McpServerConfig, SecretProvider, ServerMeta, StdioTransport, Transport,
+    TransportConfig, secret_provider_from_path,
 };
 
 /// MCP client 错误（调用方映射协议错误码：未注册/断连标灰 → 8002；
@@ -71,6 +72,8 @@ pub struct McpClient {
     active: Mutex<HashMap<String, McpServerConfig>>,
     /// 主体令牌提供者（OboCache 闭包；每次调用现取——逐请求传播）
     tokens: TokenProvider,
+    /// 用户级凭据提供者（D47：Http headers ${SECRET:key} 逐请求替换）
+    secrets: SecretProvider,
     /// 全量配置（懒重连用：启动失败/无令牌降级的 server，登录后首次使用时补连；
     /// mcp.config 动态重配可替换——D22 §5.3/L3）
     configs: Mutex<Vec<McpServerConfig>>,
@@ -79,13 +82,18 @@ pub struct McpClient {
 impl McpClient {
     /// 连接全部配置的 server（单条失败不阻塞其余——降级语义 D11 §2.10：
     /// 断连 server 的工具标灰，不拖垮其它来源）；返回 (client, 各 server 结果)。
-    /// tokens 同时供 Http 传输（Authorization 头）与 call 层（_meta.bbcObo）逐请求取用
-    pub fn connect(configs: &[McpServerConfig], tokens: TokenProvider) -> (Self, ConnectResults) {
+    /// tokens 同时供 Http 传输（Authorization 头）与 call 层（_meta.bbcObo）逐请求取用；
+    /// secrets 供 Http headers ${SECRET:key} 逐请求替换（D47——每次现读，零重启）
+    pub fn connect(
+        configs: &[McpServerConfig],
+        tokens: TokenProvider,
+        secrets: SecretProvider,
+    ) -> (Self, ConnectResults) {
         let mut conns = HashMap::new();
         let mut active = HashMap::new();
         let mut results = vec![];
         for cfg in configs {
-            match McpConnection::connect(cfg, tokens.clone()) {
+            match McpConnection::connect(cfg, tokens.clone(), secrets.clone()) {
                 Ok(c) => {
                     active.insert(cfg.name.clone(), cfg.clone());
                     conns.insert(cfg.name.clone(), c);
@@ -99,6 +107,7 @@ impl McpClient {
                 conns: Mutex::new(conns),
                 active: Mutex::new(active),
                 tokens,
+                secrets,
                 configs: Mutex::new(configs.to_vec()),
             },
             results,
@@ -158,7 +167,7 @@ impl McpClient {
             .filter(|c| !conns.contains_key(&c.name))
             .collect();
         for cfg in missing {
-            match McpConnection::connect(cfg, self.tokens.clone()) {
+            match McpConnection::connect(cfg, self.tokens.clone(), self.secrets.clone()) {
                 Ok(c) => {
                     eprintln!("[bbrt] MCP server '{}' 懒补连成功", cfg.name);
                     if let Ok(mut a) = self.active.lock() {

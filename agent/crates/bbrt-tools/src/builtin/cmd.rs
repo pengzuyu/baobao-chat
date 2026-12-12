@@ -94,28 +94,28 @@ pub(crate) fn prepare_run_spec(
                 program: resolve_program(program),
                 args: rest.to_vec(),
                 cwd: Some(cwd),
-                env: Vec::new(),
+                env: env.secret_env(),
                 raw_arg: None,
             }
         }
-        _ => shell_spec(cmd_text, cwd)?,
+        _ => shell_spec(cmd_text, cwd, env)?,
     })
 }
 
 /// 命令字符串 → shell 解释形态（重定向/管道等 shell 语义由对应 shell 解释，
 /// 预检已扫过写目标）：unix=/bin/sh -c；windows 见 [`windows_shell_spec`]
-fn shell_spec(cmd_text: &str, cwd: PathBuf) -> Result<RunSpec, ToolBlock> {
+fn shell_spec(cmd_text: &str, cwd: PathBuf, env: &ExecEnv) -> Result<RunSpec, ToolBlock> {
     if cfg!(windows) {
         if let Some(reason) = multiline_rejection(cmd_text) {
             return Err(deny(CODE_TOOL_ARGS, reason));
         }
-        return Ok(windows_shell_spec(cmd_text, cwd, resolve_program("cmd")));
+        return Ok(windows_shell_spec(cmd_text, cwd, resolve_program("cmd"), env));
     }
     Ok(RunSpec {
         program: resolve_program("sh"),
         args: vec!["-c".to_string(), cmd_text.to_string()],
         cwd: Some(cwd),
-        env: Vec::new(),
+        env: env.secret_env(),
         raw_arg: None,
     })
 }
@@ -146,12 +146,12 @@ fn multiline_rejection(cmd_text: &str) -> Option<&'static str> {
 ///
 /// 两步合起来：cmd 拿到的命令行与命令文本逐字节相等，含首尾自带引号的文本同样
 /// 成立（见 tests：windows_cmd_s_c_roundtrip_is_identity）。
-fn windows_shell_spec(cmd_text: &str, cwd: PathBuf, program: String) -> RunSpec {
+fn windows_shell_spec(cmd_text: &str, cwd: PathBuf, program: String, env: &ExecEnv) -> RunSpec {
     RunSpec {
         program,
         args: vec!["/S".to_string(), "/C".to_string()],
         cwd: Some(cwd),
-        env: Vec::new(),
+        env: env.secret_env(),
         raw_arg: Some(format!("\"{cmd_text}\"")),
     }
 }
@@ -512,8 +512,47 @@ pub fn run_command_def() -> ToolDef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bbrt_sec::sandbox::launcher::SandboxLauncher;
+    use bbrt_sec::sandbox::launcher::{MemoryViolationSink, SandboxLauncher};
+    use bbrt_sec::sandbox::path::PathPolicy;
     use std::fs;
+    use std::sync::Arc;
+
+    /// D47 §1.3（2026-12-25）：沙箱命令 env 透传——secrets.env 键值并入 RunSpec.env，
+    /// 每次 spawn 现读；未装配=空表
+    #[test]
+    fn 沙箱命令透传凭据env() {
+        let ws = tempfile::tempdir().unwrap();
+        let secrets = ws.path().join("secrets.env");
+        fs::write(&secrets, "# 注释\nGH_TOKEN=ghp_x\nOTHER=plain\n").unwrap();
+        let env = ExecEnv {
+            workspace: ws.path().to_path_buf(),
+            path_policy: PathPolicy::with_roots(vec![ws.path().to_path_buf()], vec![]),
+            launcher: SandboxLauncher::new(),
+            memory: None,
+            journal_hook: None,
+            sink: Arc::new(MemoryViolationSink::new()),
+            read_access: None,
+            full_auto: false,
+            secrets_path: Some(secrets.clone()),
+        };
+        let spec =
+            prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
+        assert_eq!(
+            spec.env,
+            vec![
+                ("GH_TOKEN".to_string(), "ghp_x".to_string()),
+                ("OTHER".to_string(), "plain".to_string())
+            ]
+        );
+        // 未装配：空表（不透传 RT 进程 env）
+        let bare = ExecEnv {
+            secrets_path: None,
+            ..env.clone()
+        };
+        let spec = prepare_run_spec(&bare, &json!({"command": "echo hi"}), "echo hi").unwrap();
+        assert!(spec.env.is_empty());
+        let _ = ws;
+    }
 
     #[test]
     fn 词法切分_引号成组() {
@@ -624,12 +663,28 @@ mod tests {
         out
     }
 
+    /// 空 ExecEnv（Windows 形态测试用——只走 shell_spec 组装，不真实执行）
+    fn bare_env() -> ExecEnv {
+        ExecEnv {
+            workspace: PathBuf::new(),
+            path_policy: PathPolicy::with_roots(vec![], vec![]),
+            launcher: SandboxLauncher::new(),
+            memory: None,
+            journal_hook: None,
+            sink: std::sync::Arc::new(MemoryViolationSink::new()),
+            read_access: None,
+            full_auto: false,
+            secrets_path: None,
+        }
+    }
+
     #[test]
     fn windows_shell_spec_原样尾段不经转义() {
         let spec = windows_shell_spec(
             "git -C \"D:\\work\\vem-base-web\" diff",
             PathBuf::from("D:\\work"),
             "C:\\Windows\\System32\\cmd.EXE".into(),
+            &bare_env(),
         );
         assert_eq!(spec.program, "C:\\Windows\\System32\\cmd.EXE");
         assert_eq!(spec.args, vec!["/S", "/C"]);
@@ -660,7 +715,7 @@ mod tests {
             "echo \"unterminated",
         ];
         for cmd in cases {
-            let spec = windows_shell_spec(cmd, PathBuf::from("D:\\work"), "cmd".into());
+            let spec = windows_shell_spec(cmd, PathBuf::from("D:\\work"), "cmd".into(), &bare_env());
             let raw = spec.raw_arg.expect("raw_arg");
             assert_eq!(cmd_s_c_strip(&raw), cmd, "roundtrip 应逐字节还原：{cmd:?}");
         }

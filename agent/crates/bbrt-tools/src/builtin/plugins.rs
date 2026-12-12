@@ -387,7 +387,7 @@ mod tests {
     /// 空清单：Ok 正常返回（exit_code=None），文案明确"仅内建"
     #[test]
     fn 空清单_明确无插件() {
-        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token());
+        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         let tmp = tempfile::tempdir().unwrap();
         let out = list_plugins(
             Some(&Arc::new(client)),
@@ -410,7 +410,7 @@ mod tests {
             plugin_name: Some("发版流程助手".into()),
             version: Some("1.2.0".into()),
         };
-        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token());
+        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         client.reconfigure(vec![cfg("gitlab", Some(meta))]);
         let out =
             list_plugins(Some(&Arc::new(client)), None, None, &serde_json::json!({})).unwrap();
@@ -544,7 +544,7 @@ mod tests {
             &[(".mcp.json", r#"{"mcpServers":{"shared-name":{}}}"#)],
         );
         plugin(&plugins, "c", "1.0.0", on, &[]);
-        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token());
+        let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         client.reconfigure(vec![cfg("shared-name", meta("personal", None))]);
         let out = list_plugins(
             Some(&Arc::new(client)),

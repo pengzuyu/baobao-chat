@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::call::TokenProvider;
 use crate::discovery::ToolEntry;
 use crate::transport::{
-    HttpTransport, McpServerConfig, StdioTransport, Transport, TransportConfig,
+    HttpTransport, McpServerConfig, SecretProvider, StdioTransport, Transport, TransportConfig,
 };
 use crate::McpError;
 
@@ -27,7 +27,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 impl McpConnection {
     /// 构建传输 + initialize 握手 + initialized 通知
     /// （tokens：Http 传输注入 Authorization；stdio 传输身份走 params._meta）
-    pub fn connect(cfg: &McpServerConfig, tokens: TokenProvider) -> Result<Self, McpError> {
+    pub fn connect(cfg: &McpServerConfig, tokens: TokenProvider, secrets: SecretProvider) -> Result<Self, McpError> {
         let mut transport: Box<dyn Transport> = match &cfg.transport {
             TransportConfig::Stdio { .. } => Box::new(StdioTransport::spawn(&cfg.transport)?),
             TransportConfig::Http {
@@ -52,6 +52,7 @@ impl McpConnection {
                     headers.clone(),
                     audience.clone(),
                     tokens,
+                    secrets,
                 )?)
             }
         };

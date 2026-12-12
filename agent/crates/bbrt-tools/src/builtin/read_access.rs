@@ -5,8 +5,10 @@
 //! - 用户随消息附带的文件视为已授权（用户亲自给的，路径在工作区外也不弹卡）；
 //! - 工作区外未授权读取：ask/auto-edit 弹审批卡（本次/本会话该目录树），
 //!   **full-auto 放行**（用户拍板：全自动档不弹）；
-//! - 敏感文件（密钥/凭据清单命中）：三档都弹红卡、仅「本次」——用户批准后凭
-//!   一次性票据读取；
+//! - 敏感文件（密钥/凭据清单命中）：ask/auto-edit 弹红卡、仅「本次」——用户批准
+//!   后凭一次性票据读取；**full-auto 放行**（2026-12-25 用户拍板：个人 agent
+//!   明文凭据落盘是正当诉求，与 Claude Code 同路线；硬拒/全档弹卡对个人工具
+//!   过严，自动扩散风险由用户选自主档时自担）；
 //! - 审批记忆只到本会话（不做永久授权）；
 //! - `run_command` 只读命令（cat 等）暂不纳入（拍板：命令通道维持现状）。
 //!
@@ -66,7 +68,7 @@ pub(crate) fn read_target(workspace: &Path, args: &serde_json::Value) -> PathBuf
 /// 门控/执行判定结论
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadDecision {
-    /// 放行（工作区内非敏感/已授权/附带/full-auto 工作区外）
+    /// 放行（工作区内非敏感/已授权/附带/full-auto 工作区外或敏感文件）
     Allowed,
     /// 需用户审批（sensitive=true=红卡仅本次；false=工作区外普通读）
     NeedsApproval { sensitive: bool, path: PathBuf },
@@ -168,10 +170,12 @@ impl ReadAccess {
             (true, ..) => ReadDecision::Allowed,
             // 工作区内非敏感=自动；工作区内敏感=弹红卡（原 8026 审批化）
             (_, false, true) => ReadDecision::Allowed,
-            (_, true, _) => ReadDecision::NeedsApproval {
+            // 敏感文件：ask/auto-edit 弹红卡（仅本次）；full-auto 放行
+            (_, true, _) if !env.full_auto => ReadDecision::NeedsApproval {
                 sensitive: true,
                 path: resolved,
             },
+            (_, true, _) => ReadDecision::Allowed,
             // 工作区外非敏感：full-auto 放行（拍板），其余弹卡
             (_, false, false) if env.full_auto => ReadDecision::Allowed,
             (_, false, false) => ReadDecision::NeedsApproval {
@@ -199,7 +203,11 @@ impl ReadAccess {
             .map(|gr| gr.covers(&resolved, sensitive, true))
             .unwrap_or(false);
         drop(g);
-        let ok = granted || (inside && !sensitive) || (!inside && !sensitive && env.full_auto);
+        // 敏感文件 full-auto 同样放行（与 decide 同口径）
+        let ok = granted
+            || (inside && !sensitive)
+            || (!inside && !sensitive && env.full_auto)
+            || (sensitive && env.full_auto);
         if ok {
             return Ok(resolved);
         }
@@ -308,6 +316,7 @@ mod tests {
             sink: Arc::new(MemoryViolationSink::new()),
             read_access: None,
             full_auto: false,
+            secrets_path: None,
         };
         (env, Arc::new(ReadAccess::default()), ws)
     }
@@ -385,29 +394,28 @@ mod tests {
     }
 
     #[test]
-    fn 敏感文件全档弹卡_附件登记即授权_目录树不覆盖敏感() {
+    fn 敏感文件ask弹卡_fullauto放行_附件登记即授权_目录树不覆盖敏感() {
         let (mut env, ra, _ws) = fixture();
         let outside = tempfile::tempdir().unwrap();
         let secret = outside.path().join("id_rsa");
         std::fs::write(&secret, "KEY").unwrap();
         let note = outside.path().join("note.txt");
         std::fs::write(&note, "x").unwrap();
-        // 敏感：ask/full-auto 都弹红卡
-        assert_eq!(
-            ra.decide(&env, "s1", &secret),
-            ReadDecision::NeedsApproval {
-                sensitive: true,
-                path: read_realpath(&secret)
-            }
-        );
+        // 敏感：ask 弹红卡
+        let assert_red = |ra: &ReadAccess, env: &ExecEnv| {
+            assert_eq!(
+                ra.decide(env, "s1", &secret),
+                ReadDecision::NeedsApproval {
+                    sensitive: true,
+                    path: read_realpath(&secret)
+                }
+            );
+            assert!(ra.authorize(env, "s1", "read_file", &secret).is_err());
+        };
+        assert_red(&ra, &env);
         env.full_auto = true;
-        assert_eq!(
-            ra.decide(&env, "s1", &secret),
-            ReadDecision::NeedsApproval {
-                sensitive: true,
-                path: read_realpath(&secret)
-            }
-        );
+        assert_eq!(ra.decide(&env, "s1", &secret), ReadDecision::Allowed);
+        assert!(ra.authorize(&env, "s1", "read_file", &secret).is_ok());
         env.full_auto = false;
         // session 目录树授权后：普通文件放行、同目录敏感仍弹卡（covers 非敏感限定）
         ra.record_grant("s1", &note, bbrt_sec::memory::GrantScope::Session, false)

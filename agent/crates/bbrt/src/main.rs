@@ -130,7 +130,13 @@ fn run() -> Result<(), String> {
             .ok()
             .and_then(|c| c.get(aud, now).map(str::to_string))
     });
-    let (mcp_client, mcp_results) = bbrt_mcp::McpClient::connect(&mcp_configs, mcp_tokens);
+    // D47 §1.3：用户级凭据 provider——HTTP headers ${SECRET:key} 逐请求现读
+    // （壳侧 spawn 时以 BBC_RT_SECRETS_PATH 注入路径；未设置=无凭据可替换）
+    let mcp_secrets = bbrt_mcp::secret_provider_from_path(
+        std::env::var_os("BBC_RT_SECRETS_PATH").map(PathBuf::from),
+    );
+    let (mcp_client, mcp_results) =
+        bbrt_mcp::McpClient::connect(&mcp_configs, mcp_tokens, mcp_secrets);
     let mcp_client = Arc::new(mcp_client); // dispatch（mcp.config 重配）与工具管线共享
     for (name, r) in &mcp_results {
         if let Err(e) = r {
@@ -179,6 +185,8 @@ fn run() -> Result<(), String> {
         skills: Some(skills_index.clone()),
         // list_plugins 自省面：本机插件根（执行时现扫启停/版本/技能/命令/专家名）
         plugins_dir: Some(data_dir.join("eco/plugins")),
+        // D47 §1：用户级凭据文件（secret_set/del/list 的存储 + 沙箱命令 env 透传源）
+        secrets_path: Some(data_dir.join("eco/secrets.env")),
         // 任务感知工作台：list_projects / use_project / session_search 的数据源
         // （项目登记表 + 会话事件索引，本机 runtime.db）
         store: Some(store.clone()),
@@ -1180,7 +1188,13 @@ fn dispatch(
                     error,
                 })
             };
-            match bbrt_mcp::McpConnection::connect(&cfg, tokens) {
+            match bbrt_mcp::McpConnection::connect(
+                &cfg,
+                tokens,
+                bbrt_mcp::secret_provider_from_path(
+                    std::env::var_os("BBC_RT_SECRETS_PATH").map(PathBuf::from),
+                ),
+            ) {
                 Ok(mut conn) => match conn.list_tools() {
                     Ok(tools) => mk(
                         true,

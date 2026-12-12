@@ -104,6 +104,7 @@ impl PipelineExecutor {
             sink,
             read_access: None,
             full_auto: false,
+            secrets_path: config.secrets_path.clone(),
         };
         // MCP 来源注入（连接期发现 → register_mcp_tools；D26 OQ-3 收口：构造
         // 与 reload_mcp 热重建共用同一注册函数）
@@ -715,6 +716,10 @@ impl ToolExecutor for PipelineExecutor {
                         &self.session_model_of(&call.session_id),
                     ),
                     "http_fetch" => builtin::http::fetch(&env, &args),
+                    // D47 §1：用户级凭据三件（写/删高危双确认、list 只回键名——无 get）
+                    "secret_set" => builtin::secrets::set(&env, &args),
+                    "secret_del" => builtin::secrets::del(&env, &args),
+                    "secret_list" => builtin::secrets::list(&env, &args),
                     "memory_save" => {
                         let ws = self.session_ws_path(&call.session_id);
                         builtin::memory::save(&env, &args, &call.session_id, ws.as_deref())
@@ -1126,7 +1131,7 @@ mod registry_reload_tests {
     /// 空 client（无 server 配置）：reload_mcp 后仍=内建（list_tools 空）
     #[test]
     fn reload_with_empty_client_keeps_builtin() {
-        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token());
+        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         let mut cfg = ToolsConfig::new(".");
         cfg.mcp = Some(std::sync::Arc::new(client));
         let ex = crate::PipelineExecutor::new(cfg);
@@ -1183,7 +1188,7 @@ mod plugin_status_tests {
     /// 带「phebs 断连 + corp 已知」配置的 client：reconfigure 不主动连接，
     /// conns 表空 → 两 server 都 disconnected（inventory 如实反映配置表×连接态）
     fn disconnected_client() -> std::sync::Arc<McpClient> {
-        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token());
+        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         client.reconfigure(vec![
             McpServerConfig {
                 name: "phebs".into(),

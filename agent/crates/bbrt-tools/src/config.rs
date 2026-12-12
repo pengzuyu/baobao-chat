@@ -68,6 +68,9 @@ pub struct ToolsConfig {
     /// session_search 的数据源——项目登记表与会话事件索引都在这里；逐查询取锁）。
     /// None=未装配（单测/嵌入式）→ 三个工具降级返回不可用提示
     pub store: Option<Arc<Mutex<bbrt_store::Store>>>,
+    /// 用户级凭据文件（D47 §1：`eco/secrets.env`）。None=凭据工具降级拒绝、
+    /// 沙箱命令不透传凭据 env（单测/嵌入式缺省 None）
+    pub secrets_path: Option<PathBuf>,
     /// 模型客户端（vision_analyze 看图调用用：与主对话同一 AigwClient 单例，
     /// 具体模型按会话登记表 set_session_model 路由）。None=未装配（单测/嵌入式）
     /// → vision_analyze 降级返回不可用提示
@@ -98,6 +101,7 @@ impl ToolsConfig {
             plugins_dir: None,
             store: None,
             model: None,
+            secrets_path: None,
         }
     }
 
@@ -140,6 +144,7 @@ impl Default for ToolsConfig {
             plugins_dir: None,
             store: None,
             model: None,
+            secrets_path: None,
         }
     }
 }

@@ -1304,7 +1304,7 @@ fn write_file_例外可写目录放行() {
 /// mcp.* 执行走 McpClient 转发分支（未连接 server → 8002 标灰语义）。
 #[test]
 fn mcp_dispatch_degrades_to_8002() {
-    let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token());
+    let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
     let ex = PipelineExecutor::new(ToolsConfig {
         mcp: Some(std::sync::Arc::new(client)),
         ..ToolsConfig::new(std::path::Path::new("."))
@@ -2427,9 +2427,9 @@ fn 可信读区_项目会话读用户工作空间免审批_写仍8020() {
 }
 
 /// 行 2：已登记项目恒在可信读区——任务会话未采纳也能读（五个读工具同一入口）；
-/// 敏感清单对读根同样生效（红卡仅本次）；未登记目录照旧弹卡
+/// 敏感清单对读根同样生效（ask 红卡仅本次、full-auto 放行）；未登记目录照旧弹卡
 #[test]
-fn 可信读区_任务会话读已登记项目免审批_敏感仍红卡_未登记仍弹卡() {
+fn 可信读区_任务会话读已登记项目免审批_敏感ask红卡_fullauto放行_未登记仍弹卡() {
     let tf = TrustedReadFixture::new();
     let src = tf.proj.join("main.rs");
     fs::write(&src, "fn main() {}").unwrap();
@@ -2456,20 +2456,24 @@ fn 可信读区_任务会话读已登记项目免审批_敏感仍红卡_未登�
     ));
     ok_of(tf.ex.execute(PermissionMode::Ask, &g));
 
-    // 读根内的敏感文件：三档红卡仅本次
+    // 读根内的敏感文件：ask 红卡仅本次；full-auto 放行（2026-12-25 拍板）
     let cs = read_call("sess-daily", &secret);
     assert_eq!(tf.ex.risk_of_call(&cs), "high");
-    for mode in [PermissionMode::Ask, PermissionMode::FullAuto] {
-        match tf.ex.check(mode, &cs) {
-            CheckOutcome::NeedConfirm {
-                preview, options, ..
-            } => {
-                assert_eq!(preview.kind, "read-sensitive");
-                assert_eq!(options, vec!["once".to_string()]);
-            }
-            other => panic!("{mode:?} 期望 NeedConfirm，实际 {other:?}"),
+    match tf.ex.check(PermissionMode::Ask, &cs) {
+        CheckOutcome::NeedConfirm {
+            preview, options, ..
+        } => {
+            assert_eq!(preview.kind, "read-sensitive");
+            assert_eq!(options, vec!["once".to_string()]);
         }
+        other => panic!("Ask 期望 NeedConfirm，实际 {other:?}"),
     }
+    assert!(matches!(
+        tf.ex.check(PermissionMode::FullAuto, &cs),
+        CheckOutcome::Allow { .. }
+    ));
+    let (summary, ..) = ok_of(tf.ex.execute(PermissionMode::FullAuto, &cs));
+    assert!(summary.contains("TOKEN=x"), "{summary}");
 
     // 未登记目录：照旧弹卡、执行层拦截
     let stray = tf.outside.path().join("note.txt");

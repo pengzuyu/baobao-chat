@@ -194,6 +194,12 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "vision_analyze" => {
             Some(ActionCategory::ReadOnly)
         }
+        // 用户级凭据三件（D47 §1，2026-12-25）：写/删/列名全部走高危档——三档
+        // 确认、仅 once、禁记忆（改凭据是高敏动作，比照危险命令矩阵行 5）；
+        // ToolDef.category 同值，工具卡风险级一致
+        | "secret_set" | "secret_del" | "secret_list" => {
+            Some(ActionCategory::DangerousCommand)
+        }
         // 记忆工具：仅写本机记忆目录（D15 §2.2 W1：风险级低，全档放行，
         // 归入只读档即"三档自动"语义）；progress_update=项目进度台账增量合并
         // （2026-12-02 记录闭环，同语义同档）；todo=会话级计划清单（D42 §4.8：

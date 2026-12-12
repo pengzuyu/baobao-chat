@@ -21,7 +21,7 @@ fn fake_server_cfg() -> McpServerConfig {
 /// 握手→发现：3 工具命名空间化；风险级默认 Medium、x-bbc-risk 声明 High。
 #[test]
 fn initialize_and_discover_namespaced_tools() {
-    let (client, results) = McpClient::connect(&[fake_server_cfg()], no_token());
+    let (client, results) = McpClient::connect(&[fake_server_cfg()], no_token(), std::sync::Arc::new(Vec::new));
     assert!(
         results.iter().all(|(_, r)| r.is_ok()),
         "fake server 应连接成功: {results:?}"
@@ -49,7 +49,7 @@ fn initialize_and_discover_namespaced_tools() {
 fn stdio_call_has_no_identity_injection() {
     let tokens: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
         Arc::new(|_: &str| Some("tok-42".into()));
-    let (client, _) = McpClient::connect(&[fake_server_cfg()], tokens);
+    let (client, _) = McpClient::connect(&[fake_server_cfg()], tokens, std::sync::Arc::new(Vec::new));
 
     let out = client
         .call("mcp.fake.echo", serde_json::json!({"text": "你好"}))
@@ -62,7 +62,7 @@ fn stdio_call_has_no_identity_injection() {
 /// 归因身份（act）：call_as 携带 expert 归因（bbcAct 注入——fake server 不回显，仅验通路不炸）。
 #[test]
 fn call_with_expert_attribution() {
-    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token());
+    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token(), std::sync::Arc::new(Vec::new));
     let out = client
         .call_as(
             "mcp.fake.echo",
@@ -76,7 +76,7 @@ fn call_with_expert_attribution() {
 /// MCP 语义：业务失败 = isError 结果（非 JSON-RPC error）；未知工具 = JSON-RPC error。
 #[test]
 fn is_error_semantics_vs_rpc_error() {
-    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token());
+    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token(), std::sync::Arc::new(Vec::new));
 
     let out = client
         .call("mcp.fake.fail_probe", serde_json::json!({}))
@@ -100,7 +100,7 @@ fn is_error_semantics_vs_rpc_error() {
 /// 注册表注入时已被过滤，未注册名走 8002）。
 #[test]
 fn policy_disables_server() {
-    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token());
+    let (client, _) = McpClient::connect(&[fake_server_cfg()], no_token(), std::sync::Arc::new(Vec::new));
     let policy = PolicyFilter::new(vec!["fake".into()]);
     assert!(client.list_tools(&policy).is_empty(), "禁用后不应发现工具");
     // 不过滤的名单照常发现
@@ -112,7 +112,7 @@ fn policy_disables_server() {
 /// 这是"装插件后 agent 看得见工具"的连接层前提（注册表热重建在 bbrt-tools）。
 #[test]
 fn reconfigure_adds_and_removes_servers() {
-    let (client, results) = McpClient::connect(&[], no_token());
+    let (client, results) = McpClient::connect(&[], no_token(), std::sync::Arc::new(Vec::new));
     assert!(results.is_empty());
 
     // 追加：reconfigure 只更新配置表（不连接），list_tools 入口懒补连
@@ -154,7 +154,7 @@ fn connect_failures_degrade() {
         audience: None,
         meta: None,
     };
-    let (client, results) = McpClient::connect(&[bad], no_token());
+    let (client, results) = McpClient::connect(&[bad], no_token(), std::sync::Arc::new(Vec::new));
     assert!(matches!(results[0].1, Err(McpError::Connect(_))));
     assert!(client.list_tools(&PolicyFilter::default()).is_empty());
 
@@ -169,6 +169,6 @@ fn connect_failures_degrade() {
         audience: None,
         meta: None,
     };
-    let (_, results) = McpClient::connect(&[http], no_token());
+    let (_, results) = McpClient::connect(&[http], no_token(), std::sync::Arc::new(Vec::new));
     assert!(matches!(results[0].1, Err(McpError::Connect(_))));
 }

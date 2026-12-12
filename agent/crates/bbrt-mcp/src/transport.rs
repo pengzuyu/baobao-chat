@@ -25,6 +25,50 @@ use crate::call::TokenProvider;
 use crate::http::{parse_url, post_json, HttpResponse, ParsedUrl};
 use crate::McpError;
 
+/// 用户级凭据提供者（D47 §1.3）：HTTP headers `${SECRET:key}` 逐请求替换用——
+/// 每次调用现读 `eco/secrets.env`（无缓存，文件改了下一次请求即新值，零重启）。
+/// 空表=无凭据可替换（缺键保留占位原文）。RT bin 由 BBC_RT_SECRETS_PATH 构造
+pub type SecretProvider = std::sync::Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
+/// 从文件路径构造 provider（每次调用现读；读失败=空表，少替换不少拦截）。
+/// 解析语义与壳侧 read_secrets_env / bbrt-sec::secrets::load 同源锁定
+pub fn secret_provider_from_path(path: Option<std::path::PathBuf>) -> SecretProvider {
+    std::sync::Arc::new(move || {
+        let Some(p) = &path else {
+            return Vec::new();
+        };
+        let Ok(text) = std::fs::read_to_string(p) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let body = t.strip_prefix("export ").unwrap_or(t);
+            let Some(eq) = body.find('=') else {
+                continue;
+            };
+            let key = body[..eq].trim();
+            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let mut value = body[eq + 1..].trim().to_string();
+            if value.len() >= 2 {
+                let b = value.as_bytes();
+                if (b[0] == b'"' && b[b.len() - 1] == b'"')
+                    || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
+                {
+                    value = value[1..value.len() - 1].to_string();
+                }
+            }
+            out.push((key.to_string(), value));
+        }
+        out
+    })
+}
+
 /// server 来源元数据（list_plugins 自省面；wire.meta 透传——装配层填，
 /// Runtime 只透传不解释）
 #[derive(Debug, Clone, PartialEq)]
@@ -246,6 +290,8 @@ pub struct HttpTransport {
     tokens: TokenProvider,
     audience: Option<String>,
     headers: Vec<(String, String)>,
+    /// 用户级凭据（D47）：HTTP headers `${SECRET:key}` 逐请求替换——每次现取
+    secrets: SecretProvider,
     /// 请求 id 递增（SSE 应答按 id 配对；无会话态网关同样无害——每请求
     /// 独立连接，id 只要请求期内唯一即可）
     next_id: u64,
@@ -261,32 +307,42 @@ impl HttpTransport {
         headers: Vec<(String, String)>,
         audience: Option<String>,
         tokens: TokenProvider,
+        secrets: SecretProvider,
     ) -> Result<Self, McpError> {
         Ok(Self {
             url: parse_url(base_url)?,
             tokens,
             audience,
             headers,
+            secrets,
             next_id: 0,
             session_id: None,
         })
     }
 
-    /// 最终头表：自定义头值替换 ${BBC_USER_TOKEN}（当前票现取——按受众查）；
-    /// 自带 authorization → 自动 Bearer 压掉（覆盖语义）
+    /// 最终头表：自定义头值替换 ${BBC_USER_TOKEN}（当前票现取——按受众查）与
+    /// ${SECRET:key}（D47：凭据现读——变更下一次请求即生效）；自带 authorization
+    /// → 自动 Bearer 压掉（覆盖语义）
     fn effective(&self) -> (Option<String>, Vec<(String, String)>) {
         let token = self
             .audience
             .as_deref()
             .and_then(|aud| (self.tokens)(aud))
             .filter(|t| !t.is_empty());
+        let secrets = (self.secrets)();
         let mut extra = Vec::with_capacity(self.headers.len());
         let mut custom_auth = false;
         for (k, v) in &self.headers {
-            let val = match token.as_deref() {
+            let mut val = match token.as_deref() {
                 Some(t) => v.replace("${BBC_USER_TOKEN}", t),
                 None => v.replace("${BBC_USER_TOKEN}", ""),
             };
+            for (sk, sv) in &secrets {
+                let pat = format!("${{SECRET:{sk}}}");
+                if val.contains(&pat) {
+                    val = val.replace(&pat, sv);
+                }
+            }
             if k.trim().eq_ignore_ascii_case("authorization") {
                 custom_auth = true;
             }
@@ -452,7 +508,14 @@ mod http_header_tests {
                 None
             }
         });
-        HttpTransport::new("http://127.0.0.1:1/mcp", headers, audience, provider).unwrap()
+        HttpTransport::new(
+            "http://127.0.0.1:1/mcp",
+            headers,
+            audience,
+            provider,
+            Arc::new(Vec::new),
+        )
+        .unwrap()
     }
 
     /// 无自定义头：自动 Bearer（统一身份缺省链路）
@@ -496,6 +559,7 @@ mod http_header_tests {
             vec![("Authorization".into(), "Bearer ${BBC_USER_TOKEN}".into())],
             Some("aud-1".into()),
             provider,
+            Arc::new(Vec::new),
         )
         .unwrap();
         *captured.lock().unwrap() = Some("fresh-tok".into());
@@ -519,6 +583,36 @@ mod http_header_tests {
         assert_eq!(bearer.as_deref(), Some("tok-2"));
         assert_eq!(extra[0].1, "k-tok-2");
     }
+
+    /// D47 §1.3（2026-12-25）：HTTP headers ${SECRET:key} 逐请求替换——provider
+    /// 现读语义（改文件下一次调用即新值）；缺键保留占位原文
+    #[test]
+    fn effective_replaces_secret_per_request() {
+        let store: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(vec![(
+            "GITLAB_PAT".to_string(),
+            "old-pat".to_string(),
+        )]));
+        let store2 = store.clone();
+        let secrets: SecretProvider = Arc::new(move || store2.lock().unwrap().clone());
+        let tr = HttpTransport::new(
+            "http://127.0.0.1:1/mcp",
+            vec![
+                ("Private-Token".into(), "${SECRET:GITLAB_PAT}".into()),
+                ("X-Fallback".into(), "${SECRET:NOPE}".into()),
+            ],
+            None,
+            Arc::new(|_: &str| None),
+            secrets,
+        )
+        .unwrap();
+        let (_, extra) = tr.effective();
+        assert_eq!(extra[0].1, "old-pat");
+        assert_eq!(extra[1].1, "${SECRET:NOPE}", "缺键保留占位原文");
+        // 文件变化模拟：provider 返回新值——下一次 effective 即新值（零重启）
+        *store.lock().unwrap() = vec![("GITLAB_PAT".to_string(), "new-pat".to_string())];
+        let (_, extra) = tr.effective();
+        assert_eq!(extra[0].1, "new-pat");
+    }
 }
 
 /// Streamable HTTP 客户端面端到端（本地假服务器）：Accept 双列 / SSE 应答
@@ -537,6 +631,7 @@ mod streamable_http_tests {
             vec![],
             None,
             provider,
+            Arc::new(Vec::new),
         )
         .unwrap()
     }

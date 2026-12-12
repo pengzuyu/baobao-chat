@@ -347,6 +347,10 @@ fn scan_tokens(command: &str) -> Vec<String> {
     let mut at_start = true;
     let mut prog = String::new();
     let mut expect_payload = false;
+    // ⑤（2026-12-25 D47）段首透传包装器若到段尾仍裸着（`env`/`exec` 后无真
+    // token）=命令本体（裸 `env`/`printenv` 式全量打印、`exec` 换壳）——落为
+    // token 供规则匹配；同段其后有真 token 则是包装语义照旧剔除
+    let mut pending_wrapper: Option<String> = None;
     for lx in raw {
         if expect_payload {
             expect_payload = false;
@@ -369,8 +373,12 @@ fn scan_tokens(command: &str) -> Vec<String> {
                 || tok.starts_with('-')
                 || TRANSPARENT.contains(&basename(&tok))
             {
+                if TRANSPARENT.contains(&basename(&tok)) {
+                    pending_wrapper = Some(basename(&tok).to_ascii_lowercase());
+                }
                 continue;
             }
+            pending_wrapper = None; // 包装语义成立：裸包装器丢弃
             let name = basename(&tok);
             prog = name.to_ascii_lowercase();
             if !name.is_empty() && tok.contains('/') {
@@ -385,8 +393,14 @@ fn scan_tokens(command: &str) -> Vec<String> {
         at_start = SEPARATORS.contains(&tok.as_str());
         if at_start {
             prog.clear();
+            if let Some(w) = pending_wrapper.take() {
+                out.push(w);
+            }
         }
         out.push(tok);
+    }
+    if let Some(w) = pending_wrapper.take() {
+        out.push(w);
     }
     out
 }
@@ -475,9 +489,9 @@ fn rule(id: &str, category: RuleCategory, pattern: impl Into<String>, reason: &s
 const SYS_PATHS: &str =
     "(/etc*|/usr*|/var*|/private*|/bin*|/sbin*|/System*|/Library*|/Applications*|/dev*|/Volumes*|/opt*|/Users*|/home*|~|~/*|$HOME|$HOME/*|/\\*|${HOME}|${HOME}/*)";
 
-/// 内置规则全集（29 条，处置统一=双重提示；原 Deny 10 条 2026-11-23 降级并入；
+/// 内置规则全集（31 条，处置统一=双重提示；原 Deny 10 条 2026-11-23 降级并入；
 /// 2026-11-26 自主档改黑名单口径配套加固：强推规则由「仅 main/master」放宽到
-/// 任意分支，新增不可逆的仓库操作与整树删除）
+/// 任意分支，新增不可逆的仓库操作与整树删除；2026-12-25 D47 补 env 打印两条）
 fn builtin_rules() -> Vec<Rule> {
     vec![
         // ---- 原「直接拒绝」类（2026-11-23 拍板降级：统一双重确认）----
@@ -637,6 +651,23 @@ fn builtin_rules() -> Vec<Rule> {
             RuleCategory::CredentialAccess,
             "* (*id_rsa*|*id_dsa*|*id_ed25519*|*id_ecdsa*|*.pem|*.key|*credentials*|.env|.env.*|*.env|.npmrc|.netrc|.aws/*)",
             "凭据文件访问（私钥/.env/credentials/.npmrc 等，与 09 §7.2 拒读清单同源）：双重确认",
+        ),
+        // ---- D47 §1（2026-12-25）：环境变量全量打印/单键打印（secrets.env 透传
+        // 进沙箱 env 后，dump 命令=一次性把全部凭据拖进上下文——与凭据文件访问同
+        // 档双确认）。裸 env 靠 scan_tokens ⑤（裸包装器落 token）才能被看见；
+        // `set` 不进规则——`set -e`/`-u` 是 shell 脚本惯用法，模式语法表达不了
+        // 「无参」会误伤
+        rule(
+            "env-dump",
+            RuleCategory::CredentialAccess,
+            "(env|printenv)",
+            "环境变量打印（裸 env/printenv 全量或单键输出，凭据 env 透传后等于读凭据库）：双重确认",
+        ),
+        rule(
+            "env-dump-export-p",
+            RuleCategory::CredentialAccess,
+            "export -p",
+            "export -p 全量打印导出变量（含透传凭据）：双重确认",
         ),
         rule(
             "network-scan",
@@ -1036,6 +1067,35 @@ mod tests {
         assert!(hit("cat .environment.rc").is_none());
     }
 
+    /// D47 §1（2026-12-25）：secrets.env 透传进沙箱 env 后，全量/单键打印=读凭据库。
+    /// 裸 env 靠 scan_tokens ⑤（裸透传包装器落 token）；`env VAR=x cmd` 包装语义不命中
+    #[test]
+    fn env_dump_double_confirm() {
+        for cmd in [
+            "env",
+            "printenv",
+            "printenv GITHUB_TOKEN",
+            "export -p",
+            "FOO=1 env",          // 段首赋值剔除后裸 env 仍命中
+            "cd /tmp && env",     // 分隔符后裸 env 命中
+            "printenv | grep -i token",
+        ] {
+            let h = hit(cmd).unwrap_or_else(|| panic!("应命中: {cmd}"));
+            assert_eq!(h.rule.category, RuleCategory::CredentialAccess, "{cmd}");
+        }
+        // 包装语义不命中（正常用法）
+        for cmd in [
+            "env LANG=C cargo build",
+            "env PATH=$PATH:/x ./tool --run",
+            "export FOO=1 && cargo test",
+            "set -euo pipefail", // `set` 不进规则（见规则表注释）
+            "set -e",
+            "echo env vars",     // env 非段首
+        ] {
+            assert!(hit(cmd).is_none(), "误命中: {cmd}");
+        }
+    }
+
     #[test]
     fn network_scan_and_global_install_double_confirm() {
         assert_eq!(hit_id("nmap -sS 10.0.0.0/8"), "network-scan");
@@ -1068,9 +1128,9 @@ mod tests {
             set.scan("please-run-as-root ls").unwrap().rule.reason,
             "租户扩展"
         );
-        // 同 id 覆盖不新增条目：内置 29 条
-        assert_eq!(DangerRuleSet::builtin().len(), 29);
-        assert_eq!(set.len(), 29);
+        // 同 id 覆盖不新增条目：内置 31 条（2026-12-25 D47 +2 env 打印）
+        assert_eq!(DangerRuleSet::builtin().len(), 31);
+        assert_eq!(set.len(), 31);
         // 内置语义保留
         assert!(set.scan("sudo ls").is_some());
     }
