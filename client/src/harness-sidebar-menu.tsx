@@ -468,6 +468,42 @@ async function runAll(remount: () => void) {
   log(`S15c 显式序优先于会话活动：序不变 ${ok(names2.join('|') === names1.join('|'))}（${names2.join(' → ')}）`);
   localStorage.removeItem('bbc:agent-project-order');
 
+  // S15d 后插首子不压字（2026-12-26 真机报修「首次加载项目名躲到把手下面，调一次栏宽
+  // 才恢复」）：真机首载序=sessions 先落、workspaces 后到——项目行先按兜底行渲染（无把手），
+  // 登记表到后把手作为首子插进已排版的行。行根此前 inline-flex，落在 antd
+  // .ant-menu-title-content（overflow hidden + ellipsis）的行盒里，WebKit 对这种结构的
+  // 后插子不重排兄弟（名称停 x=0 被把手盖住），栏宽一变才整树重排。改块级 flex 后行
+  // 直接归父块排、子插入即自身重排。夹具复刻同序：workspaces 清空→回填，量名称左缘
+  // 不早于把手右缘；会话行同款（idle→running 状态点后插）。Blink 本就正确重排，几何
+  // 断言是回归护栏，结构断言（display:flex）锁住不再退回 inline-flex
+  useAgentStore.setState({ workspaces: [] });
+  await sleep(300);
+  const noGrip = dom.projectRows().every((r) => !gripOf(r));
+  useAgentStore.setState({ workspaces: WORKSPACES });
+  await sleep(400);
+  const projRowsD = dom.projectRows();
+  const nameOf = (r: HTMLElement) => r.querySelector('span[style*="font-weight"]') as HTMLElement | null;
+  const regRowsD = projRowsD.filter((r) => gripOf(r));
+  const projOk =
+    regRowsD.length === 3 &&
+    regRowsD.every((r) => {
+      const n = nameOf(r)?.getBoundingClientRect();
+      const g = gripOf(r)!.getBoundingClientRect();
+      return !!n && n.left >= g.right - 0.5 && getComputedStyle(r).display === 'flex';
+    });
+  log(`S15d 项目行后插把手不压名称：清空登记全无把手 ${ok(noGrip)} · 回填后 3 登记行名称不与把手重叠且行为块级 flex ${ok(projOk)}（登记行 ${regRowsD.length} 条）`);
+  // 会话行同款：idle 无点 → running 插状态点为首子，标题不压点（取任务区平铺行——此时
+  // baobap 组已在 S13b 折叠，组内会话行不在 DOM）
+  const stD = useAgentStore.getState();
+  useAgentStore.setState({ sessions: stD.sessions.map((s) => (s.id === 'sess-t3' ? { ...s, status: 'running' } : s)) });
+  await sleep(400);
+  const rowD = dom.sessionRows().find((r) => r.textContent?.includes('任务会话 3：')) ?? null;
+  const kidsD = rowD ? ([...rowD.children] as HTMLElement[]) : [];
+  const dotR = kidsD[0]?.getBoundingClientRect();
+  const titleL = kidsD[1]?.getBoundingClientRect();
+  const sessOk = !!dotR && !!titleL && dotR.width > 0 && titleL.left >= dotR.right - 0.5 && getComputedStyle(rowD!).display === 'flex';
+  log(`S15d2 会话行后插状态点不压标题：${ok(sessOk)}（点右 ${Math.round(dotR?.right ?? -1)} / 标题左 ${Math.round(titleL?.left ?? -1)}）`);
+
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
 

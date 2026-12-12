@@ -408,7 +408,7 @@ function SessionRowLabel({
     return (
       <span
         onClick={(e) => e.stopPropagation()}
-        style={{ display: 'inline-flex', verticalAlign: 'middle', alignItems: 'center', width: '100%', lineHeight: 1.4 }}
+        style={{ display: 'flex', alignItems: 'center', width: '100%', lineHeight: 1.4 }}
       >
         <Input
           size="small"
@@ -437,8 +437,9 @@ function SessionRowLabel({
     <span
       className="bbc-agent-session-row"
       style={{
-        display: 'inline-flex',
-        verticalAlign: 'middle',
+        // 块级 flex（同项目行 2026-12-26 修复）：idle→running/未读时状态点作为首子后插，
+        // inline-flex 在 antd 省略容器的行盒里会撞同一 WebKit 不重排问题（标题压在点下面）
+        display: 'flex',
         alignItems: 'center',
         gap: 8,
         minWidth: 0,
@@ -1024,6 +1025,13 @@ export const AgentSessionList = memo(function AgentSessionList({
                 key: projKey(g.path),
                 title: g.path,
                 label: (
+                  // 块级 flex（2026-12-26 真机报修「首次加载项目名躲到把手下面，调一次栏宽
+                  // 才恢复」）：此前是 inline-flex——原子行内盒落在 antd .ant-menu-title-content
+                  // （overflow hidden + text-overflow ellipsis）的行盒里；init() 先落 sessions
+                  // 再异步 loadWorkspaces()，项目行先按兜底行渲染（无把手），workspaces 到
+                  // 后把手作为首子插入，WebKit 在这层「行盒+省略截断」结构下不重排兄弟位置
+                  // （名称仍停在 x=0 被把手盖住），栏宽一变才整树重排。改块级 flex 后行直接
+                  // 由父块排、子插入即触发自身 flex 重排，不再经过行盒/截断层。
                   // 路径不占行内位（hover title 查看全路径）；paddingInlineEnd 让出
                   // antd 折叠箭头占位（绝对定位 insetInlineEnd 16px + 宽 10px），16=⋯右缘
                   // 距箭头盒左缘 ~6px 视觉缝，+ ⋯ 箭头三图标收成一簇（2026-12-03 用户走查「分太开」）。
@@ -1033,8 +1041,7 @@ export const AgentSessionList = memo(function AgentSessionList({
                     className="bbc-agent-project-row"
                     data-project-idx={idx}
                     style={{
-                      display: 'inline-flex',
-                      verticalAlign: 'middle',
+                      display: 'flex',
                       alignItems: 'center',
                       gap: 2,
                       minWidth: 0,
