@@ -1104,6 +1104,12 @@ impl AgentHost {
                 "BBC_RT_MCP_SERVERS",
                 format!("corp={}/mcp/corp", self.gateway.trim_end_matches('/')),
             )
+            // D47 §1.3：用户级凭据路径——RT HTTP MCP headers ${SECRET:key} 逐请求
+            // 现读（改 secrets 零重启生效）
+            .env(
+                "BBC_RT_SECRETS_PATH",
+                user_dir.join("eco/secrets.env"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(match err_log {
@@ -1722,8 +1728,10 @@ fn assemble_mcp_servers(
     }
 
     let plugins_dir = data_dir.join("eco/plugins");
+    // D47 §1：用户级凭据——本源读一次，stdio 全量并入 + ${SECRET:key} 替换共用
+    let secrets = read_secrets_env(&data_dir.join("eco/secrets.env"));
     let Ok(rd) = std::fs::read_dir(&plugins_dir) else {
-        append_personal(data_dir, &mut out, &mut taken, user);
+        append_personal(data_dir, &mut out, &mut taken, user, &secrets);
         return out;
     };
     let mut ids: Vec<String> = rd
@@ -1765,7 +1773,15 @@ fn assemble_mcp_servers(
                 );
                 continue;
             }
-            match mcp_server_wire(name, def, &root, user, &config) {
+            match mcp_server_wire(
+                name,
+                def,
+                &root,
+                &base.join("data").display().to_string(),
+                user,
+                &config,
+                &secrets,
+            ) {
                 Some(mut w) => {
                     taken.push(name.clone());
                     // 来源元数据（list_plugins 自省面：agent 据此答"装了什么插件"）
@@ -1800,18 +1816,20 @@ fn assemble_mcp_servers(
             }
         }
     }
-    append_personal(data_dir, &mut out, &mut taken, user);
+    append_personal(data_dir, &mut out, &mut taken, user, &secrets);
     out
 }
 
 /// 个人第三源（D26 §4）：启用的自配 server 追加（corp>插件>个人——同名
 /// 跳过防顶替）；`${BBC_USER_ID/NAME}` 经 mcp_server_wire 照常静态替换、
-/// TOKEN 留 RT 动态（无 PLUGIN_ROOT/CONFIG 语义——个人面不使用）
+/// TOKEN 留 RT 动态（无 PLUGIN_ROOT/CONFIG/PLUGIN_DATA 语义——个人面不使用；
+/// D47：secrets env 全量并入与 ${SECRET:key} 替换同插件面）
 fn append_personal(
     data_dir: &std::path::Path,
     out: &mut Vec<Value>,
     taken: &mut Vec<String>,
     user: &(String, String),
+    secrets: &[(String, String)],
 ) {
     // 钥匙串账号带 uid 前缀（D40）：secret 合并按当前用户查
     for (name, def) in crate::mcp_commands::read_personal_servers(data_dir, &user.0) {
@@ -1819,7 +1837,7 @@ fn append_personal(
             crate::hlog!("[bbc-bridge] 个人 MCP server 名 '{name}' 与系统级/插件级冲突，跳过");
             continue;
         }
-        match mcp_server_wire(&name, &def, "", user, &serde_json::Map::new()) {
+        match mcp_server_wire(&name, &def, "", "", user, &serde_json::Map::new(), secrets) {
             Some(mut w) => {
                 taken.push(name.clone());
                 w["meta"] = json!({ "source": "personal" });
@@ -1890,34 +1908,78 @@ pub(crate) fn read_plugin_mcp_doc(ver_dir: &std::path::Path) -> Option<Value> {
     None
 }
 
+/// 用户级凭据读取（D47 §1）——壳侧内联实现（壳不依赖 agent crates，sidecar
+/// 独立构建）。语义与 agent/crates/bbrt-sec/src/secrets.rs::load **同源锁定**：
+/// `.env` 标准（KEY=value、# 整行注释、export 前缀、单双引号剥除、失败行跳过、
+/// 行内 # 不截断）。两实现改动必须同步。
+pub(crate) fn read_secrets_env(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let body = t.strip_prefix("export ").unwrap_or(t);
+        let Some(eq) = body.find('=') else {
+            continue;
+        };
+        let key = body[..eq].trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let mut value = body[eq + 1..].trim().to_string();
+        if value.len() >= 2 {
+            let b = value.as_bytes();
+            if (b[0] == b'"' && b[b.len() - 1] == b'"')
+                || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
+            {
+                value = value[1..value.len() - 1].to_string();
+            }
+        }
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
 /// 单 server 定义 → wire（D22 §6.1/L4 变量族——装配层静态替换：
 /// `${PLUGIN_ROOT}` 版本目录（生态别名 `${CLAUDE_PLUGIN_ROOT}` 同义——
-/// Claude Code/zcode 包按规范用它定位脚本）/ `${BBC_USER_ID}`·`${BBC_USER_NAME}`
-/// 当前登录用户 / `${CONFIG:key}` 插件配置（config.json+钥匙串合并）。
+/// Claude Code/zcode 包按规范用它定位脚本）/ `${PLUGIN_DATA}` 插件数据目录
+/// （D47 §2：`eco/plugins/<id>/data`，版本无关）/ `${BBC_USER_ID}`·`${BBC_USER_NAME}`
+/// 当前登录用户 / `${CONFIG:key}` 插件配置（config.json+钥匙串合并）/
+/// `${SECRET:key}` 用户级凭据（D47 §1：stdio 装配期替换；HTTP headers 保留占位——
+/// RT 调用层逐请求替换，secrets 变更零重启）。stdio env 另**全量并入** secrets
+/// （用户显式 env 同键优先——显式声明覆盖隐式全量）。
 /// **统一身份（D38 §5）**：`x-bbc-auth:{type:"obo"[,scope]}` 声明 → wire 带
 /// auth（audience=该 server url，宿主显式填、RT 不推导）；**旧写法归一**（拍板 12）：
 /// headers 含 `${BBC_USER_TOKEN}` 等价统一身份（headers 路径 CONFIG 替换后保留
 /// 占位——配置值填平台凭证经 `${CONFIG:key}` 引用同样触发归一，组合链 2026-11-26
 /// 打通；RT 调用层按受众票替换该占位，效果与自动 Bearer 等价）。**stdio 声明统一身份 → 拒装**
 /// （拍板 8：管道内无验证方，令牌不进子进程）。个人面（D26 §6）复用：
-/// plugin_root 传空串、config 传空表）
+/// plugin_root/plugin_data 传空串、config 传空表）
 pub(crate) fn mcp_server_wire(
     name: &str,
     def: &Value,
     plugin_root: &str,
+    plugin_data: &str,
     user: &(String, String),
     config: &serde_json::Map<String, Value>,
+    secrets: &[(String, String)],
 ) -> Option<Value> {
-    // keep_token：HTTP headers 路径替换 CONFIG 后保留 ${BBC_USER_TOKEN} 占位
-    // （RT 调用层按受众票逐请求动态注入）——配置值填平台凭证经 ${CONFIG:key}
-    // 引用进 header 的组合链在此打通；stdio（command/args/env）维持剥空
-    // （拍板 8：令牌不进子进程）
+    // keep_token：HTTP headers 路径替换 CONFIG 后保留 ${BBC_USER_TOKEN} 与
+    // ${SECRET:key} 占位（RT 调用层逐请求动态替换——凭据轮换零重启）——配置值填
+    // 平台凭证经 ${CONFIG:key} 引用进 header 的组合链在此打通；stdio
+    // （command/args/env）TOKEN 剥空（拍板 8：令牌不进子进程）、SECRET 现替换
+    // （凭据进子进程 env 是 D47 的设计本体）
     let subst_static = |s: &str, keep_token: bool| -> String {
         // 根路径变量两写法同义：bbc 原生 ${PLUGIN_ROOT} + 生态标准
         // ${CLAUDE_PLUGIN_ROOT}（Claude Code/zcode 插件规范变量名——生态包
         // stdio server 以它定位脚本，不补认则字面量路径传入 server 起不来）
         let mut out = s.replace("${PLUGIN_ROOT}", plugin_root);
         out = out.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root);
+        out = out.replace("${PLUGIN_DATA}", plugin_data);
         out = out.replace("${BBC_USER_ID}", &user.0);
         out = out.replace("${BBC_USER_NAME}", &user.1);
         // CONFIG:key（缺省保留占位符——外部系统收到 401 比伪值诚实）
@@ -1930,6 +1992,14 @@ pub(crate) fn mcp_server_wire(
                 }
             }
             out = replaced;
+        }
+        // SECRET 变量族现替换（占位形态见下方替换循环）；HTTP headers 保留占位（逐请求替换）。
+        // 缺键保留占位原文——外部系统收到 401 比伪值诚实（同 CONFIG 口径）
+        if !keep_token && out.contains("${SECRET:") {
+            for (k, v) in secrets {
+                let pat = format!("${{SECRET:{k}}}");
+                out = out.replace(&pat, v);
+            }
         }
         if keep_token {
             out
@@ -1969,9 +2039,18 @@ pub(crate) fn mcp_server_wire(
                 .collect::<serde_json::Map<String, Value>>(),
             None => serde_json::Map::new(),
         };
+        // D47 §1.3：secrets 全量并入 stdio env——先放凭据、后放用户声明
+        // （Map insert 覆盖同名=显式声明优先于隐式全量）
+        let mut env_final: serde_json::Map<String, Value> = secrets
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        for (k, v) in env {
+            env_final.insert(k, v);
+        }
         return Some(json!({
             "name": name,
-            "transport": { "kind": "stdio", "command": subst_static(cmd, false), "args": args, "env": env }
+            "transport": { "kind": "stdio", "command": subst_static(cmd, false), "args": args, "env": env_final }
         }));
     }
     if let Some(url) = def.get("url").and_then(Value::as_str) {
@@ -2511,8 +2590,10 @@ mod tests {
             "oa",
             &def,
             "",
+            "",
             &(String::new(), String::new()),
             &Default::default(),
+            &[],
         )
         .expect("声明统一身份应出 wire");
         let auth = &w["transport"]["auth"];
@@ -2535,8 +2616,10 @@ mod tests {
             "hr",
             &def,
             "",
+            "",
             &(String::new(), String::new()),
             &Default::default(),
+            &[],
         )
         .expect("旧写法应归一出 wire");
         assert_eq!(
@@ -2559,8 +2642,10 @@ mod tests {
             "gitlab",
             &def,
             "",
+            "",
             &(String::new(), String::new()),
             &serde_json::Map::from_iter([("gitlab_token".into(), json!("secret-x"))]),
+            &[],
         )
         .expect("普通外部系统应出 wire");
         assert!(w["transport"]["auth"].is_null(), "无声明=匿名不注入");
@@ -2579,8 +2664,10 @@ mod tests {
             "oa",
             &def,
             "",
+            "",
             &(String::new(), String::new()),
             &serde_json::Map::from_iter([("api_key".into(), json!("${BBC_USER_TOKEN}"))]),
+            &[],
         )
         .expect("配置值引用平台凭证应出 wire");
         assert_eq!(
@@ -2605,8 +2692,10 @@ mod tests {
             "hr",
             &def,
             "",
+            "",
             &("u1".into(), "张三".into()),
             &serde_json::Map::from_iter([("prefix".into(), json!("pp"))]),
+        &[],
         )
         .expect("混写 header 应出 wire");
         assert_eq!(
@@ -2631,8 +2720,10 @@ mod tests {
             "std",
             &def,
             "",
+            "",
             &(String::new(), String::new()),
             &serde_json::Map::from_iter([("api_key".into(), json!("${BBC_USER_TOKEN}"))]),
+            &[],
         )
         .expect("stdio 定义应出 wire");
         assert_eq!(w["transport"]["env"]["API_KEY"], "", "stdio 剥空不破例");
@@ -2651,8 +2742,10 @@ mod tests {
             "eco-pkg",
             &def,
             "/data/eco/plugins/eco-pkg/1.0.0",
+            "/data/eco/plugins/eco-pkg/data",
             &(String::new(), String::new()),
             &Default::default(),
+            &[],
         )
         .expect("stdio 定义应出 wire");
         let root = "/data/eco/plugins/eco-pkg/1.0.0";
@@ -2662,6 +2755,68 @@ mod tests {
             w["transport"]["env"]["MIX"],
             format!("{root}/a {root}/b"),
             "同一字符串混用两写法都展开"
+        );
+    }
+
+    /// D47 §1（2026-12-25）：stdio ${SECRET:key} 替换 + secrets 全量并入 env
+    /// （用户显式 env 同键优先）+ ${PLUGIN_DATA} 展开
+    #[test]
+    fn wire_stdio_secrets_and_plugin_data() {
+        let def = json!({
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"],
+            "env": {
+                "TOKEN": "${SECRET:GH_TOKEN}",
+                "MISSING": "${SECRET:NOPE}",
+                "DATA": "${PLUGIN_DATA}/db.json",
+                "GH_TOKEN": "user-explicit"
+            }
+        });
+        let secrets = vec![
+            ("GH_TOKEN".to_string(), "ghp_x".to_string()),
+            ("EXTRA".to_string(), "e1".to_string()),
+        ];
+        let w = mcp_server_wire(
+            "pkg",
+            &def,
+            "/plugins/pkg/1.0.0",
+            "/plugins/pkg/data",
+            &(String::new(), String::new()),
+            &Default::default(),
+            &secrets,
+        )
+        .expect("stdio 定义应出 wire");
+        let env = &w["transport"]["env"];
+        assert_eq!(env["TOKEN"], "ghp_x", "SECRET 占位装配期替换为凭据值");
+        assert_eq!(env["MISSING"], "${SECRET:NOPE}", "缺键保留原占位文本（401 诚实）");
+        assert_eq!(env["DATA"], "/plugins/pkg/data/db.json", "PLUGIN_DATA 占位展开为数据目录");
+        assert_eq!(env["EXTRA"], "e1", "secrets 全量并入 stdio env");
+        assert_eq!(env["GH_TOKEN"], "user-explicit", "用户显式 env 同键优先");
+    }
+
+    /// D47 §1（2026-12-25）：HTTP headers ${SECRET:key} 保留占位——RT 调用层
+    /// 逐请求替换，secrets 变更零重启（配置字节不变→reconfigure 保留连接）
+    #[test]
+    fn wire_http_secret_placeholder_kept() {
+        let def = json!({
+            "url": "https://gitlab.company.com/api/mcp",
+            "headers": { "Private-Token": "${SECRET:GITLAB_PAT}" }
+        });
+        let secrets = vec![("GITLAB_PAT".to_string(), "glpat-x".to_string())];
+        let w = mcp_server_wire(
+            "gitlab",
+            &def,
+            "",
+            "",
+            &(String::new(), String::new()),
+            &Default::default(),
+            &secrets,
+        )
+        .expect("普通外部系统应出 wire");
+        assert_eq!(
+            w["transport"]["headers"]["Private-Token"],
+            "${SECRET:GITLAB_PAT}",
+            "HTTP headers SECRET 占位保留——RT 逐请求替换"
         );
     }
 
@@ -2678,8 +2833,10 @@ mod tests {
                 "local",
                 &def,
                 "",
+                "",
                 &(String::new(), String::new()),
-                &Default::default()
+                &Default::default(),
+                &[]
             )
             .is_none(),
             "stdio + x-bbc-auth 应拒装"

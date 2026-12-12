@@ -280,7 +280,25 @@ pub fn run() {
             let schedule_store = schedule::Store::open(data_dir.join("schedules"))?;
             let schedule_rt = schedule::Runtime::new(app.handle().clone(), schedule_store);
             let rt_emit = schedule_rt.clone();
+            // D47 §1.3 C1 生效链：secret_* 工具的审批请求登记（request_id）——
+            // agent_approve 批准命中后触发 MCP 重装配（stdio env 快照更新）
+            let secret_approvals: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let sa_for_emit = secret_approvals.clone();
             let emit = Arc::new(move |mut payload: serde_json::Value| {
+                {
+                    // secret_* 审批请求登记（容量上限 64 淘汰最老——防泄漏）
+                    let is_pr = payload.get("type").and_then(|t| t.as_str()) == Some("permission.request");
+                    let tool = payload.get("tool").and_then(|t| t.as_str()).unwrap_or("");
+                    if is_pr && tool.starts_with("secret_") {
+                        if let Some(rid) = payload.get("request_id").and_then(|r| r.as_str()) {
+                            let mut v = sa_for_emit.lock().unwrap();
+                            if v.len() >= 64 {
+                                v.remove(0);
+                            }
+                            v.push(rid.to_string());
+                        }
+                    }
+                }
                 hub_emit.dispatch(&payload);
                 rt_emit.dispatch(&payload);
                 // 定时会话的审批请求补真实等待窗口（前端倒计时用）
@@ -292,6 +310,7 @@ pub fn run() {
             host.attach_ext_hub(hub.clone()); // B3：/mcp/local 本地工具面（schedule_*）
             app.manage(host.clone());
             app.manage(hub.clone());
+            app.manage(secret_approvals.clone());
             // 附件图片显示授权（2026-11-26）：清单随用户数据目录走（D40），启动时未登录
             // 不绑定；登录后重绑并把历史条目恢复进 webview asset scope
             let asset_grants = Arc::new(asset_grants::AssetGrants::new(Some(app.handle().clone())));

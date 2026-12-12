@@ -346,9 +346,20 @@ pub fn mcp_test_connection(host: Host, name: String) -> Result<Value, String> {
         .ok_or("server 不存在")?;
     let user = host.current_user();
     let (_, def) = entry_to_def(&user.0, &entry).ok_or("条目缺 name")?;
-    let wire =
-        crate::agent_bridge::mcp_server_wire(&name, &def, "", &user, &serde_json::Map::new())
-            .ok_or("定义非法（缺 command/url）")?;
+    // D47：测试连接与生产装配同口径（secrets env 合并 + ${SECRET:key} 替换）
+    let secrets = crate::agent_bridge::read_secrets_env(
+        &host.user_data_dir().map_err(|e| e.to_string())?.join("eco/secrets.env"),
+    );
+    let wire = crate::agent_bridge::mcp_server_wire(
+        &name,
+        &def,
+        "",
+        "",
+        &user,
+        &serde_json::Map::new(),
+        &secrets,
+    )
+    .ok_or("定义非法（缺 command/url）")?;
     host.request("mcp.test", json!({ "server": wire }))
 }
 

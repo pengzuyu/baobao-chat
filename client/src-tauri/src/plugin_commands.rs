@@ -224,6 +224,9 @@ pub fn plugin_write_files(
             state["enabled"] = json!(true);
         }
         write_state(&root, &state)?;
+        // D47 §2：插件数据目录（版本无关——升级/重装不丢运行数据）
+        fs::create_dir_all(root.join("data"))
+            .map_err(|e| format!("数据目录创建失败: {e}"))?;
         let stale = gc_stale_versions(&root, &version);
         if !stale.is_empty() {
             crate::hlog!(
@@ -241,9 +244,19 @@ pub fn plugin_write_files(
     Ok(())
 }
 
-/// 卸载：删插件整目录（keep_config=true 保留 config.json 与 state 骨架；
-/// false 连钥匙串里的 secret 一并清除——此前无论哪种都不删，用户没有途径
-/// 清掉一个已存的第三方 token）
+/// keep_config=true 的卸载目录操作：删全部版本目录与 state 骨架，保留
+/// config.json 与 data/（D47 §2：插件运行数据版本无关，重装即恢复）
+fn remove_versions_keep_state(root: &Path) -> Result<(), String> {
+    for v in installed_versions(root) {
+        fs::remove_dir_all(root.join(&v)).map_err(|e| format!("版本目录删除失败 {v}: {e}"))?;
+    }
+    let _ = fs::remove_file(root.join("plugin-state.json"));
+    Ok(())
+}
+
+/// 卸载（D47 §2 修订）：keep_config=true 保留 config.json 与 data/（插件运行
+/// 数据版本无关——重装即恢复任务记录类状态），只删版本目录与 state 骨架；
+/// false 连钥匙串 secret 与 data/ 一并清除
 #[tauri::command(async)]
 pub fn plugin_remove_local(
     host: Host,
@@ -255,16 +268,11 @@ pub fn plugin_remove_local(
     if !root.exists() {
         return Ok(()); // 幂等
     }
-    let config = if keep_config {
-        fs::read_to_string(root.join("config.json")).ok()
+    if keep_config {
+        remove_versions_keep_state(&root)?;
     } else {
         purge_plugin_secrets(&host.current_user().0, &plugin_id, &root);
-        None
-    };
-    fs::remove_dir_all(&root).map_err(|e| format!("目录删除失败: {e}"))?;
-    if let Some(c) = config {
-        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        fs::write(root.join("config.json"), c).map_err(|e| e.to_string())?;
+        fs::remove_dir_all(&root).map_err(|e| format!("目录删除失败: {e}"))?;
     }
     remove_plugin_experts(&host, &plugin_id);
     if let Err(e) = host.push_mcp_assembly() {
@@ -1169,6 +1177,34 @@ mod tests {
 
     /// .md 组件正文（计数只看文件名，内容无关）
     const MD: &str = "---\nname: x\n---\n";
+
+    /// D47 §2（2026-12-25）：卸载 keep_config=true 保留 config.json 与 data/，
+    /// 删版本目录与 state；重装（write_state + data 建目录）后数据仍在
+    #[test]
+    fn 卸载保留配置_数据目录与配置存活_版本目录清空() {
+        let root = scratch("remove-keep");
+        put(&root.join("1.0.0/.bbc-plugin/plugin.json"), r#"{"name":"p","version":"1.0.0"}"#);
+        put(&root.join("2.0.0/.bbc-plugin/plugin.json"), r#"{"name":"p","version":"2.0.0"}"#);
+        put(&root.join("plugin-state.json"), r#"{"activeVersion":"2.0.0","enabled":true}"#);
+        put(&root.join("config.json"), r#"{"base_url":"https://x"}"#);
+        put(&root.join("data/tasks.json"), r#"[{"t":1}]"#);
+
+        remove_versions_keep_state(&root).unwrap();
+        assert!(root.join("config.json").exists(), "config.json 保留");
+        assert!(root.join("data/tasks.json").exists(), "data/ 保留（版本无关运行数据）");
+        assert!(!root.join("1.0.0").exists() && !root.join("2.0.0").exists(), "版本目录全删");
+        assert!(!root.join("plugin-state.json").exists(), "state 骨架删除");
+
+        // 重装（install_local finalize 路径等价动作）：state 重建 + data 建目录幂等
+        write_state(&root, &json!({"activeVersion": "3.0.0", "enabled": true}));
+        fs::create_dir_all(root.join("data")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("data/tasks.json")).unwrap(),
+            r#"[{"t":1}]"#,
+            "重装后运行数据原样保留"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// 盘上事实 → 服务端清单同形状（组件计数/身份/配置键/README 各一项）
     #[test]

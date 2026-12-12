@@ -465,10 +465,29 @@ pub fn agent_emergency_stop(host: Host) -> Result<Value, String> {
 #[tauri::command(async)]
 pub fn agent_approve(
     host: Host,
+    secret_approvals: tauri::State<'_, Arc<std::sync::Mutex<Vec<String>>>>,
     request_id: String,
     scope: String,
     edited_args: Option<Value>,
 ) -> Result<(), String> {
+    // D47 §1.3 C1：secret_* 工具批准命中 → 异步触发 MCP 重装配（stdio env
+    // 快照更新；spawn 线程避免阻塞命令返回——push_mcp_assembly 内含 RT 往返）
+    let hit = {
+        let mut v = secret_approvals.lock().unwrap();
+        let hit = v.iter().any(|r| r == &request_id);
+        if hit {
+            v.retain(|r| r != &request_id);
+        }
+        hit
+    };
+    if hit {
+        let h = host.inner().clone();
+        std::thread::spawn(move || {
+            if let Err(e) = h.push_mcp_assembly() {
+                crate::hlog!("[bbc-host] secret 批准后装配推送失败（重启会话后生效）: {e}");
+            }
+        });
+    }
     host.fire(
         "permission.response",
         json!({
