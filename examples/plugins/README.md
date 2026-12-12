@@ -249,9 +249,43 @@ JSON-RPC over postMessage，与官方 MCP Apps SDK 同线——已有官方作�
 | `${BBC_USER_TOKEN}` | 当前登录用户 JWT | **仅 HTTP headers**，Runtime 每次请求动态替换（15 分钟轮换不失效）；stdio env 中会置空——**同生态身份一律走 HTTP 形态** |
 | `${BBC_USER_ID}` / `${BBC_USER_NAME}` | 工号 / 姓名 | 宿主装配时（换账号自动重推） |
 | `${CONFIG:<key>}` | 用户在详情页配置的值（secret 型存系统钥匙串，不落盘） | 宿主装配时；未配置保留占位符（外部系统 401 比伪值诚实），**保存配置即自动重推装配** |
+| `${SECRET:<KEY>}` | 用户级凭据库 `eco/secrets.env` 中的值（所有插件共享） | HTTP headers：Runtime 每次请求现读（改凭据零重启）；stdio env：装配期替换+**全部凭据键自动并入** env（显式 env 同键优先）；缺键保留占位符（外部 401 诚实） |
+| `${PLUGIN_DATA}` | 插件数据目录 `eco/plugins/<id>/data/` 绝对路径（**版本无关**：升级保留、卸载跟随「保留配置」） | 宿主装配时（静态） |
 
-> 后四个变量（`BBC_*`/`CONFIG:*`）是 BaobaoChat 特有能力，Claude Code / zcode 没有对应机制——
+> 后四个变量（`BBC_*`/`CONFIG:*`/`SECRET:*`）是 BaobaoChat 特有能力，Claude Code / zcode 没有对应机制——
 > 用了它们的包就只在 bbc 内完整工作（见下节「生态互通」）。
+
+## 凭据与持久数据（最佳实践，D47）
+
+**token / 账号密码怎么放**：让 agent 调 `secret_set(key, value)` 工具写入用户级凭据库
+`eco/secrets.env`（高危审批卡确认后落盘）——一个文件管所有插件的凭据，**卸载插件不清除**
+（凭据是用户的不是插件的）。`secret_list` 可查已有键名；插件 `.mcp.json` 里按名引用：
+
+```json
+{ "my-api": {
+  "url": "https://internal.example.com/mcp",
+  "headers": { "X-Api-Token": "${SECRET:MY_API_TOKEN}" }
+}}
+```
+
+skill 正文**只写变量名**，不写凭据本体：例「token 已在环境变量 `MY_API_TOKEN` 中，curl 时用
+`-H "X-Api-Token: $MY_API_TOKEN"`」。不要教模型去读凭据文件（`cat .env` 会触发高危确认；
+`eco/` 目录本就在沙箱写白名单外）——值走 env 注入，不进对话上下文才是规范姿势。
+
+**插件自产数据（任务记录/缓存/登录态）怎么放**：一律写 `${PLUGIN_DATA}` 指向的数据目录，
+**不要写在版本目录内**（升级时旧版本目录会被清理，写进去必丢）。推荐由插件自带的 stdio
+server 用代码读写（env 里拿 `PLUGIN_DATA=${PLUGIN_DATA}`），模型只调工具、不接触路径：
+
+```json
+{ "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.mjs"],
+  "env": { "PLUGIN_DATA": "${PLUGIN_DATA}", "API_TOKEN": "${SECRET:MY_API_TOKEN}" } }
+```
+
+生命周期：升级/禁用不动；卸载勾「保留配置」时保留（重装即恢复），清除时连 data 一并删。
+
+**运行时选型一句话**：能用 **Rust** 就用 Rust 写 stdio server（内存 3-5 MB、启动 <10ms）；
+复用现成 npm/pip 生态或快速原型用 **Node/Python**（各 60-80/30-40 MB，量入为出）。详见
+[D47-插件工具运行时选型与用户级凭据设计](../../docs/detail/D47-插件工具运行时选型与用户级凭据设计.md)。
 
 ## 生态互通（Claude Code / zcode）
 
