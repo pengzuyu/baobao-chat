@@ -2738,6 +2738,65 @@ fn bookkeeping_is_not_work() {
     assert!(!report.report_nudged);
 }
 
+fn ledger_note_count(msgs: &[(String, String)]) -> usize {
+    msgs.iter()
+        .filter(|(_, t)| t.contains("The ledger update is recorded"))
+        .count()
+}
+
+/// 台账收尾提醒（D42 §4.9）：本批最后一个工具是 progress_update 且成功 → 工具结果后
+/// 追加一条 user 轮把最终轮拉回「回答原始请求」；非台账工具后不追加；再次写台账再追加
+#[test]
+fn ledger_final_note_after_progress_update() {
+    let (report, seen) = run_report_script(vec![
+        Step::Tool("write_file"),
+        Step::Tool("progress_update"),
+        Step::Tool("read_file"),
+        Step::Tool("progress_update"),
+        Step::Text(LONG_REPORT),
+    ]);
+    assert_eq!(seen.len(), 5, "写文件 → 台账 → 读文件 → 台账 → 最终消息");
+    // 第三次请求尾部：assistant(台账调用) → tool 结果 → user 轮提醒（不多跑一轮）
+    let n = seen[2].len();
+    assert_eq!(seen[2][n - 3].0, "assistant");
+    assert_eq!(seen[2][n - 2].0, "tool");
+    assert_eq!(seen[2][n - 1].0, "user");
+    assert!(seen[2][n - 1].1.contains("not a restatement of the ledger"));
+    assert_eq!(ledger_note_count(&seen[2]), 1);
+    // 非台账工具收尾的那一轮：仍以工具结果收尾，提醒不增
+    assert_eq!(seen[3].last().unwrap().0, "tool");
+    assert_eq!(ledger_note_count(&seen[3]), 1);
+    // 再次写台账：最终轮之前再追加一次（不限每回合一次）
+    assert_eq!(seen[4].last().unwrap().0, "user");
+    assert_eq!(ledger_note_count(&seen[4]), 2);
+    assert!(!report.interrupted);
+    assert!(!report.report_nudged);
+}
+
+/// 台账被阻止（如日常会话无工作目录）：模型看到的是错误不是台账回显，不追加提醒
+#[test]
+fn ledger_final_note_skipped_when_blocked() {
+    let model = Arc::new(ReportModel {
+        calls: AtomicUsize::new(0),
+        steps: vec![Step::Tool("progress_update"), Step::Text(LONG_REPORT)],
+        seen: Mutex::new(vec![]),
+    });
+    let tools = Arc::new(FakeTools {
+        confirm: false,
+        executed: Mutex::new(vec![]),
+        fail: true,
+    });
+    let sink = Arc::new(CollectSink::default());
+    let d = deps(model.clone(), tools, sink, None);
+    let mut runner = SessionRunner::new("s-ledger-blocked".into(), "/ws".into(), PermissionMode::Ask, None);
+    let report = runner.run_turn("第 0 轮", &d, None);
+    let seen = model.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].last().unwrap().0, "tool");
+    assert_eq!(ledger_note_count(&seen[1]), 0);
+    assert!(!report.interrupted);
+}
+
 /// 只读调用累计到阈值也算干活
 #[test]
 fn reads_reaching_threshold_count_as_work() {

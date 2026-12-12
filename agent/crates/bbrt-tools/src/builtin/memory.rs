@@ -419,8 +419,11 @@ pub fn progress_update_def() -> ToolDef {
         name: "progress_update".into(),
         description: "Update this project's cross-session progress ledger with a delta — the \
                       ledger (done/todo/blockers/decisions/pitfalls) is what the next session \
-                      reads first when resuming this project. Call it as work completes and \
-                      before the final answer of a work turn. Items merge additively with \
+                      reads first when resuming this project. Call it as each step of the \
+                      task lands (a milestone), not saved up for the end; at close only if \
+                      something changed since the last update. It is bookkeeping for the \
+                      next session, never the shape of your reply — do not restate the \
+                      submitted items in the final message. Items merge additively with \
                       dedupe (never overwrite); a todo item is closed automatically when a \
                       matching done item arrives. done = what you completed, one line each, \
                       prefixed with date + task; todo = what remains; blockers = what is stuck \

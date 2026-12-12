@@ -98,6 +98,8 @@ ZCode 的 harness 提醒是有的（如「TodoWrite 最近没用」），但只�
 
 ### 4.2 提示词（`SYSTEM_PROMPT_BODY` 记忆段，整段替换）
 
+> 2026-12-02 落地稿。`When` 条的收口顺序与末条「最终消息」形状已于 2026-12-12 修订（见 §4.9），以下为历史版本，现状以 `loop_runner.rs` 常量为准。
+
 ```text
 Long-term memory (memory_save / progress_update tools; persists across sessions; automatically scoped by partition). These are your own working notes for future sessions of this project — you maintain them.
 - The test for recording: would the user have to tell you this again next time in this project? If yes, record it. That covers decisions and rejected alternatives, conventions and environment facts (hosts, ports, paths, accounts, passwords, tokens, keys the user gave you), pitfalls you hit, corrections the user made, and work you left unfinished. It does not cover transient state or anything re-derivable from the code. Facts the user gives you — passwords, tokens and keys included — belong here, not hardcoded in code or files you write.
@@ -195,6 +197,25 @@ Plans (todo tool): for any task that takes more than a couple of steps, first lo
 - `todo` 的工具卡不进过程区；回合统计不计「工具执行」。IM 不做；右栏子 agent 流里没有这个工具。
 
 **测试**：`plan.rs` 4 个单元用例（解析、拒收、渲染、未完成行）；循环 8 个用例（整表替换与回显、未完成提醒一次后完成、全完成不提醒、问号收尾不提醒、只提醒一次、旧计划不催、非法参数被阻止、空清单清空）；工具登记契约。
+
+### 4.9 台账收尾提醒（2026-12-12 修订）
+
+现场问题（2026-12-12 用户报修）：回合末的最后一批台账总是紧贴最终消息——最终回答变成台账收尾的总结（done/todo 复述），而不是用户要的结果。
+
+成因两层：
+
+1. `2451f85` 把收口顺序定成「只带 `progress_update` 的无正文轮 → 工具结果 → 纯正文最终轮」（为治「回答与工具调用同轮 → 工具结果回来再跑一轮 → 最终消息变成一句尾注」）。副作用：最终轮落笔时上下文尾部正是刚写完的台账增量与「进度台账已更新」回显，模型照着刚组织的结构复述。
+2. 提示词给最终消息定的形状本身就是状态报告（结论/做了什么/验证/剩余），与台账五段同构；收口契约又要求「restate the requested outcome as concrete deliverables」。todo 有「不要以收口状态开场」的禁令，台账没有对应禁令。
+
+修法（A 提示词 + B harness）：
+
+- **A① 时机**：§4.2 的「Before the final answer of a work turn, update the ledger」与 `2451f85` 的「Close a work turn in this order」改为「里程碑完成时写（中间轮，单独一次工具调用），收口只在有增量时补」；`progress_update` 描述里的「before the final answer of a work turn」同步删掉。
+- **A②③ 形状**：记忆段 `When` 条与末条改为——台账是给下次会话的记账、不是回复的形状；最终消息按任务类型成形：问答→答案本体；交付物（文档/文案/脚本/方案）→交付物本体 + 落盘路径；改动→结论、做了什么、验证、剩余——并明写「不复述刚提交的台账条目」。收口契约的「restate … and audit each」改为「check the user's request against the actual current state」（审计保留为收口前的内部检查，不再规定输出形态）。
+- **B harness 提醒**（`loop_runner.rs` `LEDGER_FINAL_NOTE`，工具轮之后、下一轮请求之前）：本批最后一个工具是 `progress_update` 且成功 → 工具结果后追加一条 `HARNESS_NOTE_PREFIX` user 轮「台账已记录，现在写给用户的最终消息：回答原始请求，不要复述台账」，下一轮（本来就要跑的最终轮）据此落笔，不多跑一轮。不写 WAL、不发事件；被拒/被阻止不追加（模型看到的是错误不是台账回显）；不设每回合一次上限——提醒后又干活再写台账，最终轮同样紧邻台账。与 §4.7 同类（产物即汇报），不是 §3.3 否决的「记录提醒」。
+
+被否：C 结构层「正文 + `progress_update` 同轮，最后工具是记账工具且 ok 时直接收口不再多跑一轮」——改主循环不变量，且记账失败时仍要多跑一轮。
+
+**测试**：`loop_tests` `ledger_final_note_after_progress_update`（台账后追加 / 非台账工具后不追加 / 再次台账再追加）、`ledger_final_note_skipped_when_blocked`；`report_missing_helpers` 补提醒前缀与「不复述台账」断言。
 
 ## 5. 测试与验收
 
