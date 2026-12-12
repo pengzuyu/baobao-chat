@@ -55,6 +55,7 @@ import { displayPath } from '../utils/displayPath';
 import { fetchPluginCommands, type PluginCommand } from '../../eco/api/plugins';
 import { dockTabInSession } from '../store/agent';
 import { usePluginViews } from '../../eco/ui/viewRegistry';
+import { isDevEnabled, pushLog } from '../../../shared/log/devlog';
 
 /** 回合进行中的会话状态集（回合气泡 active 判定） */
 const TURN_ACTIVE_STATUSES = new Set<string>(['running', 'waiting_permission', 'waiting_clarify', 'subagent_fanout']);
@@ -166,6 +167,16 @@ export function AgentWorkbenchPage() {
     void init();
   }, [init]);
 
+  // 诊断探针（2026-12-25 用户报修「聊天记录像定时刷新跳回顶部」）：开发者模式
+  // 开启时把页面路由变化/离开落 devlog——沙箱无 GUI，真机取证靠这条。独立 effect，
+  // 不改下方路由同步 effect 的依赖（多挂依赖会多调一次 selectSession）
+  useEffect(() => {
+    if (!isDevEnabled()) return;
+    pushLog({ level: 'info', source: 'dev', message: `[workbench] route=${location.pathname} sid=${routeSessionId ?? '-'}` });
+    return () => {
+      pushLog({ level: 'info', source: 'dev', message: `[workbench] route-cleanup pathname=${location.pathname}` });
+    };
+  }, [location.pathname, routeSessionId]);
   // 路由 → store（/agent/s/:id 与列表点击双向同步；/agent/new 无选中——清残留高亮）
   useEffect(() => {
     if (routeSessionId) selectSession(routeSessionId);
@@ -352,6 +363,10 @@ export function AgentWorkbenchPage() {
       // 把 A 冲回底部）。会话恢复 effect 先于本回调落表（同一次 commit 内 effect
       // 先跑、RO 回调异步），读表即新会话的态
       const sid = useAgentStore.getState().activeSessionId;
+      if (isDevEnabled()) {
+        const c = entries.map((e) => `${e.target === el ? 'container' : 'content'} ${Math.round(e.contentRect.height)}`).join(',');
+        pushLog({ level: 'info', source: 'dev', message: `[workbench] RO sid=${sid?.slice(0, 8)} stick=${stickBySessionRef.current[sid ?? ''] === false ? 0 : 1} [${c}]` });
+      }
       if (sid && stickBySessionRef.current[sid] === false) return;
       // 容器自身尺寸变化（2026-12-03 门控对话框占位化）：门控对话框出现/折叠/展开、
       // 输入区出没、窗口缩放都会改滚动区高度——变矮时 scrollTop 不会自己跟到底
@@ -497,6 +512,16 @@ export function AgentWorkbenchPage() {
       stickBottomRef.current && !gestureFresh && pin.at > 0 && performance.now() - pin.at < 400 && el.scrollHeight > pin.height + 1;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
     const stick = near || spurious;
+    // 诊断探针（2026-12-25 用户报修「聊天记录像定时刷新跳回顶部」）：开发者模式
+    // 开启时把每次滚动的贴底判定落 devlog（含判据），复现后 ⌘⇧D 面板可见跳变
+    // 时刻的触发因素——沙箱无 GUI，真机取证靠这条
+    if (isDevEnabled()) {
+      pushLog({
+        level: 'info',
+        source: 'dev',
+        message: `[workbench] scroll top=${Math.round(el.scrollTop)} h=${el.scrollHeight} stick=${stick ? 1 : 0} near=${near ? 1 : 0} spurious=${spurious ? 1 : 0} gesture=${gestureFresh ? 1 : 0}`,
+      });
+    }
     stickBottomRef.current = stick;
     if (activeSessionId) {
       stickBySessionRef.current[activeSessionId] = stick; // 跟随态按会话落表
@@ -771,6 +796,46 @@ export function AgentWorkbenchPage() {
           门控期间 Composer 不渲染——二者同一判据 gatesPending，输入区被对话框替换。
           对话框出没/折叠引起的流区高度变化由上面的内容层 RO 同例观察滚动容器贴底 */}
       <GateDock items={pendingGates} onRespond={handleRespond} onClarify={handleGateClarify} onStop={stopActive} />
+      {/* 连接态提示层（2026-12-25）：叠在流上方、以本层为定位祖先（position:relative），
+          与 StateView offline/degraded 同视觉但不套 children——流容器永不换父 */}
+      {streamState === 'offline' ? (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: 'var(--bbc-veil)',
+            backdropFilter: 'blur(1px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1,
+            color: token.colorTextSecondary,
+            fontSize: token.fontSizeSM,
+            pointerEvents: 'none',
+          }}
+        >
+          离线中：Agent 会话为本地能力，不受影响
+        </div>
+      ) : null}
+      {streamState === 'degraded' ? (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            background: token.colorWarningBg,
+            color: token.colorWarning,
+            fontSize: token.fontSizeSM,
+            textAlign: 'center',
+            padding: '4px 0',
+            zIndex: 2,
+            pointerEvents: 'none',
+          }}
+        >
+          {degradedText}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -1034,21 +1099,20 @@ export function AgentWorkbenchPage() {
 
               {streamState === 'empty' ? (
                 emptyComposeNode
+              ) : streamState === 'loading' ? (
+                // 历史未回填完：骨架屏（流容器不挂——回填完首次渲染走下方 items effect
+                // 二次恢复，2026-12-12 口径）
+                <StateView state="loading" skeleton={<SkeletonStream count={5} />} />
               ) : (
                 <>
-                  {streamState === 'ok' ? (
-                    streamNode
-                  ) : (
-                    <StateView
-                      state={streamState === 'none' ? 'empty' : streamState}
-                      skeleton={<SkeletonStream count={5} />}
-                      emptyText="从左侧选择或新建一个会话"
-                      offlineText="离线中：Agent 会话为本地能力，不受影响"
-                      degradedText={degradedText ?? undefined}
-                    >
-                      {streamNode}
-                    </StateView>
-                  )}
+                  {/* ok/degraded/offline 三态共用 streamNode 原位渲染（2026-12-25 用户报修
+                      「聊天记录像定时刷新、跳回最早那轮到顶」）：此前 ok 直渲染、其余
+                      套 StateView——两分支父节点结构不同，WS 心跳 60s 无下行判半开 →
+                      offline → 重连 online 的每次翻转都把流子树卸载重建，scrollTop 归零
+                      （=跳到最早一轮的顶部）；贴底态由 RO 重挂拉回只闪一下，上滚浏览
+                      历史时位置直接丢。连接态提示层叠在 streamNode 内部（见其尾部），
+                      流容器永不换父、不再重挂 */}
+                  {streamNode}
 
                   {/* 门控期间（有未决审批/提问）Composer 整条不渲染（2026-12-03 用户
                       口径：输入区全部去掉，高度让给 agent 输出；停止入口在对话框

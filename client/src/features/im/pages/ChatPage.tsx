@@ -9,7 +9,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Alert, Divider, Dropdown, FloatButton, Modal, Typography, message } from 'antd';
+import { Alert, Divider, Dropdown, FloatButton, Modal, Typography, message, theme } from 'antd';
 import { ArrowDown, Bell, Megaphone, Plus, Star, UserPlus, Users } from 'lucide-react';
 import { ApiError, errText, getErrorText } from '../../../shared/api/http';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
@@ -84,6 +84,7 @@ export function ChatPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const bp = useBreakpoint();
+  const { token } = theme.useToken();
   const [detailOpen, setDetailOpen] = useState(false);
   /** 详情栏初始 tab（公告横幅入口直达公告 tab） */
   const [detailTab, setDetailTab] = useState<'info' | 'announcement'>('info');
@@ -1201,11 +1202,52 @@ export function ChatPage() {
   ) : null;
 
   // 滚动区包裹层（agent-web messages-wrap 同构）：浮标以此为定位祖先，恒浮于
-  // 输入框正上方（不猜输入区高度）；ok 与 degraded/offline 两分支共用（内联化）
+  // 输入框正上方（不猜输入区高度）；ok 与 degraded/offline 三态共用（内联化）。
+  // 连接态提示层（2026-12-25）：叠在消息流上方、以本层为定位祖先——与 StateView
+  // offline/degraded 同视觉但不套 children，流容器永不换父；pointerEvents:none
+  // 不挡浏览/点击（离线时仍可上翻看缓存）
   const messageStreamWrap = (
     <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       {messageStream}
       {scrollFab}
+      {streamState === 'offline' ? (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            background: 'var(--bbc-veil)',
+            backdropFilter: 'blur(1px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1,
+            color: token.colorTextSecondary,
+            fontSize: token.fontSizeSM,
+            pointerEvents: 'none',
+          }}
+        >
+          离线中，消息进入待发队列
+        </div>
+      ) : null}
+      {streamState === 'degraded' ? (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            background: token.colorWarningBg,
+            color: token.colorWarning,
+            fontSize: token.fontSizeSM,
+            textAlign: 'center',
+            padding: '4px 0',
+            zIndex: 2,
+            pointerEvents: 'none',
+          }}
+        >
+          {degradedText}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -1282,7 +1324,13 @@ export function ChatPage() {
 
       {streamState === 'none' ? (
         <StateView state="empty" emptyText="从左侧选择一个会话开始聊天" />
-      ) : streamState === 'ok' ? (
+      ) : streamState === 'ok' || streamState === 'degraded' || streamState === 'offline' ? (
+        // ok/degraded/offline 三态共用 messageStreamWrap 原位渲染（2026-12-25 用户报修
+        // 「聊天记录像定时刷新、跳回最早那轮到顶」——工作台同款修复）：此前 ok 直渲染、
+        // degraded/offline 套 StateView，两分支父节点结构不同，WS 心跳 60s 无下行判半开
+        // → offline → 重连 online 每次翻转都把消息流卸载重建、scrollTop 归零；上滚浏览
+        // 历史时位置直接丢到顶。连接态提示层改为 messageStreamWrap 内的绝对定位兄弟
+        // （见其尾部），流容器永不换父
         messageStreamWrap
       ) : (
         <StateView
@@ -1292,11 +1340,7 @@ export function ChatPage() {
           onRetry={() => void msgQuery.refetch()}
           emptyText="打个招呼吧"
           forbiddenText={activeConv?.status === 2 || isForbiddenError(msgQuery.error) ? '你已不在该会话中，历史消息只读' : '无权访问该会话'}
-          offlineText="离线中，消息进入待发队列"
-          degradedText={degradedText ?? undefined}
-        >
-          {messageStreamWrap}
-        </StateView>
+        />
       )}
 
       {/* 内嵌 Agent 同步控制器（无头：回合收口入待同步池/重载对账/审批与提问弹框） */}
