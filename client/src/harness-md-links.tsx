@@ -4,6 +4,8 @@
  * 可点链接（safeHref 白名单 + 既有 md 链接同款样式）。
  * A. 裸 URL 成链：尾标点/括号/引号剥离、尾斜杠保留、query+中文混排、http 明文、多链接并存；
  * B. 不回归：既有 md 链接/行内码优先、javascript:/data: 与内部路径保持纯文本。
+ * C. 包裹型标记内容递归（2026-12-26）：`**[文字](url)**`/`*[x](url)*` 内链接成锚、
+ *    加粗内行内码/裸 URL 可见、`2*3*4` 不误判、伪协议递归后仍拒绝。
  * 直挂 MarkdownText（无 WorkspaceProvider=路径不可定位，不影响链接断言），断言挂载后自动跑。
  */
 import { useEffect, useRef } from 'react';
@@ -35,6 +37,16 @@ const SAFE_CASES = [
   '行内码 `https://example.com/inside` 不得成链。',
   '反例 javascript:alert(1) 与 data:text/plain,hi 保持纯文本。',
   '内部路径 /etc/passwd 与 /workspace/a.txt 保持纯文本。',
+].join('\n');
+
+/** C. 包裹型标记内容递归（2026-12-26 报修 `**[文字](url)**` 整段露链接语法） */
+const WRAP_CASES = [
+  '已发送：**[#195 评论区](https://github.com/bmeddeb/phebs/pull/195#issuecomment-7608907426)**，请查收。',
+  '加粗套行内码：**路径 `a/b.ts` 说明**',
+  '加粗套裸 URL：**见 https://example.com/nested 页**。',
+  '斜体套链接：*[指南](https://example.com/guide)*',
+  '运算式 2*3*4 不误判。',
+  '反例：**[x](javascript:alert(1))** 保持纯文本。',
 ].join('\n');
 
 /** host 内取 href 恰为指定值的锚 */
@@ -96,6 +108,32 @@ function App() {
         .filter((x) => (x.getAttribute('href') ?? '').startsWith('/'));
       log(`B4 内部路径纯文本: ${slashAnchors.length === 0 ? '✅' : `❌ ${slashAnchors.length}`}`);
 
+      // C. 包裹型标记内容递归：链接/行内码/裸 URL 在加粗/斜体/删除线内可见
+      const c = document.querySelector('[data-testid=c-host]')!;
+      // C1 主报修形态：加粗内链接成锚（href 含片段号），语法不外露
+      const c1 = anchorWithHref(c, 'https://github.com/bmeddeb/phebs/pull/195#issuecomment-7608907426');
+      log(`C1 加粗套链接成锚: ${c1 ? '✅' : '❌'}`);
+      // C2 加粗内容含行内码
+      const c2 = Array.from(c.querySelectorAll('strong code'))
+        .some((x) => x.textContent === 'a/b.ts');
+      log(`C2 加粗套行内码: ${c2 ? '✅' : '❌'}`);
+      // C3 加粗套裸 URL 同样成链
+      const c3 = anchorWithHref(c, 'https://example.com/nested');
+      log(`C3 加粗套裸 URL: ${c3 ? '✅' : '❌'}`);
+      // C4 斜体内链接
+      const c4em = Array.from(c.querySelectorAll('em a.agent-md__a'))
+        .some((x) => x.getAttribute('href') === 'https://example.com/guide');
+      log(`C4 斜体套链接: ${c4em ? '✅' : '❌'}`);
+      // C5 运算式仍不误判成 em
+      const c5em = Array.from(c.querySelectorAll('em'))
+        .some((x) => (x.textContent ?? '').includes('3*4'));
+      log(`C5 运算式不误判: ${!c5em ? '✅' : '❌'}`);
+      // C6 伪协议递归后仍拒绝（无 javascript: 锚）
+      const c6bad = Array.from(c.querySelectorAll('a'))
+        .filter((x) => /^(javascript:|data:)/i.test(x.getAttribute('href') ?? ''));
+      const c6txt = (c.textContent ?? '').includes('[x](javascript:alert(1))');
+      log(`C6 伪协议仍拒绝: ${c6bad.length === 0 && c6txt ? '✅' : `❌ bad=${c6bad.length}`}`);
+
       log('走查完成');
     }, 300);
   }, []);
@@ -111,6 +149,12 @@ function App() {
         <h5>B. 不回归：既有 token 优先、伪协议安全</h5>
         <div data-testid="b-host">
           <MarkdownText text={SAFE_CASES} />
+        </div>
+      </div>
+      <div className="panel">
+        <h5>C. 包裹型标记内容递归（加粗/斜体内链接可见）</h5>
+        <div data-testid="c-host">
+          <MarkdownText text={WRAP_CASES} />
         </div>
       </div>
       <pre id="log" />

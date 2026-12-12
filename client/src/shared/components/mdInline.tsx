@@ -54,11 +54,14 @@ export function renderInline(text: string, keyPrefix: string, blockImages = fals
       // 行内码：像文件路径 → 可定位（2026-12-10）；否则普通 <code>
       out.push(<PathCode key={`${keyPrefix}-c${i}`} raw={token.slice(1, -1)} />);
     } else if (token.startsWith('**')) {
-      out.push(<strong key={`${keyPrefix}-b${i}`}>{token.slice(2, -2)}</strong>);
+      // 包裹型标记内容递归（2026-12-26 报修 `**[文字](url)**` 整段露链接语法——
+      // 内容原为纯文本直出，链接/行内码/裸 URL 嵌在内层不可见；递归深度有界：
+      // 内层正则的包裹分支不含外层包裹符（[^*]+ 等），链接/裸 URL 分支终止于元素
+      out.push(<strong key={`${keyPrefix}-b${i}`}>{renderInline(token.slice(2, -2), `${keyPrefix}-b${i}`)}</strong>);
     } else if (token.startsWith('~~')) {
-      out.push(<del key={`${keyPrefix}-d${i}`}>{token.slice(2, -2)}</del>);
+      out.push(<del key={`${keyPrefix}-d${i}`}>{renderInline(token.slice(2, -2), `${keyPrefix}-d${i}`)}</del>);
     } else if (token.startsWith('*')) {
-      out.push(<em key={`${keyPrefix}-i${i}`}>{token.slice(1, -1)}</em>);
+      out.push(<em key={`${keyPrefix}-i${i}`}>{renderInline(token.slice(1, -1), `${keyPrefix}-i${i}`)}</em>);
     } else if (token.startsWith('![')) {
       // 图片 ![alt](url)
       const im = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(token);
