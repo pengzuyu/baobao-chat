@@ -33,6 +33,7 @@ import { SchedulesPage } from '../features/agent/pages/SchedulesPage';
 import { AgentSettingsPage } from '../features/agent/pages/AgentSettingsPage';
 import { McpSettingsPage } from '../features/agent/pages/McpSettingsPage';
 import { PluginPage } from '../features/eco/pages/PluginPage';
+import { EventCenterPage } from '../features/events/EventCenterPage';
 import { PluginAppsPage } from '../features/eco/ui/PluginAppsPage';
 import { PluginNavRoute } from '../features/eco/ui/PluginNavLayer';
 import { ensureAgentEventSubscribed, useAgentStore } from '../features/agent/store/agent';
@@ -446,6 +447,8 @@ export function App() {
         <Route path="/agent/s/:sessionId" element={<AgentWorkbenchPage />} />
         <Route path="/agent/schedules" element={<SchedulesPage />} />
         <Route path="/agent/plugins" element={<PluginPage />} />
+        {/* 事件中心（D48）：外部系统 webhook 接入 + 规则档位 + 收件箱 */}
+        <Route path="/agent/events" element={<EventCenterPage />} />
         {/* Agent 设置/MCP 服务（2026-11-25 自设置域迁入：与定时任务/插件同属 agent 域二级导航） */}
         <Route path="/agent/settings" element={<AgentSettingsPage />} />
         <Route path="/agent/mcp" element={<McpSettingsPage />} />
