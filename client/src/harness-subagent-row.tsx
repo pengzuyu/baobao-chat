@@ -100,7 +100,12 @@ const run = (id: string, status: RunInfo['status'], summary: string): RunInfo =>
   startedAt: NOW - 5000,
   endedAt: NOW - 800,
 });
-const RUNS: RunInfo[] = [run('r-done', 'done', 'FINAL_REPORT_MARKER 的摘要前 400 字'), run('r-fail', 'failed', '模型调用失败：401 invalid api key')];
+const RUNS: RunInfo[] = [
+  run('r-done', 'done', 'FINAL_REPORT_MARKER 的摘要前 400 字'),
+  run('r-fail', 'failed', '模型调用失败：401 invalid api key'),
+  // 2026-12-12 G 场景：运行中 probe（进度行/思考块/exit 码/被阻止断言）
+  { ...run('rG', 'running', ''), sessionId: 'sG', startedAt: NOW - 1000, etaActualMs: 0 },
+];
 
 const qk = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -179,6 +184,62 @@ async function runAssertions() {
   const note = fail.querySelector('[data-testid="bbc-dock-run-result"]');
   log(`${ok(!!note && !!note.textContent?.includes('失败：模型调用失败：401'))} F4 失败 run 出结果说明: ${note?.textContent ?? '-'}`);
 
+  // ---- G. 2026-12-12 子 agent 过程对齐工作台 ----
+  log('—— G. 思考直播 / 工具卡 exit·被阻止 / 运行进度行 ——');
+  const G_RUN = 'rG';
+  const G_SESS = 'sG';
+  const gStore = useAgentStore.getState();
+  gStore.handleEvent({ type: 'subagentSpawn', sessionId: G_SESS, runId: G_RUN, taskDigest: 'G 场景子任务', task: 'G 场景完整任务提示词【END】', toolSubset: [] });
+  // 思考增量两段 → 合并为一个流式思考条目
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'reasoning', text: '先探活文档站，', delta: true } });
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'reasoning', text: '再解析路由表。', delta: true } });
+  const gSide1 = useAgentStore.getState().sideStreams[G_RUN] ?? [];
+  const gReason = gSide1.filter((it) => it.kind === 'reasoning');
+  log(`${ok(gReason.length === 1 && gReason[0].text === '先探活文档站，再解析路由表。' && gReason[0].streaming)} G1 两段思考增量合并为一个流式思考条目`);
+  // 工具到达 → 思考闭合；结果带 exit 码 → 头行显 exit 6
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'tool_call', callId: 'g1', tool: 'run_command', argsMasked: '{"command":"curl -sL --max-time 30 https://open.tapd.cn"}', risk: 'mid' } });
+  const gSide2 = useAgentStore.getState().sideStreams[G_RUN] ?? [];
+  log(`${ok(gReason.length === 1 && (gSide2.find((it) => it.kind === 'reasoning') as { streaming: boolean } | undefined)?.streaming === false)} G2 工具到达后思考条目闭合`);
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'tool_result', callId: 'g1', ok: true, summary: '200 https://open.tapd.cn [exit_code=6]', durationMs: 3200, exitCode: 6, truncated: false } });
+  await sleep(150);
+  const live = document.getElementById('F-live')!;
+  log(`${ok(!!live.textContent?.includes('exit 6'))} G3 工具卡头行显 exit 码（终端命令非零退出可见）`);
+  // 被拦截：红条带码（此前只显「失败」）
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'tool_call', callId: 'g2', tool: 'run_command', argsMasked: '{"command":"ls > /dev/null"}', risk: 'mid' } });
+  gStore.handleEvent({ type: 'subagentTrace', sessionId: G_SESS, runId: G_RUN, item: { kind: 'tool_result', callId: 'g2', ok: false, summary: '[被拦] 命令写目标 /dev/null; 不在工作区白名单内', durationMs: 0, blockedCode: 8020 } });
+  await sleep(150);
+  log(`${ok(!!live.textContent?.includes('被阻止') && !!live.textContent?.includes('8020'))} G4 拦截结果出红条带码（被阻止 · 8020）`);
+  // 主时间线子任务行运行进度（task.wait 期间主流不再是死屏）
+  await sleep(150);
+  const gMain = document.getElementById('G')!;
+  const prog = gMain.querySelector('[data-testid="bbc-subagent-progress"]');
+  log(`${ok(!!prog && (prog.textContent ?? '').includes('第 2 步'))} G5 子任务行运行进度「第 2 步 · …」: ${prog?.textContent ?? '-'}`);
+  // 终态闭合在途流式条目（取消/失败打断的思考不停在流式态）
+  gStore.handleEvent({ type: 'subagentEvent', sessionId: G_SESS, runId: G_RUN, phase: 'fail', summary: '已按指令取消，部分结果：' });
+  const gSide3 = useAgentStore.getState().sideStreams[G_RUN] ?? [];
+  const gStreamLeft = gSide3.some((it) => (it.kind === 'reasoning' || it.kind === 'agentText') && it.streaming);
+  log(`${ok(!gStreamLeft)} G6 终态后在途流式条目全部闭合`);
+
+  // ---- H. run.history 回放对齐直播（risk/exit/耗时/拦截码/思考块）----
+  log('—— H. run.history 回放 ——');
+  setFakeInvoke((cmd) => {
+    if (cmd === 'run_history') {
+      return {
+        items: [
+          { kind: 'reasoning', text: '回放的思考块' },
+          { kind: 'tool', callId: 'h1', tool: 'run_command', ok: true, summary: '200 [exit_code=6]', args: '{"command":"curl -s --max-time 20"}', risk: 'mid', exitCode: 6, durationMs: 1800, truncated: false },
+        ],
+      };
+    }
+    if (cmd === 'agent_runs_list') return { items: [] };
+    if (cmd === 'plugin_list_local') return [];
+    throw new Error(`夹具未配置命令: ${cmd}`);
+  });
+  await useAgentStore.getState().loadRunHistory('rH');
+  const hSide = useAgentStore.getState().sideStreams['rH'] ?? [];
+  const hTool = hSide.find((it) => it.kind === 'tool') as Extract<StreamItem, { kind: 'tool' }> | undefined;
+  log(`${ok(hSide.some((it) => it.kind === 'reasoning') && !!hTool && hTool.call.risk === 'mid' && hTool.result?.exitCode === 6 && hTool.result.durationMs === 1800)} H1 回放条目带思考块与 risk/exitCode/durationMs`);
+
   const errs = (window as unknown as { __errs: string[] }).__errs;
   log(errs.length ? `❌ 运行期报错 ${errs.length} 条: ${errs[0]}` : '✅ 运行期零报错');
   document.title = 'DONE';
@@ -189,14 +250,16 @@ function App() {
   useEffect(() => {
     if (ran.current) return;
     ran.current = true;
-    // 右坞场景：两个会话各一个子任务 tab（完成/失败），侧栏流预置
+    // 右坞场景：两个会话各一个子任务 tab（完成/失败），侧栏流预置；
+    // 2026-12-12 G 场景：sG 会话 + 运行中 rG tab（思考直播/exit 码/被阻止/进度行）
     useAgentStore.setState({
-      sessions: [sess('s-done'), sess('s-fail')],
+      sessions: [sess('s-done'), sess('s-fail'), sess('sG'), sess('sH')],
       dockTabs: [
         { type: 'subagent', key: 'subagent:r-done', sessionId: 's-done', runId: 'r-done', title: DIGEST },
         { type: 'subagent', key: 'subagent:r-fail', sessionId: 's-fail', runId: 'r-fail', title: DIGEST },
+        { type: 'subagent', key: 'subagent:rG', sessionId: 'sG', runId: 'rG', title: 'G 场景子任务' },
       ],
-      dockActiveBySession: { 's-done': 'subagent:r-done', 's-fail': 'subagent:r-fail' },
+      dockActiveBySession: { 's-done': 'subagent:r-done', 's-fail': 'subagent:r-fail', sG: 'subagent:rG' },
       dockCollapsed: false,
       sideStreams: {
         'r-done': [
@@ -212,6 +275,21 @@ function App() {
             result: { type: 'toolResult', sessionId: 's-fail', callId: 'c-1', ok: true, summary: '42 行', truncated: false },
           },
         ],
+        // 主时间线子任务行进度数据源（G5）：2 个工具（第 1 个已完成、第 2 个在跑）
+        'r-1': [
+          { kind: 'user', key: 'su-r-1', text: FULL_TASK, ts: NOW },
+          {
+            kind: 'tool',
+            key: 't-r1-1',
+            call: { type: 'toolCall', sessionId: SID, callId: 'r1-c1', tool: 'grep_files', args: { query: 'permission' }, risk: 'low', parallel: false, source: 'self' },
+            result: { type: 'toolResult', sessionId: SID, callId: 'r1-c1', ok: true, summary: '命中 12 处', truncated: false, durationMs: 210 },
+          },
+          {
+            kind: 'tool',
+            key: 't-r1-2',
+            call: { type: 'toolCall', sessionId: SID, callId: 'r1-c2', tool: 'run_command', args: { command: 'curl -sL --max-time 30 https://open.tapd.cn | head -c 6000' }, risk: 'mid', parallel: false, source: 'self' },
+          },
+        ],
       },
     });
     void runAssertions();
@@ -219,7 +297,7 @@ function App() {
   return (
     <Providers>
       <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light', 'blue') as React.CSSProperties) }} data-theme="light">
-        <div id="stage" style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, padding: 8, overflow: 'hidden' }}>
+        <div id="stage" style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8, padding: 8, overflow: 'hidden' }}>
           <div id="A" style={{ overflow: 'auto', border: '1px solid #ddd', padding: 6 }}>
             <TurnBlock user={A_ITEMS[0] as Extract<StreamItem, { kind: 'user' }>} items={A_ITEMS.slice(1)} active onRespond={() => undefined} />
           </div>
@@ -229,6 +307,14 @@ function App() {
           <div id="C" style={{ overflow: 'auto', border: '1px solid #ddd', padding: 6 }}>
             <TurnBlock user={C_ITEMS[0] as Extract<StreamItem, { kind: 'user' }>} items={C_ITEMS.slice(1)} active onRespond={() => undefined} />
           </div>
+          <div id="G" style={{ overflow: 'auto', border: '1px solid #ddd', padding: 6 }}>
+            <TurnBlock
+              user={user('u-g', '派一个 G 场景子任务') as Extract<StreamItem, { kind: 'user' }>}
+              items={[sub('rG', 'running')]}
+              active
+              onRespond={() => undefined}
+            />
+          </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, minHeight: 0 }}>
             <div id="F-done" style={{ display: 'flex', flexDirection: 'column', border: '1px solid #ddd', minHeight: 0 }}>
               <AgentRightDock session={sess('s-done')} runs={RUNS} />
@@ -236,6 +322,9 @@ function App() {
             <div id="F-fail" style={{ display: 'flex', flexDirection: 'column', border: '1px solid #ddd', minHeight: 0 }}>
               <AgentRightDock session={sess('s-fail')} runs={RUNS} />
             </div>
+          </div>
+          <div id="F-live" style={{ display: 'flex', flexDirection: 'column', border: '1px solid #ddd', minHeight: 0 }}>
+            <AgentRightDock session={sess('sG')} runs={RUNS} />
           </div>
         </div>
         <pre id="log" style={{ height: 200, overflow: 'auto', background: '#111', color: '#0f0', fontSize: 12, margin: 0, padding: '6px 12px' }} />

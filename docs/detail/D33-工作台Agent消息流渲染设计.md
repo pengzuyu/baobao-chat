@@ -46,10 +46,17 @@
 - 范围：v0.1 仅 probe（探查是 fan-out 主力）；expert 登记阶段二（expert.rs 循环同构可后续套用；原 team 随协作图退役 2026-11-19）。
 - 前端路由：trace 按 runId 进 `sideStreams`，**不进主时间线**（主流只有子任务行——派发卡成功不出，2026-12-26；防噪音）。
 
+> **2026-12-12 子 agent 过程对齐工作台修订**（用户报修「思考过程/终端命令不像工作台那样清晰完整」；彼时实况=右坞工具卡无 exit 码、被拦只显「失败」、思考完全没有）：
+> ① **item 四态**：新增 `{ kind: "reasoning", text, delta }`——`delta=true` 流式增量（**直播 sink-only，不落 WAL**；前端 appendDelta 同算法合并为一个流式 ReasoningBlock）；`delta=false` 整段全文（模型轮末落 WAL，run.history 回放还原；字段缺省 false）。此前 reasoning 整段丢弃不外发（本节原「登记阶段二」落地）。
+> ② **tool_result 补结构化落定**：`exit_code` / `truncated` / `blocked_code`（serde default，旧 WAL 行/旧事件缺省）——终端命令非零退出头行显 `exit N`、截断显「输出已截断」、被拦从「失败」变红条「被阻止 · 8020 权限/路径拦截」（blockedCode 结构化，前端按 BLOCK_LABELS 映射）。
+> ③ **摘要不再 clamp**：text 与 tool_result 摘要原样外发（与主 assistant.done / tool.result 同口径）；4000 token 截断只作用于子 agent 自身上下文（history Round::Tool）。
+> ④ 前端：subagentTrace 到达非 delta 事件先闭合在途流式思考（appendDelta 同款闭合语义）；`subagent.event` 终态（done/fail）兜底闭合——取消/失败打断的思考不停在流式态。工具卡/思考块与工作台同一组件（ReasoningBlock/ToolBlock）渲染，零特判。
+> ⑤ WAL/协议向后兼容均走「旧行可缺」惯例（serde default）；roundtrip 金样补 reasoning(delta true/false)/blockedCode/exitCode 与 run.history 新字段。
+
 ### 3.3 run.history 回放 REQ
 
 - `HostToRuntime::RunHistory { run_id }` → `RuntimeToHost::RunHistoryResult { run_id, items: Vec<HistoryItem> }`（照 session.history 模式：main.rs 分发 + store `events_by_run(run_id)` 查询 + 投影）。
-- 投影 `wal_run_history(events)`：`subagent.spawn` 行 → `User{task}`（payload.task=**完整任务原文**，2026-12-26 起；此前截断 60 字且 `format!` 直拼 JSON——任务含引号/换行即整行坏 JSON、回放丢种子，现 `serde_json::json!` 转义）；`subagent.trace` text → `Assistant{text}`；tool_call/tool_result 按 call_id 配对 → `Tool{call_id, tool, ok, summary, args}`；其余行忽略。
+- 投影 `wal_run_history(events)`：`subagent.spawn` 行 → `User{task}`（payload.task=**完整任务原文**，2026-12-26 起；此前截断 60 字且 `format!` 直拼 JSON——任务含引号/换行即整行坏 JSON、回放丢种子，现 `serde_json::json!` 转义）；`subagent.trace` text → `Assistant{text}`；tool_call/tool_result 按 call_id 配对 → `Tool{call_id, tool, ok, summary, args}`；其余行忽略。**2026-12-12 回放对齐直播**：`reasoning` 行 → `Reasoning{text}`（delta=true 行不入回放——增量不落 WAL，防手写行混入）；`Tool` 随行投影 `risk/exit_code/duration_ms/blocked_code/truncated`（旧行缺省——回放工具卡与直播同保真：exit 码/耗时/风险标签/拦截红条）。
 - 透传链：Tauri command `run_history`（agent_commands.rs 照 session_history）→ bridge `runHistory(runId)` → store `loadRunHistory`。
 - 运行详情：probe/expert/terminal 统一走 run.history 回放（原 delegate 的 childSessionRef 子会话历史随委派域退役 2026-11-19；原 team 随协作图退役同日）。
 
@@ -73,7 +80,7 @@
 | agentText（最终） | 正文 | 全宽 MarkdownText + 流式光标 |
 | tool | `ToolBlock`（家族分流） | 见下表 |
 | skill | `SkillCard` | tool='skill' 专属：🧩 技能名 + 已加载正文摘要（展开看全文） |
-| subagent | `SubagentCard`（改造） | 2026-11-26 行式：单行（主题色图标 + 「子任务」+ 60 字摘要 + 状态 + **「查看过程」入口**→右栏运行详情 tab；运行中出「取消」）。**无行内展开**（2026-12-26 用户口径：子 agent 的完整任务提示词/过程/结果只在右坞 tab 看） |
+| subagent | `SubagentCard`（改造） | 2026-11-26 行式：单行（主题色图标 + 「子任务」+ 60 字摘要 + 状态 + **「查看过程」入口**→右栏运行详情 tab；运行中出「取消」）。**无行内展开**（2026-12-26 用户口径：子 agent 的完整任务提示词/过程/结果只在右坞 tab 看）。**运行中追加实时进度**（2026-12-12）：「第 N 步 · 工具词 关键参数」取 `sideStreams[runId]` 工具条目计数+最近一条——`spawn_subagents` 同步等待与 `task.wait` 期间主流不再零输出（2026-12-12 卡死观感复盘：主 agent 阻塞 task.wait 6m47s 主流纹丝不动是「卡死」报修主因） |
 | permission/clarify | `PermissionCard/ClarifyCard`（平铺化） | 交互不变，容器去卡套 |
 | system/error | `SystemRow/ErrorRow`（迁移） | 居中灰条 / 红字行，不变 |
 

@@ -558,6 +558,14 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
       if (kind === 'text') {
         return { type: 'subagentTrace', sessionId: sid, runId, item: { kind: 'text', text: str(item.text) } };
       }
+      if (kind === 'reasoning') {
+        return {
+          type: 'subagentTrace',
+          sessionId: sid,
+          runId,
+          item: { kind: 'reasoning', text: str(item.text), delta: item.delta === true },
+        };
+      }
       if (kind === 'tool_call') {
         const r = str(item.risk);
         return {
@@ -584,6 +592,9 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
             ok: item.ok === true,
             summary: str(item.summary),
             durationMs: num(item.durationMs),
+            exitCode: typeof item.exitCode === 'number' ? item.exitCode : undefined,
+            truncated: item.truncated === true,
+            blockedCode: typeof item.blockedCode === 'number' ? item.blockedCode : undefined,
           },
         };
       }

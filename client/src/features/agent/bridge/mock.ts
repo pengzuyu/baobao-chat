@@ -833,6 +833,17 @@ export class MockAgentBridge implements AgentBridge {
         this.emit({ type: 'subagentSpawn', sessionId: sid, runId: sub.runId, taskDigest: sub.task, task: sub.task, toolSubset: ['read_file', 'glob_files'] });
       }
       for (const sub of subs) {
+        // 思考增量（2026-12-12 子 agent 过程对齐工作台）：直播走 delta 形态，
+        // mock 演示同款（整段 delta=false 形态只出现在 run.history 回放）
+        for (const piece of ['先查「差旅 票据」相关记录，', '再核对制度里的报销口径。']) {
+          this.emit({
+            type: 'subagentTrace',
+            sessionId: sid,
+            runId: sub.runId,
+            item: { kind: 'reasoning', text: piece, delta: true },
+          });
+          await ctx.wait(350);
+        }
         this.emit({
           type: 'subagentTrace',
           sessionId: sid,

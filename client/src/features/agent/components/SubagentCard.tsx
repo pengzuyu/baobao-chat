@@ -2,7 +2,9 @@
  * 子 Agent 行（D16 类型 1 / P0-4 → 2026-11-26 行式重做）：
  * 与 ToolBlock 同款单行——主题色图标（六套 accent 联动）+ 任务摘要 + 状态 +
  * 「查看过程」入口。
- * - running：图标 Spin 脉冲着色 + 左侧主题色呼吸条（agc-pulse，全局动画）
+ * - running：图标 Spin 脉冲着色 + 左侧主题色呼吸条（agc-pulse，全局动画）+ 实时
+ *   进度（2026-12-12「第 N 步 · 工具 参数」，取 sideStreams[runId] 的工具条目——
+ *   此前运行中只有一行「探查中」，task.wait 期间主流零输出、长跑子 agent 看着像卡死）
  * - done/fail：静态状态字
  * - 取消按钮=头行小链接（running 时）
  * 2026-12-26 用户口径：行内不再展开结果摘要——主 agent 发给子 agent 的完整任务
@@ -11,18 +13,44 @@
  * D26-O6：subagent-card/delegate-card 输入行类退役——内联 token + antd Spin。
  */
 
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import { Spin, Typography, theme } from 'antd';
 import { Radar } from 'lucide-react';
 import { useAgentStore } from '../store/agent';
 import type { StreamItem } from '../store/agent';
+import { classifyTool, toolHeadParam } from './stream/toolFamilies';
 
 type SubagentItem = Extract<StreamItem, { kind: 'subagent' }>;
+
+/** 空流常量（selector 稳定返回：无条目时不随渲染新建引用） */
+const EMPTY_SIDE: StreamItem[] = [];
+
+/** 运行中实时进度（2026-12-12）：完成步数 + 最近一次工具「词 动词 参数」单行。
+ *  探查/通用子任务的过程明细本来就在 sideStreams（右坞数据源）——行内只取
+ *  计数与最近工具，不复制过程；无工具（派发初期/思考起步）不出进度段 */
+function useProgress(runId: string): string {
+  const side = useAgentStore((st) => st.sideStreams[runId]) ?? EMPTY_SIDE;
+  return useMemo(() => {
+    let steps = 0;
+    let lastTool: Extract<StreamItem, { kind: 'tool' }> | null = null;
+    for (const it of side) {
+      if (it.kind === 'tool') {
+        steps += 1;
+        lastTool = it;
+      }
+    }
+    if (!lastTool) return '';
+    const meta = classifyTool(lastTool.call.tool);
+    const param = toolHeadParam(lastTool.call.tool, lastTool.call.args);
+    return `第 ${steps} 步 · ${meta.label}${param ? ` ${param}` : ''}`;
+  }, [side]);
+}
 
 export const SubagentCard = memo(function SubagentCard({ item }: { item: SubagentItem }) {
   const { token } = theme.useToken();
   const cancelRun = useAgentStore((st) => st.cancelRun);
   const openRunTab = useAgentStore((st) => st.openRunTab);
+  const progress = useProgress(item.runId);
 
   const running = item.status === 'running';
 
@@ -33,6 +61,17 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: Subagen
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           探查中
         </Typography.Text>
+        {progress ? (
+          <Typography.Text
+            type="secondary"
+            ellipsis
+            data-testid="bbc-subagent-progress"
+            style={{ fontSize: 12, maxWidth: 360 }}
+            title={progress}
+          >
+            {progress}
+          </Typography.Text>
+        ) : null}
       </span>
     ) : item.status === 'done' ? (
       <Typography.Text type="success" style={{ fontSize: 12 }}>

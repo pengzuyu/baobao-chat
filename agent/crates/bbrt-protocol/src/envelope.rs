@@ -229,13 +229,22 @@ pub enum SubagentPhase {
     Fail,
 }
 
-/// 子 Agent 过程条目（D33 §3.2 subagent.trace 的 item 三态：每模型轮整段文本 /
-/// 工具发起（脱敏后）/ 工具落定）。WAL `subagent.trace` 行 payload 同构复用
+/// 子 Agent 过程条目（D33 §3.2 subagent.trace 的 item 四态：每模型轮整段文本 /
+/// 思考 / 工具发起（脱敏后）/ 工具落定）。WAL `subagent.trace` 行 payload 同构复用
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SubagentTraceItem {
     #[serde(rename = "text")]
     Text { text: String },
+    /// 思考（2026-12-12 子 agent 过程对齐工作台，此前 reasoning 丢弃不外发）：
+    /// delta=true 流式增量（直播 sink-only 不落 WAL）；delta=false 整段全文
+    /// （模型轮结束落 WAL，run.history 回放还原）。缺省 false=旧读者按整段处理
+    #[serde(rename = "reasoning", rename_all = "camelCase")]
+    Reasoning {
+        text: String,
+        #[serde(default)]
+        delta: bool,
+    },
     #[serde(rename = "tool_call", rename_all = "camelCase")]
     ToolCall {
         call_id: String,
@@ -249,6 +258,14 @@ pub enum SubagentTraceItem {
         ok: bool,
         summary: String,
         duration_ms: u64,
+        /// 与主 tool.result 同口径（2026-12-12：此前子 agent 工具卡无 exit 码 /
+        /// 截断标记 / 拦截码——终端命令看不出非零退出，被拦只显「失败」）；旧 WAL 行缺省
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_code: Option<u32>,
     },
 }
 
@@ -673,6 +690,19 @@ pub enum HistoryItem {
         /// 可见；旧 WAL 行无此字段 → None 降级 name-only）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         args: Option<String>,
+        /// 以下五项 2026-12-12 run.history 回放对齐直播（子 agent 过程流工具卡：
+        /// 风险标签/耗时/exit 码/拦截码/截断标记此前回放全丢）；会话历史
+        /// tool.call/tool.result 行不投影这些（None），旧 WAL 行缺省
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        risk: Option<RiskLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_code: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
     },
 }
 

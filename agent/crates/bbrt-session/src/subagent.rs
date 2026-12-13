@@ -145,6 +145,13 @@ pub fn spawn_subagents_description() -> String {
          the behavior or constraint that matters.\n\
          - State constraints the subagent cannot infer: only investigate, don't modify; \
          test commands; environment facts; what counts as done.\n\
+         - Always state a budget and a stop rule: a step cap (small lookups <=10 steps, \
+         research <=25) and \"stop as soon as the deliverables above are covered - report what a \
+         source does not mention as 'not documented' instead of hunting further\". Unbounded \
+         research is how a 3-minute task becomes 20.\n\
+         - For web research add: one attempt per URL with a <=30s timeout; never write retry \
+         loops - repeated truncation/timeouts from the same host means rate limiting, switch
+         sources or note it and move on.\n\
          - State the expected form of the answer: a list of file:line references, a yes/no \
          with reasons, a diff summary, or a short analysis.\n\
          - Batch: list everything you need to know first, then dispatch independent pieces \
@@ -185,7 +192,11 @@ modify files, never change any state. run_command may only run read-only command
 git log/status/diff, grep, test runs, curl GET) — no writes, no installs, no git commit/push, \
 no deletes. If the task seems to require a change, do not attempt it: report what would need \
 to change and stop. Do not write memories or progress ledgers — report back, the main agent \
-decides what to keep. Your final message is the report the main agent reads: lead with the \
+decides what to keep. Honor the budget the task states (step cap / stop rule); none given, \
+default to 40 steps — near the budget, write the report from what you have and list what \
+remains unknown. Web fetches: one attempt per URL, --max-time at most 30s, never retry loops \
+— repeated truncation/timeouts from the same host = rate limiting: switch sources or mark \
+the item 'not documented' and move on. Your final message is the report the main agent reads: lead with the \
 answer, cite file:line, list what remains unknown.";
 
 /// 通用执行（general_purpose）的任务约束段：写操作走与主同一审批/沙箱（硬边界
@@ -194,7 +205,9 @@ const GENERAL_NOTE: &str = "\n\n[Subagent] You are the main agent's counterpart 
 separate context. File changes and commands go through the same approvals and sandbox as the \
 main agent — a permission prompt the user sees belongs to your task. Do not write memories or \
 progress ledgers (the main agent decides what to keep); do not ask the user questions — if a \
-decision is needed, stop and report it as an open point. Your final message is the report the \
+decision is needed, stop and report it as an open point. Honor the budget the task states \
+(step cap / stop rule); none given, default to 40 steps — near the budget, finish and \
+report what is done and what is left. Your final message is the report the \
 main agent reads: what was done (files as file:line), what was verified and how, what was left \
 undone and why, decisions needed.";
 
@@ -249,8 +262,19 @@ pub fn run_probe(
     // 补充指令通道（D16 决策⑧）：注册先于执行循环——主 Agent/宿主
     // 经 hub 定向下发 Input（注入 user 轮）/Cancel（按指令取消）
     let (input_tx, input_rx) = std::sync::mpsc::channel::<BgHostMsg>();
+    // 取消旗（2026-12-03 停止立即生效）：hub Cancel 消息置位——旗共享给
+    // 流收集（逐事件泵通道，模型流中途即断）与工具调用（run_command 分片
+    // 轮询即杀），不再只在步界消费。2026-12-12 起旗先建、随注册交给 hub：
+    // Cancel 路由即置位——此前只在步界排空通道时置位，长阻塞工具跑完前
+    // 按停止无效（现场：子 agent 跑 41s curl 循环，按停止后 22s 才收口）
+    let cancelled = Arc::new(AtomicBool::new(false));
     if let Some(hub) = ctx.hub.as_ref() {
-        hub.register(run_id, session_id, input_tx.clone());
+        hub.register(
+            run_id,
+            session_id,
+            input_tx.clone(),
+            Some(Arc::clone(&cancelled)),
+        );
     }
     drop(input_tx);
     // ETA（P1-6）：滚动统计优先，无样本回落静态表
@@ -323,24 +347,22 @@ pub fn run_probe(
         .collect::<Vec<_>>();
     let mut history: Vec<Round> = vec![];
     let mut steps = 0usize;
-    // 取消旗（2026-12-03 停止立即生效）：hub Cancel 消息置位——旗共享给
-    // 流收集（逐事件泵通道，模型流中途即断）与工具调用（run_command 分片
-    // 轮询即杀），不再只在步界消费
-    let cancelled = Arc::new(AtomicBool::new(false));
+    // 取消生效标记只写一次（步界排空通道 / 工具段旗检查两条路径共用）
+    let mut cancel_noted = false;
     // 流期间泵出的补充指令（drain 里通道直收避免丢），步界按先后入史
     let mut pending_inputs: Vec<String> = vec![];
-    let result = loop {
+    let result = 'probe: loop {
         // 补充指令 drain（每步轮询；注入为 user 轮——下一模型轮即见）
         let mut texts = std::mem::take(&mut pending_inputs);
         while let Ok(msg) = input_rx.try_recv() {
             match msg {
                 BgHostMsg::Input { text } => texts.push(text),
                 BgHostMsg::Cancel { .. } => {
-                    wal.append_run(
+                    wal_cancel_once(
+                        wal.as_ref(),
                         session_id,
                         run_id,
-                        "subagent.cancel",
-                        &serde_json::json!({ "run_id": run_id }).to_string(),
+                        &mut cancel_noted,
                     );
                     cancelled.store(true, Ordering::Relaxed);
                 }
@@ -404,6 +426,7 @@ pub fn run_probe(
             Ok(stream) => stream,
             // 取消不是失败：同取消口径收口
             Err(e) if e.is_cancelled() || cancelled.load(Ordering::Relaxed) => {
+                wal_cancel_once(wal.as_ref(), session_id, run_id, &mut cancel_noted);
                 break cancelled_result(run_id, &history)
             }
             // 失败原因如实带回（类别短语 + 上游原文，密钥已掩码）——子任务卡片可见
@@ -417,6 +440,18 @@ pub fn run_probe(
         };
         let mut step_thinking = String::new();
         let mut step_failure = None;
+        // 思考增量直播（2026-12-12 子 agent 过程对齐工作台，此前 reasoning 整段丢弃）：
+        // 逐段 sink-only 外发（不落 WAL——整段全文轮末落 WAL 供 run.history 回放）
+        let mut on_reasoning = |t: &str| {
+            sink.emit(SessionEvent::SubagentTrace {
+                session_id: session_id.to_string(),
+                sub_id: run_id.to_string(),
+                item: bbrt_protocol::SubagentTraceItem::Reasoning {
+                    text: t.to_string(),
+                    delta: true,
+                },
+            });
+        };
         let (text, tool_calls, finish) = drain(
             stream,
             Some(DrainCancel {
@@ -426,14 +461,17 @@ pub fn run_probe(
             }),
             &mut step_thinking,
             &mut step_failure,
+            Some(&mut on_reasoning),
         );
         // 流中取消：保留已产出内容，同取消口径收口（本轮不再执行工具）
         if cancelled.load(Ordering::Relaxed) {
+            wal_cancel_once(wal.as_ref(), session_id, run_id, &mut cancel_noted);
             break cancelled_result(run_id, &history);
         }
         // 流中途出错：按失败收口（不把半截文本当成完成的结果）
         if let Some(e) = step_failure {
             if e.is_cancelled() {
+                wal_cancel_once(wal.as_ref(), session_id, run_id, &mut cancel_noted);
                 break cancelled_result(run_id, &history);
             }
             break ProbeResult {
@@ -442,8 +480,19 @@ pub fn run_probe(
                 summary: format!("模型调用失败：{e}"),
             };
         }
+        // 思考整段落 WAL（回放还原思考块；直播已逐段外发不再 emit——防重复）。
+        // 不截断：与主 assistant.thinking 同口径，ReasoningBlock 自带折叠
+        if !step_thinking.is_empty() {
+            if let Ok(payload) = serde_json::to_string(&bbrt_protocol::SubagentTraceItem::Reasoning {
+                text: step_thinking.clone(),
+                delta: false,
+            }) {
+                wal.append_run(session_id, run_id, "subagent.trace", &payload);
+            }
+        }
         // 过程明细外发（D33 §3.2）：每模型轮整段文本一条 trace（正文进侧栏
-        // run 流；reasoning 现状丢弃不外发，登记阶段二）
+        // run 流）。不截断：与主 assistant.done 同口径（截断只作用于子 agent
+        // 自己的上下文，history 一行之下）
         if !text.is_empty() {
             trace_out(
                 sink.as_ref(),
@@ -451,7 +500,7 @@ pub fn run_probe(
                 session_id,
                 run_id,
                 bbrt_protocol::SubagentTraceItem::Text {
-                    text: clamp_summary(&text),
+                    text: text.clone(),
                 },
             );
         }
@@ -479,6 +528,12 @@ pub fn run_probe(
             };
         }
         for tc in tool_calls {
+            // 停止即杀（2026-12-12）：hub 置旗后逐调用前检查——上一个长阻塞工具被杀
+            // 落定后，同轮剩余工具不再执行；取消标记补写（此路径不回步界）
+            if cancelled.load(Ordering::Relaxed) {
+                wal_cancel_once(wal.as_ref(), session_id, run_id, &mut cancel_noted);
+                break 'probe cancelled_result(run_id, &history);
+            }
             // 过程明细外发：工具发起（脱敏参数 + 风险级；P0 对齐=按 gate 逐调用
             // 分类，与主会话 tool.call 同口径，旧按工具名静态表退役）
             let (masked, _) = bbrt_sec::masking::mask_and_digest(&tc.arguments);
@@ -508,12 +563,26 @@ pub fn run_probe(
                 },
             );
             let exec_started = std::time::Instant::now();
-            let (ok, summary) = match ctx.tools.execute(ctx.mode, &call) {
-                ToolOutcome::Ok { summary, .. } => (true, summary),
-                ToolOutcome::Blocked { summary, .. } => (false, format!("[被拦] {summary}")),
-                ToolOutcome::Rejected { summary, .. } => (false, format!("[被拦] {summary}")),
-            };
-            // 过程明细外发：工具落定（含耗时）
+            // 结构化落定（2026-12-12 与主 tool.result 同口径）：exit 码/截断标记/
+            // 拦截码进 trace 供工具卡头行与红条展示——此前只回 ok+摘要，终端命令
+            // 非零退出看不出、被拦只显「失败」
+            let (ok, summary, exit_code, truncated, blocked_code) =
+                match ctx.tools.execute(ctx.mode, &call) {
+                    ToolOutcome::Ok {
+                        summary,
+                        truncated,
+                        exit_code,
+                        ..
+                    } => (true, summary, exit_code, truncated, None),
+                    ToolOutcome::Blocked { code, summary } => {
+                        (false, format!("[被拦] {summary}"), None, false, Some(code))
+                    }
+                    ToolOutcome::Rejected { code, summary } => {
+                        (false, format!("[被拦] {summary}"), None, false, Some(code))
+                    }
+                };
+            // 过程明细外发：工具落定（含耗时；摘要不截——与主 tool.result 同口径，
+            // 工具自身的输出上限/截断标记已够，截断只作用于子 agent 自己的上下文）
             trace_out(
                 sink.as_ref(),
                 wal.as_ref(),
@@ -522,8 +591,11 @@ pub fn run_probe(
                 bbrt_protocol::SubagentTraceItem::ToolResult {
                     call_id: tc.id.clone(),
                     ok,
-                    summary: clamp_summary(&summary),
+                    summary: summary.clone(),
                     duration_ms: exec_started.elapsed().as_millis() as u64,
+                    exit_code,
+                    truncated,
+                    blocked_code,
                 },
             );
             history.push(Round::Tool {
@@ -799,6 +871,22 @@ pub(crate) fn trace_out(
     }
 }
 
+/// 取消生效标记（WAL subagent.cancel 行，只写一次）：步界排空通道 / 流中 /
+/// 工具段旗检查三条观察路径共用——hub 置旗后 run 线程可能在任一处先看到旗，
+/// 不回步界也要留行（2026-12-12 前流中取消那条路径根本不落行）
+fn wal_cancel_once(wal: &dyn EventLog, session_id: &str, run_id: &str, noted: &mut bool) {
+    if *noted {
+        return;
+    }
+    *noted = true;
+    wal.append_run(
+        session_id,
+        run_id,
+        "subagent.cancel",
+        &serde_json::json!({ "run_id": run_id }).to_string(),
+    );
+}
+
 /// 子 agent 过程文本 / 内部工具结果的 token 上限截断（estimate_tokens 口径：CJK
 /// 1:1、ASCII 4:1；char boundary 对齐）——用于 UI trace 与子 agent 自身上下文。
 /// 回填主 agent 的报告不走这里，走 [`spill_summary`]（超限落盘不丢弃）
@@ -935,12 +1023,14 @@ pub(crate) struct DrainCancel<'a> {
 /// 流收集（单轮：文本 + 思考 + 工具调用 + finish）。cancel 在手时每事件间查
 /// 取消旗与宿主通道，置位即提前收口。thinking=本步思考全文的收集口（不并入
 /// 产物正文；2026-12-05 起随 assistant 轮回传——子窗口的工具循环同样是交错
-/// 思考，不回传与主循环是同一个缺口）
+/// 思考，不回传与主循环是同一个缺口）。live=思考增量逐段外发口（2026-12-12
+/// 子 agent 过程对齐工作台：探查传 sink-only 闭包；专家/测试 None）
 pub(crate) fn drain(
     stream: Box<dyn Iterator<Item = Result<StreamEvent, bbrt_aigw::AigwError>> + Send>,
     mut cancel: Option<DrainCancel<'_>>,
     thinking: &mut String,
     failure: &mut Option<bbrt_aigw::AigwError>,
+    mut live: Option<&mut dyn FnMut(&str)>,
 ) -> (String, Vec<ToolCallMsg>, FinishReason) {
     let mut text = String::new();
     let mut slots: Vec<ToolCallMsg> = vec![];
@@ -959,8 +1049,14 @@ pub(crate) fn drain(
         }
         match ev {
             Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
-            // 思考增量不并入产物正文（2026-11-11），收集后随 assistant 轮回传
-            Ok(StreamEvent::ReasoningDelta { text: t }) => thinking.push_str(&t),
+            // 思考增量不并入产物正文（2026-11-11），收集后随 assistant 轮回传；
+            // 逐段外发直播（2026-12-12）
+            Ok(StreamEvent::ReasoningDelta { text: t }) => {
+                thinking.push_str(&t);
+                if let Some(f) = live.as_mut() {
+                    f(&t);
+                }
+            }
             // 流内心跳：无内容
             Ok(StreamEvent::KeepAlive) => {}
             // 槽位收集（2026-12-07 与主循环同款）：Begin / Delta 都按序号落槽。
@@ -1231,6 +1327,7 @@ mod tests {
             }),
             &mut String::new(),
             &mut failure,
+            None,
         );
         // 取消导致的提前收口不算失败
         assert!(failure.is_none(), "取消不应记为失败：{failure:?}");
@@ -1287,6 +1384,7 @@ mod tests {
             None,
             &mut String::new(),
             &mut failure,
+            None,
         );
         assert!(failure.is_none(), "{failure:?}");
         assert!(text.is_empty());

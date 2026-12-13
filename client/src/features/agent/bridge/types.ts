@@ -197,7 +197,21 @@ export type HistoryItem =
       /** 摘要器失败的原因（degraded=true 时有；旧 WAL 行没有） */
       degradedReason?: string;
     }
-  | { kind: 'tool'; callId: string; tool: string; ok?: boolean; summary?: string; args?: string };
+  // 2026-12-12：risk/exitCode/durationMs/blockedCode/truncated 仅 run.history（子 agent
+  // 过程流）投影带；会话历史行不带（缺省）——旧 WAL 行同样缺省
+  | {
+      kind: 'tool';
+      callId: string;
+      tool: string;
+      ok?: boolean;
+      summary?: string;
+      args?: string;
+      risk?: RiskLevel;
+      exitCode?: number;
+      durationMs?: number;
+      blockedCode?: number;
+      truncated?: boolean;
+    };
 
 /**
  * 工具 args 归一（D33 §2 存量坑修复）：self 工具的 wire args 是 JSON **字符串**
@@ -446,9 +460,11 @@ export type AgentEvent =
   | { type: 'subagentEvent'; sessionId: string; runId: string; phase: 'spawn' | 'delta' | 'done' | 'fail'; summary?: string }
   | { type: 'subagentJoin'; sessionId: string; results: Array<{ runId: string; ok: boolean; summary: string }> }
   /**
-   * 子 Agent 过程明细（D33 §3.2：probe 每步文本/工具外发，按 runId 路由
-   * sideStreams 侧栏 run 流，不进主时间线。text=每模型轮整段；argsMasked=
-   * 脱敏 JSON 字符串）
+   * 子 Agent 过程明细（D33 §3.2：probe 每步文本/思考/工具外发，按 runId 路由
+   * sideStreams 侧栏 run 流，不进主时间线。text=每模型轮整段；reasoning=
+   * 思考（2026-12-12：delta=true 流式增量直播、false 整段——回放）；argsMasked=
+   * 脱敏 JSON 字符串；tool_result 的 exitCode/truncated/blockedCode 与主
+   * tool.result 同口径，旧事件缺省）
    */
   | {
       type: 'subagentTrace';
@@ -456,8 +472,18 @@ export type AgentEvent =
       runId: string;
       item:
         | { kind: 'text'; text: string }
+        | { kind: 'reasoning'; text: string; delta: boolean }
         | { kind: 'tool_call'; callId: string; tool: string; argsMasked: string; risk: RiskLevel }
-        | { kind: 'tool_result'; callId: string; ok: boolean; summary: string; durationMs: number };
+        | {
+            kind: 'tool_result';
+            callId: string;
+            ok: boolean;
+            summary: string;
+            durationMs: number;
+            exitCode?: number;
+            truncated?: boolean;
+            blockedCode?: number;
+          };
     }
 
 /**

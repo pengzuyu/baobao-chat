@@ -307,6 +307,14 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         RuntimeToHost::SubagentTrace {
             session_id: "sess-1".into(),
             sub_id: "r-9".into(),
+            item: bbrt_protocol::SubagentTraceItem::Reasoning {
+                text: "先看超时阈值再查连接池".into(),
+                delta: false,
+            },
+        },
+        RuntimeToHost::SubagentTrace {
+            session_id: "sess-1".into(),
+            sub_id: "r-9".into(),
             item: bbrt_protocol::SubagentTraceItem::Text {
                 text: "已定位问题".into(),
             },
@@ -447,8 +455,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        35,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result"
+        36,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result + 2026-12-12 subagent.trace reasoning"
     );
     for msg in &all {
         roundtrip(msg);
@@ -970,11 +978,65 @@ fn golden_d33_subagent_trace_and_run_history() {
                 ok: true,
                 summary: "12 passed".into(),
                 duration_ms: 4200,
+                exit_code: Some(0),
+                truncated: false,
+                blocked_code: None,
             },
         },
         json!({
             "type":"subagent.trace","sessionId":"s","subId":"r-9",
-            "item":{"kind":"tool_result","callId":"c1","ok":true,"summary":"12 passed","durationMs":4200}
+            // exitCode=Some(0) 照发；truncated=false / blockedCode=None 不占线
+            "item":{"kind":"tool_result","callId":"c1","ok":true,"summary":"12 passed","durationMs":4200,"exitCode":0}
+        }),
+    );
+    // 2026-12-12：拦截结果结构化（工具卡红条「被阻止 · 8020」此前只显「失败」）
+    golden(
+        &RuntimeToHost::SubagentTrace {
+            session_id: "s".into(),
+            sub_id: "r-9".into(),
+            item: bbrt_protocol::SubagentTraceItem::ToolResult {
+                call_id: "c2".into(),
+                ok: false,
+                summary: "[被拦] 命令写目标 /dev/null; 不在工作区白名单内".into(),
+                duration_ms: 0,
+                exit_code: None,
+                truncated: false,
+                blocked_code: Some(8020),
+            },
+        },
+        json!({
+            "type":"subagent.trace","sessionId":"s","subId":"r-9",
+            "item":{"kind":"tool_result","callId":"c2","ok":false,
+                    "summary":"[被拦] 命令写目标 /dev/null; 不在工作区白名单内","durationMs":0,"blockedCode":8020}
+        }),
+    );
+    // 2026-12-12：思考——delta=true 流式增量（直播）、false 整段（WAL 回放）
+    golden(
+        &RuntimeToHost::SubagentTrace {
+            session_id: "s".into(),
+            sub_id: "r-9".into(),
+            item: bbrt_protocol::SubagentTraceItem::Reasoning {
+                text: "先看超时阈值".into(),
+                delta: true,
+            },
+        },
+        json!({
+            "type":"subagent.trace","sessionId":"s","subId":"r-9",
+            "item":{"kind":"reasoning","text":"先看超时阈值","delta":true}
+        }),
+    );
+    golden(
+        &RuntimeToHost::SubagentTrace {
+            session_id: "s".into(),
+            sub_id: "r-9".into(),
+            item: bbrt_protocol::SubagentTraceItem::Reasoning {
+                text: "先看超时阈值再查连接池".into(),
+                delta: false,
+            },
+        },
+        json!({
+            "type":"subagent.trace","sessionId":"s","subId":"r-9",
+            "item":{"kind":"reasoning","text":"先看超时阈值再查连接池","delta":false}
         }),
     );
     golden(
@@ -1005,11 +1067,48 @@ fn golden_d33_subagent_trace_and_run_history() {
                 ok: Some(true),
                 summary: Some("42 行".into()),
                 args: Some("{\"path\":\"a.rs\"}".into()),
+                risk: None,
+                exit_code: None,
+                duration_ms: None,
+                blocked_code: None,
+                truncated: None,
             }],
         },
         json!({
             "type":"run.history.result","runId":"r-9",
             "items":[{"kind":"tool","callId":"c1","tool":"read_file","ok":true,"summary":"42 行","args":"{\"path\":\"a.rs\"}"}]
+        }),
+    );
+    // 2026-12-12：run.history 回放对齐直播——工具行带 risk/exit/耗时/拦截码/截断
+    golden(
+        &RuntimeToHost::RunHistoryResult {
+            run_id: "r-9".into(),
+            items: vec![
+                bbrt_protocol::HistoryItem::Reasoning {
+                    text: "先 curl 探活再解析".into(),
+                },
+                bbrt_protocol::HistoryItem::Tool {
+                    call_id: "c3".into(),
+                    tool: "run_command".into(),
+                    ok: Some(false),
+                    summary: Some("[被拦] 命令写目标 /dev/null; 不在工作区白名单内".into()),
+                    args: Some("{\"command\":\"ls > /dev/null\"}".into()),
+                    risk: Some(bbrt_protocol::RiskLevel::Medium),
+                    exit_code: None,
+                    duration_ms: Some(12),
+                    blocked_code: Some(8020),
+                    truncated: Some(false),
+                },
+            ],
+        },
+        json!({
+            "type":"run.history.result","runId":"r-9",
+            "items":[
+                {"kind":"reasoning","text":"先 curl 探活再解析"},
+                {"kind":"tool","callId":"c3","tool":"run_command","ok":false,
+                 "summary":"[被拦] 命令写目标 /dev/null; 不在工作区白名单内","args":"{\"command\":\"ls > /dev/null\"}",
+                 "risk":"medium","durationMs":12,"blockedCode":8020,"truncated":false}
+            ]
         }),
     );
 }
@@ -1580,6 +1679,11 @@ fn golden_session_history_messages() {
                     ok: Some(true),
                     summary: Some("42 行".into()),
                     args: None,
+                    risk: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    blocked_code: None,
+                    truncated: None,
                 },
                 HistoryItem::Assistant {
                     text: "已修复".into(),
@@ -1615,6 +1719,11 @@ fn golden_session_history_messages() {
             ok: None,
             summary: None,
             args: None,
+            risk: None,
+            exit_code: None,
+            duration_ms: None,
+            blocked_code: None,
+            truncated: None,
         },
         json!({"kind":"tool","callId":"c9","tool":"bash"}),
     );

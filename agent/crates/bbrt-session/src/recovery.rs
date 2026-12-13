@@ -6,7 +6,7 @@
 //! D11 开放问题 6 已登记单写收敛方向）。
 
 use bbrt_context::{Round, ToolCallRecord};
-use bbrt_protocol::{CompactionMode, HistoryItem, Usage, UsageTotals};
+use bbrt_protocol::{CompactionMode, HistoryItem, RiskLevel, Usage, UsageTotals};
 use bbrt_store::{EventRow, Store};
 
 use crate::events::SessionEvent;
@@ -557,6 +557,11 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                 summary: None,
                 // D33 §3.4：脱敏参数透传（旧 WAL 行无此字段 → None 降级）
                 args: str_field("args"),
+                risk: None,
+                exit_code: None,
+                duration_ms: None,
+                blocked_code: None,
+                truncated: None,
             }),
             "tool.result" => {
                 let call_id = str_field("call_id").unwrap_or_default();
@@ -670,8 +675,10 @@ pub fn wal_usage_totals(events: &[EventRow]) -> UsageTotals {
 /// WAL → run 历史条目（D33 §3.3 run.history 回执投影，侧栏子 agent 过程回放）。
 /// 数据源=events_by_run 过滤行：subagent.spawn→User
 /// （payload.task 摘要——回放有任务种子）、
-/// subagent.trace 的 text→Assistant / tool_call+tool_result 按 call_id 配对→Tool
-/// （args=脱敏原文）。其余 run 行（input/cancel/join 等）
+/// subagent.trace 的 text→Assistant / reasoning→Reasoning（delta 行不落 WAL，
+/// 到此的恒为整段）/ tool_call+tool_result 按 call_id 配对→Tool
+/// （args=脱敏原文；risk/exit/duration/blocked/truncated 2026-12-12 起随行
+/// 投影，旧行缺省）。其余 run 行（input/cancel/join 等）
 /// 忽略——侧栏只要过程流。
 pub fn wal_run_history(events: &[EventRow]) -> Vec<HistoryItem> {
     let mut items: Vec<HistoryItem> = Vec::new();
@@ -714,22 +721,59 @@ pub fn wal_run_history(events: &[EventRow]) -> Vec<HistoryItem> {
                             items.push(HistoryItem::Assistant { text });
                         }
                     }
+                    Some("reasoning") => {
+                        if payload.get("delta").and_then(|x| x.as_bool()) == Some(true) {
+                            continue; // 增量行不入回放（防手写 WAL 混入）
+                        }
+                        let text = str_field("text").unwrap_or_default();
+                        if !text.is_empty() {
+                            items.push(HistoryItem::Reasoning { text });
+                        }
+                    }
                     Some("tool_call") => items.push(HistoryItem::Tool {
                         call_id: str_field("callId").unwrap_or_default(),
                         tool: str_field("tool").unwrap_or_default(),
                         ok: None,
                         summary: None,
                         args: str_field("argsMasked"),
+                        risk: payload
+                            .get("risk")
+                            .and_then(|x| x.as_str())
+                            .and_then(|r| serde_json::from_value::<RiskLevel>(r.into()).ok()),
+                        exit_code: None,
+                        duration_ms: None,
+                        blocked_code: None,
+                        truncated: None,
                     }),
                     Some("tool_result") => {
                         let call_id = str_field("callId").unwrap_or_default();
-                        if let Some(HistoryItem::Tool { ok, summary, .. }) = items
-                            .iter_mut()
-                            .rev()
-                            .find(|it| matches!(it, HistoryItem::Tool { call_id: c, ok: None, .. } if *c == call_id))
+                        if let Some(HistoryItem::Tool {
+                            ok,
+                            summary,
+                            exit_code,
+                            duration_ms,
+                            blocked_code,
+                            truncated,
+                            ..
+                        }) = items.iter_mut().rev().find(|it| matches!(it, HistoryItem::Tool { call_id: c, ok: None, .. } if *c == call_id))
                         {
                             *ok = payload.get("ok").and_then(|x| x.as_bool());
                             *summary = str_field("summary");
+                            *exit_code = payload
+                                .get("exitCode")
+                                .and_then(|x| x.as_i64())
+                                .map(|c| c as i32);
+                            *duration_ms = payload.get("durationMs").and_then(|x| x.as_u64());
+                            *blocked_code = payload
+                                .get("blockedCode")
+                                .and_then(|x| x.as_u64())
+                                .map(|c| c as u32);
+                            *truncated = Some(
+                                payload
+                                    .get("truncated")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false),
+                            );
                         }
                     }
                     _ => {}
@@ -839,6 +883,11 @@ mod history_tests {
                     ok: Some(true),
                     summary: Some("42 行".into()),
                     args: None,
+                    risk: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    blocked_code: None,
+                    truncated: None,
                 },
                 HistoryItem::Assistant {
                     text: "已修复".into()
@@ -1725,6 +1774,11 @@ mod history_tests {
                     ok: None,
                     summary: None,
                     args: None,
+                    risk: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    blocked_code: None,
+                    truncated: None,
                 },
             ]
         );
@@ -1762,6 +1816,11 @@ mod history_tests {
                     ok: Some(true),
                     summary: Some("12 passed".into()),
                     args: Some("{\"command\":\"cargo test\"}".into()),
+                    risk: None,
+                    exit_code: None,
+                    duration_ms: None,
+                    blocked_code: None,
+                    truncated: None,
                 },
             ]
         );
@@ -1831,6 +1890,12 @@ mod history_tests {
                     ok: Some(true),
                     summary: Some("42 行".into()),
                     args: Some("{\"path\":\"a.rs\"}".into()),
+                    // 2026-12-12 起投影随行字段（fixture 行带 risk/durationMs）
+                    risk: Some(RiskLevel::Low),
+                    exit_code: None,
+                    duration_ms: Some(18),
+                    blocked_code: None,
+                    truncated: Some(false),
                 },
                 HistoryItem::Assistant {
                     text: "已定位问题".into()

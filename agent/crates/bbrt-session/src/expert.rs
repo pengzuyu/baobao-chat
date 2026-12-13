@@ -550,7 +550,7 @@ pub fn run_expert(
     // 补充指令通道（D16 决策⑧）：注册先于执行循环（同探查口径）
     let (input_tx, input_rx) = std::sync::mpsc::channel::<crate::loop_runner::BgHostMsg>();
     if let Some(hub) = ctx.hub.as_ref() {
-        hub.register(&run_id, session_id, input_tx.clone());
+        hub.register(&run_id, session_id, input_tx.clone(), None);
     }
     drop(input_tx);
     let persona_id = assembled.manifest.id.clone();
@@ -684,7 +684,7 @@ pub fn run_expert(
         };
         let mut step_thinking = String::new();
         let mut step_failure = None;
-        let (text, tool_calls, finish) = drain(stream, None, &mut step_thinking, &mut step_failure);
+        let (text, tool_calls, finish) = drain(stream, None, &mut step_thinking, &mut step_failure, None);
         if let Some(e) = step_failure {
             break ExpertResult {
                 run_id: run_id.clone(),

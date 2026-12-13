@@ -195,8 +195,8 @@ fn interrupt_cancels_session_background_runs_only() {
     // 直注两个后台 run（生产由 runner 在执行前注册；此处只验中枢传导语义）
     let (tx1, rx1) = std::sync::mpsc::channel();
     let (tx2, rx2) = std::sync::mpsc::channel();
-    mgr.bg_hub().register("agent-aaa1", "s-i1", tx1);
-    mgr.bg_hub().register("agent-aaa2", "s-i2", tx2);
+    mgr.bg_hub().register("agent-aaa1", "s-i1", tx1, None);
+    mgr.bg_hub().register("agent-aaa2", "s-i2", tx2, None);
 
     mgr.interrupt("s-i1").unwrap();
     assert!(

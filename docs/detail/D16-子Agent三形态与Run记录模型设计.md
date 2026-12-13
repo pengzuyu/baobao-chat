@@ -20,6 +20,8 @@
 > ⑥ **一次调用＝一次 run＝一条可重放审计流水**（修订 D14 决策②"无会话记录"：有审计记录、无可续聊会话、无记忆）。
 > ⑦ **完成通知本地环先行**（2026-11-09 补记）：后台 run 完成时若工作台不可见（非 /agent 路由/窗口隐藏）弹**本机系统通知**（tauri-plugin-notification，懒申请权限，降级静默）；跨端 `agent_done`（服务端 user_notification → 多端推送）待服务端建立 agent 事件源后做。
 > ⑧ **补充机制＝运行中调整**（2026-11-09 补记）：统一通道——探查/专家/terminal run 在执行前经 bg_hub 注册 per-run 指令通道（`subagent.adjust`/`subagent.cancel` 工具 + 宿主 `run.cancel` 协议，按 run_id 定向）：**Input 注入为 user 轮（"[主 Agent 补充指令]"前缀，下一模型轮生效）**、**Cancel 优雅取消（cancelled 终态，部分结果保留）**（原「委派侧 `delegate.input` 下发」子句随委派域退役删除，2026-11-19）。主 Agent 侧新增 `subagent.adjust`/`subagent.cancel` 工具（薄门面+专用路径拦截，经 hub 同通道）。**完成后追问（resume）不在此列**，另行立项。
+> ⑨ **停止即杀（2026-12-12）**：探查 run 的 bg_hub 注册携带**共享取消旗**（`Arc<AtomicBool>`，`register(run_id, session, tx, Some(flag))`）——Cancel 路由（模型侧 `subagent.cancel`/宿主 `run.cancel`/会话收口）**即时置旗**，run 线程的流收集（逐事件泵）与 run_command 分片轮询（`run_command_cancellable`，100ms）直接看到即断。此前旗只在步界排空通道时置位：长阻塞工具跑完前按停止无效（现场取证：子 agent 跑 41s curl 循环，用户 10:51:11 按停止、10:51:33 才收口——`tool_result durationMs`=自然时长可判）。旗在工具段/流中生效时 `subagent.cancel` WAL 行补写一次（`wal_cancel_once`，流中取消路径此前不落行）。terminal 后台命令本就 100ms 轮询通道自行 SIGINT→SIGKILL（register 传 None）；专家无生产调用方（暂 None）。
+> ⑩ **任务书预算与止损（2026-12-12）**：`spawn_subagents` 工具描述（手册层）与主 system `[Delegation]`（策略层）、子 agent 类型注记（EXPLORER_NOTE/GENERAL_NOTE）三处同补——**任务必带步数预算与止损**（小查 ≤10 步、调研 ≤25 步；「拿齐交付项即停，查不到的标注 not documented」）；**网络抓取单次 ≤30s、禁 retry 循环**（同源连续截断/超时=限流：换源或标注——2026-12-12 卡死复盘：TAPD WAF 限流下子 agent 写 `for i in 1 2 3 4 5; curl --max-time 90` 重试循环，单次工具 180s、ETA 3.4 分钟跑成 17.4 分钟）。子 agent 任务书未给预算时默认 ≤40 步，接近预算收口报告并列「剩余未知」。硬护栏不变：SUBAGENT_MAX_STEPS=200（软化收口）。
 
 ## 2. 形态统一视图（最终版；原类型 3 委派已退役）
 

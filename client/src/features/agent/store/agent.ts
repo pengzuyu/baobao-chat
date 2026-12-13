@@ -768,14 +768,29 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
           callId: it.callId,
           tool: it.tool,
           args: parseToolArgs(it.args),
-          risk: 'low',
+          // risk/exitCode/durationMs/blockedCode/truncated=2026-12-12 run.history
+          // 投影随行（子 agent 过程流回放与直播同保真）；会话历史行缺省降级
+          risk: it.risk ?? 'low',
           parallel: false,
           source: 'self',
         },
         result:
           it.ok === undefined
             ? undefined
-            : { type: 'toolResult', sessionId: sid, callId: it.callId, ok: it.ok, summary: it.summary ?? '', truncated: false },
+            : {
+                type: 'toolResult',
+                sessionId: sid,
+                callId: it.callId,
+                ok: it.ok,
+                summary: it.summary ?? '',
+                truncated: it.truncated === true,
+                exitCode: it.exitCode,
+                durationMs: it.durationMs,
+                blocked:
+                  it.blockedCode !== undefined
+                    ? { code: it.blockedCode, rule: `sandbox-${it.blockedCode}`, kind: 'rule' as const }
+                    : undefined,
+              },
       };
   }
 }
@@ -2067,20 +2082,38 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           };
         }
         // D33 §3.2：probe 过程明细 → 侧栏 run 流（不进主时间线）。
-        // text=每模型轮整段 agentText；tool_call/tool_result 按 callId 配对成
-        // 标准 tool 条目（与主流 handleEvent 同构，渲染器零特判）
+        // text=每模型轮整段 agentText；reasoning=思考（2026-12-12 对齐工作台：
+        // delta 直播逐段追加、整段=回放落条）；tool_call/tool_result 按 callId
+        // 配对成标准 tool 条目（与主流 handleEvent 同构，渲染器零特判）
         case 'subagentTrace': {
           const runId = event.runId;
           let list = s.sideStreams[runId] ?? [
             { kind: 'user' as const, key: `su-${runId}`, text: '（子任务过程）', ts: Date.now() },
           ];
-          if (event.item.kind === 'text') {
+          if (event.item.kind === 'reasoning') {
             if (event.item.text) {
-              list = [...list, { kind: 'agentText' as const, key: nextKey('sat'), text: event.item.text, streaming: false }];
+              if (event.item.delta) {
+                // 流式增量：appendDelta 与主流同算法（尾部 reasoning 未闭合 → 拼接）
+                list = appendDelta(list, 'reasoning', event.item.text, false);
+              } else {
+                // 整段（run.history 回放）：闭合在途流式条目后落完整思考块
+                list = [
+                  ...closeStreaming(list),
+                  { kind: 'reasoning' as const, key: nextKey('sar'), text: event.item.text, streaming: false },
+                ];
+              }
+            }
+          } else if (event.item.kind === 'text') {
+            if (event.item.text) {
+              // 新模型轮开始 → 闭合在途的流式思考（appendDelta 同款闭合语义）
+              list = [
+                ...closeStreaming(list),
+                { kind: 'agentText' as const, key: nextKey('sat'), text: event.item.text, streaming: false },
+              ];
             }
           } else if (event.item.kind === 'tool_call') {
             list = [
-              ...list,
+              ...closeStreaming(list),
               {
                 kind: 'tool' as const,
                 key: `t-${event.item.callId}`,
@@ -2098,24 +2131,30 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             ];
           } else {
             // tool_result：按 callId 回填；孤儿（错过 call，如中途订阅）合成带结果的完整条目
-            // （先解构——闭包内联合窄化失效）
-            const { callId, ok, summary, durationMs } = event.item;
+            // （先解构——闭包内联合窄化失效）。exitCode/truncated/blockedCode=2026-12-12
+            // 与主 tool.result 同口径（旧事件/旧行缺省 undefined）
+            const { callId, ok, summary, durationMs, exitCode, truncated, blockedCode } = event.item;
+            const result = {
+              type: 'toolResult' as const,
+              sessionId: event.sessionId,
+              callId,
+              ok,
+              summary,
+              truncated: truncated === true,
+              durationMs,
+              exitCode,
+              // 拦截码结构化（与桥 tool.result 同形：rule 文案前端不消费、
+              // ToolBlock 按 code 显示「被阻止 · 8020 权限/路径拦截」红条）
+              blocked:
+                blockedCode !== undefined
+                  ? { code: blockedCode, rule: `sandbox-${blockedCode}`, kind: 'rule' as const }
+                  : undefined,
+            };
             let patched = false;
             list = list.map((it) => {
               if (it.kind === 'tool' && it.call.callId === callId && !it.result) {
                 patched = true;
-                return {
-                  ...it,
-                  result: {
-                    type: 'toolResult' as const,
-                    sessionId: event.sessionId,
-                    callId,
-                    ok,
-                    summary,
-                    truncated: false,
-                    durationMs,
-                  },
-                };
+                return { ...it, result };
               }
               return it;
             });
@@ -2135,15 +2174,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
                     parallel: false,
                     source: 'self' as const,
                   },
-                  result: {
-                    type: 'toolResult' as const,
-                    sessionId: event.sessionId,
-                    callId,
-                    ok,
-                    summary,
-                    truncated: false,
-                    durationMs,
-                  },
+                  result,
                 },
               ];
             }
@@ -2152,7 +2183,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         }
         case 'subagentEvent': {
           // delta=运行中反馈（补充指令注入等，D16 决策⑧）→ 刷新卡摘要；
-          // 终态 done/fail 才刷卡（探查摘要以 done 一次性上报，D11 §7）
+          // 终态 done/fail 才刷卡（探查摘要以 done 一次性上报，D11 §7）。
+          // 终态同时闭合侧栏流在途的流式思考/正文（2026-12-12：取消/失败打断
+          // 的思考增量不能停在流式态）
           if (event.phase === 'delta') {
             const list0 = s.streams[event.sessionId] ?? [];
             return {
@@ -2168,6 +2201,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           }
           if (event.phase !== 'done' && event.phase !== 'fail') return s;
           const list = s.streams[event.sessionId] ?? [];
+          const side = s.sideStreams[event.runId];
           return {
             streams: {
               ...s.streams,
@@ -2177,6 +2211,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
                   : it,
               ),
             },
+            sideStreams: side ? { ...s.sideStreams, [event.runId]: closeStreaming(side) } : s.sideStreams,
           };
         }
         case 'subagentJoin': {
