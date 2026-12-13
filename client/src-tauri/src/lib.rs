@@ -14,6 +14,8 @@ pub mod autostart;
 pub mod badge;
 pub mod brand;
 pub mod downloads;
+pub mod event_commands;
+pub mod event_ingress;
 pub mod ext_agent;
 pub mod host_log;
 pub mod mcp_commands;
@@ -335,6 +337,11 @@ pub fn run() {
                 crate::hlog!("[bbc-schedule] 另一实例持有调度锁，本实例进入待接管重试");
             }
             app.manage(schedule_rt);
+            // D48：事件接入管道（webhook 监听独立 bind；配置/凭据/收件箱 per-user
+            // 现取——D40 用户切换自动跟随；监听地址取 eco/event-sources.json）
+            let event_center = Arc::new(event_ingress::EventCenter::new());
+            event_ingress::spawn_listener(app.handle().clone(), host.clone(), event_center.clone());
+            app.manage(event_center);
             ext_agent::start(app.handle().clone(), hub, data_dir);
             Ok(())
         })
@@ -342,6 +349,13 @@ pub fn run() {
             sys_open_url,
             deeplink_auth_req_pending,
             deeplink_auth_req_clear,
+            // 事件中心（D48）：源/规则配置、secret 轮换、收件箱、测试注入
+            event_commands::event_config_get,
+            event_commands::event_config_set,
+            event_commands::event_secret_rotate,
+            event_commands::event_inbox_list,
+            event_commands::event_fire_test,
+            event_commands::event_listen_addr,
             http_get_stub,
             win_minimize,
             open_devtools,

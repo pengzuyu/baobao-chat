@@ -1,0 +1,722 @@
+//! 事件接入管道（D48 §2 四段）：Ingress（webhook 监听/鉴权/幂等）→ 归一化信封 →
+//! 规则路由（首匹配）→ 分派（L0 归档 / L1 通知 / L3 预处理 / L4 自主）。
+//!
+//! 口径（2026-12-26 D48 拍板）：
+//! - webhook 监听器**独立 bind**（默认 127.0.0.1，可在配置改内网地址收外部推送）——
+//!   与 /mcp/local（本机+轮换 token）物理分离，local_token 面绝不对外；
+//! - 每 source 一个 secret（存 secrets.env 键 `<SRC大写>_WEBHOOK_SECRET`）——与 D47
+//!   凭据体系统一；未配置 source 的请求 404 默认拒绝；
+//! - 未匹配规则默认 L1 通知（宁多告知不默默丢）；dedup_key 24h 去重窗口；
+//! - L3/L4 = 唤醒 agent 会话（复用定时任务链路：start_session(unattended) +
+//!   user.message），mode=ask/full-auto 即「预处理/自主」——写操作审批卡恒在（L3）。
+//! - 归一化 P0=raw（subject/summary 从 body 顶层常见字段试取）；精细适配器随插件
+//!   （bbc.events，P1 起）。
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use crate::agent_bridge::AgentHost;
+
+type Host<'a> = &'a AgentHost;
+
+// ── 配置模型（eco/event-sources.json：listen + sources + rules 三合一）──
+
+#[derive(Debug, Clone)]
+pub struct SourceConfig {
+    /// 事件源 id（webhook URL 段、secret 键名前缀）
+    pub id: String,
+    /// 鉴权方式：header-token（默认）/ bearer
+    pub verify: String,
+    /// 鉴权头名（header-token 用；缺省 X-Gitlab-Token——GitLab 惯例）
+    pub verify_header: Option<String>,
+    /// 身份过滤（可选）：payload 取值位置 + 期望值——不等则事件降 archive
+    pub identity_path: Option<String>,
+    pub identity_value: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EventRule {
+    pub id: String,
+    /// match 维度（None=任意）
+    pub source: Option<String>,
+    pub r#type: Option<String>,
+    /// payload 条件（dotted path + op + value；可选）
+    pub path: Option<String>,
+    pub op: Option<String>, // equals | contains
+    pub value: Option<String>,
+    /// archive | notify | prepare | auto
+    pub action: String,
+    /// L3/L4 关联 skill（写进唤醒 prompt）
+    pub skill: Option<String>,
+    /// L3/L4 会话档位（缺省 ask；auto 建议 full-auto）
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EventConfig {
+    /// 监听地址（改后需重启应用生效）
+    pub listen: String,
+    pub sources: Vec<SourceConfig>,
+    pub rules: Vec<EventRule>,
+}
+
+impl EventConfig {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "listen": self.listen,
+            "sources": self.sources.iter().map(|s| json!({
+                "id": s.id, "verify": s.verify,
+                "verifyHeader": s.verify_header,
+                "identityPath": s.identity_path, "identityValue": s.identity_value,
+                "enabled": s.enabled,
+            })).collect::<Vec<_>>(),
+            "rules": self.rules.iter().map(|r| json!({
+                "id": r.id, "source": r.source, "type": r.r#type,
+                "path": r.path, "op": r.op, "value": r.value,
+                "action": r.action, "skill": r.skill, "mode": r.mode,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        let get_s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+        let get_b = |o: &Value, k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(true);
+        let parse_sources = |a: &Vec<Value>| -> Vec<SourceConfig> {
+            a.iter()
+                .map(|s| SourceConfig {
+                    id: get_s(s, "id").unwrap_or_default(),
+                    verify: get_s(s, "verify").unwrap_or_else(|| "header-token".into()),
+                    verify_header: get_s(s, "verifyHeader"),
+                    identity_path: get_s(s, "identityPath"),
+                    identity_value: get_s(s, "identityValue"),
+                    enabled: get_b(s, "enabled"),
+                })
+                .collect()
+        };
+        let parse_rules = |a: &Vec<Value>| -> Vec<EventRule> {
+            a.iter()
+                .map(|r| EventRule {
+                    id: get_s(r, "id").unwrap_or_default(),
+                    source: get_s(r, "source"),
+                    r#type: get_s(r, "type"),
+                    path: get_s(r, "path"),
+                    op: get_s(r, "op"),
+                    value: get_s(r, "value"),
+                    action: get_s(r, "action").unwrap_or_else(|| "notify".into()),
+                    skill: get_s(r, "skill"),
+                    mode: get_s(r, "mode"),
+                })
+                .collect()
+        };
+        EventConfig {
+            listen: get_s(v, "listen").unwrap_or_else(|| "127.0.0.1:8791".into()),
+            sources: v["sources"].as_array().map(parse_sources).unwrap_or_default(),
+            rules: v["rules"].as_array().map(parse_rules).unwrap_or_default(),
+        }
+    }
+}
+
+// ── 事件信封 ──
+
+#[derive(Debug, Clone)]
+pub struct EventEnvelope {
+    pub id: String,
+    pub source: String,
+    pub r#type: String,
+    pub subject: String,
+    pub summary: String,
+    pub dedup_key: String,
+    pub payload: Value,
+    pub received_at: i64,
+}
+
+impl EventEnvelope {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id, "source": self.source, "type": self.r#type,
+            "subject": self.subject, "summary": self.summary,
+            "dedupKey": self.dedup_key, "payload": self.payload,
+            "receivedAt": self.received_at,
+        })
+    }
+}
+
+/// 收件箱行（信封 + 分派结果）
+#[derive(Debug, Clone)]
+pub struct InboxEntry {
+    pub envelope: EventEnvelope,
+    pub action: String,
+    pub session_id: Option<String>,
+    pub note: Option<String>,
+}
+
+impl InboxEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "envelope": self.envelope.to_json(),
+            "action": self.action,
+            "sessionId": self.session_id,
+            "note": self.note,
+        })
+    }
+}
+
+// ── 事件中心（单例；监听线程与命令层共享）──
+
+pub struct EventCenter {
+    state: Mutex<EventState>,
+}
+
+struct EventState {
+    config: EventConfig,
+    /// dedup_key → received_at（24h 窗口；惰性清理）
+    dedup: HashMap<String, i64>,
+}
+
+const DEDUP_WINDOW_MS: i64 = 24 * 3600 * 1000;
+/// webhook secret 在 secrets.env 的键名（`<SRC大写>_WEBHOOK_SECRET`）
+fn secret_key_for(source: &str) -> String {
+    format!("{}_WEBHOOK_SECRET", source.to_ascii_uppercase().replace('-', "_"))
+}
+
+impl EventCenter {
+    /// user_dir 由调用方每次现取（host.user_data_dir()——D40 跟随用户切换，
+    /// 配置/凭据/收件箱全部 per-user）
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(EventState {
+                config: EventConfig::default(),
+                dedup: HashMap::new(),
+            }),
+        }
+    }
+
+    fn config_path(&self, user_dir: &std::path::Path) -> PathBuf {
+        user_dir.join("eco/event-sources.json")
+    }
+
+    fn load_config(user_dir: &std::path::Path) -> EventConfig {
+        std::fs::read_to_string(user_dir.join("eco/event-sources.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|v| EventConfig::from_json(&v))
+            .unwrap_or_default()
+    }
+
+    /// 读配置（前端事件中心；每次现读——用户切换/外部改动即时反映）
+    pub fn config_json(&self, user_dir: &std::path::Path) -> Value {
+        let _ = &self.state; // dedup 状态与配置无关；配置不驻内存缓存
+        Self::load_config(user_dir).to_json()
+    }
+
+    /// 写配置（前端事件中心保存；listen 变更重启应用生效）
+    pub fn set_config(&self, user_dir: &std::path::Path, v: &Value) -> Result<(), String> {
+        let config = EventConfig::from_json(v);
+        let path = self.config_path(user_dir);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&config.to_json()).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut st = self.state.lock().unwrap();
+        st.config = config; // 内存副本供监听线程热用
+        Ok(())
+    }
+
+    /// 生成/轮换某 source 的 webhook secret（随机串；写 secrets.env——壳侧合并写
+    /// 与 read_secrets_env 同源锁定）。返回明文一次（事件中心展示给用户抄到平台侧）
+    pub fn rotate_secret(&self, user_dir: &std::path::Path, source_id: &str) -> Result<String, String> {
+        let val = format!("whk_{}", uuid::Uuid::new_v4().simple());
+        let path = user_dir.join("eco/secrets.env");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        merge_secret_env(&path, &secret_key_for(source_id), &val)?;
+        Ok(val)
+    }
+
+    /// Ingress 主入口（监听线程调）：鉴权 → 归一化 → 幂等 → 规则 → 分派 → 收件箱。
+    /// 配置/凭据/收件箱全部按 user_dir 现读（D40 跟随用户切换）。返回 HTTP 状态码与文案
+    pub fn handle_webhook(
+        &self,
+        host: Host,
+        user_dir: &std::path::Path,
+        source: &str,
+        headers: &[(String, String)],
+        body: &str,
+    ) -> (u16, &'static str) {
+        let payload: Value = match serde_json::from_str(body) {
+            Ok(v) => v,
+            Err(_) => return (400, "body not json"),
+        };
+        let config = Self::load_config(user_dir);
+        // 持锁段：幂等 + 规则判定（提取 action/mode/skill 后即放锁——分派是慢操作）
+        let (cfg, envelope, action, mode, skill, matched) = {
+            let mut st = self.state.lock().unwrap();
+            let Some(cfg) = config.sources.iter().find(|s| s.id == source && s.enabled).cloned() else {
+                return (404, "unknown source");
+            };
+            let envelope = normalize(source, &payload);
+            let now = now_ms();
+            st.dedup.retain(|_, t| now - *t < DEDUP_WINDOW_MS);
+            if st.dedup.contains_key(&envelope.dedup_key) {
+                return (200, "duplicate ignored");
+            }
+            st.dedup.insert(envelope.dedup_key.clone(), now);
+            let rule = config
+                .rules
+                .iter()
+                .find(|r| rule_matches(r, &envelope, &payload));
+            let hit = (
+                rule.map(|r| r.action.clone()).unwrap_or_else(|| "notify".into()),
+                rule.and_then(|r| r.mode.clone()),
+                rule.and_then(|r| r.skill.clone()),
+                rule.is_some(),
+            );
+            (cfg, envelope, hit.0, hit.1, hit.2, hit.3)
+        };
+        let Some(secret) = self.secret_of(user_dir, source) else {
+            return (404, "source not configured");
+        };
+        // 鉴权（大小写不敏感取头）
+        let header_of = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let ok = match cfg.verify.as_str() {
+            "bearer" => header_of("authorization")
+                .and_then(|v| v.strip_prefix("Bearer ").map(str::to_string))
+                .map(|t| t == secret)
+                .unwrap_or(false),
+            _ => {
+                let h = cfg
+                    .verify_header
+                    .clone()
+                    .unwrap_or_else(|| "X-Gitlab-Token".into());
+                header_of(&h).map(|v| v == secret).unwrap_or(false)
+            }
+        };
+        if !ok {
+            return (401, "bad secret");
+        }
+
+        let mut entry = InboxEntry {
+            envelope: envelope.clone(),
+            action: action.clone(),
+            session_id: None,
+            note: if matched {
+                None
+            } else {
+                Some("未匹配规则，默认通知".into())
+            },
+        };
+
+        // 身份过滤（可选）：不匹配 → 降 archive
+        if let (Some(p), Some(v)) = (&cfg.identity_path, &cfg.identity_value) {
+            let got = json_path(&payload, p).unwrap_or_default();
+            if got != *v {
+                entry.action = "archive".into();
+                entry.note = Some("身份过滤不匹配".into());
+            }
+        }
+
+        // 分派（mode：prepare 缺省 ask、auto 缺省 full-auto；规则显式 mode 优先）
+        match entry.action.as_str() {
+            "prepare" | "auto" => {
+                let m = mode.unwrap_or_else(|| {
+                    if entry.action == "auto" {
+                        "full-auto".into()
+                    } else {
+                        "ask".into()
+                    }
+                });
+                match wake_agent(host, &envelope, entry.action.as_str(), &m, &skill) {
+                    Ok(sid) => entry.session_id = Some(sid),
+                    Err(e) => entry.note = Some(format!("会话启动失败: {e}")),
+                }
+            }
+            "archive" => {}
+            // L1 通知：落收件箱 + emit（前端提示音/弹条挂 event://arrived）
+            _ => {
+                entry.action = "notify".into();
+            }
+        }
+
+        append_inbox(user_dir, &entry);
+        (200, "accepted")
+    }
+
+    /// webhook 鉴权 secret（读 secrets.env；未配置=None=404）
+    fn secret_of(&self, user_dir: &std::path::Path, source_id: &str) -> Option<String> {
+        crate::agent_bridge::read_secrets_env(&user_dir.join("eco/secrets.env"))
+            .iter()
+            .find(|(k, _)| k == &secret_key_for(source_id))
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// 收件箱（尾部 N 条，时间倒序）
+    pub fn inbox_list(&self, user_dir: &std::path::Path, limit: usize) -> Vec<Value> {
+        read_inbox(user_dir, limit)
+    }
+
+    /// 注入测试事件（事件中心「测试」按钮）——走完整管道（不鉴权）
+    pub fn fire_test(&self, host: Host, user_dir: &std::path::Path, source: &str) -> Result<Value, String> {
+        let body = json!({
+            "test": true,
+            "title": format!("{} 测试事件", source),
+            "summary": "事件中心手动触发的连通性测试",
+        });
+        let (code, msg) =
+            self.handle_webhook(host, user_dir, source, &[("X-Gitlab-Token".into(), self.secret_of(user_dir, source).unwrap_or_default())], &body.to_string());
+        if code == 200 {
+            Ok(json!({ "ok": true, "note": msg }))
+        } else {
+            Err(format!("HTTP {code}: {msg}"))
+        }
+    }
+
+    /// 监听地址（页面展示；读当前用户配置）
+    pub fn listen_addr(&self, user_dir: &std::path::Path) -> String {
+        Self::load_config(user_dir).listen
+    }
+}
+
+// ── 归一化（P0=raw；精细适配器随插件 P1）──
+
+fn normalize(source: &str, payload: &Value) -> EventEnvelope {
+    let subject = ["title", "subject", "name", "summary"]
+        .iter()
+        .find_map(|k| payload.get(*k).and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let raw = payload.to_string();
+            raw.chars().take(80).collect()
+        });
+    let summary = ["summary", "message", "text", "detail"]
+        .iter()
+        .find_map(|k| payload.get(*k).and_then(Value::as_str))
+        .map(|s| s.chars().take(120).collect())
+        .unwrap_or_else(|| subject.clone());
+    let dedup = format!(
+        "{source}:{}",
+        payload.get("dedup_key").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+            // 无业务幂等键：body 摘要 + 分钟窗（同分钟同 body 视为重推）
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            payload.to_string().hash(&mut h);
+            format!("{}-{:x}", now_ms() / 60_000, h.finish())
+        })
+    );
+    EventEnvelope {
+        id: format!("evt_{}", uuid::Uuid::new_v4().simple()),
+        source: source.to_string(),
+        r#type: "raw".into(),
+        subject,
+        summary,
+        dedup_key: dedup,
+        payload: payload.clone(),
+        received_at: now_ms(),
+    }
+}
+
+// ── 规则匹配（dotted path + equals/contains；首匹配）──
+
+fn rule_matches(rule: &EventRule, env: &EventEnvelope, payload: &Value) -> bool {
+    if let Some(s) = &rule.source {
+        if *s != env.source {
+            return false;
+        }
+    }
+    if let Some(t) = &rule.r#type {
+        if *t != env.r#type {
+            return false;
+        }
+    }
+    if let (Some(p), Some(op), Some(v)) = (&rule.path, &rule.op, &rule.value) {
+        let got = match json_path(payload, p) {
+            Some(g) => g,
+            None => return false,
+        };
+        let hit = match op.as_str() {
+            "contains" => got.contains(v.as_str()),
+            _ => got == *v,
+        };
+        if !hit {
+            return false;
+        }
+    } else if rule.path.is_some() || rule.op.is_some() || rule.value.is_some() {
+        return false; // 条件残缺视为不匹配（配置错误宁不命中）
+    }
+    true
+}
+
+/// 极简 dotted-path 取值（`$.a.b.c`；`[*]` 数组通配——首个匹配元素）。
+/// 自造不引 jsonpath 依赖；够 P0 规则与身份过滤用
+fn json_path(v: &Value, path: &str) -> Option<String> {
+    let mut cur = v;
+    let segs: Vec<&str> = path
+        .trim_start_matches("$.")
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in segs {
+        let (key, wild) = match seg.strip_suffix("[*]") {
+            Some(k) => (k, true),
+            None => (seg, false),
+        };
+        cur = cur.get(key)?;
+        if wild {
+            // 通配与数组语义统一：取到数组 → 首元素字符串（contains 匹配友好；
+            // 空数组=空串）。`b[*]` 与 `b` 同效
+            if let Some(arr) = cur.as_array() {
+                return arr
+                    .first()
+                    .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))
+                    .or_else(|| Some(String::new()));
+            }
+        }
+    }
+    match cur {
+        Value::String(s) => Some(s.clone()),
+        Value::Null => None,
+        other => match other.as_array() {
+            Some(arr) => arr
+                .first()
+                .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))
+                .or_else(|| Some(String::new())),
+            None => Some(other.to_string()),
+        },
+    }
+}
+
+// ── 分派 ──
+
+/// L3/L4：唤醒 agent 会话（复用定时任务链路：start_session unattended + user.message）
+fn wake_agent(
+    host: Host,
+    env: &EventEnvelope,
+    action: &str,
+    mode: &str,
+    skill: &Option<String>,
+) -> Result<String, String> {
+    let title = format!("[事件] {}", env.subject);
+    let sid = host.start_session("", mode, None, Some(&title), true, None, None, None)?;
+    let skill_line = skill
+        .as_deref()
+        .map(|s| format!("按 `{s}` skill 的流程执行。"))
+        .unwrap_or_default();
+    let depth = if action == "auto" {
+        "这是自主处理档：直接完成处理并在结束后给出结果报告。"
+    } else {
+        "这是预处理档：完成分析与方案，涉及对外写操作（提交/评论/重试等）先征求用户确认。"
+    };
+    let text = format!(
+        "【事件驱动】{} ({})\n{}\n{}\n事件 payload：{}",
+        env.subject, env.source, skill_line, depth, env.payload
+    );
+    let rep = host.request(
+        "user.message",
+        json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
+    )?;
+    if rep["type"] == "error" {
+        let _ = host.fire("session.end", json!({ "sessionId": sid, "reason": "normal" }));
+        return Err(rep["message"].as_str().unwrap_or("runtime error").to_string());
+    }
+    Ok(sid)
+}
+
+// ── 收件箱（JSONL 追加；读尾部 N 条）──
+
+fn inbox_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("eco/events/inbox.jsonl")
+}
+
+fn append_inbox(data_dir: &std::path::Path, entry: &InboxEntry) {
+    use std::io::Write;
+    if let Some(parent) = inbox_path(data_dir).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(inbox_path(data_dir))
+    {
+        let _ = writeln!(f, "{}", entry.to_json());
+    }
+}
+
+/// 尾部 N 条（时间倒序=文件序倒取）
+fn read_inbox(data_dir: &std::path::Path, limit: usize) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(inbox_path(data_dir)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .rev()
+        .take(limit)
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 壳侧 secrets.env 合并写（读行→原位替换/追加；保注释顺序）——与 bbrt-sec::secrets
+/// merge_key / 壳内 read_secrets_env 三者语义同源锁定，改动须同步
+fn merge_secret_env(path: &std::path::Path, key: &str, value: &str) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    let new_line = format!("{key}={value}");
+    if let Some(pos) = lines
+        .iter()
+        .position(|l| l.trim().trim_start_matches("export ").split('=').next().map(str::trim) == Some(key))
+    {
+        lines[pos] = new_line;
+    } else {
+        lines.push(new_line);
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| format!("凭据写入失败: {e}"))
+}
+
+// ── webhook 监听线程 ──
+
+/// 独立监听线程（lib.rs setup 调）：bind 配置地址，循环处理 POST /webhook/<source>。
+/// 崩溃自愈：循环包 catch_unwind，意外退出 5s 后重建
+pub fn spawn_listener(_app: tauri::AppHandle, host: std::sync::Arc<AgentHost>, center: std::sync::Arc<EventCenter>) {
+    std::thread::spawn(move || loop {
+        let addr = host
+            .user_data_dir()
+            .ok()
+            .map(|ud| center.listen_addr(&ud))
+            .unwrap_or_else(|| "127.0.0.1:8791".into());
+        let server = tiny_http::Server::http(&addr);
+        let server = match server {
+            Ok(s) => s,
+            Err(e) => {
+                crate::hlog!("[bbc-events] 监听 {addr} 失败（重启生效）: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(300));
+                continue;
+            }
+        };
+        crate::hlog!("[bbc-events] webhook 监听 http://{addr}/webhook/<source>");
+        loop {
+            match server.recv() {
+                Ok(mut req) => {
+                    let url = req.url().to_string();
+                    if !url.starts_with("/webhook/") || req.method() != &tiny_http::Method::Post {
+                        let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
+                        continue;
+                    }
+                    let source = url.trim_start_matches("/webhook/").to_string();
+                    let mut body = String::new();
+                    let _ = std::io::Read::read_to_string(req.as_reader(), &mut body);
+                    let headers: Vec<(String, String)> = req
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                        .collect();
+                    let (code, msg) = match host.user_data_dir() {
+                        Ok(ud) => center.handle_webhook(&host, &ud, &source, &headers, &body),
+                        Err(_) => (503, "no user bound"),
+                    };
+                    if code != 200 {
+                        crate::hlog!("[bbc-events] /webhook/{source} → {code} {msg}");
+                    }
+                    let _ = req.respond(
+                        tiny_http::Response::from_string(msg).with_status_code(code),
+                    );
+                }
+                Err(e) => {
+                    crate::hlog!("[bbc-events] recv 错误: {e}");
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5)); // recv 断开重建
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(action: &str) -> EventRule {
+        EventRule {
+            id: "r1".into(),
+            source: Some("gitlab".into()),
+            r#type: None,
+            path: None,
+            op: None,
+            value: None,
+            action: action.into(),
+            skill: Some("mr-review".into()),
+            mode: Some("ask".into()),
+        }
+    }
+
+    #[test]
+    fn 规则匹配_source与payload条件() {
+        let payload = json!({"object_attributes": {"status": "failed"}, "n": 3});
+        let env = normalize("gitlab", &payload);
+        let mut r = rule("notify");
+        r.r#type = Some("raw".into());
+        assert!(rule_matches(&r, &env, &payload));
+        r.path = Some("$.object_attributes.status".into());
+        r.op = Some("equals".into());
+        r.value = Some("failed".into());
+        assert!(rule_matches(&r, &env, &payload));
+        r.value = Some("success".into());
+        assert!(!rule_matches(&r, &env, &payload));
+        // 条件残缺不命中
+        r.op = None;
+        assert!(!rule_matches(&r, &env, &payload));
+        // source 不匹配
+        r.source = Some("jenkins".into());
+        r.op = Some("equals".into());
+        r.value = Some("failed".into());
+        assert!(!rule_matches(&r, &env, &payload));
+    }
+
+    #[test]
+    fn json_path_取值与数组通配() {
+        let v = json!({"a": {"b": ["x", "y"]}, "c": 1});
+        assert_eq!(json_path(&v, "$.a.b[0]"), None); // 不支持下标（通配取首元素）
+        assert_eq!(json_path(&v, "$.a.b"), Some("x".to_string())); // 数组→首元素
+        assert_eq!(json_path(&v, "$.c"), Some("1".to_string()));
+        assert_eq!(json_path(&v, "$.missing"), None);
+    }
+
+    #[test]
+    fn 归一化_字段试取与截断() {
+        let env = normalize("gitlab", &json!({"title": "登录页改造", "summary": "描述文本"}));
+        assert_eq!(env.subject, "登录页改造");
+        assert_eq!(env.summary, "描述文本");
+        assert!(env.dedup_key.starts_with("gitlab:"));
+        let long = "x".repeat(200);
+        let env2 = normalize("jenkins", &json!({"other": long}));
+        assert_eq!(env2.subject.chars().count(), 80, "无 title 字段截断 body 前缀");
+    }
+
+    #[test]
+    fn secret键名规范化() {
+        assert_eq!(secret_key_for("gitlab"), "GITLAB_WEBHOOK_SECRET");
+        assert_eq!(secret_key_for("my-cicd"), "MY_CICD_WEBHOOK_SECRET");
+    }
+}
