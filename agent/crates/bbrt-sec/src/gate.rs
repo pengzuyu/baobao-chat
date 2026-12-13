@@ -483,6 +483,26 @@ fn confirm_reason(category: ActionCategory, call: &ToolCall, ctx: &GateCtx) -> S
         if let Some(hit) = ctx.rules.scan(command_arg(call.args)) {
             return hit.rule.reason.clone();
         }
+        // 凭据工具（D47/D48）：键名明示、值一律掩码（不回显凭据值）
+        if call.tool == "secret_set" {
+            let key = call
+                .args
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            return format!("设置凭据 {key}=••••（用户级 secrets.env，所有插件共享）");
+        }
+        if call.tool == "secret_del" {
+            let key = call
+                .args
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            return format!("删除凭据 {key}（引用它的插件需重装配生效）");
+        }
+        if call.tool == "secret_list" {
+            return "读取凭据键名列表（不返回值）".into();
+        }
     }
     match category {
         ActionCategory::FileEdit => "变更前确认模式：文件修改需逐次确认（D13-A2 行 2）".into(),
