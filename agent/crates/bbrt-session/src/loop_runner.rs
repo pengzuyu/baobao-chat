@@ -775,8 +775,12 @@ const LEDGER_FINAL_NOTE: &str = "[system note from the harness, not the user] Th
 
 /// 计划未完成提醒开关（D42 §4.8）：本回合写过计划且收口时仍有未完成项 → 提醒一次。
 /// ZCode 本机会话库的数据只说明约两成带计划的会话结束时留有未完成项，其中多少是
-/// 合法停止（被卡住、用户改了主意）看不出来——先开着，上线后看误扰率再定
-const PLAN_OPEN_NUDGE: bool = true;
+/// 合法停止（被卡住、用户改了主意）看不出来——先开着，上线后看误扰率再定。
+/// 2026-12-12 关闭（用户拍板）：现场 sess_c53a338c——模型已写出完整汇报，只因两条
+/// 已完成项没勾就被提醒，补勾 todo 后再写一句「计划里剩下的两项其实已经做完」成了
+/// 最终消息，正是 D42 §3.3 要避免的记账尾巴。漏勾是常态（ZCode 同款 21%），计划
+/// chip 会显示未完成项、提示词也要求收口前标完，提醒的净收益为负
+const PLAN_OPEN_NUDGE: bool = false;
 
 /// 压缩防抖（2026-12-02，参考 hermes-agent context_compressor 的 anti-thrashing）：
 /// 连续这么多次压缩后判定仍为 true → 不再每步重试。压完仍越线只可能是原样保留

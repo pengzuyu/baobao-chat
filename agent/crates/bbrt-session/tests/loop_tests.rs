@@ -2814,7 +2814,7 @@ fn reads_reaching_threshold_count_as_work() {
 }
 
 // ---------------------------------------------------------------------------
-// 会话级计划清单（D42 §4.8）：todo 专用路径 + 收口时未完成项提醒一次
+// 会话级计划清单（D42 §4.8）：todo 专用路径 + 收口时未完成项提醒（2026-12-12 已关）
 // ---------------------------------------------------------------------------
 
 const PLAN_OPEN: &str = r#"{"items":[{"content":"改自然停止分支","status":"in_progress"},{"content":"补测试","status":"pending"}]}"#;
@@ -2837,41 +2837,20 @@ fn todo_replaces_plan_and_echoes_to_model() {
     assert!(!report.plan_nudged);
 }
 
-/// 收口时计划还有未完成项 → 追加一条 user 轮提醒一次；模型把计划标完成后正常收口
+/// 收口时计划还有未完成项 → 默认不提醒（2026-12-12 关闭：现场把完整汇报顶成记账尾巴，
+/// 见 PLAN_OPEN_NUDGE 注释）：汇报即最终消息，不多跑一轮，计划 chip 显示未完成项
 #[test]
-fn plan_open_items_nudged_once_then_completes() {
+fn plan_open_items_not_nudged_by_default() {
     let (report, seen) = run_report_script(vec![
         Step::Todo(PLAN_OPEN),
         Step::Tool("write_file"),
         Step::Text(LONG_REPORT),
-        Step::Todo(PLAN_DONE),
-        Step::Text("两项都做完了。"),
     ]);
-    assert_eq!(
-        seen.len(),
-        5,
-        "todo → 写文件 → 汇报 → 被提醒 → 标完成 → 收尾"
-    );
-    let note = seen[3].last().unwrap();
-    assert_eq!(note.0, "user");
-    assert!(note
-        .1
-        .contains("[system note from the harness, not the user]"));
-    assert!(
-        note.1.contains("Your plan still has 2 open item(s)"),
-        "{}",
-        note.1
-    );
-    assert!(note.1.contains("- [>] 改自然停止分支") && note.1.contains("- [ ] 补测试"));
-    assert!(
-        seen[4].last().unwrap().1.contains("已完成 2"),
-        "标完成的结果回给模型"
-    );
-    assert!(report.plan_nudged);
-    assert!(
-        !report.report_nudged,
-        "回合更早已有成段汇报，不再触发汇报提醒"
-    );
+    assert_eq!(seen.len(), 3, "todo → 写文件 → 汇报即收口");
+    assert!(!seen[2].iter().any(|(_, t)| t.contains(PLAN_NOTE_MARK)));
+    assert_eq!(seen[2].last().unwrap().0, "tool");
+    assert!(!report.plan_nudged);
+    assert!(!report.report_nudged, "回合已有成段汇报，汇报提醒也不触发");
 }
 
 /// 计划全部完成 → 不提醒
@@ -2896,25 +2875,6 @@ fn plan_open_but_asking_user_no_nudge() {
     ]);
     assert_eq!(seen.len(), 3);
     assert!(!report.plan_nudged);
-}
-
-/// 提醒过一次仍未完成 → 直接收口，不循环
-#[test]
-fn plan_nudge_at_most_once() {
-    let (report, seen) = run_report_script(vec![
-        Step::Todo(PLAN_OPEN),
-        Step::Text("先做了一半。"),
-        Step::Text("剩下的等你给数据"),
-    ]);
-    assert_eq!(seen.len(), 3);
-    assert_eq!(
-        seen[2]
-            .iter()
-            .filter(|(_, t)| t.contains(PLAN_NOTE_MARK))
-            .count(),
-        1
-    );
-    assert!(report.plan_nudged);
 }
 
 /// 上一回合留下的旧计划不在新回合末尾被翻出来催（提醒只针对本回合写过的计划）
