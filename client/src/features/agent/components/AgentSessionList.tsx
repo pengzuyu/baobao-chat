@@ -456,10 +456,13 @@ function SessionRowLabel({
       }}
     >
       {/* 未读点走 --bbc-secondary（随 accent 注入，Badge 非预设色→内联 background）；
-          其余态走 antd 预设 status（processing=colorInfo=主色呼吸，同样随 accent） */}
-      {showDot ? (
-        showUnread ? <Badge color="var(--bbc-secondary)" /> : <Badge status={statusBadge(s.status)} />
-      ) : null}
+          其余态走 antd 预设 status（processing=colorInfo=主色呼吸，同样随 accent）。
+          恒渲染占位（2026-12-26）：idle→running/未读时 Badge 曾作为首子后插——已布局
+          flex 容器首部插入 WKWebView 不重排（标题压在点下面，项目行把手同款）；
+          idle 时 visibility:hidden 占位，状态迁移只切可见性不动 DOM 结构 */}
+      <span style={{ display: 'inline-flex', visibility: showDot ? 'visible' : 'hidden' }}>
+        {showUnread ? <Badge color="var(--bbc-secondary)" /> : <Badge status={statusBadge(s.status)} />}
+      </span>
       {embedded ? (
         <span title="来自聊天会话（IM @Agent）" style={{ color: token.colorPrimary, display: 'inline-flex', flexShrink: 0 }}>
           <Bot size={11} aria-hidden />
@@ -1065,20 +1068,33 @@ export const AgentSessionList = memo(function AgentSessionList({
                     {/* 拖动把手（2026-12-22）：登记行可拖换位；兜底行无把手。指针事件
                         自实现拖拽（2026-12-23 真机报修「拖拽无用」：Tauri 窗口缺省
                         dragDropEnabled 吞 HTML5 dragover/drop）；touch-action none 防触控
-                        滚动抢事件，user-select none 防拖动中选中文字 */}
-                    {g.id ? (
-                      <span
-                        data-testid="agent-project-grip"
-                        title="拖动调整项目顺序"
-                        style={{ display: 'inline-flex', color: token.colorTextQuaternary, flexShrink: 0, cursor: 'grab', marginInlineEnd: 2, touchAction: 'none', userSelect: 'none' }}
-                        onPointerDown={onGripPointerDown(idx)}
-                        onPointerMove={onGripPointerMove}
-                        onPointerUp={onGripPointerUp}
-                        onPointerCancel={onGripPointerUp}
-                      >
-                        <GripVertical size={13} aria-hidden />
-                      </span>
-    ) : null}
+                        滚动抢事件，user-select none 防拖动中选中文字。
+                        2026-12-26 真机再报修（0.1.48 装机首载仍遮挡）：02fdba6 的「块级
+                        flex 子插入即重排」假设被 WKWebView 证伪——已布局 flex 容器首部
+                        插入子节点同样不重排（名称停在 x=0 与把手重叠）。根治=结构不变性：
+                        把手恒渲染（首载兜底行 visibility:hidden 占位），workspaces 回填
+                        只切可见性——DOM 子树形状从首载起恒定，不存在「后插子节点」，
+                        WebKit 无需重排；visibility:hidden 天然不吃指针，兜底行拖拽不可触发 */}
+                    <span
+                      data-testid="agent-project-grip"
+                      title={g.id ? '拖动调整项目顺序' : undefined}
+                      style={{
+                        display: 'inline-flex',
+                        color: token.colorTextQuaternary,
+                        flexShrink: 0,
+                        cursor: g.id ? 'grab' : 'default',
+                        marginInlineEnd: 2,
+                        touchAction: 'none',
+                        userSelect: 'none',
+                        visibility: g.id ? 'visible' : 'hidden',
+                      }}
+                      onPointerDown={onGripPointerDown(idx)}
+                      onPointerMove={onGripPointerMove}
+                      onPointerUp={onGripPointerUp}
+                      onPointerCancel={onGripPointerUp}
+                    >
+                      <GripVertical size={13} aria-hidden />
+                    </span>
                     <span
                       style={{
                         fontWeight: 600,

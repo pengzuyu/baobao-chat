@@ -167,8 +167,11 @@ async function runAll(remount: () => void) {
   const dotsIdx = projRows.map((r) => [...r.children].findIndex((c) => c.tagName === 'BUTTON' && (c as HTMLButtonElement).title.startsWith('项目操作')));
   const orderOk = plusIdx.every((_, i) => plusIdx[i] > 0 && dotsIdx[i] > plusIdx[i]);
   const grips = projRows.map((r) => !!r.querySelector('[data-testid="agent-project-grip"]'));
+  const gripVis = projRows.map(
+    (r) => getComputedStyle(r.querySelector('[data-testid="agent-project-grip"]') as HTMLElement).visibility,
+  );
   log(
-    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · +在⋯前 ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 把手=登记行有/兜底无 ${ok(grips[0] && grips[1] && grips[2] && !grips[3])} · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
+    `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · +在⋯前 ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 把手=登记行visible/兜底hidden ${ok(grips[0] && grips[1] && grips[2] && grips[3] && gripVis[0] === 'visible' && gripVis[1] === 'visible' && gripVis[2] === 'visible' && gripVis[3] === 'hidden')} · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,
   );
 
   // S2（修订）：字母块退役后无颜色断言——改为「项目行名称区右键也能出菜单」通道校验
@@ -458,8 +461,13 @@ async function runAll(remount: () => void) {
   const namesB2 = dom.projectRows().map((r) => (r.querySelector('span[style*="font-weight"]') as HTMLElement | null)?.textContent ?? r.textContent?.slice(0, 12));
   log(`S15b2 把手点击不换位：序不变 ${ok(namesB2.join('|') === names1.join('|'))}`);
 
-  // S15b3 兜底行无把手不可拖（pointer 事件挂在把手上，兜底行没有把手=天然不可拖）
-  log(`S15b3 兜底行无把手 ${ok(!gripOf(dom.projectRows()[3]))}`);
+  // S15b3 兜底行把手 hidden 不可拖（2026-12-26 把手改恒渲染占位：兜底行把手 span 在但
+  // visibility:hidden——hidden 元素不吃指针事件，天然不可拖）
+  {
+    const fb = dom.projectRows()[3];
+    const g = gripOf(fb);
+    log(`S15b3 兜底行把手 hidden 不可拖 ${ok(!!g && getComputedStyle(g).visibility === 'hidden')}`);
+  }
 
   // ④ 显式序下会话再活动：项目行序不动（S14 已证 sessions 会重排，这里只看项目行）
   useAgentStore.getState().handleEvent({ type: 'streamDelta', sessionId: 'sess-x1a', seq: 0, delta: 'x ', channel: 'text' });
@@ -468,22 +476,33 @@ async function runAll(remount: () => void) {
   log(`S15c 显式序优先于会话活动：序不变 ${ok(names2.join('|') === names1.join('|'))}（${names2.join(' → ')}）`);
   localStorage.removeItem('bbc:agent-project-order');
 
-  // S15d 后插首子不压字（2026-12-26 真机报修「首次加载项目名躲到把手下面，调一次栏宽
-  // 才恢复」）：真机首载序=sessions 先落、workspaces 后到——项目行先按兜底行渲染（无把手），
-  // 登记表到后把手作为首子插进已排版的行。行根此前 inline-flex，落在 antd
-  // .ant-menu-title-content（overflow hidden + ellipsis）的行盒里，WebKit 对这种结构的
-  // 后插子不重排兄弟（名称停 x=0 被把手盖住），栏宽一变才整树重排。改块级 flex 后行
-  // 直接归父块排、子插入即自身重排。夹具复刻同序：workspaces 清空→回填，量名称左缘
-  // 不早于把手右缘；会话行同款（idle→running 状态点后插）。Blink 本就正确重排，几何
-  // 断言是回归护栏，结构断言（display:flex）锁住不再退回 inline-flex
+  // S15d 结构不变性（2026-12-26 真机二次报修「0.1.48 装机首载仍遮挡」）：02fdba6 的
+  // 「块级 flex 子插入即重排」被 WKWebView 证伪——已布局 flex 容器首部插入同样不重排。
+  // 根治=恒渲染占位：首载（workspaces 空）把手 span 就在 DOM（visibility:hidden），
+  // 回填后同一节点切 visible——DOM 子节点数不变，不存在后插。断言：①首载即有把手
+  // span 且 hidden ②回填后 visible 且子节点数不变 ③名称左缘≥把手右缘（Blink 几何护栏）
   useAgentStore.setState({ workspaces: [] });
   await sleep(300);
-  const noGrip = dom.projectRows().every((r) => !gripOf(r));
+  const rowsBefore = dom.projectRows();
+  const gripBefore = rowsBefore.map((r) => gripOf(r));
+  const allHiddenBefore =
+    gripBefore.length === rowsBefore.length &&
+    gripBefore.every((g) => !!g && getComputedStyle(g).visibility === 'hidden');
   useAgentStore.setState({ workspaces: WORKSPACES });
   await sleep(400);
   const projRowsD = dom.projectRows();
   const nameOf = (r: HTMLElement) => r.querySelector('span[style*="font-weight"]') as HTMLElement | null;
-  const regRowsD = projRowsD.filter((r) => gripOf(r));
+  const gripAfter = projRowsD.map((r) => gripOf(r));
+  const regIdxAfter: number[] = [];
+  projRowsD.forEach((r, i) => {
+    const g = gripOf(r);
+    if (g && getComputedStyle(g).visibility === 'visible') regIdxAfter.push(i);
+  });
+  // 回填后全部行仍恒有 grip span（remount 场景=新子树一次性布局，无 WebKit 脏标记
+  // 问题；「节点同一」不作为不变量——React key 变化 remount 是安全路径）
+  const allHaveGripAfter = gripAfter.every((g) => !!g);
+  const regVisibleOk = regIdxAfter.length === 3;
+  const regRowsD = regIdxAfter.map((i) => projRowsD[i]);
   const projOk =
     regRowsD.length === 3 &&
     regRowsD.every((r) => {
@@ -491,18 +510,28 @@ async function runAll(remount: () => void) {
       const g = gripOf(r)!.getBoundingClientRect();
       return !!n && n.left >= g.right - 0.5 && getComputedStyle(r).display === 'flex';
     });
-  log(`S15d 项目行后插把手不压名称：清空登记全无把手 ${ok(noGrip)} · 回填后 3 登记行名称不与把手重叠且行为块级 flex ${ok(projOk)}（登记行 ${regRowsD.length} 条）`);
-  // 会话行同款：idle 无点 → running 插状态点为首子，标题不压点（取任务区平铺行——此时
-  // baobap 组已在 S13b 折叠，组内会话行不在 DOM）
+  log(
+    `S15d 项目行把手恒渲染占位：首载即有把手且 hidden ${ok(allHiddenBefore)} · 回填后全部行仍有 grip span ${ok(allHaveGripAfter)} · ` +
+      `回填后 3 登记行 visible ${ok(regVisibleOk)} · 登记行名称不与把手重叠且行为块级 flex ${ok(projOk)}（登记行 ${regRowsD.length} 条）`
+  );
+  // 会话行同款（idle→running 状态点恒渲染占位——idle 时 hidden，迁移只切可见性）。
+  // 取任务区平铺行（baobap 组 S13b 已折叠不在 DOM）
   const stD = useAgentStore.getState();
+  const idleRow = dom.sessionRows().find((r) => r.textContent?.includes('任务会话 3：')) ?? null;
+  const idleDot = idleRow ? (idleRow.children[0] as HTMLElement) : null;
+  const idleHidden =
+    !!idleDot && getComputedStyle(idleDot).visibility === 'hidden' && idleDot.children.length >= 0;
   useAgentStore.setState({ sessions: stD.sessions.map((s) => (s.id === 'sess-t3' ? { ...s, status: 'running' } : s)) });
   await sleep(400);
   const rowD = dom.sessionRows().find((r) => r.textContent?.includes('任务会话 3：')) ?? null;
   const kidsD = rowD ? ([...rowD.children] as HTMLElement[]) : [];
   const dotR = kidsD[0]?.getBoundingClientRect();
   const titleL = kidsD[1]?.getBoundingClientRect();
-  const sessOk = !!dotR && !!titleL && dotR.width > 0 && titleL.left >= dotR.right - 0.5 && getComputedStyle(rowD!).display === 'flex';
-  log(`S15d2 会话行后插状态点不压标题：${ok(sessOk)}（点右 ${Math.round(dotR?.right ?? -1)} / 标题左 ${Math.round(titleL?.left ?? -1)}）`);
+  const sessOk =
+    !!dotR && !!titleL && dotR.width > 0 && titleL.left >= dotR.right - 0.5 && getComputedStyle(rowD!).display === 'flex';
+  log(
+    `S15d2 会话行状态点恒渲染占位：idle 即有点且 hidden ${ok(idleHidden)} · running 后可见不压标题 ${ok(sessOk)}（点右 ${Math.round(dotR?.right ?? -1)} / 标题左 ${Math.round(titleL?.left ?? -1)}）`
+  );
 
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
