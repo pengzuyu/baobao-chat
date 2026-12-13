@@ -240,9 +240,10 @@ export function ChatPage() {
   //  订阅不再随聊天页销毁，任意页面均实时入流/更新摘要与徽标，D03 §5.3）
 
   // ---- 六态推导 ----
-  const connStatus = useConnectionStore((s) => s.status);
   const degradedText = useConnectionStore((s) => s.degradedText);
 
+  // offline 不进六态（2026-12-26 用户报修「面纱盖住内容」）：列表与消息流都是本地缓存，
+  // WS 离线只由 MainLayout 全局横幅 + 会话头小标签提示，页内不叠面纱
   const listState: ViewState | 'ok' = convQuery.isPending
     ? 'loading'
     : convQuery.isError
@@ -251,9 +252,7 @@ export function ChatPage() {
         ? 'empty'
         : degradedText
           ? 'degraded'
-          : connStatus === 'offline'
-            ? 'offline'
-            : 'ok';
+          : 'ok';
 
   const activeConv = convs.find((c) => c.id === convId) ?? null;
   const messages = convId ? (messagesByConv[convId] ?? []) : [];
@@ -384,6 +383,7 @@ export function ChatPage() {
   const allowMentionAll =
     activeConv?.type === 2 && (mentionAllPolicy === 1 || (mentionAllPolicy === 2 && isMgr));
 
+  // offline 同列表栏不进态（本地缓存照常可读，提示在会话头小标签）
   const streamState: ViewState | 'ok' | 'none' = !convId
     ? 'none'
     : msgQuery.isPending
@@ -396,9 +396,7 @@ export function ChatPage() {
           ? 'empty'
           : degradedText
             ? 'degraded'
-            : connStatus === 'offline'
-              ? 'offline'
-              : 'ok';
+            : 'ok';
 
   // ---- 滚动：智能跟随 / 上翻加载更早（INT-IM-13）/ 回到底部浮标 ----
   // 口径对齐 agent-web ChatPage 智能滚动：贴底跟随新内容；用户上滚浏览历史时不再
@@ -443,7 +441,7 @@ export function ChatPage() {
   // 消息流容器是否已挂载（骨架/空态分支不渲染 messageStream，streamRef 为 null——
   // 2026-11-11 修「首次进入停在顶部」主根因：缓存消息先于容器入 store 时，吸底
   // effect 在骨架期空跑且不记尾键，容器挂载后尾键不变则永不复跑）
-  const streamMounted = streamState === 'ok' || streamState === 'degraded' || streamState === 'offline';
+  const streamMounted = streamState === 'ok' || streamState === 'degraded';
   const tailKey = messages.length > 0 ? msgKeyOf(messages[messages.length - 1]) : null;
   useEffect(() => {
     const el = streamRef.current;
@@ -1056,7 +1054,6 @@ export function ChatPage() {
           onRetry={() => void convQuery.refetch()}
           emptyText="还没有会话，发起第一个会话吧"
           emptyAction={<Button onClick={() => setDmPickerOpen(true)}>发起单聊</Button>}
-          offlineText="离线中，可浏览本地缓存的会话"
           degradedText={degradedText ?? undefined}
         >
           <ConversationList
@@ -1202,33 +1199,14 @@ export function ChatPage() {
   ) : null;
 
   // 滚动区包裹层（agent-web messages-wrap 同构）：浮标以此为定位祖先，恒浮于
-  // 输入框正上方（不猜输入区高度）；ok 与 degraded/offline 三态共用（内联化）。
+  // 输入框正上方（不猜输入区高度）；ok 与 degraded 两态共用（内联化）。
   // 连接态提示层（2026-12-25）：叠在消息流上方、以本层为定位祖先——与 StateView
-  // offline/degraded 同视觉但不套 children，流容器永不换父；pointerEvents:none
-  // 不挡浏览/点击（离线时仍可上翻看缓存）
+  // degraded 同视觉但不套 children，流容器永不换父；pointerEvents:none 不挡浏览/点击。
+  // offline 不叠面纱（2026-12-26 用户报修「面纱盖住内容」）：提示改挂会话头小标签
   const messageStreamWrap = (
     <div style={{ position: 'relative', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       {messageStream}
       {scrollFab}
-      {streamState === 'offline' ? (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'var(--bbc-veil)',
-            backdropFilter: 'blur(1px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1,
-            color: token.colorTextSecondary,
-            fontSize: token.fontSizeSM,
-            pointerEvents: 'none',
-          }}
-        >
-          离线中，消息进入待发队列
-        </div>
-      ) : null}
       {streamState === 'degraded' ? (
         <div
           style={{
@@ -1324,13 +1302,13 @@ export function ChatPage() {
 
       {streamState === 'none' ? (
         <StateView state="empty" emptyText="从左侧选择一个会话开始聊天" />
-      ) : streamState === 'ok' || streamState === 'degraded' || streamState === 'offline' ? (
-        // ok/degraded/offline 三态共用 messageStreamWrap 原位渲染（2026-12-25 用户报修
+      ) : streamState === 'ok' || streamState === 'degraded' ? (
+        // ok/degraded 两态共用 messageStreamWrap 原位渲染（2026-12-25 用户报修
         // 「聊天记录像定时刷新、跳回最早那轮到顶」——工作台同款修复）：此前 ok 直渲染、
-        // degraded/offline 套 StateView，两分支父节点结构不同，WS 心跳 60s 无下行判半开
-        // → offline → 重连 online 每次翻转都把消息流卸载重建、scrollTop 归零；上滚浏览
-        // 历史时位置直接丢到顶。连接态提示层改为 messageStreamWrap 内的绝对定位兄弟
-        // （见其尾部），流容器永不换父
+        // degraded 套 StateView，两分支父节点结构不同，WS 心跳 60s 无下行判半开
+        // → degraded/offline → 恢复 online 每次翻转都会把消息流卸载重建、scrollTop
+        // 归零；上滚浏览历史时位置直接丢到顶。连接态提示层改为 messageStreamWrap 内的
+        // 绝对定位兄弟（见其尾部），流容器永不换父
         messageStreamWrap
       ) : (
         <StateView

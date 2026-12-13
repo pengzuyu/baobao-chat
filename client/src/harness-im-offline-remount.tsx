@@ -6,7 +6,7 @@
  *   S2 用户上滚到中段 → 离底
  *   S3 connStatus offline→online 翻转 → 消息流容器同一 DOM 节点（未重挂）
  *   S4 翻转后 scrollTop 保持（不跳顶）
- *   S5 offline 期间流上叠「离线中」遮罩；online 后消失
+ *   S5 offline 期间流上不叠面纱（2026-12-26 改口径：面纱盖住缓存消息）、会话头出「离线 · 待发」小标签；online 后标签消失
  * 断言写进 #log（✅/❌）。
  */
 declare global {
@@ -82,7 +82,9 @@ const scroller = (): HTMLElement | null => {
   return all.find((el) => el.style.overflowY === 'auto' && el.scrollHeight > el.clientHeight + 100) ?? null;
 };
 const metrics = (el: HTMLElement) => ({ top: Math.round(el.scrollTop), max: el.scrollHeight - el.clientHeight });
-const veil = (): Element | null => [...document.querySelectorAll('div')].find((el) => el.textContent?.trim() === '离线中，消息进入待发队列') ?? null;
+const offlineTag = (): Element | null => document.querySelector('[data-testid="chat-offline-tag"]');
+/** 面纱形态=任一 div 带内联 backdrop-filter（旧 offline 遮罩的写法）——现应恒为 false */
+const veilLike = (): boolean => [...document.querySelectorAll('div')].some((el) => (el as HTMLElement).style.backdropFilter !== '');
 
 async function runAll() {
   useAuthStore.setState({ user: { uid: 'u-me', name: '走查员', perms: [] }, token: 'x' });
@@ -121,14 +123,15 @@ async function runAll() {
   // S3/S5 offline
   useConnectionStore.getState().setStatus('offline');
   await sleep(400);
-  const v1 = veil();
-  log(`S5a offline 时叠「离线中」遮罩：${ok(!!v1)}`);
+  const v1 = veilLike();
+  const t1 = offlineTag();
+  log(`S5a offline 时不叠面纱、会话头出「离线 · 待发」标签：${ok(!v1 && !!t1)} ｜ 面纱=${v1} 标签=${!!t1}`);
   // S3/S4 online
   useConnectionStore.getState().setStatus('online');
   await sleep(400);
   mo.disconnect();
-  const v2 = veil();
-  log(`S5b online 后遮罩消失：${ok(!v2)}`);
+  const t2 = offlineTag();
+  log(`S5b online 后标签消失：${ok(!t2)} ｜ 标签=${!!t2}`);
 
   const el1 = scroller();
   const same = el1 === el0;

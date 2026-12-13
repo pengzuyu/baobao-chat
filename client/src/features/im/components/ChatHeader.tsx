@@ -7,13 +7,14 @@
  * D26 antd 换装：Flex+Typography+shared Button（icon-btn/chat-header-* 自研类退役）。
  */
 
-import { ArrowLeft, Bot, Info, LogOut, MoreHorizontal, Trash2 } from 'lucide-react';
-import { Dropdown, Flex, Typography, theme } from 'antd';
+import { ArrowLeft, Bot, Info, LogOut, MoreHorizontal, Trash2, WifiOff } from 'lucide-react';
+import { Dropdown, Flex, Tag, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
 import { Button } from '../../../shared/ui/Button';
 import { PRESENCE_LABEL, PresenceDot, toPresenceStatus, usePresenceColors } from '../../../shared/ui/PresenceDot';
 import { useAuthStore } from '../../auth/store/auth';
+import { useConnectionStore } from '../../../shared/store/connection';
 import type { Conversation, MemberRole } from '../model/types';
 
 interface ChatHeaderProps {
@@ -43,6 +44,9 @@ export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onTo
   const myUid = useAuthStore((s) => s.user?.uid);
   // 自聊会话（peerUid=自己，2026-11-26）：标题加「（我）」小标识区分备忘录
   const isSelf = conv.type === 1 && !!conv.peerUid && conv.peerUid === myUid;
+  // WS 离线（2026-12-26，替代消息流上的面纱——面纱盖住缓存消息）：只挂头部小标签；
+  // 「已离线，正在重连」由 MainLayout 全局横幅负责
+  const offline = useConnectionStore((s) => s.status === 'offline');
   const typeName = conv.type === 1 ? '' : conv.type === 2 ? ` (${conv.memberCount})` : ' · 广播群';
 
   const menuItems: MenuProps['items'] = [
@@ -103,6 +107,11 @@ export function ChatHeader({ conv, typing, peerStatus, onBack, onOpenAgent, onTo
           </Typography.Text>
         ) : null}
       </Flex>
+      {offline ? (
+        <Tag icon={<WifiOff size={11} aria-hidden />} title="离线中，消息进入待发队列" style={{ flexShrink: 0, marginInlineEnd: 0 }} data-testid="chat-offline-tag">
+          离线 · 待发
+        </Tag>
+      ) : null}
       <Flex align="center" gap={4} style={{ marginLeft: 'auto' }}>
         {onOpenAgent ? (
           <Button variant="text" size="small" icon={<Bot size={17} />} onClick={onOpenAgent} title="打开本会话的 Agent 工作台会话" />

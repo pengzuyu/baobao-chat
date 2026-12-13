@@ -21,7 +21,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Badge, Dropdown, Flex, FloatButton, Modal, Tag, Typography, message, theme, type MenuProps } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Pencil, Plus, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { ArrowDown, MessageCircle, PanelLeftOpen, PanelRightOpen, Pencil, Plus, ShieldAlert, ShieldCheck, WifiOff, X } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { Button } from '../../../shared/ui/Button';
 import { StateView, type ViewState } from '../../../shared/ui/StateView';
@@ -222,18 +222,13 @@ export function AgentWorkbenchPage() {
   // 其 empty 分支不渲染 children，左栏被「新建任务会话」居中空态整个顶掉
   const connStatus = useConnectionStore((s) => s.status);
   const degradedText = useConnectionStore((s) => s.degradedText);
-  const listState: ViewState | 'ok' = sessionsLoading
-    ? 'loading'
-    : sessionsError
-      ? 'error'
-      : degradedText
-        ? 'degraded'
-        : connStatus === 'offline'
-          ? 'offline'
-          : 'ok';
+  // offline 不进六态（2026-12-26 用户报修「写着 Agent 不受影响、面纱却盖住输出」）：
+  // 会话列表与流都是本地数据，WS 离线只由 MainLayout 全局横幅 + 页头小标签提示，页内不叠面纱
+  const listState: ViewState | 'ok' = sessionsLoading ? 'loading' : sessionsError ? 'error' : degradedText ? 'degraded' : 'ok';
 
   // 中栏态：路由带 id 但会话不存在（未加载完 or 非法）→ loading；未选会话 → 空态引导；
-  // 无条目：历史已回填完=真空会话 → empty（居中输入）；未回填完 → loading（沉底）
+  // 无条目：历史已回填完=真空会话 → empty（居中输入）；未回填完 → loading（沉底）。
+  // offline 同上不进态（Agent 会话是本地能力，离线照常渲染流）
   const streamState: ViewState | 'ok' | 'none' = !activeSessionId
     ? 'none'
     : routeSessionId && !activeSession
@@ -244,9 +239,7 @@ export function AgentWorkbenchPage() {
           : 'loading'
         : degradedText
           ? 'degraded'
-          : connStatus === 'offline'
-            ? 'offline'
-            : 'ok';
+          : 'ok';
 
   // ---- 模式切换（PAG-07：升档 full-auto 二次确认；降档即时生效）----
   const doSetMode = useCallback(
@@ -797,26 +790,8 @@ export function AgentWorkbenchPage() {
           对话框出没/折叠引起的流区高度变化由上面的内容层 RO 同例观察滚动容器贴底 */}
       <GateDock items={pendingGates} onRespond={handleRespond} onClarify={handleGateClarify} onStop={stopActive} />
       {/* 连接态提示层（2026-12-25）：叠在流上方、以本层为定位祖先（position:relative），
-          与 StateView offline/degraded 同视觉但不套 children——流容器永不换父 */}
-      {streamState === 'offline' ? (
-        <div
-          style={{
-            position: 'absolute',
-            inset: 0,
-            background: 'var(--bbc-veil)',
-            backdropFilter: 'blur(1px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1,
-            color: token.colorTextSecondary,
-            fontSize: token.fontSizeSM,
-            pointerEvents: 'none',
-          }}
-        >
-          离线中：Agent 会话为本地能力，不受影响
-        </div>
-      ) : null}
+          与 StateView degraded 同视觉但不套 children——流容器永不换父。offline 不叠
+          面纱（2026-12-26 用户报修「写着 Agent 不受影响、面纱却盖住输出」）：提示改挂页头小标签 */}
       {streamState === 'degraded' ? (
         <div
           style={{
@@ -999,7 +974,6 @@ export function AgentWorkbenchPage() {
               skeleton={<SkeletonList count={6} />}
               error={new Error(sessionsError ?? '会话列表加载失败')}
               onRetry={() => void init()}
-              offlineText="离线中：Agent 会话为本地能力，不受影响"
               degradedText={degradedText ?? undefined}
             >
               {sessionListNode}
@@ -1049,6 +1023,13 @@ export function AgentWorkbenchPage() {
                 <Tag color={statusTagColor(activeSession.status)} style={{ flexShrink: 0 }}>
                   {SESSION_STATUS_LABELS[activeSession.status]}
                 </Tag>
+                {/* WS 离线：Agent 会话是本地能力、照常可用——只挂小标签不盖流
+                    （全局横幅 MainLayout 负责「已离线，正在重连」） */}
+                {connStatus === 'offline' ? (
+                  <Tag icon={<WifiOff size={11} aria-hidden />} title="离线中：Agent 会话为本地能力，不受影响" style={{ flexShrink: 0, marginInlineEnd: 0 }} data-testid="agent-offline-tag">
+                    离线
+                  </Tag>
+                ) : null}
                 {/* 右侧：会话动态入口（计划/子任务 chip，D43）+ 回到聊天 + 展开右坞。
                     minWidth:0 让这一组可缩——头部空间紧张时 chip 先省略号（标题块随之
                     让位），动作钮不缩 */}

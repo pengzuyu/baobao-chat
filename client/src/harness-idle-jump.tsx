@@ -210,7 +210,8 @@ async function run() {
   // ---- S5：WS 连接态翻转（真机心跳 30s/60s 半开判定 → offline → 重连 online）----
   // 工作台 streamState 直接吃 connStatus：ok↔offline 换 StateView 包裹层 → 流容器
   // 卸载重挂 → scrollTop 归零=「像刷新跳到顶」。这是代码里唯一周期性（心跳节拍）
-  // 且能让流容器重挂的链路
+  // 且能让流容器重挂的链路。2026-12-26 起 offline 不再进 streamState（面纱去掉，
+  // 提示改页头小标签）——翻转对流零影响；degraded 仍走同层提示条，本场景照旧守着重挂
   await sleep(300);
   const before = sc();
   let remounts2 = 0;
@@ -227,6 +228,9 @@ async function run() {
   await sleep(400);
   const during = metrics();
   const veil = !!document.querySelector('[data-testid="agent-stream"]');
+  // S5c（2026-12-26 口径）：offline 不叠面纱（无 div 带内联 backdrop-filter），提示=页头小标签
+  const veilLike = [...document.querySelectorAll('div')].some((el) => (el as HTMLElement).style.backdropFilter !== '');
+  const tagDuring = !!document.querySelector('[data-testid="agent-offline-tag"]');
   useConnectionStore.getState().setStatus('online');
   await sleep(400);
   mo2.disconnect();
@@ -234,6 +238,8 @@ async function run() {
   const mA = metrics();
   log(`S5 WS offline→online 流容器不重挂：${ok(remounts2 === 0 && before === mAfter)} ｜ 重挂=${remounts2} 容器同一节点=${before === mAfter}`);
   log(`S5b 翻转后滚动位置保持：${ok(Math.abs(mA.top - mB.top) < 40)} ｜ 翻转前=${mB.top} 翻转后=${mA.top}（offline 期间容器存在=${veil} top=${during.top}）`);
+  const tagAfter = !!document.querySelector('[data-testid="agent-offline-tag"]');
+  log(`S5c offline 不叠面纱、页头出「离线」标签：${ok(!veilLike && tagDuring && !tagAfter)} ｜ 面纱=${veilLike} offline 标签=${tagDuring} online 标签=${tagAfter}`);
 
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
   document.title = 'DONE';
