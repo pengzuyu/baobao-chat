@@ -1,6 +1,6 @@
 ---
 name: bbc-paths-secrets
-description: 本机目录约定：数据根 u-{uid} 布局、secrets.env 凭据池与插件 data/ 生命周期
+description: 查数据根/目录约定/secrets.env 凭据位置/插件 data 生命周期时加载（目录树速查）
 ---
 
 # BaobaoChat 目录约定与凭据位置

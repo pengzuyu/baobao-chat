@@ -1,6 +1,6 @@
 ---
 name: bbc-runtime-env
-description: BaobaoChat 平台环境变量总表：BBC_RT_* 各变量的语义、可见进程与缺省值
+description: 查询 BBC_* 环境变量语义/缺省值/可见进程时加载（含 RT 与壳进程全表）
 ---
 
 # BaobaoChat 运行时环境变量

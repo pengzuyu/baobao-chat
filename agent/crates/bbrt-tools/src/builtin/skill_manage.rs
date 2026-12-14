@@ -39,9 +39,11 @@ pub fn skill_manage_def() -> ToolDef {
                       user asks to save a repeatable workflow/procedure as a skill. \
                       `content` (create/update) is the full SKILL.md text — it MUST start \
                       with a `---` frontmatter block containing a `description:` line \
-                      (that one line is what the model sees in the catalog, keep it \
-                      keyword-rich and ≤40 chars); an optional `name:` line must equal \
-                      the `name` argument. Takes effect immediately, no restart. A \
+                      (that one line is what the model sees in the catalog — write the \
+                      trigger scenario, and keep the key trigger words within the first \
+                      40 chars since the catalog truncates there; the field itself has \
+                      no length cap); an optional `name:` line must equal the `name` \
+                      argument. Takes effect immediately, no restart. A \
                       user-level skill shadows plugin/built-in skills with the same name"
             .into(),
         input_schema: json!({
@@ -113,7 +115,7 @@ fn validate_content(content: &str) -> Result<(), String> {
     if description.as_deref().unwrap_or("").is_empty() {
         return Err(
             "content 缺少 frontmatter description：技能目录区一行全靠它（模型据此决定何时加载），\
-             必须在 --- 围栏内写一行 description（≤40 字符、含关键词）"
+             必须在 --- 围栏内写一行 description（触发场景 + 关键词，触发词放前 40 字符——目录区只显示前 40）"
                 .into(),
         );
     }

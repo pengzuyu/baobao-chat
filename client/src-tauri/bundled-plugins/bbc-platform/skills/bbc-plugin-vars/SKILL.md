@@ -1,6 +1,6 @@
 ---
 name: bbc-plugin-vars
-description: 插件/MCP 装配占位符用法：PLUGIN_ROOT、PLUGIN_DATA、CONFIG 与 SECRET 的生效位置
+description: 写插件清单或 .mcp.json 时查装配占位符用法：PLUGIN_ROOT、PLUGIN_DATA、CONFIG 与 SECRET 的生效位置
 ---
 
 # 插件装配占位符与配置契约
