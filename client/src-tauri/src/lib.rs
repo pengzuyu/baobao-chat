@@ -13,6 +13,7 @@ pub mod auth_commands;
 pub mod autostart;
 pub mod badge;
 pub mod brand;
+pub mod bundled_plugins;
 pub mod downloads;
 pub mod event_commands;
 pub mod event_ingress;

@@ -99,21 +99,28 @@ pub(crate) fn read_state(root: &Path) -> Value {
 /// （版本目录都还在）；rename 在同一卷上是原子的，最坏只多一个 .tmp
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::write(&tmp, bytes) {
+        eprintln!("[bbc-plugin] write_atomic write {tmp:?} 失败: {e}");
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        eprintln!("[bbc-plugin] write_atomic rename {tmp:?} → {path:?} 失败: {e}");
+        return Err(e);
+    }
+    Ok(())
 }
 
-fn write_state(root: &PathBuf, state: &Value) -> Result<(), String> {
+pub(crate) fn write_state(root: &Path, state: &Value) -> Result<(), String> {
     fs::create_dir_all(root).map_err(|e| format!("目录创建失败: {e}"))?;
     let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     write_atomic(&root.join("plugin-state.json"), body.as_bytes())
-        .map_err(|e| format!("state 写入失败: {e}"))
+        .map_err(|e| format!("state 写入失败 {}: {e}", root.join("plugin-state.json").display()))
 }
 
 /// 激活成功后清理非 active 的版本目录（历史版本 + 中途失败留下的半成品）。
 /// 没有回滚入口，旧目录留存只占磁盘，半成品还会被 `installed_versions` 数进
 /// 「共 N 版」；config.json 与 state 在插件根不受影响。失败只告警（下次升级再清）
-fn gc_stale_versions(root: &Path, active: &str) -> Vec<String> {
+pub(crate) fn gc_stale_versions(root: &Path, active: &str) -> Vec<String> {
     let mut removed = Vec::new();
     let Ok(rd) = fs::read_dir(root) else {
         return removed;
@@ -275,6 +282,24 @@ fn remove_versions_keep_state(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// state 是否为平台内置插件（bundled 标记由 bundled_plugins.rs 对账时写入）
+pub(crate) fn is_bundled(root: &Path) -> bool {
+    read_state(root)
+        .get("bundled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// 平台内置插件守门（2026-12-27 拍板：不可禁用/不可卸载）：守在壳侧——前端
+/// 藏按钮之外，任何 IPC 入口都挡住
+pub(crate) fn guard_bundled(root: &Path, action: &str) -> Result<(), String> {
+    if is_bundled(root) {
+        Err(format!("平台内置插件不可{action}（随客户端升级自动更新）"))
+    } else {
+        Ok(())
+    }
+}
+
 /// 卸载（2026-12-27 收敛）：keep_config=true 保留 data/（插件运行数据版本
 /// 无关——重装即恢复任务记录类状态），只删版本目录与 state 骨架；配置住
 /// secrets.env 恒保留（键是用户环境事实，重装免重填）；false 连 data/ 一并清除
@@ -289,6 +314,7 @@ pub fn plugin_remove_local(
     if !root.exists() {
         return Ok(()); // 幂等
     }
+    guard_bundled(&root, "卸载")?;
     if keep_config {
         remove_versions_keep_state(&root)?;
     } else {
@@ -321,6 +347,9 @@ pub fn plugin_set_enabled(
     let root = plugin_root(&host, &plugin_id)?;
     if !root.exists() {
         return Err("插件未安装".into());
+    }
+    if !enabled {
+        guard_bundled(&root, "禁用")?;
     }
     let mut state = read_state(&root);
     state["enabled"] = json!(enabled);
@@ -421,6 +450,8 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
         // MCP server 概览（身份开关可见性判定 + 目的地展示）
         "mcpServers": servers,
         "useIdentity": state.get("useIdentity").and_then(Value::as_bool).unwrap_or(false),
+        // 平台内置插件（2026-12-27）：抽屉据此禁用启用开关、文案改「随客户端升级」
+        "bundled": is_bundled(&root),
     }))
 }
 
@@ -500,6 +531,9 @@ pub(crate) fn local_plugin_summary(
         "readme": read_local_readme(&ver_dir),
         "configTotal": config_total,
         "configSet": config_set,
+        // 平台内置插件（bundled_plugins.rs）：前端据此出「平台内置」标签、
+        // 隐藏卸载/禁用/更新入口
+        "bundled": state.get("bundled").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -959,7 +993,7 @@ fn reserved_config_key(k: &str) -> bool {
 /// 环境变量名冲突检测（2026-12-27 拍板）：本包契约键撞「其它已装插件的同源键」
 /// 或保留名 → 拒装，由插件作者调整变量名后重新发布安装。用户经 secret_set /
 /// 配置页写进 secrets.env 的自由值不算冲突（键是用户环境事实，装上即绑定）
-fn check_config_key_conflicts(
+pub(crate) fn check_config_key_conflicts(
     plugins_dir: &std::path::Path,
     self_id: &str,
     ver_dir: &std::path::Path,
@@ -1396,6 +1430,23 @@ mod tests {
 
     /// .md 组件正文（计数只看文件名，内容无关）
     const MD: &str = "---\nname: x\n---\n";
+
+    /// 平台内置插件守门（bundled_plugins.rs 写 bundled 标记；guard_bundled 拒绝）
+    #[test]
+    fn 内置插件_禁用与卸载被拒_普通插件不受影响() {
+        let root = scratch("bundled-guard");
+        put(&root.join("1.0.0/.bbc-plugin/plugin.json"), r#"{"name":"p","version":"1.0.0"}"#);
+        put(&root.join("plugin-state.json"), r#"{"activeVersion":"1.0.0","enabled":true,"bundled":true}"#);
+        assert!(guard_bundled(&root, "卸载").is_err());
+        assert!(guard_bundled(&root, "禁用").is_err());
+        assert!(root.join("plugin-state.json").is_file(), "守门不落盘不改 state");
+        // 普通（非内置）插件放行
+        put(&root.join("plugin-state.json"), r#"{"activeVersion":"1.0.0","enabled":true}"#);
+        assert!(guard_bundled(&root, "卸载").is_ok());
+        // state 缺失/坏 JSON（read_state 回落空对象）不算内置
+        put(&root.join("plugin-state.json"), "{broken");
+        assert!(!is_bundled(&root));
+    }
 
     /// D47 §2（2026-12-25）：卸载 keep_config=true 保留 config.json 与 data/，
     /// 删版本目录与 state；重装（write_state + data 建目录）后数据仍在

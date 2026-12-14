@@ -290,8 +290,9 @@ export function PluginPage() {
   const serverIds = useMemo(() => new Set(entries?.map((e) => e.plugin_id)), [entries]);
   /** 服务端安装记录里查无此条：详情/卸载只走本机（无详情口；卸载接口回「插件不存在」） */
   const serverKnown = (pluginId: string) => serverIds.has(pluginId);
-  /** 「仅本机」标签：已安装页、服务端记录加载成功却查无此条（对 Agent 生效，但此前页面不可见） */
-  const isLocalOnly = (pluginId: string) => tab === 'installed' && serverOk && !serverKnown(pluginId);
+  /** 「仅本机」标签：已安装页、服务端记录加载成功却查无此条（对 Agent 生效，但此前页面不可见）；
+      平台内置插件不算（有自己的「平台内置」标签，不走仅本机语义） */
+  const isLocalOnly = (pluginId: string) => tab === 'installed' && serverOk && !serverKnown(pluginId) && !localById.get(pluginId)?.bundled;
   // 已安装页=服务端记录 ∪ 本机目录：「仅本机」补卡片（可见、可禁用、可卸载）
   // 更新判定并入本机对账：服务端 has_update 只看它记的安装版本，而记录在本地落盘
   // **之前**写（installPlugin 先 installOnServer 后 installLocal）——升级落盘失败、
@@ -301,8 +302,9 @@ export function PluginPage() {
   const reconcile = useCallback(
     (e: PluginEntry): PluginEntry => {
       const lp = localById.get(e.plugin_id);
-      // 「从本地目录加载」的副本版本段恒为 dev，不拿它跟服务端版本比
-    if (!lp || lp.devSource || !e.current_version || e.status === 'delisted' || e.status === 'local') return e;
+      // 「从本地目录加载」的副本版本段恒为 dev，不拿它跟服务端版本比；
+      // 平台内置插件版本跟客户端走，不参与市场版本对账
+    if (!lp || lp.devSource || lp.bundled || !e.current_version || e.status === 'delisted' || e.status === 'local') return e;
       return lp.activeVersion !== e.current_version && !e.has_update ? { ...e, has_update: true } : e;
     },
     [localById],
@@ -819,6 +821,11 @@ export function PluginPage() {
                       本地目录
                     </Tag>
                   ) : null}
+                  {e.bundled ? (
+                    <Tag color="blue" title="平台内置知识包：随客户端升级自动更新，不可禁用或卸载">
+                      平台内置
+                    </Tag>
+                  ) : null}
                   {localOnly ? (
                     <Tag
                       color="orange"
@@ -890,7 +897,7 @@ export function PluginPage() {
                       <RefreshCw size={12} /> 结束本地加载
                     </Button>
                   ) : null}
-                  {e.installed && !e.devSource ? (
+                  {e.installed && !e.devSource && !e.bundled ? (
                     <Button
                       variant="secondary"
                       disabled={busyId === e.plugin_id || e.policy === 1}
@@ -1012,12 +1019,16 @@ export function PluginPage() {
                   <Space size={8} align="center">
                     <Switch
                       checked={local.enabled}
-                      disabled={busyId === detail.plugin.plugin_id}
+                      disabled={busyId === detail.plugin.plugin_id || !!local.bundled}
+                      title={local.bundled ? '平台内置插件不可禁用' : undefined}
                       onChange={(checked) => doToggle(detail.plugin, checked)}
                     />
                     <span>
-                      {local.enabled ? '已启用' : '已禁用'}（v{local.activeVersion}
-                      {local.versions.length > 1 ? `，共 ${local.versions.length} 版` : ''}）
+                      {local.bundled
+                        ? `平台内置 · v${local.activeVersion}（随客户端升级自动更新）`
+                        : `${local.enabled ? '已启用' : '已禁用'}（v${local.activeVersion}${
+                            local.versions.length > 1 ? `，共 ${local.versions.length} 版` : ''
+                          }）`}
                     </span>
                   </Space>
                   {stdioServers.length ? (

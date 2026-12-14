@@ -915,6 +915,9 @@ impl AgentHost {
         // D40：数据目录在锁内取值——排队等锁期间用户可能已被 switch_user 换掉，
         // 锁外取值会把旧用户的目录配给新用户。未登录在此拒绝
         let user_dir = self.user_data_dir()?;
+        // 平台内置插件对账安装（bundled_plugins.rs）：必须在 spawn 前——RT 启动时
+        // skill_roots 直接扫到；失败内部告警不阻断登录
+        crate::bundled_plugins::ensure_bundled_plugins(&user_dir);
         // 上次握手失败的残留进程：先清（bbrt 等首条 initialize 有 10s 窗口，超时自杀）
         self.shared.kill_child();
         let ready_rx = self.spawn_child(&user_dir)?;

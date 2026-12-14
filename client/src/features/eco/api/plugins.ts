@@ -116,6 +116,8 @@ export interface PluginEntry {
   installed: boolean;
   version?: string;
   has_update: boolean;
+  /** 平台内置插件（2026-12-27：随客户端升级自动更新，不可禁用/卸载；仅本机清单合成的条目带） */
+  bundled?: boolean;
 }
 
 export interface PluginVersion {
@@ -323,6 +325,8 @@ export interface PluginLocalState {
   activeVersion: string;
   versions: string[];
   config: Record<string, string>;
+  /** 平台内置插件（2026-12-27）：抽屉据此禁用启用开关、文案改「随客户端升级」 */
+  bundled?: boolean;
   /** 配置项自动发现（2026-11-25）：mcp 定义实际引用的 ${CONFIG:key}（headers 引用=secret） */
   discoveredConfigKeys?: { key: string; secret: boolean }[];
   /** MCP server 概览（身份开关可见性判定 + 目的地展示 + stdio 命令审查）；authDeclared=作者已声明统一身份（x-bbc-auth/headers 占位），无需用户开关；command/args=stdio 原始定义（占位未替换） */
@@ -354,6 +358,8 @@ export interface LocalPlugin {
   readme?: string;
   /** 「从本地目录加载」的来源目录（D45 §6.5）：有值=当前用的是这个目录而不是已装副本 */
   devSource?: string;
+  /** 平台内置插件（bundled_plugins.rs 对账安装；不可禁用/卸载，随客户端升级自动更新） */
+  bundled?: boolean;
   /** 配置状态（2026-12-27 卡片直出）：契约键总数与 secrets.env 已填数 */
   configTotal?: number;
   configSet?: number;
@@ -481,7 +487,10 @@ export async function countPluginUpdates(): Promise<number> {
   if (!isTauriAvailable()) return mine.filter((p) => p.has_update).length;
   const local = await fetchLocalPlugins();
   const activeById = new Map(local.map((p) => [p.pluginId, p.activeVersion]));
+  // 平台内置插件不参与市场更新对账（版本跟客户端走，市场上架同 id 也不出红点）
+  const bundledIds = new Set(local.filter((p) => p.bundled).map((p) => p.pluginId));
   return mine.filter((p) => {
+    if (bundledIds.has(p.plugin_id)) return false;
     if (p.status !== 'published') return false;
     // 与插件页卡片同一口径：服务端 has_update 即算（本机没目录的卡片给的是「更新」钮）；
     // 本机对账只对装在本机的条目做——没目录的没有 activeVersion 可比，那是「装到本机」不是「更新」
@@ -748,6 +757,7 @@ export function localToEntry(lp: LocalPlugin): PluginEntry {
     version: lp.activeVersion,
     has_update: false,
     devSource: lp.devSource,
+    bundled: lp.bundled,
   };
 }
 

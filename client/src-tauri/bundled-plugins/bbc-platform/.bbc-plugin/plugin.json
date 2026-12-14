@@ -1,0 +1,8 @@
+{
+  "name": "bbc-platform",
+  "version": "0.0.0",
+  "description": "平台内置知识包：运行时环境变量、插件装配占位符、目录约定与凭据位置。随客户端升级自动更新，不可禁用或卸载。",
+  "author": { "name": "BaobaoChat" },
+  "skills": "./skills",
+  "bbc": { "risk": "low", "category": "other" }
+}
