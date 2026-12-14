@@ -839,8 +839,9 @@ fn spawn_subagents_wait_returns_promptly_on_interrupt() {
         .any(|e| matches!(e, SessionEvent::SubagentJoined { .. })));
 }
 
-/// 参数校验（不静默丢弃，逐条明说，模型能纠正）：空任务表、未知类型、缺 kind
-/// 三种非法形态 → 工具被阻止（8002），不派发、不进 fanout 态。
+/// 参数校验（不静默丢弃，逐条明说，模型能纠正）：空任务表、未知类型、缺 kind、
+/// task 空串、JSON 写坏（截断 / 尾部长出乱键——2026-12-14 glm-5.4 连坏两轮的实况）
+/// → 工具被阻止（8002），不派发、不进 fanout 态。
 #[test]
 fn spawn_subagents_rejects_bad_tasks() {
     struct BadArgsModel(&'static str);
@@ -865,6 +866,14 @@ fn spawn_subagents_rejects_bad_tasks() {
             "未知子 agent 类型",
         ),
         (r#"{"tasks":[{"task":"查认证模块结构"}]}"#, "kind"),
+        (r#"{"tasks":[{"kind":"explorer","task":""}]}"#, "task（缺失或为空串）"),
+        // 截断：字符串没收口就结束
+        (r#"{"tasks":[{"kind":"explorer","task":"查认证模块结构"}"#, "不是合法 JSON"),
+        // 尾部写坏：任务文本没收口，长出乱键（实况 `,"kind2_message\": null}, {"`）
+        (
+            r#"{"tasks":[{"kind":"explorer","task":"目标：实现 X"},"kind2_message\": null}, {"}"#,
+            "不是合法 JSON",
+        ),
     ] {
         let sink = Arc::new(CollectSink(Mutex::new(vec![])));
         let log = SharedLog::default();

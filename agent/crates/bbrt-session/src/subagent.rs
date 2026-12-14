@@ -156,6 +156,10 @@ pub fn spawn_subagents_description() -> String {
          with reasons, a diff summary, or a short analysis.\n\
          - Batch: list everything you need to know first, then dispatch independent pieces \
          in one call instead of one at a time.\n\
+         - Keep each task to the essentials — goal, anchors, constraints, budget. Don't \
+         paste long specs or contracts into the task text: write them to a file and give \
+         the path for the subagent to read (a task text of several thousand characters is \
+         where tool-call arguments tend to get garbled and the whole dispatch fails).\n\
          Subagent kinds — choose one per task:\n{kinds}",
         PROBE_MAX_CONCURRENCY,
         SUBAGENT_REPORT_CHARS

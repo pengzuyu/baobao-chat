@@ -2613,6 +2613,22 @@ impl SessionRunner {
     /// （subagent::SUBAGENT_KINDS）校验与分派，目前只有探查。状态复用 #9/#10；
     /// 等待中用户停止即返（子任务由 manager::interrupt 联动取消）。
     fn run_spawn_subagents(&mut self, deps: &LoopDeps, call: &ToolInvocation) -> ToolOutcome {
+        // 解析失败不吞成空对象（builtin 工具的 pipeline::parse_args 同口径拒 8002）：
+        // 空对象会落到下面「需要 1-3 条任务」分支——2026-12-14 glm-5.4 两次派发的
+        // 6-7KB 任务书 JSON 在尾部写坏（`,"kind2_message\": null}` / 字符串没收口），
+        // 模型被告知「需要 tasks」误判成漏传、原样重发又坏一轮。明说 JSON 坏在哪、
+        // 参数多长，模型才知道拆短重发
+        if !call.args_json.trim().is_empty() {
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(&call.args_json) {
+                return ToolOutcome::Blocked {
+                    code: 8002,
+                    summary: format!(
+                        "spawn_subagents：tasks 参数不是合法 JSON（{e}；参数共 {} 字符）——多为任务书过长把结构写坏或截断，请拆短每条任务（长规格写成文件让子 agent 自己读）后重发",
+                        call.args_json.chars().count()
+                    ),
+                };
+            }
+        }
         let v: serde_json::Value =
             serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
         // 逐条校验，不静默丢弃：哪一条缺什么、哪个类型不认识都明说，模型能纠正
@@ -2629,10 +2645,19 @@ impl SessionRunner {
                     .and_then(|k| k.as_str())
                     .map(str::trim)
                     .unwrap_or_default();
+                // 缺哪个说哪个：模型写坏过 `"task": "长文…", "task": ""`（重复键后者
+                // 覆盖前者 → task 解析成空串），笼统的「需同时给出」让它看不出错在哪
                 if kind.is_empty() || task.is_empty() {
+                    let missing = if kind.is_empty() && task.is_empty() {
+                        "kind 与 task"
+                    } else if kind.is_empty() {
+                        "kind"
+                    } else {
+                        "task（缺失或为空串）"
+                    };
                     return ToolOutcome::Blocked {
                         code: 8002,
-                        summary: format!("spawn_subagents：tasks[{i}] 需同时给出 kind 与 task"),
+                        summary: format!("spawn_subagents：tasks[{i}] 缺 {missing}"),
                     };
                 }
                 let Some(def) = crate::subagent::subagent_kind(kind) else {
