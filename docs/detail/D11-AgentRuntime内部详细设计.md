@@ -517,6 +517,8 @@ function execute_pipeline(session, call):
 
 http_fetch（沙箱 curl ≤30s）与 vision_analyze（模型调用）未做真中止——由回合层兜底，后台跑完自然结束。
 
+**回合线程 panic 兜底**（2026-12-14 现场：`bbrt-sec/masking.rs` 私钥块头 80 字节窗口按字节切片，落在中文字符中间 panic——读本文件自身必中；回合线程死亡后 turn.end 永不发出、界面永远「运行中」、按「停止」立的是没人读的旗）：`run_steps` 经 `run_steps_guarded` 包 `catch_unwind`，panic 就地转回合级错误（`SessionEvent::Error` 8027 非致命 + `turn.end` reason=protocol_error + idle），会话可直接继续；发生在工具批中途时悬空的 tool_calls 按 id 补「[被中断] 工具调用未完成」结果（事件/WAL/历史同补，与重启恢复口径一致），工具卡不卡执行中、下一轮请求合法。工具执行内部的 panic 仍在更内层兜（pipeline catch_unwind / execute_interruptibly 工作线程）。切片 bug 本身已修（窗口按字符边界取整）。
+
 只读并行：read_file/list_dir/glob_files/grep_files/kb_query/doc_read 且 parallel_safe → 可交子 Agent（§7）或并行分发；修改类一律主循环串行（08 §4.5）。修改类首次执行前：`git_snapshot()` → checkpoint.created(pre-edit)（同批共用，间隔 >5min 或跨任务再建，08 §4.4）。
 
 ## 7. 子 Agent 调度器（session/loop_runner + tools/dispatcher）

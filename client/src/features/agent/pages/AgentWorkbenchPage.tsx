@@ -824,6 +824,8 @@ export function AgentWorkbenchPage() {
     disabled: composerState.disabled,
     disabledHint: composerState.hint,
     canStop,
+    // 运行中/子任务执行中=补充指令形态（D49 steer）：输入可用、发送钮「补充」
+    steer: composerState.steer,
     // 发送即强制吸底（2026-12-01 用户口径：用户新发消息一定拉到最底——覆盖上滚
     // 浏览历史中发送的场景；先行翻 stick 标志，提问行落流后 RO/轮询跟随自然接管）。
     // 编辑态（2026-12-03）发送=回退目标消息及其后全部回答再按新文本重发；
@@ -836,8 +838,9 @@ export function AgentWorkbenchPage() {
       pinBottom();
       if (editingHere) return submitEdit(activeSessionId ?? '', text, attachments);
       // 返回 Promise 给 Composer：拒绝时 Composer 还原草稿（catch 吞掉——撤回+系统行
-      // 已在 store withdrawRejectedMessage 做，这里只防 unhandled rejection）
-      return sendText(text, attachments).catch(() => false);
+      // 已在 store withdrawRejectedMessage 做，这里只防 unhandled rejection）。
+      // 发出即 true（受理形态 turn/steer 由 store 回写乐观行，Composer 不关心）
+      return sendText(text, attachments).then(() => true).catch(() => false);
     },
     onStop: stopActive,
     notice: editingHere ? (

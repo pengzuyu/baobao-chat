@@ -105,7 +105,14 @@ fn collect_private_key_blocks(input: &str, out: &mut Vec<(usize, usize)>) {
     while let Some(rel) = input[from..].find("-----BEGIN") {
         let start = from + rel;
         // BEGIN 行内必须声明 PRIVATE KEY，普通 CERTIFICATE/PUBLIC KEY 不在打码范围
-        let head_end = (start + 80).min(bytes.len());
+        // 80 字节窗口须落在字符边界：截断点落进多字节字符时向后取整到该字符
+        // 结束（只扩不缩——私钥类型声明紧跟中文标点时不能被截掉）。2026-12-14
+        // 现场：读本文件自身（源码里块标记之后紧跟中文注释）必 panic「byte index
+        // 345 is not a char boundary」，回合线程直接死亡=会话卡死、停止无效
+        let mut head_end = (start + 80).min(bytes.len());
+        while !input.is_char_boundary(head_end) {
+            head_end += 1;
+        }
         let head = &input[start..head_end];
         let is_private = head.contains("PRIVATE KEY");
         if !is_private {
@@ -315,6 +322,37 @@ mod tests {
             mask("-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"),
             "-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----"
         );
+    }
+
+    /// 块头 80 字节窗口截断点落在多字节字符中间不得 panic，且类型声明仍须识别
+    /// （2026-12-14 现场：读本文件自身——块标记之后 80 字节内正好是中文注释——
+    /// 回合线程 panic 死亡，会话永久「运行中」）。标记字面量拼装，避免源码自身
+    /// 被打码
+    #[test]
+    fn private_key_head_window_is_char_boundary_safe() {
+        let begin = ["-----", "BEGIN "].concat();
+        let kind = ["PRIVATE", "KEY"].join(" ");
+        // "-----BEGIN "(11) + 类型声明(11) + 56 个 ASCII = 78，全角括号占 78..81 →
+        // start+80 落在 '）' 中间（改动前 &input[start..80] 直接 panic）
+        let mut input = begin.clone();
+        input.push_str(&kind);
+        input.push_str(&"x".repeat(56));
+        input.push('）');
+        input.push_str("-----\nMIIEow\n-----END ");
+        input.push_str(&kind);
+        input.push_str("-----\n");
+        let masked = mask(&input);
+        assert!(!masked.contains("MIIEow"), "私钥块应被打码: {masked}");
+        assert!(masked.contains("***"));
+        // 同款窗口但类型是证书 → 不打码（扩窗不改变判定语义）
+        let mut cert = begin;
+        cert.push_str("CERTIFICATE");
+        cert.push_str(&"y".repeat(56));
+        cert.push('）');
+        cert.push_str("-----\nMIIB\n-----END CERTIFICATE-----\n");
+        assert_eq!(mask(&cert), cert);
+        // 现场原样：给本文件源码脱敏（块标记之后 80 字节内是中文注释）不再 panic
+        let _ = mask(include_str!("masking.rs"));
     }
 
     #[test]

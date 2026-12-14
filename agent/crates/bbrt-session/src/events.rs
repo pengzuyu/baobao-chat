@@ -205,6 +205,13 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<bbrt_protocol::ErrorDetail>,
     },
+    /// steer.event（D49 steer：运行中补充指令的处置通知）。injected=已在步界
+    /// 注入模型输入（seqs=本次合并注入的序号）；dropped=停止/错误收口清队丢弃
+    SteerEvent {
+        session_id: String,
+        state: bbrt_protocol::SteerState,
+        seqs: Vec<u64>,
+    },
     /// 回合内自动重试通知（2026-12-02 回合韧性）：某一步模型请求瞬时失败，会话
     /// 循环按退避重发同一请求。reset=true=失败那次已向界面流出过半截内容，前端
     /// 丢弃本步尾部未闭合流式段后接新内容（不落 WAL：重试成功属瞬时过程噪音，

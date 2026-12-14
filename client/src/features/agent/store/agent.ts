@@ -25,7 +25,7 @@ import type {
   TurnUsage,
 } from '../bridge/types';
 import { DEFAULT_PERMISSION_MODE, isBlockedStatus, parseErrorDetail, parseToolArgs } from '../bridge/types';
-import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage } from '../bridge/types';
+import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage, SendResult } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
 import { DEFAULT_MODEL_KEY, isModelPrefStale, readModelPref, resolveRememberedModel, writeModelPref, modelLabelOfRef } from '../utils/modelPref';
@@ -60,6 +60,11 @@ export type StreamItem =
        *  （sendTextTo，落流卡覆盖）；workbench=工作台发送（sendText，不落卡）。
        *  历史回填/子 agent 流不带＝未知，EmbeddedAgentSync 按「非 im 不落」保守处理 */
       origin?: 'im' | 'workbench';
+      /** 运行中补充指令（D49 steer）：回合活跃期发送的消息按补充受理——不打断在跑
+       *  回合、步界注入。带此标记的 user 条目不开新回合（groupTurns 归入当前回合
+       *  过程区按序渲染），也不参与回合打点（turnDoneAt/llmCalls 打最后一个非补充
+       *  user）。seq=RT 受理序号（受理回执前 -1）；state=注入/丢弃通知到达后回填 */
+      steer?: { seq: number; state?: 'injected' | 'dropped' };
     }
   | { kind: 'agentText'; key: string; text: string; streaming: boolean }
   | { kind: 'reasoning'; key: string; text: string; streaming: boolean }
@@ -331,9 +336,12 @@ interface AgentState {
    *  流/模型表/右坞 tab 全清；activeSessionId 命中删除对象置 null（页面导航离开） */
   deleteSession: (sessionId: string) => Promise<void>;
   /** 定向发送（D18：embedded 会话由 im 侧显式指定 sessionId，不依赖 activeSessionId；
-   *  首条用户消息自动派生标题（占位判定 + renameSession 落库）） */
-  sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[], localQId?: string) => Promise<void>;
-  sendText: (text: string, attachments?: AttachmentPayload[]) => Promise<void>;
+   *  首条用户消息自动派生标题（占位判定 + renameSession 落库））。
+   *  返回受理形态（D49 steer）：steer=回合活跃期按补充指令受理（IM 本地提问气泡
+   *  据此带角标）；turn=新回合；undefined=空消息未发 */
+  sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[], localQId?: string) => Promise<'turn' | 'steer' | undefined>;
+  /** 工作台发送；返回受理形态同 sendTextTo（D49） */
+  sendText: (text: string, attachments?: AttachmentPayload[]) => Promise<'turn' | 'steer' | undefined>;
   respondPermission: (requestId: string, decision: 'allow' | 'deny', scope?: GrantScope, editedArgs?: Record<string, unknown>) => void;
   /** D20 澄清回答（全流按 questionId 扫描置终态 + bridge 下发） */
   respondClarify: (questionId: string, answers: string[], freeText?: string) => void;
@@ -667,6 +675,24 @@ const TRUNCATED_HINT = '回复达到输出长度上限被截断，可回复「�
  *  看着像正常说完，没有任何「被你停掉」的标记） */
 const INTERRUPTED_HINT = '已停止：你手动中断了本轮，可继续追问';
 
+/** 补充指令未处理提示文案（单源：直播 steer.event{dropped} 与重开回放 steerDropped 行
+ *  共用——D49：停止/出错收口时仍在队列的补充被丢弃，可见丢弃优于不可见排队） */
+export const steerDroppedHint = (count: number): string => `${count} 条补充指令未处理`;
+
+/** 补充行角标文案（D49）：无 state=已受理等步界注入 / injected=已注入当前回答 /
+ *  dropped=收口时被丢弃 */
+export const steerPillText = (state?: 'injected' | 'dropped'): string =>
+  state === 'injected' ? '已生效' : state === 'dropped' ? '未处理' : '补充';
+
+/** 回合活跃期（D49 steer 受理口径）：此期间到达的 user.message 按补充指令受理。
+ *  门控等待期（waiting_*）工作台无输入入口，IM 发来的由 RT 分流、客户端只按回执补标记 */
+function isSteerStatus(status: SessionStatus | undefined): boolean {
+  return status === 'running' || status === 'subagent_fanout';
+}
+
+/** 受理回执前的乐观补充标记（seq=-1 占位；回执后 settleSteerRow 回填真实序号） */
+const STEER_PENDING: { seq: number } = { seq: -1 };
+
 /** 上下文压缩提示文案（单源：直播 compactionEvent 与重开回放 compaction 行共用——
  *  2026-12-03：压缩是步间同步调用，此前完全无 UI，界面静止=「回答像断掉」观感的
  *  主构成）。2026-12-06 压缩重做后分两种方式：prune=只清理早期工具输出（不调
@@ -724,7 +750,10 @@ function voidPendingGates(list: StreamItem[]): StreamItem[] {
 function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamItem {
   switch (it.kind) {
     case 'user':
-      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls };
+      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls, steer: it.steer };
+    // 补充指令丢弃提示（D49）：重开回放与直播 steer.event{dropped} 同文案单源
+    case 'steerDropped':
+      return { kind: 'system', key: `h-sd${i}`, text: steerDroppedHint(it.count) };
     case 'assistant':
       return { kind: 'agentText', key: `h-a${i}`, text: it.text, streaming: false };
     case 'reasoning':
@@ -910,11 +939,12 @@ function closeStreaming(items: StreamItem[]): StreamItem[] {
 
 /** 本回合 LLM 调用计数 +1（stream.done=一次模型响应完成）：记在最后一个 user 条目
  *  上（回合级属性，与 turnDoneAt 同款挂法）。流里没有 user 条目（外部驱动回合、
- *  补行尚未到达）返回原数组不挂账 */
+ *  补行尚未到达）返回原数组不挂账。补充行（D49 steer）是回合内条目不算「回合的
+ *  user」——补充后模型多跑的调用仍记在原提问行 */
 function bumpLlmCalls(items: StreamItem[]): StreamItem[] {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const it = items[i];
-    if (it.kind === 'user') {
+    if (it.kind === 'user' && !it.steer) {
       const next = [...items];
       next[i] = { ...it, llmCalls: (it.llmCalls ?? 0) + 1 };
       return next;
@@ -933,13 +963,14 @@ function dropTrailingText(items: StreamItem[]): StreamItem[] {
 }
 
 /** 回合收口打点（2026-11-11）：终态 stateChanged 时给最后一个 user 条目盖
- *  turnDoneAt（覆盖式，终值=最后收口时刻）。无 user 条目（纯事件流）不动 */
+ *  turnDoneAt（覆盖式，终值=最后收口时刻）。补充行（D49 steer）不算——打最后一个
+ *  **非补充** user，回合用时/LLM 调用数不被补充行重置。无 user 条目（纯事件流）不动 */
 function stampTurnDone(streams: Record<string, StreamItem[]>, sessionId: string): Record<string, StreamItem[]> {
   const list = streams[sessionId];
   if (!list) return streams;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const it = list[i];
-    if (it.kind === 'user') {
+    if (it.kind === 'user' && !it.steer) {
       const next = [...list];
       next[i] = { ...it, turnDoneAt: Date.now() };
       return { ...streams, [sessionId]: next };
@@ -1031,6 +1062,30 @@ function withdrawRejectedMessage(sid: string, optimisticKey: string, err: unknow
   }));
 }
 
+/** 受理回执回写乐观提问行（D49 steer）：mode=steer → 标为补充行并回填 seq（预判未命中
+ *  ——IM 门控等待期发送、会话行状态滞后——也在此补标记）；mode=turn → 去掉预判的
+ *  补充标记（回合恰好结束，成了新回合）。行已不在流里（被拒撤回）不动 */
+function settleSteerRow(sid: string, optimisticKey: string, res: SendResult): void {
+  useAgentStore.setState((s) => {
+    const list = s.streams[sid];
+    const idx = list ? list.findIndex((it) => it.key === optimisticKey) : -1;
+    if (!list || idx < 0) return s;
+    const it = list[idx];
+    if (it.kind !== 'user') return s;
+    const next = [...list];
+    if (res.mode === 'steer') {
+      next[idx] = { ...it, steer: { seq: res.seq } };
+    } else if (it.steer) {
+      const plain = { ...it };
+      delete plain.steer;
+      next[idx] = plain;
+    }
+    return next[idx] === it ? s : { streams: { ...s.streams, [sid]: next } };
+  });
+  // 补充不触发 running：登记留着会让下一个外部驱动回合的提问行对账被误跳过
+  if (res.mode === 'steer') localTurns.delete(sid);
+}
+
 /** 回合开始对账提问气泡：外部驱动回合（外部智能体/CLI/定时任务，含对既有会话的
  *  续聊）流里没有本轮 user 行 → 按 WAL 历史的 user 行数补齐尾部差额（本地发送路径
  *  已乐观上屏，行数相等即无操作）。流尚未初始化（从未打开/刚补发现的外部会话）先走
@@ -1062,6 +1117,7 @@ async function backfillTurnUserLine(sid: string): Promise<void> {
       // 补行前的调用次数从 WAL 快照带出（此前 stream.done 因流里没有 user 条目未挂账），
       // 补行后的继续由 stream.done 累加
       llmCalls: it.llmCalls,
+      steer: it.steer,
     }));
     return { streams: { ...s.streams, [sid]: [...list.slice(0, at), ...lines, ...list.slice(at)] } };
   });
@@ -1309,25 +1365,30 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
     // 乐观上屏（与 sendText 同款；embedded 会话在 im 聊天卡消费，工作台打开时同样可见）
     // origin=im：EmbeddedAgentSync 只落流聊天页发起的回合（工作台发起不进 IM 消息流）
-    // 本地回合登记（回合开始的提问行对账据此跳过）；IPC 失败作废
+    // 本地回合登记（回合开始的提问行对账据此跳过）；IPC 失败作废。
+    // 会话活跃期预判为补充行（D49 steer；受理回执为准，见 settleSteerRow）
     const optimisticKey = nextKey('u');
+    const steer = isSteerStatus(get().sessions.find((m) => m.id === sid)?.status);
     set((s) => ({
-      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'im', attachments, localQId }] },
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'im', attachments, localQId, ...(steer ? { steer: STEER_PENDING } : {}) }] },
       sessions: touchSession(s.sessions, sid, {}),
     }));
     localTurns.add(sid);
+    let res: SendResult;
     try {
-      await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
+      res = await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
     } catch (err) {
       localTurns.delete(sid);
       withdrawRejectedMessage(sid, optimisticKey, err);
       throw err;
     }
+    settleSteerRow(sid, optimisticKey, res);
     // 首条用户消息自动命名（2026-11-11：标题以用户所问为准，对齐 zcode 感觉）。
     // 仅占位标题会话（'新会话'/'会话 n'/老数据 title=session_id）——embedded
     // 来源名等显式标题不被覆盖。失败静默（标题为辅链路，不阻断消息）。
     // 引用块剥离（2026-12-01）：标题取用户问题本身，不带 [引用消息…] 标记前缀
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
+    return res.mode;
   },
 
   sendText: async (text, attachments) => {
@@ -1335,21 +1396,26 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     if (!sid || (!text.trim() && !(attachments ?? []).length)) return;
     const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
     // 乐观上屏（D08：agent_input 发送后 UI 乐观追加）；origin=workbench 不落 IM 卡；
-    // 附件随条目上屏（气泡附件段；历史回放从 WAL attachments 同构渲染）
+    // 附件随条目上屏（气泡附件段；历史回放从 WAL attachments 同构渲染）。
+    // 会话活跃期预判为补充行（D49 steer；受理回执为准，见 settleSteerRow）
     const optimisticKey = nextKey('u');
+    const steer = isSteerStatus(get().sessions.find((m) => m.id === sid)?.status);
     set((s) => ({
-      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'workbench', attachments }] },
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'workbench', attachments, ...(steer ? { steer: STEER_PENDING } : {}) }] },
       sessions: touchSession(s.sessions, sid, {}),
     }));
     localTurns.add(sid);
+    let res: SendResult;
     try {
-      await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
+      res = await bridge.sendMessage(sid, text, get().thinkLevel, attachments);
     } catch (err) {
       localTurns.delete(sid);
       withdrawRejectedMessage(sid, optimisticKey, err);
       throw err;
     }
+    settleSteerRow(sid, optimisticKey, res);
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
+    return res.mode;
   },
 
   startEditMessage: (sid, item) => {
@@ -1932,9 +1998,34 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           }
           const list = streams[event.sessionId] ?? [];
           const last = list.length > 0 ? list[list.length - 1] : undefined;
-          return last && last.kind !== 'user'
+          // 流尾是补充行（D49 steer）不算「裸 user」：它不开回合，回合已真实收口
+          return last && (last.kind !== 'user' || !!last.steer)
             ? { sessions, streams: stampTurnDone(streams, event.sessionId), unreadBySession }
             : { sessions, streams, unreadBySession };
+        }
+        // 补充指令注入/丢弃（D49 steer.event）：按 seq 回填乐观行的角标状态；seq 未命中
+        // （回执前到达/外部端发送）按顺序标最早的待定补充行。丢弃另落流尾系统行
+        // （与回放 steerDropped 同文案单源）——可见丢弃优于不可见排队
+        case 'steerEvent': {
+          const list = s.streams[event.sessionId];
+          if (!list) return s;
+          const state = event.state;
+          const next = [...list];
+          const pendingIdx = (seq?: number) =>
+            next.findIndex((it) => it.kind === 'user' && !!it.steer && it.steer.state === undefined && (seq === undefined || it.steer.seq === seq));
+          let marked = 0;
+          for (const seq of event.seqs) {
+            let idx = pendingIdx(seq);
+            if (idx < 0) idx = pendingIdx();
+            if (idx < 0) continue;
+            const it = next[idx];
+            if (it.kind !== 'user' || !it.steer) continue;
+            next[idx] = { ...it, steer: { seq: it.steer.seq, state } };
+            marked += 1;
+          }
+          if (marked === 0) return s;
+          if (state === 'dropped') next.push({ kind: 'system', key: nextKey('sys'), text: steerDroppedHint(marked) });
+          return { streams: { ...s.streams, [event.sessionId]: next } };
         }
         case 'toolCall': {
           const list = s.streams[event.sessionId] ?? [];
@@ -2297,19 +2388,20 @@ export function selectPendingClarifies(items: StreamItem[]): Array<Extract<Strea
   return items.filter((it): it is Extract<StreamItem, { kind: 'clarify' }> => it.kind === 'clarify' && it.answer === null);
 }
 
-/** 输入区禁用规则（D08 §3.3：暂停/等待审批/运行中均不可发；ended 终态） */
-export function composerDisabledFor(status: SessionStatus | undefined): { disabled: boolean; hint?: string } {
+/** 输入区禁用规则（D08 §3.3：等待审批/提问不可发；ended 终态可复活）。运行中/子任务
+ *  执行中可发——按补充指令受理（D49 steer：不打断在跑回合，steer=true 时 Composer
+ *  切「补充」形态：placeholder/发送钮文案），停止钮并排保留 */
+export function composerDisabledFor(status: SessionStatus | undefined): { disabled: boolean; hint?: string; steer?: boolean } {
   switch (status) {
     case undefined:
       return { disabled: true };
     case 'running':
-      return { disabled: true, hint: 'Agent 处理中，可点停止中断' };
+    case 'subagent_fanout':
+      return { disabled: false, steer: true, hint: '补充指令：运行中发送将注入当前任务，不打断' };
     case 'waiting_permission':
       return { disabled: true, hint: '等待你的审批…' };
     case 'waiting_clarify':
       return { disabled: true, hint: 'Agent 在等你回答提问…' };
-    case 'subagent_fanout':
-      return { disabled: true, hint: '子任务执行中…' };
     case 'paused':
       // 暂停入口已移除（2026-11-11）；步数上限 2026-12-01 软化后主循环已无
       // paused 生产者——分支保留防 mock 演示/旧会话镜像残留

@@ -15,6 +15,9 @@
  * - 计划（D42 §4.8）：todo 工具卡不进过程区；计划状态只在会话动态入口展示
  *   （D43，头部右上角固定可见，不随流滚走）——回合内计划记录块已删（2026-12-26
  *   用户：右上角已有，聊天记录里不用每次有计划就显示一遍）
+ * - 补充指令行（D49 steer）：回合运行中发的消息是回合内条目（groupTurns 不开回合），
+ *   按序进过程区（SteerRow：虚线边框+「补充」pill）；最终回答仍=最后一个 agentText，
+ *   回合统计打在回合起点 user 上不受补充行影响
  * - memo 逐条引用比较（appendDelta 保旧条目引用稳定是前提，2026-11-11 卡顿口径延续）
  */
 
@@ -32,6 +35,7 @@ import { ReasoningBlock } from '../../../../shared/components/ReasoningBlock';
 import { PermissionCard, type PermissionDecision } from '../PermissionCard';
 import { ClarifyCard, type ClarifySubmit } from '../ClarifyCard';
 import { SubagentCard } from '../SubagentCard';
+import { SteerRow } from './SteerRow';
 import { RecordRow, recordEntries } from './RecordRow';
 import { TypingState } from '../TypingState';
 import { ModelErrorCard } from './ModelErrorCard';
@@ -232,6 +236,9 @@ export function renderStreamItems(
 
   return items.map((item) => {
     switch (item.kind) {
+      // 补充指令行（D49 steer）：回合内按序落位的过程行（不开回合），虚线+「补充」pill
+      case 'user':
+        return <SteerRow key={item.key} item={item} />;
       case 'reasoning':
         return <ReasoningBlock key={item.key} text={item.text} streaming={item.streaming} />;
       case 'tool':

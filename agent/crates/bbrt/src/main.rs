@@ -27,6 +27,7 @@ use bbrt_hostapi::handshake;
 use bbrt_hostapi::{IdGen, RuntimeHandler, StdioTransport};
 use bbrt_memory::MemoryEngine;
 use bbrt_protocol::{Envelope, HostToRuntime, RuntimeToHost, AUD_CORP};
+use bbrt_session::manager::SteerOutcome;
 use bbrt_session::{LoopDeps, SessionManager, StartParams};
 use bbrt_store::Store;
 
@@ -478,7 +479,7 @@ fn dispatch(
             text,
             attachments,
             thinking,
-            ..
+            slash,
         } => {
             // 协议 Attachment → 上下文 AttachmentRef（字段同构，纯搬运）
             let atts: Vec<bbrt_context::AttachmentRef> = attachments
@@ -494,6 +495,34 @@ fn dispatch(
                     mime: a.mime.clone(),
                 })
                 .collect();
+            // D49 steer 分流（决策②/⑩）：回合进行中到达的非斜杠消息受理为补充
+            // 指令（入队、不打断在跑工具，步界注入）——判定与入队在同一把 runner
+            // 锁下；斜杠命令是控制动作不是任务补充，照旧走新回合（运行中 Busy 8001）
+            if slash.as_deref().unwrap_or("").is_empty() {
+                match mgr.steer(&session_id, &text, &atts) {
+                    Ok(SteerOutcome::Accepted(seq)) => {
+                        return Some(RuntimeToHost::SteerAccepted {
+                            session_id,
+                            seq,
+                        });
+                    }
+                    Err(bbrt_session::ManagerError::SteerQueueFull) => {
+                        return Some(RuntimeToHost::Error {
+                            code: 8014,
+                            message: bbrt_session::ManagerError::SteerQueueFull.to_string(),
+                            fatal: false,
+                            session_id: Some(session_id),
+                            turn: None,
+                            detail: None,
+                        });
+                    }
+                    Ok(SteerOutcome::NotRunning | SteerOutcome::NotFound) => {
+                        // 空闲/未装载 → 新回合（NotFound 走下方复活路径）
+                    }
+                    // Err 只剩队列满（上方已处理）；防御性兜底同走新回合
+                    Err(_) => {}
+                }
+            }
             let mgr2 = mgr.clone();
             let store2 = store.clone();
             let sid = session_id.clone();
@@ -530,7 +559,8 @@ fn dispatch(
                 };
                 let _ = report;
             });
-            // 回执=状态镜像（协议无独立 ack 变体，D11 §4 user.message"接受入队"）
+            // 回执=状态镜像（D11 §4 user.message"接受入队"）。D49 起不再恒 queued：
+            // 回合进行中受理为补充指令时已在上方返回 steer.accepted（不 spawn 线程）
             Some(RuntimeToHost::SessionStateReport {
                 session_id,
                 state: bbrt_protocol::SessionState::Running,

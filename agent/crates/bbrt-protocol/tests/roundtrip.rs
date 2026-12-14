@@ -12,7 +12,7 @@ use bbrt_protocol::{
     McpTransportWire, MemoryListItem, MemoryScope, ModelProviderModelWire, ModelProviderWire,
     ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProbeError, ProbeStatus,
     ProtocolError, RenewReason, ResolvedDecision, RiskLevel, RuntimeToHost, SessionState,
-    StreamChannel, SubagentPhase, SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason,
+    SteerMark, SteerState, StreamChannel, SubagentPhase, SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason,
     TurnEndInfo, Usage, UsageTotals, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
@@ -327,6 +327,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
                 turn_done_at: None,
                 attachments: vec![],
                 llm_calls: None,
+                steer: None,
             }],
         },
         RuntimeToHost::SessionStateReport {
@@ -346,6 +347,21 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
         // 2026-11-11 标题/中断回执
         RuntimeToHost::SessionInterrupted {
             session_id: "sess-1".into(),
+        },
+        // D49 steer：补充指令受理回执 + 处置通知（injected/dropped 同变体）
+        RuntimeToHost::SteerAccepted {
+            session_id: "sess-1".into(),
+            seq: 3,
+        },
+        RuntimeToHost::SteerEvent {
+            session_id: "sess-1".into(),
+            state: SteerState::Injected,
+            seqs: vec![3, 4],
+        },
+        RuntimeToHost::SteerEvent {
+            session_id: "sess-1".into(),
+            state: SteerState::Dropped,
+            seqs: vec![5],
         },
         RuntimeToHost::SessionRenamed {
             session_id: "sess-1".into(),
@@ -455,8 +471,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        36,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result + 2026-12-12 subagent.trace reasoning"
+        39,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result + 2026-12-12 subagent.trace reasoning + D49 steer.accepted/steer.event"
     );
     for msg in &all {
         roundtrip(msg);
@@ -1355,6 +1371,65 @@ fn golden_session_state_report_names() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn golden_steer_messages_and_history_mark() {
+    // D49 steer：回执与处置通知的 wire 形态（camelCase 字段；state 小写枚举值）
+    golden(
+        &RuntimeToHost::SteerAccepted {
+            session_id: "sess-1".into(),
+            seq: 7,
+        },
+        json!({"type":"steer.accepted","sessionId":"sess-1","seq":7}),
+    );
+    golden(
+        &RuntimeToHost::SteerEvent {
+            session_id: "sess-1".into(),
+            state: SteerState::Injected,
+            seqs: vec![7, 8],
+        },
+        json!({"type":"steer.event","sessionId":"sess-1","state":"injected","seqs":[7,8]}),
+    );
+    golden(
+        &RuntimeToHost::SteerEvent {
+            session_id: "sess-1".into(),
+            state: SteerState::Dropped,
+            seqs: vec![9],
+        },
+        json!({"type":"steer.event","sessionId":"sess-1","state":"dropped","seqs":[9]}),
+    );
+    // 历史条目：受理未处置（state 缺省不出键）/ 已注入 / 已丢弃；普通提问不出 steer 键
+    golden(
+        &HistoryItem::User {
+            text: "别用 sed 了".into(),
+            ts: Some(1_000),
+            turn_done_at: Some(8_000),
+            attachments: vec![],
+            llm_calls: None,
+            steer: Some(SteerMark { seq: 7, state: None }),
+        },
+        json!({"kind":"user","text":"别用 sed 了","ts":1000,"turnDoneAt":8000,"steer":{"seq":7}}),
+    );
+    golden(
+        &HistoryItem::User {
+            text: "别用 sed 了".into(),
+            ts: Some(1_000),
+            turn_done_at: Some(8_000),
+            attachments: vec![],
+            llm_calls: None,
+            steer: Some(SteerMark { seq: 7, state: Some(SteerState::Injected) }),
+        },
+        json!({"kind":"user","text":"别用 sed 了","ts":1000,"turnDoneAt":8000,"steer":{"seq":7,"state":"injected"}}),
+    );
+    let plain: HistoryItem =
+        serde_json::from_str(r#"{"kind":"user","text":"旧消息","ts":1000}"#).unwrap();
+    assert!(matches!(plain, HistoryItem::User { steer: None, .. }));
+    // 丢弃后的系统提示行（steer.dropped WAL 行投影；count=本行条数，文案在前端）
+    golden(
+        &HistoryItem::SteerDropped { count: 2 },
+        json!({"kind":"steerDropped","count":2}),
+    );
+}
+
+#[test]
 fn unknown_message_type_fails_decode_but_not_panics() {
     // D11 §4：未知 type → 忽略+计数上报（调用方决策）。此处仅保证可判别不 panic。
     let res: Result<HostToRuntime, _> = serde_json::from_str(r#"{"type":"future.thing","x":1}"#);
@@ -1669,6 +1744,7 @@ fn golden_session_history_messages() {
                     turn_done_at: Some(8_000),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Reasoning {
                     text: "先看超时阈值再查连接池".into(),
@@ -1913,6 +1989,7 @@ fn golden_history_user_attachments() {
             turn_done_at: Some(8_000),
             attachments: vec![sample_attachment(AttachmentKind::Image)],
             llm_calls: None,
+            steer: None,
         },
         json!({"kind":"user","text":"帮我看这张图","ts":1000,"turnDoneAt":8000,
                "attachments":[{"path":"/Users/u/Desktop/截图.png","kind":"image","name":"截图.png",
@@ -1927,6 +2004,7 @@ fn golden_history_user_attachments() {
             turn_done_at: Some(8_000),
             attachments: vec![],
             llm_calls: Some(17),
+            steer: None,
         },
         json!({"kind":"user","text":"17 次调用","ts":1000,"turnDoneAt":8000,"llmCalls":17}),
     );

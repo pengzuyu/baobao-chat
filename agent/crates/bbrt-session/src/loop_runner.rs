@@ -8,6 +8,7 @@
 //! respond_permission 经 channel 注入，不超时等待（2026-11-25 拍板：
 //! 审批不会发生过期，与 clarify 同款；用户中断/拒绝才收口）。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -45,6 +46,73 @@ const RETRY_POLL: Duration = Duration::from_millis(200);
 /// run_command 同步等待阈值（hybrid：到点未完不杀，自动转后台返回任务 id
 /// 保住执行进度——对齐 Claude Code「超时转后台」；用户拍板 300s 保持现状口径）
 pub(crate) const BG_SWITCH_AFTER_SECS: u64 = 300;
+
+/// 运行中补充指令（D49 steer）进入模型历史的 user 轮前缀。自描述、不是 harness
+/// 提醒——**不带** [`HARNESS_NOTE_PREFIX`]：它是真实用户消息，压缩找「最新用户
+/// 意图」（latest_user_anchor）时应取到它
+pub const STEER_PREFIX: &str = "[用户补充指令 — 用户在你执行本任务期间发来的最新要求，与原始请求同等效力：立即据此调整当前工作，不再适用的步骤直接放弃。历史中更早的补充指令已处理过，不要重复响应。]";
+
+/// 补充指令排队上限（每会话，D49 决策⑨）：超出同步拒 8014（防失控客户端）
+pub const STEER_QUEUE_CAP: usize = 16;
+
+/// 一条已受理的补充指令（D49 §3.1）：seq=会话内单调序号（复活会话从 WAL 最大
+/// seq 续），受理时已落 WAL `user.steer`
+#[derive(Debug, Clone)]
+pub struct PendingSteer {
+    pub seq: u64,
+    pub text: String,
+    pub attachments: Vec<bbrt_context::AttachmentRef>,
+}
+
+/// 会话级补充队列（D49 §3.1）：manager 受理 / runner 步界 drain 共享同一 Arc——
+/// 与 [`SessionRunner::interrupted`] 同一「runner 被 turn 线程取走期间仍可达」
+/// 模式，ManagedSession 单独持句柄
+#[derive(Default)]
+pub struct SteerQueue {
+    pending: Mutex<VecDeque<PendingSteer>>,
+    /// 下一个 seq（会话内单调；start 时按 WAL 既有 user.steer 最大 seq 续）
+    next_seq: AtomicU64,
+}
+
+impl SteerQueue {
+    /// 入队（调用方持 runner 锁判定「回合进行中」）；队满返回 None（D49 决策⑨：
+    /// 同步拒 8014）。返回分配到的 seq
+    pub fn push(
+        &self,
+        text: String,
+        attachments: Vec<bbrt_context::AttachmentRef>,
+    ) -> Option<u64> {
+        let mut q = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if q.len() >= STEER_QUEUE_CAP {
+            return None;
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        q.push_back(PendingSteer { seq, text, attachments });
+        Some(seq)
+    }
+
+    /// 排空队列（步界 / 清队调用；取走即出队）
+    pub fn drain(&self) -> Vec<PendingSteer> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 起始序号（复活会话按 WAL 续；全新会话从 1 起）
+    pub fn set_next_seq(&self, next: u64) {
+        self.next_seq.store(next, Ordering::Relaxed);
+    }
+}
 
 /// ETA 静态初值表毫秒（D16 §5/P1-6：滚动统计无样本时的兜底）
 pub(crate) fn static_eta_ms(kind: &str) -> i64 {
@@ -482,6 +550,9 @@ pub struct SessionRunner {
     delta_seq: AtomicU64,
     /// 紧急停止/暂停旗标（宿主置位；循环在事件与步间检查）
     pub interrupted: Arc<AtomicBool>,
+    /// 运行中补充指令队列（D49 steer；与 manager 的 ManagedSession 共享同一实例
+    /// ——runner 被 turn 线程取走期间受理仍可达）。raw runner 缺省独立队列
+    pub steer_q: Arc<SteerQueue>,
     permission_tx: Sender<PermissionResponse>,
     permission_rx: Receiver<PermissionResponse>,
     /// 澄清回执通道（D20 ask_user 阻塞等待；与审批通道分离——无超时，靠 recv 轮询中断）
@@ -900,6 +971,7 @@ impl SessionRunner {
             history: vec![],
             delta_seq: AtomicU64::new(0),
             interrupted: Arc::new(AtomicBool::new(false)),
+            steer_q: Arc::new(SteerQueue::default()),
             permission_tx: tx,
             permission_rx: rx,
             clarify_tx: ctx,
@@ -1096,9 +1168,7 @@ impl SessionRunner {
             reason: "user.message".into(),
         });
         if !attachments.is_empty() {
-            deps.tools
-                .register_attachments(&self.session_id, attachments);
-            self.image_cache.preload(attachments);
+            self.preload_attachments(deps, attachments);
         }
         // 失效引用自愈（先于模型登记：回落后的默认模型才是本轮生效的）
         self.heal_stale_model(deps);
@@ -1160,7 +1230,112 @@ impl SessionRunner {
             }
         }
 
-        self.run_steps(deps, &mut report, turn_started, thinking);
+        self.run_steps_guarded(deps, &mut report, turn_started, thinking);
+        self.finish_turn(deps, &mut report);
+        report
+    }
+
+    /// 附件随轮登记（首条消息与补充指令共用，D49 §3.2）：登记为用户显式授权
+    /// （工具层读这些路径不走读审批）+ 图片预载入缓存
+    fn preload_attachments(
+        &mut self,
+        deps: &LoopDeps,
+        attachments: &[bbrt_context::AttachmentRef],
+    ) {
+        if attachments.is_empty() {
+            return;
+        }
+        deps.tools
+            .register_attachments(&self.session_id, attachments);
+        self.image_cache.preload(attachments);
+    }
+
+    /// 排空补充队列并合并成一轮（D49 §3.2）：单条=前缀 + 正文；多条=每条前加
+    /// `#N ` 编号行。每次 drain 发 steer.event{injected} + WAL `steer.injected{seqs}`
+    /// ——与入史同一时刻，回放据此回写处置状态。空队列返回 None
+    pub fn drain_steers(&mut self, deps: &LoopDeps) -> Option<Round> {
+        let batch = self.steer_q.drain();
+        if batch.is_empty() {
+            return None;
+        }
+        let mut attachments: Vec<bbrt_context::AttachmentRef> = Vec::new();
+        let body = if batch.len() == 1 {
+            attachments.extend(batch[0].attachments.iter().cloned());
+            batch[0].text.clone()
+        } else {
+            let mut s = String::new();
+            for (i, p) in batch.iter().enumerate() {
+                s.push_str(&format!("#{} {}\n", i + 1, p.text));
+                attachments.extend(p.attachments.iter().cloned());
+            }
+            s.trim_end().to_string()
+        };
+        let seqs: Vec<u64> = batch.iter().map(|p| p.seq).collect();
+        self.preload_attachments(deps, &attachments);
+        emit(deps, &self.session_id, |id| SessionEvent::SteerEvent {
+            session_id: id,
+            state: bbrt_protocol::SteerState::Injected,
+            seqs: seqs.clone(),
+        });
+        deps.wal.append(
+            &self.session_id,
+            "steer.injected",
+            &serde_json::json!({ "seqs": seqs }).to_string(),
+        );
+        Some(Round::User {
+            content: format!("{STEER_PREFIX}\n{body}"),
+            attachments,
+        })
+    }
+
+    /// 停止/错误收口时清空补充队列（D49 决策⑤）：发 steer.event{dropped} + WAL
+    /// `steer.dropped{seqs}`，不补发。正常收口不得调用（归还前检查续跑）
+    pub fn drop_steers(&mut self, deps: &LoopDeps) {
+        let batch = self.steer_q.drain();
+        if batch.is_empty() {
+            return;
+        }
+        let seqs: Vec<u64> = batch.iter().map(|p| p.seq).collect();
+        emit(deps, &self.session_id, |id| SessionEvent::SteerEvent {
+            session_id: id,
+            state: bbrt_protocol::SteerState::Dropped,
+            seqs: seqs.clone(),
+        });
+        deps.wal.append(
+            &self.session_id,
+            "steer.dropped",
+            &serde_json::json!({ "seqs": seqs }).to_string(),
+        );
+    }
+
+    /// 以排队的补充指令续跑一回合（D49 决策④ 归还前检查，manager 同线程调用）：
+    /// 写 `turn.start`（带 steer:true 区分续跑与新消息）、**不写 user.text**（文本已在
+    /// `user.steer` 行）、补充轮入史（drain 发 injected 事件 + WAL 行）、状态 running
+    /// （reason=user.steer）→ 跑 run_steps → finish_turn。thinking 沿用上一回合档位
+    pub fn run_turn_steer_continuation(&mut self, deps: &LoopDeps) -> TurnReport {
+        let mut report = TurnReport::default();
+        let turn_started = std::time::Instant::now();
+        self.interrupted.store(false, Ordering::Relaxed);
+        self.ineffective_compactions = 0;
+        self.state = state::accept_user_message(self.state).unwrap_or(SessionState::Running);
+        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+            session_id: id,
+            state: "running".into(),
+            reason: "user.steer".into(),
+        });
+        self.heal_stale_model(deps);
+        deps.tools
+            .set_session_model(&self.session_id, &self.current_model());
+        let steer_count = self.steer_q.len();
+        deps.wal.append(
+            &self.session_id,
+            "turn.start",
+            &serde_json::json!({ "steer": true, "steer_count": steer_count }).to_string(),
+        );
+        if let Some(round) = self.drain_steers(deps) {
+            self.history.push(round);
+        }
+        self.run_steps_guarded(deps, &mut report, turn_started, self.last_thinking);
         self.finish_turn(deps, &mut report);
         report
     }
@@ -1188,6 +1363,10 @@ impl SessionRunner {
                 report.interrupted = true;
                 break;
             }
+            // 注入点 A（D49 §3.2 步界 drain）：中断检查之后、compaction 判定之前——
+            // 此处 push 的 Round::User 既进 budget 计量也进压缩输入；模型流与工具
+            // 执行期间不排空（不打断在跑工具，补充等边界）。原始回合的首步队列为空
+            // MUTATION: no injection A
             // ⓪ 固定部分：触发线量的是整个请求（2026-12-08 起，见 bbrt_context::budget）
             // ——系统提示词、技能、项目、记忆索引、工具 schema 每个请求必带，判定之前
             // 先备好，② 组装直接复用。文本区块按自身预算截断后再估：超预算的部分
@@ -1749,6 +1928,21 @@ impl SessionRunner {
                 if finish == FinishReason::Length && !self.interrupted.load(Ordering::Relaxed) {
                     report.stop = TurnStop::Truncated;
                 }
+                // 注入点 B（D49 决策④ ④ 段续跑）：无工具收口时队列里还有补充 →
+                // drain 入史后 continue（回合内续跑，排在计划提醒/汇报兜底之前——
+                // 用户补充优先于运行时提醒；两个标记位不置，下一步仍可触发）。
+                // 只接 finish=stop：截断先按截断收口（report.stop 已记 Truncated，
+                // 续跑会把它盖掉；截断后的残留补充由归还前检查按续跑处理），
+                // 中断由归还前检查清队
+                if finish == FinishReason::Stop
+                    && !self.interrupted.load(Ordering::Relaxed)
+                    && !self.steer_q.is_empty()
+                {
+                    if let Some(round) = self.drain_steers(deps) {
+                        self.history.push(round);
+                        continue;
+                    }
+                }
                 // 计划未完成提醒（D42 §4.8）：本回合写过计划、收口时还有未完成项 →
                 // 在最终文本之后追加一条 user 轮提醒一次。最终文本以问号收尾=在等
                 // 用户，不打扰；上一回合留下的旧计划不在此列（plan_touched）
@@ -2140,6 +2334,109 @@ impl SessionRunner {
         report.stop = stop;
     }
 
+    /// run_steps 的 panic 兜底（2026-12-14 现场：结果脱敏截断落在多字节字符中间
+    /// panic，回合线程静默死亡——turn.end 永不发出、界面一直「运行中」、按「停止」
+    /// 只是立一面没人读的旗，只能重启应用；同类现场 sess_b2a5a262）。工具执行
+    /// 内部的 panic 在更内层已兜（pipeline catch_unwind / execute_interruptibly
+    /// 工作线程），这里是回合线程最后一道：panic 就地转回合级错误（8027 错误卡 +
+    /// turn.end + idle），会话可直接继续对话
+    fn run_steps_guarded(
+        &mut self,
+        deps: &LoopDeps,
+        report: &mut TurnReport,
+        turn_started: std::time::Instant,
+        thinking: Option<bbrt_protocol::ThinkingLevel>,
+    ) {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_steps(deps, report, turn_started, thinking);
+        }));
+        let Err(payload) = caught else {
+            return;
+        };
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "未知 panic".into());
+        eprintln!(
+            "[turn] session={} 回合线程 panic（已兜底为回合错误，会话可继续）: {msg}",
+            self.session_id
+        );
+        self.settle_dangling_tool_calls(deps);
+        self.fail_turn(
+            deps,
+            report,
+            8027,
+            format!(
+                "回合内部错误（panic）：{msg}。回合已收口，可直接继续发消息；同一操作反复触发请把这条报错发给开发者"
+            ),
+            TurnStop::ProtocolError,
+            false,
+            report.steps as u32,
+            None,
+        );
+    }
+
+    /// 回合异常终止后补齐悬空的工具调用（panic 发生在工具批中途：末轮 assistant 带
+    /// 多个 tool_calls，其后 Round::Tool 不全）——缺的按 id 补「未完成」结果并入
+    /// 事件/WAL/历史，与重启恢复的补齐口径一致（recovery.rs）；否则工具卡永远
+    /// 「执行中」，且下一轮请求带着没有结果的 tool_calls 被上游严格校验拒绝
+    fn settle_dangling_tool_calls(&mut self, deps: &LoopDeps) {
+        let Some(assistant_at) = self
+            .history
+            .iter()
+            .rposition(|r| matches!(r, Round::Assistant { .. }))
+        else {
+            return;
+        };
+        let tail = &self.history[assistant_at + 1..];
+        if tail
+            .iter()
+            .any(|r| matches!(r, Round::User { .. } | Round::Compaction { .. }))
+        {
+            return; // 已进入下一用户轮：没有悬空
+        }
+        let Round::Assistant { tool_calls, .. } = &self.history[assistant_at] else {
+            return;
+        };
+        let answered: std::collections::HashSet<&str> = tail
+            .iter()
+            .filter_map(|r| match r {
+                Round::Tool { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let pending: Vec<(String, String)> = tool_calls
+            .iter()
+            .filter(|tc| !answered.contains(tc.id.as_str()))
+            .map(|tc| (tc.id.clone(), tc.name.clone()))
+            .collect();
+        for (call_id, name) in pending {
+            let summary = "[被中断] 工具调用未完成（回合内部错误），需要时请重新执行";
+            emit(deps, &self.session_id, |id| SessionEvent::ToolResult {
+                session_id: id,
+                call_id: call_id.clone(),
+                ok: false,
+                summary: summary.into(),
+                truncated: false,
+                exit_code: None,
+                duration_ms: 0,
+                blocked_code: Some(8027),
+            });
+            deps.wal.append(
+                &self.session_id,
+                "tool.result",
+                &serde_json::json!({ "call_id": call_id, "ok": false, "summary": summary })
+                    .to_string(),
+            );
+            self.history.push(Round::Tool {
+                call_id,
+                name,
+                summary: summary.into(),
+            });
+        }
+    }
+
     /// 能否原样重发续跑（session.resume 的判定）：历史末轮是用户输入或工具结果
     /// （即轮到模型说话）——回合因 8011 中断时恰是此形态；回合正常完成后末轮是
     /// assistant。结构性判定而非记旗：会话重启从 WAL 恢复后同样成立
@@ -2183,13 +2480,19 @@ impl SessionRunner {
             "turn.start",
             &serde_json::json!({ "resumed": true }).to_string(),
         );
-        self.run_steps(deps, &mut report, turn_started, self.last_thinking);
+        self.run_steps_guarded(deps, &mut report, turn_started, self.last_thinking);
         self.finish_turn(deps, &mut report);
         Ok(report)
     }
     /// 回合收尾：状态迁移 + WAL turn.end（含停止原因）+ 状态事件。所有退出路径
     /// （完成/截断/步数耗尽/中断/各类错误）经此收口
     fn finish_turn(&mut self, deps: &LoopDeps, report: &mut TurnReport) {
+        // D49 决策⑤：停止/错误出口的残留补充丢弃（steer.dropped 行先于 turn.end
+        // 落盘——recover 以「turn.end 时仍挂起=受理后崩溃、未丢弃」区分）。步数
+        // 耗尽/截断/正常完成不在此列：归还前检查按续跑处理
+        if Self::turn_abandoned(report) {
+            self.drop_steers(deps);
+        }
         // 收尾状态：用户中断 → idle（可继续）；内部限制/错误 → paused；
         // 步数收口（2026-12-01 软化）→ idle（回「继续」接续）
         self.state = if report.paused && !report.interrupted {

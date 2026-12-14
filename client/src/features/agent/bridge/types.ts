@@ -163,7 +163,14 @@ export type HistoryItem =
       /** 本回合 LLM 调用数（回合内 assistant.done 行数；旧 WAL 行照常可算——按行数，
        *  不依赖行内字段。与直播 stream.done 次数同源同口径） */
       llmCalls?: number;
+      /** 运行中补充指令（D49 steer；user.steer 行投影，普通 user.text 行缺省）：
+       *  seq=会话内单调序号；state=injected 已注入当前回答 / dropped 未处理（停止或
+       *  出错收口时仍在队列）。缺省=尚未注入（旧 WAL/事件未到） */
+      steer?: { seq: number; state?: 'injected' | 'dropped' };
     }
+  /** 补充指令被丢弃（steer.dropped 行投影；D49）：紧跟在对应的补充 user 项之后，
+   *  客户端按 count 渲染「N 条补充指令未处理」系统行（与直播 steer.event 同文案单源） */
+  | { kind: 'steerDropped'; count: number }
   | { kind: 'assistant'; text: string }
   | { kind: 'reasoning'; text: string }
   | {
@@ -388,6 +395,10 @@ export type AgentEvent =
    *  detail=模型错误的结构化详情（2026-12-06，旧运行时不带） */
   | { type: 'error'; sessionId: string; code: number; message: string; fatal: boolean; turn?: TurnEndInfo; detail?: ErrorDetail }
   | { type: 'stateChanged'; sessionId: string; state: SessionStatus; reason?: string }
+  /** 运行中补充指令的注入/丢弃通知（steer.event UNT；D49）：seqs=本批涉及的补充
+   *  序号（agent_input 受理为 steer 时回执的 seq）。injected=已在步界注入当前回合；
+   *  dropped=停止/出错收口时仍在队列被丢弃（客户端另落「N 条补充指令未处理」系统行） */
+  | { type: 'steerEvent'; sessionId: string; state: 'injected' | 'dropped'; seqs: number[] }
   | {
       type: 'toolCall';
       sessionId: string;
@@ -486,6 +497,10 @@ export type AgentEvent =
           };
     }
 
+/** agent_input 受理结果（D49 steer 分流）：mode=turn 新回合；mode=steer 补充指令
+ *  （seq=会话内序号，steer.event 据此回填角标） */
+export type SendResult = { ok: true; mode: 'turn' } | { ok: true; mode: 'steer'; seq: number };
+
 /**
  * Agent 桥接接口：UI 只面对该接口（D08 §5.1 Tauri 命令表的前端封装）。
  * mock/tauri 双实现，getAgentBridge() 运行时选择。
@@ -506,13 +521,16 @@ export interface AgentBridge {
   /** 发送用户消息（agent_input；UI 乐观上屏，回复经 streamDelta 事件回流）；
    *  thinking 思考三档（2026-11-11 轮级生效）缺省=medium；
    *  attachments 附件（2026-11-26：本机路径引用，壳校验后透传 RT——图片走视觉
-   *  通道/读授权登记） */
+   *  通道/读授权登记）。
+   *  受理形态（D49 steer）：mode=turn 新回合；mode=steer 回合活跃期到达、按补充
+   *  指令受理（seq=会话内序号，对应后续 steer.event 的 seqs）——不打断在跑回合。
+   *  同步被拒（8014 排队过多等）照常抛错 */
   sendMessage(
     sessionId: string,
     text: string,
     thinking?: 'low' | 'medium' | 'high',
     attachments?: AttachmentPayload[],
-  ): Promise<void>;
+  ): Promise<SendResult>;
   /** 会话内切换模型（agent_switch_model：model 非空=直达引用 p:<id>:<model>；
    *  缺省=清引用回默认模型。回执 modelSwitched 事件。2026-11-26 单档化：档位参数退役） */
   switchModel(sessionId: string, model?: string): Promise<void>;

@@ -9,7 +9,7 @@
  * |---|---|---|
  * | listSessions() | `session_list` | `{ cursor?: string }` → `{ items: SessionRow[], next_cursor }`（agent_session 表读，updated_at 倒序） |
  * | startSession() | `agent_start_session` | `{ workspace_id?: string, form: 'workbench', mode: PermissionMode, model?: string }` → `{ session_id }` |
- * | sendMessage() | `agent_input` | `{ session_id, text, attachments?: [] }` → `{ ok: true }` |
+ * | sendMessage() | `agent_input` | `{ session_id, text, attachments?: [] }` → `{ ok: true, mode: 'turn'\|'steer', seq? }`（mode=steer：回合活跃期按补充指令受理，D49） |
  * | interrupt() | `agent_interrupt` | `{ session_id }` → `{ ok }`（2026-11-11 取代旧 pause/resume：中断当前轮，收口 idle） |
  * | resume() | `agent_resume` | `{ session_id }` → `{ ok }`（2026-12-02 回合续跑：上一回合中断后原样重发；已正常结束回 8002） |
  * | renameSession() | `agent_rename` | `{ session_id, title }` → `{ ok, title }`（标题落库+宿主缓存同步） |
@@ -30,6 +30,7 @@
  * - `permission.request` { session_id, request_id, tool, risk, reason, preview, options, expires_at }
  * - `permission.response` { session_id, request_id, decision, scope }
  * - `model.switched` { session_id, from, to, reason }
+ * - `steer.event` { session_id, state: injected|dropped, seqs }（D49 运行中补充指令注入/丢弃）
  * - `memory.saved` { session_id, name, title, type, updated }（D15 §2.4）
  */
 
@@ -51,7 +52,7 @@ import type {AgentBridge,
   RiskLevel,
   RunInfo,
   SessionStatus,
-  TurnUsage, TurnEndInfo, UsageTotals, RollbackUsage} from './types';
+  TurnUsage, TurnEndInfo, UsageTotals, RollbackUsage, SendResult} from './types';
 
 /** wire usage（snake_case）→ TurnUsage（D36：cached_tokens/model 可选，缺省=未知） */
 function mapTurnUsage(raw: { in?: number; out?: number; cached_tokens?: number; model?: string } | undefined): TurnUsage | undefined {
@@ -229,13 +230,16 @@ export class TauriAgentBridge implements AgentBridge {
     text: string,
     thinking?: 'low' | 'medium' | 'high',
     attachments?: AttachmentPayload[],
-  ): Promise<void> {
-    await invoke('agent_input', {
+  ): Promise<SendResult> {
+    // 壳侧 agent_input 已把 RT 回执分流（D49）：steer.accepted → {ok, mode:'steer', seq}；
+    // 新回合回执 → {ok, mode:'turn'}；error（8001/8014）invoke 抛错
+    const rep = await invoke<{ ok: boolean; mode: 'turn' | 'steer'; seq?: number }>('agent_input', {
       sessionId,
       text,
       thinking: thinking ?? null,
       attachments: attachments ?? null,
     });
+    return rep.mode === 'steer' ? { ok: true, mode: 'steer', seq: rep.seq ?? -1 } : { ok: true, mode: 'turn' };
   }
 
   async switchModel(sessionId: string, model?: string): Promise<void> {
@@ -376,6 +380,15 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         sessionId: sid,
         state: str(raw.state) as SessionStatus,
         reason: str(raw.reason) || undefined,
+      };
+    // D49 运行中补充指令注入/丢弃（steer.event）：壳已把 sessionId/seqs 归一为
+    // snake_case；state 只认 injected/dropped，其它值按 injected（前向兼容不丢通知）
+    case 'steer.event':
+      return {
+        type: 'steerEvent',
+        sessionId: sid,
+        state: raw.state === 'dropped' ? 'dropped' : 'injected',
+        seqs: Array.isArray(raw.seqs) ? raw.seqs.map((v) => num(v)) : [],
       };
     // RT 建会话只发 session.ready（内部即 Idle，无 starting→idle 迁移事件）；
     // 映射为 stateChanged idle（建会话投影已直接 idle，此处幂等兜底）

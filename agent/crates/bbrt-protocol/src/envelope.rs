@@ -592,6 +592,26 @@ pub struct TurnEndInfo {
     pub resumable: bool,
 }
 
+/// 补充指令（D49 steer）在模型历史里的处置状态。受理=尚在队列（None）；
+/// injected=已注入某一步的模型输入；dropped=因停止/错误收口被丢弃
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SteerState {
+    Injected,
+    Dropped,
+}
+
+/// 用户条目的补充指令标记（D49 §3.6；`HistoryItem::User.steer`，旧行缺省 None）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerMark {
+    /// 会话内单调序号（`steer.accepted` 回执同一值，前端据此把乐观行与事件对上）
+    pub seq: u64,
+    /// 处置状态（受理后尚未注入/丢弃时缺省）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<SteerState>,
+}
+
 /// 会话历史条目（session.history 回执；工作台打开会话加载聊天记录）。
 /// WAL 摘要级投影：user 原文 / assistant 原文 / 工具名+结果摘要；
 /// 审批·澄清卡是即时交互不入历史（WAL 不回放）。旧 WAL 行缺新字段时
@@ -620,6 +640,9 @@ pub enum HistoryItem {
         /// 产生响应时为 None
         #[serde(default, skip_serializing_if = "Option::is_none")]
         llm_calls: Option<u32>,
+        /// 运行中补充指令标记（D49 steer；`user.steer` WAL 行投影）。缺省=普通提问
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steer: Option<SteerMark>,
     },
     #[serde(rename = "assistant")]
     Assistant { text: String },
@@ -656,6 +679,11 @@ pub enum HistoryItem {
     /// 用户能看到上轮为何停在半路；文案在前端单源）
     #[serde(rename = "turnInterrupted")]
     TurnInterrupted,
+    /// 补充指令被丢弃（`steer.dropped` WAL 行投影；D49 决策⑤：停止/错误收口时未
+    /// 处理的运行中补充）。count=本行丢弃条数，文案在前端单源「{n} 条补充指令未处理」；
+    /// 与 turnInterrupted 同款回放提示
+    #[serde(rename = "steerDropped", rename_all = "camelCase")]
+    SteerDropped { count: u32 },
     /// 上下文压缩完成（compaction.done WAL 行投影；2026-12-03：压缩此前完全
     /// 无 UI——直播靠 compaction.event 瞬态条，重开凭此行还原「已压缩」灰条；
     /// 文案在前端单源；旧 WAL 行无此类型）。2026-12-06 起 recover 认带摘要正文
@@ -1539,6 +1567,21 @@ pub enum RuntimeToHost {
     /// session.interrupt 回执（2026-11-11；置旗即回，实际中断以 session.state 上行为准）
     #[serde(rename = "session.interrupted", rename_all = "camelCase")]
     SessionInterrupted { session_id: String },
+
+    /// user.message 被受理为运行中补充指令的回执（D49 steer；回合进行中到达的
+    /// 非斜杠消息入会话队列、不打断在跑工具）。只作请求回执——未受理时照旧回
+    /// `session.state{running, reason:"queued"}`；队列满回 Error 8014
+    #[serde(rename = "steer.accepted", rename_all = "camelCase")]
+    SteerAccepted { session_id: String, seq: u64 },
+
+    /// 补充指令处置通知（D49 steer）：injected=已在步界注入模型输入；
+    /// dropped=停止/错误收口时清队丢弃（不补发）。seqs=本次处置的补充序号
+    #[serde(rename = "steer.event", rename_all = "camelCase")]
+    SteerEvent {
+        session_id: String,
+        state: SteerState,
+        seqs: Vec<u64>,
+    },
 
     /// session.rename 回执（2026-11-11；落库后的最终标题）
     #[serde(rename = "session.renamed", rename_all = "camelCase")]

@@ -17,7 +17,7 @@ use bbrt_sec::gate::PermissionMode;
 use bbrt_store::SessionRow;
 
 use crate::events::SessionEvent;
-use crate::loop_runner::{LoopDeps, PermissionResponse, SessionRunner};
+use crate::loop_runner::{LoopDeps, PermissionResponse, SessionRunner, SteerQueue};
 use crate::state::SessionState;
 
 /// D19 会话工作区表（bin 装配共享给 tools 管线做按会话沙箱路由）：
@@ -60,6 +60,21 @@ pub enum ManagerError {
     Mismatch(String),
     #[error("存储错误: {0}")]
     Store(String),
+    /// 补充指令队列满（D49 决策⑨：16 条/会话，超出同步拒 8014）
+    #[error("补充指令排队过多，等当前步骤完成后再发")]
+    SteerQueueFull,
+}
+
+/// `user.message` 分流结果（D49 决策②）：回合进行中受理为补充指令；否则走原
+/// 新回合路径
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// 已受理入队（seq=会话内单调序号，`steer.accepted` 回执同值）
+    Accepted(u64),
+    /// 会话空闲（回合未进行）——调用方走原 run_turn 路径
+    NotRunning,
+    /// 会话未装载——调用方走复活路径
+    NotFound,
 }
 
 /// 启动结果摘要（session.ready 回执口径）
@@ -112,6 +127,10 @@ struct ManagedSession {
     /// 「最近一次响应出自当前模型」标记（与 runner.model_responded 同一 Arc）：
     /// switch_model 经它清除，不依赖 runner 归还
     model_responded: Arc<AtomicBool>,
+    /// 运行中补充指令队列（与 runner.steer_q 同一 Arc，同中断旗理由：runner 被
+    /// turn 线程取走期间 steer() 仍要能判定「回合进行中」并入队——判定与入队在
+    /// 同一把 runner 锁下，与归还前检查互斥）
+    steer_q: Arc<SteerQueue>,
     state: Mutex<SessionState>,
     /// 工作区路径（手动检查点/恢复时 bin 解析 workspace 用；runner 可能被 turn 线程取走故单独存）
     workspace: String,
@@ -343,6 +362,10 @@ impl SessionManager {
         }
         let window_handle = runner.context_window_handle();
         let responded_handle = runner.model_responded_handle();
+        // 补充指令序号续接（D49 §3.1）：复活会话从 WAL 既有 user.steer 最大 seq 续
+        // （同一 seq 不二次分配——回放按 seq 回写处置状态），全新会话从 1 起
+        let steer_handle = Arc::clone(&runner.steer_q);
+        steer_handle.set_next_seq(self.wal_max_steer_seq(&session_id) + 1);
         guard.insert(
             session_id,
             Arc::new(ManagedSession {
@@ -353,6 +376,7 @@ impl SessionManager {
                 mode: mode_handle.clone(),
                 context_window: window_handle,
                 model_responded: responded_handle,
+                steer_q: steer_handle,
                 state: Mutex::new(SessionState::Idle),
                 workspace: workspace_real.clone(),
             }),
@@ -448,7 +472,73 @@ impl SessionManager {
         self.run_turn_with(session_id, text, &[], thinking)
     }
 
-    /// user.message 带附件形态（2026-11-26）：附件随轮登记授权+预载图像+落 WAL
+    /// 运行中补充指令受理（D49 §3.1；bin 在 `user.message` 分支、`slash` 为空时先调）。
+    /// 判定与入队在同一把 runner 锁下：runner==None（回合进行中，含等待审批/提问、
+    /// 子任务 fanout、归还前续跑）→ 入队；runner==Some → NotRunning（走新回合）；
+    /// 会话未装载 → NotFound（走复活）。受理即落 WAL `user.steer{seq,text,attachments?}`
+    /// ——受理=对用户的承诺，崩溃/丢弃后回放仍看得到「我说过什么」。会话状态机
+    /// 不动（steer 不触发 state 迁移、不发 session.state）
+    pub fn steer(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[bbrt_context::AttachmentRef],
+    ) -> Result<SteerOutcome, ManagerError> {
+        let entry = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned();
+        let Some(entry) = entry else {
+            return Ok(SteerOutcome::NotFound);
+        };
+        let slot = entry.runner.lock().unwrap();
+        if slot.is_some() {
+            return Ok(SteerOutcome::NotRunning);
+        }
+        let seq = entry
+            .steer_q
+            .push(text.to_string(), attachments.to_vec())
+            .ok_or(ManagerError::SteerQueueFull)?;
+        let mut payload = serde_json::json!({ "seq": seq, "text": text });
+        if !attachments.is_empty() {
+            payload["attachments"] = serde_json::to_value(attachments).unwrap_or(serde_json::Value::Null);
+        }
+        self.deps
+            .wal
+            .append(session_id, "user.steer", &payload.to_string());
+        Ok(SteerOutcome::Accepted(seq))
+    }
+
+    /// WAL 既有 `user.steer` 行的最大 seq（D49 复活会话序号续接；无行=0 → 从 1 起）
+    fn wal_max_steer_seq(&self, session_id: &str) -> u64 {
+        let Some(store) = &self.store else {
+            return 0;
+        };
+        let Ok(store) = store.lock() else {
+            return 0;
+        };
+        store
+            .events_after(session_id, 0, 10_000)
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.type_ == "user.steer")
+            .filter_map(|e| {
+                serde_json::from_str::<serde_json::Value>(&e.payload)
+                    .ok()?
+                    .get("seq")?
+                    .as_u64()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// user.message 带附件形态（2026-11-26）：附件随轮登记授权+预载图像+落 WAL。
+    /// 归还前检查（D49 决策④）：持 runner 锁判定队列——非中断/错误收口且队列非空
+    /// → 不归还，同线程以合并补充再跑一回合（循环到队空，每轮由用户输入驱动）；
+    /// 中断/错误出口 → 清队（steer.event{dropped}）。步数耗尽不算中断（用户补充
+    /// 相当于「继续 + 补充」）
     pub fn run_turn_with(
         &self,
         session_id: &str,
@@ -480,17 +570,43 @@ impl SessionManager {
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
-        let report = runner.run_turn_with(text, attachments, &self.deps, thinking);
-        // 先归还 runner 再打点：run_turn_with 的最后一个动作是对外发 idle 状态事件，
-        // 宿主据此可立刻发 session.resume——收口打点若夹在「发事件」与「归还 runner」
-        // 之间（SQLite 写入毫秒级），续跑前置判定看到 runner 仍被取走 → 误报 8002
-        // 「无需续跑」（e2e_resume_after_gateway_rejection 曾 4 跑 3 败）
-        *entry.state.lock().unwrap() = runner.state();
-        *entry.runner.lock().unwrap() = Some(runner);
+        let mut report = runner.run_turn_with(text, attachments, &self.deps, thinking);
+        report = self.settle_with_steer_continuation(&entry, runner, report);
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
         Ok(report)
+    }
+
+    /// 归还前检查 + 归还（D49 决策④；run_turn_with 与 resume_turn 收口共用）：
+    /// 持 runner 锁判定队列——非中断/错误收口且队列非空 → 不归还，同线程以合并
+    /// 补充再跑一回合（循环到队空，每轮由用户输入驱动、无自生循环）。中断/错误
+    /// 出口的清队已在 finish_turn（steer.dropped 先于 turn.end 落盘），此处队列
+    /// 必空。步数耗尽不算中断（用户补充相当于「继续 + 补充」）。runner 恒在此
+    /// 归还（调用方不再持有）
+    fn settle_with_steer_continuation(
+        &self,
+        entry: &Arc<ManagedSession>,
+        mut runner: SessionRunner,
+        mut report: crate::loop_runner::TurnReport,
+    ) -> crate::loop_runner::TurnReport {
+        loop {
+            // 归还前检查与受理同一把 runner 锁：steer() 判「进行中」与本判定互斥，
+            // 没有「队列检查完、归还前又入队」的窗口
+            let mut slot = entry.runner.lock().unwrap();
+            if runner.steer_q.is_empty() || SessionRunner::turn_abandoned(&report) {
+                // 先归还 runner 再打点（调用方的 touch）：run_turn_with 的最后一个
+                // 动作是对外发 idle 状态事件，宿主据此可立刻发 session.resume——收口
+                // 打点若夹在「发事件」与「归还 runner」之间（SQLite 写入毫秒级），
+                // 续跑前置判定看到 runner 仍被取走 → 误报 8002「无需续跑」
+                // （e2e_resume_after_gateway_rejection 曾 4 跑 3 败）
+                *entry.state.lock().unwrap() = runner.state();
+                *slot = Some(runner);
+                return report;
+            }
+            drop(slot);
+            report = runner.run_turn_steer_continuation(&self.deps);
+        }
     }
 
     /// session.resume（2026-12-02 回合可续跑）：上一回合因 8011 中断后原样重发——
@@ -525,14 +641,20 @@ impl SessionManager {
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
-        let result = runner.resume_turn(&self.deps);
-        // 同 run_turn_with：先归还 runner 再打点（续跑收口后宿主同样可能紧接着续跑）
-        *entry.state.lock().unwrap() = runner.state();
-        *entry.runner.lock().unwrap() = Some(runner);
+        // 同 run_turn_with：归还前检查（续跑回合同样可受理补充）+ 先归还 runner 再打点
+        let report = match runner.resume_turn(&self.deps) {
+            Ok(report) => self.settle_with_steer_continuation(&entry, runner, report),
+            // 不可续（历史末轮不是 user/tool）：runner 原样归还
+            Err(_) => {
+                *entry.state.lock().unwrap() = runner.state();
+                *entry.runner.lock().unwrap() = Some(runner);
+                return Err(ManagerError::NotResumable(session_id.into()));
+            }
+        };
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
-        result.map_err(|_| ManagerError::NotResumable(session_id.into()))
+        Ok(report)
     }
 
     /// 会话能否续跑（session.resume 的同步前置判定，宿主据此直接回错而不是让

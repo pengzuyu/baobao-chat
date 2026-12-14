@@ -13,9 +13,9 @@ pub use envelope::{
     HistoryItem, HostToRuntime, McpAuthWire, McpServerWire, McpTransportWire, MemoryListItem,
     MemoryScope, ModelProviderModelWire, ModelProviderWire, ModelSwitchReason, OboTokenEntry,
     PermissionMode, Preview, ProbeError, ProbeStatus, ProtocolError, RenewReason, ResolvedDecision,
-    RiskLevel, RuntimeToHost, SessionListItem, SessionState, StreamChannel, SubagentPhase,
-    SubagentResult, SubagentTraceItem, ThinkingLevel, ToolSource, ToolsReloadReason, TurnEndInfo,
-    Usage, UsageTotals, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
+    RiskLevel, RuntimeToHost, SessionListItem, SessionState, SteerMark, SteerState, StreamChannel,
+    SubagentPhase, SubagentResult, SubagentTraceItem, ThinkingLevel, ToolSource, ToolsReloadReason,
+    TurnEndInfo, Usage, UsageTotals, WorkspaceItem, AUD_AIGW, AUD_CORP, PROTOCOL_VERSION,
 };
 // CodecError 定义于 codec 模块（envelope 内不再重复导出）
 pub use codec::CodecError;

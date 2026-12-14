@@ -4,6 +4,7 @@
 //! WebView2 WebResourceRequested（主线程）内联执行——request() 阻塞等回执（15s）+
 //! ensure_running 握手（10s）会冻结整个窗口；带属性后函数体进 async_runtime 线程池。
 //! 事件回流：agent_bridge 事件泵 → app.emit("agent://event", payload)（setup 装配注入）。
+//! 泵对 UNT 事件无类型白名单（未知类型照常归一转发），D49 的 steer.event 直达前端。
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -83,8 +84,31 @@ pub fn agent_start_session(
     Ok(json!({ "session_id": sid }))
 }
 
-/// 用户输入（回执=session.state running/queued；命令返回 ok 而非透传协议回执）。
-/// thinking 思考三档（2026-11-11 轮级生效）：low/medium/high，缺省 None=medium。
+/// 用户输入回执分流（D49 steer：请求仍是 user.message，Runtime 按会话态决定受理形态）：
+/// - 新回合：回执 session.state running/queued → `{ok:true, mode:"turn"}`
+/// - 回合活跃期到达（running / 子任务 fanout / 门控等待）→ 补充指令：回执
+///   `steer.accepted{sessionId, seq}` → `{ok:true, mode:"steer", seq}`（不打断在跑
+///   回合，步界注入；注入/丢弃另经 agent://event 的 steer.event 通知）
+/// - error（含 8014 补充排队过多）→ 外抛，前端走撤回链
+fn input_reply(rep: &Value) -> Result<Value, String> {
+    // RT 错误回执必须外抛（2026-11-16 幽灵会话事故：回执 type=error 被静默吞成
+    // Ok——上层 agentFlow 全链无感知）。注意幽灵会话的「会话不存在」是异步
+    // error 事件（ack 仍 queued），前端另有映射自愈兜底
+    if rep["type"] == "error" {
+        return Err(format!(
+            "消息被拒：{}",
+            rep["message"].as_str().unwrap_or("runtime error")
+        ));
+    }
+    if rep["type"] == "steer.accepted" {
+        return Ok(json!({ "ok": true, "mode": "steer", "seq": rep["seq"] }));
+    }
+    Ok(json!({ "ok": true, "mode": "turn" }))
+}
+
+/// 用户输入（回执经 input_reply 分流：新回合 `{ok, mode:"turn"}` / 补充指令
+/// `{ok, mode:"steer", seq}`；error 外抛）。thinking 思考三档（2026-11-11 轮级生效）：
+/// low/medium/high，缺省 None=medium。
 /// attachments 附件（2026-11-26）：本机路径引用，camelCase（path/kind/name/size/mime）；
 /// 壳侧校验存在+单文件上限后原样透传（视觉加载/读授权都在 RT 侧）；
 /// 图片附件登记 asset 显示授权（缩略图 asset:// 协议渲染 + 重启恢复）
@@ -126,21 +150,13 @@ pub fn agent_input(
         "user.message",
         json!({ "sessionId": session_id, "text": text, "attachments": list, "thinking": thinking }),
     )?;
-    // RT 错误回执必须外抛（2026-11-16 幽灵会话事故：回执 type=error 被静默吞成
-    // Ok——上层 agentFlow 全链无感知）。注意幽灵会话的「会话不存在」是异步
-    // error 事件（ack 仍 queued），前端另有映射自愈兜底
-    if rep["type"] == "error" {
-        return Err(format!(
-            "消息被拒：{}",
-            rep["message"].as_str().unwrap_or("runtime error")
-        ));
-    }
+    let ack = input_reply(&rep)?;
     // 发送成功后登记显示授权（失败不影响消息链路）
     if !image_paths.is_empty() {
         assets.grant_session(&session_id, &image_paths);
         crate::asset_grants::allow_scope(&app, &image_paths);
     }
-    Ok(json!({ "ok": true }))
+    Ok(ack)
 }
 
 /// 附件待发区元数据（2026-11-26）：文件名/大小/是否图片——前端选中后逐个调用。
@@ -346,6 +362,27 @@ mod reveal_tests {
         ])
         .unwrap();
         assert_eq!(got, vec![false, true, true, false]);
+    }
+
+    /// agent_input 回执分流（D49 steer）：steer.accepted → mode=steer+seq；新回合回执
+    /// → mode=turn；error（8001/8014）外抛不吞
+    #[test]
+    fn input_reply_splits_steer_turn_and_error() {
+        let steer = super::input_reply(&serde_json::json!({
+            "type": "steer.accepted", "sessionId": "s1", "seq": 3
+        }))
+        .unwrap();
+        assert_eq!(steer, serde_json::json!({ "ok": true, "mode": "steer", "seq": 3 }));
+        let turn = super::input_reply(&serde_json::json!({
+            "type": "session.state", "sessionId": "s1", "state": "running", "reason": "queued"
+        }))
+        .unwrap();
+        assert_eq!(turn, serde_json::json!({ "ok": true, "mode": "turn" }));
+        let err = super::input_reply(&serde_json::json!({
+            "type": "error", "code": 8014, "fatal": false, "message": "补充指令排队过多"
+        }))
+        .unwrap_err();
+        assert!(err.contains("补充指令排队过多"), "{err}");
     }
 }
 

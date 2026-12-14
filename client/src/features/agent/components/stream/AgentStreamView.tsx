@@ -17,13 +17,16 @@ import { TypingState } from '../TypingState';
 
 type UserItem = Extract<StreamItem, { kind: 'user' }>;
 
-/** 流条目 → 回合分组：user 条目开回合，其后条目全部归入；首个 user 前的散条进 head */
+/** 流条目 → 回合分组：user 条目开回合，其后条目全部归入；首个 user 前的散条进 head。
+ *  补充行（D49 steer：带 steer 标记的 user 条目）不开回合——按序归入当前回合 items
+ *  （无当前回合 → head）：「user 条目开回合」只对回合起点提问成立，否则运行中
+ *  发的补充会把当前回合切两段、active 态与回合统计错位 */
 export function groupTurns(items: StreamItem[]): { head: StreamItem[]; turns: Array<{ user: UserItem; items: StreamItem[] }> } {
   const head: StreamItem[] = [];
   const turns: Array<{ user: UserItem; items: StreamItem[] }> = [];
   let cur: { user: UserItem; items: StreamItem[] } | null = null;
   for (const it of items) {
-    if (it.kind === 'user') {
+    if (it.kind === 'user' && !it.steer) {
       cur = { user: it, items: [] };
       turns.push(cur);
       continue;

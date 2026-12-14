@@ -7,6 +7,8 @@
  *   （cargo test，risk=high，命令预览可编辑，仅 once/session 两档）
  *   → 允许：toolResult(exit 0 通过)；拒绝/超时：toolResult(blocked 红条带)
  *   → memory.saved 事件 → sessionEnded
+ * 回合活跃期（running / 子任务 fanout）再发消息 = 补充指令（D49 steer）：回 mode:'steer'+seq，
+ *   1.5s 后发 steer.event injected（不起剧本、不打断在跑回合）
  * 暂停会冻结剧本时钟；紧急停止作废未决审批并结束。
  */
 
@@ -23,12 +25,15 @@ import type {
   RunInfo,
   PermissionMode,
   PermissionPreview,
+  SendResult,
 } from './types';
 import { DEFAULT_PERMISSION_MODE } from './types';
 
 const STREAM_INTERVAL_MS = 80; // 分片节奏（任务约定）
 const READ_FILE_RESULT_DELAY_MS = 3000; // read_file 运行时长
 const RUN_COMMAND_RESULT_DELAY_MS = 2600; // run_command 运行时长
+/** 补充指令受理 → 注入通知延迟（D49 steer 演示：真实链路等步界，长命令可达数十秒） */
+const STEER_INJECT_DELAY_MS = 1500;
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -186,6 +191,8 @@ export class MockAgentBridge implements AgentBridge {
   /** D20 待决提问（无超时；中断/紧急停止时镜像 cancelled 收口） */
   private pendingClarifies = new Map<string, PendingClarify>();
   private seqCounters = new Map<string, number>();
+  /** sessionId → 补充指令序号（D49 steer；会话内单调递增，对齐 RT 口径） */
+  private steerSeqs = new Map<string, number>();
 
   // ---- 事件通道 ----
 
@@ -277,7 +284,7 @@ export class MockAgentBridge implements AgentBridge {
     _text: string,
     _thinking?: 'low' | 'medium' | 'high',
     _attachments?: AttachmentPayload[],
-  ): Promise<void> {
+  ): Promise<SendResult> {
     let s = this.sessions.find((x) => x.id === sessionId);
     if (!s) {
       // 会话不死（revive 兜底）：embedded 映射跨页面重载持久（IndexedDB），而 mock
@@ -299,6 +306,14 @@ export class MockAgentBridge implements AgentBridge {
       s.status = 'idle';
       this.emit({ type: 'stateChanged', sessionId, state: 'idle', reason: 'revived' });
     }
+    // 回合活跃期到达 = 补充指令（D49 steer；真实链路 RT 按会话态分流）：不迁移状态、
+    // 不起剧本（在跑回合照常），1.5s 后发 steer.event injected 让角标翻「已生效」
+    if (s.status === 'running' || s.status === 'subagent_fanout') {
+      const seq = (this.steerSeqs.get(sessionId) ?? 0) + 1;
+      this.steerSeqs.set(sessionId, seq);
+      window.setTimeout(() => this.emit({ type: 'steerEvent', sessionId, state: 'injected', seqs: [seq] }), STEER_INJECT_DELAY_MS);
+      return { ok: true, mode: 'steer', seq };
+    }
     const round = (this.rounds.get(sessionId) ?? 0) + 1;
     this.rounds.set(sessionId, round);
     // 标题派生上移 store 层（统一 20 字首行规则 + renameSession 通道），桥不再自派生
@@ -310,6 +325,7 @@ export class MockAgentBridge implements AgentBridge {
     else if (round === 3) void this.scriptAskUser(s, ctx);
     else if (round === 4) void this.scriptSkillAndSubagent(s, ctx);
     else void this.scriptRunCommand(s, ctx);
+    return { ok: true, mode: 'turn' };
   }
 
   /** 回合续跑（2026-12-02）：mock 没有可续跑的中断态，按「上一回合已正常结束」拒绝 */

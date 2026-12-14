@@ -187,6 +187,16 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             reason: reason.clone(),
             reset: *reset,
         },
+        // D49 steer：补充指令处置通知（角标「补充」→「已生效」/「未处理」）
+        SessionEvent::SteerEvent {
+            session_id,
+            state,
+            seqs,
+        } => RuntimeToHost::SteerEvent {
+            session_id: session_id.clone(),
+            state: *state,
+            seqs: seqs.clone(),
+        },
         SessionEvent::ToolCall {
             session_id,
             call_id,

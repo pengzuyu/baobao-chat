@@ -119,6 +119,23 @@ export function roundReplyRef(clientMsgId: string): QuoteRef | undefined {
   return roundReplies.get(clientMsgId);
 }
 
+/** 回合起点提问行判定（D49 steer）：带 steer 标记的 user 条目是回合运行中发的补充
+ *  指令——回合内条目，不是「本轮提问」。IM 侧所有「最后一条 user」扫描（问题/附件/
+ *  本机 id/LLM 调用数/收口判定/当前轮切片）一律排除它，否则补充行会把原提问顶掉、
+ *  把当前轮切短、让已收口的卡永远停在 running */
+export function isTurnUser(it: StreamItem): it is Extract<StreamItem, { kind: 'user' }> {
+  return it.kind === 'user' && !it.steer;
+}
+
+/** 最后一条回合起点提问行（排除补充行）；无提问返回 null */
+export function lastTurnUser(stream: StreamItem[]): Extract<StreamItem, { kind: 'user' }> | null {
+  for (let i = stream.length - 1; i >= 0; i -= 1) {
+    const it = stream[i];
+    if (isTurnUser(it)) return it;
+  }
+  return null;
+}
+
 /** 最后一条 user 文本 → 引用拆解+指令场景处理（roundQuestion* 系列共用内核）：
  *  ① 引用块剥离（quoteContext 文本标记——发给 Agent 的全文含标记，此处拆出结构化
  *    引用供 KV 记录/恢复气泡引用条用，2026-12-01）；②「在我端继续」指令场景取
@@ -126,7 +143,7 @@ export function roundReplyRef(clientMsgId: string): QuoteRef | undefined {
 function roundQuestionParts(items: StreamItem[]): { question: string; reply: QuoteRef | null } | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const it = items[i];
-    if (it.kind !== 'user') continue;
+    if (!isTurnUser(it)) continue;
     const { quote, question: stripped } = splitQuoteBlock(it.text.trim());
     let t = stripped;
     const m = t.match(/【补充说明】([\s\S]*)/);
@@ -148,22 +165,15 @@ export function roundReplyOf(items: StreamItem[]): QuoteRef | null {
   return roundQuestionParts(items)?.reply ?? null;
 }
 
-/** 本轮问题附件提取（2026-11-26）：最后一条 user 条目的 attachments（空=undefined） */
+/** 本轮问题附件提取（2026-11-26）：最后一条回合起点 user 条目的 attachments（空=undefined） */
 export function roundAttachmentsOf(items: StreamItem[]): Array<{ path: string; name: string; size: number; kind: 'image' | 'file' }> | undefined {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind === 'user') return it.attachments?.length ? it.attachments : undefined;
-  }
-  return undefined;
+  const u = lastTurnUser(items);
+  return u?.attachments?.length ? u.attachments : undefined;
 }
 
-/** 本轮提问气泡本机 id（2026-12-01 修重复恢复）：最后一条 user 条目的 localQId */
+/** 本轮提问气泡本机 id（2026-12-01 修重复恢复）：最后一条回合起点 user 条目的 localQId */
 export function roundLocalQIdOf(items: StreamItem[]): string | undefined {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind === 'user') return it.localQId;
-  }
-  return undefined;
+  return lastTurnUser(items)?.localQId;
 }
 
 /** KV 轮次记录 → 本地消息序列（每轮=提问气泡（question 非空时）+ 过程卡）；
@@ -291,14 +301,15 @@ export async function patchAgentCard(convId: string, clientMsgId: string, body: 
 }
 
 /**
- * 当前轮片段（2026-11-11 修「新卡带上一轮答案」）：最后一条 user 之后的条目——
+ * 当前轮片段（2026-11-11 修「新卡带上一轮答案」）：最后一条回合起点 user 之后的条目——
  * 落流卡/实时投影只喂本轮（喂全会话流会让新一轮卡在模型响应前顶着上一轮的
- * conclusion；工作台 TurnBubble 经 groupTurns 已按轮切片故无此问题）。
+ * conclusion；工作台 TurnBubble 经 groupTurns 已按轮切片故无此问题）。补充行（D49
+ * steer）留在片段内——它不切轮
  */
 export function currentRoundItems(items: StreamItem[]): StreamItem[] {
   let idx = -1;
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    if (items[i].kind === 'user') {
+    if (isTurnUser(items[i])) {
       idx = i;
       break;
     }
@@ -320,24 +331,23 @@ export const AGENT_LIVE_STATUSES = new Set<string>([
 export function turnOpen(status: string | undefined, stream: StreamItem[] | undefined): boolean {
   if (status !== undefined && AGENT_LIVE_STATUSES.has(status)) return true;
   if (!stream) return false;
+  // 补充行（steer）既不是回合起点也不是回答事件：跳过——否则补充落在流尾时
+  // lastUser 取到它（永不打 turnDoneAt），已收口的卡永远停在 running
   let lastUser: { turnDoneAt?: number } | null = null;
   let hasReply = false;
   for (const it of stream) {
-    if (it.kind === 'user') lastUser = it;
-    else hasReply = true;
+    if (it.kind === 'user') {
+      if (!it.steer) lastUser = it;
+    } else hasReply = true;
   }
   return !!lastUser && !lastUser.turnDoneAt && hasReply;
 }
 
-/** 本回合 LLM 调用数（2026-12-02 回合统计修正）：最后一个 user 条目上的权威计数
- *  （直播=本回合 stream.done 累加，回放=assistant.done 行数）。回合无 user 条目/
+/** 本回合 LLM 调用数（2026-12-02 回合统计修正）：最后一个回合起点 user 条目上的权威
+ *  计数（直播=本回合 stream.done 累加，回放=assistant.done 行数）。回合无 user 条目/
  *  尚未产生响应 → undefined（统计回退 stages 推算）。落流卡投影与气泡实时投影共用 */
 export function roundLlmCalls(items: StreamItem[]): number | undefined {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const it = items[i];
-    if (it.kind === 'user') return it.llmCalls;
-  }
-  return undefined;
+  return lastTurnUser(items)?.llmCalls;
 }
 
 /** 本轮是否被用户「停止」中断（2026-12-02）：回合内带 reason 标记的「已停止」提示行

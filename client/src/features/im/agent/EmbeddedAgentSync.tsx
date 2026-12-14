@@ -1,11 +1,12 @@
 /**
  * IM 内嵌 Agent 同步控制器（2026-11-11 改版：无头化——输入框上方活动卡取消，
  * 回复卡承载全部交互，本组件只负责「写路径」与审批弹框）：
- * - 一轮一卡：流内 user 条目数变化=新回合 → **立即**落本地 running 卡（2026-11-25
+ * - 一轮一卡：流内回合起点 user 条目数变化=新回合 → **立即**落本地 running 卡（2026-11-25
  *   本地化拍板：提问与过程卡仅本机可见——不再 msg.send/PATCH 服务端，落 im store
  *   'local' 消息 + KV 轮次记录，对方与群友全程无感知；0 阶段也落——消息流即时出现
  *   反馈，不等首个 LLM 事件；clientMsgId 用 agentCardRoundToken：轮内稳定（重试
- *   幂等）/跨轮跨重启唯一——旧 agc-{sid}-r{N} 确定性键壳重启后撞历史轮号）
+ *   幂等）/跨轮跨重启唯一——旧 agc-{sid}-r{N} 确定性键壳重启后撞历史轮号）。
+ *   运行中的补充指令（D49 steer，带 steer 标记的 user 行）不计新回合——仍是当前卡
  * - 重挂重同步：不再重新落卡，只认领消息流内本会话 running 卡（含 KV 恢复出的）
  *   续 PATCH；无 running 卡的旧轮整段封口（sealedRound——依赖变化不再落卡，新回合
  *   自然解封；见 effect 注）
@@ -25,7 +26,7 @@ import { getAgentBridge } from '../../agent/bridge';
 import type { GrantScope } from '../../agent/bridge/types';
 import { ClarifyForm, type ClarifySubmit } from '../../agent/components/ClarifyCard';
 import { useImStore } from '../store/im';
-import { agentCardRoundToken, cardStatusFor, currentRoundItems, landAgentCard, patchAgentCard, roundAttachmentsOf, roundInterrupted, roundLlmCalls, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
+import { agentCardRoundToken, cardStatusFor, currentRoundItems, isTurnUser, landAgentCard, lastTurnUser, patchAgentCard, roundAttachmentsOf, roundInterrupted, roundLlmCalls, roundLocalQIdOf, roundQuestionFullOf, roundQuestionOf, roundReplyOf, stagesFromStream, stagesSignature } from './embedded';
 
 const TERMINAL_STATES = new Set(['error', 'ended']);
 
@@ -84,23 +85,19 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
   const failed =
     session?.status === 'error' ||
     currentRoundItems(stream).some((it) => it.kind === 'error' && !it.dismissed);
-  // 回合收口判定（权威，2026-11-11）：最后一条 user 的 turnDoneAt——store 仅在终态
+  // 回合收口判定（权威，2026-11-11）：最后一条回合起点 user 的 turnDoneAt——store 仅在终态
   // stateChanged 打点（回合结束必有终态收口，含 interrupt；中途 streamDone/瞬态
-  // idle 不打点）。比盯会话 status 稳：status 瞬态（revive 镜像/ready 迟到）不会误收口
-  let lastUser: Extract<StreamItem, { kind: 'user' }> | null = null;
-  for (let i = stream.length - 1; i >= 0; i -= 1) {
-    const it = stream[i];
-    if (it.kind === 'user') {
-      lastUser = it;
-      break;
-    }
-  }
+  // idle 不打点）。比盯会话 status 稳：status 瞬态（revive 镜像/ready 迟到）不会误收口。
+  // 补充行（D49 steer）不参与：它的 turnDoneAt 永不打点，取到它卡会永远 running
+  const lastUser = lastTurnUser(stream);
   const roundClosed = !!lastUser?.turnDoneAt;
+  /** 流内回合起点提问数（新回合判据）——补充行不计（D49：运行中补充不开新回合） */
+  const turnUserCount = useMemo(() => stream.filter((it) => isTurnUser(it)).length, [stream]);
 
   // ── 落流/更新（写路径；阶段边界节流，读路径实时性由 AgentCardMsg 订阅保证）──
   useEffect(() => {
     const doSync = () => {
-    const userCount = stream.filter((it) => it.kind === 'user').length;
+    const userCount = turnUserCount;
     if (userCount === 0) return; // 空流（未提问）不落卡
     if (landedRoundRef.current === null) {
       // 挂载重同步（2026-11-11 口径变更）：不再按确定性键重新落卡——旧口径
@@ -138,8 +135,7 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
       }
     } else if (landedRoundRef.current !== userCount) {
       // 新回合：唯一 token 落新卡（0 阶段 running 也落）+ 重置落卡目标（一轮一卡）
-      const lastUser = [...stream].reverse().find((it) => it.kind === 'user');
-      const roundTs = lastUser && lastUser.kind === 'user' ? lastUser.ts : Date.now();
+      const roundTs = lastUser?.ts ?? Date.now();
       landedRoundRef.current = userCount;
       landedTokenRef.current = null;
       roundTokenRef.current = agentCardRoundToken(sessionId, userCount, roundTs);
@@ -158,8 +154,7 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
     // 回合发起方闸门（2026-11-20 修「工作台回合泄漏进 IM」）：未持有落卡目标时，
     // 只有聊天页发起（origin=im）的回合才落新卡——工作台发起/历史未知回合在此
     // 静默返回。已认领 running 卡（landedTokenRef 有值）不受限，PATCH 照常
-    const lastUserItem = [...stream].reverse().find((it) => it.kind === 'user');
-    if (!landedTokenRef.current && lastUserItem?.origin !== 'im') return;
+    if (!landedTokenRef.current && lastUser?.origin !== 'im') return;
     // 旧轮封口（2026-11-20）：挂载时未认领 running 卡的旧回合不落卡——sessions 异步
     // 到达/终态翻转等依赖变化会反复进此段，不封口则每次都重复落卡
     if (sealedRoundRef.current && !landedTokenRef.current) return;
@@ -200,7 +195,7 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
         if (!landedTokenRef.current) {
           // 落卡（2026-11-25 本地化）：token 兜底同绑本轮 user ts（正常路径轮 token 已在
           // 新回合分支生成存 ref）；提问全文随卡注册（KV 记录+分享引用数据源）
-          landedTokenRef.current = roundTokenRef.current ?? agentCardRoundToken(sessionId, userCount, lastUserItem?.ts ?? Date.now());
+          landedTokenRef.current = roundTokenRef.current ?? agentCardRoundToken(sessionId, userCount, lastUser?.ts ?? Date.now());
           // 提问全文（引用块剥离）+结构化引用随卡入 KV（2026-12-01 机器人模式引用提问）；
           // qId=提问气泡本机 id 随卡入 KV（同日修重复恢复：恢复重建同键幂等）
           await landAgentCard(convId, landedTokenRef.current, body, roundQuestionFullOf(stream), roundAttachmentsOf(stream), roundReplyOf(stream), roundLocalQIdOf(stream));
@@ -223,7 +218,7 @@ export function EmbeddedAgentSync({ convId, sessionId }: Props) {
     };
     syncFnRef.current = doSync;
     doSync();
-  }, [stream, terminal, failed, roundClosed, convId, sessionId]);
+  }, [stream, turnUserCount, terminal, failed, roundClosed, convId, sessionId]);
 
   // ── 审批弹框动作 ──
   const [scope, setScope] = useState<GrantScope>('once');

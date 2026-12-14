@@ -52,11 +52,11 @@ pub use expert::{
 };
 pub use loop_runner::{
     EventLog, LoopDeps, NoopEventLog, PermissionDecision, PermissionResponse, ResumeError, Scene,
-    SessionRunner, TurnReport, TurnStop, MAX_STEPS,
+    SessionRunner, SteerQueue, TurnReport, TurnStop, MAX_STEPS, STEER_PREFIX, STEER_QUEUE_CAP,
 };
 pub use manager::{
     register_workspace, ManagerError, RestoredSummary, SessionManager, SessionWorkspaces,
-    StartParams,
+    StartParams, SteerOutcome,
 };
 pub use plugins::PluginInfo;
 pub use recovery::{recover, InFlightTool, ReplayReport};

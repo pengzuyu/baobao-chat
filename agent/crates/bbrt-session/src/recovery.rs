@@ -93,6 +93,11 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     // 待入历史的用户输入（原文, 附件）——落 Round::User 的时机在首个 assistant.done
     // （或 turn.end/中断收尾），此前先挂起
     let mut pending_user: Option<(String, Vec<bbrt_context::AttachmentRef>)> = None;
+    // 已受理未注入的补充指令（D49 `user.steer` 行；seq, 原文, 附件）。入史时机=
+    // `steer.injected` 行（运行时在步界安全点写的——与 live 顺序一致）；无注入行
+    // 的残留（受理后崩溃）在 turn.end / 恢复收尾 flush。**绝不**夹在
+    // Assistant(tool_calls) 与其 Tool 结果之间（OpenAI 要求 tool 结果紧跟 tool_calls）
+    let mut pending_steers: Vec<(u64, String, Vec<bbrt_context::AttachmentRef>)> = Vec::new();
     let mut pending_permission: Option<String> = None;
     // 本步思考全文（assistant.thinking 行，置于 assistant.done 前）：挂到紧随的
     // assistant 轮（2026-12-05 回传：重启续会话后模型仍带着工具循环里的思考）
@@ -141,6 +146,61 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                     })
                     .unwrap_or_default();
                 pending_user = Some((text, attachments));
+            }
+            // D49 补充指令受理行：挂起等注入（payload {seq,text,attachments?}）
+            "user.steer" => {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) {
+                    let seq = v.get("seq").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let text = v
+                        .get("text")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let attachments = v
+                        .get("attachments")
+                        .and_then(|x| {
+                            serde_json::from_value::<Vec<bbrt_context::AttachmentRef>>(x.clone())
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    pending_steers.push((seq, text, attachments));
+                }
+            }
+            // 注入行：这些 seq 在步界入了模型输入 → 同序落 Round::User（同一步界
+            // 多条合并成一轮，与 loop_runner::drain_steers 同形态）。此处是安全点
+            // （运行时只在模型调用前写），不会夹进 tool_calls 与结果之间
+            "steer.injected" => {
+                let seqs: Vec<u64> = serde_json::from_str::<serde_json::Value>(&ev.payload)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("seqs")?
+                            .as_array()?
+                            .iter()
+                            .map(|x| x.as_u64())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let batch: Vec<_> = pending_steers
+                    .iter()
+                    .filter(|(s, _, _)| seqs.contains(s))
+                    .cloned()
+                    .collect();
+                pending_steers.retain(|(s, _, _)| !seqs.contains(s));
+                flush_steers(&mut report.history, batch);
+            }
+            // 丢弃行：仍在挂起的对应 seq 移除（不进模型历史）；已注入的忽略
+            "steer.dropped" => {
+                let seqs: Vec<u64> = serde_json::from_str::<serde_json::Value>(&ev.payload)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("seqs")?
+                            .as_array()?
+                            .iter()
+                            .map(|x| x.as_u64())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                pending_steers.retain(|(s, _, _)| !seqs.contains(s));
             }
             "assistant.thinking" => {
                 // payload: {"text":"..."}（loop_runner 写入契约）；回合外的行不挂
@@ -281,6 +341,9 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                         attachments,
                     });
                 }
+                // 回合正常收口时仍挂起的补充（D49：未被 drop、归还前续跑前崩溃）
+                // → 入史，下一回合模型看得到用户说过什么
+                flush_steers(&mut report.history, std::mem::take(&mut pending_steers));
                 report.final_state = SessionState::Idle;
             }
             "session.ended" => {
@@ -336,6 +399,9 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             summary: "[被中断] 工具调用未完成（会话中断/重启），需要时请重新执行".into(),
         });
     }
+    // 回合中途崩溃时仍挂起的补充（受理后未注入；D49 §3.4）→ 入史。置于未决工具
+    // 回填**之后**：否则会夹在带 tool_calls 的 Assistant 与其（被中断）结果之间
+    flush_steers(&mut report.history, std::mem::take(&mut pending_steers));
     // 「最近一次响应出自当前模型」：有响应，且其后没有再切过模型
     report.response_under_current_model =
         matches!((last_done_seq, last_switch_seq), (Some(d), s) if s.is_none_or(|s| d > s));
@@ -352,6 +418,33 @@ pub fn ready_event(session_id: &str, report: &ReplayReport) -> SessionEvent {
         restored: report.found,
         replayed_events: report.replayed_events,
     }
+}
+
+/// 挂起的补充指令入史（D49；与 `loop_runner::drain_steers` 同形态：单条=前缀+正文，
+/// 多条=`#N` 编号合并成一轮）。空批次不动
+fn flush_steers(
+    history: &mut Vec<Round>,
+    batch: Vec<(u64, String, Vec<bbrt_context::AttachmentRef>)>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut attachments = Vec::new();
+    let body = if batch.len() == 1 {
+        attachments.extend(batch[0].2.iter().cloned());
+        batch[0].1.clone()
+    } else {
+        let mut s = String::new();
+        for (i, (_, text, atts)) in batch.iter().enumerate() {
+            s.push_str(&format!("#{} {}\n", i + 1, text));
+            attachments.extend(atts.iter().cloned());
+        }
+        s.trim_end().to_string()
+    };
+    history.push(Round::User {
+        content: format!("{}\n{}", crate::loop_runner::STEER_PREFIX, body),
+        attachments,
+    });
 }
 
 /// `compaction.done` 行里的压缩态（2026-12-06）
@@ -459,6 +552,54 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                         turn_done_at: None,
                         attachments: wal_attachments(&payload),
                         llm_calls: None,
+                        steer: None,
+                    });
+                }
+            }
+            // D49 补充指令受理行：同款 user 条目带 steer 标记（state 缺省=受理未处置）。
+            // ts=行时刻（受理时间），turnDoneAt 不回填（不是回合起点）
+            "user.steer" => {
+                if let Some(text) = str_field("text") {
+                    items.push(HistoryItem::User {
+                        text,
+                        ts: Some(ev.created_at),
+                        turn_done_at: None,
+                        attachments: wal_attachments(&payload),
+                        llm_calls: None,
+                        steer: Some(bbrt_protocol::SteerMark {
+                            seq: payload.get("seq").and_then(|x| x.as_u64()).unwrap_or(0),
+                            state: None,
+                        }),
+                    });
+                }
+            }
+            // 注入/丢弃行：回写对应 seq 的 steer 条目处置状态（已不在历史里的 seq 忽略）
+            "steer.injected" | "steer.dropped" => {
+                let state = if ev.type_ == "steer.injected" {
+                    bbrt_protocol::SteerState::Injected
+                } else {
+                    bbrt_protocol::SteerState::Dropped
+                };
+                let seqs: Vec<u64> = payload
+                    .get("seqs")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                    .unwrap_or_default();
+                for it in items.iter_mut() {
+                    if let HistoryItem::User {
+                        steer: Some(bbrt_protocol::SteerMark { seq, state: st }),
+                        ..
+                    } = it
+                    {
+                        if seqs.contains(seq) {
+                            *st = Some(state);
+                        }
+                    }
+                }
+                // 丢弃另出一条系统提示（文案在前端单源「{n} 条补充指令未处理」）
+                if state == bbrt_protocol::SteerState::Dropped && !seqs.is_empty() {
+                    items.push(HistoryItem::SteerDropped {
+                        count: seqs.len() as u32,
                     });
                 }
             }
@@ -474,11 +615,12 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
             "assistant.done" => {
                 // 本回合 LLM 调用数（2026-12-02）：每行=一次完成的模型响应（与直播
                 // stream.done 在同处先后发出，口径一致）。空正文的行同样计入——模型
-                // 无正文直调工具的步骤在条目投影里没有边界，前端无法从 stages 反推
+                // 无正文直调工具的步骤在条目投影里没有边界，前端无法从 stages 反推。
+                // 补充行（D49 steer）不是回合起点，打最后一个**非补充** user
                 if let Some(HistoryItem::User { llm_calls, .. }) = items
                     .iter_mut()
                     .rev()
-                    .find(|it| matches!(it, HistoryItem::User { .. }))
+                    .find(|it| matches!(it, HistoryItem::User { steer: None, .. }))
                 {
                     *llm_calls = Some(llm_calls.unwrap_or(0) + 1);
                 }
@@ -590,10 +732,12 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     }
                     items.push(HistoryItem::TurnInterrupted);
                 }
+                // 收口时刻回填最后一个**非补充** user 的 turnDoneAt（D49：补充行不是
+                // 回合起点，与直播收口盖 turnDoneAt 同口径）
                 if let Some(HistoryItem::User { turn_done_at, .. }) = items
                     .iter_mut()
                     .rev()
-                    .find(|it| matches!(it, HistoryItem::User { .. }))
+                    .find(|it| matches!(it, HistoryItem::User { steer: None, .. }))
                 {
                     *turn_done_at = Some(ev.created_at);
                 }
@@ -708,6 +852,7 @@ pub fn wal_run_history(events: &[EventRow]) -> Vec<HistoryItem> {
                             turn_done_at: None,
                             attachments: vec![],
                             llm_calls: None,
+                            steer: None,
                         });
                     }
                 }
@@ -876,6 +1021,7 @@ mod history_tests {
                     turn_done_at: Some(8_000),
                     attachments: vec![],
                     llm_calls: Some(1),
+                    steer: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -1209,6 +1355,7 @@ mod history_tests {
                     turn_done_at: Some(5_000),
                     attachments: vec![],
                     llm_calls: Some(1),
+                    steer: None,
                 },
                 HistoryItem::Reasoning {
                     text: "先 grep error 再看时间线".into()
@@ -1301,6 +1448,7 @@ mod history_tests {
                     turn_done_at: Some(4_000),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Error {
                     code: 8011,
@@ -1351,6 +1499,7 @@ mod history_tests {
                     turn_done_at: Some(4_000),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::TurnLimit { steps: 200 },
             ]
@@ -1391,6 +1540,7 @@ mod history_tests {
                     turn_done_at: Some(4_000),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Compaction {
                     freed_tokens: 12_300,
@@ -1700,6 +1850,7 @@ mod history_tests {
                     turn_done_at: Some(3_000),
                     attachments: vec![],
                     llm_calls: Some(1),
+                    steer: None,
                 },
                 HistoryItem::Assistant {
                     text: "先看目录".into()
@@ -1732,6 +1883,7 @@ mod history_tests {
                     turn_done_at: Some(0),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::TurnInterrupted,
             ]
@@ -1767,6 +1919,7 @@ mod history_tests {
                     turn_done_at: None,
                     attachments: vec![],
                     llm_calls: Some(2),
+                    steer: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c9".into(),
@@ -1809,6 +1962,7 @@ mod history_tests {
                     turn_done_at: None,
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c2".into(),
@@ -1883,6 +2037,7 @@ mod history_tests {
                     turn_done_at: None,
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -2009,6 +2164,7 @@ mod history_tests {
                     turn_done_at: Some(4_000),
                     attachments: vec![],
                     llm_calls: None,
+                    steer: None,
                 },
                 HistoryItem::Error {
                     code: 8011,

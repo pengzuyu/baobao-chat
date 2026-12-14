@@ -18,7 +18,7 @@ use bbrt_session::executor::{
 };
 use bbrt_session::loop_runner::{
     ClarifyAnswer, EventLog, LoopDeps, NoopEventLog, PermissionDecision, PermissionResponse, Scene,
-    SessionRunner, MAX_STEPS,
+    SessionRunner, TurnStop, MAX_STEPS,
 };
 use bbrt_session::manager::{SessionManager, StartParams};
 
@@ -778,6 +778,93 @@ fn stop_during_slow_tool_interrupts_turn_without_waiting() {
         tools.finished.lock().unwrap().is_none(),
         "回合收口时工具线程仍在跑（结果丢弃，不等它）"
     );
+}
+
+/// 回合线程 panic 兜底（2026-12-14 现场：结果脱敏截断落在多字节字符中间 panic，
+/// 回合线程死亡——turn.end 永不发出、界面永远「运行中」、按「停止」立的是没人读的
+/// 旗）：门控路径 panic → 回合以 protocol_error 收口 + 8027 错误卡 + idle；悬空的
+/// 工具调用补「未完成」结果（工具卡不卡执行中、下一轮请求合法）；下一回合照常
+#[test]
+fn turn_thread_panic_becomes_turn_error_and_session_continues() {
+    struct PanicOnCheckTools;
+    impl ToolExecutor for PanicOnCheckTools {
+        fn check(&self, _mode: PermissionMode, _call: &ToolInvocation) -> CheckOutcome {
+            panic!("byte index 80 is not a char boundary");
+        }
+        fn execute(&self, _mode: PermissionMode, _call: &ToolInvocation) -> ToolOutcome {
+            unreachable!("check 已 panic，不会执行")
+        }
+        fn record_grant(
+            &self,
+            _m: PermissionMode,
+            _c: &ToolInvocation,
+            _s: GrantScope,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "read_file".into(),
+                description: "读".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            }]
+        }
+    }
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: Some("read_file".into()),
+    });
+    let d = LoopDeps {
+        model,
+        tools: Arc::new(PanicOnCheckTools),
+        memory: None,
+        wal: Arc::new(NoopEventLog),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        budget: BudgetConfig::default(),
+    };
+    let mut runner = SessionRunner::new("s-panic".into(), "/ws".into(), PermissionMode::Ask, None);
+    let report = runner.run_turn("读一下", &d, None);
+    assert_eq!(report.stop, TurnStop::ProtocolError, "panic 应转回合级错误");
+    assert_eq!(runner.state(), bbrt_session::SessionState::Idle);
+    let evs = events_of(&sink);
+    let (code, message, fatal) = evs
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::Error {
+                code, message, fatal, ..
+            } => Some((*code, message.clone(), *fatal)),
+            _ => None,
+        })
+        .expect("应有错误事件（错误卡）");
+    assert_eq!(code, 8027);
+    assert!(!fatal, "非致命：会话可继续");
+    assert!(message.contains("panic") && message.contains("char boundary"), "{message}");
+    let results: Vec<(String, bool, Option<u32>)> = evs
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::ToolResult {
+                call_id,
+                ok,
+                blocked_code,
+                ..
+            } => Some((call_id.clone(), *ok, *blocked_code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![("call-1".to_string(), false, Some(8027))],
+        "悬空工具调用应补「未完成」结果"
+    );
+    // 历史末轮是补齐的工具结果而非裸 assistant（裸 tool_calls 会让下一轮请求被上游拒绝；
+    // can_resume 以末轮是 User/Tool 判定，裸 assistant 时为 false）
+    assert!(runner.can_resume(), "悬空调用补齐后历史应闭合");
+    // 下一回合照常收口（模型第二次调用出纯文本）
+    let report2 = runner.run_turn("继续", &d, None);
+    assert_eq!(report2.stop, TurnStop::Completed);
+    assert_eq!(report2.steps, 1);
 }
 
 #[test]

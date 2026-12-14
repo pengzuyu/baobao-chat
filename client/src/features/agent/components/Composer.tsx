@@ -1,7 +1,9 @@
 /**
  * 工作台输入区（PAG-03 §3.3 输入框规范）：
  * - Enter 发送 / Shift+Enter 换行
- * - 暂停/等待审批/运行中/已结束等态禁用（禁用规则见 store.composerDisabledFor）
+ * - 暂停/等待审批/已结束等态禁用（禁用规则见 store.composerDisabledFor）；运行中/子任务
+ *   执行中可发——按补充指令受理（D49 steer：steer 形态切 placeholder 与「补充」发送钮，
+ *   不打断在跑回合，停止钮并排保留）
  * - 停止按钮为红色（2026-11-11：中断当前轮=收口 idle 可继续，取代旧「紧急停止」
  *   杀进程语义——杀进程兜底退居 ⌘⇧. 全局快捷键）
  * - 斜杠命令（D22 §2/L5）：`/` 开头弹插件命令下拉（↑↓ 导航/Enter 选中/Esc 关）；
@@ -54,6 +56,9 @@ interface ComposerProps {
    *  退役。2026-12-03 起等待审批/提问期间 Composer 整条不渲染，该窗口的停止入口
    *  在门控对话框标题栏——GateDock） */
   canStop: boolean;
+  /** 补充指令形态（D49 steer）：回合运行中输入可用，发送按补充受理（不打断在跑
+   *  回合）——placeholder 与发送钮文案切换；停止钮照常并排 */
+  steer?: boolean;
   /** 发送。可返回 Promise<boolean>：resolve false=未发出（如懒创建建会话失败）→
    *  还原输入原文与附件待发区供改写/重试；返回 void/true/其它=已发出，照常清空。
    *  attachments=待发附件（2026-11-26；仅附件无文字也发送） */
@@ -72,7 +77,7 @@ interface ComposerProps {
   commands?: PluginCommand[];
 }
 
-export function Composer({ draftKey, disabled, disabledHint, centered = false, autoFocus = false, canStop, onSend, onStop, modePicker, modelPicker, statusInfo, notice, commands = [] }: ComposerProps) {
+export function Composer({ draftKey, disabled, disabledHint, centered = false, autoFocus = false, canStop, steer = false, onSend, onStop, modePicker, modelPicker, statusInfo, notice, commands = [] }: ComposerProps) {
   const { token } = theme.useToken();
   // 文字/附件待发区=受控草稿（store 按上下文键保存）；只订阅本键，其它上下文的草稿
   // 变化不波及本实例
@@ -312,7 +317,7 @@ export function Composer({ draftKey, disabled, disabledHint, centered = false, a
         value={text}
         autoFocus={autoFocus}
         autoSize={{ minRows: 2, maxRows: 8 }}
-        placeholder={disabled ? (disabledHint ?? '当前状态不可输入') : '输入任务，Enter 发送（Shift+Enter 换行）；/ 唤起插件命令'}
+        placeholder={disabled ? (disabledHint ?? '当前状态不可输入') : steer ? '补充指令，Enter 发送（不打断当前任务）' : '输入任务，Enter 发送（Shift+Enter 换行）；/ 唤起插件命令'}
         disabled={disabled}
         onChange={(e) => {
           setText(e.target.value);
@@ -352,9 +357,9 @@ export function Composer({ draftKey, disabled, disabledHint, centered = false, a
                 停止
               </Button>
             ) : null}
-            <Button onClick={submit} disabled={disabled || (!text.trim() && pending.length === 0)}>
+            <Button onClick={submit} disabled={disabled || (!text.trim() && pending.length === 0)} data-testid="agent-composer-send">
               <Send size={12} aria-hidden />
-              发送
+              {steer ? '补充' : '发送'}
             </Button>
           </Flex>
         </Flex>
