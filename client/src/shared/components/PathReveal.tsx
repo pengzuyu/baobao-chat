@@ -12,7 +12,8 @@
  *
  * - PathMenuProvider：每个 markdown 块 / 工具卡一个实例，持有菜单状态与 workspace
  *   （相对路径的解析基准；无工作目录=相对路径不可解析）
- * - PathCode：markdown 行内码专用；PathRevealAttach：工具卡头行参数（子节点样式原样）
+ * - PathCode：markdown 行内码专用；PathLink：markdown 链接目标是本机路径；PathRevealAttach：
+ *   工具卡头行参数（子节点样式原样）
  * - 非桌面壳（纯浏览器 dev/preview）：invoke 不可用，整段降级为普通行内码
  */
 
@@ -162,6 +163,20 @@ export function PathCode({ raw }: { raw: string }): ReactNode {
     <span className="agent-md__chip" data-testid="md-path" onContextMenu={h.onContextMenu}>
       <RevealIcon h={h} />
       <code>{raw}</code>
+    </span>
+  );
+}
+
+/** markdown 链接 [text](path)：目标是本机路径（无协议头的相对路径）→ 文件存在出芯片
+ *  （图标常显 + 链接文字，title=完整路径）；不存在 → 路径原文普通行内码（不可定位就得让
+ *  人看见路径——链接文字只是模型起的标签，如 `[12-20](src/a.rs:12)`） */
+export function PathLink({ raw, text }: { raw: string; text: string }): ReactNode {
+  const h = usePathReveal(raw);
+  if (!h.isFile) return <code>{raw}</code>;
+  return (
+    <span className="agent-md__chip" data-testid="md-path-link" title={h.resolved ?? raw} onContextMenu={h.onContextMenu}>
+      <RevealIcon h={h} />
+      <code>{text}</code>
     </span>
   );
 }

@@ -25,6 +25,9 @@ const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 /** 一段路径里的非法字符：空白、控制字符、glob、占位符 */
 const BAD_CHAR_RE = /[\s\x00-\x1f*?[\]{}<>|"']/;
+/** 行号后缀 `:12` / `:12:5`（模型引用代码的 file:line 形态，链接 href 与行内码都带）：
+ *  定位只到文件，行号留在显示文本里 */
+const LINE_SUFFIX_RE = /:\d+(?::\d+)?$/;
 
 /** 文本是否像本机文件路径（纯判定，不解析） */
 export function isPathLike(raw: string): boolean {
@@ -41,9 +44,9 @@ export function isPathLike(raw: string): boolean {
 
 /** 反引号内容 → 可定位路径；不像路径或无扩展名/分隔符依据时为 null */
 export function parsePathToken(raw: string): ParsedPath | null {
-  if (!isPathLike(raw)) return null;
-  const s = raw.trim().replace(/[.,;:!?，。；：！？）)]+$/, '');
-  if (!s) return null;
+  // 先剥尾部标点与行号后缀再判「像路径」：`a.rs:12` 去掉行号才有扩展名依据
+  const s = raw.trim().replace(/[.,;:!?，。；：！？）)]+$/, '').replace(LINE_SUFFIX_RE, '');
+  if (!s || !isPathLike(s)) return null;
   if (WIN_DRIVE_RE.test(s) || s.startsWith('/') || s.startsWith('\\')) {
     return { kind: 'absolute', path: s };
   }
