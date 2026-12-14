@@ -147,6 +147,7 @@ dependencies = [
  "bbrt-sec",
  "bbrt-store",
  "image",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
