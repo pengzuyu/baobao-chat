@@ -54,6 +54,9 @@ interface EventConfig {
   rules: EventRule[];
 }
 
+interface HostAddr { ip: string; sameSubnet: boolean }
+interface HostInfo { listen: string; port: string; gatewayHost?: string; addrs: HostAddr[] }
+
 interface InboxItem {
   envelope: { id: string; source: string; type: string; subject: string; summary: string; receivedAt: number };
   action: string;
@@ -76,6 +79,9 @@ export function EventCenterPage() {
   const [config, setConfig] = useState<EventConfig>(DEFAULT_CONFIG);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
   const [listenAddr, setListenAddr] = useState('');
+  const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
+  const [selIp, setSelIp] = useState('');
+  const [newListen, setNewListen] = useState('');
   const [sourceModal, setSourceModal] = useState<SourceConfig | null>(null);
   const [ruleModal, setRuleModal] = useState<EventRule | null>(null);
   const [secretShown, setSecretShown] = useState<{ source: string; secret: string; envKey: string } | null>(null);
@@ -86,6 +92,9 @@ export function EventCenterPage() {
       setConfig({ ...DEFAULT_CONFIG, ...cfg });
       const addr = await invoke<string>('event_listen_addr');
       setListenAddr(addr);
+      const hi = await invoke<HostInfo>('event_host_addrs');
+      setHostInfo(hi);
+      setSelIp((prev) => prev || hi.addrs.find((a) => a.sameSubnet)?.ip || hi.addrs[0]?.ip || '');
       const inboxRep = await invoke<{ items: InboxItem[] }>('event_inbox_list', { limit: 100 });
       setInbox(inboxRep.items ?? []);
     } catch (e) {
@@ -104,6 +113,14 @@ export function EventCenterPage() {
       message.error(`保存失败：${e}`);
     }
   }, [message]);
+
+  const saveListen = async () => {
+    const v = newListen.trim();
+    if (!v) return;
+    await save({ ...config, listen: v });
+    setNewListen('');
+    void load();
+  };
 
   const rotateSecret = async (source: string) => {
     try {
@@ -136,6 +153,10 @@ export function EventCenterPage() {
     setRuleModal(null);
   };
 
+  // 展示/复制的 webhook 前缀：本机候选地址自动拼接（不再让人自己找 IP）
+  const urlPrefix = `http://${selIp || '<本机内网地址>'}:${hostInfo?.port ?? listenAddr.split(':')[1] ?? '?'}`;
+  const isLoopbackListen = /^127\.|^localhost/.test(listenAddr.split(':')[0] ?? '');
+
   const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -159,11 +180,49 @@ export function EventCenterPage() {
       </Typography.Paragraph>
 
       <Alert
-        type="info"
+        type={isLoopbackListen ? 'warning' : 'info'}
         showIcon
         style={{ marginBottom: 16 }}
-        message={`Webhook 地址前缀：http://<本机内网地址>:${listenAddr.split(':')[1] ?? '?'}/webhook/<事件源>`}
-        description={`监听 ${listenAddr}（修改监听地址需重启应用生效）。每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。`}
+        message={
+          <Space wrap size={4}>
+            <span>Webhook 地址前缀：</span>
+            {hostInfo && hostInfo.addrs.length > 1 ? (
+              <Select
+                size="small"
+                value={selIp || hostInfo.addrs[0]?.ip}
+                onChange={setSelIp}
+                options={hostInfo.addrs.map((a) => ({
+                  value: a.ip,
+                  label: a.sameSubnet ? `${a.ip}（与服务端同网段）` : a.ip,
+                }))}
+                style={{ minWidth: 200 }}
+              />
+            ) : (
+              <code>{hostInfo?.addrs[0]?.ip ?? '<本机内网地址>'}</code>
+            )}
+            <code>:{hostInfo?.port ?? listenAddr.split(':')[1] ?? '?'}/webhook/&lt;事件源&gt;</code>
+            <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`${urlPrefix}/webhook/<事件源>`)} />
+          </Space>
+        }
+        description={
+          <>
+            监听 {listenAddr}（修改监听地址需重启应用生效）。
+            {isLoopbackListen && hostInfo && hostInfo.addrs.length > 0 && (
+              <>当前仅监听本机回环，外部系统推送不通——改为内网地址并重启应用：
+                <Input
+                  size="small"
+                  style={{ width: 180, margin: '0 6px' }}
+                  value={newListen}
+                  placeholder={`${hostInfo.addrs[0].ip}:8791`}
+                  onChange={(e) => setNewListen(e.target.value)}
+                />
+                <Button size="small" type="primary" onClick={() => void saveListen()}>保存</Button>
+                {'　'}
+              </>
+            )}
+            每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。
+          </>
+        }
       />
 
       <Card
@@ -222,8 +281,8 @@ export function EventCenterPage() {
                 }
               >
                 <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  Webhook URL：<code>http://&lt;本机内网地址&gt;:{listenAddr.split(':')[1]}/webhook/{s.id}</code>
-                  <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`http://<本机内网地址>:${listenAddr.split(':')[1]}/webhook/${s.id}`)} />
+                  Webhook URL：<code>{urlPrefix}/webhook/{s.id}</code>
+                  <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`${urlPrefix}/webhook/${s.id}`)} />
                   {'　'}Secret 键：<code>{s.id.toUpperCase().replace(/-/g, '_')}_WEBHOOK_SECRET</code>
                   {s.identityPath && (
                     <>　身份过滤：<code>{s.identityPath}</code> = <code>{s.identityValue}</code></>

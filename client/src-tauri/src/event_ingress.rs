@@ -595,7 +595,133 @@ fn merge_secret_env(path: &std::path::Path, key: &str, value: &str) -> Result<()
     std::fs::write(path, out).map_err(|e| format!("凭据写入失败: {e}"))
 }
 
-// ── webhook 监听线程 ──
+// ── 本机地址枚举（事件中心拼真实 webhook URL 用）──
+
+/// 单个候选网卡地址
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostAddr {
+    pub ip: String,
+    /// 与编译期注入的 BBC 服务端同网段（用户内网优先候选）
+    pub same_subnet_as_gateway: bool,
+}
+
+/// 本机非回环 IPv4 候选（零新依赖，getifaddrs 语义等价实现）：
+/// - 全平台：UDP connect 选路探测（内核对目标地址选中的源 IP；只查路由表不发包）——
+///   目标优先用编译期注入的 BBC 服务端 host（GitLab/Jenkins 推送方通常与之同内网，
+///   选路方向比盲探 8.8.8.8 准），再补 8.8.8.8 方向
+/// - unix 补充 getifaddrs 全量枚举（UDP 探测漏 VPN utun 等非默认路由网卡）
+/// - Windows 无 getifaddrs 官方等价（GetAdaptersAddresses 结构庞大）：补常见内网段
+///   按 /16 网络地址+1 逐个探测（尽力而为：掩码 /24 且第三段非 0 的网卡可能漏，
+///   主候选仍靠 UDP 探测）
+pub fn local_ipv4s(gateway_host: Option<&str>) -> Vec<HostAddr> {
+    let mut out: Vec<HostAddr> = Vec::new();
+    let mut push = |ip: &str, gw: Option<&str>| {
+        if ip.is_empty()
+            || out.iter().any(|a| a.ip == ip)
+            || ip.starts_with("127.")
+            || ip.starts_with("169.254.")
+        {
+            return;
+        }
+        let same = gw.map(|g| subnet_of(ip, g)).unwrap_or(false);
+        out.push(HostAddr { ip: ip.to_string(), same_subnet_as_gateway: same });
+    };
+    for t in [gateway_host, Some("8.8.8.8")] {
+        if let Some(ip) = udp_probe(t) {
+            push(&ip, gateway_host);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(ips) = getifaddrs_ipv4s() {
+        for ip in ips {
+            push(&ip, gateway_host);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut bases: Vec<String> = (0u8..=255u8).map(|b| format!("192.168.{b}.1")).collect();
+        bases.extend((16u8..=31u8).map(|b| format!("172.{b}.0.1")));
+        bases.extend((0u8..=255u8).map(|b| format!("10.{b}.0.1")));
+        for base in bases {
+            if let Some(ip) = udp_probe(Some(&base)) {
+                push(&ip, gateway_host);
+            }
+        }
+    }
+    // 同网段优先（稳定排序：探测顺序=优先级保留）
+    out.sort_by_key(|a| !a.same_subnet_as_gateway);
+    out
+}
+
+/// 子网判定（/24 同网段；172.16-31 的 /12 段另判第二段）
+fn subnet_of(a: &str, b: &str) -> bool {
+    let pa: Vec<&str> = a.split('.').collect();
+    let pb: Vec<&str> = b.split('.').collect();
+    if pa.len() != 4 || pb.len() != 4 {
+        return false;
+    }
+    if pa[0] == "172" && pb[0] == "172" {
+        let in_range = |s: &str| matches!(s.parse::<u8>(), Ok(16..=31));
+        return in_range(pa[1]) && in_range(pb[1]);
+    }
+    pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2]
+}
+
+/// UDP connect 选路探测：bind 0.0.0.0 → connect 目标（端口随意）→ 取本地端源 IP，
+/// 立即关——UDP connect 只查路由表不发包，目标不可达也成立
+fn udp_probe(target: Option<&str>) -> Option<String> {
+    use std::net::UdpSocket;
+    let host = target?;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect((host, 9)).ok()?;
+    let mut local = sock.local_addr().ok()?.to_string();
+    local.truncate(local.rfind(':')?);
+    Some(local)
+}
+
+/// getifaddrs 枚举（unix）：所有非回环 IPv4——比 UDP 探测全（VPN utun 等）
+#[cfg(unix)]
+fn getifaddrs_ipv4s() -> Option<Vec<String>> {
+    // 不引 -sys 依赖：libc 已在依赖树；getifaddrs/freeifaddrs 与 ifaddrs 结构
+    // macOS/Linux 同构（ifa_flags 声明 c_uint，repr(C) 补齐后字段偏移一致）
+    #[link(name = "c")]
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut ifaddrs) -> i32;
+        fn freeifaddrs(ifa: *mut ifaddrs);
+    }
+    #[repr(C)]
+    struct ifaddrs {
+        ifa_next: *mut ifaddrs,
+        ifa_name: *mut libc::c_char,
+        ifa_flags: libc::c_uint,
+        ifa_addr: *mut libc::sockaddr,
+        ifa_netmask: *mut libc::sockaddr,
+        ifa_ifu: *mut libc::sockaddr,
+        ifa_data: *mut libc::c_void,
+    }
+    unsafe {
+        let mut head: *mut ifaddrs = std::ptr::null_mut();
+        if getifaddrs(&mut head) != 0 {
+            return None;
+        }
+        let mut ips = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                // sockaddr_in 布局两平台同：前 4 字节 family(+len)/port，sin_addr 在偏移 4
+                let bytes = std::slice::from_raw_parts(ifa.ifa_addr.cast::<u8>(), 16);
+                let ip = format!("{}.{}.{}.{}", bytes[4], bytes[5], bytes[6], bytes[7]);
+                if !ip.starts_with("127.") && !ip.starts_with("169.254.") {
+                    ips.push(ip);
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        freeifaddrs(head);
+        Some(ips)
+    }
+}
 
 /// 独立监听线程（lib.rs setup 调）：bind 配置地址，循环处理 POST /webhook/<source>。
 /// 崩溃自愈：循环包 catch_unwind，意外退出 5s 后重建
@@ -718,5 +844,31 @@ mod tests {
     fn secret键名规范化() {
         assert_eq!(secret_key_for("gitlab"), "GITLAB_WEBHOOK_SECRET");
         assert_eq!(secret_key_for("my-cicd"), "MY_CICD_WEBHOOK_SECRET");
+    }
+
+    #[test]
+    fn 子网判定_含172私有段() {
+        assert!(subnet_of("172.16.1.5", "172.16.102.60"));
+        assert!(!subnet_of("172.15.1.5", "172.16.102.60"));
+        assert!(!subnet_of("172.32.1.5", "172.16.102.60"));
+        assert!(subnet_of("192.168.1.5", "192.168.1.1"));
+        assert!(!subnet_of("192.168.2.5", "192.168.1.1"));
+        assert!(!subnet_of("192.168.1.5", "10.0.0.1"));
+    }
+
+    /// 本机枚举：无回环/链路本地地址；UDP 探测与 getifaddrs 至少出一个候选
+    #[test]
+    fn 本机地址枚举_排除回环与链路本地() {
+        let addrs = local_ipv4s(Some("8.8.8.8"));
+        assert!(!addrs.is_empty(), "本机至少应枚举出一个非回环 IPv4");
+        for a in &addrs {
+            assert!(!a.ip.starts_with("127."), "不应含回环: {}", a.ip);
+            assert!(!a.ip.starts_with("169.254."), "不应含链路本地: {}", a.ip);
+        }
+        // 同网段候选应排在前（8.8.8.8 探测源与 172.16 同段时同段标记成立）
+        let same_flags: Vec<bool> = addrs.iter().map(|a| a.same_subnet_as_gateway).collect();
+        let mut sorted = same_flags.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(same_flags, sorted, "同网段候选应排在前面");
     }
 }

@@ -73,3 +73,54 @@ pub fn event_listen_addr(host: Host, center: Center<'_>) -> Result<String, Strin
     let ud = user_dir_of(&host)?;
     Ok(center.listen_addr(&ud))
 }
+
+/// 本机候选地址（事件中心拼真实 webhook URL：不用再让人自己找 IP）。
+/// UDP 选路探测目标=编译期注入的 BBC 服务端 host——webhook 推送方（GitLab/Jenkins）
+/// 与之同内网的概率最高；同网段候选排前
+#[tauri::command(async)]
+pub fn event_host_addrs(host: Host, center: Center<'_>) -> Result<Value, String> {
+    let ud = user_dir_of(&host)?;
+    let listen = center.listen_addr(&ud);
+    let gw_host = gateway_host_of(host.gateway_url());
+    let addrs = crate::event_ingress::local_ipv4s(gw_host.as_deref())
+        .into_iter()
+        .map(|a| json!({ "ip": a.ip, "sameSubnet": a.same_subnet_as_gateway }))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "listen": listen,
+        "port": listen.rsplit(':').next().unwrap_or(""),
+        "gatewayHost": gw_host,
+        "addrs": addrs,
+    }))
+}
+
+/// 网关 URL → host（去掉 scheme/path；IP 字面量才可用于选路探测，域名返回 None）
+fn gateway_host_of(gateway: &str) -> Option<String> {
+    let rest = gateway
+        .strip_prefix("http://")
+        .or_else(|| gateway.strip_prefix("https://"))
+        .unwrap_or(gateway);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host.split('.').all(|s| s.parse::<u8>().is_ok()) && host.contains('.') {
+        Some(host.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gateway_host_of;
+
+    #[test]
+    fn 网关host解析_仅IP字面量() {
+        assert_eq!(
+            gateway_host_of("http://172.16.105.109:30808").as_deref(),
+            Some("172.16.105.109")
+        );
+        assert_eq!(gateway_host_of("https://bbc.example.com"), None);
+        assert_eq!(gateway_host_of("http://localhost:8080"), None);
+        assert_eq!(gateway_host_of("http://127.0.0.1:8080").as_deref(), Some("127.0.0.1"));
+    }
+}

@@ -356,6 +356,7 @@ pub fn run() {
             event_commands::event_inbox_list,
             event_commands::event_fire_test,
             event_commands::event_listen_addr,
+            event_commands::event_host_addrs,
             http_get_stub,
             win_minimize,
             open_devtools,
