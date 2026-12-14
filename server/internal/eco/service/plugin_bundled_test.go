@@ -36,8 +36,8 @@ func TestValidateBundledPlatformPlugin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读内置插件源目录失败: %v", err)
 	}
-	if len(files) != 4 { // plugin.json + 3 SKILL.md
-		t.Fatalf("内置包文件数预期 4，实得 %d: %v", len(files), files)
+	if len(files) != 5 { // plugin.json + 4 SKILL.md
+		t.Fatalf("内置包文件数预期 5，实得 %d: %v", len(files), files)
 	}
 	res, err := validatePluginPackage(zipOf(t, files))
 	if err != nil {
@@ -46,13 +46,13 @@ func TestValidateBundledPlatformPlugin(t *testing.T) {
 	if res.Manifest.Name != "bbc-platform" {
 		t.Fatalf("快照 name=%q，预期 bbc-platform", res.Manifest.Name)
 	}
-	if res.Manifest.Components.Skills != 3 {
-		t.Fatalf("skills 组件数=%d，预期 3", res.Manifest.Components.Skills)
+	if res.Manifest.Components.Skills != 4 {
+		t.Fatalf("skills 组件数=%d，预期 4", res.Manifest.Components.Skills)
 	}
 	if res.Manifest.Components.McpServers != 0 || res.Manifest.Components.UI != 0 || res.Manifest.Components.Commands != 0 || res.Manifest.Components.Agents != 0 {
 		t.Fatalf("内置包应只有 skills 组件: %+v", res.Manifest.Components)
 	}
-	for _, name := range []string{"skills/bbc-runtime-env/SKILL.md", "skills/bbc-plugin-vars/SKILL.md", "skills/bbc-paths-secrets/SKILL.md"} {
+	for _, name := range []string{"skills/bbc-runtime-env/SKILL.md", "skills/bbc-plugin-vars/SKILL.md", "skills/bbc-paths-secrets/SKILL.md", "skills/bbc-skill-authoring/SKILL.md"} {
 		if !strings.Contains(files[name], "SKILL") && !strings.Contains(files[name], "---") {
 			t.Fatalf("%s 内容异常", name)
 		}

@@ -40,6 +40,12 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
         "skills/bbc-paths-secrets/SKILL.md",
         include_str!("../bundled-plugins/bbc-platform/skills/bbc-paths-secrets/SKILL.md"),
     ),
+    (
+        // 2026-12-27 自 hermes-agent-main（hermes-agent-skill-authoring）适配改写：
+        // 教模型写技能本身——路径/工具/生效语义全部换成 BaobaoChat 口径
+        "skills/bbc-skill-authoring/SKILL.md",
+        include_str!("../bundled-plugins/bbc-platform/skills/bbc-skill-authoring/SKILL.md"),
+    ),
 ];
 
 /// 内置插件版本 = 壳版本（单一真相源 Cargo.toml；set-version.sh 顶版即跟随）
@@ -169,7 +175,7 @@ mod tests {
         .unwrap();
         assert_eq!(manifest["version"], json!(v)); // 清单 version 改写为壳版本
         assert_eq!(manifest["name"], json!(BUNDLED_ID));
-        for rel in ["skills/bbc-runtime-env/SKILL.md", "skills/bbc-plugin-vars/SKILL.md", "skills/bbc-paths-secrets/SKILL.md"] {
+        for rel in ["skills/bbc-runtime-env/SKILL.md", "skills/bbc-plugin-vars/SKILL.md", "skills/bbc-paths-secrets/SKILL.md", "skills/bbc-skill-authoring/SKILL.md"] {
             assert!(ver_dir(&dir, v).join(rel).is_file(), "{rel} 缺失");
         }
         let s = state_of(&dir);
