@@ -1,7 +1,8 @@
 /**
  * 设置 · 通用「开机自启」卡（2026-12-09）：登录系统后自动拉起 BaobaoChat。壳侧
  * sys_get_autostart / sys_set_autostart 走各平台原生登录项（Windows 注册表 Run 键 /
- * macOS LaunchAgent / Linux XDG autostart），默认关。开关状态=系统登记项是否存在；
+ * macOS LaunchAgent / Linux XDG autostart），默认开（2026-12-26：首次启动自动登记
+ * 一次，此后跟随用户操作、关掉后不再自动重开）。开关状态=系统登记项是否存在；
  * 入口指向当前可执行文件——应用放在会被移动/清理的位置（AppImage 放下载目录、dev 构建
  * 在 target/）时登录找不到即不生效，关掉再开一次即按新位置重写。
  * 浏览器 dev 环境无壳命令：整卡降级说明文案（同 WorkspaceLocationSection 口径）。

@@ -17,7 +17,9 @@
 //!   挂载点内、登录时不可见，仅启动器缺图标，不影响启动。
 //!
 //! 共同口径：
-//! - **默认关**：不改既有用户行为；设置·通用页手动打开。
+//! - **默认开（2026-12-26）**：首次启动且系统无登记项时自动登记一次（`{appData}/
+//!   autostart.json` 标记，见 `apply_default_on_startup`）；此后完全跟随用户——应用内
+//!   关掉或经系统工具删除后都不再自动补回，开关仍如实反映登记项。dev 构建不自动登记。
 //! - **开关状态=系统登记项是否存在**（读注册表/文件，不另存偏好）：用户经系统工具
 //!   （任务管理器启动项 / 登录项设置）删除后，本开关如实显示关。
 //! - 入口指向**当前可执行文件**：装在会被移动/清理的位置（AppImage 放下载目录、dev 构建
@@ -46,10 +48,56 @@ pub fn sys_get_autostart(app: tauri::AppHandle) -> Result<AutostartState, String
 
 #[tauri::command(async)]
 pub fn sys_set_autostart(app: tauri::AppHandle, enable: bool) -> Result<(), String> {
-    if enable {
+    let r = if enable {
         platform::enable(&app, &target_path()?)
     } else {
         platform::disable(&app)
+    };
+    if r.is_ok() {
+        // 用户明确动过开关：落默认标记，此后启动不再自动改（默认开只补「从未配置」的空档）
+        mark_defaulted(&app);
+    }
+    r
+}
+
+/// 「默认开」标记 `{appData}/autostart.json`（同 shortcut.json 口径）：标记缺失且系统
+/// 无登记项才算「从未配置」，启动时自动登记一次并落标记；标记一旦存在，启动逻辑不再
+/// 碰登记项——用户关掉（含经系统工具删除后）不会被悄悄重开。
+fn pref_path(app: &tauri::AppHandle) -> std::path::PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("autostart.json")
+}
+
+fn default_applied(app: &tauri::AppHandle) -> bool {
+    pref_path(app).is_file()
+}
+
+fn mark_defaulted(app: &tauri::AppHandle) {
+    let p = pref_path(app);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&p, r#"{"defaulted":true}"#);
+}
+
+/// 启动默认开（lib.rs setup 调用）：已登记（老用户手动开过）只补标记不重写；失败
+/// 不阻断启动只告警。dev 构建跳过——target/ 路径登录时无效，登记只是脏登录项。
+pub fn apply_default_on_startup(app: &tauri::AppHandle) {
+    if cfg!(debug_assertions) || default_applied(app) {
+        return;
+    }
+    match platform::is_enabled(app) {
+        Ok(true) => mark_defaulted(app),
+        Ok(false) => match target_path().and_then(|p| platform::enable(app, &p)) {
+            Ok(()) => {
+                mark_defaulted(app);
+                crate::hlog!("[bbc-autostart] 默认开启：已登记登录项");
+            }
+            Err(e) => crate::hlog!("[bbc-autostart] 默认开启登记失败（设置页可手动打开）: {e}"),
+        },
+        Err(e) => crate::hlog!("[bbc-autostart] 默认开启跳过（读登记项失败）: {e}"),
     }
 }
 

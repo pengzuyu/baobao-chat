@@ -343,6 +343,8 @@ pub fn run() {
             event_ingress::spawn_listener(app.handle().clone(), host.clone(), event_center.clone());
             app.manage(event_center);
             ext_agent::start(app.handle().clone(), hub, data_dir);
+            // 开机自启默认开（2026-12-26）：首次启动自动登记一次，此后跟随用户操作
+            autostart::apply_default_on_startup(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
