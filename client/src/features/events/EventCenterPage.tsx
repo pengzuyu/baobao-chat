@@ -25,6 +25,7 @@ import {
   App as AntApp,
 } from 'antd';
 import { Bell, Copy, Plus, RefreshCw, Trash2, Zap } from 'lucide-react';
+import { AgentSubNav } from '../agent/components/AgentSubNav';
 
 interface SourceConfig {
   id: string;
@@ -145,7 +146,9 @@ export function EventCenterPage() {
   };
 
   return (
-    <div style={{ padding: 20, overflow: 'auto', height: '100%' }} data-testid="event-center">
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minWidth: 0 }}>
+      <AgentSubNav />
+      <div style={{ flex: 1, overflow: 'auto', padding: 20 }} data-testid="event-center">
       <Typography.Title level={4} style={{ marginTop: 0 }}>
         <Bell size={18} style={{ verticalAlign: '-3px', marginRight: 6 }} />
         事件中心
@@ -488,6 +491,7 @@ export function EventCenterPage() {
           存储键：<code>{secretShown?.envKey}</code>（eco/secrets.env）。重新生成会使旧值失效。
         </Typography.Text>
       </Modal>
+    </div>
     </div>
   );
 }
