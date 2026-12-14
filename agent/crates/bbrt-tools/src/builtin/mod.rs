@@ -28,6 +28,7 @@ pub mod search;
 pub(crate) mod secrets;
 pub mod sessions;
 pub mod skill;
+pub(crate) mod skill_manage;
 pub mod subagent;
 pub mod todo;
 pub mod vision;
@@ -249,6 +250,9 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     registry.register(todo::todo_def());
     // D33：技能显式加载（执行体在 pipeline dispatch——SkillIndex 经 ToolsConfig 注入）
     registry.register(skill::skill_def());
+    // 2026-12-27：用户级技能沉淀入口（create/update/delete——写生态根 + 原地换
+    // 索引即写即生效；档位 Medium/FileEdit 与 write_file 同族；子 agent 剔除）
+    registry.register(skill_manage::skill_manage_def());
     // D22/D26 自省面收口：已装插件与 MCP server 清单（执行体在 pipeline dispatch）
     registry.register(plugins::list_plugins_def());
     // 任务感知工作台：工作台项目清单 + 采纳已登记项目为会话工作根

@@ -60,6 +60,9 @@ pub struct ToolsConfig {
     /// tools.reload 热重扫共用同一实例）。None=未装配（单测/嵌入式）→ skill
     /// 工具降级返回不可用提示
     pub skills: Option<Arc<Mutex<bbrt_session::skills::SkillIndex>>>,
+    /// 用户级技能生态根 `{dataDir}/eco/skills`（skill_manage 的写入根；
+    /// None=工具降级拒绝，单测/嵌入式缺省 None）
+    pub skills_dir: Option<PathBuf>,
     /// 本机插件根 `{dataDir}/eco/plugins`（list_plugins 的数据源：执行时现扫
     /// plugin-state.json + 清单 + 组件目录，只列名字）。None=未装配（单测/
     /// 嵌入式）→ 只剩 MCP inventory 一条通道（纯 skill/commands 插件不可见）
@@ -98,6 +101,7 @@ impl ToolsConfig {
             session_workspaces: None,
             default_workspace: None,
             skills: None,
+            skills_dir: None,
             plugins_dir: None,
             store: None,
             model: None,
@@ -141,6 +145,7 @@ impl Default for ToolsConfig {
             session_workspaces: None,
             default_workspace: None,
             skills: None,
+            skills_dir: None,
             plugins_dir: None,
             store: None,
             model: None,

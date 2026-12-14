@@ -744,6 +744,12 @@ impl ToolExecutor for PipelineExecutor {
                     // D33 §3.1：技能显式加载（结果=SKILL.md 正文，天然注入下轮上下文；
                     // 未装配索引/未命中走 Ok 降级引导，见 builtin/skill.rs）
                     "skill" => builtin::skill::load(self.config.skills.as_ref(), &args),
+                    "skill_manage" => builtin::skill_manage::run(
+                        self.config.skills.as_ref(),
+                        self.config.skills_dir.as_deref(),
+                        self.config.plugins_dir.as_deref(),
+                        &args,
+                    ),
                     // D22/D26 自省面：已装插件（盘上现扫：启停/版本/技能/命令/专家名）与
                     // MCP server 清单（inventory 内存快照）按插件 ID 合并
                     "list_plugins" => builtin::plugins::list_plugins(

@@ -243,6 +243,53 @@ impl SkillIndex {
     }
 }
 
+/// 技能扫描根集合（D22 §5.3/L3）：生态根在前（同名技能优先）+ 各启用插件
+/// activeVersion 目录的 skills 根。三处共用同一函数：bbrt 启动扫描、tools.reload
+/// 热重扫、skill_manage 写后重扫——漏插件根会把插件技能从索引里挤掉。
+/// 插件根=读 {pluginsDir}/{id}/plugin-state.json（enabled=true 且 activeVersion
+/// 非空）；state 缺失/坏 JSON 跳过该插件；plugins_dir 不存在=只有生态根。
+pub fn skill_roots(skills_dir: &Path, plugins_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![skills_dir.to_path_buf()];
+    let Ok(rd) = std::fs::read_dir(plugins_dir) else {
+        return roots;
+    };
+    let mut plugin_ids: Vec<String> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    plugin_ids.sort();
+    for id in plugin_ids {
+        let base = plugins_dir.join(&id);
+        let Ok(state) = std::fs::read_to_string(base.join("plugin-state.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&state) else {
+            continue;
+        };
+        let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+        let Some(ver) = v.get("activeVersion").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if !enabled || ver.is_empty() {
+            continue;
+        }
+        let ver_dir = base.join(ver);
+        // 清单声明的 skills 目录优先（声明了自定义路径的插件发布校验能过、装上
+        // 后技能却静默不生效）；净化口径与 list_plugins 现扫同源
+        let declared = crate::plugins::component_dir(
+            crate::plugins::read_manifest(&ver_dir).as_ref(),
+            "skills",
+            "skills",
+        );
+        let skills = ver_dir.join(declared);
+        if skills.is_dir() {
+            roots.push(skills);
+        }
+    }
+    roots
+}
+
 /// 解析单份 SKILL.md：`---` 围栏 frontmatter（行级键值/列表）+ 正文；
 /// 无围栏/未闭合围栏视为纯正文（容错：坏文件最多丢元数据，不 panic）。
 /// triggers 缺省兜底 `[name]`（D22 §2.1：Claude 格式技能只有 description——

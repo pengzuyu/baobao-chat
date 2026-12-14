@@ -336,6 +336,8 @@ pub fn run_probe(
         "memory_save",
         "memory_forget",
         "progress_update",
+        // 技能沉淀属主 agent 决定（与 memory_save 同族；2026-12-27 skill_manage）
+        "skill_manage",
     ];
     let tools = ctx
         .tools

@@ -154,7 +154,7 @@ fn run() -> Result<(), String> {
     // 技能索引（10 篇 §4.5 + D22/L3）：多根扫描=生态根 {dataDir}/eco/skills
     // + 各启用插件版本目录 skills；tools.reload 热重载同口径
     let skills_index = Arc::new(Mutex::new(bbrt_session::SkillIndex::scan_roots(
-        &skill_roots(&data_dir),
+        &bbrt_session::skills::skill_roots(&data_dir.join("eco/skills"), &data_dir.join("eco/plugins")),
     )));
     // D19 会话工作区表（manager 与 tools 管线共享：start/end 维护，
     // 工具执行按会话解析沙箱根）
@@ -183,6 +183,8 @@ fn run() -> Result<(), String> {
         session_workspaces: Some(session_workspaces.clone()),
         // D33 §3.1：skill 工具与组装/tools.reload 热重扫共用同一索引实例
         skills: Some(skills_index.clone()),
+        // skill_manage 的写入根（用户级技能生态根；None=工具降级拒绝）
+        skills_dir: Some(data_dir.join("eco/skills")),
         // list_plugins 自省面：本机插件根（执行时现扫启停/版本/技能/命令/专家名）
         plugins_dir: Some(data_dir.join("eco/plugins")),
         // D47 §1：用户级凭据文件（secret_set/del/list 的存储 + 沙箱命令 env 透传源）
@@ -1139,7 +1141,10 @@ fn dispatch(
         HostToRuntime::ToolsReload { .. } => {
             if let Ok(mut idx) = skills.lock() {
                 // 代际口径（replaced_by）：目录文本真变才 +1，会话快照据此重渲染
-                let next = bbrt_session::SkillIndex::scan_roots(&skill_roots(data_dir));
+                let next = bbrt_session::SkillIndex::scan_roots(&bbrt_session::skills::skill_roots(
+                    &data_dir.join("eco/skills"),
+                    &data_dir.join("eco/plugins"),
+                ));
                 *idx = idx.replaced_by(next);
             }
             if let Ok(mut idx) = experts.lock() {
@@ -1257,53 +1262,6 @@ fn sync_experts(data_dir: &std::path::Path, base: &str) {
     if synced > 0 {
         eprintln!("[bbrt] 专家库同步 +{synced}（{dir:?}）");
     }
-}
-
-/// 技能扫描根集合（D22 §5.3/L3）：生态根在前（同名技能优先）+ 各启用插件
-/// activeVersion 目录的 skills 根。插件根=读 {dataDir}/eco/plugins/{id}/
-/// plugin-state.json（enabled=true 且 activeVersion 非空）；state 缺失/坏
-/// JSON 跳过该插件。
-fn skill_roots(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut roots = vec![data_dir.join("eco/skills")];
-    let plugins_dir = data_dir.join("eco/plugins");
-    let Ok(rd) = std::fs::read_dir(&plugins_dir) else {
-        return roots;
-    };
-    let mut plugin_ids: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .collect();
-    plugin_ids.sort();
-    for id in plugin_ids {
-        let base = plugins_dir.join(&id);
-        let Ok(state) = std::fs::read_to_string(base.join("plugin-state.json")) else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&state) else {
-            continue;
-        };
-        let enabled = v.get("enabled").and_then(|x| x.as_bool()).unwrap_or(true);
-        let Some(ver) = v.get("activeVersion").and_then(|x| x.as_str()) else {
-            continue;
-        };
-        if !enabled || ver.is_empty() {
-            continue;
-        }
-        let ver_dir = base.join(ver);
-        // 清单声明的 skills 目录优先（声明了自定义路径的插件发布校验能过、装上
-        // 后技能却静默不生效）；净化口径与 list_plugins 现扫同源
-        let declared = bbrt_session::plugins::component_dir(
-            bbrt_session::plugins::read_manifest(&ver_dir).as_ref(),
-            "skills",
-            "skills",
-        );
-        let skills = ver_dir.join(declared);
-        if skills.is_dir() {
-            roots.push(skills);
-        }
-    }
-    roots
 }
 
 /// mcp.config wire → McpServerConfig（env map → Vec 对，保序无要求）
