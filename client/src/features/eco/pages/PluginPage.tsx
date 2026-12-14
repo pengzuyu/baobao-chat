@@ -30,7 +30,7 @@ import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
   devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity,
   uninstallOnServer, uninstallPlugin, uploadMyPlugin, writePluginConfig,
-  type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
+  type CatalogQuery, type EventSourceImport, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
 import { pathsToFiles } from '../../../shared/attachments';
@@ -328,6 +328,9 @@ export function PluginPage() {
   // 抽屉当前插件在本机确有安装（activeVersion 空=卸载保留配置的骨架目录）
   const localInstalled = !!local?.activeVersion;
 
+  /** 装机时自动注册的事件源（bbc.ext.events）：弹卡展示 secret（仅显示一次） */
+  const [eventSourceModal, setEventSourceModal] = useState<EventSourceImport[] | null>(null);
+
   const doInstall = (e: PluginEntry) => {
     setBusyId(e.plugin_id);
     setNotice('');
@@ -340,8 +343,10 @@ export function PluginPage() {
         return confirmInstall(e, summary);
       },
     })
-      .then(() => {
+      .then((rep) => {
         setNotice(installDoneMessage(e, summarySeen, wasInstalled));
+        const sources = rep?.eventSources ?? [];
+        if (sources.length > 0) setEventSourceModal(sources);
         reload();
       })
       .catch((err) => {
@@ -732,6 +737,42 @@ export function PluginPage() {
           ) : null}
         </Flex>
       ) : null}
+
+      {/* 插件带 bbc.ext.events：装机即注册事件源，secret 仅显示一次（D48 §4 P1） */}
+      <Modal
+        open={eventSourceModal !== null}
+        onCancel={() => setEventSourceModal(null)}
+        title="已自动注册事件源"
+        footer={
+          <Space size={8}>
+            <Button variant="secondary" onClick={() => setEventSourceModal(null)}>关闭</Button>
+          </Space>
+        }
+        width={480}
+      >
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          {(eventSourceModal ?? []).map((s) => (
+            <Card key={s.sourceId} size="small" title={<span style={{ fontFamily: 'monospace' }}>{s.sourceId}</span>}>
+              <Typography.Paragraph type="secondary" style={{ marginBottom: 8, fontSize: 12 }}>
+                已注册 {s.rulesAdded} 条默认规则{s.reenabled ? '（重新启用）' : ''}；Webhook URL 到事件中心复制后配到对应系统。
+              </Typography.Paragraph>
+              {s.secret ? (
+                <>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    Secret（仅显示一次，粘到 {s.sourceId} 的 Webhook 配置 Secret 栏）：
+                  </Typography.Text>
+                  <Input readOnly value={s.secret} style={{ fontFamily: 'monospace', marginTop: 4 }}
+                    suffix={<Typography.Text copyable={{ text: s.secret ?? '' }} style={{ fontSize: 12 }}>复制</Typography.Text>} />
+                </>
+              ) : (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Secret 已存在不重置（事件中心「Secret」按钮可轮换）。
+                </Typography.Text>
+              )}
+            </Card>
+          ))}
+        </Space>
+      </Modal>
 
       <Modal
         open={uploadOpen}

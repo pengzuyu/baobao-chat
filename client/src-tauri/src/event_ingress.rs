@@ -34,6 +34,9 @@ pub struct SourceConfig {
     /// 身份过滤（可选）：payload 取值位置 + 期望值——不等则事件降 archive
     pub identity_path: Option<String>,
     pub identity_value: Option<String>,
+    /// 注册来源插件（bbc.ext.events 导入；手动新增=None）。卸载/禁用插件时
+    /// 据此停用对应源（规则保留，D48 §4「源标灰」）
+    pub from_plugin: Option<String>,
     pub enabled: bool,
 }
 
@@ -53,6 +56,8 @@ pub struct EventRule {
     pub skill: Option<String>,
     /// L3/L4 会话档位（缺省 ask；auto 建议 full-auto）
     pub mode: Option<String>,
+    /// 注册来源插件（导入预填；用户可改，卸载插件规则保留）
+    pub from_plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,12 +76,14 @@ impl EventConfig {
                 "id": s.id, "verify": s.verify,
                 "verifyHeader": s.verify_header,
                 "identityPath": s.identity_path, "identityValue": s.identity_value,
+                "fromPlugin": s.from_plugin,
                 "enabled": s.enabled,
             })).collect::<Vec<_>>(),
             "rules": self.rules.iter().map(|r| json!({
                 "id": r.id, "source": r.source, "type": r.r#type,
                 "path": r.path, "op": r.op, "value": r.value,
                 "action": r.action, "skill": r.skill, "mode": r.mode,
+                "fromPlugin": r.from_plugin,
             })).collect::<Vec<_>>(),
         })
     }
@@ -92,6 +99,7 @@ impl EventConfig {
                     verify_header: get_s(s, "verifyHeader"),
                     identity_path: get_s(s, "identityPath"),
                     identity_value: get_s(s, "identityValue"),
+                    from_plugin: get_s(s, "fromPlugin"),
                     enabled: get_b(s, "enabled"),
                 })
                 .collect()
@@ -108,6 +116,7 @@ impl EventConfig {
                     action: get_s(r, "action").unwrap_or_else(|| "notify".into()),
                     skill: get_s(r, "skill"),
                     mode: get_s(r, "mode"),
+                    from_plugin: get_s(r, "fromPlugin"),
                 })
                 .collect()
         };
@@ -388,6 +397,125 @@ impl EventCenter {
     pub fn listen_addr(&self, user_dir: &std::path::Path) -> String {
         Self::load_config(user_dir).listen
     }
+
+    /// 插件清单 bbc.ext.events 适配器声明 → 事件源 + 默认规则导入（D48 §4 P1，
+    /// 2026-12-26 实现）。幂等：源已存在只重新启用（用户改过的 verify 等不动），
+    /// 规则按「插件+源+条件」签名去重；secret 只在缺失时生成并返回明文一次。
+    /// 返回 { sourceId, secret?, envKey, rulesAdded, reenabled }
+    pub fn import_plugin_events(
+        &self,
+        user_dir: &std::path::Path,
+        plugin_id: &str,
+        decl: &Value,
+    ) -> Result<Value, String> {
+        let source = non_empty_str(decl.get("source"))
+            .ok_or("bbc.ext.events 缺 source（事件源 id）")?;
+        if !source.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("事件源 id 非法（限字母数字-_）: {source}"));
+        }
+        let verify = non_empty_str(decl.get("verify")).unwrap_or_else(|| "header-token".into());
+        let verify_header = non_empty_str(decl.get("verifyHeader"));
+        let mut config = Self::load_config(user_dir);
+        let mut rules_added = 0usize;
+        let mut reenabled = false;
+        if let Some(s) = config.sources.iter_mut().find(|s| s.id == source) {
+            if !s.enabled {
+                s.enabled = true;
+                reenabled = true;
+            }
+        } else {
+            config.sources.push(SourceConfig {
+                id: source.clone(),
+                verify,
+                verify_header,
+                identity_path: None,
+                identity_value: None,
+                from_plugin: Some(plugin_id.to_string()),
+                enabled: true,
+            });
+        }
+        // types[] → 默认规则（match 缺省=任意事件；action 缺省 notify）
+        if let Some(types) = decl.get("types").and_then(Value::as_array) {
+            for (i, t) in types.iter().enumerate() {
+                let (path, op, value) = match t.get("match") {
+                    Some(m) => (
+                        non_empty_str(m.get("path")),
+                        non_empty_str(m.get("op")),
+                        non_empty_str(m.get("value")),
+                    ),
+                    None => (None, None, None),
+                };
+                let exists = config.rules.iter().any(|r| {
+                    r.from_plugin.as_deref() == Some(plugin_id)
+                        && r.source.as_deref() == Some(source.as_str())
+                        && r.path == path
+                        && r.op == op
+                        && r.value == value
+                });
+                if exists {
+                    continue;
+                }
+                config.rules.push(EventRule {
+                    id: format!("plg-{source}-{i}"),
+                    source: Some(source.clone()),
+                    r#type: None,
+                    path,
+                    op,
+                    value,
+                    action: non_empty_str(t.get("action")).unwrap_or_else(|| "notify".into()),
+                    skill: non_empty_str(t.get("skill")),
+                    mode: non_empty_str(t.get("mode")),
+                    from_plugin: Some(plugin_id.to_string()),
+                });
+                rules_added += 1;
+            }
+        }
+        self.set_config(user_dir, &config.to_json())?;
+        // secret：只在缺失时生成（重装/升级不轮换；明文仅新建这一次返回）
+        let mut secret = None;
+        if self.secret_of(user_dir, &source).is_none() {
+            secret = Some(self.rotate_secret(user_dir, &source)?);
+        }
+        Ok(json!({
+            "sourceId": source,
+            "secret": secret,
+            "envKey": secret_key_for(&source),
+            "rulesAdded": rules_added,
+            "reenabled": reenabled,
+        }))
+    }
+
+    /// 插件卸载/禁用 → 其注册的源停用（规则保留；重装/再启用经 import_plugin_events
+    /// 自动恢复）。返回停用的源数
+    pub fn mark_plugin_sources_gone(&self, user_dir: &std::path::Path, plugin_id: &str) -> usize {
+        let mut config = Self::load_config(user_dir);
+        let mut n = 0usize;
+        for s in &mut config.sources {
+            if s.from_plugin.as_deref() == Some(plugin_id) && s.enabled {
+                s.enabled = false;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            let _ = self.set_config(user_dir, &config.to_json());
+        }
+        n
+    }
+
+    /// 源 secret 确保存在（缺失才生成；明文仅新建这一次返回——已有 secret 不回读）。
+    /// 自定义源「起名即出 secret」一步到位用
+    pub fn ensure_secret(&self, user_dir: &std::path::Path, source_id: &str) -> Result<Value, String> {
+        if self.secret_of(user_dir, source_id).is_none() {
+            let v = self.rotate_secret(user_dir, source_id)?;
+            return Ok(json!({ "secret": v, "envKey": secret_key_for(source_id), "created": true }));
+        }
+        Ok(json!({ "secret": Value::Null, "envKey": secret_key_for(source_id), "created": false }))
+    }
+}
+
+/// 非空字符串字段
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty())
 }
 
 // ── 归一化（P0=raw；精细适配器随插件 P1）──
@@ -809,7 +937,7 @@ fn route_iface_to(dst: [u8; 4]) -> Option<String> {
             }
         }
         let idx = best?.1 as libc::c_uint;
-        let mut name = [0 as libc::c_char; libc::IFNAMSIZ as usize];
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
         let p = libc::if_indextoname(idx, name.as_mut_ptr());
         if p.is_null() {
             return None;
@@ -1039,6 +1167,7 @@ mod tests {
             action: action.into(),
             skill: Some("mr-review".into()),
             mode: Some("ask".into()),
+            from_plugin: None,
         }
     }
 
@@ -1166,5 +1295,75 @@ mod tests {
         ips.sort();
         ips.dedup();
         assert_eq!(ips.len(), n, "候选不应重复");
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("bbc-evtest-{}-{}", tag, uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn 插件事件源导入_幂等与secret一次() {
+        let ud = tmp_dir("import");
+        let center = EventCenter::new();
+        let decl = json!({
+            "source": "gitlab", "verify": "header-token", "verifyHeader": "X-Gitlab-Token",
+            "types": [
+                { "match": { "path": "object_attributes.status", "op": "equals", "value": "failed" }, "action": "notify" },
+                { "match": { "path": "object_kind", "op": "equals", "value": "merge_request" }, "action": "prepare", "mode": "ask" }
+            ]
+        });
+        let r1 = center.import_plugin_events(&ud, "gitlab-events", &decl).unwrap();
+        assert_eq!(r1["rulesAdded"], 2);
+        assert!(r1["secret"].as_str().unwrap().starts_with("whk_"));
+        // 二次导入（升级/重装）：规则不重复、已有 secret 不回读
+        let r2 = center.import_plugin_events(&ud, "gitlab-events", &decl).unwrap();
+        assert_eq!(r2["rulesAdded"], 0);
+        assert!(r2["secret"].is_null());
+        let cfg = center.config_json(&ud);
+        assert_eq!(cfg["sources"][0]["fromPlugin"], "gitlab-events");
+        assert_eq!(cfg["sources"][0]["enabled"], true);
+        assert_eq!(cfg["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(cfg["rules"][0]["fromPlugin"], "gitlab-events");
+        // 卸载标记 → 源停用、规则保留；重装自动恢复
+        assert_eq!(center.mark_plugin_sources_gone(&ud, "gitlab-events"), 1);
+        let cfg = center.config_json(&ud);
+        assert_eq!(cfg["sources"][0]["enabled"], false);
+        assert_eq!(cfg["rules"].as_array().unwrap().len(), 2);
+        let r3 = center.import_plugin_events(&ud, "gitlab-events", &decl).unwrap();
+        assert_eq!(r3["reenabled"], true);
+        let _ = std::fs::remove_dir_all(&ud);
+    }
+
+    #[test]
+    fn 源secret确保_只新建一次() {
+        let ud = tmp_dir("ensure");
+        let center = EventCenter::new();
+        let a = center.ensure_secret(&ud, "my-cicd").unwrap();
+        assert_eq!(a["created"], true);
+        assert!(a["secret"].as_str().unwrap().starts_with("whk_"));
+        let b = center.ensure_secret(&ud, "my-cicd").unwrap();
+        assert_eq!(b["created"], false);
+        assert!(b["secret"].is_null());
+        let _ = std::fs::remove_dir_all(&ud);
+    }
+
+    #[test]
+    fn 适配器声明_缺省与非法id() {
+        let ud = tmp_dir("decl");
+        let center = EventCenter::new();
+        // match 缺省 = 任意事件 catch-all；action 缺省 notify
+        let r = center
+            .import_plugin_events(&ud, "p", &json!({ "source": "jenkins", "types": [{}] }))
+            .unwrap();
+        assert_eq!(r["rulesAdded"], 1);
+        let cfg = center.config_json(&ud);
+        assert_eq!(cfg["rules"][0]["action"], "notify");
+        // 非法 source id 拒绝（它要进 URL 段与 secret 键名）
+        assert!(center
+            .import_plugin_events(&ud, "p", &json!({ "source": "a b/" }))
+            .is_err());
+        let _ = std::fs::remove_dir_all(&ud);
     }
 }

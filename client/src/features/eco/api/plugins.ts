@@ -520,6 +520,15 @@ function toB64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+/** 插件清单 bbc.ext.events 自动注册的事件源（secret 仅新建这一次返回） */
+export interface EventSourceImport {
+  sourceId: string;
+  secret?: string | null;
+  envKey: string;
+  rulesAdded: number;
+  reenabled: boolean;
+}
+
 /**
  * 安装/更新到本地（D22 §5.2）：
  * 下载 → 解压 → 清单复跑校验（存在+可解析+name/version 对账）→ 壳分批写入。
@@ -530,7 +539,7 @@ export async function installLocal(
   version: string,
   downloadUrl: string,
   opts: InstallLocalOptions = {},
-): Promise<void> {
+): Promise<{ eventSources?: EventSourceImport[] }> {
   if (!isTauriAvailable()) {
     throw new Error('插件安装需要桌面端（当前为 Web 预览环境）');
   }
@@ -625,7 +634,9 @@ export async function installLocal(
   const BATCH_ENTRIES = 256;
   const BATCH_BYTES = 8 << 20;
   const write = (list: { path: string; contentB64: string }[], finalize: boolean) =>
-    invoke('plugin_write_files', { pluginId, version, files: list, finalize, withUi: hasViews });
+    invoke<{ eventSources?: EventSourceImport[] }>('plugin_write_files', {
+      pluginId, version, files: list, finalize, withUi: hasViews,
+    });
   let batch: { path: string; contentB64: string }[] = [];
   let batchBytes = 0;
   for (let i = 0; i < payload.length; i++) {
@@ -638,8 +649,9 @@ export async function installLocal(
     }
     batch.push(item);
     batchBytes += item.contentB64.length;
-    if (isLast) await write(batch, true);
+    if (isLast) return await write(batch, true);
   }
+  return { eventSources: [] };
 }
 
 /** 一键安装（服务端记态 + 本地落盘）；opts 透传 installLocal（摘要校验 + 落盘前审查） */
@@ -647,9 +659,9 @@ export async function installPlugin(
   pluginId: string,
   version?: string,
   opts: Pick<InstallLocalOptions, 'beforeWrite'> = {},
-): Promise<void> {
+): Promise<{ eventSources?: EventSourceImport[] }> {
   const resp = await installOnServer(pluginId, version);
-  await installLocal(resp.plugin_id, resp.version, resp.download_url, {
+  return await installLocal(resp.plugin_id, resp.version, resp.download_url, {
     expectedSha256: resp.package_sha256,
     beforeWrite: opts.beforeWrite,
   });

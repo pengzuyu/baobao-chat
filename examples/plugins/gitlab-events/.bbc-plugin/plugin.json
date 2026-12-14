@@ -1,0 +1,30 @@
+{
+  "name": "gitlab-events",
+  "version": "0.1.0",
+  "description": "GitLab 事件适配器（示例）：安装即注册 gitlab 事件源与默认规则。装好后到事件中心复制 Webhook URL 与 Secret，粘到 GitLab 的 Settings → Webhooks（URL 填 .../webhook/gitlab，Secret token 填生成的 whk_...；勾选 Push events / Pipeline events / Merge request events）",
+  "author": { "name": "BaobaoChat" },
+  "bbc": {
+    "displayName": "GitLab 事件适配器",
+    "category": "other",
+    "ext": {
+      "events": {
+        "source": "gitlab",
+        "verify": "header-token",
+        "verifyHeader": "X-Gitlab-Token",
+        "types": [
+          {
+            "name": "流水线失败",
+            "match": { "path": "object_attributes.status", "op": "equals", "value": "failed" },
+            "action": "notify"
+          },
+          {
+            "name": "MR 事件（合并请求）",
+            "match": { "path": "object_kind", "op": "equals", "value": "merge_request" },
+            "action": "prepare",
+            "mode": "ask"
+          }
+        ]
+      }
+    }
+  }
+}

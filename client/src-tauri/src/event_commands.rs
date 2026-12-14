@@ -74,6 +74,18 @@ pub fn event_listen_addr(host: Host, center: Center<'_>) -> Result<String, Strin
     Ok(center.listen_addr(&ud))
 }
 
+/// 源 secret 确保存在（缺失才生成；明文仅新建这一次返回，已有不回读）。
+/// 自定义源「起名即出 secret」一步到位
+#[tauri::command(async)]
+pub fn event_source_secret_ensure(
+    host: Host,
+    center: Center<'_>,
+    source: String,
+) -> Result<Value, String> {
+    let ud = user_dir_of(&host)?;
+    center.ensure_secret(&ud, &source)
+}
+
 /// 本机候选地址（事件中心拼真实 webhook URL：不用再让人自己找 IP）。
 /// 原生枚举不开 socket（unix getifaddrs / Windows GetAdaptersAddresses——UDP 探测在
 /// Windows/macOS 防火墙下会弹授权）；按真实掩码判「与编译期注入的 BBC 服务端同网段」

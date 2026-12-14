@@ -33,6 +33,8 @@ interface SourceConfig {
   verifyHeader?: string;
   identityPath?: string;
   identityValue?: string;
+  /** 注册来源插件（bbc.ext.events 导入）——卸载/禁用该插件时源被停用、规则保留 */
+  fromPlugin?: string | null;
   enabled: boolean;
 }
 
@@ -312,7 +314,7 @@ export function EventCenterPage() {
         style={{ marginBottom: 16 }}
       >
         {config.sources.length === 0 ? (
-          <Empty description="尚无事件源——装带事件适配器的插件自动出现，或手动新增" />
+          <Empty description="尚无事件源——装带事件适配器的插件（bbc.ext.events）自动出现并生成 Secret，或手动新增（保存即出 Secret）" />
         ) : (
           <Space direction="vertical" style={{ width: '100%' }}>
             {config.sources.map((s) => (
@@ -324,6 +326,7 @@ export function EventCenterPage() {
                     <span style={{ fontFamily: 'monospace' }}>{s.id}</span>
                     <Tag>{s.verify === 'bearer' ? 'Bearer' : s.verifyHeader ?? 'X-Gitlab-Token'}</Tag>
                     {s.enabled ? <Tag color="green">已启用</Tag> : <Tag>已停用</Tag>}
+                    {s.fromPlugin && <Tag color="purple">来自插件 {s.fromPlugin}</Tag>}
                   </Space>
                 }
                 extra={
@@ -473,12 +476,25 @@ export function EventCenterPage() {
         title={config.sources.some((x) => x.id === sourceModal?.id) ? '编辑事件源' : '新增事件源'}
         open={sourceModal !== null}
         onCancel={() => setSourceModal(null)}
-        onOk={() => {
+        onOk={async () => {
           if (!sourceModal?.id.trim()) {
             message.warning('事件源 id 不能为空');
             return;
           }
+          const isNew = !config.sources.some((x) => x.id === sourceModal.id);
           upsertSource(sourceModal);
+          if (isNew) {
+            try {
+              const sec = await invoke<{ secret: string | null; envKey: string; created: boolean }>(
+                'event_source_secret_ensure', { source: sourceModal.id },
+              );
+              if (sec.created && sec.secret) {
+                setSecretShown({ source: sourceModal.id, secret: sec.secret, envKey: sec.envKey });
+              }
+            } catch {
+              // secret 生成失败不阻断源创建（事件中心「Secret」按钮可补）
+            }
+          }
         }}
       >
         <Form layout="vertical">
