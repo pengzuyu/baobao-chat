@@ -11,7 +11,7 @@
 //! loop_runner::MAX_STEPS，超步软化不标 fail）、回填主 agent 的报告
 //! ≤SUBAGENT_REPORT_CHARS 字（超限不丢弃：全文落盘用户工作空间 subagents/，
 //! 回填「头部预览 + 落盘路径 + read_file 分页指引」存根，2026-12-25）、
-//! 并发 ≤3。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
+//! 并发 ≤PROBE_MAX_CONCURRENCY。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
 //! D16 §3.1——审计值不随工具参数名走）。
 //!
 //! 派发入口（2026-11-26）：`spawn_subagents` 通用工具——要不要派子 Agent、
@@ -53,8 +53,9 @@ pub const SUBAGENT_REPORT_CHARS: usize = 10_000;
 /// 是两回事——这里只管子 agent 自己看到的过程流）
 pub const PROBE_SUMMARY_TOKENS: usize = 4000;
 
-/// 并发上限（通用派发入口沿用：一次调用最多派这么多子 Agent）
-pub const PROBE_MAX_CONCURRENCY: usize = 3;
+/// 并发上限（通用派发入口沿用：一次调用最多派这么多子 Agent；2026-12-14 用户
+/// 定 10，原 3——超出部分不派，工具描述按本常量写明上限）
+pub const PROBE_MAX_CONCURRENCY: usize = 10;
 
 /// 子任务简报（独立上下文：仅此文本 + 与主同构的 system 组装，无主历史）
 #[derive(Debug, Clone, PartialEq)]
@@ -662,7 +663,7 @@ pub enum FanoutOutcome {
 const FANOUT_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// fan-out 编排（loop_runner 的 spawn_subagents 专用路径调用；目前类型只有
-/// 探查）：状态迁移 #9 → 线程并行 ≤3（detached）→ 等待窗内 join #10 即时回填 /
+/// 探查）：状态迁移 #9 → 线程并行 ≤PROBE_MAX_CONCURRENCY（detached）→ 等待窗内 join #10 即时回填 /
 /// 超窗转后台（收口线程聚合剩余 → join 事件 + hub park，D16 §5） / 等待中用户
 /// 停止即返。返回聚合产物给调用方决定回填方式。
 #[allow(clippy::too_many_arguments)]

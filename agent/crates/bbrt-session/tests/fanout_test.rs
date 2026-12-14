@@ -839,6 +839,66 @@ fn spawn_subagents_wait_returns_promptly_on_interrupt() {
         .any(|e| matches!(e, SessionEvent::SubagentJoined { .. })));
 }
 
+/// 并发护栏：一次调用任务数超过 PROBE_MAX_CONCURRENCY（2026-12-14 用户定 10）
+/// 时只派前 N 条，其余不派（工具描述按同一常量写明上限）。
+#[test]
+fn spawn_subagents_caps_dispatch_at_max_concurrency() {
+    use bbrt_session::subagent::PROBE_MAX_CONCURRENCY;
+    let n = PROBE_MAX_CONCURRENCY + 2;
+    let tasks: Vec<String> = (0..n)
+        .map(|i| format!(r#"{{"kind":"explorer","task":"查认证模块结构-{i}"}}"#))
+        .collect();
+    struct OverCapModel(String);
+    impl ChatClient for OverCapModel {
+        fn chat(
+            &self,
+            req: &ChatRequest,
+        ) -> Result<Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>, AigwError>
+        {
+            let round: Round = if is_probe_req(req) {
+                // 子 agent：一轮文本即收口
+                text_round("探查结论：认证逻辑在 auth.rs。")
+            } else if req.messages.iter().any(|m| m.role == "tool") {
+                text_round("好的，我自己处理。")
+            } else {
+                spawn_call_with(&self.0)
+            };
+            Ok(Box::new(round.into_iter()))
+        }
+    }
+    let args = format!(r#"{{"tasks":[{}]}}"#, tasks.join(","));
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = SharedLog::default();
+    let deps = deps_for(
+        Arc::new(OverCapModel(args)),
+        fresh_tools(),
+        sink.clone(),
+        log.clone(),
+    );
+    let mut runner = new_runner("s-over-cap");
+    runner.run_turn("看看这个项目", &deps, None);
+
+    let evs = sink.0.lock().unwrap().clone();
+    let spawns = evs
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::SubagentSpawned { .. }))
+        .count();
+    assert_eq!(spawns, PROBE_MAX_CONCURRENCY, "超出上限的任务不应派发");
+    let (ok, _, summary) = tool_result_of(&evs);
+    assert!(ok, "{summary}");
+    let joined = summary.lines().filter(|l| l.starts_with("- [")).count();
+    assert_eq!(joined, PROBE_MAX_CONCURRENCY, "{summary}");
+    let fanout = log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, t, _)| t == "subagent.fanout")
+        .map(|(_, _, p)| p.clone())
+        .expect("应有 subagent.fanout 行");
+    assert!(fanout.contains(&format!("\"count\":{PROBE_MAX_CONCURRENCY}")), "{fanout}");
+}
+
 /// 参数校验（不静默丢弃，逐条明说，模型能纠正）：空任务表、未知类型、缺 kind、
 /// task 空串、JSON 写坏（截断 / 尾部长出乱键——2026-12-14 glm-5.4 连坏两轮的实况）
 /// → 工具被阻止（8002），不派发、不进 fanout 态。

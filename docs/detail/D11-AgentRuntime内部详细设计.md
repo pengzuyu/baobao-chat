@@ -283,7 +283,7 @@ bbrt-mcp/src/
 | 6 | running→waiting_permission | 门控第⑥步 confirm | 120s/次 | permission.request |
 | 7 | waiting_permission→running | 允许/拒绝/单次超时（=拒绝，理由回填） | — | permission.response 镜像 |
 | 8 | waiting_permission→paused | 累计 ≥3 次超时（09 §7.4） | — | state(paused) |
-| 9 | running→subagent_fanout | 主 Agent 调 `spawn_subagents` 发起子 agent 派发（2026-11-26 起；原=快模型判定 complex） | 并发 ≤3，超出不派 | subagent.spawn×n |
+| 9 | running→subagent_fanout | 主 Agent 调 `spawn_subagents` 发起子 agent 派发（2026-11-26 起；原=快模型判定 complex） | 并发 ≤10（`PROBE_MAX_CONCURRENCY`，2026-12-14 由 3 调为 10），超出不派 | subagent.spawn×n |
 | 10 | subagent_fanout→running | join 汇总（含失败子任务的失败标注） | 单子任务 >15 步自杀 | subagent.join |
 > 原 #11-15（委派链：running→delegating / delegating→running|error / running↔waiting_review）已随委派域退役删除（2026-11-19）。
 
@@ -516,7 +516,7 @@ function execute_pipeline(session, call):
 
 ```
 function fanout(session, subtasks):        # 触发：快模型判定 complex（多目录/多文件/多信息源）
-  subs = subtasks.take(3)                  # 并发 ≤3（探查类，只读子集）
+  subs = subtasks.take(PROBE_MAX_CONCURRENCY)   # 并发 ≤10（2026-12-14 由 3 调为 10；探查类，只读子集）
   for s in subs:
      ctx = 独立上下文 = system(只读探查角色) + 任务指令（仅 s，无主历史） 
          + 工具子集 {read_file, list_dir, glob_files, grep_files, kb_query, doc_read}

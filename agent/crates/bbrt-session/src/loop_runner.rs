@@ -2607,14 +2607,14 @@ impl SessionRunner {
     }
 
     /// 子 agent 派发（spawn_subagents 专用路径，2026-11-26）：要不要派、每个任务
-    /// 用哪种类型，由主 Agent 自己判断，以一次工具调用发起 ≤3 并行子 agent，
+    /// 用哪种类型，由主 Agent 自己判断，以一次工具调用发起 ≤PROBE_MAX_CONCURRENCY 并行子 agent，
     /// 摘要作为工具结果回给模型——取代原「主请求前隐藏模型调用判定」的前置
     /// planner（判定过程用户不可见，首字平白多等一次完整往返）。类型按登记表
     /// （subagent::SUBAGENT_KINDS）校验与分派，目前只有探查。状态复用 #9/#10；
     /// 等待中用户停止即返（子任务由 manager::interrupt 联动取消）。
     fn run_spawn_subagents(&mut self, deps: &LoopDeps, call: &ToolInvocation) -> ToolOutcome {
         // 解析失败不吞成空对象（builtin 工具的 pipeline::parse_args 同口径拒 8002）：
-        // 空对象会落到下面「需要 1-3 条任务」分支——2026-12-14 glm-5.4 两次派发的
+        // 空对象会落到下面「需要 1-N 条任务」分支——2026-12-14 glm-5.4 两次派发的
         // 6-7KB 任务书 JSON 在尾部写坏（`,"kind2_message\": null}` / 字符串没收口），
         // 模型被告知「需要 tasks」误判成漏传、原样重发又坏一轮。明说 JSON 坏在哪、
         // 参数多长，模型才知道拆短重发
@@ -2679,7 +2679,10 @@ impl SessionRunner {
         if specs.is_empty() {
             return ToolOutcome::Blocked {
                 code: 8002,
-                summary: "spawn_subagents 需要 1-3 条任务（tasks：每条含 kind 与 task）".into(),
+                summary: format!(
+                    "spawn_subagents 需要 1-{} 条任务（tasks：每条含 kind 与 task）",
+                    crate::subagent::PROBE_MAX_CONCURRENCY
+                ),
             };
         }
         // 并发护栏：超出上限的任务不派（工具描述已写明上限）
@@ -2819,7 +2822,7 @@ impl SessionRunner {
             return self.run_subagent_wait(deps, call);
         }
         // 子 agent 派发（spawn_subagents，2026-11-26）：主 Agent 以一次工具调用
-        // 发起 ≤3 并行子 agent——专用路径（不走 pipeline 门控：派发本身低风险，
+        // 发起 ≤PROBE_MAX_CONCURRENCY 并行子 agent——专用路径（不走 pipeline 门控：派发本身低风险，
         // 子任务内部的写操作仍各自走完整审批）
         if call.name == crate::subagent::SPAWN_SUBAGENTS_TOOL {
             return self.run_spawn_subagents(deps, call);
