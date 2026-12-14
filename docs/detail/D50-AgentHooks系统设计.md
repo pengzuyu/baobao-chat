@@ -24,7 +24,7 @@
 | 5 | PreToolUse `allow` **不越过高危确认**：效力 = 跳过权限提示（等同用户点一次「允许」，scope=call），消掉 gate Confirm 与 read_access 敏感读审批；danger rules 双重确认不豁免、deny / ask 规则仍评估；`ask` 把 Allow 升为 Confirm，无人值守会话按 `deny`；`deny` 恒 `Blocked{8060}`；`updatedInput` 整体替换输入后**重新脱敏、重新定级、重新过 gate**；`ask_user`（`AskUserQuestion`）须 `allow` + `updatedInput`（答复）同时给才跳过提问 | 与 Claude Code 同口径：其 `"allow"` "skips the permission prompt, except for actions no mode auto-approves"，"Deny and ask rules are still evaluated regardless of what the hook returns"——本宿主 danger 双确认就是「任何模式都不自动批准」那一类；装插件 = 明示放权给它的 MCP server，hook 自动放行若无例外就是隐式提权 | hook `allow` 无例外放行（含 danger 双确认）；`defer`（结束回合等外部答复，本宿主无对应语义） |
 | 6 | 同一事件匹配到的 hooks **并行拉起、全部等齐**；决策合并 deny > ask > allow（Claude Code 同序 deny > defer > ask > allow，本宿主无 `defer`）；`updatedInput` 多于一个来源时全部忽略并记冲突；`additionalContext` 按注册序拼接；相同 handler 在多份配置文件里重复只跑一次、**插件副本独立运行**（Claude Code 同规则）；`async: true` 不等、不参与决策 | 串行把延迟叠加（python 起停 ~100ms 级 × N）；去重防同一 handler 在多份配置里双写，插件副本独立是让插件不因用户恰好配了同一条而失效；async 给纯记录型 hook 零等待（eb-tracker 的 PostToolUse / Stop 正是该类型） | 串行执行（顺序可预测，但热路径延迟 × N）；按来源优先级只跑最高一源（团队策略与个人偏好无法叠加）；跨插件也去重（与 Claude Code 不一致，且会让插件 hook 悄悄失效） |
 | 7 | Stop 阻断**连续 8 次上限、模型每调一次工具即重置计数**（Claude Code 同值同规则，`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` 同名可调），超出忽略下一次 block 并落 `hook.limit`；续跑形态 = 现有 harness note（push 一条 `HARNESS_NOTE_PREFIX` user 轮 + `continue`） | 防「Stop hook 阻止→模型再跑→再阻止」互触发烧 token；按「调工具重置」而非按回合计——Stop hook 让模型真干了活（调了工具）就不是死循环，不该被截；harness note 是现成的「步界 push user 轮再 continue」机制（计划提醒 / 汇报兜底同款，`loop_runner.rs:1949-1985`） | 无上限（依赖 hook 作者自律）；每回合固定 3 次不重置（hook 合法地连续两三次要求补做也会被截）；新造「续跑回合」协议（D49 归还前续跑是会话级、Stop hook 是回合内，复用步界续跑最省） |
-| 8 | 安全面三条硬线：① hook 进程**不进 bbrt-sec 沙箱**、不注入 `secrets.env`（与 stdio MCP server 同级：用户显式配置的可信代码，文档明示）；② **项目级 hooks 顺延 P2 按需**（2026-12-14 用户口径：避免过度设计；「公司项目要 hooks、个人项目不要」先用公司分发的插件 + 脚本按 `git remote` 早退覆盖）——真做时默认不生效，`.bbc/hooks.json` 需用户在工作台确认信任（按内容哈希记 `eco/hooks-trust.json`，变更后重认）；③ **插件 hooks 随插件启用即生效**（2026-12-14 拍板「启用则生效」），安装确认页与详情页逐条披露（事件 × matcher × 命令原文），可在用户级 `disabled` 单关 | 「clone 一个仓库就被执行任意命令」是项目级 hooks 的头号风险；插件进市场有管理员审核（D22 决策 7）+ 披露 + 可关，与 MCP server 的信任模型一致 | 项目级免信任直接跑；插件 hooks 默认关（「装好即用」被打断，且 MCP server 已是更大的权限面，单独卡 hooks 不成比例） |
+| 8 | 安全面三条硬线：① hook 进程**不进 bbrt-sec 沙箱**、不注入 `secrets.env`（与 stdio MCP server 同级：用户显式配置的可信代码，文档明示）；② **项目级 hooks 先不做**（2026-12-14 拍板；「公司项目要 hooks、个人项目不要」用公司分发的插件 + 脚本按 `git remote` 早退覆盖）——方案与信任表设计留在 §3.1，将来要做时默认不生效、`.bbc/hooks.json` 需用户在工作台确认信任（按内容哈希记 `eco/hooks-trust.json`，变更后重认）；③ **插件 hooks 随插件启用即生效**（2026-12-14 拍板「启用则生效」），安装确认页与详情页逐条披露（事件 × matcher × 命令原文），可在用户级 `disabled` 单关 | 「clone 一个仓库就被执行任意命令」是项目级 hooks 的头号风险；插件进市场有管理员审核（D22 决策 7）+ 披露 + 可关，与 MCP server 的信任模型一致 | 项目级免信任直接跑；插件 hooks 默认关（「装好即用」被打断，且 MCP server 已是更大的权限面，单独卡 hooks 不成比例） |
 | 9 | 可观测性进 WAL 与过程区：每次触发落 `hook.run{event, hookId, source, exit, decision, durationMs, timedOut, reason≤2KB}`（stdout 正文不落）；阻断 / 注入 / 改参各落 `hook.blocked` / `hook.context{chars, preview≤200}` / `hook.rewrite`；协议 additive `HookEvent` + `HistoryItem::Hook`，工作台过程区出「hooks」折叠组、工具卡红条「被 hook 阻止 · 8060」 | hook 是用户配置的旁路代码，出错必须看得见（否则「装了没反应」无从排查——D46 语音包同款教训）；prompt 与工具输出已在 `user.text` / `tool.call` 行各有一份，hook 输出再落一遍是放大泄露面 | hook stdout / stderr 全量落 WAL |
 | 10 | **所有回合入口同链路**：工作台、IM 嵌入、定时任务、事件唤醒、外部 Agent（MCP `bbc_agent_chat`）触发的回合都跑 hooks（都经 `run_turn_with`）；stdin 带 `bbc_session.origin` 与 `unattended` 供 hook 自判 | eb-tracker 要的是「所有人、所有使用方式」的记录；只跑工作台会话口径残缺 | 仅工作台会话跑 hooks |
 | 11 | 新错误码两个：**8060** 工具调用被 hook 阻止（`blocked_code`，`fatal:false`）；**8061** hooks 配置非法（加载期，`fatal:false`，跳过该源并提示） | 8020–8028 已被沙箱域占满；8030–8035 / 8050–8055 退役码位不复用（14 篇 §7 规则）；取整段 806x 便于后续扩展 | 复用 8002（「工具未授权」语义不符，红条文案要区分「用户拒绝」与「hook 阻止」） |
@@ -133,7 +133,7 @@ Claude Code 文档给 hook 作者的最佳实践，一半其实是宿主义务�
 | 来源 | 位置 | 生效范围 | 装配 |
 |---|---|---|---|
 | 用户级 | `{数据根}/u-<uid>/eco/hooks.json` | 该用户全部会话 | Runtime 自扫；P1 设置页做结构化改写（写前 `.bak.<iso>`） |
-| 项目级（P2 按需） | `<workspace>/.bbc/hooks.json`（随仓库提交） | workspace 等于该目录的会话 | **用途是这个仓库自己的规则跟着代码走**（例：改了 `server/*.go` 必须 gofmt、改了迁移文件必须跑某个脚本），由维护仓库的人随代码一起评审和演进，新人 clone 下来零安装即生效；「公司项目要 / 个人项目不要」只是它能顺带覆盖的粗分法，那种按归属的切分用插件 + 脚本判 `git remote` 就够。真做时：Runtime 在会话启动时读取，**sha256 查 `eco/hooks-trust.json`**；未信任 → 跳过并 emit `HookEvent{Skipped: untrusted}`，壳出信任提示 |
+| 项目级（先不做） | `<workspace>/.bbc/hooks.json`（随仓库提交） | workspace 等于该目录的会话 | **用途是这个仓库自己的规则跟着代码走**（例：改了 `server/*.go` 必须 gofmt、改了迁移文件必须跑某个脚本），由维护仓库的人随代码一起评审和演进，新人 clone 下来零安装即生效；「公司项目要 / 个人项目不要」只是它能顺带覆盖的粗分法，那种按归属的切分用插件 + 脚本判 `git remote` 就够。真做时：Runtime 在会话启动时读取，**sha256 查 `eco/hooks-trust.json`**；未信任 → 跳过并 emit `HookEvent{Skipped: untrusted}`，壳出信任提示 |
 | 插件 | 清单 `hooks` 字段指向的 `hooks/hooks.json`（D22 §1.2，缺省目录自动发现） | 插件启用期间全部会话 | Runtime `scan_plugins`（`bbrt-session/src/plugins.rs:47`）同一代际读出；`${PLUGIN_ROOT}` 装配期替换（MCP 同款）；启停 / 卸载随插件 |
 
 - **hook 身份**：`hook_id = <source>#<Event>[<组下标>].hooks[<条下标>]`，source ∈ `user` / `project` / `plugin:<id>@<ver>`；可选 `id` 字段覆盖
@@ -298,7 +298,7 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 |---|---|
 | **P0 Runtime + 用户级** | `HookIndex`（用户级源 + 校验 + mtime 重扫 + 兼容层）+ `HookRunner` / `AsyncHookPool` + 七事件插入点（§3.2）+ gate `double_confirm` 结构化与 allow / ask 合流 + 七条 WAL 行 + `HookEvent` / `HistoryItem::Hook` / `TurnEndInfo.stop_hook_blocks` + 8060 / 8061 登记 14 篇 + 工作台过程区组 / 红条 / 系统行 + 作者指南（`docs/` 新篇：契约、字段、最佳实践、安全提示）+ Rust / TS 测试 |
 | **P1 插件 + 补事件** | 服务端 `hooks.json` 结构校验 + 安装确认页 / 详情页披露与开关组 + 插件 hook 随 `scan_plugins` 装配 + SubagentStop / PreCompact / PostCompact / Interrupt + steer 触发 UserPromptSubmit + 斜杠命令 `bbc_command` + `display_name` / `prompt_id` / `agent_*` 透传 + 设置页「Hooks」卡 + 文档同步（08 / 14 篇、D11 §9 事件登记、D22 OQ-4 → D50、09 §6.4 错误码） |
-| **P2 按需** | 项目级 `.bbc/hooks.json` + 信任表与 `hooks_trust_project`（团队真有「仓库级策略」需求时）、托管策略源（管理员下发、不可禁用）、`args[]` exec 形态（免 shell）、per-hook `onFailure: block`（fail-closed 选项）、`if` 过滤、子 agent 步内 hook（`scope: subagent`）、`PermissionRequest` 决策型 / `PostToolBatch` / `StopFailure` / `SubagentStart` / 模型切换前后 / `ConfigChange` / `updatedToolOutput`（附录 A 评估项）、hooks 调试面板（事件日志 / 重放最近输入） |
+| **P2 按需** | 项目级 `.bbc/hooks.json` + 信任表与 `hooks_trust_project`（已拍板先不做；团队真有「仓库自己的规则」需求时再启用）、托管策略源（管理员下发、不可禁用）、`args[]` exec 形态（免 shell）、per-hook `onFailure: block`（fail-closed 选项）、`if` 过滤、子 agent 步内 hook（`scope: subagent`）、`PermissionRequest` 决策型 / `PostToolBatch` / `StopFailure` / `SubagentStart` / 模型切换前后 / `ConfigChange` / `updatedToolOutput`（附录 A 评估项）、hooks 调试面板（事件日志 / 重放最近输入） |
 
 ## 9. 不做清单
 
@@ -307,7 +307,8 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 - 不做 transcript JSONL 导出：Claude Code 的 `transcript_path` 是它会话文件本来就落 JSONL 的副产品；本宿主会话在 SQLite，hook 要的数据都在 stdin，`transcript_path` 只是契约占位。被动解析转录属记录器适配层（2026-12-14 用户口径：平台侧只定 hooks，适配后议），需要时另立项。
 - 不做 PostToolUseFailure / PostToolBatch 独立事件（失败并入 PostToolUse 的 `bbc_tool_result.ok=false`；本宿主批内串行无「批后」价值）、MessageDisplay / TeammateIdle / CwdChanged / DirectoryAdded / FileChanged / Worktree* / Elicitation* / Setup / PreSkillShellCommand / PermissionDenied（本宿主无对应语义，附录 A）。
 - 不做 `defer`、`continue:false`（终止整轮——本宿主回合语义由停止钮承担）、`terminalSequence`；`type: http` / `mcp_tool` / `prompt` / `agent` 与技能 / 子 agent frontmatter hooks 不做；`updatedToolOutput` / `updatedMCPToolOutput` P2 评估。
-- 不设工作区信任闸门（Claude Code 对所有 settings 层 hooks 都按文件夹信任）：本宿主 P0 / P1 只有用户自己的配置与经市场审核的插件，没有「clone 即执行」面；项目级 hooks 落地时再随信任表一起做（P2 按需）。
+- 不设工作区信任闸门（Claude Code 对所有 settings 层 hooks 都按文件夹信任）：本宿主 P0 / P1 只有用户自己的配置与经市场审核的插件，没有「clone 即执行」面；项目级 hooks 若将来落地再随信任表一起做。
+- 项目级 hooks 先不做（2026-12-14 拍板「先不做项目级」；决策 8-②，方案与信任表设计留 §3.1，团队真有「仓库自己的规则」需求时再启用）。
 - 不做 hook 沙箱与网络白名单、不向 hook 注入 `secrets.env`（决策 8-①；显式 `env: {KEY: "${SECRET:k}"}` 映射列 P2 评估）。
 - 不做默认 fail-closed、不做 Stop 无限续跑、不做阻断压缩。
 - 不建 usage 汇总表（`bbc_usage` 只透传，持久仍在 `assistant.done` 行）、不替代 D48 事件中心与 harness note。
@@ -321,7 +322,7 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 | ~~Q2~~ | ~~兼容层默认 `claude` 还是 `native`~~ | **已收口（2026-12-14）**：完全按 Claude Code 形态，去掉 `native` 开关（决策 1） |
 | ~~Q3~~ | ~~Stop 阻断上限 3 次（决策 7）是否合适~~ | **已收口（2026-12-14 二修）**：对齐 Claude Code——连续 8 次、模型调工具即重置、`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` 可调 |
 | ~~Q4~~ | ~~transcript JSONL 导出是否需要~~ | **已收口（2026-12-14）**：平台侧不做，属记录器适配层（§9） |
-| ~~Q5~~ | ~~项目级 hooks（随仓库走的团队策略，§3.1）是否 P1 就要~~ | **已收口（2026-12-14 二修）**：顺延 P2 按需（避免过度设计；公司项目与个人项目的区分先用插件 + 脚本按 `git remote` 早退） |
+| ~~Q5~~ | ~~项目级 hooks（随仓库走的团队策略，§3.1）是否 P1 就要~~ | **已拍板（2026-12-14）「先不做项目级」**：方案留 §3.1；公司项目与个人项目的区分用插件 + 脚本按 `git remote` 早退 |
 | Q6 | 错误码 8060 / 8061 登记 14 篇 §7 | 实施前登记 |
 | Q7 | 与 Claude Code 的四处宿主差异（§2.1 末）是否全部保留：① `transcript_path` 空串 ② `timeout` 默认 60s ③ async 300s 硬上限 + 并发池 ④ PreCompact 不阻断 | 建议全部保留（①已拍板；②③是桌面端资源卫生；④防撞 8010） |
 
@@ -338,7 +339,7 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 
 - **官方文档核对**：拉取 code.claude.com/docs/en/hooks 逐条核对——Claude Code 现有 **35 个事件** / 5 种 hook 类型（`command` / `http` / `mcp_tool` / `prompt` / `agent`）/ 7 层配置位置；首稿「新增四事件」与 `PreHookExecution` 是记忆错误已删，全事件对照见附录 A。
 - **Q3 对齐 Claude Code**：Stop 连续续跑上限 8、模型调工具即重置、`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` 可调（首稿拟每回合 3 次不重置）。
-- **Q5 顺延 P2**：项目级 hooks 不进 P0 / P1（用户：避免过度设计）；「公司项目要 hooks、个人项目不要」先用公司分发的插件 + 脚本按 `git remote` 早退覆盖，真做时带信任确认。
+- **Q5 顺延 P2**：项目级 hooks 不进 P0 / P1（用户：避免过度设计）；「公司项目要 hooks、个人项目不要」先用公司分发的插件 + 脚本按 `git remote` 早退覆盖，真做时带信任确认。→ **同日再拍板「先不做项目级」**：不进任何期，方案留 §3.1。
 - **口径修正**：`allow` 并非「绕过权限系统」——Claude Code 自身也不跳过「任何模式都不自动批准的动作」且 deny / ask 规则仍评估，本宿主 danger 双确认即该类（决策 5 改写）；去重对齐（配置文件层去重、插件副本独立）；`onFailure: block` / `args[]` exec 采用 Claude Code 同名字段；`permission_mode` 映射成 Claude Code 取值；`systemMessage` 进工作台提示；缺脚本启发式照搬；unix shell 对齐 `sh -c`；默认 `timeout` 600 → 本宿主 60（差异 ②）。语义差异收敛为 §2.1 末四处（Q7 待拍板）。
 
 ## 附录 A · Claude Code hooks 全事件对照（35 事件，2026-12-14 官方文档）
