@@ -25,10 +25,12 @@ use crate::agent_bridge::AgentHost;
 
 type Host<'a> = State<'a, Arc<AgentHost>>;
 
-/// 包体上限（与服务端 Go 校验器一致，D22 §3.1）
-const PLUGIN_MAX_BYTES: usize = 10 << 20;
-/// 单文件上限（SKILL.md/命令/专家/server.js 均远小于此）
-const PLUGIN_FILE_MAX_BYTES: usize = 4 << 20;
+/// 包体上限（非 UI 档；D47 §3.3 Rust 原生二进制插件多目标同包后与服务端 big tier
+/// 同档 32MB——服务端小档包体仍 10MB、前端安装预检同口径，这里是落盘兜底）
+const PLUGIN_MAX_BYTES: usize = 32 << 20;
+/// 单文件上限（非 UI 档）：Rust 原生二进制 3-8 MB（D47 §3.3）放行，SKILL.md/命令/
+/// 专家/server.js 远小于此；服务端小档单文件读到 10MB 截止（plugin_validate.go）
+const PLUGIN_FILE_MAX_BYTES: usize = 8 << 20;
 /// 带界面插件（清单 views 非空）的放宽上限（D45 §4，与服务端带视图一档一致）
 const PLUGIN_MAX_BYTES_UI: usize = 32 << 20;
 const PLUGIN_FILE_MAX_BYTES_UI: usize = 16 << 20;
@@ -136,6 +138,26 @@ fn gc_stale_versions(root: &Path, active: &str) -> Vec<String> {
     removed
 }
 
+/// 单条目落盘（D47 §3.3）：`bin/` 首段目录下的文件置 0755——Rust 原生二进制插件的
+/// stdio server 落这里；前端 fflate 解压不带 mode、`fs::write` 缺省 0644，不补执行位
+/// Unix 下装上即 EACCES。按目录约定判（zip 结构不动），其余文件维持缺省；Windows
+/// 不看执行位，忽略
+fn write_entry(ver_dir: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let dest = ver_dir.join(rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&dest, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rel.split('/').next() == Some("bin") {
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(())
+}
+
 /// 写入一个版本的全部文件并激活（D22 §5.2 安装/更新：先落版本目录、
 /// 全部成功才切 activeVersion——中途失败 state 不动，旧版不受影响）。
 /// finalize=false 只写文件（大批次分传的中间批）；缺省 true=写完切版。
@@ -155,7 +177,7 @@ pub fn plugin_write_files(
     if files.is_empty() {
         return Err("文件清单为空".into());
     }
-    // 落盘上限按带不带界面分档（D45 §4）：带视图的包 32MB / 单文件 16MB，否则 10MB / 4MB。
+    // 落盘上限按带不带界面分档（D45 §4）：带视图的包 32MB / 单文件 16MB，否则 32MB / 8MB。
     // 带不带取自服务端清单快照 components.ui > 0——前端分批传文件时每批都带同一值
     let (max_pkg, max_file) = if with_ui.unwrap_or(false) {
         (PLUGIN_MAX_BYTES_UI, PLUGIN_FILE_MAX_BYTES_UI)
@@ -182,11 +204,8 @@ pub fn plugin_write_files(
         if bytes.len() > max_file {
             return Err(format!("单文件超限（>{}MB）: {}", max_file >> 20, f.path));
         }
-        let dest = ver_dir.join(&f.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("目录创建失败 {}: {e}", f.path))?;
-        }
-        fs::write(&dest, &bytes).map_err(|e| format!("文件写入失败 {}: {e}", f.path))?;
+        write_entry(&ver_dir, &f.path, &bytes)
+            .map_err(|e| format!("文件写入失败 {}: {e}", f.path))?;
     }
     // 全量落盘成功 → 激活该版（enabled 不动；保留 config）→ 装配推送（L3：
     // mcp.config 全量 + tools.reload{plugin}；失败仅告警——落盘已成功，
@@ -1757,5 +1776,106 @@ mod tests {
         let web = s("web");
         assert!(web["command"].is_null());
         assert_eq!(web["args"], json!([]));
+    }
+
+    /// D47 §3.3：bin/ 首段目录下的文件落盘置 0755（Rust 原生二进制插件的 stdio server
+    /// ——前端 fflate 不带 mode、fs::write 缺省 0644 装上即 EACCES），其余文件维持缺省
+    #[cfg(unix)]
+    #[test]
+    fn 落盘_bin首段目录文件置0755_其余维持缺省() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = scratch("write-entry");
+        let ver = base.join("1.0.0");
+        write_entry(&ver, "bin/aarch64-apple-darwin/server", b"#!/bin/sh\n").unwrap();
+        write_entry(&ver, "skills/x/SKILL.md", MD.as_bytes()).unwrap();
+        write_entry(&ver, "tool.sh", "#!/bin/sh\n".as_bytes()).unwrap();
+        let mode = |rel: &str| fs::metadata(ver.join(rel)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode("bin/aarch64-apple-darwin/server"),
+            0o755,
+            "bin/ 下二进制带执行位"
+        );
+        assert_eq!(
+            mode("skills/x/SKILL.md") & 0o111,
+            0,
+            "非 bin/ 文件不带执行位"
+        );
+        assert_eq!(
+            mode("tool.sh") & 0o111,
+            0,
+            "只认首段目录为 bin/，不按扩展名/文件名猜"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 最小 stdio MCP 假件（读一行请求、回一行 tools/list 结果）
+    #[cfg(unix)]
+    const NATIVE_SERVER: &str = r#"#!/bin/sh
+read -r line
+echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"}]}}'
+"#;
+
+    /// D47 §3.3 整链冒烟：原生二进制按 bin/<三元组>/server 落盘（执行位）→
+    /// .mcp.json 的 `${PLUGIN_ROOT}/bin/${BBC_TARGET}/server` 装配成 wire（三元组
+    /// 替换）→ 拉起子进程 tools/list 有应答——少执行位在这里 EACCES、少替换起不来
+    #[cfg(unix)]
+    #[test]
+    fn 冒烟_原生二进制server_落盘执行位与三元组装配后拉起应答() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let base = scratch("native-smoke");
+        let ver = base.join("native-smoke/1.0.0");
+        write_entry(
+            &ver,
+            "bin/aarch64-apple-darwin/server",
+            NATIVE_SERVER.as_bytes(),
+        )
+        .unwrap();
+        write_entry(&ver, "skills/x/SKILL.md", MD.as_bytes()).unwrap();
+        let ver_s = ver.to_str().unwrap().to_string();
+        let def = json!({ "command": "${PLUGIN_ROOT}/bin/${BBC_TARGET}/server" });
+        let w = crate::agent_bridge::mcp_server_wire(
+            "native-smoke",
+            &def,
+            &ver_s,
+            "",
+            &(String::new(), String::new()),
+            &[],
+        )
+        .expect("stdio 定义应出 wire");
+        let command = w["transport"]["command"].as_str().unwrap().to_string();
+        assert_eq!(
+            command,
+            format!("{ver_s}/bin/{}/server", env!("BBC_TARGET_TRIPLE")),
+            "command 装配后指向当前三元组目录"
+        );
+        let envs: Vec<(String, String)> = w["transport"]["env"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+            .collect();
+        let mut child = Command::new(&command)
+            .envs(envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("拉起失败（无执行位即 EACCES）");
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+                .unwrap();
+        }
+        let mut line = String::new();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        reader.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(line.trim()).expect("server 应答回 JSON");
+        assert_eq!(
+            resp["result"]["tools"][0]["name"], "echo",
+            "tools/list 有应答"
+        );
+        assert!(child.wait().unwrap().success());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1985,6 +1985,9 @@ pub(crate) fn mcp_server_wire(
         out = out.replace("${PLUGIN_DATA}", plugin_data);
         out = out.replace("${BBC_USER_ID}", &user.0);
         out = out.replace("${BBC_USER_NAME}", &user.1);
+        // D47 §3.3：Rust 原生二进制按 bin/<target-triple>/ 分目录分发，装配期替换为
+        // 当前三元组（build.rs 注入 cargo TARGET——与 sidecar bbrt-<triple> 同源）
+        out = out.replace("${BBC_TARGET}", env!("BBC_TARGET_TRIPLE"));
         // CONFIG:key——声明键值与 SECRET 同池（2026-12-27 收敛：配置页写
         // secrets.env），查同一张表（缺键保留占位符——外部系统收到 401 比伪值诚实）
         if out.contains("${CONFIG:") {
@@ -2866,6 +2869,42 @@ mod tests {
         );
         assert_eq!(w["transport"]["headers"]["X-Base"], "https://real.example.com");
         assert_eq!(w["transport"]["headers"]["Private-Token"], "glpat-x");
+    }
+
+    /// D47 §3.3：Rust 原生二进制插件 bin/<target-triple>/server 布局——${BBC_TARGET}
+    /// 装配期替换为当前三元组（build.rs 注入 cargo TARGET，与 sidecar bbrt-<triple> 同源）；
+    /// command/args/env 三处都替换
+    #[test]
+    fn wire_bbc_target_expanded_to_current_triple() {
+        let def = json!({
+            "command": "${PLUGIN_ROOT}/bin/${BBC_TARGET}/server",
+            "args": ["--data=${PLUGIN_DATA}"],
+            "env": { "SERVER_BIN_DIR": "${CLAUDE_PLUGIN_ROOT}/bin/${BBC_TARGET}" }
+        });
+        let w = mcp_server_wire(
+            "native",
+            &def,
+            "/data/eco/plugins/native/1.0.0",
+            "/data/eco/plugins/native/data",
+            &(String::new(), String::new()),
+            &[],
+        )
+        .expect("stdio 定义应出 wire");
+        let triple = env!("BBC_TARGET_TRIPLE");
+        assert!(!triple.is_empty(), "build.rs 须注入 BBC_TARGET_TRIPLE");
+        assert_eq!(
+            w["transport"]["command"],
+            format!("/data/eco/plugins/native/1.0.0/bin/{triple}/server"),
+            "command 的 BBC_TARGET 占位展开为当前三元组"
+        );
+        assert_eq!(
+            w["transport"]["env"]["SERVER_BIN_DIR"],
+            format!("/data/eco/plugins/native/1.0.0/bin/{triple}")
+        );
+        assert!(
+            !w["transport"]["args"][0].as_str().unwrap().contains("${"),
+            "占位符全部展开"
+        );
     }
 
     #[test]

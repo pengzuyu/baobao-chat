@@ -29,6 +29,11 @@ use crate::McpError;
 /// stdio 可取消等待的切片长度（用户「停止」的最长反应延迟）
 const STDIO_CANCEL_SLICE: Duration = Duration::from_millis(100);
 
+/// Windows：拉起 stdio 子进程不开控制台窗口（宿主是 GUI 进程，子进程默认会被
+/// 新开一个控制台——CREATE_NO_WINDOW 压掉，见 StdioTransport::spawn）
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// 用户级凭据提供者（D47 §1.3）：HTTP headers `${SECRET:key}` 逐请求替换用——
 /// 每次调用现读 `eco/secrets.env`（无缓存，文件改了下一次请求即新值，零重启）。
 /// 空表=无凭据可替换（缺键保留占位原文）。RT bin 由 BBC_RT_SECRETS_PATH 构造
@@ -174,6 +179,15 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        // Windows：宿主是 GUI 进程（windows_subsystem），拉起控制台子进程（node/Python/
+        // Rust 二进制的 stdio server）系统默认新开控制台窗口——每次连接闪黑框。三路
+        // IO 全接管（stdin/stdout 管道 + stderr 继承），窗口纯属多余，显式压掉
+        // （与壳侧拉起 bbrt 同款，agent_bridge.rs）
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| McpError::Connect(format!("MCP server 启动失败（{command}）: {e}")))?;
@@ -886,5 +900,37 @@ mod streamable_http_tests {
             .request("tools/list", serde_json::json!({}), Duration::from_secs(5))
             .unwrap_err();
         assert!(matches!(err, McpError::Protocol(_)), "{err:?}");
+    }
+}
+
+/// D47 §3.3 Windows 验证点：原生二进制插件 bin/<target>/server 布局在 Windows 装的
+/// 是 server.exe，而 `command` 不带扩展名——std 的 resolve_exe 对带目录的无扩展名
+/// 路径补 .exe（library/std/src/sys/pal/windows/process.rs），带 CREATE_NO_WINDOW
+/// 拉起不受影响。不成立则装配层须按 cfg!(windows) 补 .exe（设计稿的备选分支）
+#[cfg(all(test, windows))]
+mod stdio_windows_tests {
+    use super::*;
+    use std::os::windows::process::CommandExt as _;
+    use std::path::PathBuf;
+
+    #[test]
+    fn 无扩展名命令拉起同目录同名exe() {
+        let dir = std::env::temp_dir().join(format!("bbc-mcp-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let sysroot = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+        // 拿系统自带的控制台程序充当 server.exe（可执行、按参数退出、退出码可断言）
+        std::fs::copy(
+            sysroot.join("System32").join("cmd.exe"),
+            dir.join("bin/server.exe"),
+        )
+        .unwrap();
+        let out = Command::new(dir.join("bin/server"))
+            .args(["/c", "exit", "7"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("无扩展名路径应解析到 server.exe");
+        assert_eq!(out.status.code(), Some(7), "拉起的须是 bin/server.exe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

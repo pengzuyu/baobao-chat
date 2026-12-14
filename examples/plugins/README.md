@@ -47,6 +47,7 @@ my-plugin/
 ├── ui/                       # ⑤ 视图：插件界面（静态产物；manifest bbc.ui.views 声明）
 │   └── <视图>/index.html     #    入口（≤256KB；产物相对路径引用，自带 <base> 会被拒）
 ├── server.mjs                #    （stdio 形态时）server 实现，任意语言均可
+├── bin/<三元组>/server       #    （原生二进制形态时）按平台分目录的可执行文件（Windows 为 server.exe），落盘自动 0755
 ├── hooks/hooks.json          #    预留：校验合法性，当前不执行
 ```
 
@@ -116,6 +117,7 @@ risk: medium               # 可省，缺省 low
 - server 名（`my-plugin`/`my-remote`）= 工具命名空间段：模型侧工具全名 `mcp.<server名>.<工具名>`；**不能叫 `corp`**（系统级保留）
 - `command` 直接写裸名（`node`/`python` 等）即可：宿主拉起 Agent 运行时前会用登录 shell 解析一次 PATH 注入子进程（macOS 打包版从 Dock 启动也能找到 homebrew/nvm 的 node；排障逃生口 `BBC_RT_SHELL_SNAPSHOT=0` 禁用回退）。与两家生态同款口径——Claude Code 官方包也全用裸 `npx`/`uvx`，不需要插件作者管运行时定位
 - stdio 行协议与最小实现：**直接抄 `hello-baobao/server.mjs`**（~100 行零依赖，initialize/tools/list/tools/call 四方法注释齐全）
+- 原生二进制（Rust 等）server 不走 `node`：`command` 写 `${PLUGIN_ROOT}/bin/${BBC_TARGET}/server`，二进制按平台分目录放 `bin/`——见下文「Rust / 原生二进制插件」
 - 工具风险标注：tools/list 的 `annotations["x-bbc-risk"] = "low|medium|high"`（缺省承插件 bbc.risk，再缺省 medium）；所有工具与内置工具走同一审批门控，无特权
 - **只读声明（必填，影响子 agent 可见性）**：tools/list 的 `annotations["readOnlyHint"] = true/false`（MCP 标准字段）——声明 `true` 的工具不修改任何状态（查询、检索、读取类），会进入**只读调查子 agent（explorer）**的工具面；未声明或 `false` 的工具对 explorer 不可见（主 agent 与通用子 agent 不受影响）。规范口径这是 server 的自述提示，不是安全边界——审批档位仍由 `x-bbc-risk` / 内置治理表决定。**只读工具请务必声明，否则主 agent 派调查任务时用不到你的插件**
 - 业务失败请返回 `isError: true` 的**结果**（模型可自行处置），JSON-RPC error 只用于协议错误
@@ -250,11 +252,12 @@ JSON-RPC over postMessage，与官方 MCP Apps SDK 同线——已有官方作�
 | `${CLAUDE_PLUGIN_ROOT}` | **同上（生态别名）**：Claude Code / zcode 插件规范的标准变量名，与 `${PLUGIN_ROOT}` 完全同义、可混用 | 宿主装配时（静态） |
 | `${BBC_USER_TOKEN}` | 当前登录用户 JWT | **仅 HTTP headers**，Runtime 每次请求动态替换（15 分钟轮换不失效）；stdio env 中会置空——**同生态身份一律走 HTTP 形态** |
 | `${BBC_USER_ID}` / `${BBC_USER_NAME}` | 工号 / 姓名 | 宿主装配时（换账号自动重推） |
+| `${BBC_TARGET}` | 当前平台三元组（`aarch64-apple-darwin` / `x86_64-apple-darwin` / `x86_64-pc-windows-msvc` 等，= 客户端安装包的编译目标） | 宿主装配时（静态）；原生二进制插件选 `bin/<三元组>/` 目录用 |
 | `${CONFIG:<key>}` | 用户在详情页配置的值（secret 型存系统钥匙串，不落盘） | 宿主装配时；未配置保留占位符（外部系统 401 比伪值诚实），**保存配置即自动重推装配** |
 | `${SECRET:<KEY>}` | 用户级凭据库 `eco/secrets.env` 中的值（所有插件共享） | HTTP headers：Runtime 每次请求现读（改凭据零重启）；stdio env：装配期替换+**全部凭据键自动并入** env（显式 env 同键优先）；缺键保留占位符（外部 401 诚实） |
 | `${PLUGIN_DATA}` | 插件数据目录 `eco/plugins/<id>/data/` 绝对路径（**版本无关**：升级保留、卸载跟随「保留配置」） | 宿主装配时（静态） |
 
-> 后四个变量（`BBC_*`/`CONFIG:*`/`SECRET:*`）是 BaobaoChat 特有能力，Claude Code / zcode 没有对应机制——
+> `BBC_*`/`CONFIG:*`/`PLUGIN_DATA` 这些 BaobaoChat 特有能力，Claude Code / zcode 没有对应机制——
 > 用了它们的包就只在 bbc 内完整工作（见下节「生态互通」）。
 
 ## 凭据与持久数据（最佳实践，D47）
@@ -289,6 +292,47 @@ server 用代码读写（env 里拿 `PLUGIN_DATA=${PLUGIN_DATA}`），模型只�
 复用现成 npm/pip 生态或快速原型用 **Node/Python**（各 60-80/30-40 MB，量入为出）。详见
 [D47-插件工具运行时选型与用户级凭据设计](../../docs/detail/D47-插件工具运行时选型与用户级凭据设计.md)。
 
+## Rust / 原生二进制插件（D47 §3.3）
+
+stdio server 不一定是脚本：**Rust 编译出的原生二进制**冷启动 <10ms、内存 3-5 MB、用户机零依赖
+（不用装 node/python）。宿主不区分语言，`.mcp.json` 写法只差 `command` 指向包内二进制。
+
+**布局**：二进制按目标三元组分目录放 `bin/` 下，`.mcp.json` 用 `${BBC_TARGET}` 让宿主装配时选当前平台：
+
+```
+my-native/
+├── .bbc-plugin/plugin.json
+├── .mcp.json
+└── bin/
+    ├── aarch64-apple-darwin/server          # mac arm64（Apple Silicon）
+    ├── x86_64-apple-darwin/server           # mac Intel
+    └── x86_64-pc-windows-msvc/server.exe    # Windows（文件名带 .exe，command 不带）
+```
+
+```jsonc
+{ "mcpServers": {
+  "my-native": {
+    "command": "${PLUGIN_ROOT}/bin/${BBC_TARGET}/server",   // 装配时 ${BBC_TARGET} 替换为当前三元组
+    "args": ["--data=${PLUGIN_DATA}"],
+    "env": { "PLUGIN_DATA": "${PLUGIN_DATA}" }
+  }
+}}
+```
+
+- **`bin/` 下的文件安装时自动置可执行位（0755）**：zip 不保留 mode，宿主按目录约定判——二进制只放 `bin/` 下，
+  散在包根的不会置位、装上起不来（EACCES）
+- 三元组 = 客户端安装包的编译目标：`aarch64-apple-darwin`（mac arm64）/ `x86_64-apple-darwin`（mac Intel）/
+  `x86_64-pc-windows-msvc`（Windows）/ `x86_64-unknown-linux-gnu`（Linux）。只放要支持的平台即可；当前平台
+  目录缺失时 server 起不来，`bbrt.log` 里是「MCP server 启动失败」
+- Windows：装的是 `server.exe`，`command` 仍写无扩展名的 `server`——Rust 拉起子进程时对带目录的无扩展名路径
+  自动补 `.exe`（按 std 源码口径；Windows 实机验证进行中，若不成立由宿主装配层补，作者写法不变）
+- **交叉编译**：Windows 产物在 Windows 机器 / CI runner 上 `cargo build --release --target x86_64-pc-windows-msvc`
+  （仓库客户端 Windows 包即同款 runner 出），mac arm64 本地 `cargo build --release`；SDK 用官方 `rmcp`
+- **体积**：单文件 ≤ 8MB（非 UI 档）。服务端小档对超限单文件不拒只截断，超了要到客户端安装时才报
+  「单文件超限」——别越线。zip 对二进制约压到 1/3，三个平台各 3MB 的包压后 3-4MB。Rust 侧 `[profile.release]`
+  开 `opt-level = "z"` + `lto = true` + `codegen-units = 1` + `strip = true`，rmcp stdio server 控在 3MB 内没问题
+- 服务端发布校验不看扩展名、不区分语言，不用额外声明
+
 ## 生态互通（Claude Code / zcode）
 
  bbc 是 Claude 插件格式的**超集**，兼容主动权在包的写法上：
@@ -320,7 +364,7 @@ server 用代码读写（env 里拿 `PLUGIN_DATA=${PLUGIN_DATA}`），模型只�
 
 服务端发布时全部强制，客户端安装前复跑：
 
-1. zip ≤ 10MB / 单文件 ≤ 4MB；**带视图的包放宽一档**：zip ≤ 32MB / 单文件 ≤ 16MB / 解压总量 ≤ 128MB / `ui/` 下文件 ≤ 2000
+1. zip ≤ 10MB / 单文件 ≤ 8MB（原生二进制放宽档，见「Rust / 原生二进制插件」）；**带视图的包放宽一档**：zip ≤ 32MB / 单文件 ≤ 16MB / 解压总量 ≤ 128MB / `ui/` 下文件 ≤ 2000
 1b. `bbc.ui.views` 逐条按上表校验（id/title/placement/entry/icon/order）；`ui.api.baseUrl` 必须是 http(s)、有 host、
     无变量，且**拒环回/链路本地/云元数据地址**（`127.0.0.1` 等只给「从本地目录加载」的调试模式）
 2. 清单存在且可解析（三目录名任一）
