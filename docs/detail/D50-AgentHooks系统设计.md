@@ -82,7 +82,7 @@
 | shell | `bash`（Windows 走 Git Bash、macOS / Linux 走 `sh`）/ `powershell`；默认 bash，Windows 无 Git Bash 时默认 powershell；另有 `args[]` exec 形态免 shell | 同取值：unix `sh -c`、Windows 默认 `powershell -NoProfile -NonInteractive -Command`；`args[]` exec 形态 P2；Windows `CREATE_NO_WINDOW` |
 | 总开关 | `disableAllHooks` | 同 |
 
-与 Claude Code 的全部语义差异只有四处（其余照搬）：① `transcript_path` 恒空串（会话在 SQLite，不落 JSONL）；② `timeout` 默认 60s 而非 600s（桌面端同步 hook 卡 10 分钟不可接受；1–600 可配）；③ async hook 有 300s 硬上限与并发池 4 / 队列 64（Claude Code 不 enforce，桌面端不能无限堆后台进程）；④ PreCompact 不阻断压缩（自动压缩被阻会直接撞 8010）。只做 `command` 型、P0 七事件属分期不属语义。
+与 Claude Code 的全部语义差异只有四处（其余照搬）：① `transcript_path` 恒空串（会话在 SQLite，不落 JSONL）；② `timeout` 默认 60s 而非 600s（桌面端同步 hook 卡 10 分钟不可接受；1–600 可配）；③ async hook 有 300s 硬上限与并发池 4 / 队列 64（Claude Code 不 enforce，桌面端不能无限堆后台进程）；④ PreCompact 不阻断压缩（自动压缩被阻会直接撞 8010）。只做 `command` 型、P0 七事件属分期不属语义。四处都是**宿主默认值 / 资源边界**，不是契约形状——hook 脚本的写法与在 Claude Code 下完全一样，只在「卡住的 hook 多久被杀、后台堆多少、压缩能不能拦、能不能读转录文件」四个边界上体感不同。
 
 > Claude Code 侧口径已按官方 hooks 文档核对（2026-12-14 拉取 code.claude.com/docs/en/hooks，本地留档 `out/research/hooks-docs.md`）：35 个事件、5 种 hook 类型、7 层配置位置；全事件对照见附录 A，逐字定义以官方为准。
 
@@ -133,7 +133,7 @@ Claude Code 文档给 hook 作者的最佳实践，一半其实是宿主义务�
 | 来源 | 位置 | 生效范围 | 装配 |
 |---|---|---|---|
 | 用户级 | `{数据根}/u-<uid>/eco/hooks.json` | 该用户全部会话 | Runtime 自扫；P1 设置页做结构化改写（写前 `.bak.<iso>`） |
-| 项目级（P2 按需） | `<workspace>/.bbc/hooks.json`（随仓库提交，团队共享策略） | workspace 等于该目录的会话 | 真做时：Runtime 在会话启动时读取，**sha256 查 `eco/hooks-trust.json`**；未信任 → 跳过并 emit `HookEvent{Skipped: untrusted}`，壳出信任提示 |
+| 项目级（P2 按需） | `<workspace>/.bbc/hooks.json`（随仓库提交） | workspace 等于该目录的会话 | **用途是这个仓库自己的规则跟着代码走**（例：改了 `server/*.go` 必须 gofmt、改了迁移文件必须跑某个脚本），由维护仓库的人随代码一起评审和演进，新人 clone 下来零安装即生效；「公司项目要 / 个人项目不要」只是它能顺带覆盖的粗分法，那种按归属的切分用插件 + 脚本判 `git remote` 就够。真做时：Runtime 在会话启动时读取，**sha256 查 `eco/hooks-trust.json`**；未信任 → 跳过并 emit `HookEvent{Skipped: untrusted}`，壳出信任提示 |
 | 插件 | 清单 `hooks` 字段指向的 `hooks/hooks.json`（D22 §1.2，缺省目录自动发现） | 插件启用期间全部会话 | Runtime `scan_plugins`（`bbrt-session/src/plugins.rs:47`）同一代际读出；`${PLUGIN_ROOT}` 装配期替换（MCP 同款）；启停 / 卸载随插件 |
 
 - **hook 身份**：`hook_id = <source>#<Event>[<组下标>].hooks[<条下标>]`，source ∈ `user` / `project` / `plugin:<id>@<ver>`；可选 `id` 字段覆盖
