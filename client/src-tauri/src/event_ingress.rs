@@ -606,7 +606,11 @@ pub struct HostAddr {
     pub name: Option<String>,
     /// 子网掩码四段（未知 None）
     pub mask: Option<[u8; 4]>,
-    /// 与编译期注入的 BBC 服务端同网段——推送方（GitLab/Jenkins）大概率与之同内网
+    /// 发往 BBC 服务端（编译期注入）的路由出口网卡——服务端与推送方（GitLab/Jenkins）
+    /// 同内网时，推送可达的就是这张网卡。读系统路由表最长前缀匹配得出，不开 socket：
+    /// 服务端不在本机任何网段（经路由器转发，如 172.16 段）时同网段判不出来，靠它定默认
+    pub route_to_gateway: bool,
+    /// 与编译期注入的 BBC 服务端同网段（按真实掩码）
     pub same_subnet_as_gateway: bool,
     /// 回环（仅本机可达；恒排末位兜底）
     pub loopback: bool,
@@ -624,11 +628,12 @@ impl HostAddr {
 
 /// 本机候选地址。**不开任何 socket**：UDP 探测法在 Windows 防火墙 / macOS 应用防火墙
 /// 下会被当作「监听入站」弹授权，用户点取消还会生成拦截规则、连累 webhook 监听本身——
-/// 各平台走原生枚举：unix getifaddrs（libc 在依赖树）/ Windows GetAdaptersAddresses。
-/// 排序：与服务端同网段 → 平台返回序；末位恒补 127.0.0.1（GitLab/Jenkins 跑在本机的场景）
+/// 各平台走原生枚举：unix getifaddrs（libc 在依赖树）/ Windows GetAdaptersAddresses；
+/// 「发往服务端的路由出口」同样读原生路由接口（macOS sysctl / Linux procfs / Win IpHelper）。
+/// 排序：路由出口 → 与服务端同网段 → 平台返回序；末位恒补 127.0.0.1（GitLab/Jenkins 跑本机）
 pub fn local_host_addrs(gateway_host: Option<&str>) -> Vec<HostAddr> {
     let gw = gateway_host.and_then(parse_ipv4);
-    let mut out = platform_addrs();
+    let mut out = platform_addrs(gw);
     let mut seen: Vec<String> = Vec::new();
     out.retain(|a| {
         if seen.contains(&a.ip) {
@@ -643,11 +648,12 @@ pub fn local_host_addrs(gateway_host: Option<&str>) -> Vec<HostAddr> {
             .map(|ip| HostAddr::same_subnet(ip, a.mask, gw))
             .unwrap_or(false);
     }
-    out.sort_by_key(|a| !a.same_subnet_as_gateway);
+    out.sort_by_key(|a| (!a.route_to_gateway, !a.same_subnet_as_gateway));
     out.push(HostAddr {
         ip: "127.0.0.1".into(),
         name: None,
         mask: Some([255, 0, 0, 0]),
+        route_to_gateway: false,
         same_subnet_as_gateway: false,
         loopback: true,
     });
@@ -679,7 +685,8 @@ fn prefix_mask(prefix: u8) -> [u8; 4] {
 }
 
 #[cfg(unix)]
-fn platform_addrs() -> Vec<HostAddr> {
+fn platform_addrs(gw: Option<[u8; 4]>) -> Vec<HostAddr> {
+    let route_name = gw.and_then(route_iface_to);
     let mut out: Vec<HostAddr> = Vec::new();
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -701,8 +708,9 @@ fn platform_addrs() -> Vec<HostAddr> {
             let name = (!ifa.ifa_name.is_null())
                 .then(|| std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned());
             out.push(HostAddr {
-                ip: fmt_ipv4(ip),
+                route_to_gateway: route_name.as_deref() == name.as_deref(),
                 name,
+                ip: fmt_ipv4(ip),
                 mask: sockaddr_ipv4(ifa.ifa_netmask),
                 same_subnet_as_gateway: false,
                 loopback: false,
@@ -724,8 +732,134 @@ unsafe fn sockaddr_ipv4(sa: *const libc::sockaddr) -> Option<[u8; 4]> {
     Some([b[4], b[5], b[6], b[7]])
 }
 
+/// 发往目标 IP 的出口网卡名（macOS）：sysctl NET_RT_DUMP 读路由表做最长前缀匹配。
+/// 消息 = rt_msghdr + rtm_addrs 位序排列的 sockaddr（每个按 8 字节向上取整），sin_addr 在槽位偏移 4
+#[cfg(target_os = "macos")]
+fn route_iface_to(dst: [u8; 4]) -> Option<String> {
+    unsafe {
+        let mut mib: [libc::c_int; 6] = [
+            libc::CTL_NET,
+            libc::PF_ROUTE,
+            0,
+            libc::AF_INET,
+            libc::NET_RT_DUMP,
+            libc::RTF_UP,
+        ];
+        let mut len: libc::size_t = 0;
+        if libc::sysctl(mib.as_mut_ptr(), 6, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0
+            || len == 0
+        {
+            return None;
+        }
+        // 两次调用间路由表可能增长，多留余量；按 u64 分配保证结构体对齐
+        let buf: Vec<u64> = vec![0u64; ((len as usize) + 4096).div_ceil(8)];
+        let total = buf.len() * 8;
+        let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, total);
+        len = total;
+        if libc::sysctl(mib.as_mut_ptr(), 6, buf.as_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        let hdr = std::mem::size_of::<libc::rt_msghdr>();
+        let mut best: Option<(u32, libc::c_ushort)> = None;
+        let mut off = 0usize;
+        while off + hdr <= len {
+            let rtm = std::ptr::read_unaligned(bytes[off..].as_ptr() as *const libc::rt_msghdr);
+            let msglen = rtm.rtm_msglen as usize;
+            if msglen < hdr || off + msglen > len {
+                break;
+            }
+            let end = off + msglen;
+            let mut cursor = off + hdr;
+            let mut dst_sa: Option<[u8; 4]> = None;
+            let mut mask_sa: Option<[u8; 4]> = None;
+            // rtm_addrs 位序即 sockaddr 排列序：bit0=RTA_DST、bit2=RTA_NETMASK
+            for bit in 0..8 {
+                if rtm.rtm_addrs & (1 << bit) == 0 {
+                    continue;
+                }
+                if cursor + 8 > end {
+                    break;
+                }
+                let sa = &bytes[cursor..cursor + 8];
+                match bit {
+                    0 => dst_sa = Some([sa[4], sa[5], sa[6], sa[7]]),
+                    2 => mask_sa = Some([sa[4], sa[5], sa[6], sa[7]]),
+                    _ => {}
+                }
+                let sa_len = sa[0] as usize;
+                cursor += if sa_len > 0 { (sa_len + 7) & !7 } else { 8 };
+            }
+            off = end;
+            let Some(d) = dst_sa else { continue };
+            if rtm.rtm_flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE) != 0 {
+                continue;
+            }
+            let (mask, plen): ([u8; 4], u32) = if rtm.rtm_flags & libc::RTF_HOST != 0 {
+                ([255; 4], 32)
+            } else {
+                match mask_sa {
+                    Some(m) => (m, m.iter().map(|b| b.count_ones()).sum()),
+                    None => ([0; 4], 0),
+                }
+            };
+            if (0..4).all(|i| d[i] & mask[i] == dst[i] & mask[i])
+                && best.map(|(p, _)| plen > p).unwrap_or(true)
+            {
+                best = Some((plen, rtm.rtm_index));
+            }
+        }
+        let idx = best?.1 as libc::c_uint;
+        let mut name = [0 as libc::c_char; libc::IFNAMSIZ as usize];
+        let p = libc::if_indextoname(idx, name.as_mut_ptr());
+        if p.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned())
+    }
+}
+
+/// 发往目标 IP 的出口网卡名（Linux）：/proc/net/route 最长前缀匹配。
+/// 列：Iface Destination Gateway Flags RefCnt Use Metric Mask…；地址列是小端 u32 十六进制，
+/// to_le_bytes 还原成网络序四段
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_route(text: &str, dst: [u8; 4]) -> Option<String> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_REJECT: u32 = 0x200;
+    let mut best: Option<(u32, &str)> = None;
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 8 {
+            continue;
+        }
+        let (Ok(flags), Ok(d), Ok(m)) = (
+            u32::from_str_radix(f[3], 16),
+            u32::from_str_radix(f[1], 16),
+            u32::from_str_radix(f[7], 16),
+        ) else {
+            continue;
+        };
+        if flags & RTF_UP == 0 || flags & RTF_REJECT != 0 {
+            continue;
+        }
+        let (db, mb) = (d.to_le_bytes(), m.to_le_bytes());
+        if !(0..4).all(|i| db[i] & mb[i] == dst[i] & mb[i]) {
+            continue;
+        }
+        let plen = mb.iter().map(|b| b.count_ones()).sum::<u32>();
+        if best.map(|(p, _)| plen > p).unwrap_or(true) {
+            best = Some((plen, f[0]));
+        }
+    }
+    best.map(|(_, n)| n.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn route_iface_to(dst: [u8; 4]) -> Option<String> {
+    parse_proc_route(&std::fs::read_to_string("/proc/net/route").ok()?, dst)
+}
+
 #[cfg(windows)]
-fn platform_addrs() -> Vec<HostAddr> {
+fn platform_addrs(gw: Option<[u8; 4]>) -> Vec<HostAddr> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -736,6 +870,7 @@ fn platform_addrs() -> Vec<HostAddr> {
         AF_INET, IpDadStateDeprecated, IpDadStatePreferred, SOCKADDR_IN,
     };
 
+    let route_idx = gw.and_then(route_index_to);
     // 两段式：先问长度（返回 ERROR_BUFFER_OVERFLOW 并回填 size）再取数据；
     // 缓冲按 u64 分配保证结构体 8 字节对齐
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -788,8 +923,9 @@ fn platform_addrs() -> Vec<HostAddr> {
                     continue;
                 }
                 out.push(HostAddr {
-                    ip: fmt_ipv4(ip),
+                    route_to_gateway: Some(a.Anonymous1.Anonymous.IfIndex) == route_idx,
                     name: name.clone(),
+                    ip: fmt_ipv4(ip),
                     // OnLinkPrefixLength=255 表示未知（旧系统）
                     mask: (u.OnLinkPrefixLength <= 32).then(|| prefix_mask(u.OnLinkPrefixLength)),
                     same_subnet_as_gateway: false,
@@ -799,6 +935,22 @@ fn platform_addrs() -> Vec<HostAddr> {
         }
     }
     out
+}
+
+/// 发往目标 IP 的出口接口索引（Windows）：GetBestInterfaceEx 只查路由表不起 socket
+#[cfg(windows)]
+fn route_index_to(dst: [u8; 4]) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+    use windows::Win32::Networking::WinSock::{AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN};
+    let sa = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(dst) } },
+        sin_zero: [0; 8],
+    };
+    let mut idx: u32 = 0;
+    let ret = unsafe { GetBestInterfaceEx(&sa as *const SOCKADDR_IN as *const SOCKADDR, &mut idx) };
+    (ret == 0 && idx != 0).then_some(idx)
 }
 
 /// 当前监听地址（配置现读；未登录回落默认回环）
@@ -970,7 +1122,33 @@ mod tests {
         assert_eq!(parse_ipv4("300.1.1.1"), None);
     }
 
-    /// 本机原生枚举：无 127./169.254 混入、同网段排前、末位恒 127.0.0.1 兜底
+    /// /proc/net/route 最长前缀：172.16 段经 eth1 路由器、默认路由 eth0 → 目标 172.16.x 应选 eth1
+    #[test]
+    fn procfs路由表_最长前缀匹配() {
+        let text = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTTT\n\
+                    eth0\t00000000\t0A0101FE\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                    eth1\t000010AC\tFE6FA8C0\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n\
+                    eth1\t000010AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n";
+        assert_eq!(parse_proc_route(text, [172, 16, 105, 109]).as_deref(), Some("eth1"));
+        assert_eq!(parse_proc_route(text, [8, 8, 8, 8]).as_deref(), Some("eth0"));
+        assert_eq!(parse_proc_route("Iface\tDestination\n", [8, 8, 8, 8]), None);
+    }
+
+    /// macOS 路由表：回环路由恒在；发往 BBC 服务端的出口应是本机某张网卡（本机 172.16 段
+    /// 经 en16 路由器转发——没有 172.16 本机地址也要判到 en16，而不是默认路由的 en0）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn 路由出口_最长前缀() {
+        assert!(route_iface_to([127, 0, 0, 1]).is_some(), "回环路由恒在");
+        let r = route_iface_to([172, 16, 105, 109]);
+        eprintln!("[test] route to 172.16.105.109 = {r:?}");
+        if let Some(n) = r {
+            let names: Vec<String> = platform_addrs(None).into_iter().filter_map(|a| a.name).collect();
+            assert!(names.contains(&n), "路由出口 {n} 应是本机网卡 {names:?}");
+        }
+    }
+
+    /// 本机原生枚举：无 127./169.254 混入、路由出口/同网段排前、末位恒 127.0.0.1 兜底
     #[test]
     fn 本机地址枚举_原生无socket() {
         let addrs = local_host_addrs(Some("172.16.105.109"));
@@ -978,10 +1156,11 @@ mod tests {
         for a in &addrs[..addrs.len() - 1] {
             assert!(!a.ip.starts_with("127.") && !a.ip.starts_with("169.254."), "混入 {}", a.ip);
         }
-        let flags: Vec<bool> = addrs.iter().map(|a| a.same_subnet_as_gateway).collect();
+        let flags: Vec<(bool, bool)> = addrs.iter().map(|a| (a.route_to_gateway, a.same_subnet_as_gateway)).collect();
         let mut sorted = flags.clone();
         sorted.sort_by(|x, y| y.cmp(x));
-        assert_eq!(flags, sorted, "同网段候选应排在前面");
+        assert_eq!(flags, sorted, "路由出口/同网段候选应排在前面");
+        assert!(flags.iter().filter(|(r, _)| *r).count() <= 1, "路由出口至多一张网卡");
         let mut ips: Vec<&String> = addrs.iter().map(|a| &a.ip).collect();
         let n = ips.len();
         ips.sort();

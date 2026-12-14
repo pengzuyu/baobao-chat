@@ -55,7 +55,16 @@ interface EventConfig {
 }
 
 /** 壳侧 event_host_addrs：本机网卡地址候选（unix getifaddrs / Windows GetAdaptersAddresses，不开 socket） */
-interface HostAddr { ip: string; name?: string | null; sameSubnet: boolean; loopback: boolean }
+interface HostAddr {
+  ip: string;
+  /** 网卡名（unix en0/en16；Windows FriendlyName——虚拟网卡多靠它区分） */
+  name?: string | null;
+  /** 发往 BBC 服务端的路由出口网卡（服务端不在本机网段、经路由器转发时也判得出） */
+  route: boolean;
+  /** 与服务端同网段（按真实掩码） */
+  sameSubnet: boolean;
+  loopback: boolean;
+}
 interface HostInfo { listen: string; port: string; gatewayHost?: string | null; addrs: HostAddr[] }
 
 /** 监听模式：回环（只本机可达）/ 全部网卡 / 绑定单个 IP（只有该地址可达） */
@@ -68,10 +77,11 @@ const listenModeOf = (listen: string): ListenMode => {
   return 'pinned';
 };
 
-/** 默认展示的地址：监听绑定的那个 IP（它是唯一可达的）> 与服务端同网段 > 首个非回环 > 127.0.0.1 */
+/** 默认展示的地址：监听绑定的那个 IP（它是唯一可达的）> 发往服务端的出口网卡 > 与服务端同网段 > 首个非回环 > 127.0.0.1 */
 const pickDefaultIp = (hi: HostInfo): string => {
   const listenHost = hi.listen.split(':')[0] ?? '';
   return hi.addrs.find((a) => a.ip === listenHost)?.ip
+    ?? hi.addrs.find((a) => a.route)?.ip
     ?? hi.addrs.find((a) => a.sameSubnet)?.ip
     ?? hi.addrs.find((a) => !a.loopback)?.ip
     ?? hi.addrs[hi.addrs.length - 1]?.ip
@@ -79,7 +89,7 @@ const pickDefaultIp = (hi: HostInfo): string => {
 };
 
 const addrLabel = (a: HostAddr) =>
-  [a.ip, a.name ? `· ${a.name}` : '', a.sameSubnet ? '· 与服务端同网段' : '', a.loopback ? '· 仅本机' : '']
+  [a.ip, a.name ? `· ${a.name}` : '', a.route ? '· 发往服务端走此网卡' : '', a.sameSubnet ? '· 与服务端同网段' : '', a.loopback ? '· 仅本机' : '']
     .filter(Boolean)
     .join(' ');
 
@@ -188,6 +198,14 @@ export function EventCenterPage() {
   const listenMode = listenModeOf(listenAddr);
   const listenHost = listenAddr.split(':')[0] ?? '';
   const lanAddrs = (hostInfo?.addrs ?? []).filter((a) => !a.loopback);
+  // 服务端不在本机任何网段（经路由器转发，如本机无 172.16 地址却要到 172.16 段）——
+  // 与服务端同内网的推送方只能走这张出口网卡，明说免得用户找 172.16 的地址找不到
+  const routeAddr = hostInfo?.addrs.find((a) => a.route && !a.loopback);
+  const routeHint = routeAddr && !routeAddr.sameSubnet && hostInfo?.gatewayHost && (
+    <>服务端 <code>{hostInfo.gatewayHost}</code> 不在本机任何网段，经 <code>{routeAddr.ip}</code>
+      {routeAddr.name ? `（${routeAddr.name}）` : ''} 的路由可达——与服务器同内网的 GitLab/Jenkins 请用该地址（中间路由器需放通）。
+      <br /></>
+  );
   const port = hostInfo?.port ?? listenAddr.split(':')[1] ?? '?';
   const urlPrefix = `http://${selIp || hostInfo?.addrs[0]?.ip || '127.0.0.1'}:${port}`;
   // 绑定了单 IP 但该 IP 已不是本机地址（DHCP 换了/IP 填错）→ 监听根本起不来
@@ -272,6 +290,7 @@ export function EventCenterPage() {
                 {listenFix}
               </>
             )}
+            {routeHint}
             {'　'}每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。
           </>
         }
