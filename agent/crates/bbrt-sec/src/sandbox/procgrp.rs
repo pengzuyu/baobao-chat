@@ -22,16 +22,18 @@
 // pre_exec 回调内的系统调用；windows 侧为 windows-sys FFI 调用——均逐处标注。
 
 /// 温和打断信号值（跨平台契约；unix=SIGINT）
-pub(crate) const SIGINT: i32 = 2;
+pub const SIGINT: i32 = 2;
 /// 硬杀信号值（跨平台契约；unix=SIGKILL）
-pub(crate) const SIGKILL: i32 = 9;
+pub const SIGKILL: i32 = 9;
+/// 温和终止（hook 超时首拍；win=CTRL_BREAK，随 signal 归一）
+pub const SIGTERM: i32 = 15;
 
 // ---------------------------------------------------------------------------
 // unix：POSIX 进程组
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-pub(crate) struct ProcGroup {
+pub struct ProcGroup {
     pgid: i32,
 }
 
@@ -49,7 +51,7 @@ mod imp {
 
     impl ProcGroup {
         /// 给命令挂「新进程组」：pre_exec setpgid(0,0)——子进程成为组长（pgid==pid）
-        pub(crate) fn configure(cmd: &mut Command) {
+        pub fn configure(cmd: &mut Command) {
             use std::os::unix::process::CommandExt;
             // SAFETY: 回调内仅调用 async-signal-safe 的 setpgid(2)
             unsafe {
@@ -63,14 +65,14 @@ mod imp {
         }
 
         /// 收纳：unix 无需额外动作（pgid==pid）
-        pub(crate) fn adopt(child: &Child, _mem_cap: Option<u64>) -> ProcGroup {
+        pub fn adopt(child: &Child, _mem_cap: Option<u64>) -> ProcGroup {
             ProcGroup {
                 pgid: child.id() as i32,
             }
         }
 
         /// 对整组发信号（kill(-pgid, sig)）
-        pub(crate) fn signal(&self, sig: i32) {
+        pub fn signal(&self, sig: i32) {
             // SAFETY: kill(2) 对负 pid 语义为进程组；返回值无需处理（ESRCH=已死）
             unsafe {
                 kill(-self.pgid, sig);
@@ -102,7 +104,7 @@ mod imp {
             Some(total)
         }
 
-        pub(crate) fn group_id(&self) -> i32 {
+        pub fn group_id(&self) -> i32 {
             self.pgid
         }
     }
@@ -128,7 +130,7 @@ mod imp {
 pub(crate) use imp::exit_and_signal;
 
 #[cfg(windows)]
-pub(crate) struct ProcGroup {
+pub struct ProcGroup {
     /// 主进程 id（组标识契约；CTRL_BREAK 事件按组路由也用它）
     pid: u32,
     /// Job 句柄（KILL_ON_JOB_CLOSE；Drop 关闭=兜底终结）
@@ -164,13 +166,13 @@ mod imp {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     impl ProcGroup {
-        pub(crate) fn configure(cmd: &mut Command) {
+        pub fn configure(cmd: &mut Command) {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
 
         /// 收纳：建 Job（KILL_ON_JOB_CLOSE）并 Assign 子进程——此后整树进 Job，
         /// TerminateJobObject 一次终结（含孙进程；cmd /c 再起的管道进程都算）
-        pub(crate) fn adopt(child: &Child, _mem_cap: Option<u64>) -> ProcGroup {
+        pub fn adopt(child: &Child, _mem_cap: Option<u64>) -> ProcGroup {
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job == INVALID_HANDLE_VALUE || job.is_null() {
@@ -208,7 +210,7 @@ mod imp {
 
         /// 对组发信号：SIGINT→CTRL_BREAK_EVENT（windows 控制台组事件，程序可捕获退出；
         /// 不响应者由宽限后的 SIGKILL 兜底）；SIGKILL→TerminateJobObject
-        pub(crate) fn signal(&self, sig: i32) {
+        pub fn signal(&self, sig: i32) {
             unsafe {
                 if sig == super::SIGKILL {
                     if !self.job.is_null() {
@@ -237,7 +239,7 @@ mod imp {
             }
         }
 
-        pub(crate) fn group_id(&self) -> i32 {
+        pub fn group_id(&self) -> i32 {
             self.pid as i32
         }
     }

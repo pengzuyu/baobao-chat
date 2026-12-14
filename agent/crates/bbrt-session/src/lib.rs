@@ -25,6 +25,7 @@ pub mod env_info;
 pub mod events;
 pub mod executor;
 pub mod expert;
+pub mod hook_runner;
 pub mod hooks;
 pub mod loop_runner;
 pub mod manager;
