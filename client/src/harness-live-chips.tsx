@@ -18,6 +18,7 @@ import { useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router-dom';
 import { ConfigProvider } from 'antd';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getAgentBridge } from './features/agent/bridge';
 import { useAgentStore, type StreamItem } from './features/agent/store/agent';
 import type { AgentEvent, AgentSessionMeta, RunInfo } from './features/agent/bridge/types';
@@ -187,7 +188,6 @@ async function apply(scene: string) {
   const chips = dom.chips();
   const plans = dom.planButtons();
   const hd = dom.header();
-  const title = (i: number) => plans[i]?.getAttribute('title') ?? '';
   switch (scene) {
     case 'running':
       log(
@@ -196,12 +196,12 @@ async function apply(scene: string) {
       break;
     case 'done':
       log(
-        `S2 done：计划低调「全部完成」 ${ok(chips[0]?.startsWith('计划 5 项 · 全部完成') ?? false)} · 子任务低调计数 ${ok(chips[1] === '子任务 21')} · 流内计划块折叠 ${ok(plans.length === 1 && title(0) === '展开计划')} ｜ ${JSON.stringify(chips)}`,
+        `S2 done：计划低调「全部完成」 ${ok(chips[0]?.startsWith('计划 5 项 · 全部完成') ?? false)} · 子任务低调计数 ${ok(chips[1] === '子任务 21')} · 流内无计划块 ${ok(plans.length === 0)} ｜ ${JSON.stringify(chips)}`,
       );
       break;
     case 'open':
       log(
-        `S3 open：chip 无「正在」 ${ok(chips[0] === '计划 5 项 · 2 完成 · 3 未完成')} · 流内计划块展开 ${ok(plans.length === 1 && title(0) === '收起计划')} ｜ ${JSON.stringify(chips)}`,
+        `S3 open：chip 无「正在」 ${ok(chips[0] === '计划 5 项 · 2 完成 · 3 未完成')} · 流内无计划块 ${ok(plans.length === 0)} ｜ ${JSON.stringify(chips)}`,
       );
       break;
     case 'rejected':
@@ -279,22 +279,24 @@ window.__h = {
 const root = createRoot(document.getElementById('root')!);
 root.render(
   <MemoryRouter initialEntries={[`/agent/s/${SID}`]}>
-    <ConfigProvider theme={antdThemeFrom('light')}>
-      <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
-        <div className="scene-bar">
-          <span>D43 会话动态入口走查 · 场景：</span>
-          {Object.keys(SCENES).map((k) => (
-            <button key={k} data-scene={k} onClick={() => void apply(k)}>
-              {k}
-            </button>
-          ))}
+    <QueryClientProvider client={new QueryClient()}>
+      <ConfigProvider theme={antdThemeFrom('light')}>
+        <div style={{ height: '100%', display: 'flex', flexDirection: 'column', ...(cssVarsFrom('light') as React.CSSProperties) }}>
+          <div className="scene-bar">
+            <span>D43 会话动态入口走查 · 场景：</span>
+            {Object.keys(SCENES).map((k) => (
+              <button key={k} data-scene={k} onClick={() => void apply(k)}>
+                {k}
+              </button>
+            ))}
+          </div>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+            <AgentWorkbenchPage />
+          </div>
+          <pre id="log" />
         </div>
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          <AgentWorkbenchPage />
-        </div>
-        <pre id="log" />
-      </div>
-    </ConfigProvider>
+      </ConfigProvider>
+    </QueryClientProvider>
     <AutoRun />
   </MemoryRouter>,
 );

@@ -189,8 +189,8 @@ export function isRecordTool(tool: string): boolean {
   return RECORD_TOOLS.has(tool);
 }
 
-/** 计划清单工具（D42 §4.8）：todo 调用同样不计「工具执行」——计划状态由回合内的
- *  计划块展示，统计里不重复计数 */
+/** 计划清单工具（D42 §4.8）：todo 调用同样不计「工具执行」——计划状态由会话动态
+ *  入口（头部右上角）展示，统计里不重复计数 */
 export function isPlanTool(tool: string): boolean {
   return tool === 'todo';
 }

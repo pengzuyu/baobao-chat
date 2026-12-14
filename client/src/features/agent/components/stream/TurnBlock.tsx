@@ -12,9 +12,9 @@
  * - 记账归并（D42 §4.6，2026-12-02）：记忆/台账工具卡与自动轨记忆回执不进过程区，
  *   回合末归并成一条「记录 N 条」折叠行（RecordRow）——记账不该是用户最后看到的
  *   东西，统计里也从「工具执行」剔出单列
- * - 计划块（D42 §4.8）：todo 工具卡不进过程区；收口后统计行下方留本回合的计划记录
- *   （PlanBlock）——全部完成折成一行，留有未完成项则展开标出停在哪。运行中不渲染：
- *   实时视图在会话动态入口（D43，头部右上角固定可见，不随流滚走）
+ * - 计划（D42 §4.8）：todo 工具卡不进过程区；计划状态只在会话动态入口展示
+ *   （D43，头部右上角固定可见，不随流滚走）——回合内计划记录块已删（2026-12-26
+ *   用户：右上角已有，聊天记录里不用每次有计划就显示一遍）
  * - memo 逐条引用比较（appendDelta 保旧条目引用稳定是前提，2026-11-11 卡顿口径延续）
  */
 
@@ -33,14 +33,13 @@ import { PermissionCard, type PermissionDecision } from '../PermissionCard';
 import { ClarifyCard, type ClarifySubmit } from '../ClarifyCard';
 import { SubagentCard } from '../SubagentCard';
 import { RecordRow, recordEntries } from './RecordRow';
-import { PlanBlock } from './PlanBlock';
 import { TypingState } from '../TypingState';
 import { ModelErrorCard } from './ModelErrorCard';
 import type { ErrorDetail } from '../../bridge/types';
 
 type UserItem = Extract<StreamItem, { kind: 'user' }>;
 
-/** 计划条目（D42 §4.8）：todo 工具调用——不进过程区，由回合内计划块展示 */
+/** 计划条目（D42 §4.8）：todo 工具调用——不进过程区，计划状态只在会话动态入口展示 */
 const isPlanItem = (it: StreamItem): boolean => it.kind === 'tool' && isPlanTool(it.call.tool);
 
 /** 记账条目（D42 §4.6）：记忆/台账工具调用 + 自动轨记忆回执 */
@@ -333,8 +332,8 @@ export const TurnBlock = memo(
       }
     }
     const tailItems = items.slice(tailStart);
-    // 记账条目与计划条目抽出过程区（D42 §4.6/§4.8）：记账回合末归并成一行，计划由
-    // 回合内常驻的计划块展示（运行中也一样——都不在过程里逐张展开）。
+    // 记账条目与计划条目抽出过程区（D42 §4.6/§4.8）：记账回合末归并成一行，计划
+    // 只在会话动态入口展示（头部右上角；2026-12-26 起回合内不再留计划记录块）。
     // 派发子 agent 的工具卡同样不进过程区（2026-12-26）：子任务行各自代表。
     // 运行中最后一条正文不切出（2026-12-03 正文按序下铺：留在顺序位置，AnswerInPlace
     // 就地渲染）；收口后才切出落块底（最终回答常开，过程折叠）——现状不变
@@ -343,7 +342,6 @@ export const TurnBlock = memo(
         i < tailStart && !isRecordItem(it) && !isPlanItem(it) && !isDispatchItem(it) && (active || i !== lastAnswerIdx),
     );
     const recordItems = useMemo(() => items.filter(isRecordItem), [items]);
-    const planItems = useMemo(() => items.filter(isPlanItem), [items]);
     // 统计里的「记录 N 条」= 保存+更新的成功条数（与折叠行首个数字同一来源；
     // 自动轨回执不在 stages 里，故这里给定覆盖值）
     const recordCount = useMemo(
@@ -435,10 +433,6 @@ export const TurnBlock = memo(
             <span>{statsText}</span>
           </button>
         ) : null}
-        {/* 计划块（D42 §4.8）：收口后留作本回合的计划记录（历史），不随过程区折叠。
- *            运行中不渲染——实时视图在会话动态入口（D43，头部右上角固定可见）；数据=
- *            本回合最后一次被接受的 todo 调用 */}
-        {!active && planItems.length > 0 ? <PlanBlock items={planItems} /> : null}
         {/* 运行中实时统计（不打烊口径） */}
         {active && processItems.length > 0 ? (
           <Typography.Text type="secondary" style={{ fontSize: 12, paddingInline: 4 }}>
