@@ -1,14 +1,14 @@
 //! 插件本地落盘命令层（D22 §5.1/§5.2 / 批次 L2）：
 //! 前端 fflate 解压后逐文件 base64 传输；本层只做**路径安全与落盘**——
 //! zip slip 防线（../·绝对路径·反斜杠全拒 + 目录注入字符校验）、总量上限、
-//! plugin-state.json（enabled/activeVersion）与 config.json 管理。
+//! plugin-state.json（enabled/activeVersion）管理与安装冲突检测。
 //! 完整组件校验在服务端发布时（Go 校验器）；装配（skills/MCP）随 L3。
 //!
-//! 落盘布局（D22 §5.1；D40 起落当前用户数据目录 u-{uid} 下——换账号互不可见，
-//! 钥匙串账号带 uid 前缀）：
+//! 落盘布局（D22 §5.1；D40 起落当前用户数据目录 u-{uid} 下——换账号互不可见）：
 //!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/{version}/...   版本目录（多版本共存）
 //!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/plugin-state.json
-//!   {dataDir}/u-{uid}/eco/plugins/{plugin_id}/config.json     用户配置（卸载默认保留）
+//! 用户配置（声明键值）2026-12-27 起统一住 {dataDir}/u-{uid}/eco/secrets.env
+//! （CONFIG/SECRET 同池，D22 §6.1 追记）——本目录不再有 config.json
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -136,31 +136,6 @@ fn gc_stale_versions(root: &Path, active: &str) -> Vec<String> {
     removed
 }
 
-/// 删除某插件全部 secret 的钥匙串条目（卸载不保留配置时调用）。键名取
-/// config.json 中空串值的键（= 钥匙串占位形态）；无条目视为已清
-fn purge_plugin_secrets(uid: &str, plugin_id: &str, root: &Path) -> usize {
-    let cfg = fs::read_to_string(root.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let Some(map) = cfg.as_ref().and_then(Value::as_object) else {
-        return 0;
-    };
-    let mut n = 0;
-    for (k, v) in map {
-        if v.as_str() != Some("") {
-            continue;
-        }
-        let Ok(entry) = keyring_entry(uid, plugin_id, k) else {
-            continue;
-        };
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => n += 1,
-            Err(e) => crate::hlog!("[bbc-plugin] 卸载清凭证失败（{plugin_id}/{k}）: {e}"),
-        }
-    }
-    n
-}
-
 /// 写入一个版本的全部文件并激活（D22 §5.2 安装/更新：先落版本目录、
 /// 全部成功才切 activeVersion——中途失败 state 不动，旧版不受影响）。
 /// finalize=false 只写文件（大批次分传的中间批）；缺省 true=写完切版。
@@ -218,6 +193,14 @@ pub fn plugin_write_files(
     // RT 侧重启后由 ready 重推兜底）→ 专家翻译同步（L5：agents/*.md →
     // eco/experts/plugin_{id}_*.yaml）
     if finalize.unwrap_or(true) {
+        // 环境变量名冲突检测（2026-12-27 拍板）：本包契约键撞其它已装插件
+        // 声明键或保留名 → 拒装（作者改名重发）。激活前拦截——版本目录已落盘
+        // 但 state 未动，属既有「中途失败」语义
+        check_config_key_conflicts(
+            root.parent().expect("插件目录必有 eco/plugins 父目录"),
+            &plugin_id,
+            &ver_dir,
+        )?;
         let mut state = read_state(&root);
         state["activeVersion"] = json!(version);
         if state.get("enabled").is_none() {
@@ -263,7 +246,8 @@ pub fn plugin_write_files(
 }
 
 /// keep_config=true 的卸载目录操作：删全部版本目录与 state 骨架，保留
-/// config.json 与 data/（D47 §2：插件运行数据版本无关，重装即恢复）
+/// data/（D47 §2：插件运行数据版本无关，重装即恢复；配置住 secrets.env 恒
+/// 保留——keep_config 现只关乎 data/）
 fn remove_versions_keep_state(root: &Path) -> Result<(), String> {
     for v in installed_versions(root) {
         fs::remove_dir_all(root.join(&v)).map_err(|e| format!("版本目录删除失败 {v}: {e}"))?;
@@ -272,9 +256,9 @@ fn remove_versions_keep_state(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 卸载（D47 §2 修订）：keep_config=true 保留 config.json 与 data/（插件运行
-/// 数据版本无关——重装即恢复任务记录类状态），只删版本目录与 state 骨架；
-/// false 连钥匙串 secret 与 data/ 一并清除
+/// 卸载（2026-12-27 收敛）：keep_config=true 保留 data/（插件运行数据版本
+/// 无关——重装即恢复任务记录类状态），只删版本目录与 state 骨架；配置住
+/// secrets.env 恒保留（键是用户环境事实，重装免重填）；false 连 data/ 一并清除
 #[tauri::command(async)]
 pub fn plugin_remove_local(
     host: Host,
@@ -289,7 +273,6 @@ pub fn plugin_remove_local(
     if keep_config {
         remove_versions_keep_state(&root)?;
     } else {
-        purge_plugin_secrets(&host.current_user().0, &plugin_id, &root);
         fs::remove_dir_all(&root).map_err(|e| format!("目录删除失败: {e}"))?;
     }
     remove_plugin_experts(&host, &plugin_id);
@@ -375,7 +358,7 @@ fn installed_versions(root: &std::path::Path) -> Vec<String> {
     versions
 }
 
-/// 本地态（已安装页对照：版本线/激活版/启禁/config 值——secret 经钥匙串回读）
+/// 本地态（已安装页对照：版本线/激活版/启禁/契约键当前值——secrets.env 回读）
 #[tauri::command(async)]
 pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String> {
     let root = plugin_root(&host, &plugin_id)?;
@@ -384,7 +367,6 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
     }
     let state = read_state(&root);
     let versions = installed_versions(&root);
-    let config = Value::Object(read_plugin_config(&root, &host.current_user().0));
     let active_version = state
         .get("activeVersion")
         .and_then(Value::as_str)
@@ -394,6 +376,21 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
         .flatten()
         .map(|doc| discover_config_keys(&doc))
         .unwrap_or((json!([]), json!([])));
+    // 声明键值同住 secrets.env（2026-12-27 收敛）：config 只出契约键
+    // （清单 bbc.config ∪ mcp 定义 ${CONFIG:key} 引用）的当前值，缺=空串
+    let pool: HashMap<String, String> =
+        crate::agent_bridge::read_secrets_env(&host.user_data_dir()?.join("eco/secrets.env"))
+            .into_iter()
+            .collect();
+    let mut config = serde_json::Map::new();
+    let contract = if active_version.is_empty() {
+        Vec::new()
+    } else {
+        contract_keys(&root.join(active_version))
+    };
+    for k in contract {
+        config.insert(k.clone(), Value::String(pool.get(&k).cloned().unwrap_or_default()));
+    }
     Ok(json!({
         "enabled": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "activeVersion": active_version,
@@ -889,68 +886,94 @@ pub fn plugin_set_use_identity(host: Host, plugin_id: String, enabled: bool) -> 
     Ok(())
 }
 
-/// 钥匙串条目（service 固定；account={uid}/{plugin_id}/{key}——uid 前缀按用户隔离
-/// （D40）；卸载保留=钥匙串不删，重装即复用；D22 §5.2 keepConfig 语义）
-fn keyring_entry(uid: &str, plugin_id: &str, key: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(
-        "com.baobaochat.plugins",
-        &format!("{uid}/{plugin_id}/{key}"),
-    )
-    .map_err(|e| format!("钥匙串不可用: {e}"))
-}
-
-/// 读插件配置（装配器与 local_state 共用）：config.json 全量 + 空串键查
-/// 钥匙串（secret 真值只在钥匙串，config.json 存空串占位——D22 §6.1/L4）。
-/// uid=钥匙串账号前缀（D40）
-pub fn read_plugin_config(root: &std::path::Path, uid: &str) -> serde_json::Map<String, Value> {
-    let mut cfg = fs::read_to_string(root.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    let plugin_id = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let keys: Vec<String> = cfg
-        .iter()
-        .filter(|(_, v)| v.as_str() == Some(""))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in keys {
-        if let Ok(entry) = keyring_entry(uid, &plugin_id, &k) {
-            if let Ok(v) = entry.get_password() {
-                cfg.insert(k, Value::String(v));
+/// 契约键 = 清单 bbc.config[].key ∪ mcp 定义 ${CONFIG:key} 引用（去重保序）。
+/// 配置页渲染取值（plugin_local_state）与安装冲突检测共用
+fn contract_keys(ver_dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(m) = read_plugin_json(ver_dir) {
+        if let Some(arr) = m["bbc"]["config"].as_array() {
+            for c in arr {
+                let k = config_key(c).to_string();
+                if !k.is_empty() && !out.contains(&k) {
+                    out.push(k);
+                }
             }
         }
     }
-    cfg
+    if let Some(doc) = crate::agent_bridge::read_plugin_mcp_doc(ver_dir) {
+        collect_config_key_names(&doc, &mut out);
+    }
+    out
 }
 
-/// 写用户配置（D22 §6.1/L4：secret_keys 分流钥匙串——config.json 只存空串
-/// 占位，真值不落盘；非 secret 直写 config.json）。
-/// secret 提交空串=撤销：删钥匙串条目并移除占位键（表单回显的是真值，「不动」
-/// 即非空重写，不会误删）
-#[tauri::command(async)]
-pub fn plugin_write_config(
-    host: Host,
-    plugin_id: String,
-    values: HashMap<String, String>,
-    secret_keys: Option<Vec<String>>,
+/// 保留名（防撞沙箱与装配注入的系统变量；BBC_ 前缀=平台身份/编译期注入保留段）
+fn reserved_config_key(k: &str) -> bool {
+    k.starts_with("BBC_") || matches!(k, "PATH" | "HOME" | "TMPDIR" | "USER" | "SHELL")
+}
+
+/// 环境变量名冲突检测（2026-12-27 拍板）：本包契约键撞「其它已装插件的同源键」
+/// 或保留名 → 拒装，由插件作者调整变量名后重新发布安装。用户经 secret_set /
+/// 配置页写进 secrets.env 的自由值不算冲突（键是用户环境事实，装上即绑定）
+fn check_config_key_conflicts(
+    plugins_dir: &std::path::Path,
+    self_id: &str,
+    ver_dir: &std::path::Path,
 ) -> Result<(), String> {
-    let root = plugin_root(&host, &plugin_id)?;
-    let uid = host.current_user().0;
-    fs::create_dir_all(&root).map_err(|e| format!("目录创建失败: {e}"))?;
-    let secrets = secret_keys.unwrap_or_default();
-    let mut merged = fs::read_to_string(root.join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(json!({}));
-    let obj = merged.as_object_mut().ok_or("config.json 损坏")?;
-    merge_config(obj, &values, &secrets, &uid, &plugin_id)?;
-    let body = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    write_atomic(&root.join("config.json"), body.as_bytes())
-        .map_err(|e| format!("config 写入失败: {e}"))?;
+    let own = contract_keys(ver_dir);
+    if own.is_empty() {
+        return Ok(());
+    }
+    let reserved: Vec<&String> = own.iter().filter(|k| reserved_config_key(k)).collect();
+    if !reserved.is_empty() {
+        return Err(format!(
+            "环境变量名保留（{}）——由插件作者调整变量名后重新发布安装",
+            reserved.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("、")
+        ));
+    }
+    let mut conflicts: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(plugins_dir) {
+        let mut ids: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|id| valid_plugin_id(id) && id != self_id)
+            .collect();
+        ids.sort();
+        for id in ids {
+            let base = plugins_dir.join(&id);
+            let state = read_state(&base);
+            let Some(ver) = state
+                .get("activeVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            for k in contract_keys(&base.join(ver)) {
+                if own.contains(&k) && !conflicts.iter().any(|c| c.starts_with(&format!("{k}（"))) {
+                    conflicts.push(format!("{k}（已由插件 {id} 声明）"));
+                }
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "环境变量名冲突：{}——由插件作者调整变量名后重新发布安装",
+            conflicts.join("、")
+        ))
+    }
+}
+
+/// 写用户配置（2026-12-27 收敛）：声明键值统一合并写用户级 secrets.env——
+/// CONFIG 与 SECRET 同池（装配查同一张表），skill 沙箱全量透传白拿；
+/// 提交空串=撤销（删键，同旧 secret 撤销口径）。钥匙串链退役（D47 决策 1 执行完）
+#[tauri::command(async)]
+pub fn plugin_write_config(host: Host, values: HashMap<String, String>) -> Result<(), String> {
+    let eco = host.user_data_dir()?.join("eco");
+    fs::create_dir_all(&eco).map_err(|e| format!("目录创建失败: {e}"))?;
+    merge_secrets_env(&eco.join("secrets.env"), &values)?;
     // 配置变更 → 装配重推（CONFIG:* 已静态进 wire）
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 配置变更装配重推失败（降级，重启会话后生效）: {e}");
@@ -958,37 +981,87 @@ pub fn plugin_write_config(
     Ok(())
 }
 
-/// 配置合并（纯逻辑：`plugin_write_config` 的执行体）。secret 提交空串=撤销——
-/// 此前空串被当占位写回 config.json，读取时又从钥匙串取回旧值：用户以为删了
-/// 实际没删，装配继续注入旧 token。无条目视为已清（同 auth_clear_login 口径）
-fn merge_config(
-    obj: &mut serde_json::Map<String, Value>,
-    values: &HashMap<String, String>,
-    secrets: &[String],
-    uid: &str,
-    plugin_id: &str,
-) -> Result<(), String> {
-    for (k, v) in values {
-        if secrets.contains(k) {
-            if v.is_empty() {
-                let entry = keyring_entry(uid, plugin_id, k)?;
-                match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(e) => return Err(format!("钥匙串删除失败（{k}）: {e}")),
+/// secrets.env 合并写多键：保留注释与顺序、有则原位覆盖无则尾部追加、
+/// 空串值=删键。解析/渲染/原子写语义与 agent/crates/bbrt-sec/src/secrets.rs
+/// **同源锁定**（壳不依赖 agent crates 的独立实现），改动须两处同步
+fn merge_secrets_env(path: &Path, values: &HashMap<String, String>) -> Result<(), String> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut remaining: HashMap<&String, &String> = values.iter().collect();
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        match line_key(line) {
+            Some(k) if values.contains_key(&k) => {
+                let v = &values[&k];
+                if !v.is_empty() {
+                    out_lines.push(render_env_line(&k, v));
                 }
-                obj.remove(k);
-            } else {
-                // secret：真值入钥匙串，config.json 空串占位（真值不落盘）
-                keyring_entry(uid, plugin_id, k)?
-                    .set_password(v)
-                    .map_err(|e| format!("钥匙串写入失败（{k}）: {e}"))?;
-                obj.insert(k.clone(), json!(""));
+                remaining.remove(&k);
             }
-        } else {
-            obj.insert(k.clone(), json!(v));
+            _ => out_lines.push(line.to_string()),
         }
     }
-    Ok(())
+    let mut fresh: Vec<(&String, &String)> =
+        remaining.into_iter().filter(|(_, v)| !v.is_empty()).collect();
+    if !fresh.is_empty() {
+        fresh.sort_by(|a, b| a.0.cmp(b.0));
+        if let Some(last) = out_lines.last() {
+            let t = last.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                out_lines.push(String::new());
+            }
+        }
+        for (k, v) in fresh {
+            out_lines.push(render_env_line(k, v));
+        }
+    }
+    let mut out = out_lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    atomic_write_secrets(path, &out)
+}
+
+/// 行的键名（同 bbrt-sec parse_line：export 前缀、键名字符集；注释/非法行=None）
+fn line_key(line: &str) -> Option<String> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    let body = t.strip_prefix("export ").unwrap_or(t);
+    let eq = body.find('=')?;
+    let key = body[..eq].trim();
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// `KEY=value` 渲染（同 bbrt-sec render_line：含空格/#/空值加双引号）
+fn render_env_line(key: &str, value: &str) -> String {
+    if value.contains(' ') || value.contains('#') || value.is_empty() {
+        format!("{key}=\"{value}\"")
+    } else {
+        format!("{key}={value}")
+    }
+}
+
+/// 原子写 0600（同 bbrt-sec atomic_write：同目录临时文件 + rename）
+fn atomic_write_secrets(path: &Path, text: &str) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("凭据路径非法")?;
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    fs::write(&tmp, text).map_err(|e| format!("凭据文件写入失败: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("凭据文件替换失败: {e}")
+    })
 }
 
 // ── L5：命令清单与专家翻译（D22 §2）──
@@ -1558,24 +1631,80 @@ mod tests {
         let _ = fs::remove_dir_all(scratch("experts"));
     }
 
-    /// 配置合并：secret 空串=撤销（移除占位键；无钥匙串条目视为已清）；非 secret 直写
+    /// secrets.env 合并写（2026-12-27 收敛）：注释与顺序保留、有则原位覆盖、
+    /// 新键尾部追加、空串=删键、含空格/# 值加双引号且与 read_secrets_env 往返一致
     #[test]
-    fn 配置合并_secret空串撤销() {
-        let mut obj = serde_json::Map::new();
-        obj.insert("api_key".into(), json!(""));
-        obj.insert("base_url".into(), json!("old"));
+    fn secrets_env合并写_覆盖追加与删键() {
+        let dir = scratch("secrets-merge");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.env");
+        fs::write(&path, "# 用户凭据\nGITLAB_TOKEN=old\n\nexport NOTE=\"has space\"\n").unwrap();
         let mut values = HashMap::new();
-        values.insert("api_key".to_string(), String::new());
-        values.insert("base_url".to_string(), "new".to_string());
-        let secrets = vec!["api_key".to_string()];
-        merge_config(&mut obj, &values, &secrets, "u-test", "cfg-test").unwrap();
-        assert!(obj.get("api_key").is_none(), "占位键移除");
-        assert_eq!(obj["base_url"], "new");
-        // 不在 secrets 的键即便空串也直写（普通配置允许清空）
+        values.insert("GITLAB_TOKEN".to_string(), "glpat-new".to_string());
+        values.insert("BASE_URL".to_string(), "https://x.example.com".to_string());
+        values.insert("NOTE".to_string(), String::new()); // 空串=删键
+        merge_secrets_env(&path, &values).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# 用户凭据\n"), "注释保留: {text:?}");
+        assert!(text.contains("GITLAB_TOKEN=glpat-new"), "原位覆盖: {text:?}");
+        assert!(text.contains("BASE_URL=https://x.example.com"), "新键追加: {text:?}");
+        assert!(!text.contains("NOTE"), "空串撤销删键: {text:?}");
+        // 含空格/# 值加双引号，且壳侧 read_secrets_env 往返一致
         let mut values2 = HashMap::new();
-        values2.insert("note".to_string(), String::new());
-        merge_config(&mut obj, &values2, &[], "u-test", "cfg-test").unwrap();
-        assert_eq!(obj["note"], "");
+        values2.insert("MSG".to_string(), "a b#c".to_string());
+        merge_secrets_env(&path, &values2).unwrap();
+        let parsed: std::collections::HashMap<String, String> =
+            crate::agent_bridge::read_secrets_env(&path).into_iter().collect();
+        assert_eq!(parsed["MSG"], "a b#c");
+        assert_eq!(parsed["GITLAB_TOKEN"], "glpat-new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 安装冲突检测（2026-12-27 拍板）：契约键撞其它已装插件声明 → 拒装列占用方；
+    /// 保留名拒装；无契约键的包不拦
+    #[test]
+    fn 安装冲突检测_撞声明键与保留名() {
+        let plugins = scratch("conflict");
+        // 已装 a-helper：清单声明 GITLAB_URL + mcp 引用 CONFIG:SHARED_TOKEN
+        let va = plugins.join("a-helper/1.0.0");
+        put(
+            &va.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"a-helper","version":"1.0.0","bbc":{"config":[{"key":"GITLAB_URL","type":"string"}]}}"#,
+        );
+        put(
+            &va.join(".mcp.json"),
+            r#"{"mcpServers":{"a":{"command":"node","env":{"T":"${CONFIG:SHARED_TOKEN}"}}}}"#,
+        );
+        put(
+            &plugins.join("a-helper/plugin-state.json"),
+            r#"{"activeVersion":"1.0.0","enabled":true}"#,
+        );
+        // 待装 b-helper：契约键撞 GITLAB_URL
+        let vb = plugins.join("b-helper/1.0.0");
+        put(
+            &vb.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"b-helper","version":"1.0.0","bbc":{"config":[{"key":"GITLAB_URL","type":"string"}]}}"#,
+        );
+        put(&plugins.join("b-helper/plugin-state.json"), r#"{"activeVersion":"1.0.0"}"#);
+        let err = check_config_key_conflicts(&plugins, "b-helper", &vb).unwrap_err();
+        assert!(err.contains("GITLAB_URL"), "列出撞键: {err}");
+        assert!(err.contains("a-helper"), "列出占用方: {err}");
+        // 保留名单独触发
+        let vb2 = plugins.join("b-helper/2.0.0");
+        put(
+            &vb2.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"b-helper","version":"2.0.0","bbc":{"config":[{"key":"BBC_TOKEN","type":"secret"}]}}"#,
+        );
+        let err2 = check_config_key_conflicts(&plugins, "b-helper", &vb2).unwrap_err();
+        assert!(err2.contains("保留"), "保留名拒装: {err2}");
+        // 无契约键的包不拦（自身不算别人冲突源也在参数里排除）
+        let vc = plugins.join("c-helper/1.0.0");
+        put(
+            &vc.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"c-helper","version":"1.0.0"}"#,
+        );
+        assert!(check_config_key_conflicts(&plugins, "c-helper", &vc).is_ok());
+        let _ = fs::remove_dir_all(&plugins);
     }
 
     /// server 概览带 stdio 的 command/args 原文（占位保留、无真值）；HTTP 无 command

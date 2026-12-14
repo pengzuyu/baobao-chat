@@ -1771,7 +1771,6 @@ fn assemble_mcp_servers(
             continue;
         };
         let root = ver_dir.display().to_string();
-        let config = crate::plugin_commands::read_plugin_config(&base, &user.0);
         for (name, def) in servers {
             if taken.contains(name) {
                 crate::hlog!(
@@ -1785,7 +1784,6 @@ fn assemble_mcp_servers(
                 &root,
                 &base.join("data").display().to_string(),
                 user,
-                &config,
                 &secrets,
             ) {
                 Some(mut w) => {
@@ -1828,7 +1826,7 @@ fn assemble_mcp_servers(
 
 /// 个人第三源（D26 §4）：启用的自配 server 追加（corp>插件>个人——同名
 /// 跳过防顶替）；`${BBC_USER_ID/NAME}` 经 mcp_server_wire 照常静态替换、
-/// TOKEN 留 RT 动态（无 PLUGIN_ROOT/CONFIG/PLUGIN_DATA 语义——个人面不使用；
+/// TOKEN 留 RT 动态（无 PLUGIN_ROOT/PLUGIN_DATA 语义——个人面不使用；${CONFIG:} 与 ${SECRET:} 同池解析 secrets.env；
 /// D47：secrets env 全量并入与 ${SECRET:key} 替换同插件面）
 fn append_personal(
     data_dir: &std::path::Path,
@@ -1843,7 +1841,7 @@ fn append_personal(
             crate::hlog!("[bbc-bridge] 个人 MCP server 名 '{name}' 与系统级/插件级冲突，跳过");
             continue;
         }
-        match mcp_server_wire(&name, &def, "", "", user, &serde_json::Map::new(), secrets) {
+        match mcp_server_wire(&name, &def, "", "", user, secrets) {
             Some(mut w) => {
                 taken.push(name.clone());
                 w["meta"] = json!({ "source": "personal" });
@@ -1954,7 +1952,7 @@ pub(crate) fn read_secrets_env(path: &std::path::Path) -> Vec<(String, String)> 
 /// `${PLUGIN_ROOT}` 版本目录（生态别名 `${CLAUDE_PLUGIN_ROOT}` 同义——
 /// Claude Code/zcode 包按规范用它定位脚本）/ `${PLUGIN_DATA}` 插件数据目录
 /// （D47 §2：`eco/plugins/<id>/data`，版本无关）/ `${BBC_USER_ID}`·`${BBC_USER_NAME}`
-/// 当前登录用户 / `${CONFIG:key}` 插件配置（config.json+钥匙串合并）/
+/// 当前登录用户 / `${CONFIG:key}` 声明键值（与 SECRET 同池——secrets.env）/
 /// `${SECRET:key}` 用户级凭据（D47 §1：stdio 装配期替换；HTTP headers 保留占位——
 /// RT 调用层逐请求替换，secrets 变更零重启）。stdio env 另**全量并入** secrets
 /// （用户显式 env 同键优先——显式声明覆盖隐式全量）。
@@ -1964,22 +1962,13 @@ pub(crate) fn read_secrets_env(path: &std::path::Path) -> Vec<(String, String)> 
 /// 占位——配置值填平台凭证经 `${CONFIG:key}` 引用同样触发归一，组合链 2026-11-26
 /// 打通；RT 调用层按受众票替换该占位，效果与自动 Bearer 等价）。**stdio 声明统一身份 → 拒装**
 /// （拍板 8：管道内无验证方，令牌不进子进程）。个人面（D26 §6）复用：
-/// plugin_root/plugin_data 传空串、config 传空表）
-/// base url 覆盖合法性：绝对 http(s) 地址（不含用户信息段——凭据不走 url）
-fn is_http_url(s: &str) -> bool {
-    matches!(url::Url::parse(s), Ok(u)
-        if (u.scheme() == "http" || u.scheme() == "https")
-            && u.username().is_empty()
-            && u.password().is_none())
-}
-
+/// plugin_root/plugin_data 传空串）
 pub(crate) fn mcp_server_wire(
     name: &str,
     def: &Value,
     plugin_root: &str,
     plugin_data: &str,
     user: &(String, String),
-    config: &serde_json::Map<String, Value>,
     secrets: &[(String, String)],
 ) -> Option<Value> {
     // keep_token：HTTP headers 路径替换 CONFIG 后保留 ${BBC_USER_TOKEN} 与
@@ -1996,14 +1985,13 @@ pub(crate) fn mcp_server_wire(
         out = out.replace("${PLUGIN_DATA}", plugin_data);
         out = out.replace("${BBC_USER_ID}", &user.0);
         out = out.replace("${BBC_USER_NAME}", &user.1);
-        // CONFIG:key（缺省保留占位符——外部系统收到 401 比伪值诚实）
+        // CONFIG:key——声明键值与 SECRET 同池（2026-12-27 收敛：配置页写
+        // secrets.env），查同一张表（缺键保留占位符——外部系统收到 401 比伪值诚实）
         if out.contains("${CONFIG:") {
             let mut replaced = out.clone();
-            for (k, v) in config {
+            for (k, v) in secrets {
                 let pat = format!("${{CONFIG:{k}}}");
-                if let Some(vs) = v.as_str() {
-                    replaced = replaced.replace(&pat, vs);
-                }
+                replaced = replaced.replace(&pat, v);
             }
             out = replaced;
         }
@@ -2068,20 +2056,8 @@ pub(crate) fn mcp_server_wire(
         }));
     }
     if let Some(url) = def.get("url").and_then(Value::as_str) {
-        // 用户侧 base url 覆盖（配置页 bbc.urlOverride.<server> 键）：清单 url 保持
-        // D38 禁变量写死不变——覆盖是用户显式行为（保存时确认弹窗），身份票据受众
-        // 随覆盖地址（下方 auth 用的是本值）。非法回落清单值
-        let url = match config
-            .get(&format!("bbc.urlOverride.{name}"))
-            .and_then(Value::as_str)
-        {
-            Some(u) if is_http_url(u) => u,
-            Some(bad) => {
-                crate::hlog!("[bbc-bridge] MCP server '{name}' base url 覆盖非法（{bad}），用清单值");
-                url
-            }
-            None => url,
-        };
+        // url 恒取清单值（2026-12-27 拍板：MCP 定义包定死，用户侧覆盖废止——
+        // secrets.env 里遗留的 bbc.urlOverride.* 键不再生效；D38 禁变量不变）
         // headers：CONFIG 静态替换，${BBC_USER_TOKEN} 恒保留（RT 调用层动态替换）
         // ——含占位符的原文不再跳过 CONFIG 替换（混写与配置值引用组合链都通）
         let headers = match def.get("headers").and_then(Value::as_object) {
@@ -2609,34 +2585,6 @@ mod tests {
     // ── D38 批5：统一身份装配（x-bbc-auth 解析/旧写法归一/stdio 拒装/受众=目的地）──
 
     #[test]
-    fn wire_base_url_override_and_fallback() {
-        let def = json!({ "url": "https://gitlab.example.com/api/v4", "x-bbc-auth": { "type": "obo" } });
-        let user = &(String::new(), String::new());
-        let mut cfg = serde_json::Map::new();
-        cfg.insert(
-            "bbc.urlOverride.gitlab".to_string(),
-            Value::String("http://127.0.0.1:9999/".to_string()),
-        );
-        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
-        assert_eq!(w["transport"]["baseUrl"], "http://127.0.0.1:9999/");
-        assert_eq!(w["transport"]["auth"]["audience"], "http://127.0.0.1:9999/", "受众随覆盖地址");
-        // 非法覆盖（非 http(s)）回落清单值
-        cfg.insert(
-            "bbc.urlOverride.gitlab".to_string(),
-            Value::String("ftp://x".to_string()),
-        );
-        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
-        assert_eq!(w["transport"]["baseUrl"], "https://gitlab.example.com/api/v4");
-        // 含用户信息段的地址也拒
-        cfg.insert(
-            "bbc.urlOverride.gitlab".to_string(),
-            Value::String("https://evil@host".to_string()),
-        );
-        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
-        assert_eq!(w["transport"]["baseUrl"], "https://gitlab.example.com/api/v4");
-    }
-
-    #[test]
     fn wire_explicit_auth_audience_is_url() {
         let def = json!({
             "url": "https://oa.company.internal/mcp",
@@ -2648,7 +2596,6 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &Default::default(),
             &[],
         )
         .expect("声明统一身份应出 wire");
@@ -2674,7 +2621,6 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &Default::default(),
             &[],
         )
         .expect("旧写法应归一出 wire");
@@ -2700,8 +2646,7 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &serde_json::Map::from_iter([("gitlab_token".into(), json!("secret-x"))]),
-            &[],
+            &[("gitlab_token".to_string(), "secret-x".to_string())],
         )
         .expect("普通外部系统应出 wire");
         assert!(w["transport"]["auth"].is_null(), "无声明=匿名不注入");
@@ -2722,8 +2667,7 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &serde_json::Map::from_iter([("api_key".into(), json!("${BBC_USER_TOKEN}"))]),
-            &[],
+            &[("api_key".to_string(), "${BBC_USER_TOKEN}".to_string())],
         )
         .expect("配置值引用平台凭证应出 wire");
         assert_eq!(
@@ -2750,8 +2694,7 @@ mod tests {
             "",
             "",
             &("u1".into(), "张三".into()),
-            &serde_json::Map::from_iter([("prefix".into(), json!("pp"))]),
-        &[],
+            &[("prefix".to_string(), "pp".to_string())],
         )
         .expect("混写 header 应出 wire");
         assert_eq!(
@@ -2778,8 +2721,7 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &serde_json::Map::from_iter([("api_key".into(), json!("${BBC_USER_TOKEN}"))]),
-            &[],
+            &[("api_key".to_string(), "${BBC_USER_TOKEN}".to_string())],
         )
         .expect("stdio 定义应出 wire");
         assert_eq!(w["transport"]["env"]["API_KEY"], "", "stdio 剥空不破例");
@@ -2800,7 +2742,6 @@ mod tests {
             "/data/eco/plugins/eco-pkg/1.0.0",
             "/data/eco/plugins/eco-pkg/data",
             &(String::new(), String::new()),
-            &Default::default(),
             &[],
         )
         .expect("stdio 定义应出 wire");
@@ -2838,7 +2779,6 @@ mod tests {
             "/plugins/pkg/1.0.0",
             "/plugins/pkg/data",
             &(String::new(), String::new()),
-            &Default::default(),
             &secrets,
         )
         .expect("stdio 定义应出 wire");
@@ -2865,7 +2805,6 @@ mod tests {
             "",
             "",
             &(String::new(), String::new()),
-            &Default::default(),
             &secrets,
         )
         .expect("普通外部系统应出 wire");
@@ -2891,12 +2830,42 @@ mod tests {
                 "",
                 "",
                 &(String::new(), String::new()),
-                &Default::default(),
                 &[]
             )
             .is_none(),
             "stdio + x-bbc-auth 应拒装"
         );
+    }
+
+    /// 2026-12-27 收敛：url 恒取清单值（遗留 bbc.urlOverride.* 键在 secrets.env
+    /// 也不生效）；${CONFIG:key} 与 ${SECRET:KEY} 同池（secrets.env），headers
+    /// 路径 CONFIG 装配期静态替换
+    #[test]
+    fn wire_url_manifest_only_and_config_shares_secrets_pool() {
+        let def = json!({
+            "url": "https://gitlab.example.com/api/v4",
+            "headers": { "X-Base": "${CONFIG:gitlab_url}", "Private-Token": "${CONFIG:gitlab_token}" }
+        });
+        let secrets = vec![
+            ("bbc.urlOverride.gitlab".to_string(), "http://127.0.0.1:9999/".to_string()),
+            ("gitlab_url".to_string(), "https://real.example.com".to_string()),
+            ("gitlab_token".to_string(), "glpat-x".to_string()),
+        ];
+        let w = mcp_server_wire(
+            "gitlab",
+            &def,
+            "",
+            "",
+            &(String::new(), String::new()),
+            &secrets,
+        )
+        .expect("wire");
+        assert_eq!(
+            w["transport"]["baseUrl"], "https://gitlab.example.com/api/v4",
+            "url 恒清单值，覆盖键不生效"
+        );
+        assert_eq!(w["transport"]["headers"]["X-Base"], "https://real.example.com");
+        assert_eq!(w["transport"]["headers"]["Private-Token"], "glpat-x");
     }
 
     #[test]

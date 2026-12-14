@@ -356,7 +356,6 @@ pub fn mcp_test_connection(host: Host, name: String) -> Result<Value, String> {
         "",
         "",
         &user,
-        &serde_json::Map::new(),
         &secrets,
     )
     .ok_or("定义非法（缺 command/url）")?;

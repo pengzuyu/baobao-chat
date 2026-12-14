@@ -754,14 +754,10 @@ export async function setPluginUseIdentity(pluginId: string, enabled: boolean): 
   await invoke('plugin_set_use_identity', { pluginId, enabled });
 }
 
-export async function writePluginConfig(
-  pluginId: string,
-  values: Record<string, string>,
-  secretKeys: string[] = [],
-): Promise<void> {
+export async function writePluginConfig(values: Record<string, string>): Promise<void> {
   if (!isTauriAvailable()) throw new Error('需要桌面端');
-  // 壳侧分流：secret 键入钥匙串（config.json 空串占位），非 secret 直写（D22 §6.1/L4）
-  await invoke('plugin_write_config', { pluginId, values, secretKeys });
+  // 声明键值统一合并写用户级 secrets.env（2026-12-27 收敛：CONFIG/SECRET 同池）
+  await invoke('plugin_write_config', { values });
 }
 
 // ---- 插件视图（D45）----

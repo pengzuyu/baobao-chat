@@ -20,7 +20,7 @@
       },
       {
         "key": "greet_secret",
-        "label": "演示密钥（存系统钥匙串）",
+        "label": "演示密钥（存本地 secrets.env）",
         "type": "secret",
         "required": false
       }

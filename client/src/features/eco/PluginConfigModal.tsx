@@ -2,9 +2,9 @@
  * 插件通用配置页（弹窗，2026-12-26）：认证 / 环境变量 / 基础 三分区**按需展示**，
  * 替代详情抽屉底部那张混排表单。分组依据=mcp 定义里 ${CONFIG:key} 的目的地——
  * headers 引用→认证（密码框+平台凭证快捷填充）、env 引用→环境变量（按 server 分组）、
- * 其余（清单声明/args）→基础。HTTP server 附「服务地址」覆盖（bbc.urlOverride.<server>，
- * 清单 url 保持 D38 禁变量写死——覆盖是用户显式行为，身份票据受众随之）。
- * 保存经 plugin_write_config 合并写（secret 键入钥匙串）。
+ * 其余（清单声明/args）→基础。2026-12-27 收敛：声明键值统一合并写用户级
+ * secrets.env（CONFIG/SECRET 同池，skill 脚本与命令环境可读）；HTTP url 恒取
+ * 清单值（MCP 包定死，服务地址覆盖废止）。
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Alert, Input, message, Modal, Space, Switch, Tag, Typography } from 'antd';
@@ -17,7 +17,6 @@ import {
 
 const PLATFORM_TOKEN = '${BBC_USER_TOKEN}';
 const AUTH_KEY_RE = /token|secret|key|auth|credential/i;
-const URL_OVERRIDE_PREFIX = 'bbc.urlOverride.';
 
 interface Props {
   open: boolean;
@@ -75,30 +74,10 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
     for (const sv of local?.mcpServers ?? []) for (const k of sv.configOther ?? []) set.add(k);
     return [...set].filter((k) => !authKeys.includes(k) && !envKeySet.has(k));
   }, [manifest, local, authKeys, envKeySet]);
-  const secretKeys = useMemo(() => {
-    const set = new Set(authKeys);
-    // 基础区里 auth 形态的键也走钥匙串（与抽屉旧口径一致）
-    for (const k of basicKeys) if (AUTH_KEY_RE.test(k)) set.add(k);
-    return [...set];
-  }, [authKeys, basicKeys]);
-
-  // 服务地址覆盖（http server）：生效值=覆盖键 || 清单 url
-  const urlOverrides = useMemo(
-    () =>
-      httpServers.map((sv) => ({
-        name: sv.name,
-        declared: sv.url ?? '',
-        value: draft[`${URL_OVERRIDE_PREFIX}${sv.name}`] ?? '',
-      })),
-    [httpServers, draft],
-  );
-  const overridesChanged = useMemo(
-    () => urlOverrides.some((o) => o.value !== (local?.config?.[`${URL_OVERRIDE_PREFIX}${o.name}`] ?? '')),
-    [urlOverrides, local],
-  );
   // 作者声明统一身份（x-bbc-auth / headers 占位）→ 恒注入，无需用户开关
   const identityDeclaredFinal = (local?.mcpServers ?? []).some((sv) => sv.authDeclared);
-  const effectiveUrls = urlOverrides.map((o) => o.value || o.declared).filter(Boolean);
+  // 身份目的地恒=清单 url（2026-12-27：url 包定死，无用户覆盖）
+  const identityTargets = httpServers.map((sv) => sv.url || '').filter(Boolean);
 
   const toggleIdentity = (enabled: boolean) => {
     if (!enabled) {
@@ -116,7 +95,7 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
       content: (
         <div>
           <div>⚠️ 该插件的 HTTP MCP 将以你的身份调用系统（自动注入登录凭证，签发全量权限票据）</div>
-          {effectiveUrls.length ? <div style={{ marginTop: 4 }}>目的地：{effectiveUrls.join('、')}</div> : null}
+          {identityTargets.length ? <div style={{ marginTop: 4 }}>目的地：{identityTargets.join('、')}</div> : null}
         </div>
       ),
       onOk: () =>
@@ -129,41 +108,13 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
 
   const save = () => {
     setBusy(true);
-    writePluginConfig(pluginId, draft, secretKeys)
+    writePluginConfig(draft)
       .then(() => {
         message.success('配置已保存（工具面即时刷新）');
         onSaved?.();
       })
       .catch((err) => message.error(`保存失败：${err instanceof Error ? err.message : '未知错误'}`))
       .finally(() => setBusy(false));
-  };
-
-  // 保存（含服务地址变更确认：覆盖是显式行为——身份票据受众/插件调用目的地随之）
-  const saveWithConfirm = () => {
-    if (overridesChanged) {
-      Modal.confirm({
-        title: '确认变更服务地址？',
-        content: (
-          <div>
-            {urlOverrides
-              .filter((o) => o.value !== (local?.config?.[`${URL_OVERRIDE_PREFIX}${o.name}`] ?? ''))
-              .map((o) => (
-                <div key={o.name}>
-                  {o.name}：{o.declared || '（清单值）'} → <Typography.Text code>{o.value || o.declared}</Typography.Text>
-                </div>
-              ))}
-            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-              {local?.useIdentity
-                ? '「以我的身份调用」开启时，平台签发的身份票据将发往新地址——确认新地址可信。'
-                : '插件将调用新地址——确认其可信。'}
-            </Typography.Text>
-          </div>
-        ),
-        onOk: save,
-      });
-      return;
-    }
-    save();
   };
 
   const editable = !!local;
@@ -181,7 +132,7 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
         ) : null}
         <Input.Password
           value={draft[key] ?? ''}
-          placeholder={authLike ? '敏感值，保存后存入系统钥匙串' : ''}
+          placeholder={authLike ? '敏感值，保存后存入本地 secrets.env' : ''}
           onChange={(ev) => setDraft((prev) => ({ ...prev, [key]: ev.target.value }))}
           addonAfter={
             quickFill ? (
@@ -228,7 +179,7 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
           <Button variant="secondary" onClick={onClose}>
             关闭
           </Button>
-          <Button loading={busy} disabled={!editable} onClick={saveWithConfirm} data-testid="bbc-plugin-config-save">
+          <Button loading={busy} disabled={!editable} onClick={save} data-testid="bbc-plugin-config-save">
             保存配置
           </Button>
         </Space>
@@ -244,28 +195,9 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
             <>
               {sectionTitle('认证（MCP）')}
               <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 2 }}>
-                敏感值存系统钥匙串；「平台凭证」=调用时自动注入平台签发的身份票据（仅平台生态内服务可验证；第三方系统请粘贴其签发的 token）
+                敏感值存本地 secrets.env（用户级凭据文件，skill 脚本与命令环境可见）；「平台凭证」=调用时自动注入平台签发的身份票据（仅平台生态内服务可验证；第三方系统请粘贴其签发的 token）
               </Typography.Text>
               {authKeys.map((k) => renderKey(k, true))}
-              {hasHttpServer ? (
-                <div style={{ marginTop: 12 }}>
-                  <Typography.Text style={{ fontSize: 13 }}>服务地址</Typography.Text>
-                  {urlOverrides.map((o) => (
-                    <div key={o.name} style={{ marginTop: 6 }}>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        {o.name}（清单：{o.declared || '—'}）
-                      </Typography.Text>
-                      <Input
-                        value={o.value}
-                        placeholder="留空=用清单地址"
-                        onChange={(ev) =>
-                          setDraft((prev) => ({ ...prev, [`${URL_OVERRIDE_PREFIX}${o.name}`]: ev.target.value }))
-                        }
-                      />
-                    </div>
-                  ))}
-                </div>
-              ) : null}
               {hasHttpServer && !identityDeclaredFinal ? (
                 <div style={{ marginTop: 12 }}>
                   <Space size={8}>

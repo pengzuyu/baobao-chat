@@ -243,7 +243,6 @@ export function PluginPage() {
   // 通用配置页（弹窗）：卡片「配置」直达，不再进详情翻到底
   const [configModalFor, setConfigModalFor] = useState<PluginEntry | null>(null);
   // 配置表单（抽屉摘要用）
-  const [configDraft, setConfigDraft] = useState<Record<string, string>>({});
   const searchTimer = useRef<number | null>(null);
   const queryClient = useQueryClient();
 
@@ -279,11 +278,7 @@ export function PluginPage() {
   useEffect(() => {
     if (!detail) return;
     fetchLocalState(detail.plugin.plugin_id)
-      .then((s) => {
-        setLocal(s);
-        // 无条件回填：自动发现的 ${CONFIG:key}（清单未声明 configKeys）同样要回显
-        setConfigDraft(s?.config ?? {});
-      })
+      .then((s) => setLocal(s))
       .catch(() => setLocal(null));
   }, [detail]);
 
@@ -522,7 +517,6 @@ export function PluginPage() {
 
   const openDetail = (e: PluginEntry) => {
     setDetail(null);
-    setConfigDraft({});
     // 服务端无记录也就无详情口——本机清单 + 版本目录即详情
     const lp = localById.get(e.plugin_id);
     if (lp && !serverKnown(e.plugin_id)) {
@@ -557,14 +551,14 @@ export function PluginPage() {
     return out;
   }, [detail, local]);
 
-  // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）
-  // 身份目的地（配置页覆盖过 base url 的用生效地址）
+  // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）——恒=清单 url
+  // （2026-12-27：MCP 包定死，服务地址覆盖废止）
   const identityTargets = useMemo(
     () =>
       (local?.mcpServers ?? [])
         .filter((sv) => sv.kind === 'http')
-        .map((sv) => configDraft[`bbc.urlOverride.${sv.name}`] || sv.url || ''),
-    [local, configDraft],
+        .map((sv) => sv.url || ''),
+    [local],
   );
   // 本机以子进程运行的 stdio server（原始定义；用户据此审查插件在本机跑什么）
   const stdioServers = useMemo(
