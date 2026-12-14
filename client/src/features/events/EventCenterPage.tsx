@@ -54,8 +54,34 @@ interface EventConfig {
   rules: EventRule[];
 }
 
-interface HostAddr { ip: string; sameSubnet: boolean }
-interface HostInfo { listen: string; port: string; gatewayHost?: string; addrs: HostAddr[] }
+/** 壳侧 event_host_addrs：本机网卡地址候选（unix getifaddrs / Windows GetAdaptersAddresses，不开 socket） */
+interface HostAddr { ip: string; name?: string | null; sameSubnet: boolean; loopback: boolean }
+interface HostInfo { listen: string; port: string; gatewayHost?: string | null; addrs: HostAddr[] }
+
+/** 监听模式：回环（只本机可达）/ 全部网卡 / 绑定单个 IP（只有该地址可达） */
+type ListenMode = 'loopback' | 'all' | 'pinned';
+
+const listenModeOf = (listen: string): ListenMode => {
+  const host = listen.split(':')[0] ?? '';
+  if (/^(127\.|localhost$|::1$)/.test(host)) return 'loopback';
+  if (host === '' || host === '0.0.0.0' || host === '::') return 'all';
+  return 'pinned';
+};
+
+/** 默认展示的地址：监听绑定的那个 IP（它是唯一可达的）> 与服务端同网段 > 首个非回环 > 127.0.0.1 */
+const pickDefaultIp = (hi: HostInfo): string => {
+  const listenHost = hi.listen.split(':')[0] ?? '';
+  return hi.addrs.find((a) => a.ip === listenHost)?.ip
+    ?? hi.addrs.find((a) => a.sameSubnet)?.ip
+    ?? hi.addrs.find((a) => !a.loopback)?.ip
+    ?? hi.addrs[hi.addrs.length - 1]?.ip
+    ?? '127.0.0.1';
+};
+
+const addrLabel = (a: HostAddr) =>
+  [a.ip, a.name ? `· ${a.name}` : '', a.sameSubnet ? '· 与服务端同网段' : '', a.loopback ? '· 仅本机' : '']
+    .filter(Boolean)
+    .join(' ');
 
 interface InboxItem {
   envelope: { id: string; source: string; type: string; subject: string; summary: string; receivedAt: number };
@@ -94,7 +120,7 @@ export function EventCenterPage() {
       setListenAddr(addr);
       const hi = await invoke<HostInfo>('event_host_addrs');
       setHostInfo(hi);
-      setSelIp((prev) => prev || hi.addrs.find((a) => a.sameSubnet)?.ip || hi.addrs[0]?.ip || '');
+      setSelIp((prev) => prev || pickDefaultIp(hi));
       const inboxRep = await invoke<{ items: InboxItem[] }>('event_inbox_list', { limit: 100 });
       setInbox(inboxRep.items ?? []);
     } catch (e) {
@@ -114,11 +140,16 @@ export function EventCenterPage() {
     }
   }, [message]);
 
+  // 改监听地址：壳侧监听线程 5s 内自动重绑，无需重启应用
   const saveListen = async () => {
     const v = newListen.trim();
-    if (!v) return;
+    if (!/^\S+:\d{1,5}$/.test(v)) {
+      message.warning('格式应为 地址:端口，例如 0.0.0.0:8791');
+      return;
+    }
     await save({ ...config, listen: v });
     setNewListen('');
+    setSelIp(''); // 监听模式变了，默认地址按新口径重算（绑定单 IP 时只有它可达）
     void load();
   };
 
@@ -154,8 +185,27 @@ export function EventCenterPage() {
   };
 
   // 展示/复制的 webhook 前缀：本机候选地址自动拼接（不再让人自己找 IP）
-  const urlPrefix = `http://${selIp || '<本机内网地址>'}:${hostInfo?.port ?? listenAddr.split(':')[1] ?? '?'}`;
-  const isLoopbackListen = /^127\.|^localhost/.test(listenAddr.split(':')[0] ?? '');
+  const listenMode = listenModeOf(listenAddr);
+  const listenHost = listenAddr.split(':')[0] ?? '';
+  const lanAddrs = (hostInfo?.addrs ?? []).filter((a) => !a.loopback);
+  const port = hostInfo?.port ?? listenAddr.split(':')[1] ?? '?';
+  const urlPrefix = `http://${selIp || hostInfo?.addrs[0]?.ip || '127.0.0.1'}:${port}`;
+  // 绑定了单 IP 但该 IP 已不是本机地址（DHCP 换了/IP 填错）→ 监听根本起不来
+  const pinnedStale = listenMode === 'pinned' && !hostInfo?.addrs.some((a) => a.ip === listenHost);
+  const needListenFix = listenMode === 'loopback' ? lanAddrs.length > 0 : pinnedStale;
+  const listenFix = (
+    <Space wrap size={4}>
+      <Input
+        size="small"
+        style={{ width: 190 }}
+        value={newListen}
+        placeholder={`${lanAddrs[0]?.ip ?? '0.0.0.0'}:${port}`}
+        onChange={(e) => setNewListen(e.target.value)}
+      />
+      <Button size="small" type="primary" onClick={() => void saveListen()}>保存</Button>
+      <Button size="small" onClick={() => setNewListen(`0.0.0.0:${port}`)}>监听全部网卡</Button>
+    </Space>
+  );
 
   const copy = async (text: string) => {
     try {
@@ -180,7 +230,7 @@ export function EventCenterPage() {
       </Typography.Paragraph>
 
       <Alert
-        type={isLoopbackListen ? 'warning' : 'info'}
+        type={needListenFix ? 'warning' : 'info'}
         showIcon
         style={{ marginBottom: 16 }}
         message={
@@ -191,36 +241,38 @@ export function EventCenterPage() {
                 size="small"
                 value={selIp || hostInfo.addrs[0]?.ip}
                 onChange={setSelIp}
-                options={hostInfo.addrs.map((a) => ({
-                  value: a.ip,
-                  label: a.sameSubnet ? `${a.ip}（与服务端同网段）` : a.ip,
-                }))}
-                style={{ minWidth: 200 }}
+                options={hostInfo.addrs.map((a) => ({ value: a.ip, label: addrLabel(a) }))}
+                style={{ minWidth: 220 }}
               />
             ) : (
-              <code>{hostInfo?.addrs[0]?.ip ?? '<本机内网地址>'}</code>
+              <code>{hostInfo?.addrs[0]?.ip ?? '127.0.0.1'}</code>
             )}
-            <code>:{hostInfo?.port ?? listenAddr.split(':')[1] ?? '?'}/webhook/&lt;事件源&gt;</code>
+            <code>:{port}/webhook/&lt;事件源&gt;</code>
             <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`${urlPrefix}/webhook/<事件源>`)} />
           </Space>
         }
         description={
           <>
-            监听 {listenAddr}（修改监听地址需重启应用生效）。
-            {isLoopbackListen && hostInfo && hostInfo.addrs.length > 0 && (
-              <>当前仅监听本机回环，外部系统推送不通——改为内网地址并重启应用：
-                <Input
-                  size="small"
-                  style={{ width: 180, margin: '0 6px' }}
-                  value={newListen}
-                  placeholder={`${hostInfo.addrs[0].ip}:8791`}
-                  onChange={(e) => setNewListen(e.target.value)}
-                />
-                <Button size="small" type="primary" onClick={() => void saveListen()}>保存</Button>
-                {'　'}
+            监听 {listenAddr}（保存后数秒内自动生效，无需重启应用）。
+            {listenMode === 'loopback' && needListenFix && (
+              <>当前只监听本机回环，其它机器上的 GitLab/Jenkins 推不进来——改成内网地址或监听全部网卡：
+                <br />
+                {listenFix}
+                <br />
+                首次监听内网地址时系统防火墙可能弹授权（Windows「允许访问」/ macOS「允许」），请放行，否则推送仍被拦。
               </>
             )}
-            每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。
+            {listenMode === 'all' && <>监听全部网卡，下方任一地址均可推送。</>}
+            {listenMode === 'pinned' && !pinnedStale && (
+              <>监听绑定在 <code>{listenHost}</code>，只有该地址可达；要用其它网卡地址请改为 <code>0.0.0.0:{port}</code>。</>
+            )}
+            {pinnedStale && (
+              <>监听地址 <code>{listenHost}</code> 不是本机当前网卡地址（IP 可能变了），监听起不来——改成当前地址或监听全部网卡：
+                <br />
+                {listenFix}
+              </>
+            )}
+            {'　'}每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。
           </>
         }
       />

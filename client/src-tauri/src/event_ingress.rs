@@ -597,154 +597,238 @@ fn merge_secret_env(path: &std::path::Path, key: &str, value: &str) -> Result<()
 
 // ── 本机地址枚举（事件中心拼真实 webhook URL 用）──
 
-/// 单个候选网卡地址
+/// 单个候选地址（一张网卡一个 IPv4）
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostAddr {
     pub ip: String,
-    /// 与编译期注入的 BBC 服务端同网段（用户内网优先候选）
+    /// 网卡名（unix ifa_name / Windows FriendlyName）——Windows 虚拟网卡多
+    /// （WSL/Hyper-V/VMware），靠它区分哪张是真内网
+    pub name: Option<String>,
+    /// 子网掩码四段（未知 None）
+    pub mask: Option<[u8; 4]>,
+    /// 与编译期注入的 BBC 服务端同网段——推送方（GitLab/Jenkins）大概率与之同内网
     pub same_subnet_as_gateway: bool,
+    /// 回环（仅本机可达；恒排末位兜底）
+    pub loopback: bool,
 }
 
-/// 本机非回环 IPv4 候选（零新依赖，getifaddrs 语义等价实现）：
-/// - 全平台：UDP connect 选路探测（内核对目标地址选中的源 IP；只查路由表不发包）——
-///   目标优先用编译期注入的 BBC 服务端 host（GitLab/Jenkins 推送方通常与之同内网，
-///   选路方向比盲探 8.8.8.8 准），再补 8.8.8.8 方向
-/// - unix 补充 getifaddrs 全量枚举（UDP 探测漏 VPN utun 等非默认路由网卡）
-/// - Windows 无 getifaddrs 官方等价（GetAdaptersAddresses 结构庞大）：补常见内网段
-///   按 /16 网络地址+1 逐个探测（尽力而为：掩码 /24 且第三段非 0 的网卡可能漏，
-///   主候选仍靠 UDP 探测）
-pub fn local_ipv4s(gateway_host: Option<&str>) -> Vec<HostAddr> {
-    let mut out: Vec<HostAddr> = Vec::new();
-    let mut push = |ip: &str, gw: Option<&str>| {
-        if ip.is_empty()
-            || out.iter().any(|a| a.ip == ip)
-            || ip.starts_with("127.")
-            || ip.starts_with("169.254.")
-        {
-            return;
-        }
-        let same = gw.map(|g| subnet_of(ip, g)).unwrap_or(false);
-        out.push(HostAddr { ip: ip.to_string(), same_subnet_as_gateway: same });
-    };
-    for t in [gateway_host, Some("8.8.8.8")] {
-        if let Some(ip) = udp_probe(t) {
-            push(&ip, gateway_host);
+impl HostAddr {
+    /// 按真实掩码判同网段（掩码未知/全零不判）
+    fn same_subnet(ip: [u8; 4], mask: Option<[u8; 4]>, gw: Option<[u8; 4]>) -> bool {
+        match (mask, gw) {
+            (Some(m), Some(g)) if m != [0, 0, 0, 0] => (0..4).all(|i| ip[i] & m[i] == g[i] & m[i]),
+            _ => false,
         }
     }
-    #[cfg(unix)]
-    if let Some(ips) = getifaddrs_ipv4s() {
-        for ip in ips {
-            push(&ip, gateway_host);
+}
+
+/// 本机候选地址。**不开任何 socket**：UDP 探测法在 Windows 防火墙 / macOS 应用防火墙
+/// 下会被当作「监听入站」弹授权，用户点取消还会生成拦截规则、连累 webhook 监听本身——
+/// 各平台走原生枚举：unix getifaddrs（libc 在依赖树）/ Windows GetAdaptersAddresses。
+/// 排序：与服务端同网段 → 平台返回序；末位恒补 127.0.0.1（GitLab/Jenkins 跑在本机的场景）
+pub fn local_host_addrs(gateway_host: Option<&str>) -> Vec<HostAddr> {
+    let gw = gateway_host.and_then(parse_ipv4);
+    let mut out = platform_addrs();
+    let mut seen: Vec<String> = Vec::new();
+    out.retain(|a| {
+        if seen.contains(&a.ip) {
+            false
+        } else {
+            seen.push(a.ip.clone());
+            true
         }
+    });
+    for a in &mut out {
+        a.same_subnet_as_gateway = parse_ipv4(&a.ip)
+            .map(|ip| HostAddr::same_subnet(ip, a.mask, gw))
+            .unwrap_or(false);
     }
-    #[cfg(not(unix))]
-    {
-        let mut bases: Vec<String> = (0u8..=255u8).map(|b| format!("192.168.{b}.1")).collect();
-        bases.extend((16u8..=31u8).map(|b| format!("172.{b}.0.1")));
-        bases.extend((0u8..=255u8).map(|b| format!("10.{b}.0.1")));
-        for base in bases {
-            if let Some(ip) = udp_probe(Some(&base)) {
-                push(&ip, gateway_host);
-            }
-        }
-    }
-    // 同网段优先（稳定排序：探测顺序=优先级保留）
     out.sort_by_key(|a| !a.same_subnet_as_gateway);
+    out.push(HostAddr {
+        ip: "127.0.0.1".into(),
+        name: None,
+        mask: Some([255, 0, 0, 0]),
+        same_subnet_as_gateway: false,
+        loopback: true,
+    });
     out
 }
 
-/// 子网判定（/24 同网段；172.16-31 的 /12 段另判第二段）
-fn subnet_of(a: &str, b: &str) -> bool {
-    let pa: Vec<&str> = a.split('.').collect();
-    let pb: Vec<&str> = b.split('.').collect();
-    if pa.len() != 4 || pb.len() != 4 {
-        return false;
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut o = [0u8; 4];
+    let mut it = s.split('.');
+    for v in o.iter_mut() {
+        *v = it.next()?.parse().ok()?;
     }
-    if pa[0] == "172" && pb[0] == "172" {
-        let in_range = |s: &str| matches!(s.parse::<u8>(), Ok(16..=31));
-        return in_range(pa[1]) && in_range(pb[1]);
-    }
-    pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2]
+    it.next().is_none().then_some(o)
 }
 
-/// UDP connect 选路探测：bind 0.0.0.0 → connect 目标（端口随意）→ 取本地端源 IP，
-/// 立即关——UDP connect 只查路由表不发包，目标不可达也成立
-fn udp_probe(target: Option<&str>) -> Option<String> {
-    use std::net::UdpSocket;
-    let host = target?;
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect((host, 9)).ok()?;
-    let mut local = sock.local_addr().ok()?.to_string();
-    local.truncate(local.rfind(':')?);
-    Some(local)
+fn fmt_ipv4(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
-/// getifaddrs 枚举（unix）：所有非回环 IPv4——比 UDP 探测全（VPN utun 等）
+/// 前缀长度 → 掩码四段（Windows OnLinkPrefixLength 用；unix 直接拿 netmask）
+#[cfg(any(windows, test))]
+fn prefix_mask(prefix: u8) -> [u8; 4] {
+    let mut m = [0u8; 4];
+    for (i, o) in m.iter_mut().enumerate() {
+        let bits = (prefix as usize).saturating_sub(i * 8).min(8);
+        *o = if bits == 8 { 255 } else { ((0xFFu16 << (8 - bits)) & 0xFF) as u8 };
+    }
+    m
+}
+
 #[cfg(unix)]
-fn getifaddrs_ipv4s() -> Option<Vec<String>> {
-    // 不引 -sys 依赖：libc 已在依赖树；getifaddrs/freeifaddrs 与 ifaddrs 结构
-    // macOS/Linux 同构（ifa_flags 声明 c_uint，repr(C) 补齐后字段偏移一致）
-    #[link(name = "c")]
-    extern "C" {
-        fn getifaddrs(ifap: *mut *mut ifaddrs) -> i32;
-        fn freeifaddrs(ifa: *mut ifaddrs);
-    }
-    #[repr(C)]
-    struct ifaddrs {
-        ifa_next: *mut ifaddrs,
-        ifa_name: *mut libc::c_char,
-        ifa_flags: libc::c_uint,
-        ifa_addr: *mut libc::sockaddr,
-        ifa_netmask: *mut libc::sockaddr,
-        ifa_ifu: *mut libc::sockaddr,
-        ifa_data: *mut libc::c_void,
-    }
+fn platform_addrs() -> Vec<HostAddr> {
+    let mut out: Vec<HostAddr> = Vec::new();
     unsafe {
-        let mut head: *mut ifaddrs = std::ptr::null_mut();
-        if getifaddrs(&mut head) != 0 {
-            return None;
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
         }
-        let mut ips = Vec::new();
         let mut cur = head;
         while !cur.is_null() {
             let ifa = &*cur;
-            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                // sockaddr_in 布局两平台同：前 4 字节 family(+len)/port，sin_addr 在偏移 4
-                let bytes = std::slice::from_raw_parts(ifa.ifa_addr.cast::<u8>(), 16);
-                let ip = format!("{}.{}.{}.{}", bytes[4], bytes[5], bytes[6], bytes[7]);
-                if !ip.starts_with("127.") && !ip.starts_with("169.254.") {
-                    ips.push(ip);
-                }
-            }
             cur = ifa.ifa_next;
+            // IFF_UP/IFF_LOOPBACK 常量值 macOS 与 Linux 不同——取 libc 的按平台常量，不写死
+            let up = ifa.ifa_flags & libc::IFF_UP as libc::c_uint != 0;
+            let lo = ifa.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0;
+            let Some(ip) = sockaddr_ipv4(ifa.ifa_addr) else { continue };
+            // 未启用 / 回环 / 未指定 / 链路本地（169.254，VPN 与 awdl 常见）不算候选
+            if !up || lo || ip == [0, 0, 0, 0] || ip[..2] == [169, 254] {
+                continue;
+            }
+            let name = (!ifa.ifa_name.is_null())
+                .then(|| std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned());
+            out.push(HostAddr {
+                ip: fmt_ipv4(ip),
+                name,
+                mask: sockaddr_ipv4(ifa.ifa_netmask),
+                same_subnet_as_gateway: false,
+                loopback: false,
+            });
         }
-        freeifaddrs(head);
-        Some(ips)
+        libc::freeifaddrs(head);
     }
+    out
+}
+
+/// sockaddr → IPv4 四段（仅 AF_INET）。sockaddr_in 两平台同布局：前 4 字节 family(+len)/port，
+/// sin_addr 在偏移 4；网络序 u32 的内存字节序即点分顺序
+#[cfg(unix)]
+unsafe fn sockaddr_ipv4(sa: *const libc::sockaddr) -> Option<[u8; 4]> {
+    if sa.is_null() || (*sa).sa_family as libc::c_int != libc::AF_INET {
+        return None;
+    }
+    let b = std::slice::from_raw_parts(sa.cast::<u8>(), 8);
+    Some([b[4], b[5], b[6], b[7]])
+}
+
+#[cfg(windows)]
+fn platform_addrs() -> Vec<HostAddr> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, IpDadStateDeprecated, IpDadStatePreferred, SOCKADDR_IN,
+    };
+
+    // 两段式：先问长度（返回 ERROR_BUFFER_OVERFLOW 并回填 size）再取数据；
+    // 缓冲按 u64 分配保证结构体 8 字节对齐
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let buf: Vec<u64> = loop {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            continue;
+        }
+        if ret != 0 {
+            crate::hlog!("[bbc-events] GetAdaptersAddresses 失败: {ret}");
+            return Vec::new();
+        }
+        break buf;
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH = buf.as_ptr().cast();
+        while !cur.is_null() {
+            let a = &*cur;
+            cur = a.Next;
+            if a.OperStatus != IfOperStatusUp || a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            let name = (!a.FriendlyName.is_null()).then(|| a.FriendlyName.to_string().ok()).flatten();
+            let mut ua = a.FirstUnicastAddress;
+            while !ua.is_null() {
+                let u = &*ua;
+                ua = u.Next;
+                // Tentative/Duplicate/Invalid 态地址不可用；Preferred/Deprecated 均可收包
+                if u.DadState != IpDadStatePreferred && u.DadState != IpDadStateDeprecated {
+                    continue;
+                }
+                let sa = u.Address.lpSockaddr;
+                if sa.is_null() || (*sa).sa_family != AF_INET {
+                    continue;
+                }
+                let sin = &*sa.cast::<SOCKADDR_IN>();
+                let ip = sin.sin_addr.S_un.S_addr.to_ne_bytes();
+                if ip == [0, 0, 0, 0] || ip[..2] == [169, 254] {
+                    continue;
+                }
+                out.push(HostAddr {
+                    ip: fmt_ipv4(ip),
+                    name: name.clone(),
+                    // OnLinkPrefixLength=255 表示未知（旧系统）
+                    mask: (u.OnLinkPrefixLength <= 32).then(|| prefix_mask(u.OnLinkPrefixLength)),
+                    same_subnet_as_gateway: false,
+                    loopback: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// 当前监听地址（配置现读；未登录回落默认回环）
+fn current_listen(host: &AgentHost, center: &EventCenter) -> String {
+    host.user_data_dir()
+        .ok()
+        .map(|ud| center.listen_addr(&ud))
+        .unwrap_or_else(|| "127.0.0.1:8791".into())
 }
 
 /// 独立监听线程（lib.rs setup 调）：bind 配置地址，循环处理 POST /webhook/<source>。
-/// 崩溃自愈：循环包 catch_unwind，意外退出 5s 后重建
+/// 空闲时每 5s 核对配置 listen——变了就关旧监听重绑：事件中心改地址即时生效不必重启，
+/// Windows/macOS 防火墙的授权框也在这一刻弹，用户看得见因果。
+/// bind 失败（地址不存在/被占）30s 后重试；recv 出错关监听 1s 后重建
 pub fn spawn_listener(_app: tauri::AppHandle, host: std::sync::Arc<AgentHost>, center: std::sync::Arc<EventCenter>) {
     std::thread::spawn(move || loop {
-        let addr = host
-            .user_data_dir()
-            .ok()
-            .map(|ud| center.listen_addr(&ud))
-            .unwrap_or_else(|| "127.0.0.1:8791".into());
+        let addr = current_listen(&host, &center);
         let server = tiny_http::Server::http(&addr);
         let server = match server {
             Ok(s) => s,
             Err(e) => {
-                crate::hlog!("[bbc-events] 监听 {addr} 失败（重启生效）: {e}");
-                std::thread::sleep(std::time::Duration::from_secs(300));
+                crate::hlog!("[bbc-events] 监听 {addr} 失败（30s 后重试，可在事件中心改地址）: {e}");
+                std::thread::sleep(std::time::Duration::from_secs(30));
                 continue;
             }
         };
         crate::hlog!("[bbc-events] webhook 监听 http://{addr}/webhook/<source>");
         loop {
-            match server.recv() {
-                Ok(mut req) => {
+            match server.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Some(mut req)) => {
                     let url = req.url().to_string();
                     if !url.starts_with("/webhook/") || req.method() != &tiny_http::Method::Post {
                         let _ = req.respond(tiny_http::Response::from_string("not found").with_status_code(404));
@@ -769,13 +853,22 @@ pub fn spawn_listener(_app: tauri::AppHandle, host: std::sync::Arc<AgentHost>, c
                         tiny_http::Response::from_string(msg).with_status_code(code),
                     );
                 }
+                Ok(None) => {
+                    // 空闲轮询：listen 变更 → 关旧监听重绑
+                    let now = current_listen(&host, &center);
+                    if now != addr {
+                        crate::hlog!("[bbc-events] 监听地址变更 {addr} → {now}，重建监听");
+                        break;
+                    }
+                }
                 Err(e) => {
                     crate::hlog!("[bbc-events] recv 错误: {e}");
                     break;
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(5)); // recv 断开重建
+        drop(server); // 先释放端口再重绑
+        std::thread::sleep(std::time::Duration::from_secs(1));
     });
 }
 
@@ -847,28 +940,52 @@ mod tests {
     }
 
     #[test]
-    fn 子网判定_含172私有段() {
-        assert!(subnet_of("172.16.1.5", "172.16.102.60"));
-        assert!(!subnet_of("172.15.1.5", "172.16.102.60"));
-        assert!(!subnet_of("172.32.1.5", "172.16.102.60"));
-        assert!(subnet_of("192.168.1.5", "192.168.1.1"));
-        assert!(!subnet_of("192.168.2.5", "192.168.1.1"));
-        assert!(!subnet_of("192.168.1.5", "10.0.0.1"));
+    fn 同网段判定_按真实掩码() {
+        let m24 = Some([255, 255, 255, 0]);
+        assert!(HostAddr::same_subnet([192, 168, 1, 5], m24, Some([192, 168, 1, 1])));
+        assert!(!HostAddr::same_subnet([192, 168, 1, 5], m24, Some([192, 168, 2, 1])));
+        // /16 掩码下跨 /24 也算同网段（之前拍脑袋 /24 判定会漏）
+        assert!(HostAddr::same_subnet([192, 168, 1, 5], Some([255, 255, 0, 0]), Some([192, 168, 2, 1])));
+        // 掩码未知/全零/网关未知都不判同段
+        assert!(!HostAddr::same_subnet([192, 168, 1, 5], None, Some([192, 168, 1, 1])));
+        assert!(!HostAddr::same_subnet([192, 168, 1, 5], Some([0, 0, 0, 0]), Some([192, 168, 1, 1])));
+        assert!(!HostAddr::same_subnet([192, 168, 1, 5], m24, None));
     }
 
-    /// 本机枚举：无回环/链路本地地址；UDP 探测与 getifaddrs 至少出一个候选
     #[test]
-    fn 本机地址枚举_排除回环与链路本地() {
-        let addrs = local_ipv4s(Some("8.8.8.8"));
-        assert!(!addrs.is_empty(), "本机至少应枚举出一个非回环 IPv4");
-        for a in &addrs {
-            assert!(!a.ip.starts_with("127."), "不应含回环: {}", a.ip);
-            assert!(!a.ip.starts_with("169.254."), "不应含链路本地: {}", a.ip);
+    fn 前缀长度换算掩码() {
+        assert_eq!(prefix_mask(24), [255, 255, 255, 0]);
+        assert_eq!(prefix_mask(16), [255, 255, 0, 0]);
+        assert_eq!(prefix_mask(12), [255, 240, 0, 0]);
+        assert_eq!(prefix_mask(0), [0, 0, 0, 0]);
+        assert_eq!(prefix_mask(32), [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn ipv4字面量解析() {
+        assert_eq!(parse_ipv4("172.16.105.109"), Some([172, 16, 105, 109]));
+        assert_eq!(parse_ipv4("172.16.105"), None);
+        assert_eq!(parse_ipv4("1.2.3.4.5"), None);
+        assert_eq!(parse_ipv4("a.b.c.d"), None);
+        assert_eq!(parse_ipv4("300.1.1.1"), None);
+    }
+
+    /// 本机原生枚举：无 127./169.254 混入、同网段排前、末位恒 127.0.0.1 兜底
+    #[test]
+    fn 本机地址枚举_原生无socket() {
+        let addrs = local_host_addrs(Some("172.16.105.109"));
+        assert_eq!(addrs.last().map(|a| a.loopback), Some(true), "末位恒为回环兜底");
+        for a in &addrs[..addrs.len() - 1] {
+            assert!(!a.ip.starts_with("127.") && !a.ip.starts_with("169.254."), "混入 {}", a.ip);
         }
-        // 同网段候选应排在前（8.8.8.8 探测源与 172.16 同段时同段标记成立）
-        let same_flags: Vec<bool> = addrs.iter().map(|a| a.same_subnet_as_gateway).collect();
-        let mut sorted = same_flags.clone();
-        sorted.sort_by(|a, b| b.cmp(a));
-        assert_eq!(same_flags, sorted, "同网段候选应排在前面");
+        let flags: Vec<bool> = addrs.iter().map(|a| a.same_subnet_as_gateway).collect();
+        let mut sorted = flags.clone();
+        sorted.sort_by(|x, y| y.cmp(x));
+        assert_eq!(flags, sorted, "同网段候选应排在前面");
+        let mut ips: Vec<&String> = addrs.iter().map(|a| &a.ip).collect();
+        let n = ips.len();
+        ips.sort();
+        ips.dedup();
+        assert_eq!(ips.len(), n, "候选不应重复");
     }
 }

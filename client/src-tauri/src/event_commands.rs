@@ -75,16 +75,17 @@ pub fn event_listen_addr(host: Host, center: Center<'_>) -> Result<String, Strin
 }
 
 /// 本机候选地址（事件中心拼真实 webhook URL：不用再让人自己找 IP）。
-/// UDP 选路探测目标=编译期注入的 BBC 服务端 host——webhook 推送方（GitLab/Jenkins）
-/// 与之同内网的概率最高；同网段候选排前
+/// 原生枚举不开 socket（unix getifaddrs / Windows GetAdaptersAddresses——UDP 探测在
+/// Windows/macOS 防火墙下会弹授权）；按真实掩码判「与编译期注入的 BBC 服务端同网段」
+/// （webhook 推送方与之同内网概率最高）并排前；末位恒补 127.0.0.1
 #[tauri::command(async)]
 pub fn event_host_addrs(host: Host, center: Center<'_>) -> Result<Value, String> {
     let ud = user_dir_of(&host)?;
     let listen = center.listen_addr(&ud);
     let gw_host = gateway_host_of(host.gateway_url());
-    let addrs = crate::event_ingress::local_ipv4s(gw_host.as_deref())
+    let addrs = crate::event_ingress::local_host_addrs(gw_host.as_deref())
         .into_iter()
-        .map(|a| json!({ "ip": a.ip, "sameSubnet": a.same_subnet_as_gateway }))
+        .map(|a| json!({ "ip": a.ip, "name": a.name, "sameSubnet": a.same_subnet_as_gateway, "loopback": a.loopback }))
         .collect::<Vec<_>>();
     Ok(json!({
         "listen": listen,

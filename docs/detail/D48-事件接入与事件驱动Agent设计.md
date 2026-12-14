@@ -132,7 +132,7 @@ L3/L4 会话出现在工作台会话列表（标题=事件 subject），提示�
 - 装带 `bbc.events` 的插件 → 事件源**自动出现**，规则按 `default` 预填——「新增事件源」实际简化为「确认自动出现的源」
 - 插件页详情：显示「声明了事件源 gitlab（3 种事件）」+ 配置状态徽标 + 「去事件中心配置」深链
 - 插件卸载/禁用 → 源标灰、规则保留、事件降级 L1「无适配器，按原样告知」
-- Webhook 地址页面**自动拼真实地址**（2026-12-26 补，用户报「要人自己找 IP 体验不好」）：壳侧枚举本机非回环 IPv4——UDP connect 选路探测（目标=编译期注入的 BBC 服务端 host，推送方与之同内网概率最高；不发包）+ unix getifaddrs 全量 / Windows 常见内网段探测；多网卡出下拉（与服务端同网段的排前并标注），回环监听（默认 127.0.0.1:8791）出警示与快捷改 listen（保存后重启应用生效）
+- Webhook 地址页面**自动拼真实地址**（2026-12-26 补，用户报「要人自己找 IP 体验不好」）：壳侧枚举本机 IPv4 候选——**不开任何 socket**（UDP 探测法在 Windows 防火墙/macOS 应用防火墙下会被当作监听入站弹授权，用户点取消还生成拦截规则连累 webhook 监听），各平台走原生接口：unix getifaddrs（libc 在依赖树，按 IFF_UP/IFF_LOOPBACK 常量过滤、取 ifa_netmask）/ Windows GetAdaptersAddresses（OperStatus Up、跳过 SoftwareLoopback、DadState Preferred/Deprecated、OnLinkPrefixLength 换掩码）；按**真实掩码**判「与编译期注入的 BBC 服务端同网段」排前并标注；候选带网卡名（Windows 虚拟网卡多——WSL/Hyper-V/VMWare，靠 FriendlyName 区分）；末位恒补 127.0.0.1「仅本机」（GitLab/Jenkins 跑本机的场景）。多网卡出下拉；监听模式三分——回环（只本机可达→警示+改地址输入）/ 0.0.0.0 全部网卡 / 绑定单 IP（只有该地址可达；该 IP 已不在本机网卡上→警示「监听起不来」）。监听线程空闲 5s 轮询配置 listen，变更即关旧监听重绑（改地址即时生效不必重启，防火墙授权框在这一刻弹、因果可见）；首次监听内网地址提示放行系统防火墙授权
 
 ## 5. 配置与凭据
 
