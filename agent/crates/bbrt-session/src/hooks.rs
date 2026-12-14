@@ -43,8 +43,8 @@ pub const CONTEXT_EVENT_CAP_CHARS: usize = 20_000;
 /// 回给模型 / 落 WAL 的 reason 上限
 pub const REASON_CAP_CHARS: usize = 2_000;
 
-/// 生命周期事件（PascalCase，与 Claude Code 同名）
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// 生命周期事件（PascalCase，与 Claude Code 同名；serde 直出变体名）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum HookEvent {
     SessionStart,
     UserPromptSubmit,

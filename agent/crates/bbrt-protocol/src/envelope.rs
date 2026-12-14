@@ -102,6 +102,9 @@ pub enum ToolsReloadReason {
     Policy,
     /// 插件装卸/启禁（D22/L3：skills 重扫多根 + MCP 重配后）
     Plugin,
+    /// hooks 配置变化（D50：eco/hooks.json / 插件 hooks 文件 / 信任表；
+    /// 插件装卸复用 Plugin 原因亦可，这里给设置页一个语义明确的理由）
+    Hook,
 }
 
 /// MCP server 装配 wire（mcp.config 载荷；D22 §5.3）
@@ -590,6 +593,10 @@ pub struct TurnEndInfo {
     /// 能否原样重发续跑（8011 诸类=true：已完成的步骤都在历史里；8010 超限/
     /// 协议错=false：重发只会得到同样结果）
     pub resumable: bool,
+    /// Stop hook 阻断收口的续跑次数（D50 决策 7：连续 8 次上限、模型调工具
+    /// 即重置。旧行缺省 None=未发生）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_hook_blocks: Option<u32>,
 }
 
 /// 补充指令（D49 steer）在模型历史里的处置状态。受理=尚在队列（None）；
@@ -731,6 +738,24 @@ pub enum HistoryItem {
         blocked_code: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         truncated: Option<bool>,
+    },
+    /// hook 执行行（hook.run WAL 行投影；D50 过程区「hooks」组。只给 UI 不进
+    /// 模型上下文——hook 是旁路观察行；旧 WAL 行无此类型）
+    #[serde(rename = "hook", rename_all = "camelCase")]
+    Hook {
+        /// 生命周期事件名（SessionStart / PreToolUse / …，PascalCase）
+        event: String,
+        hook_id: String,
+        /// user / plugin:<id>@<ver>
+        source: String,
+        /// allow / deny / ask / block / context / rewrite / error / skipped
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// 阻断原因 / 失败·超时·跳过摘要（≤200 字，文案在前端单源）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
 }
 
@@ -900,6 +925,10 @@ pub enum HostToRuntime {
         /// 群聊=多人发言指代更模糊）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conv_type: Option<String>,
+        /// 用户显示名（D50 hooks：stdin `bbc_user.name` 供记录器做身份归属；
+        /// 旧宿主不发=缺省，hook 侧自回落 git config user.name）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
     },
 
     /// 用户输入（REQ，回执=接受入队）
@@ -1567,6 +1596,33 @@ pub enum RuntimeToHost {
     /// session.interrupt 回执（2026-11-11；置旗即回，实际中断以 session.state 上行为准）
     #[serde(rename = "session.interrupted", rename_all = "camelCase")]
     SessionInterrupted { session_id: String },
+
+    /// hook 触发通知（D50）：工作台过程区「hooks」组一行；phase=notice 时
+    /// message 是 hook 的 systemMessage（顶部一次性提示）。WAL hook.run 照落
+    /// （回放走 HistoryItem::Hook，不经此事件）
+    #[serde(rename = "hook.event", rename_all = "camelCase")]
+    HookEvent {
+        session_id: String,
+        /// 生命周期事件名（PascalCase）
+        event: String,
+        hook_id: String,
+        /// user / plugin:<id>@<ver>
+        source: String,
+        /// finished | skipped | notice
+        phase: String,
+        /// allow / deny / ask / block / context / rewrite / error
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        timed_out: bool,
+        /// 阻断原因 / systemMessage / 跳过原因
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
 
     /// user.message 被受理为运行中补充指令的回执（D49 steer；回合进行中到达的
     /// 非斜杠消息入会话队列、不打断在跑工具）。只作请求回执——未受理时照旧回

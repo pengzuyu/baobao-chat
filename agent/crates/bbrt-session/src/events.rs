@@ -212,6 +212,30 @@ pub enum SessionEvent {
         state: bbrt_protocol::SteerState,
         seqs: Vec<u64>,
     },
+    /// hook 触发通知（D50）：一条 hook 跑完（Finished）或被跳过（Skipped：
+    /// 8061 配置非法 / 项目级未信任——项目级先不做，留枚举）。直播给工作台
+    /// 过程区；持久走 WAL hook.run（回放投影 HistoryItem::Hook，不经此事件）
+    HookEvent {
+        session_id: String,
+        /// 生命周期事件（PascalCase 名经 as_str 上线）
+        event: crate::hooks::HookEvent,
+        hook_id: String,
+        /// user / plugin:<id>@<ver>
+        source: String,
+        phase: HookPhase,
+        /// allow / deny / ask / block / context / rewrite / error
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        timed_out: bool,
+        /// 阻断原因 / systemMessage / 跳过原因
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     /// 回合内自动重试通知（2026-12-02 回合韧性）：某一步模型请求瞬时失败，会话
     /// 循环按退避重发同一请求。reset=true=失败那次已向界面流出过半截内容，前端
     /// 丢弃本步尾部未闭合流式段后接新内容（不落 WAL：重试成功属瞬时过程噪音，
@@ -223,6 +247,18 @@ pub enum SessionEvent {
         reason: String,
         reset: bool,
     },
+}
+
+/// hook 通知的阶段（D50）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookPhase {
+    /// 一条 hook 跑完（决策/上下文/改参/失败都在 decision+message 里）
+    Finished,
+    /// 被跳过（8061 单源隔离 / 未信任）
+    Skipped,
+    /// 仅提示（hook 的 systemMessage）
+    Notice,
 }
 
 /// 事件出口（hostapi/bin 装配时实现；测试用收集器）

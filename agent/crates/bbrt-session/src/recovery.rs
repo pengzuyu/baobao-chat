@@ -715,6 +715,24 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                     *summary = str_field("summary");
                 }
             }
+            // hook 执行行（D50：过程区「hooks」组回放；旁路观察行，不进模型
+            // 上下文——与 permission.request 入状态不入史不同，它连状态也不改）
+            "hook.run" => {
+                let summary = str_field("reason")
+                    .or_else(|| str_field("stdout_head"))
+                    .map(|s| {
+                        // WAL 里 reason 已 ≤2KB，投影再收一道 200 字防卡面
+                        s.chars().take(200).collect::<String>()
+                    });
+                items.push(HistoryItem::Hook {
+                    event: str_field("event").unwrap_or_else(|| "Unknown".into()),
+                    hook_id: str_field("hookId").unwrap_or_default().into(),
+                    source: str_field("source").unwrap_or_default().into(),
+                    decision: str_field("decision").map(Into::into),
+                    duration_ms: payload.get("durationMs").and_then(|x| x.as_u64()),
+                    summary,
+                });
+            }
             // 收口时刻回填最后一个 user 条目（与直播收口盖 turnDoneAt 同口径）
             "turn.end" => {
                 // 用户中断（2026-12-02）：turn.end 的 interrupted 旗 → 提示条目（与步数/
@@ -2175,6 +2193,7 @@ mod history_tests {
                         steps: 4,
                         attempts: 5,
                         resumable: true,
+                        stop_hook_blocks: None,
                     }),
 
                     detail: None,

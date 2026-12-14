@@ -949,6 +949,9 @@ pub struct TurnReport {
     pub max_text_chars: usize,
     /// 计划未完成提醒已发过（D42 §4.8，每回合最多一次）
     pub plan_nudged: bool,
+    /// Stop hook 阻断收口的续跑次数（D50 决策 7：连续 8 次上限、模型调一次
+    /// 工具即重置；finish_turn 随 turn.end / TurnEndInfo 落 WAL）
+    pub stop_hook_blocks: u32,
 }
 
 impl SessionRunner {
@@ -2315,6 +2318,7 @@ impl SessionRunner {
             steps: completed_steps,
             attempts: report.retries,
             resumable: stop.resumable(),
+            stop_hook_blocks: Some(report.stop_hook_blocks),
         };
         emit(deps, &self.session_id, |id| SessionEvent::Error {
             session_id: id,

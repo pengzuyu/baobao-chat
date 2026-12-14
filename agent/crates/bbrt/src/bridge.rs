@@ -197,6 +197,35 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             state: *state,
             seqs: seqs.clone(),
         },
+        // D50 hooks：过程区「hooks」组一行 + systemMessage 顶部提示
+        SessionEvent::HookEvent {
+            session_id,
+            event,
+            hook_id,
+            source,
+            phase,
+            decision,
+            exit,
+            duration_ms,
+            timed_out,
+            message,
+        } => RuntimeToHost::HookEvent {
+            session_id: session_id.clone(),
+            event: event.as_str().to_string(),
+            hook_id: hook_id.clone(),
+            source: source.clone(),
+            phase: match phase {
+                bbrt_session::events::HookPhase::Finished => "finished",
+                bbrt_session::events::HookPhase::Skipped => "skipped",
+                bbrt_session::events::HookPhase::Notice => "notice",
+            }
+            .to_string(),
+            decision: decision.clone(),
+            exit: *exit,
+            duration_ms: *duration_ms,
+            timed_out: *timed_out,
+            message: message.clone(),
+        },
         SessionEvent::ToolCall {
             session_id,
             call_id,

@@ -43,6 +43,7 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
         HostToRuntime::UserMessage {
             session_id: "sess-1".into(),
@@ -499,6 +500,7 @@ fn golden_session_start() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
         json!({
             "type": "session.start",
@@ -540,6 +542,7 @@ fn session_start_unattended_fields_roundtrip() {
         origin: None,
         conv_id: None,
         conv_type: None,
+        display_name: None,
     };
     let payload = serde_json::to_value(&msg).unwrap();
     assert_eq!(payload["unattended"], json!(true));
@@ -577,6 +580,7 @@ fn session_start_origin_fields_roundtrip() {
         origin: Some("embedded".into()),
         conv_id: Some("886".into()),
         conv_type: Some("group".into()),
+        display_name: None,
     };
     let payload = serde_json::to_value(&msg).unwrap();
     assert_eq!(payload["origin"], json!("embedded"));
@@ -597,6 +601,7 @@ fn session_start_origin_fields_roundtrip() {
         origin: None,
         conv_id: None,
         conv_type: None,
+        display_name: None,
     };
     let v = serde_json::to_value(&bare).unwrap();
     assert!(v.get("origin").is_none());
@@ -1460,6 +1465,7 @@ fn unknown_fields_are_tolerated() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         }
     );
 }
@@ -1482,6 +1488,7 @@ fn envelope_wrap_unwrap_roundtrip() {
         origin: None,
         conv_id: None,
         conv_type: None,
+        display_name: None,
     };
     let env = Envelope::wrap(PROTOCOL_VERSION, "h-1", &msg).expect("wrap");
     assert_eq!(env.msg_type, "session.start");
@@ -2042,6 +2049,7 @@ fn golden_session_title_and_interrupt() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
         json!({
             "type":"session.start","sessionId":"sess-1","workspace":"","mode":"ask",
@@ -2438,6 +2446,7 @@ fn golden_error_with_model_detail() {
             steps: 2,
             attempts: 0,
             resumable: false,
+            stop_hook_blocks: None,
         }),
         detail: Some(detail.clone()),
     };
@@ -2499,4 +2508,93 @@ fn golden_error_with_model_detail() {
             detail: None,
         }
     );
+}
+
+
+#[test]
+fn golden_hook_event_and_history_item() {
+    // hook.event 直播通知（D50）
+    let v = json!({
+        "type": "hook.event",
+        "sessionId": "sess-1",
+        "event": "PreToolUse",
+        "hookId": "user#PreToolUse[0].hooks[0]",
+        "source": "user",
+        "phase": "finished",
+        "decision": "deny",
+        "exit": 2,
+        "durationMs": 84,
+        "timedOut": false,
+        "message": "禁 push --force"
+    });
+    let evt: RuntimeToHost = serde_json::from_value(v.clone()).expect("HookEvent 反序列化");
+    match &evt {
+        RuntimeToHost::HookEvent {
+            session_id,
+            event,
+            hook_id,
+            source,
+            phase,
+            decision,
+            exit,
+            duration_ms,
+            timed_out,
+            message,
+        } => {
+            assert_eq!(session_id, "sess-1");
+            assert_eq!(event, "PreToolUse");
+            assert_eq!(hook_id, "user#PreToolUse[0].hooks[0]");
+            assert_eq!(source, "user");
+            assert_eq!(phase, "finished");
+            assert_eq!(decision.as_deref(), Some("deny"));
+            assert_eq!(*exit, Some(2));
+            assert_eq!(*duration_ms, Some(84));
+            assert!(!timed_out);
+            assert_eq!(message.as_deref(), Some("禁 push --force"));
+        }
+        other => panic!("应反序列化为 HookEvent，实际 {other:?}"),
+    }
+    let back = serde_json::to_value(&evt).unwrap();
+    assert_eq!(back, v, "roundtrip 逐字段一致");
+}
+
+#[test]
+fn golden_hook_history_item() {
+    let v = json!({
+        "kind": "hook",
+        "event": "Stop",
+        "hookId": "plugin:codelog@1.0.0#Stop[0].hooks[0]",
+        "source": "plugin:codelog@1.0.0",
+        "decision": "block",
+        "durationMs": 120,
+        "summary": "先跑 cargo test"
+    });
+    let item: HistoryItem = serde_json::from_value(v.clone()).expect("Hook 反序列化");
+    match &item {
+        HistoryItem::Hook {
+            event, hook_id, decision, summary, ..
+        } => {
+            assert_eq!(event, "Stop");
+            assert_eq!(hook_id, "plugin:codelog@1.0.0#Stop[0].hooks[0]");
+            assert_eq!(decision.as_deref(), Some("block"));
+            assert_eq!(summary.as_deref(), Some("先跑 cargo test"));
+        }
+        other => panic!("应反序列化为 Hook，实际 {other:?}"),
+    }
+    let back = serde_json::to_value(&item).unwrap();
+    assert_eq!(back, v, "roundtrip 逐字段一致");
+    // 旧行兼容：无 decision/summary 字段可缺省
+    let old = json!({"kind": "hook", "event": "Stop", "hookId": "h", "source": "user"});
+    let item: HistoryItem = serde_json::from_value(old).expect("旧行缺省字段");
+    assert!(matches!(item, HistoryItem::Hook { decision: None, .. }));
+}
+
+#[test]
+fn tools_reload_reason_hook_variant() {
+    let v = json!({"sessionId":"s","reason":"hook"});
+    let m: HostToRuntime = serde_json::from_value(json!({
+        "type": "tools.reload", "sessionId": "s", "reason": "hook"
+    })).expect("ToolsReloadReason::Hook 反序列化");
+    assert!(matches!(m, HostToRuntime::ToolsReload { reason: ToolsReloadReason::Hook, .. }));
+    let _ = v;
 }
