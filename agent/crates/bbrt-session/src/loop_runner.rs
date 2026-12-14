@@ -1366,7 +1366,9 @@ impl SessionRunner {
             // 注入点 A（D49 §3.2 步界 drain）：中断检查之后、compaction 判定之前——
             // 此处 push 的 Round::User 既进 budget 计量也进压缩输入；模型流与工具
             // 执行期间不排空（不打断在跑工具，补充等边界）。原始回合的首步队列为空
-            // MUTATION: no injection A
+            if let Some(round) = self.drain_steers(deps) {
+                self.history.push(round);
+            }
             // ⓪ 固定部分：触发线量的是整个请求（2026-12-08 起，见 bbrt_context::budget）
             // ——系统提示词、技能、项目、记忆索引、工具 schema 每个请求必带，判定之前
             // 先备好，② 组装直接复用。文本区块按自身预算截断后再估：超预算的部分
