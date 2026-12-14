@@ -339,7 +339,10 @@ pub fn run() {
             app.manage(schedule_rt);
             // D48：事件接入管道（webhook 监听独立 bind；配置/凭据/收件箱 per-user
             // 现取——D40 用户切换自动跟随；监听地址取 eco/event-sources.json）
-            let event_center = Arc::new(event_ingress::EventCenter::new());
+            // webhook 前缀选「发往服务端出口」网卡用（编译期注入的 BBC 服务端 host）
+            let event_center = Arc::new(event_ingress::EventCenter::new(
+                event_ingress::gateway_host_of(host.gateway_url()),
+            ));
             event_ingress::spawn_listener(app.handle().clone(), host.clone(), event_center.clone());
             app.manage(event_center);
             ext_agent::start(app.handle().clone(), hub, data_dir);

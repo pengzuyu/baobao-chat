@@ -15,6 +15,7 @@ import {
   Input,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -69,26 +70,21 @@ interface HostAddr {
 }
 interface HostInfo { listen: string; port: string; gatewayHost?: string | null; addrs: HostAddr[] }
 
-/** 监听模式：回环（只本机可达）/ 全部网卡 / 绑定单个 IP（只有该地址可达） */
-type ListenMode = 'loopback' | 'all' | 'pinned';
+/** 接收范围意图（2026-12-26 用户拍板：默认内网共享）：仅本机 / 内网共享 */
+type ListenIntent = 'local' | 'shared';
 
-const listenModeOf = (listen: string): ListenMode => {
+const intentOf = (listen: string): ListenIntent => {
   const host = listen.split(':')[0] ?? '';
-  if (/^(127\.|localhost$|::1$)/.test(host)) return 'loopback';
-  if (host === '' || host === '0.0.0.0' || host === '::') return 'all';
-  return 'pinned';
+  return /^(127\.|localhost$|::1$)/.test(host) ? 'local' : 'shared';
 };
 
-/** 默认展示的地址：监听绑定的那个 IP（它是唯一可达的）> 发往服务端的出口网卡 > 与服务端同网段 > 首个非回环 > 127.0.0.1 */
-const pickDefaultIp = (hi: HostInfo): string => {
-  const listenHost = hi.listen.split(':')[0] ?? '';
-  return hi.addrs.find((a) => a.ip === listenHost)?.ip
-    ?? hi.addrs.find((a) => a.route)?.ip
+/** 共享模式默认展示地址：发往服务端出口网卡 > 与服务端同网段 > 首个非回环 > 127.0.0.1 */
+const pickDefaultIp = (hi: HostInfo): string =>
+  hi.addrs.find((a) => a.route)?.ip
     ?? hi.addrs.find((a) => a.sameSubnet)?.ip
     ?? hi.addrs.find((a) => !a.loopback)?.ip
     ?? hi.addrs[hi.addrs.length - 1]?.ip
     ?? '127.0.0.1';
-};
 
 const addrLabel = (a: HostAddr) =>
   [a.ip, a.name ? `· ${a.name}` : '', a.route ? '· 发往服务端走此网卡' : '', a.sameSubnet ? '· 与服务端同网段' : '', a.loopback ? '· 仅本机' : '']
@@ -110,7 +106,7 @@ const ACTION_LABEL: Record<string, { label: string; color: string }> = {
   auto: { label: 'L4 自主', color: 'red' },
 };
 
-const DEFAULT_CONFIG: EventConfig = { listen: '127.0.0.1:8791', sources: [], rules: [] };
+const DEFAULT_CONFIG: EventConfig = { listen: '0.0.0.0:8791', sources: [], rules: [] };
 
 export function EventCenterPage() {
   const { message } = AntApp.useApp();
@@ -119,7 +115,6 @@ export function EventCenterPage() {
   const [listenAddr, setListenAddr] = useState('');
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [selIp, setSelIp] = useState('');
-  const [newListen, setNewListen] = useState('');
   const [sourceModal, setSourceModal] = useState<SourceConfig | null>(null);
   const [ruleModal, setRuleModal] = useState<EventRule | null>(null);
   const [secretShown, setSecretShown] = useState<{ source: string; secret: string; envKey: string } | null>(null);
@@ -152,18 +147,6 @@ export function EventCenterPage() {
     }
   }, [message]);
 
-  // 改监听地址：壳侧监听线程 5s 内自动重绑，无需重启应用
-  const saveListen = async () => {
-    const v = newListen.trim();
-    if (!/^\S+:\d{1,5}$/.test(v)) {
-      message.warning('格式应为 地址:端口，例如 0.0.0.0:8791');
-      return;
-    }
-    await save({ ...config, listen: v });
-    setNewListen('');
-    setSelIp(''); // 监听模式变了，默认地址按新口径重算（绑定单 IP 时只有它可达）
-    void load();
-  };
 
   const rotateSecret = async (source: string) => {
     try {
@@ -196,36 +179,32 @@ export function EventCenterPage() {
     setRuleModal(null);
   };
 
-  // 展示/复制的 webhook 前缀：本机候选地址自动拼接（不再让人自己找 IP）
-  const listenMode = listenModeOf(listenAddr);
+  // 意图口径（2026-12-26 用户拍板：默认内网共享）：仅本机=127.0.0.1；内网共享=0.0.0.0
+  // （监听线程 5s 热重绑）。地址下拉只在共享模式出现，默认选「发往服务端出口」网卡——
+  // 用户不需要理解网段，复制展示出来的 URL 即可
+  const intent = intentOf(listenAddr);
   const listenHost = listenAddr.split(':')[0] ?? '';
-  const lanAddrs = (hostInfo?.addrs ?? []).filter((a) => !a.loopback);
+  const port = hostInfo?.port ?? listenAddr.split(':')[1] ?? '?';
+  const urlPrefix = `http://${intent === 'local' ? '127.0.0.1' : selIp || pickDefaultIp(hostInfo ?? { listen: listenAddr, port, addrs: [] })}:${port}`;
+  // 旧配置绑定了具体 IP 且该 IP 已不是本机地址（DHCP 换了）→ 监听起不来，引导切共享
+  const pinnedStale =
+    !/^(127\.|localhost$|::1$|0\.0\.0\.0$|::$)/.test(listenHost) &&
+    !!hostInfo && !hostInfo.addrs.some((a) => a.ip === listenHost);
   // 服务端不在本机任何网段（经路由器转发，如本机无 172.16 地址却要到 172.16 段）——
   // 与服务端同内网的推送方只能走这张出口网卡，明说免得用户找 172.16 的地址找不到
   const routeAddr = hostInfo?.addrs.find((a) => a.route && !a.loopback);
-  const routeHint = routeAddr && !routeAddr.sameSubnet && hostInfo?.gatewayHost && (
+  const routeHint = intent === 'shared' && routeAddr && !routeAddr.sameSubnet && hostInfo?.gatewayHost && (
     <>服务端 <code>{hostInfo.gatewayHost}</code> 不在本机任何网段，经 <code>{routeAddr.ip}</code>
-      {routeAddr.name ? `（${routeAddr.name}）` : ''} 的路由可达——与服务器同内网的 GitLab/Jenkins 请用该地址（中间路由器需放通）。
+      {routeAddr.name ? `（${routeAddr.name}）` : ''} 的路由可达——已默认选用该地址（中间路由器需放通）。
       <br /></>
   );
-  const port = hostInfo?.port ?? listenAddr.split(':')[1] ?? '?';
-  const urlPrefix = `http://${selIp || hostInfo?.addrs[0]?.ip || '127.0.0.1'}:${port}`;
-  // 绑定了单 IP 但该 IP 已不是本机地址（DHCP 换了/IP 填错）→ 监听根本起不来
-  const pinnedStale = listenMode === 'pinned' && !hostInfo?.addrs.some((a) => a.ip === listenHost);
-  const needListenFix = listenMode === 'loopback' ? lanAddrs.length > 0 : pinnedStale;
-  const listenFix = (
-    <Space wrap size={4}>
-      <Input
-        size="small"
-        style={{ width: 190 }}
-        value={newListen}
-        placeholder={`${lanAddrs[0]?.ip ?? '0.0.0.0'}:${port}`}
-        onChange={(e) => setNewListen(e.target.value)}
-      />
-      <Button size="small" type="primary" onClick={() => void saveListen()}>保存</Button>
-      <Button size="small" onClick={() => setNewListen(`0.0.0.0:${port}`)}>监听全部网卡</Button>
-    </Space>
-  );
+  const applyIntent = (v: ListenIntent) => {
+    const next = v === 'local' ? `127.0.0.1:${port}` : `0.0.0.0:${port}`;
+    void save({ ...config, listen: next }).then(() => {
+      if (v === 'shared') setSelIp('');
+      void load();
+    });
+  };
 
   const copy = async (text: string) => {
     try {
@@ -250,50 +229,46 @@ export function EventCenterPage() {
       </Typography.Paragraph>
 
       <Alert
-        type={needListenFix ? 'warning' : 'info'}
+        type={pinnedStale ? 'warning' : 'info'}
         showIcon
         style={{ marginBottom: 16 }}
         message={
-          <Space wrap size={4}>
-            <span>Webhook 地址前缀：</span>
-            {hostInfo && hostInfo.addrs.length > 1 ? (
-              <Select
-                size="small"
-                value={selIp || hostInfo.addrs[0]?.ip}
-                onChange={setSelIp}
-                options={hostInfo.addrs.map((a) => ({ value: a.ip, label: addrLabel(a) }))}
-                style={{ minWidth: 220 }}
-              />
-            ) : (
-              <code>{hostInfo?.addrs[0]?.ip ?? '127.0.0.1'}</code>
-            )}
-            <code>:{port}/webhook/&lt;事件源&gt;</code>
-            <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`${urlPrefix}/webhook/<事件源>`)} />
+          <Space wrap size={8}>
+            <span>接收范围：</span>
+            <Segmented
+              value={intent}
+              onChange={(v) => applyIntent(v as ListenIntent)}
+              options={[
+                { value: 'local', label: '仅本机' },
+                { value: 'shared', label: '内网共享（默认）' },
+              ]}
+            />
+            <span>监听 {listenAddr}（切换后数秒内自动生效）</span>
           </Space>
         }
         description={
           <>
-            监听 {listenAddr}（保存后数秒内自动生效，无需重启应用）。
-            {listenMode === 'loopback' && needListenFix && (
-              <>当前只监听本机回环，其它机器上的 GitLab/Jenkins 推不进来——改成内网地址或监听全部网卡：
-                <br />
-                {listenFix}
-                <br />
-                首次监听内网地址时系统防火墙可能弹授权（Windows「允许访问」/ macOS「允许」），请放行，否则推送仍被拦。
-              </>
-            )}
-            {listenMode === 'all' && <>监听全部网卡，下方任一地址均可推送。</>}
-            {listenMode === 'pinned' && !pinnedStale && (
-              <>监听绑定在 <code>{listenHost}</code>，只有该地址可达；要用其它网卡地址请改为 <code>0.0.0.0:{port}</code>。</>
-            )}
+            Webhook 地址前缀：
+            {intent === 'shared' && hostInfo && hostInfo.addrs.length > 2 ? (
+              <Select
+                size="small"
+                value={selIp || pickDefaultIp(hostInfo)}
+                onChange={setSelIp}
+                options={hostInfo.addrs.map((a) => ({ value: a.ip, label: addrLabel(a) }))}
+                style={{ minWidth: 220, margin: '0 4px' }}
+              />
+            ) : null}
+            <code style={{ margin: '0 4px' }}>{urlPrefix}/webhook/&lt;事件源&gt;</code>
+            <Button type="text" size="small" icon={<Copy size={12} />} onClick={() => void copy(`${urlPrefix}/webhook/<事件源>`)} />
+            <br />
+            {intent === 'local'
+              ? '只有本机上的程序能推送（本机跑的 GitLab/Jenkins/脚本可用）。'
+              : '内网其它机器可以推送（首次切换时系统防火墙可能弹授权——Windows「允许访问」/ macOS「允许」，请放行）。'}
             {pinnedStale && (
-              <>监听地址 <code>{listenHost}</code> 不是本机当前网卡地址（IP 可能变了），监听起不来——改成当前地址或监听全部网卡：
-                <br />
-                {listenFix}
-              </>
+              <>旧配置绑定在 <code>{listenHost}</code>，已不是本机当前地址、监听起不来——切到「内网共享」恢复。</>
             )}
             {routeHint}
-            {'　'}每个事件源一个独立 Secret：下方「轮换」生成后，粘到对应系统 Webhook 配置的 Secret 栏。
+            {'　'}每个事件源一个独立 Secret：下方「Secret」生成后，与 URL 一起粘到对应系统的 Webhook 配置。
           </>
         }
       />
@@ -626,9 +601,16 @@ export function EventCenterPage() {
         <Alert
           type="warning"
           showIcon
-          message={`把以下 Secret 粘到 ${secretShown?.source} 的 Webhook 配置 Secret 栏（Secret token）`}
+          message={`两项一起粘到 ${secretShown?.source} 的 Webhook 配置（URL 栏 / Secret token 栏）`}
           style={{ marginBottom: 12 }}
         />
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          Webhook URL：
+        </Typography.Text>
+        <Space.Compact style={{ width: '100%', marginTop: 4, marginBottom: 12 }}>
+          <Input readOnly value={`${urlPrefix}/webhook/${secretShown?.source ?? ''}`} style={{ fontFamily: 'monospace' }} />
+          <Button icon={<Copy size={13} />} onClick={() => secretShown && void copy(`${urlPrefix}/webhook/${secretShown.source}`)}>复制</Button>
+        </Space.Compact>
         <Space.Compact style={{ width: '100%' }}>
           <Input value={secretShown?.secret} readOnly style={{ fontFamily: 'monospace' }} />
           <Button icon={<Copy size={13} />} onClick={() => secretShown && void copy(secretShown.secret)}>复制</Button>

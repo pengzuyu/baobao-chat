@@ -120,8 +120,10 @@ impl EventConfig {
                 })
                 .collect()
         };
+        // 默认内网共享（2026-12-26 用户拍板：意图口径「仅本机/内网共享」默认后者；
+        // 推翻 D48 初版「默认 127.0.0.1」——门槛在 per-source secret：未注册 404、密钥错 401）
         EventConfig {
-            listen: get_s(v, "listen").unwrap_or_else(|| "127.0.0.1:8791".into()),
+            listen: get_s(v, "listen").unwrap_or_else(|| "0.0.0.0:8791".into()),
             sources: v["sources"].as_array().map(parse_sources).unwrap_or_default(),
             rules: v["rules"].as_array().map(parse_rules).unwrap_or_default(),
         }
@@ -177,6 +179,8 @@ impl InboxEntry {
 
 pub struct EventCenter {
     state: Mutex<EventState>,
+    /// 编译期注入的 BBC 服务端 host（webhook 前缀选「发往服务端出口」网卡用）
+    gateway_host: Option<String>,
 }
 
 struct EventState {
@@ -194,12 +198,13 @@ fn secret_key_for(source: &str) -> String {
 impl EventCenter {
     /// user_dir 由调用方每次现取（host.user_data_dir()——D40 跟随用户切换，
     /// 配置/凭据/收件箱全部 per-user）
-    pub fn new() -> Self {
+    pub fn new(gateway_host: Option<String>) -> Self {
         Self {
             state: Mutex::new(EventState {
                 config: EventConfig::default(),
                 dedup: HashMap::new(),
             }),
+            gateway_host,
         }
     }
 
@@ -212,7 +217,9 @@ impl EventCenter {
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .map(|v| EventConfig::from_json(&v))
-            .unwrap_or_default()
+            // 缺失/损坏 → 走 from_json 默认（listen=0.0.0.0:8791 内网共享）——
+            // 不用 derive Default（listen 空串会让端口解析为空）
+            .unwrap_or_else(|| EventConfig::from_json(&serde_json::json!({})))
     }
 
     /// 读配置（前端事件中心；每次现读——用户切换/外部改动即时反映）
@@ -398,6 +405,26 @@ impl EventCenter {
         Self::load_config(user_dir).listen
     }
 
+    /// webhook 展示前缀（意图化口径，2026-12-26）：监听回环=仅本机 → 127.0.0.1；
+    /// 内网共享（0.0.0.0/具体地址）→ 「发往服务端出口 > 同网段 > 首个非回环」网卡
+    /// （local_host_addrs 已按此排序）。枚举失败回落监听 host 原值
+    pub fn webhook_base(&self, user_dir: &std::path::Path) -> String {
+        let listen = Self::load_config(user_dir).listen;
+        let host = listen.split(':').next().unwrap_or("127.0.0.1");
+        let port = listen.rsplit(':').next().unwrap_or("8791");
+        let loopback = host.starts_with("127.") || host == "localhost" || host == "::1";
+        let ip = if loopback {
+            "127.0.0.1".to_string()
+        } else {
+            local_host_addrs(self.gateway_host.as_deref())
+                .into_iter()
+                .find(|a| !a.loopback)
+                .map(|a| a.ip)
+                .unwrap_or_else(|| host.to_string())
+        };
+        format!("http://{ip}:{port}")
+    }
+
     /// 插件清单 bbc.ext.events 适配器声明 → 事件源 + 默认规则导入（D48 §4 P1，
     /// 2026-12-26 实现）。幂等：源已存在只重新启用（用户改过的 verify 等不动），
     /// 规则按「插件+源+条件」签名去重；secret 只在缺失时生成并返回明文一次。
@@ -478,6 +505,7 @@ impl EventCenter {
         }
         Ok(json!({
             "sourceId": source,
+            "webhookUrl": format!("{}/webhook/{source}", self.webhook_base(user_dir)),
             "secret": secret,
             "envKey": secret_key_for(&source),
             "rulesAdded": rules_added,
@@ -505,11 +533,12 @@ impl EventCenter {
     /// 源 secret 确保存在（缺失才生成；明文仅新建这一次返回——已有 secret 不回读）。
     /// 自定义源「起名即出 secret」一步到位用
     pub fn ensure_secret(&self, user_dir: &std::path::Path, source_id: &str) -> Result<Value, String> {
+        let webhook_url = format!("{}/webhook/{source_id}", self.webhook_base(user_dir));
         if self.secret_of(user_dir, source_id).is_none() {
             let v = self.rotate_secret(user_dir, source_id)?;
-            return Ok(json!({ "secret": v, "envKey": secret_key_for(source_id), "created": true }));
+            return Ok(json!({ "secret": v, "envKey": secret_key_for(source_id), "created": true, "webhookUrl": webhook_url }));
         }
-        Ok(json!({ "secret": Value::Null, "envKey": secret_key_for(source_id), "created": false }))
+        Ok(json!({ "secret": Value::Null, "envKey": secret_key_for(source_id), "created": false, "webhookUrl": webhook_url }))
     }
 }
 
@@ -693,6 +722,21 @@ fn read_inbox(data_dir: &std::path::Path, limit: usize) -> Vec<Value> {
         .take(limit)
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect()
+}
+
+/// 网关 URL → host（去掉 scheme/端口；IPv4 字面量才可用于选路探测，域名返回 None）
+pub(crate) fn gateway_host_of(gateway: &str) -> Option<String> {
+    let rest = gateway
+        .strip_prefix("http://")
+        .or_else(|| gateway.strip_prefix("https://"))
+        .unwrap_or(gateway);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host.split('.').all(|s| s.parse::<u8>().is_ok()) && host.contains('.') {
+        Some(host.to_string())
+    } else {
+        None
+    }
 }
 
 fn now_ms() -> i64 {
@@ -1306,7 +1350,7 @@ mod tests {
     #[test]
     fn 插件事件源导入_幂等与secret一次() {
         let ud = tmp_dir("import");
-        let center = EventCenter::new();
+        let center = EventCenter::new(None);
         let decl = json!({
             "source": "gitlab", "verify": "header-token", "verifyHeader": "X-Gitlab-Token",
             "types": [
@@ -1339,7 +1383,7 @@ mod tests {
     #[test]
     fn 源secret确保_只新建一次() {
         let ud = tmp_dir("ensure");
-        let center = EventCenter::new();
+        let center = EventCenter::new(None);
         let a = center.ensure_secret(&ud, "my-cicd").unwrap();
         assert_eq!(a["created"], true);
         assert!(a["secret"].as_str().unwrap().starts_with("whk_"));
@@ -1352,7 +1396,7 @@ mod tests {
     #[test]
     fn 适配器声明_缺省与非法id() {
         let ud = tmp_dir("decl");
-        let center = EventCenter::new();
+        let center = EventCenter::new(None);
         // match 缺省 = 任意事件 catch-all；action 缺省 notify
         let r = center
             .import_plugin_events(&ud, "p", &json!({ "source": "jenkins", "types": [{}] }))
@@ -1364,6 +1408,25 @@ mod tests {
         assert!(center
             .import_plugin_events(&ud, "p", &json!({ "source": "a b/" }))
             .is_err());
+        let _ = std::fs::remove_dir_all(&ud);
+    }
+
+    /// 意图口径：默认 listen 已是 0.0.0.0（内网共享）→ 前缀用非回环地址；
+    /// 回环 listen → 127.0.0.1；导入结果带完整 webhookUrl
+    #[test]
+    fn webhook前缀_意图口径() {
+        let ud = tmp_dir("base");
+        let center = EventCenter::new(Some("172.16.105.109".into()));
+        let b = center.webhook_base(&ud);
+        assert!(b.ends_with(":8791") && !b.contains("127.0.0.1"), "默认内网共享: {b}");
+        center
+            .set_config(&ud, &json!({ "listen": "127.0.0.1:8791", "sources": [], "rules": [] }))
+            .unwrap();
+        assert_eq!(center.webhook_base(&ud), "http://127.0.0.1:8791");
+        let r = center
+            .import_plugin_events(&ud, "p", &json!({ "source": "gitlab" }))
+            .unwrap();
+        assert_eq!(r["webhookUrl"], "http://127.0.0.1:8791/webhook/gitlab");
         let _ = std::fs::remove_dir_all(&ud);
     }
 }

@@ -726,8 +726,15 @@ export function PluginPage() {
           {(eventSourceModal ?? []).map((s) => (
             <Card key={s.sourceId} size="small" title={<span style={{ fontFamily: 'monospace' }}>{s.sourceId}</span>}>
               <Typography.Paragraph type="secondary" style={{ marginBottom: 8, fontSize: 12 }}>
-                已注册 {s.rulesAdded} 条默认规则{s.reenabled ? '（重新启用）' : ''}；Webhook URL 到事件中心复制后配到对应系统。
+                已注册 {s.rulesAdded} 条默认规则{s.reenabled ? '（重新启用）' : ''}。
               </Typography.Paragraph>
+              {s.webhookUrl ? (
+                <>
+                  <Typography.Text style={{ fontSize: 12 }}>Webhook URL（粘到 {s.sourceId} 的 Webhook 配置 URL 栏）：</Typography.Text>
+                  <Input readOnly value={s.webhookUrl} style={{ fontFamily: 'monospace', marginTop: 4, marginBottom: 8 }}
+                    suffix={<Typography.Text copyable={{ text: s.webhookUrl }} style={{ fontSize: 12 }}>复制</Typography.Text>} />
+                </>
+              ) : null}
               {s.secret ? (
                 <>
                   <Typography.Text style={{ fontSize: 12 }}>

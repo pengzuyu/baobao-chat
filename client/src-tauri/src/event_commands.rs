@@ -94,7 +94,7 @@ pub fn event_source_secret_ensure(
 pub fn event_host_addrs(host: Host, center: Center<'_>) -> Result<Value, String> {
     let ud = user_dir_of(&host)?;
     let listen = center.listen_addr(&ud);
-    let gw_host = gateway_host_of(host.gateway_url());
+    let gw_host = crate::event_ingress::gateway_host_of(host.gateway_url());
     let addrs = crate::event_ingress::local_host_addrs(gw_host.as_deref())
         .into_iter()
         .map(|a| json!({ "ip": a.ip, "name": a.name, "sameSubnet": a.same_subnet_as_gateway, "loopback": a.loopback }))
@@ -107,24 +107,9 @@ pub fn event_host_addrs(host: Host, center: Center<'_>) -> Result<Value, String>
     }))
 }
 
-/// 网关 URL → host（去掉 scheme/path；IP 字面量才可用于选路探测，域名返回 None）
-fn gateway_host_of(gateway: &str) -> Option<String> {
-    let rest = gateway
-        .strip_prefix("http://")
-        .or_else(|| gateway.strip_prefix("https://"))
-        .unwrap_or(gateway);
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or(authority);
-    if host.split('.').all(|s| s.parse::<u8>().is_ok()) && host.contains('.') {
-        Some(host.to_string())
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::gateway_host_of;
+    use crate::event_ingress::gateway_host_of;
 
     #[test]
     fn 网关host解析_仅IP字面量() {

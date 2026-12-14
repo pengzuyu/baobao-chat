@@ -527,6 +527,8 @@ function toB64(bytes: Uint8Array): string {
 /** 插件清单 bbc.ext.events 自动注册的事件源（secret 仅新建这一次返回） */
 export interface EventSourceImport {
   sourceId: string;
+  /** 完整 webhook 地址（壳按意图口径拼：回环=127.0.0.1，共享=发往服务端出口网卡） */
+  webhookUrl?: string;
   secret?: string | null;
   envKey: string;
   rulesAdded: number;
