@@ -2256,9 +2256,28 @@ impl SessionRunner {
         });
     }
 
+    /// 补充指令的丢弃出口判定（D49 决策⑤；manager 归还前检查同口径）：用户中断、
+    /// 内部限制暂停、各类模型/协议错误收口 → 残留补充不补发。步数耗尽、截断、
+    /// 正常完成不算——按续跑处理
+    pub fn turn_abandoned(report: &TurnReport) -> bool {
+        report.interrupted
+            || report.paused
+            || matches!(
+                report.stop,
+                TurnStop::ModelUnreachable
+                    | TurnStop::StreamInterrupted
+                    | TurnStop::ModelBusy
+                    | TurnStop::ModelRejected
+                    | TurnStop::ContextOverflow
+                    | TurnStop::ProtocolError
+            )
+    }
+
     /// 工具执行统一入口（hybrid）：run_command 走 execute_or_handoff——
     /// 完成即同步结果；到 BG_SWITCH_AFTER_SECS 未完自动转后台（不杀），
-    /// 「快完成的构建被杀重跑」从 run_command 上退役。其余工具=同步 execute。
+    /// 「快完成的构建被杀重跑」从 run_command 上退役。其余工具=可中断等待
+    /// （`execute_interruptibly`，2026-12-14）：工作线程执行、回合线程只等——
+    /// 用户「停止」即不再等（此前同步等它自然返回，MCP/http_fetch 最长 30s）
     fn execute_maybe_handoff(&mut self, deps: &LoopDeps, call: &ToolInvocation) -> ToolOutcome {
         if call.name == "run_command" {
             let started = std::time::Instant::now();
@@ -2287,7 +2306,12 @@ impl SessionRunner {
                 }
             };
         }
-        deps.tools.execute(self.cur_mode(), call)
+        crate::executor::execute_interruptibly(
+            &deps.tools,
+            self.cur_mode(),
+            call,
+            &self.interrupted,
+        )
     }
 
     /// run_command 后台执行（统一后台任务体系 2026-11-18）：gate 放行后、

@@ -22,7 +22,8 @@ pub mod policy;
 pub mod transport;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, TryLockError};
 
 pub use call::{call_tool, McpCallResult, TokenProvider};
 pub use conn::McpConnection;
@@ -47,6 +48,17 @@ pub enum McpError {
     Timeout(String),
     #[error("不支持: {0}")]
     Unsupported(String),
+    /// 用户「停止」中断：等响应期间取消旗置位，放弃等待（2026-12-14）。
+    /// 不等于服务端已停工——stdio 下发过 notifications/cancelled，是否停由 server 决定
+    #[error("已取消: {0}")]
+    Cancelled(String),
+}
+
+impl McpError {
+    /// 用户「停止」中断（调用方按停止口径回工具结果，不按失败）
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, McpError::Cancelled(_))
+    }
 }
 
 /// 各 server 连接结果（单条失败不阻塞其余）
@@ -234,26 +246,19 @@ impl McpClient {
         full_name: &str,
         args: serde_json::Value,
     ) -> Result<McpCallResult, McpError> {
-        let mut it = full_name.splitn(3, '.');
-        match (it.next(), it.next(), it.next()) {
-            (Some("mcp"), Some(server), Some(tool)) => {
-                self.ensure_connected();
-                let audience = self.audience_of(server);
-                let mut conns = self
-                    .conns
-                    .lock()
-                    .map_err(|_| McpError::Protocol("连接表锁中毒".into()))?;
-                let conn = conns.get_mut(server).ok_or_else(|| {
-                    McpError::Call(format!("MCP server 未连接: {server}（标灰）"))
-                })?;
-                let obo = audience
-                    .as_deref()
-                    .and_then(|a| (self.tokens)(a))
-                    .unwrap_or_default();
-                call_tool(conn, tool, args, &obo, "agent")
-            }
-            _ => Err(McpError::Call(format!("非法 MCP 工具名: {full_name}"))),
-        }
+        self.call_inner(full_name, args, "agent", None)
+    }
+
+    /// 可取消调用（用户「停止」，2026-12-14）：连接表被别的会话占用时轮询等锁、
+    /// 传输层等响应期间都周期查 `cancel`，置位即 [`McpError::Cancelled`]
+    /// 返回——此前 MCP 调用不看旗，按停止要等到 30s 超时或服务端回包
+    pub fn call_cancellable(
+        &self,
+        full_name: &str,
+        args: serde_json::Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<McpCallResult, McpError> {
+        self.call_inner(full_name, args, "agent", cancel)
     }
 
     /// 归因身份（act）扩展位：专家装配器接线时替换默认 "agent"
@@ -263,15 +268,22 @@ impl McpClient {
         args: serde_json::Value,
         act: &str,
     ) -> Result<McpCallResult, McpError> {
+        self.call_inner(full_name, args, act, None)
+    }
+
+    fn call_inner(
+        &self,
+        full_name: &str,
+        args: serde_json::Value,
+        act: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<McpCallResult, McpError> {
         let mut it = full_name.splitn(3, '.');
         match (it.next(), it.next(), it.next()) {
             (Some("mcp"), Some(server), Some(tool)) => {
                 self.ensure_connected();
                 let audience = self.audience_of(server);
-                let mut conns = self
-                    .conns
-                    .lock()
-                    .map_err(|_| McpError::Protocol("连接表锁中毒".into()))?;
+                let mut conns = self.lock_conns(cancel)?;
                 let conn = conns.get_mut(server).ok_or_else(|| {
                     McpError::Call(format!("MCP server 未连接: {server}（标灰）"))
                 })?;
@@ -279,9 +291,38 @@ impl McpClient {
                     .as_deref()
                     .and_then(|a| (self.tokens)(a))
                     .unwrap_or_default();
-                call_tool(conn, tool, args, &obo, act)
+                call_tool(conn, tool, args, &obo, act, cancel)
             }
             _ => Err(McpError::Call(format!("非法 MCP 工具名: {full_name}"))),
+        }
+    }
+
+    /// 连接表加锁：无取消语义=直接 lock（旧行为）；带旗=try_lock 轮询——连接表
+    /// 全局一把锁，别的会话的 MCP 调用持锁期间这里本来会盲等
+    fn lock_conns(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<String, McpConnection>>, McpError> {
+        const SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+        loop {
+            match self.conns.try_lock() {
+                Ok(g) => return Ok(g),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(McpError::Protocol("连接表锁中毒".into()))
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if cancel.is_none() {
+                        return self
+                            .conns
+                            .lock()
+                            .map_err(|_| McpError::Protocol("连接表锁中毒".into()));
+                    }
+                    if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+                        return Err(McpError::Cancelled("等待 MCP 连接表".into()));
+                    }
+                    std::thread::sleep(SLICE);
+                }
+            }
         }
     }
 }

@@ -662,6 +662,124 @@ impl ToolExecutor for ModeProbeTools {
     }
 }
 
+/// 用户报修（2026-12-14）「有工具在执行时会话停不下来」：不看取消旗的阻塞型
+/// 工具（MCP 调用/http_fetch 等）在途时按「停止」——回合线程不再同步等它
+/// 返回：置旗后按中断收口，工具结果按「用户停止」口径（8002 + `[用户停止]`
+/// 前缀）入事件流；工具线程自己跑完、结果丢弃
+#[test]
+fn stop_during_slow_tool_interrupts_turn_without_waiting() {
+    /// 慢工具桩：5s 才返回且**不看取消旗**（改动前回合线程就在这一行干等）
+    struct SlowTools {
+        started: Mutex<bool>,
+        finished: Mutex<Option<std::time::Instant>>,
+    }
+    impl ToolExecutor for SlowTools {
+        fn check(&self, _mode: PermissionMode, _call: &ToolInvocation) -> CheckOutcome {
+            CheckOutcome::Allow {
+                source: "matrix".into(),
+            }
+        }
+        fn execute(&self, _mode: PermissionMode, _call: &ToolInvocation) -> ToolOutcome {
+            *self.started.lock().unwrap() = true;
+            std::thread::sleep(Duration::from_secs(5));
+            *self.finished.lock().unwrap() = Some(std::time::Instant::now());
+            ToolOutcome::Ok {
+                summary: "late".into(),
+                truncated: false,
+                exit_code: Some(0),
+                duration_ms: 5000,
+            }
+        }
+        fn record_grant(
+            &self,
+            _m: PermissionMode,
+            _c: &ToolInvocation,
+            _s: GrantScope,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn tool_specs(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "mcp.corp.kb_query".into(),
+                description: "查".into(),
+                input_schema: serde_json::json!({"type":"object"}),
+            }]
+        }
+    }
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: Some("mcp.corp.kb_query".into()),
+    });
+    let tools = Arc::new(SlowTools {
+        started: Mutex::new(false),
+        finished: Mutex::new(None),
+    });
+    let d = LoopDeps {
+        model,
+        tools: tools.clone(),
+        memory: None,
+        wal: Arc::new(NoopEventLog),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        budget: BudgetConfig::default(),
+    };
+    let mgr = Arc::new(SessionManager::new(d, None));
+    mgr.start(
+        "s-slow".into(),
+        StartParams {
+            workspace: "/w".into(),
+            mode: PermissionMode::Ask,
+            model_override: None,
+            title: "t".into(),
+            restored: None,
+            unattended: false,
+            scene: Default::default(),
+        },
+    )
+    .unwrap();
+    let turn_mgr = Arc::clone(&mgr);
+    let turn = std::thread::spawn(move || turn_mgr.run_turn("s-slow", "查一下", None).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !*tools.started.lock().unwrap() {
+        assert!(std::time::Instant::now() < deadline, "3s 内工具未开跑");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stopped_at = std::time::Instant::now();
+    mgr.interrupt("s-slow").unwrap();
+    let report = turn.join().unwrap();
+    assert!(report.interrupted, "按停止后回合应中断收口");
+    assert!(
+        stopped_at.elapsed() < Duration::from_secs(3),
+        "停止后不该等慢工具跑完（5s），实际 {:?}",
+        stopped_at.elapsed()
+    );
+    let results: Vec<(bool, String, Option<u32>)> = events_of(&sink)
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEvent::ToolResult {
+                ok,
+                summary,
+                blocked_code,
+                ..
+            } => Some((ok, summary, blocked_code)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1, "被中止的调用仍落一条工具结果");
+    assert!(!results[0].0);
+    assert_eq!(results[0].2, Some(8002));
+    assert!(
+        results[0].1.contains("[用户停止] mcp.corp.kb_query"),
+        "{}",
+        results[0].1
+    );
+    assert!(
+        tools.finished.lock().unwrap().is_none(),
+        "回合收口时工具线程仍在跑（结果丢弃，不等它）"
+    );
+}
+
 #[test]
 fn set_mode_takes_effect_on_next_tool_gate() {
     let sink = Arc::new(CollectSink::default());

@@ -6,6 +6,7 @@
 //! - HTTP 传输由 [`crate::transport::HttpTransport`] 额外注入
 //!   `Authorization: Bearer`（_meta 仍随行——同报文双保险）。
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use crate::conn::McpConnection;
@@ -26,13 +27,16 @@ pub struct McpCallResult {
 }
 
 /// 调用 server 工具（obo 为空则省 _meta.bbcObo；act 归因身份：agent 会话/
-/// expert:{personaId}:{activationId}，仅审计不影响权限）
+/// expert:{personaId}:{activationId}，仅审计不影响权限）。`cancel`=用户
+/// 「停止」旗：传输层等响应期间置位即 [`McpError::Cancelled`]（None=不可取消）
+#[allow(clippy::too_many_arguments)]
 pub fn call_tool(
     conn: &mut McpConnection,
     tool: &str,
     args: serde_json::Value,
     obo: &str,
     act: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<McpCallResult, McpError> {
     let mut meta = serde_json::Map::new();
     if !obo.is_empty() {
@@ -46,7 +50,7 @@ pub fn call_tool(
         "arguments": args,
         "_meta": meta,
     });
-    let result = conn.request_call(params)?;
+    let result = conn.request_call(params, cancel)?;
     let is_error = result
         .get("isError")
         .and_then(|v| v.as_bool())

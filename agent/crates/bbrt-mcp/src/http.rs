@@ -18,10 +18,14 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::McpError;
+
+/// 可取消调用的读切片（用户「停止」的最长反应延迟）
+const READ_SLICE: Duration = Duration::from_millis(250);
 
 /// 解析后的端点 URL（`http(s)://host:port/path`；path 缺省 `/`，端口缺省
 /// http=80 / https=443）。
@@ -84,16 +88,21 @@ type BoxStream = Box<dyn ReadWriteStream>;
 
 /// 建立连接并设置读写超时：http=裸 `TcpStream`；https=TcpStream + rustls
 /// `StreamOwned`（ServerName 取 host 作 SNI，webpki Mozilla 根校验——
-/// D26 §5；IP 主机 ServerName 亦支持）。
-fn connect_stream(url: &ParsedUrl, timeout: Duration) -> Result<BoxStream, McpError> {
+/// D26 §5；IP 主机 ServerName 亦支持）。读超时与写超时分开给：可取消调用的
+/// 读走短切片（片间查取消旗），写仍用整段超时。
+fn connect_stream(
+    url: &ParsedUrl,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> Result<BoxStream, McpError> {
     let tcp = TcpStream::connect((url.host.as_str(), url.port)).map_err(|e| {
         McpError::Connect(format!(
             "MCP server 连接失败（{}:{}）: {e}",
             url.host, url.port
         ))
     })?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_read_timeout(Some(read_timeout));
+    let _ = tcp.set_write_timeout(Some(write_timeout));
     if !url.secure {
         return Ok(Box::new(tcp));
     }
@@ -122,6 +131,10 @@ pub(crate) struct HttpResponse {
 /// 单次 POST 交换。IO 失败/超时 → Connect。
 /// extra_headers：自定义头（D22 §6.1/L4）；同名（如 Authorization）覆盖自动 Bearer。
 /// session：`Mcp-Session-Id` 回带（HttpTransport 持有，initialize 应答后填入）。
+/// cancel：用户「停止」旗（2026-12-14）——带旗时读超时切成短切片（≤
+/// [`READ_SLICE`]），片间查旗置位即 [`McpError::Cancelled`]；`timeout` 仍是
+/// 空闲上限（每读到字节重置，与不带旗的单次读阻塞口径一致）
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn post_json(
     url: &ParsedUrl,
     bearer: Option<&str>,
@@ -129,8 +142,14 @@ pub(crate) fn post_json(
     session: Option<&str>,
     body: &str,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<HttpResponse, McpError> {
-    let mut stream = connect_stream(url, timeout)?;
+    let read_timeout = if cancel.is_some() {
+        READ_SLICE
+    } else {
+        timeout
+    };
+    let mut stream = connect_stream(url, read_timeout, timeout)?;
 
     // 自动 Bearer 之上叠自定义头；同名 Authorization 覆盖由调用方
     // （HttpTransport::exchange）决定 bearer 传 None 实现，本层不做头去重
@@ -178,19 +197,40 @@ pub(crate) fn post_json(
         .and_then(|_| stream.flush())
         .map_err(|e| McpError::Connect(format!("MCP server 写入失败: {e}")))?;
 
-    // 整读响应（Connection: close 保证终止；1MB 上限防御异常 server）
+    // 整读响应（Connection: close 保证终止；1MB 上限防御异常 server）。带旗时
+    // 读切片到期（TimedOut/WouldBlock）回来看旗与空闲死线；rustls 把底层超时
+    // 原样透传（complete_io 对 WouldBlock/Interrupted 之外的 io 错误直接返回），
+    // 已读的 TLS 记录都在连接状态里，下一次 read 接着走。超时口径与不带旗时
+    // 的单次读阻塞一致：**空闲** timeout 无数据才算超时（每读到字节重置），
+    // 慢速持续回包的长响应不会被总时长卡掉
+    let mut idle_deadline = std::time::Instant::now() + timeout;
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                idle_deadline = std::time::Instant::now() + timeout;
                 raw.extend_from_slice(&buf[..n]);
                 if raw.len() > 1 << 20 {
                     return Err(McpError::Protocol("响应超过 1MB 上限".into()));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if cancel.is_some()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
+                    return Err(McpError::Cancelled("等待 MCP server 响应".into()));
+                }
+                if std::time::Instant::now() >= idle_deadline {
+                    return Err(McpError::Connect("MCP server 读取超时".into()));
+                }
+            }
             Err(e) => return Err(McpError::Connect(format!("MCP server 读取失败: {e}"))),
         }
     }
@@ -205,8 +245,8 @@ pub fn get_text(url: &str) -> Result<String, String> {
     use std::io::{Read, Write as _};
 
     let parsed = parse_url(url).map_err(|e| format!("url 非法: {e}"))?;
-    let mut stream =
-        connect_stream(&parsed, Duration::from_secs(30)).map_err(|e| format!("连接失败: {e}"))?;
+    let mut stream = connect_stream(&parsed, Duration::from_secs(30), Duration::from_secs(30))
+        .map_err(|e| format!("连接失败: {e}"))?;
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/yaml, application/json\r\nConnection: close\r\n\r\n",
         parsed.path, parsed.host

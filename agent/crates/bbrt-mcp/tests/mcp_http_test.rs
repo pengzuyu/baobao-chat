@@ -154,6 +154,10 @@ fn respond(req: &serde_json::Value, auth: String, seen: &Seen) -> Option<String>
                 .unwrap_or_default()
                 .to_string();
             seen.obo_meta.lock().unwrap().push(obo.clone());
+            // 慢工具（取消语义测试用）：3s 后才回包
+            if params.get("name").and_then(|n| n.as_str()) == Some("slow_query") {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
             serde_json::json!({
                 "content": [{ "type": "text", "text": format!("ok auth={auth} obo={obo}") }],
                 "isError": false,
@@ -245,6 +249,59 @@ fn http_gateway_no_token_degrades_to_call_error() {
         matches!(results[0].1, Err(bbrt_mcp::McpError::Call(ref e)) if e.contains("-32001")),
         "无令牌应收到 JSON-RPC 鉴权错误: {:?}",
         results[0].1
+    );
+}
+
+/// 用户「停止」（2026-12-14）：HTTP 传输等响应期间取消旗置位即 Cancelled
+/// （此前读超时 30s 一刀切、不看旗）；不带旗的调用照常等到回包
+#[test]
+fn http_call_cancellable_stops_waiting_on_flag() {
+    let (base, _) = spawn_fake_gateway(false);
+    let cfg = McpServerConfig {
+        name: "corp".into(),
+        transport: TransportConfig::Http {
+            base_url: base,
+            headers: vec![],
+            audience: Some("bbc-corp".into()),
+        },
+        audience: Some("bbc-corp".into()),
+        meta: None,
+    };
+    let tokens: bbrt_mcp::TokenProvider = Arc::new(|_: &str| Some("obo-token-7".into()));
+    let (client, results) = McpClient::connect(&[cfg], tokens, std::sync::Arc::new(Vec::new));
+    assert!(results[0].1.is_ok(), "握手应成功: {:?}", results);
+
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setter = {
+        let flag = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let started = std::time::Instant::now();
+    let err = client
+        .call_cancellable(
+            "mcp.corp.slow_query",
+            serde_json::json!({"keyword": "架构"}),
+            Some(&flag),
+        )
+        .unwrap_err();
+    setter.join().unwrap();
+    assert!(matches!(err, bbrt_mcp::McpError::Cancelled(_)), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "置旗后应立即放弃等待，实际 {:?}",
+        started.elapsed()
+    );
+    // 同一连接后续调用照常（取消不动连接态）
+    let out = client
+        .call("mcp.corp.kb_query", serde_json::json!({"keyword": "架构"}))
+        .unwrap();
+    assert!(
+        out.text.contains("ok auth=Bearer obo-token-7"),
+        "{}",
+        out.text
     );
 }
 

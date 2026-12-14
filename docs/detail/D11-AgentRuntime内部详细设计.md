@@ -510,6 +510,13 @@ function execute_pipeline(session, call):
   emit(tool.result, ok, summary, truncated, exit_code, durationMs)
 ```
 
+**用户「停止」时的在途工具**（2026-12-14 用户报修「有工具在执行时会话停不下来」）：此前只有 run_command 看取消旗（2026-12-03），回合线程对其余工具是同步 `tools.execute` 干等——MCP 调用/http_fetch 要等 30s 超时或服务端回包、看图要等模型调用结束，按「停止」只是把旗立起来，回合要等工具自己返回才收口。现在分两层：
+
+- **回合层**（`executor::execute_interruptibly`，主回合与子 agent 工具段同口径）：除 run_command（自带取消，等它杀完进程把 exit 码/部分输出如实入史）外的工具在工作线程执行，回合线程只等——旗置位即不再等，回 `Blocked{8002, "[用户停止] <tool> 已中止（已运行 Ns）；已发出的调用会在后台自然结束，结果不再回填"}`，事件/WAL/历史与 run_command 取消同形，回合按中断收口。被放弃的线程跑完即丢弃结果；**本层只保证回合不等它，已发出的调用（MCP 请求已到服务端、curl 已在跑）会在后台自然结束**——各工具能真中止的自己负责。
+- **MCP 层**（`McpClient::call_cancellable`，pipeline 对 `mcp.*` 工具带取消旗）：连接表被别的会话占用时轮询等锁、stdio 等响应按 100ms 切片、HTTP 读响应按 250ms 切片，片间查旗——置位即 `McpError::Cancelled`（stdio 先给 server 发 `notifications/cancelled`，支持的 server 据此停工），释放连接锁、不等 30s 超时；pipeline 把它映射成 `[用户停止] MCP 调用已取消：…`（8002，不喂错误教训连击）。迟到的响应按乱序响应入缓冲，不串到后续请求。
+
+http_fetch（沙箱 curl ≤30s）与 vision_analyze（模型调用）未做真中止——由回合层兜底，后台跑完自然结束。
+
 只读并行：read_file/list_dir/glob_files/grep_files/kb_query/doc_read 且 parallel_safe → 可交子 Agent（§7）或并行分发；修改类一律主循环串行（08 §4.5）。修改类首次执行前：`git_snapshot()` → checkpoint.created(pre-edit)（同批共用，间隔 >5min 或跨任务再建，08 §4.4）。
 
 ## 7. 子 Agent 调度器（session/loop_runner + tools/dispatcher）

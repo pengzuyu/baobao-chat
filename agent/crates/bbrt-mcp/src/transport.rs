@@ -18,12 +18,16 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::call::TokenProvider;
 use crate::http::{parse_url, post_json, HttpResponse, ParsedUrl};
 use crate::McpError;
+
+/// stdio 可取消等待的切片长度（用户「停止」的最长反应延迟）
+const STDIO_CANCEL_SLICE: Duration = Duration::from_millis(100);
 
 /// 用户级凭据提供者（D47 §1.3）：HTTP headers `${SECRET:key}` 逐请求替换用——
 /// 每次调用现读 `eco/secrets.env`（无缓存，文件改了下一次请求即新值，零重启）。
@@ -123,8 +127,26 @@ pub trait Transport: Send {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, McpError>;
+    /// 带取消旗的请求（用户「停止」，2026-12-14）：等响应期间周期查旗，置位即
+    /// 放弃等待返回 [`McpError::Cancelled`]（迟到的响应按乱序响应入缓冲，不串
+    /// 到后续请求）。缺省忽略旗转 [`Self::request`]（测试假件/不支持切片等待的传输）
+    fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, McpError> {
+        let _ = cancel;
+        self.request(method, params, timeout)
+    }
     /// 发通知（无 id，不等响应）
     fn notify(&mut self, method: &str, params: serde_json::Value) -> Result<(), McpError>;
+}
+
+/// 取消旗置位判定
+fn cancel_requested(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed))
 }
 
 /// stdio JSON-RPC 传输（行式；请求-响应按 id 配对）
@@ -193,6 +215,29 @@ impl StdioTransport {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value, McpError> {
+        self.request_inner(method, params, timeout, None)
+    }
+
+    /// 可取消请求：等待切片（≤[`STDIO_CANCEL_SLICE`]）之间查旗，置位即放弃
+    /// 等待——先给 server 发 `notifications/cancelled`（MCP 标准取消通知；
+    /// 支持的 server 据此停工，不支持的忽略），再回 [`McpError::Cancelled`]
+    pub fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, McpError> {
+        self.request_inner(method, params, timeout, cancel)
+    }
+
+    fn request_inner(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, McpError> {
         self.next_id += 1;
         let id = self.next_id;
         let frame = serde_json::json!({
@@ -211,16 +256,29 @@ impl StdioTransport {
 
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            if wait.is_zero() {
+            if cancel_requested(cancel) {
+                let _ = self.notify(
+                    "notifications/cancelled",
+                    serde_json::json!({ "requestId": id }),
+                );
+                return Err(McpError::Cancelled(format!("{method} 已取消")));
+            }
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() {
                 return Err(McpError::Timeout(format!("{method} 响应超时")));
             }
-            let line = self.lines.recv_timeout(wait).map_err(|e| match e {
-                RecvTimeoutError::Timeout => McpError::Timeout(format!("{method} 响应超时")),
-                RecvTimeoutError::Disconnected => {
-                    McpError::Connect("MCP server 已退出/连接断开".into())
+            // 无取消语义=一次等到死线（旧行为）；带旗=切片等待，片间回来看旗
+            let wait = match cancel {
+                Some(_) => remain.min(STDIO_CANCEL_SLICE),
+                None => remain,
+            };
+            let line = match self.lines.recv_timeout(wait) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(McpError::Connect("MCP server 已退出/连接断开".into()))
                 }
-            })?;
+            };
             let v: serde_json::Value = serde_json::from_str(&line)
                 .map_err(|e| McpError::Protocol(format!("响应行非法 JSON: {e}")))?;
             match v.get("id").and_then(|x| x.as_u64()) {
@@ -273,6 +331,16 @@ impl Transport for StdioTransport {
         timeout: Duration,
     ) -> Result<serde_json::Value, McpError> {
         StdioTransport::request(self, method, params, timeout)
+    }
+
+    fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, McpError> {
+        StdioTransport::request_cancellable(self, method, params, timeout, cancel)
     }
 
     fn notify(&mut self, method: &str, params: serde_json::Value) -> Result<(), McpError> {
@@ -352,56 +420,13 @@ impl HttpTransport {
         (bearer, extra)
     }
 
-    fn exchange(
-        &self,
-        frame: &serde_json::Value,
-        timeout: Duration,
-    ) -> Result<HttpResponse, McpError> {
-        let (bearer, extra) = self.effective();
-        post_json(
-            &self.url,
-            bearer.as_deref(),
-            &extra,
-            self.session_id.as_deref(),
-            &frame.to_string(),
-            timeout,
-        )
-    }
-}
-
-/// SSE（`text/event-stream`）应答解析：逐事件块提 `data:` 行（块内多行 data
-/// 以 `\n` 拼接——SSE 规范语义），整块 JSON 解析为 JSON-RPC 帧。
-/// 注释行（`:` 开头，常见 heartbeat `: ping`）与 event:/id:/retry: 字段忽略；
-/// data 非 JSON 的块跳过（防御异常 server；规范上 data 恒为 JSON-RPC 消息）。
-/// 返回流中全部成功解析的帧，配对（按 id 取响应）由调用方做。
-fn parse_sse_frames(body: &str) -> Vec<serde_json::Value> {
-    // 行终止归一（SSE 允许 CRLF/LF/CR 三态，块分隔相应为空行）
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    let mut frames = Vec::new();
-    for block in normalized.split("\n\n") {
-        let mut data: Vec<&str> = Vec::new();
-        for line in block.split('\n') {
-            if let Some(rest) = line.strip_prefix("data:") {
-                // 冒号后至多一个可选空格属于语法分隔，剥离一次
-                data.push(rest.strip_prefix(' ').unwrap_or(rest));
-            }
-        }
-        if data.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str(&data.join("\n")) {
-            frames.push(v);
-        }
-    }
-    frames
-}
-
-impl Transport for HttpTransport {
-    fn request(
+    /// 请求-响应（id 递增配对；cancel=用户「停止」旗，None=不可取消）
+    fn request_inner(
         &mut self,
         method: &str,
         params: serde_json::Value,
         timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Result<serde_json::Value, McpError> {
         self.next_id += 1;
         let id = self.next_id;
@@ -411,7 +436,7 @@ impl Transport for HttpTransport {
             "method": method,
             "params": params,
         });
-        let resp = self.exchange(&frame, timeout)?;
+        let resp = self.exchange(&frame, timeout, cancel)?;
         if !(200..=299).contains(&resp.status) {
             return Err(McpError::Connect(format!(
                 "MCP 网关 HTTP {}: {}",
@@ -450,6 +475,73 @@ impl Transport for HttpTransport {
         Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
     }
 
+    fn exchange(
+        &self,
+        frame: &serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<HttpResponse, McpError> {
+        let (bearer, extra) = self.effective();
+        post_json(
+            &self.url,
+            bearer.as_deref(),
+            &extra,
+            self.session_id.as_deref(),
+            &frame.to_string(),
+            timeout,
+            cancel,
+        )
+    }
+}
+
+/// SSE（`text/event-stream`）应答解析：逐事件块提 `data:` 行（块内多行 data
+/// 以 `\n` 拼接——SSE 规范语义），整块 JSON 解析为 JSON-RPC 帧。
+/// 注释行（`:` 开头，常见 heartbeat `: ping`）与 event:/id:/retry: 字段忽略；
+/// data 非 JSON 的块跳过（防御异常 server；规范上 data 恒为 JSON-RPC 消息）。
+/// 返回流中全部成功解析的帧，配对（按 id 取响应）由调用方做。
+fn parse_sse_frames(body: &str) -> Vec<serde_json::Value> {
+    // 行终止归一（SSE 允许 CRLF/LF/CR 三态，块分隔相应为空行）
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    let mut frames = Vec::new();
+    for block in normalized.split("\n\n") {
+        let mut data: Vec<&str> = Vec::new();
+        for line in block.split('\n') {
+            if let Some(rest) = line.strip_prefix("data:") {
+                // 冒号后至多一个可选空格属于语法分隔，剥离一次
+                data.push(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        if data.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str(&data.join("\n")) {
+            frames.push(v);
+        }
+    }
+    frames
+}
+
+impl Transport for HttpTransport {
+    fn request(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, McpError> {
+        self.request_inner(method, params, timeout, None)
+    }
+
+    /// 可取消请求：响应读取切片之间查旗，置位即 [`McpError::Cancelled`]
+    fn request_cancellable(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<serde_json::Value, McpError> {
+        self.request_inner(method, params, timeout, cancel)
+    }
+
     fn notify(&mut self, method: &str, params: serde_json::Value) -> Result<(), McpError> {
         let frame = serde_json::json!({
             "jsonrpc": "2.0",
@@ -457,7 +549,7 @@ impl Transport for HttpTransport {
             "params": params,
         });
         // 通知不配对响应：HTTP 2xx（202 Accepted）即送达
-        let resp = self.exchange(&frame, Duration::from_secs(30))?;
+        let resp = self.exchange(&frame, Duration::from_secs(30), None)?;
         if !(200..=299).contains(&resp.status) {
             return Err(McpError::Connect(format!(
                 "MCP 网关通知 HTTP {}",

@@ -2,6 +2,7 @@
 //! initialized 通知、工具发现入口。传输经 [`Transport`] trait 双形态：
 //! stdio 子进程 / 远程 HTTP 网关（Http 传输持 TokenProvider 逐请求注入 Bearer）。
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::call::TokenProvider;
@@ -111,11 +112,14 @@ impl McpConnection {
             .collect())
     }
 
-    /// tools/call（工具名已在 params.name；由 call::call_tool 组装完整参数）
+    /// tools/call（工具名已在 params.name；由 call::call_tool 组装完整参数）。
+    /// `cancel`=用户「停止」旗：置位即 [`McpError::Cancelled`]
     pub fn request_call(
         &mut self,
         params: serde_json::Value,
+        cancel: Option<&AtomicBool>,
     ) -> Result<serde_json::Value, McpError> {
-        self.transport.request("tools/call", params, CALL_TIMEOUT)
+        self.transport
+            .request_cancellable("tools/call", params, CALL_TIMEOUT, cancel)
     }
 }

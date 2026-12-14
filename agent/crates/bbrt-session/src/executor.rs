@@ -5,6 +5,8 @@
 use bbrt_sec::gate::PermissionMode;
 use bbrt_sec::memory::GrantScope;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 /// 一次工具调用（args 为模型产出的 JSON 字符串）
 #[derive(Debug, Clone)]
@@ -18,7 +20,9 @@ pub struct ToolInvocation {
     /// 执行（run_command 子进程等待等）期间分片轮询此旗，置位即终止执行提前
     /// 返回；None=调用方无取消语义（测试桩/专家执行体）。主回合传
     /// SessionRunner.interrupted（与 manager.interrupt_flag 同一 Arc），子 agent
-    /// 传自身 cancelled 旗（hub Cancel 消息经 drain 泵置位）
+    /// 传自身 cancelled 旗（hub Cancel 消息经 drain 泵置位）。看的执行：pipeline
+    /// run_command 分片轮询杀进程、MCP 调用经 McpClient::call_cancellable 断开
+    /// 等待；不看旗的阻塞型工具由 [`execute_interruptibly`] 在回合层兜底
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -67,6 +71,69 @@ pub enum ToolOutcome {
         code: u32,
         summary: String,
     },
+}
+
+/// 同步工具的可中断等待（2026-12-14 用户报修「有工具在执行时会话停不下来」）：
+/// 回合线程此前直接 `tools.execute` 同步等它返回——能看取消旗的只有 run_command
+/// （自带分片轮询杀进程），MCP 调用/http_fetch/看图等阻塞型工具不看旗，按
+/// 「停止」要等它自然返回（stdio/HTTP 30s 超时、看图 60s）。现在把执行放到
+/// 工作线程、回合线程只负责等：旗置位即不再等，回「用户停止」口径的 Blocked
+/// （与 run_command 取消同形：8002 + `[用户停止]` 前缀，事件/WAL/历史零改动），
+/// 回合照常按中断收口。被放弃的线程跑完即丢弃结果——**已发出的调用会在后台
+/// 自然结束**（MCP 请求已到服务端、curl 已在跑），本层只保证回合不等它；
+/// 各工具自身能真中止的仍自己做（run_command 杀进程、MCP 传旗断开等待）。
+///
+/// `run_command` 不走线程等待：它自带取消（SIGINT→SIGKILL 并回传部分输出），
+/// 等它落定才能把 exit 码/部分输出如实入史。
+pub fn execute_interruptibly(
+    tools: &Arc<dyn ToolExecutor>,
+    mode: PermissionMode,
+    call: &ToolInvocation,
+    interrupt: &AtomicBool,
+) -> ToolOutcome {
+    if call.name == "run_command" {
+        return tools.execute(mode, call);
+    }
+    const SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    let worker = Arc::clone(tools);
+    let owned = call.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<ToolOutcome>();
+    let spawned = std::thread::Builder::new()
+        .name(format!("bbc-tool-{}", owned.name))
+        .spawn(move || {
+            let _ = tx.send(worker.execute(mode, &owned));
+        });
+    if spawned.is_err() {
+        // 线程起不来（系统资源）：回落同步执行，行为与改动前一致
+        return tools.execute(mode, call);
+    }
+    // JoinHandle 丢弃=detach：被放弃的工具线程跑完自然结束（各工具自带超时）
+    drop(spawned);
+    loop {
+        match rx.recv_timeout(SLICE) {
+            Ok(outcome) => return outcome,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if interrupt.load(std::sync::atomic::Ordering::Relaxed) {
+                    return ToolOutcome::Blocked {
+                        code: 8002,
+                        summary: format!(
+                            "[用户停止] {} 已中止（已运行 {}s）；已发出的调用会在后台自然结束，结果不再回填",
+                            call.name,
+                            started.elapsed().as_secs()
+                        ),
+                    };
+                }
+            }
+            // 工作线程 panic（execute 内 catch_unwind 之外的路径）：按内部错误收口
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return ToolOutcome::Blocked {
+                    code: 8027,
+                    summary: format!("工具 {} 执行线程异常退出（8027）", call.name),
+                };
+            }
+        }
+    }
 }
 
 /// 工具执行器：bbrt-tools 的 ToolRegistry 实现本 trait

@@ -59,6 +59,40 @@ fn stdio_call_has_no_identity_injection() {
     assert!(!out.is_error);
 }
 
+/// 用户「停止」（2026-12-14）：取消旗置位即不等响应（此前 stdio 调用不看旗，
+/// 要等 30s 超时）；迟到的响应按乱序入缓冲，不串到后续请求
+#[test]
+fn call_cancellable_stops_waiting_on_flag() {
+    let (client, results) = McpClient::connect(&[fake_server_cfg()], no_token(), std::sync::Arc::new(Vec::new));
+    assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setter = {
+        let flag = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    let started = std::time::Instant::now();
+    let err = client
+        .call_cancellable(
+            "mcp.fake.slow_echo",
+            serde_json::json!({"text": "x"}),
+            Some(&flag),
+        )
+        .unwrap_err();
+    assert!(matches!(err, McpError::Cancelled(_)), "{err:?}");
+    setter.join().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "置旗后应立即放弃等待，实际 {:?}",
+        started.elapsed()
+    );
+    // 迟到的 slow_echo 回包（id 配对不上）入缓冲：后续请求照常配对
+    let out = client.call("mcp.fake.echo", serde_json::json!({"text": "after"})).unwrap();
+    assert_eq!(out.text, "echo:after obo:none");
+}
+
 /// 归因身份（act）：call_as 携带 expert 归因（bbcAct 注入——fake server 不回显，仅验通路不炸）。
 #[test]
 fn call_with_expert_attribution() {

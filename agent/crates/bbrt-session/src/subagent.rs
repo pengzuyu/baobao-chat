@@ -570,9 +570,12 @@ pub fn run_probe(
             let exec_started = std::time::Instant::now();
             // 结构化落定（2026-12-12 与主 tool.result 同口径）：exit 码/截断标记/
             // 拦截码进 trace 供工具卡头行与红条展示——此前只回 ok+摘要，终端命令
-            // 非零退出看不出、被拦只显「失败」
+            // 非零退出看不出、被拦只显「失败」。可中断等待（2026-12-14）：取消旗
+            // 置位即不再等阻塞型工具（MCP/http_fetch），run_command 仍等它杀进程落定
             let (ok, summary, exit_code, truncated, blocked_code) =
-                match ctx.tools.execute(ctx.mode, &call) {
+                match crate::executor::execute_interruptibly(
+                    &ctx.tools, ctx.mode, &call, &cancelled,
+                ) {
                     ToolOutcome::Ok {
                         summary,
                         truncated,

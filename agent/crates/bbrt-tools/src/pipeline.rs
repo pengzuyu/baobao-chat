@@ -775,7 +775,10 @@ impl ToolExecutor for PipelineExecutor {
                             // 2026-12-02：MCP 调用此前恒报 0ms（duration 硬编码），UI 工具卡
                             // 耗时完全失真——计时与内建工具同口径
                             let started = std::time::Instant::now();
-                            let result = client.call(&call.name, args);
+                            // 用户「停止」（2026-12-14）：取消旗随行——此前 MCP 调用
+                            // 不看旗，按停止要等 30s 超时或服务端回包
+                            let result =
+                                client.call_cancellable(&call.name, args, call.cancel.as_deref());
                             let duration_ms = started.elapsed().as_millis() as u64;
                             match result {
                                 Ok(out) => Ok(ExecOutput {
@@ -784,6 +787,17 @@ impl ToolExecutor for PipelineExecutor {
                                     exit_code: Some(i32::from(out.is_error)),
                                     duration_ms,
                                 }),
+                                // 用户停止=流程控制结果（与 run_command 取消同口径：8002 +
+                                // [用户停止] 前缀；不喂错误教训连击）
+                                Err(e) if e.is_cancelled() || cancel_requested(call) => {
+                                    Err(ToolBlock {
+                                        code: CODE_NO_PERMISSION_POINT,
+                                        message: format!(
+                                            "[用户停止] MCP 调用已取消：{}（已等待 {}ms）",
+                                            call.name, duration_ms
+                                        ),
+                                    })
+                                }
                                 Err(e) => Err(ToolBlock {
                                     code: CODE_NO_PERMISSION_POINT,
                                     message: format!("MCP 调用失败（{e}）"),
