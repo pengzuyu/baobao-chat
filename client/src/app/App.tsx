@@ -425,7 +425,7 @@ export function App() {
         {/* 知识库（D07 阶段一务实版）：空间/摄入/检索三合一最小可用页 */}
         {/* kb/* 单条 splat：/kb 与 /kb/d/:id 同组件零重挂（tab 切换不销毁壳/树/首页，
             双路由版本切 tab 整壳重挂——真机「打开文章整页卡死」根因）；search/my/s 静态段优先匹配 */}
-        {/* 知识库（2026-11-26 全员试用收口）：一级导航点击弹「敬请期待」，路由整域
+        {/* 知识库（2026-11-26 全员试用收口）：一级导航入口 2026-12-27 起隐藏，路由整域
             落 ComingSoon 占位页（兜底深链/收藏/通知等历史链接）；原页面组件原样包在
             children 内（不渲染零副作用、import 保持活跃），恢复=去掉 ComingSoon 包裹 */}
         <Route path="/kb/*" element={<ComingSoon feature="知识库"><KbShellPage /></ComingSoon>} />

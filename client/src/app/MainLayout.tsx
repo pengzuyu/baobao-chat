@@ -5,8 +5,8 @@
  *   label 内自定义 Flex vertical；itemHeight 放宽、itemPaddingInline 归零经
  *   ConfigProvider components.Menu 覆写；未读 Badge 叠图标右上；选中态由 antdThemeFrom
  *   的 components.Menu 显式覆写（D27 修订2））
- * - 品牌 Logo + 消息/通知/知识库/邮件/Agent/管理 + 头像菜单；管理项按权限动态显隐；
- *   专家/应用入口 2026-11-12 起暂时隐藏
+ * - 品牌 Logo + 消息/通知/邮件/Agent/管理 + 头像菜单；管理项按权限动态显隐；
+ *   专家/应用入口 2026-11-12 起、知识库入口 2026-12-27 起暂时隐藏
  * - 插件视图入口（D45 §5.2，2026-12-08）：带界面的插件在固定项之后、分隔线下并进左栏；
  *   可见性三层合成（管理员 > 用户偏好 > 清单），栏内插件入口合计 ≤3 个，超出时栏内放
  *   优先级最高的 2 项 + 「应用」入口。没装带视图的插件时，左栏与改动前一致
@@ -21,7 +21,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
 import { Alert, Badge, ConfigProvider, Dropdown, Flex, Layout, Menu, message, theme, type MenuProps } from 'antd';
-import { Bell, Bot, BookUser, BrainCircuit, Check, Gauge, LayoutGrid, Mail, MessageCircle, Pin, PinOff } from 'lucide-react';
+import { Bell, Bot, BookUser, Check, Gauge, LayoutGrid, Mail, MessageCircle, Pin, PinOff } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { isTauriHost, useAuthStore } from '../features/auth/store/auth';
 import { useImStore } from '../features/im/store/im';
@@ -55,8 +55,6 @@ interface NavItem {
   to: string;
   icon: LucideIcon;
   label: string;
-  /** 敬请期待占位（2026-11-26 试用收口）：入口保留可见，点击仅提示不进入 */
-  soon?: boolean;
 }
 
 /** 一级导航（D01 §4.1；管理项按权限动态显隐） */
@@ -67,9 +65,9 @@ function useNavItems(): NavItem[] {
   // 通讯录（M2，2026-11-12 用户裁决：全员可见——组织树+成员浏览/找人发消息）
   { to: '/contacts', icon: BookUser, label: t('nav.contacts') },
   { to: '/notifications', icon: Bell, label: t('nav.notification') },
-  // 2026-11-26 全员试用收口：知识库暂不开放（入口保留，点击弹「敬请期待」不跳转；
-  // 路由整域落 ComingSoon 占位页见 App.tsx）。恢复=删除下方 soon 标记与 onClick 拦截
-  { to: '/kb', icon: BrainCircuit, label: t('nav.kb'), soon: true },
+  // 知识库入口 2026-12-27 用户指示隐藏（此前 2026-11-26 起为「敬请期待」占位）；路由整域
+  // 仍落 ComingSoon 占位页兜底深链（App.tsx）。恢复=取消注释即可
+  // { to: '/kb', icon: BrainCircuit, label: t('nav.kb') },
   { to: '/mail', icon: Mail, label: t('nav.mail') },
   { to: '/agent', icon: Bot, label: t('nav.agent') },
   // 2026-11-12 用户指示先隐藏，恢复时取消注释即可（路由保留可直接深链访问）
@@ -390,15 +388,7 @@ export function MainLayout() {
               mode="inline"
               inlineIndent={0} /* 根因修复：rc-menu 对 inline 根级项注入内联 paddingLeft=level×24px（盖过 itemPaddingInline 令牌），致内容右顶+左侧留白、56px 下挤压重叠 */
               selectedKeys={selectedKey ? [selectedKey] : []}
-              onClick={({ key }) => {
-                // 敬请期待占位（2026-11-26 知识库试用收口）：入口保留可见，点击仅提示
-                // 不跳转（路由整域落 ComingSoon 占位页兜底深链）；恢复=删除 soon 标记
-                if (navItems.find((i) => i.to === key)?.soon) {
-                  message.info('敬请期待');
-                  return;
-                }
-                navigate(key);
-              }}
+              onClick={({ key }) => navigate(key)}
               items={menuItems}
               style={{
                 flex: 1,
