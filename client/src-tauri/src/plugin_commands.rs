@@ -423,6 +423,13 @@ pub(crate) fn scan_local_plugins(plugins_dir: &std::path::Path) -> Vec<Value> {
     let Ok(rd) = fs::read_dir(plugins_dir) else {
         return vec![];
     };
+    // 契约键值同住 eco/secrets.env（2026-12-27 收敛）——读一次供各插件统计已填数
+    let pool: HashMap<String, String> = plugins_dir
+        .parent()
+        .map(|eco| crate::agent_bridge::read_secrets_env(&eco.join("secrets.env")))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut ids: Vec<String> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
@@ -431,14 +438,20 @@ pub(crate) fn scan_local_plugins(plugins_dir: &std::path::Path) -> Vec<Value> {
         .collect();
     ids.sort();
     ids.iter()
-        .filter_map(|id| local_plugin_summary(&plugins_dir.join(id), id))
+        .filter_map(|id| local_plugin_summary(&plugins_dir.join(id), id, Some(&pool)))
         .collect()
 }
 
 /// 单个本机插件概览：activeVersion 为空=未安装（卸载保留配置的骨架目录、
 /// state 缺失或损坏）→ None。版本目录缺失仍算已装（Agent 装配不上，但用户
-/// 要能看见并有入口清掉）——清单/README 降级空值
-pub(crate) fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Value> {
+/// 要能看见并有入口清掉）——清单/README 降级空值。
+/// pool=secrets.env 键值表（调用方读一次共享）；configTotal/configSet=契约键
+/// 总数与已填数（2026-12-27 配置状态卡片直出，抽屉不再出配置区）
+pub(crate) fn local_plugin_summary(
+    root: &std::path::Path,
+    plugin_id: &str,
+    pool: Option<&HashMap<String, String>>,
+) -> Option<Value> {
     let state = read_state(root);
     let active = state
         .get("activeVersion")
@@ -448,6 +461,17 @@ pub(crate) fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Va
         return None;
     }
     let ver_dir = root.join(active);
+    let contract = contract_keys(&ver_dir);
+    let (config_total, config_set) = match pool {
+        Some(p) => (
+            contract.len(),
+            contract
+                .iter()
+                .filter(|k| p.get(*k).is_some_and(|v| !v.is_empty()))
+                .count(),
+        ),
+        None => (0, 0),
+    };
     Some(json!({
         "pluginId": plugin_id,
         "enabled": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -455,6 +479,8 @@ pub(crate) fn local_plugin_summary(root: &PathBuf, plugin_id: &str) -> Option<Va
         "versions": installed_versions(root),
         "manifest": local_manifest(&ver_dir, plugin_id, active),
         "readme": read_local_readme(&ver_dir),
+        "configTotal": config_total,
+        "configSet": config_set,
     }))
 }
 
@@ -1404,6 +1430,8 @@ mod tests {
             &plugins.join("demo-helper/plugin-state.json"),
             r#"{"activeVersion":"1.2.3","enabled":false}"#,
         );
+        // 契约键值住 eco/secrets.env（scan 从 plugins 父目录读）——base_url 已填、api_key 未填
+        put(&plugins.join("../secrets.env"), "base_url=https://x.example.com\n");
 
         let list = scan_local_plugins(&plugins);
         assert_eq!(list.len(), 1);
@@ -1423,6 +1451,8 @@ mod tests {
         assert_eq!(m["netAllow"], json!(["10.0.0.1"]));
         assert_eq!(m["configKeys"], json!(["api_key", "base_url"]));
         assert_eq!(m["configSecrets"], json!(["api_key"]));
+        assert_eq!(s["configTotal"], 2, "契约键总数=清单声明 ∪ mcp 引用");
+        assert_eq!(s["configSet"], 1, "已填数=secrets.env 回读");
         assert_eq!(m["usesIdentity"], true);
         assert_eq!(m["authAudiences"], json!(["https://a.example.com/mcp"]));
         let _ = fs::remove_dir_all(&plugins);

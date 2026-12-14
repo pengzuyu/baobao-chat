@@ -1,6 +1,6 @@
 /**
  * 插件页（D22 §4 / 批次 L2）：市场（检索/筛选/安装/更新）+ 已安装（启禁/卸载）
- * + 详情抽屉（组件清单/权限声明/版本线/配置表单）。
+ * + 详情抽屉（组件清单/权限声明/版本线——配置不进详情：卡片直出状态+专门对话框）。
  * 技能=单组件插件，本页为技能市场超集（SkillTab 已删并入；旧 /eco/skills 接口保留）。
  * 装配生效（skills 注入/MCP 工具面）随 L3——安装后提示重启会话兜底。
  * 插件视图（D45，2026-12-08）：带界面的插件——徽章「界面」、筛选「带界面」、安装确认的视图区
@@ -240,9 +240,8 @@ export function PluginPage() {
   const [localPlugins, setLocalPlugins] = useState<LocalPlugin[]>([]);
   // 服务端安装记录是否加载成功（失败时无从判断某条是否「仅本机」，不贴标签）
   const [serverOk, setServerOk] = useState(true);
-  // 通用配置页（弹窗）：卡片「配置」直达，不再进详情翻到底
+  // 通用配置页（弹窗）：卡片「配置」直达（状态卡片直出，配置不进详情抽屉）
   const [configModalFor, setConfigModalFor] = useState<PluginEntry | null>(null);
-  // 配置表单（抽屉摘要用）
   const searchTimer = useRef<number | null>(null);
   const queryClient = useQueryClient();
 
@@ -536,20 +535,6 @@ export function PluginPage() {
     searchTimer.current = window.setTimeout(() => setQ(value), 300);
   };
 
-  // 配置表单 keys（2026-11-25 拍板自动发现）：清单声明 configKeys ∪ mcp 定义
-  // 实际引用的 ${CONFIG:key}；secret = 清单 configSecrets ∪ headers 引用发现
-  const configFormKeys = useMemo(() => {
-    const declared = detail?.plugin.manifest?.configKeys ?? [];
-    const declaredSecrets = detail?.plugin.manifest?.configSecrets ?? [];
-    const out: { key: string; secret: boolean }[] = declared.map((key) => ({
-      key,
-      secret: declaredSecrets.includes(key),
-    }));
-    for (const d of local?.discoveredConfigKeys ?? []) {
-      if (!declared.includes(d.key)) out.push(d);
-    }
-    return out;
-  }, [detail, local]);
 
   // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）——恒=清单 url
   // （2026-12-27：MCP 包定死，服务地址覆盖废止）
@@ -566,12 +551,6 @@ export function PluginPage() {
     [local],
   );
 
-  // 平台凭证快捷填充（2026-11-26）：仅插件含 HTTP MCP server 时可见
-  // （stdio 无令牌拍板不变——占位在 env/args 一律剥空）
-  const hasHttpServer = useMemo(
-    () => (local?.mcpServers ?? []).some((sv) => sv.kind === 'http'),
-    [local],
-  );
   // 详情「视图」清单：已装的取本机清单（带图标，可直接打开）；没装的取服务端快照（只展示）
   const detailLocal = detail ? localById.get(detail.plugin.plugin_id) : undefined;
   const localUi = detailLocal?.activeVersion ? detailLocal.manifest.ui : undefined;
@@ -868,6 +847,22 @@ export function PluginPage() {
                   </Typography.Paragraph>
                 ) : null}
                 <BadgeTags e={e} />
+                {/* 配置状态卡片直出（2026-12-27）：契约键已填/总数，点「配置」进专门对话框补填 */}
+                {(() => {
+                  const lp = e.installed && onDevice ? localById.get(e.plugin_id) : undefined;
+                  if (!lp?.configTotal) return null;
+                  const ready = (lp.configSet ?? 0) >= lp.configTotal;
+                  return (
+                    <Typography.Text
+                      type={ready ? 'secondary' : 'warning'}
+                      style={{ fontSize: 12, display: 'block', marginTop: 2 }}
+                      data-testid={`bbc-plugin-config-status-${e.plugin_id}`}
+                    >
+                      配置 {lp.configSet ?? 0}/{lp.configTotal}
+                      {ready ? ' · 就绪' : ' · 待填'}
+                    </Typography.Text>
+                  );
+                })()}
                 <Space size={8} wrap style={{ marginTop: 8 }}>
                   {!e.installed || e.has_update || missingOnDevice ? (
                     <Button
@@ -1164,25 +1159,6 @@ export function PluginPage() {
               />
             </div>
 
-            {configFormKeys.length || hasHttpServer ? (
-              <div>
-                <Typography.Text strong>配置</Typography.Text>
-                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 4, marginBottom: 8 }}>
-                  {configFormKeys.length
-                    ? `${configFormKeys.length} 项配置（认证 / 环境变量 / 基础分区展示${hasHttpServer ? '；含 MCP 服务地址与身份调用' : ''}）`
-                    : 'MCP 服务地址与身份调用'}
-                </Typography.Paragraph>
-                <Button
-                  variant="secondary"
-                  icon={<Settings2 size={12} />}
-                  onClick={() => setConfigModalFor(detail.plugin)}
-                  data-testid="bbc-plugin-config-open"
-                >
-                  打开配置
-                </Button>
-              </div>
-            ) : null}
-
             <div>
               <Typography.Text strong>版本</Typography.Text>
               <List
@@ -1210,7 +1186,8 @@ export function PluginPage() {
         manifest={configModalFor?.manifest ?? null}
         onClose={() => setConfigModalFor(null)}
         onSaved={() => {
-          // 抽屉开着时刷新本机态（配置摘要/身份开关随之）
+          // 卡片配置状态（localPlugins）与抽屉身份开关态都要跟着刷新
+          void fetchLocalPlugins().then(setLocalPlugins);
           if (detail) {
             fetchLocalState(detail.plugin.plugin_id)
               .then((s) => setLocal(s))

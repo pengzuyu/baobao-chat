@@ -354,6 +354,9 @@ export interface LocalPlugin {
   readme?: string;
   /** 「从本地目录加载」的来源目录（D45 §6.5）：有值=当前用的是这个目录而不是已装副本 */
   devSource?: string;
+  /** 配置状态（2026-12-27 卡片直出）：契约键总数与 secrets.env 已填数 */
+  configTotal?: number;
+  configSet?: number;
 }
 
 // ---- 服务端调用 ----
