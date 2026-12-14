@@ -181,6 +181,17 @@ pub struct EventCenter {
     state: Mutex<EventState>,
     /// 编译期注入的 BBC 服务端 host（webhook 前缀选「发往服务端出口」网卡用）
     gateway_host: Option<String>,
+    /// 监听线程实际状态（事件中心「切换中…→已生效」判定）：配置现读 ≠ 已绑定——改 listen
+    /// 后监听线程要等空闲轮询才发现、释放端口再重绑，期间 bound 仍是旧地址
+    listener: Mutex<ListenerStatus>,
+}
+
+#[derive(Default)]
+struct ListenerStatus {
+    /// 当前实际绑定的地址（启动未绑定/重绑中为 None）
+    bound: Option<String>,
+    /// 最近一次 bind 失败的（地址, 原因）；绑定成功即清
+    error: Option<(String, String)>,
 }
 
 struct EventState {
@@ -205,6 +216,7 @@ impl EventCenter {
                 dedup: HashMap::new(),
             }),
             gateway_host,
+            listener: Mutex::new(ListenerStatus::default()),
         }
     }
 
@@ -403,6 +415,27 @@ impl EventCenter {
     /// 监听地址（页面展示；读当前用户配置）
     pub fn listen_addr(&self, user_dir: &std::path::Path) -> String {
         Self::load_config(user_dir).listen
+    }
+
+    /// 监听状态（事件中心展示 + 切换接收范围后等生效）：configured=配置现读，
+    /// bound=监听线程实际绑定地址（None=未绑定/重绑中），error=最近 bind 失败的地址与原因
+    pub fn listen_status(&self, user_dir: &std::path::Path) -> Value {
+        let configured = Self::load_config(user_dir).listen;
+        let st = self.listener.lock().unwrap();
+        json!({
+            "configured": configured,
+            "bound": st.bound,
+            "error": st.error.as_ref().map(|(addr, reason)| json!({ "addr": addr, "reason": reason })),
+        })
+    }
+
+    fn set_bound(&self, addr: &str) {
+        *self.listener.lock().unwrap() = ListenerStatus { bound: Some(addr.to_string()), error: None };
+    }
+
+    fn set_bind_error(&self, addr: &str, reason: &str) {
+        *self.listener.lock().unwrap() =
+            ListenerStatus { bound: None, error: Some((addr.to_string(), reason.to_string())) };
     }
 
     /// webhook 展示前缀（意图化口径，2026-12-26）：监听回环=仅本机 → 127.0.0.1；
@@ -1134,8 +1167,9 @@ fn current_listen(host: &AgentHost, center: &EventCenter) -> String {
 }
 
 /// 独立监听线程（lib.rs setup 调）：bind 配置地址，循环处理 POST /webhook/<source>。
-/// 空闲时每 5s 核对配置 listen——变了就关旧监听重绑：事件中心改地址即时生效不必重启，
-/// Windows/macOS 防火墙的授权框也在这一刻弹，用户看得见因果。
+/// 空闲时每 1s 核对配置 listen——变了就关旧监听重绑：事件中心改地址即时生效不必重启，
+/// Windows/macOS 防火墙的授权框也在这一刻弹，用户看得见因果。绑定结果（成功地址/失败
+/// 原因）记进 center.listener，事件中心据此显示「切换中…→已生效」。
 /// bind 失败（地址不存在/被占）30s 后重试；recv 出错关监听 1s 后重建
 pub fn spawn_listener(_app: tauri::AppHandle, host: std::sync::Arc<AgentHost>, center: std::sync::Arc<EventCenter>) {
     std::thread::spawn(move || loop {
@@ -1145,13 +1179,15 @@ pub fn spawn_listener(_app: tauri::AppHandle, host: std::sync::Arc<AgentHost>, c
             Ok(s) => s,
             Err(e) => {
                 crate::hlog!("[bbc-events] 监听 {addr} 失败（30s 后重试，可在事件中心改地址）: {e}");
+                center.set_bind_error(&addr, &e.to_string());
                 std::thread::sleep(std::time::Duration::from_secs(30));
                 continue;
             }
         };
+        center.set_bound(&addr);
         crate::hlog!("[bbc-events] webhook 监听 http://{addr}/webhook/<source>");
         loop {
-            match server.recv_timeout(std::time::Duration::from_secs(5)) {
+            match server.recv_timeout(std::time::Duration::from_secs(1)) {
                 Ok(Some(mut req)) => {
                     let url = req.url().to_string();
                     if !url.starts_with("/webhook/") || req.method() != &tiny_http::Method::Post {
@@ -1427,6 +1463,32 @@ mod tests {
             .import_plugin_events(&ud, "p", &json!({ "source": "gitlab" }))
             .unwrap();
         assert_eq!(r["webhookUrl"], "http://127.0.0.1:8791/webhook/gitlab");
+        let _ = std::fs::remove_dir_all(&ud);
+    }
+
+    /// 监听状态口径：配置现读 ≠ 已绑定——初始未绑定；绑定成功记地址清错误；
+    /// bind 失败记（地址, 原因）且 bound 清空（旧监听已释放）
+    #[test]
+    fn 监听状态_配置与实际绑定分离() {
+        let ud = tmp_dir("listen-status");
+        let center = EventCenter::new(None);
+        let st = center.listen_status(&ud);
+        assert_eq!(st["configured"], "0.0.0.0:8791");
+        assert!(st["bound"].is_null() && st["error"].is_null(), "初始未绑定: {st}");
+        center.set_bound("0.0.0.0:8791");
+        let st = center.listen_status(&ud);
+        assert_eq!(st["bound"], "0.0.0.0:8791");
+        assert!(st["error"].is_null());
+        center.set_config(&ud, &json!({ "listen": "127.0.0.1:8791", "sources": [], "rules": [] })).unwrap();
+        // 改配置后 bound 仍是旧地址——前端据此判「切换中」
+        let st = center.listen_status(&ud);
+        assert_eq!(st["configured"], "127.0.0.1:8791");
+        assert_eq!(st["bound"], "0.0.0.0:8791");
+        center.set_bind_error("127.0.0.1:8791", "Address already in use");
+        let st = center.listen_status(&ud);
+        assert!(st["bound"].is_null());
+        assert_eq!(st["error"]["addr"], "127.0.0.1:8791");
+        assert_eq!(st["error"]["reason"], "Address already in use");
         let _ = std::fs::remove_dir_all(&ud);
     }
 }

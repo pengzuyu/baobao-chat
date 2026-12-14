@@ -67,11 +67,12 @@ pub fn event_fire_test(
     center.fire_test(&host, &ud, &source)
 }
 
-/// 监听地址（事件中心展示 webhook URL 拼接用）
+/// 监听状态（事件中心展示 + 切换接收范围后「切换中…→已生效」判定）：
+/// { configured, bound, error:{addr,reason}|null }——配置现读 vs 监听线程实际绑定
 #[tauri::command(async)]
-pub fn event_listen_addr(host: Host, center: Center<'_>) -> Result<String, String> {
+pub fn event_listen_status(host: Host, center: Center<'_>) -> Result<Value, String> {
     let ud = user_dir_of(&host)?;
-    Ok(center.listen_addr(&ud))
+    Ok(center.listen_status(&ud))
 }
 
 /// 源 secret 确保存在（缺失才生成；明文仅新建这一次返回，已有不回读）。

@@ -18,12 +18,13 @@ import {
   Segmented,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
   Tag,
   Tooltip,
   Typography,
-  App as AntApp,
+  message,
 } from 'antd';
 import { Bell, Copy, Plus, RefreshCw, Trash2, Zap } from 'lucide-react';
 import { AgentSubNav } from '../agent/components/AgentSubNav';
@@ -70,6 +71,10 @@ interface HostAddr {
 }
 interface HostInfo { listen: string; port: string; gatewayHost?: string | null; addrs: HostAddr[] }
 
+/** 监听线程实际状态（壳侧 event_listen_status）：配置现读 ≠ 已绑定——改 listen 后要等
+ * 监听线程空闲轮询发现、释放端口重绑；bound 为 null 且 error 有值 = bind 失败（30s 自动重试） */
+interface ListenStatus { configured: string; bound: string | null; error: { addr: string; reason: string } | null }
+
 /** 接收范围意图（2026-12-26 用户拍板：默认内网共享）：仅本机 / 内网共享 */
 type ListenIntent = 'local' | 'shared';
 
@@ -109,22 +114,30 @@ const ACTION_LABEL: Record<string, { label: string; color: string }> = {
 const DEFAULT_CONFIG: EventConfig = { listen: '0.0.0.0:8791', sources: [], rules: [] };
 
 export function EventCenterPage() {
-  const { message } = AntApp.useApp();
   const [config, setConfig] = useState<EventConfig>(DEFAULT_CONFIG);
   const [inbox, setInbox] = useState<InboxItem[]>([]);
   const [listenAddr, setListenAddr] = useState('');
+  const [listenStatus, setListenStatus] = useState<ListenStatus | null>(null);
+  /** 切换接收范围进行中（目标地址）——Segmented 禁用 + 提示行转「正在切换」 */
+  const [switchingTo, setSwitchingTo] = useState<string | null>(null);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [selIp, setSelIp] = useState('');
   const [sourceModal, setSourceModal] = useState<SourceConfig | null>(null);
   const [ruleModal, setRuleModal] = useState<EventRule | null>(null);
   const [secretShown, setSecretShown] = useState<{ source: string; secret: string; envKey: string } | null>(null);
 
+  const fetchListenStatus = useCallback(async () => {
+    const st = await invoke<ListenStatus>('event_listen_status');
+    setListenStatus(st);
+    setListenAddr(st.configured);
+    return st;
+  }, []);
+
   const load = useCallback(async () => {
     try {
       const cfg = await invoke<EventConfig>('event_config_get');
       setConfig({ ...DEFAULT_CONFIG, ...cfg });
-      const addr = await invoke<string>('event_listen_addr');
-      setListenAddr(addr);
+      await fetchListenStatus();
       const hi = await invoke<HostInfo>('event_host_addrs');
       setHostInfo(hi);
       setSelIp((prev) => prev || pickDefaultIp(hi));
@@ -133,9 +146,20 @@ export function EventCenterPage() {
     } catch (e) {
       message.error(`加载失败：${e}`);
     }
-  }, [message]);
+  }, [fetchListenStatus]);
 
   useEffect(() => { void load(); }, [load]);
+
+  // 监听线程尚未绑到配置地址（启动 bind 失败 30s 重试中/防火墙授权卡住/切换超时后才绑上）→
+  // 每秒跟到绑上为止，页面状态自愈
+  const bindPending = !!listenStatus && listenStatus.bound !== listenStatus.configured;
+  useEffect(() => {
+    if (!bindPending) return;
+    const timer = window.setInterval(() => {
+      invoke<ListenStatus>('event_listen_status').then(setListenStatus).catch(() => undefined);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [bindPending]);
 
   const save = useCallback(async (next: EventConfig) => {
     try {
@@ -145,7 +169,7 @@ export function EventCenterPage() {
     } catch (e) {
       message.error(`保存失败：${e}`);
     }
-  }, [message]);
+  }, []);
 
 
   const rotateSecret = async (source: string) => {
@@ -180,7 +204,7 @@ export function EventCenterPage() {
   };
 
   // 意图口径（2026-12-26 用户拍板：默认内网共享）：仅本机=127.0.0.1；内网共享=0.0.0.0
-  // （监听线程 5s 热重绑）。地址下拉只在共享模式出现，默认选「发往服务端出口」网卡——
+  // （监听线程 1s 空闲轮询热重绑）。地址下拉只在共享模式出现，默认选「发往服务端出口」网卡——
   // 用户不需要理解网段，复制展示出来的 URL 即可
   const intent = intentOf(listenAddr);
   const listenHost = listenAddr.split(':')[0] ?? '';
@@ -198,12 +222,41 @@ export function EventCenterPage() {
       {routeAddr.name ? `（${routeAddr.name}）` : ''} 的路由可达——已默认选用该地址（中间路由器需放通）。
       <br /></>
   );
-  const applyIntent = (v: ListenIntent) => {
+  // 切换后等监听线程真正绑到新地址再提示（空闲轮询 1s + 释放端口 1s；首次切共享系统弹防火墙
+  // 授权时要等用户点允许——上限 30s，超时只提醒不报错，绑上后页面状态自跟）。error 只认目标
+  // 地址的：之前绑定失败 30s 重试窗口里切走的，旧错误不代表本次
+  const applyIntent = async (v: ListenIntent) => {
     const next = v === 'local' ? `127.0.0.1:${port}` : `0.0.0.0:${port}`;
-    void save({ ...config, listen: next }).then(() => {
+    setSwitchingTo(next);
+    let lastSt: ListenStatus | null = null;
+    try {
+      await invoke('event_config_set', { config: { ...config, listen: next } });
+      setConfig({ ...config, listen: next });
+      setListenAddr(next);
       if (v === 'shared') setSelIp('');
+      const deadline = Date.now() + 30_000;
+      let outcome: 'ok' | 'error' | 'timeout' = 'timeout';
+      while (Date.now() < deadline) {
+        const st = await invoke<ListenStatus>('event_listen_status');
+        lastSt = st;
+        setListenStatus(st);
+        if (st.bound === next) { outcome = 'ok'; break; }
+        if (st.error?.addr === next) { outcome = 'error'; break; }
+        await new Promise((r) => window.setTimeout(r, 500));
+      }
+      if (outcome === 'ok') {
+        message.success(`已生效：监听 ${next}（${v === 'local' ? '只有本机程序能推送' : '内网其它机器可以推送'}）`);
+      } else if (outcome === 'error') {
+        message.error(`监听 ${next} 失败：${lastSt?.error?.reason ?? ''}——30s 后自动重试，或切回另一档`);
+      } else {
+        message.warning('尚未生效：监听还在绑定中——若系统弹出防火墙授权请点「允许」，绑上后此处自动更新');
+      }
+    } catch (e) {
+      message.error(`切换失败：${e}`);
+    } finally {
+      setSwitchingTo(null);
       void load();
-    });
+    }
   };
 
   const copy = async (text: string) => {
@@ -229,25 +282,43 @@ export function EventCenterPage() {
       </Typography.Paragraph>
 
       <Alert
-        type={pinnedStale ? 'warning' : 'info'}
+        type={listenStatus?.error && !listenStatus.bound ? 'error' : pinnedStale ? 'warning' : 'info'}
         showIcon
+        icon={switchingTo ? <Spin size="small" /> : undefined}
         style={{ marginBottom: 16 }}
         message={
           <Space wrap size={8}>
             <span>接收范围：</span>
             <Segmented
+              disabled={!!switchingTo}
               value={intent}
-              onChange={(v) => applyIntent(v as ListenIntent)}
+              onChange={(v) => void applyIntent(v as ListenIntent)}
               options={[
                 { value: 'local', label: '仅本机' },
                 { value: 'shared', label: '内网共享（默认）' },
               ]}
             />
-            <span>监听 {listenAddr}（切换后数秒内自动生效）</span>
+            {switchingTo ? (
+              <span data-testid="listen-switching">正在切换到 <code>{switchingTo}</code>…</span>
+            ) : (
+              <span>
+                监听 <code>{listenStatus?.bound ?? listenAddr}</code>
+                {bindPending && listenStatus && (
+                  <>（尚未生效——正在绑定 <code>{listenStatus.configured}</code>）</>
+                )}
+              </span>
+            )}
           </Space>
         }
         description={
           <>
+            {listenStatus?.error && !listenStatus.bound && (
+              <>
+                监听 <code>{listenStatus.error.addr}</code> 失败：{listenStatus.error.reason}
+                ——30s 后自动重试；地址不存在或被占可切换上方接收范围。
+                <br />
+              </>
+            )}
             Webhook 地址前缀：
             {intent === 'shared' && hostInfo && hostInfo.addrs.length > 2 ? (
               <Select

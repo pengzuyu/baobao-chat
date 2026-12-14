@@ -360,7 +360,7 @@ pub fn run() {
             event_commands::event_secret_rotate,
             event_commands::event_inbox_list,
             event_commands::event_fire_test,
-            event_commands::event_listen_addr,
+            event_commands::event_listen_status,
             event_commands::event_host_addrs,
             event_commands::event_source_secret_ensure,
             http_get_stub,
