@@ -13,14 +13,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  Alert, Badge, Card, Checkbox, Drawer, Flex, Form, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
+  Alert, Badge, Card, Checkbox, Drawer, Flex, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
 } from 'antd';
 import type { UploadFile } from 'antd';
 import {
-  Bot, CheckCircle2, Download, FolderOpen, KeyRound, LayoutGrid, Package, Puzzle, RefreshCw, Search, ShieldAlert, Sparkles, Terminal, Trash2,
+  Bot, CheckCircle2, Download, FolderOpen, LayoutGrid, Package, Puzzle, RefreshCw, Search, Settings2, ShieldAlert, Sparkles, Terminal, Trash2,
   Upload as UploadIcon, Volume2, Wrench,
 } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
+import { PluginConfigModal } from '../PluginConfigModal';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Button } from '../../../shared/ui/Button';
 import { Empty } from '../../../shared/ui/Empty';
@@ -29,7 +30,7 @@ import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
   devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity,
-  uninstallOnServer, uninstallPlugin, uploadMyPlugin, writePluginConfig,
+  uninstallOnServer, uninstallPlugin, uploadMyPlugin,
   type CatalogQuery, type EventSourceImport, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
@@ -44,10 +45,6 @@ import { qk } from '../../../shared/api/keys';
 const DESKTOP = isTauriAvailable();
 
 const CATEGORIES = ['', 'devops', 'kb', 'im', 'office', 'other'];
-/** 平台凭证占位（RT 调用层按受众票逐请求动态注入——D38 单票制）；敏感项快捷填充写此值 */
-const PLATFORM_TOKEN = '${BBC_USER_TOKEN}';
-/** 认证语义 key 命中（与占位提示同口径）——快捷填充按钮的展示条件之一 */
-const AUTH_KEY_RE = /token|secret|key|auth|credential/i;
 const COMPONENTS: { value: NonNullable<CatalogQuery['component']>; label: string }[] = [
   { value: '', label: '全部组件' },
   { value: 'tool', label: '带工具' },
@@ -243,7 +240,9 @@ export function PluginPage() {
   const [localPlugins, setLocalPlugins] = useState<LocalPlugin[]>([]);
   // 服务端安装记录是否加载成功（失败时无从判断某条是否「仅本机」，不贴标签）
   const [serverOk, setServerOk] = useState(true);
-  // 配置表单
+  // 通用配置页（弹窗）：卡片「配置」直达，不再进详情翻到底
+  const [configModalFor, setConfigModalFor] = useState<PluginEntry | null>(null);
+  // 配置表单（抽屉摘要用）
   const [configDraft, setConfigDraft] = useState<Record<string, string>>({});
   const searchTimer = useRef<number | null>(null);
   const queryClient = useQueryClient();
@@ -538,14 +537,6 @@ export function PluginPage() {
       .catch((err) => setError(`详情加载失败：${err instanceof Error ? err.message : '未知错误'}`));
   };
 
-  const saveConfig = (pluginId: string) => {
-    setBusyId(pluginId);
-    void writePluginConfig(pluginId, configDraft, configSecretKeys)
-      .then(() => setNotice('配置已保存（工具面即时刷新）'))
-      .catch((err) => setError(`保存失败：${err instanceof Error ? err.message : '未知错误'}`))
-      .finally(() => setBusyId(null));
-  };
-
   const handleSearch = (value: string) => {
     if (searchTimer.current) window.clearTimeout(searchTimer.current);
     searchTimer.current = window.setTimeout(() => setQ(value), 300);
@@ -566,15 +557,14 @@ export function PluginPage() {
     return out;
   }, [detail, local]);
 
-  const configSecretKeys = useMemo(
-    () => configFormKeys.filter((k) => k.secret).map((k) => k.key),
-    [configFormKeys],
-  );
-
   // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）
+  // 身份目的地（配置页覆盖过 base url 的用生效地址）
   const identityTargets = useMemo(
-    () => (local?.mcpServers ?? []).filter((sv) => sv.kind === 'http').map((sv) => sv.url ?? ''),
-    [local],
+    () =>
+      (local?.mcpServers ?? [])
+        .filter((sv) => sv.kind === 'http')
+        .map((sv) => configDraft[`bbc.urlOverride.${sv.name}`] || sv.url || ''),
+    [local, configDraft],
   );
   // 本机以子进程运行的 stdio server（原始定义；用户据此审查插件在本机跑什么）
   const stdioServers = useMemo(
@@ -588,24 +578,6 @@ export function PluginPage() {
     () => (local?.mcpServers ?? []).some((sv) => sv.kind === 'http'),
     [local],
   );
-  // 身份注入是否已定（无需用户开关）：作者声明 usesIdentity 恒注入，
-  // 或任一 HTTP server 自带声明（x-bbc-auth/headers 占位——装配归一即注入）
-  const identityDeclared = useMemo(
-    () =>
-      !!detail?.plugin.manifest?.usesIdentity ||
-      (local?.mcpServers ?? []).some((sv) => sv.kind === 'http' && sv.authDeclared),
-    [detail, local],
-  );
-  // 填了平台凭证但身份未注入 → 提示条 + 一键开启（不静默代开，D22 §6.3 授权须确认）
-  const needIdentityHint = useMemo(
-    () =>
-      hasHttpServer &&
-      !identityDeclared &&
-      !local?.useIdentity &&
-      Object.values(configDraft).some((v) => typeof v === 'string' && v.includes(PLATFORM_TOKEN)),
-    [hasHttpServer, identityDeclared, local, configDraft],
-  );
-
   // 详情「视图」清单：已装的取本机清单（带图标，可直接打开）；没装的取服务端快照（只展示）
   const detailLocal = detail ? localById.get(detail.plugin.plugin_id) : undefined;
   const localUi = detailLocal?.activeVersion ? detailLocal.manifest.ui : undefined;
@@ -935,6 +907,20 @@ export function PluginPage() {
                       <Trash2 size={12} /> 卸载
                     </Button>
                   ) : null}
+                  {e.installed && !e.devSource &&
+                 (((e.manifest?.configKeys?.length ?? 0) + (e.manifest?.configSecrets?.length ?? 0) > 0) ||
+                  (e.manifest?.components?.mcpServers ?? 0) > 0) ? (
+                    <Button
+                      variant="secondary"
+                      onClick={(ev) => {
+                        ev.stopPropagation();
+                        setConfigModalFor(e);
+                      }}
+                      data-testid={`bbc-plugin-config-${e.plugin_id}`}
+                    >
+                      <Settings2 size={12} /> 配置
+                    </Button>
+                  ) : null}
                   <Button
                     variant="secondary"
                     onClick={(ev) => {
@@ -1177,76 +1163,22 @@ export function PluginPage() {
               />
             </div>
 
-            {configFormKeys.length ? (
+            {configFormKeys.length || hasHttpServer ? (
               <div>
                 <Typography.Text strong>配置</Typography.Text>
-                {detail.plugin.manifest?.configKeys?.length ? null : (
-                  <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-                    从 MCP 配置自动发现（${'{CONFIG:key}'} 占位）——填写后保存即注入调用
-                  </Typography.Text>
-                )}
-                <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-                  认证类配置可点输入框旁「平台凭证」——调用时自动注入平台签发的身份票据（仅平台生态内服务可验证；第三方系统请粘贴其签发的 token）
-                </Typography.Text>
-                <Form layout="vertical" style={{ marginTop: 8 }}>
-                  {configFormKeys.map(({ key, secret }) => {
-                    const authLike = secret || AUTH_KEY_RE.test(key);
-                    const quickFill = hasHttpServer && authLike;
-                    return (
-                      <Form.Item key={key} label={<Typography.Text code>{key}</Typography.Text>}>
-                        <Input.Password
-                          value={configDraft[key] ?? ''}
-                          placeholder={authLike ? '敏感值，保存后存入系统钥匙串' : ''}
-                          onChange={(ev) => setConfigDraft((prev) => ({ ...prev, [key]: ev.target.value }))}
-                          addonAfter={
-                            quickFill ? (
-                              <Button
-                                variant="text"
-                                size="small"
-                                icon={<KeyRound size={12} aria-hidden />}
-                                title="填入平台凭证——调用时自动注入平台签发的身份票据（仅平台生态内服务可验证）"
-                                onClick={() => setConfigDraft((prev) => ({ ...prev, [key]: PLATFORM_TOKEN }))}
-                              >
-                                平台凭证
-                              </Button>
-                            ) : undefined
-                          }
-                        />
-                        {configDraft[key] === PLATFORM_TOKEN ? (
-                          <Tag
-                            icon={<KeyRound size={11} aria-hidden />}
-                            closable
-                            onClose={() => setConfigDraft((prev) => ({ ...prev, [key]: '' }))}
-                            style={{ marginTop: 4 }}
-                          >
-                            平台凭证 · 调用时自动注入
-                          </Tag>
-                        ) : null}
-                      </Form.Item>
-                    );
-                  })}
-                </Form>
-                <Button disabled={busyId === detail.plugin.plugin_id} onClick={() => saveConfig(detail.plugin.plugin_id)}>
-                  保存配置
+                <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 4, marginBottom: 8 }}>
+                  {configFormKeys.length
+                    ? `${configFormKeys.length} 项配置（认证 / 环境变量 / 基础分区展示${hasHttpServer ? '；含 MCP 服务地址与身份调用' : ''}）`
+                    : 'MCP 服务地址与身份调用'}
+                </Typography.Paragraph>
+                <Button
+                  variant="secondary"
+                  icon={<Settings2 size={12} />}
+                  onClick={() => setConfigModalFor(detail.plugin)}
+                  data-testid="bbc-plugin-config-open"
+                >
+                  打开配置
                 </Button>
-                {needIdentityHint && detail ? (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    style={{ marginTop: 8 }}
-                    message="已填平台凭证，但「以我的身份调用」未开启——调用时占位将替换为空（匿名请求）"
-                    action={
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        disabled={busyId === detail.plugin.plugin_id}
-                        onClick={() => toggleIdentity(detail.plugin.plugin_id, true)}
-                      >
-                        一键开启
-                      </Button>
-                    }
-                  />
-                ) : null}
               </div>
             ) : null}
 
@@ -1269,6 +1201,22 @@ export function PluginPage() {
           </Space>
         ) : null}
       </Drawer>
+
+      <PluginConfigModal
+        open={!!configModalFor}
+        pluginId={configModalFor?.plugin_id ?? ''}
+        pluginName={configModalFor?.name}
+        manifest={configModalFor?.manifest ?? null}
+        onClose={() => setConfigModalFor(null)}
+        onSaved={() => {
+          // 抽屉开着时刷新本机态（配置摘要/身份开关随之）
+          if (detail) {
+            fetchLocalState(detail.plugin.plugin_id)
+              .then((s) => setLocal(s))
+              .catch(() => {});
+          }
+        }}
+      />
       </div>
     </div>
   );

@@ -785,6 +785,21 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
                     m.values()
                         .any(|v| v.to_string().contains("${BBC_USER_TOKEN}"))
                 });
+        // 按目的地分组（通用配置页分区：headers→认证、env→环境变量、其余→基础）
+        let mut env_keys = Vec::new();
+        let mut hdr_keys = Vec::new();
+        if let Some(env) = def.get("env") {
+            collect_config_key_names(env, &mut env_keys);
+        }
+        if let Some(hdr) = def.get("headers") {
+            collect_config_key_names(hdr, &mut hdr_keys);
+        }
+        let mut all_keys = Vec::new();
+        collect_config_key_names(def, &mut all_keys);
+        let other_keys: Vec<String> = all_keys
+            .into_iter()
+            .filter(|k| !env_keys.contains(k) && !hdr_keys.contains(k))
+            .collect();
         servers.push(json!({
             "name": name,
             "kind": kind,
@@ -792,6 +807,9 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
             "authDeclared": auth_declared,
             "command": command,
             "args": args,
+            "configEnv": env_keys,
+            "configHeaders": hdr_keys,
+            "configOther": other_keys,
         }));
         // headers 值先收（secret=true），其余值后收（secret=false）——同名 headers 优先
         for (secret, node) in [(true, def.get("headers")), (false, Some(def))] {
@@ -800,6 +818,28 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
         }
     }
     (Value::Array(keys), Value::Array(servers))
+}
+
+/// 递归收集 `${CONFIG:key}` 的 key 名（去重保序；分组用——带 secret 标记的完整
+/// 收集见 collect_config_keys）
+fn collect_config_key_names(node: &Value, out: &mut Vec<String>) {
+    match node {
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${CONFIG:") {
+                let after = &rest[start + "${CONFIG:".len()..];
+                let Some(end) = after.find('}') else { break };
+                let key = &after[..end];
+                if !key.is_empty() && !out.iter().any(|k| k == key) {
+                    out.push(key.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| collect_config_key_names(v, out)),
+        Value::Object(m) => m.values().for_each(|v| collect_config_key_names(v, out)),
+        _ => {}
+    }
 }
 
 /// 递归收集字符串值中的 `${CONFIG:key}`（BTreeMap 语义由后续排序保证稳定；
@@ -1206,6 +1246,20 @@ fn yaml_str(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp定义扫描_按目的地分组() {
+        let doc = json!({ "mcpServers": { "gl": {
+            "url": "https://x",
+            "headers": { "Authorization": "${CONFIG:token}" },
+            "env": { "MODEL": "${CONFIG:model}", "FIXED": "1" },
+            "args": ["--opt=${CONFIG:opt}"]
+        } } });
+        let (_, servers) = discover_config_keys(&doc);
+        assert_eq!(servers[0]["configHeaders"], json!(["token"]));
+        assert_eq!(servers[0]["configEnv"], json!(["model"]));
+        assert_eq!(servers[0]["configOther"], json!(["opt"]));
+    }
+
     use super::*;
 
     /// 临时目录树：{tmp}/bbc-plugin-test-{pid}/{name}（用例自建 eco/plugins 层级）

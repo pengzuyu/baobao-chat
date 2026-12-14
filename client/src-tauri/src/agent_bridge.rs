@@ -1965,6 +1965,14 @@ pub(crate) fn read_secrets_env(path: &std::path::Path) -> Vec<(String, String)> 
 /// 打通；RT 调用层按受众票替换该占位，效果与自动 Bearer 等价）。**stdio 声明统一身份 → 拒装**
 /// （拍板 8：管道内无验证方，令牌不进子进程）。个人面（D26 §6）复用：
 /// plugin_root/plugin_data 传空串、config 传空表）
+/// base url 覆盖合法性：绝对 http(s) 地址（不含用户信息段——凭据不走 url）
+fn is_http_url(s: &str) -> bool {
+    matches!(url::Url::parse(s), Ok(u)
+        if (u.scheme() == "http" || u.scheme() == "https")
+            && u.username().is_empty()
+            && u.password().is_none())
+}
+
 pub(crate) fn mcp_server_wire(
     name: &str,
     def: &Value,
@@ -2060,6 +2068,20 @@ pub(crate) fn mcp_server_wire(
         }));
     }
     if let Some(url) = def.get("url").and_then(Value::as_str) {
+        // 用户侧 base url 覆盖（配置页 bbc.urlOverride.<server> 键）：清单 url 保持
+        // D38 禁变量写死不变——覆盖是用户显式行为（保存时确认弹窗），身份票据受众
+        // 随覆盖地址（下方 auth 用的是本值）。非法回落清单值
+        let url = match config
+            .get(&format!("bbc.urlOverride.{name}"))
+            .and_then(Value::as_str)
+        {
+            Some(u) if is_http_url(u) => u,
+            Some(bad) => {
+                crate::hlog!("[bbc-bridge] MCP server '{name}' base url 覆盖非法（{bad}），用清单值");
+                url
+            }
+            None => url,
+        };
         // headers：CONFIG 静态替换，${BBC_USER_TOKEN} 恒保留（RT 调用层动态替换）
         // ——含占位符的原文不再跳过 CONFIG 替换（混写与配置值引用组合链都通）
         let headers = match def.get("headers").and_then(Value::as_object) {
@@ -2585,6 +2607,34 @@ mod tests {
     }
 
     // ── D38 批5：统一身份装配（x-bbc-auth 解析/旧写法归一/stdio 拒装/受众=目的地）──
+
+    #[test]
+    fn wire_base_url_override_and_fallback() {
+        let def = json!({ "url": "https://gitlab.example.com/api/v4", "x-bbc-auth": { "type": "obo" } });
+        let user = &(String::new(), String::new());
+        let mut cfg = serde_json::Map::new();
+        cfg.insert(
+            "bbc.urlOverride.gitlab".to_string(),
+            Value::String("http://127.0.0.1:9999/".to_string()),
+        );
+        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
+        assert_eq!(w["transport"]["baseUrl"], "http://127.0.0.1:9999/");
+        assert_eq!(w["transport"]["auth"]["audience"], "http://127.0.0.1:9999/", "受众随覆盖地址");
+        // 非法覆盖（非 http(s)）回落清单值
+        cfg.insert(
+            "bbc.urlOverride.gitlab".to_string(),
+            Value::String("ftp://x".to_string()),
+        );
+        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
+        assert_eq!(w["transport"]["baseUrl"], "https://gitlab.example.com/api/v4");
+        // 含用户信息段的地址也拒
+        cfg.insert(
+            "bbc.urlOverride.gitlab".to_string(),
+            Value::String("https://evil@host".to_string()),
+        );
+        let w = mcp_server_wire("gitlab", &def, "", "", user, &cfg, &[]).expect("wire");
+        assert_eq!(w["transport"]["baseUrl"], "https://gitlab.example.com/api/v4");
+    }
 
     #[test]
     fn wire_explicit_auth_audience_is_url() {

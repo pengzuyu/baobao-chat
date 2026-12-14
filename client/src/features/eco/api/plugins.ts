@@ -333,6 +333,10 @@ export interface PluginLocalState {
     authDeclared?: boolean;
     command?: string | null;
     args?: string[];
+    /** ${CONFIG:key} 按目的地分组（通用配置页分区）：headers→认证、env→环境变量、其余→基础 */
+    configEnv?: string[];
+    configHeaders?: string[];
+    configOther?: string[];
   }[];
   /** 用户侧身份开关（plugin-state.json useIdentity） */
   useIdentity?: boolean;
