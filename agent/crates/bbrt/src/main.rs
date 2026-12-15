@@ -298,6 +298,21 @@ fn run() -> Result<(), String> {
         });
     }
 
+    // MCP 补连巡查（2026-12-15）：令牌到位/网络恢复/退避到期后自愈，不必等
+    // 下一次装配推送（装插件、登录、mcp.config 都是稀疏事件）。30s 一轮，
+    // 退避与在飞去重都在 client 内部——失败不会刷屏、不会重复拉起子进程；
+    // 本线程只负责「尝一次」，连接全程不持表锁，不拖累主循环
+    {
+        let mcp_watch = Arc::clone(&mcp_client);
+        std::thread::Builder::new()
+            .name("mcp-connect-watch".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                mcp_watch.connect_missing();
+            })
+            .ok();
+    }
+
     // 主循环：阻塞读信封 → 分发（REQ 成对回执带 reply_to）
     loop {
         let env = match transport.recv() {
@@ -1177,18 +1192,35 @@ fn dispatch(
         // {reason:skill}；App/Policy/Plugin 亦触发——生态内容变更的统一失效信号。
         // D22/L3：扫描多根=生态根+各启用插件版本目录。专家索引同口径热重扫
         // （D26 OQ-3 收口：插件 agents/*.md 翻译落盘后即时生效，不再需要重启）
+        //
+        // 2026-12-15：全盘扫描下沉后台线程（扫描在锁外、换共享索引时只做
+        // 代际对比）——原先在本分支内持锁扫全树，装插件时每轮装配都发一条
+        // tools.reload，主循环被扫描时间拖住，后续 REQ 排队到宿主 15s 超时
+        // （「Runtime 响应超时: workspace.register」）
         HostToRuntime::ToolsReload { .. } => {
-            if let Ok(mut idx) = skills.lock() {
-                // 代际口径（replaced_by）：目录文本真变才 +1，会话快照据此重渲染
-                let next = bbrt_session::SkillIndex::scan_roots(&bbrt_session::skills::skill_roots(
-                    &data_dir.join("eco/skills"),
-                    &data_dir.join("eco/plugins"),
-                ));
-                *idx = idx.replaced_by(next);
-            }
-            if let Ok(mut idx) = experts.lock() {
-                *idx = bbrt_session::expert::ExpertIndex::scan(&data_dir.join("eco/experts"));
-            }
+            let skills_bg = Arc::clone(skills);
+            let experts_bg = Arc::clone(experts);
+            let data_bg = data_dir.to_path_buf();
+            std::thread::Builder::new()
+                .name("tools-reload-index".into())
+                .spawn(move || {
+                    let scanned = bbrt_session::SkillIndex::scan_roots(
+                        &bbrt_session::skills::skill_roots(
+                            &data_bg.join("eco/skills"),
+                            &data_bg.join("eco/plugins"),
+                        ),
+                    );
+                    if let Ok(mut idx) = skills_bg.lock() {
+                        // 代际口径（replaced_by）：目录文本真变才 +1
+                        *idx = idx.replaced_by(scanned);
+                    }
+                    let experts_next =
+                        bbrt_session::expert::ExpertIndex::scan(&data_bg.join("eco/experts"));
+                    if let Ok(mut idx) = experts_bg.lock() {
+                        *idx = experts_next;
+                    }
+                })
+                .ok();
             None // 效果经后续轮次注入体现（协议无独立回执变体）
         }
         // MCP 装配动态下发（NTF；D22 §5.3/L3：宿主推全量——系统级+插件级合并、

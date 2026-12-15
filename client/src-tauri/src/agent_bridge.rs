@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 要等满 30s 连接超时 + 30s 等响应头，地址不对还要再试一次「加或去掉 /v1」的
 /// 候选——缺省 REQ_TIMEOUT 15s 不够用，超时只会让用户看到一个笼统的「无响应」
 const PROBE_TIMEOUT: Duration = Duration::from_secs(75);
+/// 超时后允许重试一次的幂等 REQ（重复执行无副作用：登记是 upsert、列表是只读）
+const IDEMPOTENT_REQ: [&str; 2] = ["workspace.register", "workspace.list"];
 /// D40 未登录统一拒绝文案（会话/装配类命令）
 const NOT_LOGGED_IN: &str = "未登录：登录后才能使用 Agent 运行时";
 /// D40 请求在途期间用户被切换的作废文案
@@ -106,7 +108,11 @@ fn reply_payload(env: &Value) -> Value {
 
 struct ProcState {
     child: Option<Child>,
-    stdin: Option<ChildStdin>,
+    /// 写给 RT 的 stdin 队列（独立线程独占管道写入）：2026-12-15
+    /// RT 主循环被装配/扫描拖住时管道会写满，原先持 proc 锁 `write_all`
+    /// 阻塞不释放——泵线程的 `complete_req` 也要这把锁，回执全投不出去，
+    /// 一条超时恶化成全部超时。现在调用方只投队列
+    stdin: Option<mpsc::Sender<Vec<u8>>>,
     /// REQ id → 回执投递通道
     pending: HashMap<String, mpsc::Sender<Value>>,
     ready: bool,
@@ -242,11 +248,13 @@ impl Shared {
                 "payload": { "tokens": tokens }
             });
             env["reply_to"] = Value::String(reply_to);
-            let mut p = shared.proc.lock().unwrap();
-            if let Some(stdin) = p.stdin.as_mut() {
-                let mut line = env.to_string();
-                line.push('\n');
-                let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+            {
+                let p = shared.proc.lock().unwrap();
+                if let Some(tx) = p.stdin.as_ref() {
+                    let mut line = env.to_string();
+                    line.push('\n');
+                    let _ = tx.send(line.into_bytes());
+                }
             }
         });
     }
@@ -1143,6 +1151,7 @@ impl AgentHost {
         let mut child = child.spawn().map_err(|e| format!("bbrt 启动失败: {e}"))?;
         let stdin = child.stdin.take().ok_or("stdin 不可用")?;
         let stdout = child.stdout.take().ok_or("stdout 不可用")?;
+        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let gen;
         {
@@ -1150,9 +1159,28 @@ impl AgentHost {
             // 新代（D40）：此前若有旧泵未退，其 gen 已因 kill_child/本次自增而过期
             p.gen += 1;
             p.child = Some(child);
-            p.stdin = Some(stdin);
+            p.stdin = Some(write_tx);
             p.ready = false;
             gen = p.gen;
+        }
+        // stdin 写线程（2026-12-15）：调用方只投队列，管道写满只会堵住本线程
+        // （RT 读不走时不牵连泵线程与所有等回执的调用）；管道断=进程不可用，
+        // 走与 EOF 相同的 mark_down，等待方报「Runtime 已退出」而不是干等超时
+        {
+            let write_shared = self.shared.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("rt-stdin-{gen}"))
+                .spawn(move || {
+                    let mut out = stdin;
+                    while let Ok(bytes) = write_rx.recv() {
+                        if let Err(e) = out.write_all(&bytes).and_then(|_| out.flush()) {
+                            crate::hlog!("[bbc-bridge] 写入 Runtime 失败: {e}");
+                            write_shared.mark_down(gen);
+                            return;
+                        }
+                    }
+                    // 队列发送端全部 drop（进程换代/退出）→ 关管道
+                });
         }
         // 事件泵：行读 → obo.renew 应答 / reply_to 关联 / UNT → 键名归一 → 会话缓存 → emit。
         // stream.delta 合批（2026-11-11 卡顿修复）：每 token 一条 delta emit 进
@@ -1266,11 +1294,20 @@ impl AgentHost {
     /// REQ：ensure 运行 + 写 stdin + 等 reply_to 回执（同步阻塞——调用方均为
     /// 声明 (async) 的 Tauri 命令，跑在 async_runtime 线程池，不占主线程）。
     /// D40 归属复核：排队等 RT 期间用户被切换则作废（见 request_scope）
+    ///
+    /// 幂等 REQ（[`IDEMPOTENT_REQ`]）超时重试一次（2026-12-15）：RT 主循环偶发被
+    /// 装配/扫描拖住时，一次性抖动不该直接变成用户可见的「操作失败」
     pub fn request(&self, msg_type: &str, payload: Value) -> Result<Value, String> {
         let scope = self.request_scope()?;
         self.ensure_running()?;
         self.check_scope(&scope)?;
-        self.request_inner(msg_type, payload)
+        match self.request_inner(msg_type, payload.clone()) {
+            Err(e) if e.contains("响应超时") && IDEMPOTENT_REQ.contains(&msg_type) => {
+                self.check_scope(&scope)?;
+                self.request_inner(msg_type, payload)
+            }
+            other => other,
+        }
     }
 
     fn request_inner(&self, msg_type: &str, payload: Value) -> Result<Value, String> {
@@ -1324,12 +1361,15 @@ impl AgentHost {
         let env = json!({ "v": 1, "id": id, "type": msg_type, "payload": payload });
         let mut line = serde_json::to_string(&env).map_err(|e| e.to_string())?;
         line.push('\n');
-        let mut p = self.shared.proc.lock().unwrap();
-        match p.stdin.as_mut() {
-            Some(stdin) => stdin
-                .write_all(line.as_bytes())
-                .and_then(|_| stdin.flush())
-                .map_err(|e| format!("写入 Runtime 失败: {e}")),
+        // 只投队列、不持锁写管道（见 spawn_child 的 rt-stdin 线程说明）
+        let tx = {
+            let p = self.shared.proc.lock().unwrap();
+            p.stdin.clone()
+        };
+        match tx {
+            Some(tx) => tx
+                .send(line.into_bytes())
+                .map_err(|_| "Runtime 未运行".to_string()),
             None => Err("Runtime 未运行".into()),
         }
     }

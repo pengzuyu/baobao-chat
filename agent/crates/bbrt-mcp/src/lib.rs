@@ -21,9 +21,10 @@ pub mod http;
 pub mod policy;
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, SystemTime};
 
 pub use call::{call_tool, McpCallResult, TokenProvider};
 pub use conn::McpConnection;
@@ -76,6 +77,32 @@ pub struct McpServerInfo {
     pub meta: Option<ServerMeta>,
 }
 
+/// 连接失败退避阶梯（秒）：同一 server 连续不可达时不再每轮装配/发现都
+/// 重吃满握手超时。索引=fail 次数（第 1 次失败 15s、第 2 次 60s、第 3 次起 300s 封顶）
+const BACKOFF_SECS: [u64; 4] = [0, 15, 60, 300];
+
+/// 单 server 的重试状态
+#[derive(Default)]
+struct RetryState {
+    fails: u32,
+    next_at: Option<SystemTime>,
+}
+
+/// 连接在飞标记的守卫：无论成功、失败还是 panic，出作用域即释放——
+/// 不留「该 server 永不再连」的僵尸标记
+struct InflightGuard<'a> {
+    client: &'a McpClient,
+    name: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.client.connecting.lock() {
+            s.remove(&self.name);
+        }
+    }
+}
+
 /// 多 server 聚合客户端（bin 装配持有；连接生命周期与进程一致）
 pub struct McpClient {
     conns: Mutex<HashMap<String, McpConnection>>,
@@ -89,6 +116,10 @@ pub struct McpClient {
     /// 全量配置（懒重连用：启动失败/无令牌降级的 server，登录后首次使用时补连；
     /// mcp.config 动态重配可替换——D22 §5.3/L3）
     configs: Mutex<Vec<McpServerConfig>>,
+    /// 正在连接的 server（防并发重复拉起子进程/重复握手）
+    connecting: Mutex<HashSet<String>>,
+    /// 连接失败退避表（server 名 → 下次允许重试的时间）
+    backoff: Mutex<HashMap<String, RetryState>>,
 }
 
 impl McpClient {
@@ -121,6 +152,8 @@ impl McpClient {
                 tokens,
                 secrets,
                 configs: Mutex::new(configs.to_vec()),
+                connecting: Mutex::new(HashSet::new()),
+                backoff: Mutex::new(HashMap::new()),
             },
             results,
         )
@@ -162,44 +195,135 @@ impl McpClient {
             .and_then(|a| a.get(server).and_then(|c| c.audience.clone()))
     }
 
-    /// 懒补连（2026-11-10 真机事故修复）：启动时 corp 常因用户未登录（无 OBO）
-    /// 而 tools/list 401 降级——此前降级即永久标灰。登录后 tokens 现取有值，
-    /// 在 list_tools/call 入口先补连缺失 server，自愈无需重启。
-    fn ensure_connected(&self) {
-        let mut conns = match self.conns.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let all = match self.configs.lock() {
+    /// 补连「配置表里有、连接表里没有」的 server（单条失败不阻塞其余——
+    /// 降级语义 D11 §2.10）。
+    ///
+    /// 2026-12-15 根治：原实现在 `conns` 锁内逐个 `connect`，一个不可达
+    /// server 就持锁 30s（CALL_TIMEOUT）——装插件触发 `mcp.config` 时主线程
+    /// `reconfigure` 抢同一把锁，主循环停读 stdin，壳侧报「Runtime 响应超时:
+    /// workspace.register」。现在连接全程不持表锁（锁只在取/插表那一下），
+    /// 并发重复连接由 `connecting` 在飞表挡掉，失败按退避阶梯冷却。
+    pub fn connect_missing(&self) -> ConnectResults {
+        let configs = match self.configs.lock() {
             Ok(c) => c.clone(),
-            Err(_) => return,
+            Err(_) => return vec![],
         };
-        let missing: Vec<&McpServerConfig> = all
-            .iter()
-            .filter(|c| !conns.contains_key(&c.name))
-            .collect();
+        let missing: Vec<McpServerConfig> = {
+            let conns = match self.conns.lock() {
+                Ok(c) => c,
+                Err(_) => return vec![],
+            };
+            configs
+                .into_iter()
+                .filter(|c| !conns.contains_key(&c.name))
+                .collect()
+        };
+        let mut results = vec![];
         for cfg in missing {
-            match McpConnection::connect(cfg, self.tokens.clone(), self.secrets.clone()) {
-                Ok(c) => {
-                    eprintln!("[bbrt] MCP server '{}' 懒补连成功", cfg.name);
-                    if let Ok(mut a) = self.active.lock() {
-                        a.insert(cfg.name.clone(), cfg.clone());
-                    }
+            match self.connect_one(&cfg) {
+                Some(Ok(())) => results.push((cfg.name, Ok(()))),
+                Some(Err(e)) => results.push((cfg.name, Err(e))),
+                // 退避中 / 已有其他线程在连：本轮不产生条目（上轮已记过结果）
+                None => {}
+            }
+        }
+        results
+    }
+
+    /// 单 server 补连：锁外握手、锁内插表。
+    ///
+    /// 返回 `None` = 本轮跳过（退避期未到 / 已有其它线程在连）。
+    fn connect_one(&self, cfg: &McpServerConfig) -> Option<Result<(), McpError>> {
+        if !self.backoff_ready(&cfg.name) {
+            return None;
+        }
+        let _inflight = self.begin_connect(&cfg.name)?;
+        match McpConnection::connect(cfg, self.tokens.clone(), self.secrets.clone()) {
+            Ok(c) => {
+                eprintln!("[bbrt] MCP server '{}' 懒补连成功", cfg.name);
+                if let Ok(mut m) = self.backoff.lock() {
+                    m.remove(&cfg.name);
+                }
+                // 两张表分别取放（不嵌套）——与 reconfigure 的 conns→active
+                // 顺序不成环
+                if let Ok(mut a) = self.active.lock() {
+                    a.insert(cfg.name.clone(), cfg.clone());
+                }
+                if let Ok(mut conns) = self.conns.lock() {
                     conns.insert(cfg.name.clone(), c);
                 }
-                Err(e) => {
-                    // 失败原因进 stderr（宿主汇入 bbrt.log）——此前静默 continue，
-                    // server 为什么断连日志里一片空白，真机排障只能靠猜
-                    eprintln!("[bbrt] MCP server '{}' 懒补连失败: {e}", cfg.name);
-                    continue; // 仍无令牌/不可达：保持降级，不阻断后续 server（降级语义 D11 §2.10）
-                }
+                Some(Ok(()))
+            }
+            Err(e) => {
+                // 失败原因进 stderr（宿主汇入 bbrt.log）——此前静默 continue，
+                // server 为什么断连日志里一片空白，真机排障只能靠猜
+                eprintln!("[bbrt] MCP server '{}' 懒补连失败: {e}", cfg.name);
+                self.note_fail(&cfg.name);
+                Some(Err(e))
             }
         }
     }
 
-    /// 聚合发现全部工具（policy 过滤后；供 bbrt-tools 注册表注入）
+    /// 退避期已过（未失败过 / 已到重试时间）
+    fn backoff_ready(&self, name: &str) -> bool {
+        match self.backoff.lock() {
+            Ok(m) => match m.get(name).and_then(|r| r.next_at) {
+                Some(t) => SystemTime::now() >= t,
+                None => true,
+            },
+            Err(_) => true,
+        }
+    }
+
+    /// 记一次失败并按阶梯排下次重试时间
+    fn note_fail(&self, name: &str) {
+        if let Ok(mut m) = self.backoff.lock() {
+            let e = m.entry(name.to_string()).or_default();
+            e.fails = e.fails.saturating_add(1);
+            let idx = (e.fails as usize).min(BACKOFF_SECS.len() - 1);
+            e.next_at = SystemTime::now().checked_add(Duration::from_secs(BACKOFF_SECS[idx]));
+        }
+    }
+
+    /// 占在飞位（已被占→ None），配套 [`InflightGuard`] 出作用域释放
+    fn begin_connect(&self, name: &str) -> Option<InflightGuard<'_>> {
+        {
+            let mut set = self.connecting.lock().ok()?;
+            if !set.insert(name.to_string()) {
+                return None;
+            }
+        }
+        Some(InflightGuard {
+            client: self,
+            name: name.to_string(),
+        })
+    }
+
+    /// 调用入口的按名补连（用户正在等这次调用，值得同步补一次；已有连接 /
+    /// 退避中 / 别人在连 → 不等待，随后按「未连接」拒绝）
+    fn ensure_connected(&self, server: &str) {
+        let connected = self
+            .conns
+            .lock()
+            .map(|c| c.contains_key(server))
+            .unwrap_or(true);
+        if connected {
+            return;
+        }
+        let cfg = match self.configs.lock() {
+            Ok(c) => c.iter().find(|c| c.name == server).cloned(),
+            Err(_) => None,
+        };
+        if let Some(cfg) = cfg {
+            let _ = self.connect_one(&cfg);
+        }
+    }
+
+    /// 聚合发现全部工具（policy 过滤后；供 bbrt-tools 注册表注入）。
+    /// 入口先补连——连接在锁外做（见 [`Self::connect_missing`]），
+    /// 本函数自身只聚合已连 server（不持锁握手）。
     pub fn list_tools(&self, policy: &PolicyFilter) -> Vec<ToolEntry> {
-        self.ensure_connected();
+        self.connect_missing();
         let mut all = vec![];
         if let Ok(mut conns) = self.conns.lock() {
             for (name, conn) in conns.iter_mut() {
@@ -281,7 +405,7 @@ impl McpClient {
         let mut it = full_name.splitn(3, '.');
         match (it.next(), it.next(), it.next()) {
             (Some("mcp"), Some(server), Some(tool)) => {
-                self.ensure_connected();
+                self.ensure_connected(server);
                 let audience = self.audience_of(server);
                 let mut conns = self.lock_conns(cancel)?;
                 let conn = conns.get_mut(server).ok_or_else(|| {

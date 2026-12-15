@@ -206,3 +206,59 @@ fn connect_failures_degrade() {
     let (_, results) = McpClient::connect(&[http], no_token(), std::sync::Arc::new(Vec::new));
     assert!(matches!(results[0].1, Err(McpError::Connect(_))));
 }
+
+/// 退避：同一 server 连续失败后不再每轮重试——装插件会连推多轮装配/
+/// 发现，此前每轮都重吃一次完整握手超时（2026-12-15 超时根治）
+#[test]
+fn failed_server_backs_off() {
+    let bad = McpServerConfig {
+        name: "bad".into(),
+        transport: TransportConfig::Stdio {
+            command: "/nonexistent/bbrt-mcp-server".into(),
+            args: vec![],
+            env: vec![],
+        },
+        audience: None,
+        meta: None,
+    };
+    let (client, _) = McpClient::connect(&[bad], no_token(), std::sync::Arc::new(Vec::new));
+    // 构造期连接失败不计退避 → 首次补连真的重试一次
+    let first = client.connect_missing();
+    assert_eq!(first.len(), 1, "首次补连应真的重试: {first:?}");
+    assert!(first[0].1.is_err());
+    // 已进 15s 退避期 → 后续补连直接跳过，不再吃握手
+    assert!(client.connect_missing().is_empty(), "退避期内不应再重试");
+}
+
+/// 在飞去重：同一 server 已有线程在连时，第二个入口不重复拉起、也不等待
+/// ——连接在表锁外做（RT 主线因此不会被 30s 握手拖住）
+#[cfg(unix)]
+#[test]
+fn concurrent_connect_is_deduplicated() {
+    let slow = McpServerConfig {
+        name: "slow".into(),
+        transport: TransportConfig::Stdio {
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 2".into()],
+            env: vec![],
+        },
+        audience: None,
+        meta: None,
+    };
+    let (client, _) = McpClient::connect(&[], no_token(), std::sync::Arc::new(Vec::new));
+    let client = Arc::new(client);
+    client.reconfigure(vec![slow]);
+    let bg = Arc::clone(&client);
+    let h = std::thread::spawn(move || bg.connect_missing());
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let t0 = std::time::Instant::now();
+    assert!(
+        client.connect_missing().is_empty(),
+        "在飞去重：第二个入口应跳过"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "第二个入口不应等待握手"
+    );
+    let _ = h.join().expect("后台补连线程");
+}
