@@ -3441,7 +3441,8 @@ impl SessionRunner {
                     .last_thinking
                     .map(thinking_intent)
                     .unwrap_or(bbrt_aigw::ThinkingIntent::Medium),
-            },
+                hooks: Some(Arc::clone(&deps.hooks)),
+        },
         );
         // 派发期间状态=subagent_fanout：无论何种收口，回模型前迁回 running
         self.state = crate::subagent::transition_join(self.state);

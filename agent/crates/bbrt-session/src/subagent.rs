@@ -187,6 +187,9 @@ pub struct ProbeCtx {
     /// 思考档位：跟随主会话当前档位（2026-12-07 供应商适配层；此前是「厂商
     /// 默认」，主会话选「低」时子任务照样思考）
     pub thinking: bbrt_aigw::ThinkingIntent,
+    /// D50 hooks 总入口（scope=subagent/all 的 Pre/PostToolUse 与 SubagentStop；
+    /// None=测试/未装配——装配链 run_spawn_subagents 从主 LoopDeps 带入）
+    pub hooks: Option<std::sync::Arc<crate::hooks::HookSys>>,
 }
 
 /// 只读调查（explorer）的任务约束段：工具面已剔除写工具（硬边界），这里补
@@ -358,7 +361,7 @@ pub fn run_probe(
     let mut cancel_noted = false;
     // 流期间泵出的补充指令（drain 里通道直收避免丢），步界按先后入史
     let mut pending_inputs: Vec<String> = vec![];
-    let result = 'probe: loop {
+    let mut result = 'probe: loop {
         // 补充指令 drain（每步轮询；注入为 user 轮——下一模型轮即见）
         let mut texts = std::mem::take(&mut pending_inputs);
         while let Ok(msg) = input_rx.try_recv() {
@@ -570,11 +573,83 @@ pub fn run_probe(
                 },
             );
             let exec_started = std::time::Instant::now();
+            // D50 探针内 hooks（scope=subagent|all）：PreToolUse deny/ask → 工具
+            // 不执行（探针无 UI，ask 同 deny），trace 记 [被 hook 阻止] 8060
+            let mut hook_denied = false;
+            let mut hook_pre_ids: Vec<String> = Vec::new();
+            if let Some(hooks) = &ctx.hooks {
+                let cc_name = crate::hooks::compat_tool_name(&call.name);
+                let hook_args: serde_json::Value =
+                    serde_json::from_str(&call.args_json).unwrap_or(serde_json::Value::Null);
+                let defs = hooks.registry.match_event(
+                    hooks.data_dir.as_deref(),
+                    crate::hooks::HookEvent::PreToolUse,
+                    Some(&cc_name),
+                    crate::hooks::HookScope::Subagent,
+                );
+                for def in &defs {
+                    let hook_input = serde_json::json!({
+                        "session_id": session_id,
+                        "hook_event_name": "PreToolUse",
+                        "cwd": ctx.workspace,
+                        "transcript_path": "",
+                        "tool_name": cc_name,
+                        "tool_input": crate::hooks::compat_input(&call.name, &hook_args),
+                        "tool_use_id": call.call_id,
+                        "bbc_host": "baobaochat",
+                        "bbc_hook_id": def.id,
+                        "bbc_subagent": { "runId": run_id, "kind": spec.kind },
+                        "bbc_permission_mode": "bypassPermissions",
+                    });
+                    let hook_outcome = crate::hook_runner::run_hook(
+                        crate::hook_runner::SpawnCtx {
+                            event: crate::hooks::HookEvent::PreToolUse,
+                            def,
+                            input: &hook_input,
+                            cwd: Some(std::path::Path::new(&ctx.workspace)),
+                            extra_env: &[],
+                            interrupt: Some(&cancelled),
+                            timeout_override: None,
+                        },
+                    );
+                    wal.append_run(
+                        session_id,
+                        run_id,
+                        "hook.run",
+                        &crate::hook_runner::run_payload(
+                            &hook_outcome,
+                            def.status_message.as_deref(),
+                        )
+                        .to_string(),
+                    );
+                    if matches!(
+                        hook_outcome.permission,
+                        Some(
+                            crate::hook_runner::HookPermission::Deny
+                                | crate::hook_runner::HookPermission::Ask
+                        )
+                    ) {
+                        hook_denied = true;
+                        hook_pre_ids.push(def.id.clone());
+                    }
+                }
+            }
             // 结构化落定（2026-12-12 与主 tool.result 同口径）：exit 码/截断标记/
             // 拦截码进 trace 供工具卡头行与红条展示——此前只回 ok+摘要，终端命令
             // 非零退出看不出、被拦只显「失败」。可中断等待（2026-12-14）：取消旗
             // 置位即不再等阻塞型工具（MCP/http_fetch），run_command 仍等它杀进程落定
-            let (ok, summary, exit_code, truncated, blocked_code) =
+            let (ok, summary, exit_code, truncated, blocked_code) = if hook_denied {
+                (
+                    false,
+                    format!(
+                        "[被 hook 阻止 · 8060] {}",
+                        hook_pre_ids.join(", ")
+                    ),
+                    None,
+                    false,
+                    Some(crate::hooks::CODE_HOOK_BLOCKED),
+                )
+            } else {
                 match crate::executor::execute_interruptibly(
                     &ctx.tools, ctx.mode, &call, &cancelled,
                 ) {
@@ -590,7 +665,66 @@ pub fn run_probe(
                     ToolOutcome::Rejected { code, summary } => {
                         (false, format!("[被拦] {summary}"), None, false, Some(code))
                     }
-                };
+                }
+            };
+            // D50 探针内 PostToolUse（scope=subagent|all）：反馈追加进 trace 摘要
+            let mut hook_feedback: Option<String> = None;
+            if let Some(hooks) = &ctx.hooks {
+                if !hook_denied {
+                    let cc_name = crate::hooks::compat_tool_name(&call.name);
+                    let hook_args: serde_json::Value =
+                        serde_json::from_str(&call.args_json).unwrap_or(serde_json::Value::Null);
+                    let defs = hooks.registry.match_event(
+                        hooks.data_dir.as_deref(),
+                        crate::hooks::HookEvent::PostToolUse,
+                        Some(&cc_name),
+                        crate::hooks::HookScope::Subagent,
+                    );
+                    for def in &defs {
+                        let hook_input = serde_json::json!({
+                            "session_id": session_id,
+                            "hook_event_name": "PostToolUse",
+                            "cwd": ctx.workspace,
+                            "transcript_path": "",
+                            "tool_name": cc_name,
+                            "tool_input": crate::hooks::compat_input(&call.name, &hook_args),
+                            "tool_use_id": call.call_id,
+                            "tool_response": summary,
+                            "bbc_host": "baobaochat",
+                            "bbc_hook_id": def.id,
+                            "bbc_subagent": { "runId": run_id, "kind": spec.kind },
+                            "bbc_permission_mode": "bypassPermissions",
+                        });
+                        let hook_outcome = crate::hook_runner::run_hook(
+                            crate::hook_runner::SpawnCtx {
+                                event: crate::hooks::HookEvent::PostToolUse,
+                                def,
+                                input: &hook_input,
+                                cwd: Some(std::path::Path::new(&ctx.workspace)),
+                                extra_env: &[],
+                                interrupt: Some(&cancelled),
+                                timeout_override: None,
+                            },
+                        );
+                        wal.append_run(
+                            session_id,
+                            run_id,
+                            "hook.run",
+                            &crate::hook_runner::run_payload(
+                                &hook_outcome,
+                                def.status_message.as_deref(),
+                            )
+                            .to_string(),
+                        );
+                        if let Some(f) = &hook_outcome.feedback {
+                            hook_feedback = Some(match &hook_feedback {
+                                Some(prev) => format!("{prev}\n[hook: {}] {f}", def.id),
+                                None => format!("[hook: {}] {f}", def.id),
+                            });
+                        }
+                    }
+                }
+            }
             // 过程明细外发：工具落定（含耗时；摘要不截——与主 tool.result 同口径，
             // 工具自身的输出上限/截断标记已够，截断只作用于子 agent 自己的上下文）
             trace_out(
@@ -601,7 +735,10 @@ pub fn run_probe(
                 bbrt_protocol::SubagentTraceItem::ToolResult {
                     call_id: tc.id.clone(),
                     ok,
-                    summary: summary.clone(),
+                    summary: match &hook_feedback {
+                        Some(f) => format!("{summary}\n{f}"),
+                        None => summary.clone(),
+                    },
                     duration_ms: exec_started.elapsed().as_millis() as u64,
                     exit_code,
                     truncated,
@@ -616,6 +753,57 @@ pub fn run_probe(
         }
     };
 
+    // D50 SubagentStop hooks：探针收尾——additionalContext 追加进回填报告
+    //（clamp/spill 之前）；无决策语义
+    if let Some(hooks) = &ctx.hooks {
+        let defs = hooks.registry.match_event(
+            hooks.data_dir.as_deref(),
+            crate::hooks::HookEvent::SubagentStop,
+            None,
+            crate::hooks::HookScope::Subagent,
+        );
+        for def in &defs {
+            let hook_input = serde_json::json!({
+                "session_id": session_id,
+                "hook_event_name": "SubagentStop",
+                "cwd": ctx.workspace,
+                "transcript_path": "",
+                "bbc_host": "baobaochat",
+                "bbc_hook_id": def.id,
+                "bbc_subagent": {
+                    "runId": run_id,
+                    "kind": spec.kind,
+                    "ok": result.ok,
+                    "steps": serde_json::Value::Null,
+                },
+            });
+            let hook_outcome = crate::hook_runner::run_hook(
+                crate::hook_runner::SpawnCtx {
+                    event: crate::hooks::HookEvent::SubagentStop,
+                    def,
+                    input: &hook_input,
+                    cwd: Some(std::path::Path::new(&ctx.workspace)),
+                    extra_env: &[],
+                    interrupt: Some(&cancelled),
+                    timeout_override: None,
+                },
+            );
+            wal.append_run(
+                session_id,
+                run_id,
+                "hook.run",
+                &crate::hook_runner::run_payload(&hook_outcome, def.status_message.as_deref())
+                    .to_string(),
+            );
+            if let Some(ctx_text) = &hook_outcome.additional_context {
+                result.summary.push_str(&format!(
+                    "\n[hook: {}] {}",
+                    def.id,
+                    truncate_chars(ctx_text, 2000)
+                ));
+            }
+        }
+    }
     let phase = if result.ok { "done" } else { "fail" };
     sink.emit(SessionEvent::SubagentProbeEvt {
         session_id: session_id.to_string(),
@@ -707,6 +895,7 @@ pub fn fanout_probes(
             model_name: env.model_name.clone(),
             hub: env.hub.clone(),
             thinking: env.thinking,
+            hooks: env.hooks.as_ref().map(|h| std::sync::Arc::clone(h)),
         };
         let tx = tx.clone();
         let sink = Arc::clone(&sink);
@@ -809,6 +998,8 @@ pub struct FanoutEnv<'a> {
     pub hub: Option<Arc<crate::bg_hub::BgHub>>,
     /// 主会话当前思考档位（子任务跟随）
     pub thinking: bbrt_aigw::ThinkingIntent,
+    /// D50 hooks（scope=subagent/all 的探针内触发；测试 None=offline）
+    pub hooks: Option<std::sync::Arc<crate::hooks::HookSys>>,
 }
 
 /// join 收口：协议事件 + WAL + 摘要文本（主上下文回填用）
