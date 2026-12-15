@@ -377,3 +377,13 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 | Elicitation / ElicitationResult | MCP server 请求用户输入 / 用户答复后 | 无对应（本宿主 MCP 无 elicitation；向用户提问的 `ask_user` 走 PreToolUse） | 不做 |
 
 > 另两处 Claude Code 能力本宿主不做：技能 frontmatter / 子 agent frontmatter 里的 hooks；`type: http` / `mcp_tool` / `prompt` / `agent` 四种 hook 类型。
+
+
+## 13. 实现注记（2026-12-14 编码落地）
+
+- **Runtime 全量**：`hooks.rs`（配置模型/两源装载/兼容层/HookSys）+ `hook_runner.rs`（执行器/async 池/事件编排）+ loop_runner 十一事件插入点 + manager.start SessionStart/8061 提示 + subagent 探针内 scope 触发 + gate `double_confirm` 结构化；commits b351c95/796701b/84b0e5d/84a88d6/97931a9。
+- **协议**：`SessionEvent/RuntimeToHost::HookEvent`（hook.event）+ `HistoryItem::Hook`（回放投影）+ `TurnEndInfo.stop_hook_blocks` + `ToolsReloadReason::Hook` + `SessionStart.display_name`；bridge/recovery/roundtrip 同步。
+- **壳/前端**：`local_manifest` hooksList 披露（disclose_hooks_local 与 Runtime 语义同源锁定）+ types/tauri/store 三处 hook 事件接入（过程区系统行 + antd 静态 message 顶部提示 + 回放 hookRowText）。
+- **服务端**：plugin_validate hooks.json 结构校验（事件白名单/matcher 可编译/命令 ≤8KB/timeout 1-600/≤64 条，失败整包拒）。
+- **测试**：hooks 单测 10 + hook_runner 11 + hooks_loop_test 11（真 sh 进程真 HookSys 全链）+ roundtrip 3；session 17 套件 / workspace 53 套件 1036 用例全绿；eco service 4 新例。
+- **待后续（下一批）**：设置页「Hooks」卡（hooks_list/hooks_set_disabled 命令 + UI）、PluginPage 披露 UI 渲染 hooksList、项目级信任（已拍板先不做）、托管策略源、`args[]` exec 形态、`onFailure: block`、真机走查（eb-tracker 真接 + Windows powershell hook）。
