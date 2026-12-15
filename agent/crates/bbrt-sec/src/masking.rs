@@ -42,11 +42,26 @@ const MASK: &str = "***";
 /// 对输入做全量打码：私钥块 → JWT → AK/SK → 赋值型密钥（先长后短避免碎片化）。
 /// 输出与输入等价文本，命中片段替换为 `***`；无命中原样返回（同一分配）。
 pub fn mask(input: &str) -> String {
+    mask_impl(input, true)
+}
+
+/// 强特征打码（私钥块 / JWT / AK/SK），不做赋值型键名打码——用于工作区源码的
+/// read_file / grep_files 回显：`token = "…"`、`password: "…"` 在源码里几乎都是变量或
+/// 测试字面量而非真凭据，打掉后模型照抄回显去构造 edit_file 的 old 必然未命中
+/// （2026-12-15 统计 read_file 回显 11.4% 含 ***）。真凭据形态仍打码；`.env*` 等
+/// 敏感文件名走全量 [`mask`]。
+pub fn mask_strong(input: &str) -> String {
+    mask_impl(input, false)
+}
+
+fn mask_impl(input: &str, with_assignments: bool) -> String {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     collect_private_key_blocks(input, &mut ranges);
     collect_jwt(input, &mut ranges);
     collect_access_keys(input, &mut ranges);
-    collect_assignments(input, &mut ranges);
+    if with_assignments {
+        collect_assignments(input, &mut ranges);
+    }
     if ranges.is_empty() {
         return input.to_string();
     }
@@ -286,6 +301,16 @@ fn collect_assignments(input: &str, out: &mut Vec<(usize, usize)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_strong_不打赋值型键名_真凭据仍打() {
+        // 工作区源码回显口径（2026-12-15）：`token = "…"`/`password: "…"` 原样回给模型，
+        // 否则照抄构造 edit_file 的 old 必然未命中；AWS AK 这类强特征凭据仍打码
+        let src = "let token = \"abc123\";\n  password: \"hunter2\",\n";
+        assert_eq!(mask_strong(src), src);
+        assert_eq!(mask(src).matches("***").count(), 2);
+        assert_eq!(mask_strong("key AKIAIOSFODNN7EXAMPLE end"), "key *** end");
+    }
 
     #[test]
     fn masks_aws_access_key() {

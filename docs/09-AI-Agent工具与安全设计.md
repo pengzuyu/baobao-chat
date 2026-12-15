@@ -67,7 +67,7 @@
 | glob_files | 文件名/路径 glob 检索（** 跨段；2026-11-27 由 search_files 拆分） | 低 | 全模式自动 | — |
 | grep_files | 内容正则检索（行号/计数/三输出模式；2026-11-27 由 search_files 拆分） | 低 | 全模式自动 | — |
 | write_file | 新建/整文件覆写 | 中 | ask 确认；auto-edit+ 自动 | — |
-| edit_file | 精确串替换（old/new，多 hunk） | 中 | ask 确认；auto-edit+ 自动 | — |
+| edit_file | 精确文本替换：逐字节 old→new（默认首处/all 全量）、start_anchor/end_anchor 锚点区间、`edits[]` 多项一次应用、`expect` 命中数断言；参数别名 file_path/old_string/new_string/replace_all（2026-12-15） | 中 | ask 确认；auto-edit+ 自动 | — |
 | run_command | 执行脚本/命令（沙箱 §4.3）；**git 全部走此通道**（2026-11-27 git 专用工具整域退役：读子命令 shell_readonly 只读档自动、push 跟档、force 进危险规则库双确认） | 高 | 全模式确认（记忆可免，§4.2）；用户须具备 `agent:tool:run_command` | 权限点见左 |
 | http_fetch | HTTP GET，仅内网白名单（§3.2.4） | 中 | ask 确认；auto-edit+ 确认 | — |
 | kb_query | 知识库混合检索 | 低 | 全模式自动 | OBO `kb:query:use` |
@@ -111,7 +111,7 @@
 
 | 项 | 设计 |
 |---|---|
-| 参数 | path、content（write）；path、edits[{old_string,new_string}]（edit，唯一匹配否则失败） |
+| 参数 | path、content（write）；path + 三形态之一（edit）：① old/new（逐字节，默认首处、all 全量）② start_anchor/end_anchor/new（两锚之间的内容，include_anchors 连锚一起换）③ `edits[]`（前两种的数组，顺序应用）；可选 expect=N 断言 old/start_anchor 命中数。任一项失败整次不写盘，错误指明第几项并提示最近似行（仅空白不同的匹配给行号；old 含 `***` 指明是照抄了打码回显、指路锚点区间）。别名 file_path/old_string/new_string/replace_all（Claude Code 词表，2026-12-15） |
 | 风险 | 覆盖用户未预期内容；路径逃逸改工作区外文件 |
 | 缓解 | realpath 白名单校验；修改前检查点（08 篇 §4.4）；ask 模式 diff 逐 hunk 审批（§3.4.1）；大文件覆写二次确认 |
 
@@ -223,6 +223,8 @@ git 工作流统一经 run_command 表达，风险控制在命令层：只读子
 命令 → [1]规则库扫描(§4.4) 命中 → 高危双确认（2026-11-23：拒绝类退役，不再直接拒）
      → [2]危险类/未命中 → 模型分类兜底 → 高危 → 强制 confirm
      → [3]cwd/参数路径 realpath 校验 ∈ 工作区白名单(含符号链接逃逸检查)
+         词法预检切分口径（2026-12-15）：未引号 `;` `|` `&` `(` `)` 独立成 token——重定向目标不粘连
+         (`2>/dev/null;` 曾占 8020 误拦 80%)、写类命令逐段判(`cd x && rm y` 的 rm 段)；heredoc 正文仍参与扫描
      → [4]env 白名单过滤; 网络出站白名单装载(§7.1)
      → [5]资源限制装载(CPU/内存, §7.1 OS 矩阵) + 新进程组(BBC_SANDBOX=1 标记)
      → [6]执行: stdout/stderr 流式回传(累计 1 MB 截断, 头尾各 50%)
@@ -369,7 +371,7 @@ git 工作流统一经 run_command 表达，风险控制在命令层：只读子
 | 场景 | 规则 |
 |---|---|
 | 系统钥匙串读取（如 git push 凭据） | 单独授权弹窗（与工具确认卡分离，8028 可拒）；值**脱敏展示**（仅尾 4 位）；值仅注入目标进程 env/参数，**不进入模型上下文与 UI DOM** |
-| 输出中的密钥/token | 打码模式库（AK/SK、JWT、`password=`、`token:`、私钥块等）在**进入上下文前**替换 `***`；打码同步作用于展示与审计 args_digest |
+| 输出中的密钥/token | 打码模式库（AK/SK、JWT、赋值型键名 password=/token=/secret= 等；打码同步作用于展示与审计 args_digest）。**例外（2026-12-15）**：工作区源码的 read_file / grep_files 回显只打强特征凭据（私钥/JWT/AWS AK），不打赋值型键名——`token = "x"` 这类源码行被打成 `***` 后模型照抄构造 edit_file 的 old 必然未命中（统计 read_file 回显 11.4% 含 ***）；read_file 命中敏感文件名仍全量打码，grep_files 本就跳过敏感文件，其余工具（含 run_command）口径不变 |
 | .env 类文件 | `.env*`、`*.pem`、`id_rsa*`、`*credentials*`、`.npmrc` 等默认拒读（8026）；用户按文件显式授权后可读，但关键值仍打码 |
 | 修改前敏感扫描 | file_upload 前对内容跑打码模式库，命中则阻断并提示 |
 

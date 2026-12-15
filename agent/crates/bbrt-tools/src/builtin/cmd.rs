@@ -1,7 +1,8 @@
 //! run_command 工具（D11 §2.4 builtin/cmd.rs；D13-B9 分层防御管线的编排层）。
 //!
 //! 执行路径（09 §4.3）：
-//! 1. 命令文本解析（`command` 字符串 / `cmd` 字符串或数组；词法切分支持单双引号）；
+//! 1. 命令文本解析（`command` 字符串 / `cmd` 字符串或数组；词法切分支持单双引号，
+//!    未引号操作符 `;` `|` `&` `(` `)` 独立成 token——重定向目标不粘连、写类命令逐段判）；
 //! 2. cwd 校验 ∈ 工作区（Write 意图，8020）；
 //! 3. **L2 词法写意图预检**：重定向目标（`>`/`>>`/`2>`）与写类命令的操作数路径
 //!    逐一经 PathPolicy.validate(Write) 校验，越界 → violation + blocked（8020/8024）；
@@ -109,7 +110,12 @@ fn shell_spec(cmd_text: &str, cwd: PathBuf, env: &ExecEnv) -> Result<RunSpec, To
         if let Some(reason) = multiline_rejection(cmd_text) {
             return Err(deny(CODE_TOOL_ARGS, reason));
         }
-        return Ok(windows_shell_spec(cmd_text, cwd, resolve_program("cmd"), env));
+        return Ok(windows_shell_spec(
+            cmd_text,
+            cwd,
+            resolve_program("cmd"),
+            env,
+        ));
     }
     Ok(RunSpec {
         program: resolve_program("sh"),
@@ -272,7 +278,12 @@ pub(crate) fn command_text(args: &Value) -> Option<String> {
 // 词法解析
 // ---------------------------------------------------------------------------
 
-/// 词法切分（空白分隔；单/双引号成组保留内容、引号剥离；v0.1 不解变量与转义）
+/// 词法切分（空白分隔；单/双引号成组保留内容、引号剥离；v0.1 不解变量与转义）。
+///
+/// 未引号的 `;` `|` `&` `(` `)` 是独立操作符 token（`&&`/`||` 仍切成两个）：重定向目标
+/// 不得把粘在后面的 `;` `)` `&` 卷进去（`2>/dev/null;` 曾是 8020 误拦的头号来源，
+/// 2026-12-15 统计占 80%），`cd x && rm y` 的第二段也要单独按写类命令判。
+/// `2>&1` 的 `&` 紧贴 `>` 词尾属 fd 复制目标、留在词内（与 shell_readonly 同口径）。
 pub(crate) fn tokenize(cmd: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -283,10 +294,17 @@ pub(crate) fn tokenize(cmd: &str) -> Vec<String> {
             Some(_) => cur.push(ch),
             None => match ch {
                 '\'' | '"' => quote = Some(ch),
+                '&' if cur.ends_with('>') => cur.push(ch),
                 c if c.is_whitespace() => {
                     if !cur.is_empty() {
                         tokens.push(std::mem::take(&mut cur));
                     }
+                }
+                ';' | '|' | '&' | '(' | ')' => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                    tokens.push(ch.to_string());
                 }
                 c => cur.push(c),
             },
@@ -387,15 +405,10 @@ fn redirect_form(t: &str) -> RedirectForm<'_> {
 }
 
 /// 提取命令中的写意图目标路径：
-/// - 重定向：`>`、`>>`、`2>`（独立或连写形态）；
+/// - 重定向：`>`、`>>`、`2>`（独立或连写形态），任意段落都看；
 /// - 写类命令（touch/rm/...）的非 flag 操作数；cp/mv/install/rsync 仅取末操作数。
+///   命令串先按操作符切段，每段首 token 为该段程序名（`cd x && rm y` 的 rm 段单独判）。
 fn write_targets(tokens: &[String]) -> Vec<String> {
-    let program = tokens.first().map(|s| basename(s)).unwrap_or_default();
-    let operands = tokens
-        .iter()
-        .skip(1)
-        .filter(|t| !t.starts_with('-'))
-        .collect::<Vec<_>>();
     let mut targets: Vec<String> = Vec::new();
     // 1) 重定向（任意命令）
     let mut iter = tokens.iter().peekable();
@@ -416,15 +429,46 @@ fn write_targets(tokens: &[String]) -> Vec<String> {
             }
         }
     }
-    // 2) 写类命令操作数
-    if WRITE_CMDS.contains(&program.as_str()) {
-        targets.extend(operands.iter().map(|s| (*s).clone()));
-    } else if SRC_DST_CMDS.contains(&program.as_str()) {
-        if let Some(last) = operands.last() {
-            targets.push((*last).clone());
+    // 2) 写类命令操作数（逐段）
+    for seg in segments(tokens) {
+        let program = seg.first().map(|s| basename(s)).unwrap_or_default();
+        let operands = seg
+            .iter()
+            .skip(1)
+            .filter(|t| !t.starts_with('-'))
+            .collect::<Vec<_>>();
+        if WRITE_CMDS.contains(&program.as_str()) {
+            targets.extend(operands.iter().map(|s| (*s).clone()));
+        } else if SRC_DST_CMDS.contains(&program.as_str()) {
+            if let Some(last) = operands.last() {
+                targets.push((*last).clone());
+            }
         }
     }
     targets
+}
+
+/// 控制操作符 token（[`tokenize`] 切出的独立 `;` `|` `&` `(` `)`）
+fn is_operator(t: &str) -> bool {
+    matches!(t, ";" | "|" | "&" | "(" | ")")
+}
+
+/// 按操作符把 token 流切成命令段（空段丢弃）
+fn segments(tokens: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        if is_operator(t) {
+            if i > start {
+                out.push(&tokens[start..i]);
+            }
+            start = i + 1;
+        }
+    }
+    if start < tokens.len() {
+        out.push(&tokens[start..]);
+    }
+    out
 }
 
 /// basename（最后一段）
@@ -535,8 +579,7 @@ mod tests {
             full_auto: false,
             secrets_path: Some(secrets.clone()),
         };
-        let spec =
-            prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
+        let spec = prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
         assert_eq!(
             spec.env,
             vec![
@@ -595,6 +638,51 @@ mod tests {
         // 只读命令：无写目标
         let t = tokenize("cargo test --lib");
         assert!(write_targets(&t).is_empty());
+    }
+
+    #[test]
+    fn 词法切分_未引号操作符独立成token() {
+        assert_eq!(tokenize("ls 2>/dev/null;"), vec!["ls", "2>/dev/null", ";"]);
+        assert_eq!(
+            tokenize("cd a && rm b | tee c"),
+            vec!["cd", "a", "&", "&", "rm", "b", "|", "tee", "c"]
+        );
+        // 引号内的操作符不动；`2>&1` 的 & 留在词内
+        assert_eq!(tokenize("echo \"a;b\" 'c|d'"), vec!["echo", "a;b", "c|d"]);
+        assert_eq!(
+            tokenize("cmd 2>&1 >/dev/null"),
+            vec!["cmd", "2>&1", ">/dev/null"]
+        );
+    }
+
+    #[test]
+    fn 写目标提取_操作符不粘目标_分段判写命令() {
+        // `;` `)` `&` 粘连的 /dev/null 不再误判为越界写目标（历史 8020 误拦 80% 来源）
+        for cmd in [
+            "ls 2>/dev/null;",
+            "( ls ) 2>/dev/null); echo done",
+            "cmd > /dev/null &",
+            "cmd 2>&1 >/dev/null; echo done",
+        ] {
+            let t = write_targets(&tokenize(cmd));
+            assert!(
+                t.iter().all(|x| ALWAYS_OK_TARGETS.contains(&x.as_str())),
+                "{cmd} -> {t:?}"
+            );
+        }
+        // 操作符后的第二段写类命令也判；管道后段 tee 同理
+        assert_eq!(
+            write_targets(&tokenize("cd x && rm -rf /etc/hosts")),
+            vec!["/etc/hosts"]
+        );
+        assert_eq!(write_targets(&tokenize("ls | tee /etc/x")), vec!["/etc/x"]);
+        // 第二段只读：无目标
+        assert!(write_targets(&tokenize("grep -rn foo . | head -5")).is_empty());
+        // 真越界照拦：heredoc 正文后的绝对路径重定向
+        assert_eq!(
+            write_targets(&tokenize("cat <<'EOF' > /tmp/x.md\nbody\nEOF")),
+            vec!["/tmp/x.md"]
+        );
     }
 
     #[test]
@@ -715,7 +803,8 @@ mod tests {
             "echo \"unterminated",
         ];
         for cmd in cases {
-            let spec = windows_shell_spec(cmd, PathBuf::from("D:\\work"), "cmd".into(), &bare_env());
+            let spec =
+                windows_shell_spec(cmd, PathBuf::from("D:\\work"), "cmd".into(), &bare_env());
             let raw = spec.raw_arg.expect("raw_arg");
             assert_eq!(cmd_s_c_strip(&raw), cmd, "roundtrip 应逐字节还原：{cmd:?}");
         }

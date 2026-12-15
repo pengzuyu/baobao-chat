@@ -11,7 +11,7 @@
 //! | 4 需确认 → permission.request | session loop_runner | check 返回 NeedConfirm{preview,options} |
 //! | 5 沙箱校验（路径） | [`PipelineExecutor::execute`] | 各 builtin 内 PathPolicy（8020/8024/8026）+ cmd 词法预检 |
 //! | 6 执行 | [`PipelineExecutor::execute`] | builtin 分发（沙箱真实执行） |
-//! | 7 结果脱敏 | [`PipelineExecutor::execute`] | masking::mask 统一打码 |
+//! | 7 结果脱敏 | [`PipelineExecutor::execute`] | masking::mask 统一打码（read_file/grep_files 工作区源码回显只打强特征凭据，见 is_source_read） |
 //! | 8 审计 JSONL | session/store 层 | args_digest 已由 session 回填（§6 步骤 0） |
 //! | 9 回填上下文 | session loop_runner | ToolOutcome 摘要入上下文 |
 //!
@@ -695,6 +695,7 @@ impl ToolExecutor for PipelineExecutor {
         // builtin 实现 panic（现场：search_files 行截断落在多字节字符中间）裸穿会
         // 杀掉会话循环线程——tool.result/turn.end 永不发出，UI 永久「执行中」且
         // 「停止」旗标无人读取＝无法停止。panic 就地转工具错误，本轮继续收口。
+        let source_read = is_source_read(&call.name, &args);
         let result: Result<ExecOutput, ToolBlock> =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match call.name.as_str() {
@@ -840,9 +841,14 @@ impl ToolExecutor for PipelineExecutor {
                 }
             };
         match result {
-            // ⑦ 结果脱敏（先打码再回填上下文/UI；09 §7.2）
+            // ⑦ 结果脱敏（先打码再回填上下文/UI；09 §7.2）——工作区源码的
+            //    read_file/grep_files 回显只打强特征凭据（见 is_source_read）
             Ok(out) => ToolOutcome::Ok {
-                summary: mask(&out.summary),
+                summary: if source_read {
+                    bbrt_sec::masking::mask_strong(&out.summary)
+                } else {
+                    mask(&out.summary)
+                },
                 truncated: out.truncated,
                 exit_code: out.exit_code,
                 duration_ms: out.duration_ms,
@@ -1080,6 +1086,62 @@ fn grant_pattern(name: &str, args: &Value) -> String {
     }
 }
 
+/// 结果打码口径（09 §7.2；2026-12-15 修订）：工作区源码的 read_file / grep_files 回显只打
+/// 强特征凭据（私钥/JWT/AWS AK），不打赋值型键名——`token = "x"` 这类源码行被打成 `***`
+/// 后，模型照抄回显构造 edit_file 的 old 必然未命中。read_file 命中敏感文件名（.env*/*.pem/
+/// id_rsa*/*credentials*/.npmrc）仍全量打码；grep_files 本就跳过敏感文件；其余工具全量。
+fn is_source_read(tool: &str, args: &Value) -> bool {
+    match tool {
+        "grep_files" => true,
+        "read_file" => args
+            .get("path")
+            .or_else(|| args.get("file_path"))
+            .and_then(|v| v.as_str())
+            .map(|p| !bbrt_context::excerpt::is_sensitive_path(p))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod mask_policy_tests {
+    use super::*;
+
+    #[test]
+    fn 源码回显口径_只对非敏感路径的_read_file_与_grep_files() {
+        assert!(is_source_read(
+            "read_file",
+            &serde_json::json!({"path": "a/b.rs"})
+        ));
+        assert!(is_source_read(
+            "read_file",
+            &serde_json::json!({"file_path": "a/b.rs"})
+        ));
+        // 敏感文件名 / 缺 path / 其它工具：全量打码
+        assert!(!is_source_read(
+            "read_file",
+            &serde_json::json!({"path": "x/.env"})
+        ));
+        assert!(!is_source_read(
+            "read_file",
+            &serde_json::json!({"path": "k.pem"})
+        ));
+        assert!(!is_source_read("read_file", &serde_json::json!({})));
+        assert!(is_source_read(
+            "grep_files",
+            &serde_json::json!({"pattern": "x"})
+        ));
+        assert!(!is_source_read(
+            "run_command",
+            &serde_json::json!({"command": "cat a.rs"})
+        ));
+        assert!(!is_source_read(
+            "list_dir",
+            &serde_json::json!({"path": "."})
+        ));
+    }
+}
+
 #[cfg(test)]
 mod registry_reload_tests {
     //! D26 OQ-3 收口单测：MCP 发现→ToolDef 映射 + 注册表热重建语义。
@@ -1154,7 +1216,8 @@ mod registry_reload_tests {
     /// 空 client（无 server 配置）：reload_mcp 后仍=内建（list_tools 空）
     #[test]
     fn reload_with_empty_client_keeps_builtin() {
-        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
+        let (client, _) =
+            McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         let mut cfg = ToolsConfig::new(".");
         cfg.mcp = Some(std::sync::Arc::new(client));
         let ex = crate::PipelineExecutor::new(cfg);
@@ -1211,7 +1274,8 @@ mod plugin_status_tests {
     /// 带「phebs 断连 + corp 已知」配置的 client：reconfigure 不主动连接，
     /// conns 表空 → 两 server 都 disconnected（inventory 如实反映配置表×连接态）
     fn disconnected_client() -> std::sync::Arc<McpClient> {
-        let (client, _) = McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
+        let (client, _) =
+            McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
         client.reconfigure(vec![
             McpServerConfig {
                 name: "phebs".into(),

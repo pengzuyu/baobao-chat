@@ -469,6 +469,211 @@ fn edit_file_old未命中不动文件() {
     );
 }
 
+#[test]
+fn edit_file_多项一次应用_expect断言_锚点区间() {
+    let f = Fixture::new();
+    fs::write(
+        f.ws.path().join("m.rs"),
+        "fn a() {\n    let x = 1;\n}\n\nfn b() {\n    let y = 2;\n}\n\nmod tests {\n    fn t() {}\n}\n",
+    )
+    .unwrap();
+    let ex = f.executor();
+    // edits[]：逐字节替换（带 expect 断言）+ 锚点区间（换掉 fn b 函数体，两锚保留）顺序应用
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "m.rs", "edits": [
+                {"old": "let x = 1;", "new": "let x = 10;", "expect": 1},
+                {"start_anchor": "fn b() {", "end_anchor": "}\n\nmod tests",
+                 "new": "\n    let y = 20;\n    let z = 30;\n"}
+            ]}),
+        ),
+    ));
+    assert!(
+        summary.contains("已替换 2 处") && summary.contains("2 项编辑"),
+        "{summary}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("m.rs")).unwrap(),
+        "fn a() {\n    let x = 10;\n}\n\nfn b() {\n    let y = 20;\n    let z = 30;\n}\n\nmod tests {\n    fn t() {}\n}\n"
+    );
+    // include_anchors=true：连锚一起换
+    let _ = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "m.rs", "start_anchor": "mod tests {",
+                "end_anchor": "fn t() {}", "new": "mod new_tests {", "include_anchors": true}),
+        ),
+    ));
+    let s = fs::read_to_string(f.ws.path().join("m.rs")).unwrap();
+    assert!(s.ends_with("mod new_tests {\n}\n"), "{s}");
+}
+
+#[test]
+fn edit_file_expect不符_整次不写盘并说明() {
+    let f = Fixture::new();
+    fs::write(f.ws.path().join("c.txt"), "a a b").unwrap();
+    let ex = f.executor();
+    let (code, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "c.txt", "edits": [
+                {"old": "b", "new": "B"},
+                {"old": "a", "new": "X", "expect": 1}
+            ]}),
+        ),
+    ));
+    assert_eq!(code, 8002);
+    assert!(
+        msg.contains("edits[1]") && msg.contains("命中 2 处") && msg.contains("expect=1"),
+        "{msg}"
+    );
+    // 第一项本可成功，但整次未写
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("c.txt")).unwrap(),
+        "a a b"
+    );
+    // 多命中未给 expect/all：照旧替换首处，但回执说明只换了首处
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "c.txt", "old": "a", "new": "X"}),
+        ),
+    ));
+    assert!(summary.contains("命中 2 处，只替换了首处"), "{summary}");
+}
+
+#[test]
+fn edit_file_未命中提示近似位置与打码() {
+    let f = Fixture::new();
+    fs::write(
+        f.ws.path().join("h.rs"),
+        "fn main() {\n    let token = \"abc123\";\n}\n",
+    )
+    .unwrap();
+    let ex = f.executor();
+    // 行内空白不同（第二行少了缩进）：提示行号
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "h.rs", "old": "fn main() {\nlet token = \"abc123\";", "new": "x"}),
+        ),
+    ));
+    assert!(
+        msg.contains("仅空白不同") && msg.contains("第 1 行"),
+        "{msg}"
+    );
+    // old 含 ***（照抄了打码回显）：明说原因并指路锚点区间
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "h.rs", "old": "let token = \"***\";", "new": "x"}),
+        ),
+    ));
+    assert!(msg.contains("***") && msg.contains("start_anchor"), "{msg}");
+    // 首行在、后续不在：给首行行号
+    fs::write(f.ws.path().join("h2.rs"), "alpha\nbeta\ngamma\n").unwrap();
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "h2.rs", "old": "alpha\ndelta", "new": "x"}),
+        ),
+    ));
+    assert!(msg.contains("第 1 行"), "{msg}");
+    // 缺参文案列出收到的键（长 old/new 常把 path 挤掉）
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call("edit_file", serde_json::json!({"old": "a", "new": "b"})),
+    ));
+    assert!(
+        msg.contains("缺少 path") && msg.contains("old") && msg.contains("new"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn edit_file_接受claude_code词表别名() {
+    let f = Fixture::new();
+    fs::write(f.ws.path().join("alias.txt"), "k k").unwrap();
+    let ex = f.executor();
+    let (summary, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"file_path": "alias.txt", "old_string": "k", "new_string": "v", "replace_all": true}),
+        ),
+    ));
+    assert!(summary.contains("已替换 2 处"), "{summary}");
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("alias.txt")).unwrap(),
+        "v v"
+    );
+    // read_file 同样认 file_path
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call("read_file", serde_json::json!({"file_path": "alias.txt"})),
+    ));
+    assert!(s.contains("v v"), "{s}");
+}
+
+#[test]
+fn read_file_源码赋值形态不打码() {
+    let f = Fixture::new();
+    fs::write(
+        f.ws.path().join("src.rs"),
+        "let token = \"abc123\";\nlet password = \"hunter2\";\n",
+    )
+    .unwrap();
+    let ex = f.executor();
+    // 工作区源码：赋值型键名不打码（否则照抄构造 edit_file 的 old 必然未命中）；
+    // 敏感文件名仍全量打码的分支见 pipeline::mask_policy_tests
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call("read_file", serde_json::json!({"path": "src.rs"})),
+    ));
+    assert!(
+        s.contains("\"abc123\"") && s.contains("\"hunter2\""),
+        "源码回显不应打码: {s}"
+    );
+    // grep_files 同口径
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call("grep_files", serde_json::json!({"pattern": "hunter2"})),
+    ));
+    assert!(s.contains("\"hunter2\""), "{s}");
+    // run_command 回显口径不变（全量）
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "run_command",
+            serde_json::json!({"command": "echo token=abc123"}),
+        ),
+    ));
+    assert!(s.contains("token=***"), "{s}");
+}
+
+#[test]
+fn run_command_dev_null带分号不再8020() {
+    let f = Fixture::new();
+    let ex = f.executor();
+    let (summary, _, exit, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "run_command",
+            serde_json::json!({"command": "echo hi 2>/dev/null; echo done"}),
+        ),
+    ));
+    assert_eq!(exit, Some(0));
+    assert!(summary.contains("done"), "{summary}");
+}
+
 // ---------------------------------------------------------------------------
 // glob_files / grep_files（2026-11-27 工具面改造：search_files 双语义拆分）
 // ---------------------------------------------------------------------------
@@ -1306,7 +1511,8 @@ fn write_file_例外可写目录放行() {
 /// mcp.* 执行走 McpClient 转发分支（未连接 server → 8002 标灰语义）。
 #[test]
 fn mcp_dispatch_degrades_to_8002() {
-    let (client, _) = bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
+    let (client, _) =
+        bbrt_mcp::McpClient::connect(&[], bbrt_mcp::no_token(), std::sync::Arc::new(Vec::new));
     let ex = PipelineExecutor::new(ToolsConfig {
         mcp: Some(std::sync::Arc::new(client)),
         ..ToolsConfig::new(std::path::Path::new("."))
