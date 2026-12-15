@@ -7,6 +7,7 @@
  */
 
 import { create } from 'zustand';
+import { message } from 'antd';
 import { getAgentBridge } from '../bridge';
 import { notifyAgentDone, reportAgentTask, sendSystemNotification, workbenchVisible } from '../bridge/notify';
 import { playVoice } from '../../../shared/voice/playVoice';
@@ -743,6 +744,14 @@ function voidPendingGates(list: StreamItem[]): StreamItem[] {
   });
 }
 
+/** hook 历史行文案（D50）：事件名 + 决策/摘要，单源供回放 */
+function hookRowText(it: Extract<HistoryItem, { kind: 'hook' }>): string {
+  const src = it.source === 'user' ? '' : ` · ${it.source}`;
+  const dur = it.durationMs != null ? ` · ${it.durationMs}ms` : '';
+  const tail = it.summary ? ` — ${it.summary}` : '';
+  return `hook ${it.event} · ${it.hookId}${src} · ${it.decision ?? 'ran'}${dur}${tail}`;
+}
+
 /** 历史条目 → 流条目（回合气泡同构渲染；key 前缀 h- 区分直播条目。
  *  工具行合成 call/result 事件（args=脱敏 JSON 串 parse——D33 §3.4 WAL 补记后
  *  重启回放工具卡保真；旧行无 args → {} 降级）；reasoning 行→思考条目、
@@ -786,6 +795,13 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
         key: `h-c${i}`,
         text: compactionHint(it.freedTokens, it.degraded, it.mode, it.degradedReason),
         summary: it.summary,
+      };
+    case 'hook':
+      // D50 hook 执行行（过程区「hooks」组）：系统行渲染单源文案
+      return {
+        kind: 'system',
+        key: `h-hook${i}`,
+        text: hookRowText(it),
       };
     case 'tool':
       return {
@@ -2026,6 +2042,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           if (marked === 0) return s;
           if (state === 'dropped') next.push({ kind: 'system', key: nextKey('sys'), text: steerDroppedHint(marked) });
           return { streams: { ...s.streams, [event.sessionId]: next } };
+        }
+        // D50 hook 触发（hook.event）：finished 落过程区「hooks」系统行；
+        // notice=systemMessage 顶部一次性提示（静态 message）；skipped 同过程区行
+        case 'hookEvent': {
+          const list = s.streams[event.sessionId] ?? [];
+          const text = event.phase === 'notice'
+            ? (event.message ?? '')
+            : `hook ${event.event} · ${event.hookId} · ${event.source}`
+              + (event.decision ? ` · ${event.decision}` : '')
+              + (event.durationMs != null ? ` · ${event.durationMs}ms` : '')
+              + (event.timedOut ? ' · 超时' : '')
+              + (event.message ? ` — ${event.message}` : '');
+          if (event.phase === 'notice') {
+            message.warning(text);
+            return s;
+          }
+          const item: StreamItem = { kind: 'system', key: nextKey('hook'), text };
+          return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
         case 'toolCall': {
           const list = s.streams[event.sessionId] ?? [];

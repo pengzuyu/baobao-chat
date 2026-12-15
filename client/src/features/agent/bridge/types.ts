@@ -204,6 +204,21 @@ export type HistoryItem =
       /** 摘要器失败的原因（degraded=true 时有；旧 WAL 行没有） */
       degradedReason?: string;
     }
+  /** hook 执行行（hook.run 行投影；D50 过程区「hooks」组。旁路观察行不进模型
+   *  上下文，旧 WAL 行无此类型） */
+  | {
+      kind: 'hook';
+      /** 生命周期事件名（SessionStart / PreToolUse / …，PascalCase） */
+      event: string;
+      hookId: string;
+      /** user / plugin:<id>@<ver> */
+      source: string;
+      /** allow / deny / ask / block / context / rewrite / error / skipped */
+      decision?: string;
+      durationMs?: number;
+      /** 阻断原因 / 失败·超时·跳过摘要（≤200 字） */
+      summary?: string;
+    }
   // 2026-12-12：risk/exitCode/durationMs/blockedCode/truncated 仅 run.history（子 agent
   // 过程流）投影带；会话历史行不带（缺省）——旧 WAL 行同样缺省
   | {
@@ -399,6 +414,22 @@ export type AgentEvent =
    *  序号（agent_input 受理为 steer 时回执的 seq）。injected=已在步界注入当前回合；
    *  dropped=停止/出错收口时仍在队列被丢弃（客户端另落「N 条补充指令未处理」系统行） */
   | { type: 'steerEvent'; sessionId: string; state: 'injected' | 'dropped'; seqs: number[] }
+  /** hook 触发通知（hook.event UNT；D50）：finished=一条 hook 跑完（过程区
+   *  「hooks」组一行）；skipped=配置非法（8061）/未信任跳过；notice=message 是
+   *  hook 的 systemMessage（顶部一次性提示）。持久走会话历史 hook 行（不经此） */
+  | {
+      type: 'hookEvent';
+      sessionId: string;
+      event: string;
+      hookId: string;
+      source: string;
+      phase: 'finished' | 'skipped' | 'notice';
+      decision?: 'allow' | 'deny' | 'ask' | 'block' | 'context' | 'rewrite' | 'error';
+      exit?: number;
+      durationMs?: number;
+      timedOut?: boolean;
+      message?: string;
+    }
   | {
       type: 'toolCall';
       sessionId: string;

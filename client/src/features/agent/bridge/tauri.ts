@@ -390,6 +390,28 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         state: raw.state === 'dropped' ? 'dropped' : 'injected',
         seqs: Array.isArray(raw.seqs) ? raw.seqs.map((v) => num(v)) : [],
       };
+    // D50 hooks：过程区「hooks」组一行（finished）/配置跳过（skipped）/
+    // systemMessage 顶部提示（notice）
+    case 'hook.event': {
+      const phase = raw.phase === 'skipped' || raw.phase === 'notice' ? raw.phase : 'finished';
+      const decision = typeof raw.decision === 'string'
+        && ['allow', 'deny', 'ask', 'block', 'context', 'rewrite', 'error'].includes(raw.decision)
+        ? (raw.decision as 'allow' | 'deny' | 'ask' | 'block' | 'context' | 'rewrite' | 'error')
+        : undefined;
+      return {
+        type: 'hookEvent',
+        sessionId: sid,
+        event: str(raw.event, 'Unknown'),
+        hookId: str(raw.hook_id),
+        source: str(raw.source),
+        phase,
+        decision,
+        exit: typeof raw.exit === 'number' ? raw.exit : undefined,
+        durationMs: typeof raw.duration_ms === 'number' ? raw.duration_ms : undefined,
+        timedOut: raw.timed_out === true,
+        message: typeof raw.message === 'string' ? raw.message : undefined,
+      };
+    }
     // RT 建会话只发 session.ready（内部即 Idle，无 starting→idle 迁移事件）；
     // 映射为 stateChanged idle（建会话投影已直接 idle，此处幂等兜底）
     case 'session.ready':
