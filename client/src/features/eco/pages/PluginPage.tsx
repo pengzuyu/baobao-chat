@@ -10,7 +10,7 @@
  * window.confirm×2→Modal.confirm（危险卸载 danger 红钮）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   Alert, Badge, Card, Checkbox, Drawer, Flex, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
@@ -102,13 +102,14 @@ function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench; 
   return out;
 }
 
+/** 组件徽标行：固定单行（放不下就裁掉——完整清单在详情抽屉）。
+ *  卡片尺寸定死（2026-12-15 报修「排版参差不齐」），徽标数量不能再影响行高 */
 function BadgeTags({ e }: { e: PluginEntry }) {
   const badges = componentBadges(e);
-  if (badges.length === 0) return null;
   return (
-    <Space size={4} wrap style={{ marginTop: 4 }}>
+    <Space size={4} style={{ marginTop: 4, minHeight: 22, display: 'flex', flexWrap: 'nowrap', overflow: 'hidden' }}>
       {badges.map((b) => (
-        <Tag key={b.label} icon={<b.icon size={11} aria-hidden />} title={b.title}>
+        <Tag key={b.label} icon={<b.icon size={11} aria-hidden />} title={b.title} style={{ flexShrink: 0 }}>
           {b.label}
         </Tag>
       ))}
@@ -824,40 +825,55 @@ export function PluginPage() {
             const onDevice = !DESKTOP || localById.has(e.plugin_id);
             const localOnly = isLocalOnly(e.plugin_id);
             const missingOnDevice = e.installed && !onDevice;
+            // 元信息一行：id · 在售版 · 本地版 · 装机数（个人插件不展示装机数——仅本人可装无参考意义）
+            const subLine =
+              `${e.plugin_id} · v${e.current_version}` +
+              (e.installed && onDevice ? `（本地 v${localById.get(e.plugin_id)?.activeVersion ?? e.version}）` : '') +
+              (!e.owner_user_id && e.installs > 0 ? ` · ${e.installs} 人安装` : '');
             return (
+              /* 卡片尺寸定死（2026-12-15 报修「排版参差不齐」）：宽高、描述/徽标/
+                 配置状态各占固定行，操作钮贴底——并排卡片这些位置才对得上 */
               <Card
                 key={e.plugin_id}
                 size="small"
                 hoverable
-                style={{ width: 320 }}
+                style={{ width: 320, height: 264, display: 'flex', flexDirection: 'column' }}
+                styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } }}
                 onClick={() => openDetail(e)}
                 data-testid={`bbc-plugin-card-${e.plugin_id}`}
               >
-                <Flex align="center" gap={8} wrap>
-                  <Typography.Text strong ellipsis style={{ minWidth: 0 }}>
-                    {e.name}
-                  </Typography.Text>
-                  {policy?.label ? <Tag color={policy.color}>{policy.label}</Tag> : null}
+                {/* 名称单行 + 状态标签单行（2026-12-15）：两行都定高，标签再多也只在自己那行裁，
+                    卡片纵向节奏不随插件状态个数变 */}
+                <Typography.Text
+                  strong
+                  ellipsis
+                  title={e.name}
+                  style={{ display: 'block', fontSize: 14, lineHeight: '22px', height: 22, flexShrink: 0 }}
+                >
+                  {e.name}
+                </Typography.Text>
+                <Flex align="center" gap={4} wrap={false} style={{ marginTop: 4, minHeight: 22, overflow: 'hidden', flexShrink: 0 }}>
+                  {policy?.label ? <Tag color={policy.color} style={{ flexShrink: 0 }}>{policy.label}</Tag> : null}
                   {e.manifest?.usesIdentity ? (
-                    <Tag color="gold" title="将以你的身份调用系统">
+                    <Tag color="gold" title="将以你的身份调用系统" style={{ flexShrink: 0 }}>
                       <ShieldAlert size={11} /> 身份
                     </Tag>
                   ) : null}
                   {e.owner_user_id ? (
-                    <Tag title="个人插件：仅自己可见可装；管理员审核后进公共市场">个人</Tag>
+                    <Tag title="个人插件：仅自己可见可装；管理员审核后进公共市场" style={{ flexShrink: 0 }}>个人</Tag>
                   ) : null}
                   {e.owner_user_id && e.status === 'draft' ? (
-                    <Tag color="gold" title="未发布：仅自用沙盒">
+                    <Tag color="gold" title="未发布：仅自用沙盒" style={{ flexShrink: 0 }}>
                       自用
                     </Tag>
                   ) : null}
                   {e.devSource ? (
-                    <Tag color="purple" title="当前用的是本地目录里的文件（调试用），不是已装的副本">
+                    <Tag color="purple" title="当前用的是本地目录里的文件（调试用），不是已装的副本" style={{ flexShrink: 0 }}>
                       本地目录
                     </Tag>
                   ) : null}
                   {e.bundled ? (
-                    <Tag color="blue" title="平台内置知识包：随客户端升级自动更新，不可禁用或卸载">
+                    <Tag color="blue" title="平台内置知识包：随客户端升级自动更新，不可禁用或卸载" style={{ flexShrink: 0 }}>
                       平台内置
                     </Tag>
                   ) : null}
@@ -865,35 +881,51 @@ export function PluginPage() {
                     <Tag
                       color="orange"
                       title="本机已安装且对 Agent 生效，但服务端没有安装记录（数据重置、更换账号或记录被清除后的遗留）。可在此禁用或卸载"
+                      style={{ flexShrink: 0 }}
                     >
                       仅本机
                     </Tag>
                   ) : null}
                   {missingOnDevice ? (
-                    <Tag color="orange" title="服务端有安装记录，但本机没有安装文件（更换设备或文件被移除）——Agent 当前不可用">
+                    <Tag color="orange" title="服务端有安装记录，但本机没有安装文件（更换设备或文件被移除）——Agent 当前不可用" style={{ flexShrink: 0 }}>
                       本机未装
                     </Tag>
                   ) : null}
                 </Flex>
-                <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
-                  {e.plugin_id} · v{e.current_version}
-                  {e.installed && onDevice
-                    ? `（本地 v${localById.get(e.plugin_id)?.activeVersion ?? e.version}）`
-                    : ''}
-                  {/* D39：装机数（个人插件不展示——仅本人可装无参考意义） */}
-                  {!e.owner_user_id && e.installs > 0 ? ` · ${e.installs} 人安装` : ''}
+                {/* 元信息单行（D39：本地版本 + 装机数，个人插件不展示装机数）——长了截断，悬停看全文 */}
+                <Typography.Text
+                  type="secondary"
+                  title={subLine}
+                  style={{
+                    fontSize: 12,
+                    display: 'block',
+                    marginTop: 4,
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    flexShrink: 0,
+                  }}
+                >
+                  {subLine}
                 </Typography.Text>
-                {e.description ? (
-                  <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 4, marginBottom: 0 }}>
-                    {e.description}
-                  </Typography.Paragraph>
-                ) : null}
+                {/* 描述固定三行（超出省略，悬停看全文）：行高定死，卡片高度才不随文案长短变。
+                    行高必须交给 antd 的 ellipsis——它内部会把 style 里的 WebkitLineClamp 覆写成
+                    undefined（cssLineClamp 为假时），手写 line-clamp 会被它抹掉 */}
+                <Typography.Paragraph
+                  type="secondary"
+                  ellipsis={e.description ? { rows: 3, tooltip: e.description } : undefined}
+                  style={{ fontSize: 12, marginTop: 4, marginBottom: 0, height: 57, flexShrink: 0 }}
+                >
+                  {e.description}
+                </Typography.Paragraph>
                 <BadgeTags e={e} />
                 {/* 配置状态卡片直出（2026-12-27）：必填声明优先点名缺项（D53），
                     无必填声明时沿用契约键口径 */}
                 {(() => {
                   const lp = e.installed && onDevice ? localById.get(e.plugin_id) : undefined;
-                  if (!lp?.configTotal) return null;
+                  // 固定两行高：无配置声明也占位、缺项再长也只占两行——下方操作钮纵向位置恒定
+                  const slot: CSSProperties = { fontSize: 12, marginTop: 2, marginBottom: 0, height: 38, flexShrink: 0 };
+                  if (!lp?.configTotal) return <div style={slot} />;
                   const labelOf = (k: string) =>
                     (lp.configDecls ?? []).find((d) => d.key === k)?.label?.trim() || k;
                   const missing = lp.configMissing ?? [];
@@ -908,18 +940,21 @@ export function PluginPage() {
                           (lp.configSet ?? 0) >= lp.configTotal ? ' · 就绪' : ' · 待填'
                         }`;
                   return (
-                    <Typography.Text
+                    /* 用 Paragraph 而不是 Text：多行 ellipsis（rows）只对 Paragraph 开放 */
+                    <Typography.Paragraph
                       type={missing.length ? 'warning' : 'secondary'}
-                      style={{ fontSize: 12, display: 'block', marginTop: 2 }}
+                      ellipsis={{ rows: 2, tooltip: text }}
+                      style={slot}
                       data-testid={`bbc-plugin-config-status-${e.plugin_id}`}
                     >
                       {text}
-                    </Typography.Text>
+                    </Typography.Paragraph>
                   );
                 })()}
-                <Space size={8} wrap style={{ marginTop: 8 }}>
+                <Space size={8} style={{ marginTop: 'auto', paddingTop: 8, flexShrink: 0 }}>
                   {!e.installed || e.has_update || missingOnDevice ? (
                     <Button
+                      size="small"
                       loading={busyId === e.plugin_id}
                       onClick={(ev) => {
                         ev.stopPropagation();
@@ -934,6 +969,7 @@ export function PluginPage() {
                   {/* 「从本地目录加载」的副本：先结束加载才谈得上卸载 */}
                   {e.devSource ? (
                     <Button
+                      size="small"
                       variant="secondary"
                       disabled={busyId === e.plugin_id}
                       onClick={(ev) => {
@@ -946,6 +982,7 @@ export function PluginPage() {
                   ) : null}
                   {e.installed && !e.devSource && !e.bundled ? (
                     <Button
+                      size="small"
                       variant="secondary"
                       disabled={busyId === e.plugin_id || e.policy === 1}
                       title={e.policy === 1 ? '企业已推送的插件不可卸载' : undefined}
@@ -961,6 +998,7 @@ export function PluginPage() {
                  (((e.manifest?.configKeys?.length ?? 0) + (e.manifest?.configSecrets?.length ?? 0) > 0) ||
                   (e.manifest?.components?.mcpServers ?? 0) > 0) ? (
                     <Button
+                      size="small"
                       variant={
                         (localById.get(e.plugin_id)?.configMissing?.length ?? 0) > 0
                           ? undefined
@@ -973,12 +1011,10 @@ export function PluginPage() {
                       data-testid={`bbc-plugin-config-${e.plugin_id}`}
                     >
                       <Settings2 size={12} /> 配置
-                      {(localById.get(e.plugin_id)?.configMissing?.length ?? 0) > 0
-                        ? `（缺 ${localById.get(e.plugin_id)?.configMissing?.length} 项必填）`
-                        : ''}
                     </Button>
                   ) : null}
                   <Button
+                    size="small"
                     variant="secondary"
                     onClick={(ev) => {
                       ev.stopPropagation();
