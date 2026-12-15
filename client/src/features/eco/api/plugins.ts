@@ -158,6 +158,8 @@ export interface PluginPackageSummary {
   counts: { skills: number; commands: number; agents: number; mcpServers: number };
   /** 携带 hooks 文件（宿主暂不执行） */
   hasHooks: boolean;
+  /** D50 hooks 披露明细（前端解包解析；与服务端快照 hooksList 同源语义） */
+  hooksDisclosures: HookDisclosure[];
   /** 贡献的视图（D45 §5）：安装确认页列出「左栏：报销 / 右栏：我的待办」 */
   views: { id: string; title: string; placement: PluginViewPlacement }[];
   /** 页面出站的目的地（清单 ui.api.baseUrl）：页面将以你的身份访问 */
@@ -243,6 +245,38 @@ function readMcpDoc(
 }
 
 /** 解压产物 → 审查摘要（只读包内事实，不做放行判定） */
+/** D50 hooks 披露解析（包内 hooks.json → 事件×matcher×命令；结构非法 → []。
+ *  与 Runtime parse_for_disclosure / 壳 disclose_hooks_local 语义同源） */
+function parseHookDisclosures(text: string): HookDisclosure[] {
+  if (!text.trim()) return [];
+  try {
+    const root = JSON.parse(text) as {
+      hooks?: Record<string, { matcher?: string; hooks?: { type?: string; command?: string; timeout?: number; async?: boolean }[] }[]>;
+    };
+    const events = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'SessionEnd', 'SubagentStop', 'PreCompact', 'PostCompact', 'Interrupt'];
+    const out: HookDisclosure[] = [];
+    for (const [event, groups] of Object.entries(root.hooks ?? {})) {
+      if (!events.includes(event)) return [];
+      for (const group of groups ?? []) {
+        const matcher = group.matcher ?? '';
+        for (const entry of group.hooks ?? []) {
+          if (entry.type !== 'command' || !entry.command?.trim()) return [];
+          out.push({
+            event,
+            matcher,
+            command: entry.command,
+            timeout: entry.timeout ?? 60,
+            async: entry.async ?? false,
+          });
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function summarizePackage(
   manifest: Record<string, unknown>,
   files: Record<string, Uint8Array>,
@@ -280,6 +314,9 @@ function summarizePackage(
     }
   }
   const hooksRel = typeof manifest.hooks === 'string' ? manifest.hooks : 'hooks/hooks.json';
+  const hooksDisclosures = parseHookDisclosures(
+    new TextDecoder().decode(files[joinRel(base, hooksRel)] ?? new Uint8Array()),
+  );
   const ui = (manifest.bbc as { ui?: { views?: unknown; api?: { baseUrl?: unknown } } } | undefined)?.ui;
   const viewList = Array.isArray(ui?.views) ? (ui?.views as Record<string, unknown>[]) : [];
   return {
@@ -289,6 +326,7 @@ function summarizePackage(
     httpEndpoints,
     counts,
     hasHooks: !!files[joinRel(base, hooksRel)],
+    hooksDisclosures,
     views: viewList.map((v) => ({
       id: String(v?.id ?? ''),
       title: String(v?.title ?? ''),

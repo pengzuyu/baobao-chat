@@ -16,10 +16,26 @@ import {
   Alert, Badge, Card, Checkbox, Drawer, Flex, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
 } from 'antd';
 import type { UploadFile } from 'antd';
-import {
-  Bot, CheckCircle2, Download, FolderOpen, LayoutGrid, Package, Puzzle, RefreshCw, Search, Settings2, ShieldAlert, Sparkles, Terminal, Trash2,
-  Upload as UploadIcon, Volume2, Wrench,
-} from 'lucide-react';
+import { 
+  Bot,
+  CheckCircle2,
+  Download,
+  FolderOpen,
+  LayoutGrid,
+  Package,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldAlert,
+  Sparkles,
+  Terminal,
+  Trash2,
+  Upload as UploadIcon,
+  Volume2,
+  Webhook,
+  Wrench,
+ } from 'lucide-react';
 import { open as openDirectory } from '@tauri-apps/plugin-dialog';
 import { PluginConfigModal } from '../PluginConfigModal';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -183,10 +199,24 @@ function confirmInstall(e: PluginEntry, s: PluginPackageSummary): Promise<void> 
             </div>
           ) : null}
           {net ? <div style={{ marginTop: 8 }}>{net}</div> : null}
-          {s.hasHooks ? (
-            <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
-              包内携带 hooks 文件，当前宿主不支持执行 hooks（不会运行）
-            </Typography.Text>
+          {/* D50 hooks 披露（§4）：安装后将在回合生命周期上执行的命令逐条列出 */}
+          {s.hooksDisclosures.length ? (
+            <div style={{ marginTop: 8 }}>
+              <Webhook size={13} aria-hidden /> 该插件将在 Agent 回合生命周期上执行以下命令（hook）：
+              <ul style={{ margin: '4px 0 0 0', paddingInlineStart: 18 }}>
+                {s.hooksDisclosures.map((h, i) => (
+                  <li key={`${h.event}-${i}`}>
+                    {h.event}
+                    {h.matcher ? <Tag style={{ marginInlineStart: 6 }}>{h.matcher}</Tag> : null}
+                    {h.async ? <Tag style={{ marginInlineStart: 6 }}>异步</Tag> : null}
+                    ：<Typography.Text code>{h.command}</Typography.Text>
+                  </li>
+                ))}
+              </ul>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                安装后可在 设置 → 通用 → Agent Hooks 里逐条停用。
+              </Typography.Text>
+            </div>
           ) : null}
         </div>
       ),
