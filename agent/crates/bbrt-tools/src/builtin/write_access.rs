@@ -1,6 +1,6 @@
-//! 写权限模型（2026-12-28 用户拍板）：工作根外的写一律走审批，不设硬拦截。
+//! 写权限模型（2026-12-15 用户拍板）：工作根外的写一律走审批，不设硬拦截。
 //!
-//! 口径（2026-12-28 二修：用户明示「不再设置硬拒这种机制，所有的都是审批」）：
+//! 口径（2026-12-15 二修：用户明示「不再设置硬拒这种机制，所有的都是审批」）：
 //! - 会话当前工作根（∪ 例外可写目录）内的写：自动放行（不再逐次问）；
 //! - **其余任何路径**（已登记项目、用户工作空间、系统目录、数据目录……）的写：
 //!   ask/auto-edit 弹审批卡（本次精确目标 / 本会话若干目录）；**full-auto 放行**
@@ -67,7 +67,7 @@ pub(crate) enum WriteDecision {
     /// 放行（界内 / 已授权 / full-auto）
     Allowed,
     /// 需用户审批：`targets`=本次要写的越界目标；`roots`=可授权的目录；
-    /// `allow_session`=这些目录能否做**会话级**授权（2026-12-28 A+：只有
+    /// `allow_session`=这些目录能否做**会话级**授权（2026-12-15 A+：只有
     /// 用户工作空间/已登记项目可以；其余路径只能「本次」）
     NeedsApproval {
         targets: Vec<PathBuf>,
@@ -93,7 +93,7 @@ pub(crate) struct WriteAccess {
 
 impl WriteAccess {
     /// 门控判定（不消费授权）。界内/已授权 → Allowed；其余一律 → NeedsApproval
-    /// （2026-12-28 二修：不再有「不可批」的路径）
+    /// （2026-12-15 二修：不再有「不可批」的路径）
     pub(crate) fn decide(&self, env: &ExecEnv, targets: &[PathBuf]) -> WriteDecision {
         let Some((roots, pending)) = pending_targets(env, targets) else {
             return WriteDecision::Allowed;
@@ -101,7 +101,7 @@ impl WriteAccess {
         if env.full_auto {
             return WriteDecision::Allowed;
         }
-        // A+（2026-12-28）：会话级授权只给「用户工作空间/已登记项目」这一档；
+        // A+（2026-12-15）：会话级授权只给「用户工作空间/已登记项目」这一档；
         // 任一目标落在其它路径 → 只能「本次」
         let allow_session = pending.iter().all(|t| {
             env.approval_write_roots
@@ -125,7 +125,7 @@ impl WriteAccess {
     }
 
     /// 审批通过落授权：session=整个可写根（仅限用户工作空间/已登记项目，
-    /// 2026-12-28 A+ 收窄）；once=精确目标；permanent 不支持
+    /// 2026-12-15 A+ 收窄）；once=精确目标；permanent 不支持
     /// （与读审批同口径：写授权不跨会话记忆）
     pub(crate) fn record_grant(
         &self,
@@ -141,7 +141,7 @@ impl WriteAccess {
             GrantScope::Permanent => Err("写入授权不支持永久记忆".into()),
             GrantScope::Session => {
                 // 界外路径（/etc、数据目录等）不提供会话级授权：防止「批一次
-                // 就整棵树可写」（2026-12-28 A+ 用户拍板）
+                // 就整棵树可写」（2026-12-15 A+ 用户拍板）
                 for root in roots {
                     let canonical_root = read_realpath(root);
                     if !env
@@ -209,7 +209,7 @@ fn pending_targets(env: &ExecEnv, targets: &[PathBuf]) -> Option<(Vec<PathBuf>, 
             .iter()
             .find(|r| resolved.starts_with(canonical(r)))
             .map(|r| canonical(r))
-            // 2026-12-28 二修：界外不再不可批——授权粒度落到目标所在目录
+            // 2026-12-15 二修：界外不再不可批——授权粒度落到目标所在目录
             .unwrap_or_else(|| match resolved.parent() {
                 Some(parent) if parent != Path::new("") => parent.to_path_buf(),
                 _ => resolved.clone(),
@@ -293,7 +293,7 @@ mod tests {
             WriteDecision::Allowed
         );
         env.full_auto = false;
-        // 完全界外（2026-12-28 二修：不再硬拒）——同样弹卡，但只能「本次」
+        // 完全界外（2026-12-15 二修：不再硬拒）——同样弹卡，但只能「本次」
         match wa.decide(&env, &[PathBuf::from("/etc/hosts")]) {
             WriteDecision::NeedsApproval {
                 roots,

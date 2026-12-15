@@ -62,7 +62,7 @@ pub(crate) fn prepare_run_spec(
     args: &Value,
     cmd_text: &str,
 ) -> Result<RunSpec, ToolBlock> {
-    // cwd：默认工作区；显式给出则须在可进出域内（2026-12-28：写域收窄为出生根后，
+    // cwd：默认工作区；显式给出则须在可进出域内（2026-12-15：写域收窄为出生根后，
     // 采纳根/已登记项目仍可进出——「进目录」不是写（读允许），写目标另由 precheck 判）
     let cwd = match str_arg(args, "cwd") {
         Some(c) => {
