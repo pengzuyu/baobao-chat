@@ -559,6 +559,13 @@ impl AsyncHookPool {
     }
 }
 
+/// 插件披露数据（D50 §4：安装确认页/详情页逐条披露 事件 × matcher × 命令原文）。
+/// 解析失败返回 None（由调用方按「无 hooks」处理；结构校验在服务端发布侧）
+pub fn disclose_hooks(hooks_json_text: &str) -> Option<Vec<Value>> {
+    let defs = crate::hooks::parse_for_disclosure(hooks_json_text)?;
+    Some(defs)
+}
+
 /// `hook.run` 行 payload（stdout 正文不落；reason ≤2KB）
 pub fn run_payload(outcome: &HookOutcome, status_message: Option<&str>) -> Value {
     serde_json::json!({

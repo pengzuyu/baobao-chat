@@ -939,3 +939,30 @@ mod tests {
         assert!(sub.contains(&"sub-ok".to_string()) && sub.contains(&"anywhere".to_string()));
     }
 }
+
+
+/// 披露用轻量解析（壳 `local_manifest` 调用；不落 registry）。返回
+/// [{event, matcher, command, timeout, async}]；解析失败/结构非法 → None
+pub fn parse_for_disclosure(text: &str) -> Option<Vec<Value>> {
+    let file: HooksFile = serde_json::from_str(text).ok()?;
+    let mut out = Vec::new();
+    for (event_name, groups) in &file.hooks {
+        HookEvent::parse(event_name)?;
+        for group in groups {
+            let matcher_raw = group.matcher.clone().unwrap_or_default();
+            for entry in &group.hooks {
+                if entry.hook_type != "command" || entry.command.trim().is_empty() {
+                    return None;
+                }
+                out.push(serde_json::json!({
+                    "event": event_name,
+                    "matcher": matcher_raw,
+                    "command": entry.command,
+                    "timeout": entry.timeout.unwrap_or(HOOK_TIMEOUT_DEFAULT_SECS),
+                    "async": entry.is_async,
+                }));
+            }
+        }
+    }
+    Some(out)
+}

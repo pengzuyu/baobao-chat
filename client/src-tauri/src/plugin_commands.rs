@@ -634,10 +634,17 @@ pub(crate) fn local_manifest(
         || ["${BBC_USER_TOKEN}", "${BBC_USER_ID}", "${BBC_USER_NAME}"]
             .iter()
             .any(|v| mcp_text.contains(v));
-    let hooks = match non_empty(raw.get("hooks")) {
-        Some(rel) => ver_dir.join(rel.trim_start_matches("./")).exists(),
-        None => ver_dir.join("hooks/hooks.json").exists(),
+    // D50 hooks 披露：声明文件或缺省 hooks/hooks.json 解析出 事件 × matcher ×
+    // 命令原文（安装确认页/详情页逐条披露；解析失败/结构非法=None 视同无 hooks）
+    let hooks_declared = match non_empty(raw.get("hooks")) {
+        Some(rel) => ver_dir.join(rel.trim_start_matches("./")),
+        None => ver_dir.join("hooks/hooks.json"),
     };
+    let hooks = hooks_declared.exists();
+    let hooks_list: Vec<Value> = std::fs::read_to_string(&hooks_declared)
+        .ok()
+        .and_then(|text| disclose_hooks_local(&text))
+        .unwrap_or_default();
     let config: Vec<&Value> = bbc
         .and_then(|b| b.get("config"))
         .and_then(Value::as_array)
@@ -671,6 +678,8 @@ pub(crate) fn local_manifest(
             "agents": agents,
             "hooks": hooks,
         },
+        // D50：hooks 明细（安装确认页逐条披露；空=无 hooks）
+        "hooksList": hooks_list,
         "usesIdentity": uses_identity,
     });
     // 客户端扩展块（bbc.ext）原样透传（2026-12-24「市场只管最关键的」）：本地清单
@@ -1929,4 +1938,57 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"}]}}'
         assert!(child.wait().unwrap().success());
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+
+/// D50 hooks 披露解析（壳内联版；与 agent/crates/bbrt-session/src/hooks.rs
+/// `parse_for_disclosure` 语义同源锁定——壳不依赖 agent crates（D47 决策），
+/// 两处改动须双向同步）。返回 [{event, matcher, command, timeout, async}]；
+/// 解析失败/结构非法 → None（调用方视同无 hooks）
+fn disclose_hooks_local(text: &str) -> Option<Vec<Value>> {
+    const EVENTS: [&str; 11] = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Notification",
+        "Stop",
+        "SessionEnd",
+        "SubagentStop",
+        "PreCompact",
+        "PostCompact",
+        "Interrupt",
+    ];
+    let file = serde_json::from_str::<Value>(text).ok()?;
+    let hooks = file.get("hooks")?.as_object()?;
+    let mut out = Vec::new();
+    for (event_name, groups) in hooks {
+        if !EVENTS.contains(&event_name.as_str()) {
+            return None;
+        }
+        for group in groups.as_array()? {
+            let matcher = group
+                .get("matcher")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            for entry in group.get("hooks")?.as_array()? {
+                if entry.get("type").and_then(Value::as_str) != Some("command") {
+                    return None;
+                }
+                let command = entry.get("command").and_then(Value::as_str)?;
+                if command.trim().is_empty() {
+                    return None;
+                }
+                out.push(json!({
+                    "event": event_name,
+                    "matcher": matcher,
+                    "command": command,
+                    "timeout": entry.get("timeout").and_then(Value::as_u64).unwrap_or(60),
+                    "async": entry.get("async").and_then(Value::as_bool).unwrap_or(false),
+                }));
+            }
+        }
+    }
+    Some(out)
 }
