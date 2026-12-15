@@ -744,19 +744,11 @@ function voidPendingGates(list: StreamItem[]): StreamItem[] {
   });
 }
 
-/** hook 历史行文案（D50）：事件名 + 决策/摘要，单源供回放 */
-function hookRowText(it: Extract<HistoryItem, { kind: 'hook' }>): string {
-  const src = it.source === 'user' ? '' : ` · ${it.source}`;
-  const dur = it.durationMs != null ? ` · ${it.durationMs}ms` : '';
-  const tail = it.summary ? ` — ${it.summary}` : '';
-  return `hook ${it.event} · ${it.hookId}${src} · ${it.decision ?? 'ran'}${dur}${tail}`;
-}
-
 /** 历史条目 → 流条目（回合气泡同构渲染；key 前缀 h- 区分直播条目。
  *  工具行合成 call/result 事件（args=脱敏 JSON 串 parse——D33 §3.4 WAL 补记后
  *  重启回放工具卡保真；旧行无 args → {} 降级）；reasoning 行→思考条目、
  *  user 行 ts/turnDoneAt 透传（折叠统计行冻结用时回放，旧行缺省 0/undefined） */
-function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamItem {
+function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamItem | null {
   switch (it.kind) {
     case 'user':
       return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls, steer: it.steer };
@@ -797,12 +789,9 @@ function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamIte
         summary: it.summary,
       };
     case 'hook':
-      // D50 hook 执行行（过程区「hooks」组）：系统行渲染单源文案
-      return {
-        kind: 'system',
-        key: `h-hook${i}`,
-        text: hookRowText(it),
-      };
+      // D50 hook 执行行：不投影进聊天流（用户拍板「很难看」——主流只留回合内容）；
+      // 数据仍在 WAL，需要时经 run.history / devlog 查
+      return null;
     case 'tool':
       return {
         kind: 'tool',
@@ -1253,7 +1242,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...((s.streams[sid] ?? []).length > 0
         ? {}
         : {
-            streams: { ...s.streams, [sid]: res.items.map((it, i) => historyToStreamItem(sid, it, i)) },
+            streams: { ...s.streams, [sid]: res.items.map((it, i) => historyToStreamItem(sid, it, i)).filter((x): x is StreamItem => x != null) },
             ...(res.usage ? { usageBySession: { ...s.usageBySession, [sid]: res.usage } } : {}),
             ...(res.totals ? { usageTotalsBySession: { ...s.usageTotalsBySession, [sid]: res.totals } } : {}),
           }),
@@ -1835,7 +1824,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) =>
       (s.sideStreams[runId] ?? []).length > 0
         ? s
-        : { sideStreams: { ...s.sideStreams, [runId]: items.map((it, i) => historyToStreamItem(runId, it, i)) } },
+        : { sideStreams: { ...s.sideStreams, [runId]: items.map((it, i) => historyToStreamItem(runId, it, i)).filter((x): x is StreamItem => x != null) } },
     );
   },
 
@@ -2045,21 +2034,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         }
         // D50 hook 触发（hook.event）：finished 落过程区「hooks」系统行；
         // notice=systemMessage 顶部一次性提示（静态 message）；skipped 同过程区行
+        // D50 hook 触发（hook.event）：不在主流插行（用户拍板「很难看」）——
+        // 数据照常进 WAL（回放也不投影），排查走右坞 run 过程；notice=
+        // hook 的 systemMessage，仍顶部一次性提示
         case 'hookEvent': {
-          const list = s.streams[event.sessionId] ?? [];
-          const text = event.phase === 'notice'
-            ? (event.message ?? '')
-            : `hook ${event.event} · ${event.hookId} · ${event.source}`
-              + (event.decision ? ` · ${event.decision}` : '')
-              + (event.durationMs != null ? ` · ${event.durationMs}ms` : '')
-              + (event.timedOut ? ' · 超时' : '')
-              + (event.message ? ` — ${event.message}` : '');
-          if (event.phase === 'notice') {
-            message.warning(text);
-            return s;
-          }
-          const item: StreamItem = { kind: 'system', key: nextKey('hook'), text };
-          return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
+          if (event.phase !== 'notice') return s;
+          message.warning(event.message ?? '');
+          return s;
         }
         case 'toolCall': {
           const list = s.streams[event.sessionId] ?? [];
