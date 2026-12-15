@@ -877,7 +877,6 @@ func scanThemeUsage(files map[string][]byte, uiPrefix string) (usesVars bool, ha
 	return usesVars, hardcoded
 }
 
-
 // hooks 事件白名单（与 Runtime bbrt-session/src/hooks.rs HookEvent 同源锁定）
 var hooksEventNames = map[string]bool{
 	"SessionStart": true, "UserPromptSubmit": true, "PreToolUse": true,
@@ -900,8 +899,8 @@ func validateHooksJSON(data []byte) error {
 		Hooks map[string][]struct {
 			Matcher *string `json:"matcher"`
 			Hooks   []struct {
-				Type    string `json:"type"`
-				Command string `json:"command"`
+				Type    string  `json:"type"`
+				Command string  `json:"command"`
 				Timeout *uint64 `json:"timeout"`
 			} `json:"hooks"`
 		} `json:"hooks"`
