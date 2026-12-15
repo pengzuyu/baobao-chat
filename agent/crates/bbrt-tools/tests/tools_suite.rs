@@ -769,6 +769,117 @@ fn grep_files_files与count模式() {
 }
 
 #[test]
+fn grep_files_context上下文行_区间合并且保留缩进() {
+    let f = Fixture::new();
+    // 1-based：l1 / hit_a(2) / l3 / l4 / hit_b(5) / l6 —— l4 是 hit_a 的后一行也是 hit_b 的前一行
+    fs::write(
+        f.ws.path().join("c.rs"),
+        "l1\n    fn hit_a() {}\nl3\nl4\n    fn hit_b() {}\nl6\n",
+    )
+    .unwrap();
+    let ex = f.executor();
+    let (s, truncated, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "grep_files",
+            serde_json::json!({"pattern": "hit_", "context": 1}),
+        ),
+    ));
+    assert!(!truncated, "{s}");
+    // authorize_read 返回 realpath（macOS temp 是 /var → /private/var 符号链接）
+    let p = fs::canonicalize(f.ws.path().join("c.rs"))
+        .unwrap()
+        .display()
+        .to_string();
+    let got: Vec<String> = s.lines().map(str::to_string).collect();
+    assert_eq!(
+        got,
+        vec![
+            format!("{p}-1-l1"),
+            format!("{p}:2:    fn hit_a() {{}}"),
+            format!("{p}-3-l3"),
+            format!("{p}-4-l4"),
+            format!("{p}:5:    fn hit_b() {{}}"),
+            format!("{p}-6-l6"),
+        ]
+    );
+    // 文件首行命中：不越界到第 0 行
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "grep_files",
+            serde_json::json!({"pattern": "^l1$", "context": 3}),
+        ),
+    ));
+    let got: Vec<String> = s.lines().map(str::to_string).collect();
+    assert_eq!(
+        got,
+        vec![
+            format!("{p}:1:l1"),
+            format!("{p}-2-    fn hit_a() {{}}"),
+            format!("{p}-3-l3"),
+            format!("{p}-4-l4"),
+        ]
+    );
+}
+
+#[test]
+fn grep_files_invert反选与count() {
+    let f = Fixture::new();
+    fs::write(f.ws.path().join("v.rs"), "a\nkeep me\nb\nkeep too\n").unwrap();
+    let ex = f.executor();
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "grep_files",
+            serde_json::json!({"pattern": "^[ab]$", "invert": true}),
+        ),
+    ));
+    let p = fs::canonicalize(f.ws.path().join("v.rs"))
+        .unwrap()
+        .display()
+        .to_string();
+    let got: Vec<String> = s.lines().map(str::to_string).collect();
+    assert_eq!(
+        got,
+        vec![format!("{p}:2:keep me"), format!("{p}:4:keep too")]
+    );
+    let (sc, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "grep_files",
+            serde_json::json!({"pattern": "^[ab]$", "invert": true, "output_mode": "count"}),
+        ),
+    ));
+    assert!(sc.contains(&format!("{p}:2")), "{sc}");
+}
+
+#[test]
+fn grep_files_context展示行封顶() {
+    let f = Fixture::new();
+    // 每文件 10 个命中、间隔 3 行、context=2 → 区间连成一片 28 行；15 文件 > 400 行
+    let body: String = (0..10)
+        .map(|i| format!("hit{i}\nx\ny\n"))
+        .collect::<Vec<_>>()
+        .join("");
+    for i in 0..15 {
+        fs::write(f.ws.path().join(format!("f{i}.txt")), &body).unwrap();
+    }
+    let ex = f.executor();
+    let (s, truncated, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "grep_files",
+            serde_json::json!({"pattern": "^hit", "context": 2}),
+        ),
+    ));
+    assert!(truncated, "{s}");
+    assert!(s.contains("showing 400 lines with context"), "{s}");
+    // 封顶行数以内：正好 400 行正文 + 1 行标注
+    assert_eq!(s.lines().count(), 401, "{s}");
+}
+
+#[test]
 fn grep_files_非法正则8002() {
     let f = Fixture::new();
     let ex = f.executor();

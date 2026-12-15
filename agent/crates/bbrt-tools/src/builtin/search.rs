@@ -8,7 +8,9 @@
 //! - [`glob_files`]：文件名/路径 glob（`**` 跨段、`*` 段内、`?` 单字符；pattern 含
 //!   `/` 对根的相对路径匹配，否则对任意深度文件名匹配），≤200 条；
 //! - [`grep_files`]：内容正则检索（regex crate；行号、逐文件 ≤20 行 +N、总 ≤200 行；
-//!   glob 过滤/include、ignore_case、content/files/count 三输出模式）。
+//!   glob 过滤/include、ignore_case、content/files/count 三输出模式；2026-12-15 加
+//!   `context=N` 上下文行——命中 `path:l:text`/上下文 `path-l-text`、重叠区间合并、总
+//!   展示行 ≤400 封顶，`invert=true` 反选不匹配行，省掉 grep -n → sed -n 两步）。
 //!
 //! 两工具共享遍历器：不跟随符号链接（防越出工作区的遍历逃逸）；跳过构建产物与
 //! 依赖目录（SKIP_DIRS，根目录本身指向其中时不跳——显式 path 是明确意图）；扫描
@@ -32,6 +34,12 @@ pub const MAX_HITS: usize = 200;
 
 /// 单文件展示行数上限（content 模式：一文件刷屏会挤掉其它文件的命中）
 const MAX_LINES_PER_FILE: usize = 20;
+
+/// context 参数上限（每个命中前后最多带 20 行）
+const MAX_CONTEXT: usize = 20;
+
+/// 带上下文时的总展示行上限（命中 × (2N+1) 会膨胀；400 行 ≈ 几十 KB）
+const MAX_OUTPUT_LINES: usize = 400;
 
 /// 扫描文件数上限（防御性边界）
 const MAX_FILES_SCANNED: usize = 20_000;
@@ -277,6 +285,18 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
         }
     };
 
+    // context=N：每个命中带前后 N 行上下文（上下文行 path-line-text，命中行 path:l:text）；
+    // invert=true：选取不匹配的行（grep -v）
+    let context = args
+        .get("context")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as usize).min(MAX_CONTEXT))
+        .unwrap_or(0);
+    let invert = args
+        .get("invert")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     let re = RegexBuilder::new(&pattern)
         .case_insensitive(ignore_case)
         .build()
@@ -295,6 +315,12 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
         let mut lines: Vec<String> = Vec::new(); // 展示行（三模式同形态：path 前缀行）
         let mut hits_capped = false;
         let mut file_hits_total: usize = 0; // 命中文件数（files/count 模式截断依据）
+                                            // 带上下文时展示行会膨胀（命中 × (2N+1)），总展示行按 MAX_OUTPUT_LINES 封顶
+        let out_cap = if context > 0 {
+            MAX_OUTPUT_LINES
+        } else {
+            MAX_HITS
+        };
 
         walk(&root, &root, &mut state, &mut |path, rel| {
             let name = path
@@ -314,10 +340,11 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
             let Some(text) = read_text(path) else {
                 return true; // 非 UTF-8/不可读：跳过
             };
+            let all_lines: Vec<&str> = text.lines().collect();
             let mut file_match_count: usize = 0;
             let mut shown: Vec<(usize, &str)> = Vec::new(); // 本文件前 20 条 (行号, 行)
-            for (idx, line) in text.lines().enumerate() {
-                if re.is_match(line) {
+            for (idx, line) in all_lines.iter().enumerate() {
+                if re.is_match(line) != invert {
                     file_match_count += 1;
                     if mode == OutMode::Content && shown.len() < MAX_LINES_PER_FILE {
                         shown.push((idx + 1, line));
@@ -326,28 +353,62 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
             }
             if file_match_count > 0 {
                 if mode == OutMode::Content {
-                    // 单文件截 20 条 + 超额标注（真实计数）；总量 200 满仅停展示
-                    for (lineno, line) in shown {
+                    // 单文件截 20 条 + 超额标注（真实计数）；总量满仅停展示
+                    if context == 0 {
+                        for (lineno, line) in shown {
+                            if lines.len() >= MAX_HITS {
+                                hits_capped = true;
+                                break;
+                            }
+                            lines.push(format!(
+                                "{}:{}:{}",
+                                path.display(),
+                                lineno,
+                                truncate_chars(line.trim(), 200)
+                            ));
+                        }
+                        if file_match_count > MAX_LINES_PER_FILE && lines.len() < MAX_HITS {
+                            lines.push(format!(
+                                "{}:（{} more matches in this file）",
+                                path.display(),
+                                file_match_count - MAX_LINES_PER_FILE
+                            ));
+                        }
                         if lines.len() >= MAX_HITS {
                             hits_capped = true;
-                            break;
                         }
-                        lines.push(format!(
-                            "{}:{}:{}",
-                            path.display(),
-                            lineno,
-                            truncate_chars(line.trim(), 200)
-                        ));
-                    }
-                    if file_match_count > MAX_LINES_PER_FILE && lines.len() < MAX_HITS {
-                        lines.push(format!(
-                            "{}:（{} more matches in this file）",
-                            path.display(),
-                            file_match_count - MAX_LINES_PER_FILE
-                        ));
-                    }
-                    if lines.len() >= MAX_HITS {
-                        hits_capped = true;
+                    } else {
+                        // 相邻/重叠的 [l-N, l+N] 区间合并后按文档序输出
+                        let mut ranges: Vec<(usize, usize)> = Vec::new();
+                        for (lineno, _) in &shown {
+                            let lo = lineno.saturating_sub(context).max(1);
+                            let hi = (*lineno + context).min(all_lines.len());
+                            match ranges.last_mut() {
+                                Some(last) if lo <= last.1 + 1 => last.1 = last.1.max(hi),
+                                _ => ranges.push((lo, hi)),
+                            }
+                        }
+                        'outer: for (lo, hi) in ranges {
+                            for l in lo..=hi {
+                                if lines.len() >= MAX_OUTPUT_LINES {
+                                    hits_capped = true;
+                                    break 'outer;
+                                }
+                                let hit = shown.iter().any(|(n, _)| *n == l);
+                                lines.push(format!(
+                                    "{}{}",
+                                    path.display(),
+                                    context_line(l, all_lines[l - 1], hit)
+                                ));
+                            }
+                        }
+                        if file_match_count > MAX_LINES_PER_FILE && !hits_capped {
+                            lines.push(format!(
+                                "{}:（{} more matches in this file）",
+                                path.display(),
+                                file_match_count - MAX_LINES_PER_FILE
+                            ));
+                        }
                     }
                 }
                 match mode {
@@ -373,11 +434,17 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                 }
             }
             // 三模式展示位均满 → 提前收敛
-            lines.len() < MAX_HITS
+            lines.len() < out_cap
         });
 
         if hits_capped {
-            lines.push(format!("[truncated, showing {MAX_HITS}]"));
+            if context > 0 {
+                lines.push(format!(
+                    "[truncated, showing {MAX_OUTPUT_LINES} lines with context — narrow the pattern/path or lower context]"
+                ));
+            } else {
+                lines.push(format!("[truncated, showing {MAX_HITS}]"));
+            }
         }
         if state.scan_capped {
             lines.push(format!(
@@ -404,6 +471,16 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
 /// 敏感文件名判定（复用 bbrt-context 名单；搜索结果不泄露敏感文件内容）
 fn is_sensitive_name(name: &str) -> bool {
     bbrt_context::excerpt::is_sensitive_path(name)
+}
+
+/// 带上下文模式的单行：命中行 `:l:text`、上下文行 `-l-text`（grep -C 同款分隔；保留缩进便于读结构）
+fn context_line(lineno: usize, line: &str, hit: bool) -> String {
+    let text = truncate_chars(line.trim_end(), 200);
+    if hit {
+        format!(":{lineno}:{text}")
+    } else {
+        format!("-{lineno}-{text}")
+    }
 }
 
 /// 二进制嗅探：头部 8KB 含 NUL 即按二进制跳过（读全文只为正则匹配太浪费）
@@ -474,10 +551,13 @@ pub fn grep_files_def() -> ToolDef {
                       restricts which files are searched (path glob relative to the root, e.g. \
                       **/*.go); ignore_case for case-insensitive matching; output_mode \"files\" \
                       lists matching file paths only, \"count\" reports per-file match counts. \
-                      Binary and secret-looking files are skipped silently. Prefer this over \
-                      run_command grep — results are line-numbered and structured. When results \
-                      are empty or truncated on a large tree, narrow path to a subdirectory and \
-                      retry instead of concluding the content does not exist"
+                      context=N also prints N lines before/after each match (merges overlapping \
+                      ranges; context lines appear as path-line-text, matches as path:line:text) \
+                      so no follow-up read is needed; invert=true selects lines that do NOT match \
+                      (grep -v). Binary and secret-looking files are skipped silently. Prefer \
+                      this over run_command grep — results are line-numbered and structured. \
+                      When results are empty or truncated on a large tree, narrow path to a \
+                      subdirectory and retry instead of concluding the content does not exist"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -487,7 +567,9 @@ pub fn grep_files_def() -> ToolDef {
                 "glob": {"type": "string", "description": "Only search files whose path relative to the root matches this glob (e.g. **/*.ts)"},
                 "ignore_case": {"type": "boolean", "description": "Case-insensitive matching (default false)"},
                 "output_mode": {"type": "string", "enum": ["content", "files", "count"],
-                                "description": "content = matching lines with line numbers (default); files = matching file paths; count = per-file match counts"}
+                                "description": "content = matching lines with line numbers (default); files = matching file paths; count = per-file match counts"},
+                "context": {"type": "integer", "description": "Also show N lines before and after each match (default 0, max 20). Context lines print as path-line-text, matches as path:line:text"},
+                "invert": {"type": "boolean", "description": "true = select lines that do NOT match the pattern (grep -v)"}
             },
             "required": ["pattern"]
         }),

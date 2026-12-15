@@ -65,7 +65,7 @@
 | read_file | 读工作区文件（行区间，08 篇 §4.3） | 低 | 全模式自动 | — |
 | list_dir | 目录列举（含忽略规则 .gitignore 感知） | 低 | 全模式自动 | — |
 | glob_files | 文件名/路径 glob 检索（** 跨段；2026-11-27 由 search_files 拆分） | 低 | 全模式自动 | — |
-| grep_files | 内容正则检索（行号/计数/三输出模式；2026-11-27 由 search_files 拆分） | 低 | 全模式自动 | — |
+| grep_files | 内容正则检索（行号/计数/三输出模式；2026-11-27 由 search_files 拆分）；`context=N` 上下文行（命中 `path:l:text`/上下文 `path-l-text`，重叠区间合并，总展示行 ≤400 封顶）+ `invert` 反选（2026-12-15，替代 grep -n → sed -n 两步） | 低 | 全模式自动 | — |
 | write_file | 新建/整文件覆写 | 中 | ask 确认；auto-edit+ 自动 | — |
 | edit_file | 精确文本替换：逐字节 old→new（默认首处/all 全量）、start_anchor/end_anchor 锚点区间、`edits[]` 多项一次应用、`expect` 命中数断言；参数别名 file_path/old_string/new_string/replace_all（2026-12-15） | 中 | ask 确认；auto-edit+ 自动 | — |
 | run_command | 执行脚本/命令（沙箱 §4.3）；**git 全部走此通道**（2026-11-27 git 专用工具整域退役：读子命令 shell_readonly 只读档自动、push 跟档、force 进危险规则库双确认） | 高 | 全模式确认（记忆可免，§4.2）；用户须具备 `agent:tool:run_command` | 权限点见左 |
