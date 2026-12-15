@@ -12,7 +12,7 @@ import { KeyRound } from 'lucide-react';
 import { Button } from '../../shared/ui/Button';
 import {
   fetchLocalState, setPluginUseIdentity, writePluginConfig,
-  type PluginLocalState,
+  type PluginConfigDecl, type PluginLocalState,
 } from './api/plugins';
 
 const PLATFORM_TOKEN = '${BBC_USER_TOKEN}';
@@ -22,7 +22,7 @@ interface Props {
   open: boolean;
   pluginId: string;
   pluginName?: string;
-  manifest?: { configKeys?: string[]; configSecrets?: string[] } | null;
+  manifest?: { configKeys?: string[]; configSecrets?: string[]; configDecls?: PluginConfigDecl[] } | null;
   onClose: () => void;
   /** 保存成功后父组件刷新本机态（抽屉配置摘要/身份目的地随之） */
   onSaved?: () => void;
@@ -47,6 +47,16 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
 
   const httpServers = useMemo(() => (local?.mcpServers ?? []).filter((sv) => sv.kind === 'http'), [local]);
   const hasHttpServer = httpServers.length > 0;
+
+  // D53 声明索引：本机态（壳读盘）优先于父组件传的清单，两者同源
+  const declByKey = useMemo(() => {
+    const m = new Map<string, PluginConfigDecl>();
+    for (const d of manifest?.configDecls ?? []) m.set(d.key, d);
+    for (const d of local?.configDecls ?? []) m.set(d.key, d);
+    return m;
+  }, [manifest, local]);
+  const labelOf = (key: string) => declByKey.get(key)?.label?.trim() || key;
+  const requiredMissing = local?.configMissing ?? [];
 
   // 分区键集合（按目的地）
   const envGroups = useMemo(
@@ -107,10 +117,20 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
   };
 
   const save = () => {
+    // D53 必填校验：留空也能存（可选项场景），但必填项缺就不提交——
+    // 后端在启用时会再拦一道，这里先把错误指到字段上
+    const missing = (local?.configRequired ?? []).filter((k) => !(draft[k] ?? '').trim());
+    if (missing.length > 0) {
+      message.error(`必填项未填写：${missing.map(labelOf).join('、')}`);
+      return;
+    }
     setBusy(true);
     writePluginConfig(draft)
-      .then(() => {
-        message.success('配置已保存（工具面即时刷新）');
+      .then((r) => {
+        const auto = r?.autoEnabled ?? [];
+        message.success(
+          auto.length > 0 ? '配置已保存，插件已启用（工具面即时刷新）' : '配置已保存（工具面即时刷新）',
+        );
         onSaved?.();
       })
       .catch((err) => message.error(`保存失败：${err instanceof Error ? err.message : '未知错误'}`))
@@ -123,16 +143,46 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
 
   const renderKey = (key: string, authLike: boolean, serverCaption?: string) => {
     const quickFill = hasHttpServer && authLike;
+    const decl = declByKey.get(key);
+    const required = !!decl?.required;
+    // 印章口径：声明 type 优先；未声明则认证类走掩码、其余明文
+    const secret = (decl?.type ?? (authLike ? 'secret' : 'string')) === 'secret';
+    const Field = (secret ? Input.Password : Input) as typeof Input;
+    const empty = required && !(draft[key] ?? '').trim();
+    // 说明文案：作者写的 description 优先；没写就给按目的地的兜底句，
+    // 至少让人知道这一行是干什么的（D53）
+    const hint =
+      decl?.description?.trim() ||
+      (serverCaption
+        ? '插件子进程的环境变量，启动时注入（以当前系统用户权限运行）'
+        : authLike
+          ? '随每次调用发往该服务的请求头，值是凭据，保存在本机 secrets.env'
+          : '插件声明的配置项（作者未写用途说明）');
     return (
-      <div key={key + (serverCaption ?? '')} style={{ marginTop: 8 }}>
-        {serverCaption ? (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {serverCaption}
+      <div key={key + (serverCaption ?? '')} style={{ marginTop: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' }}>
+          <Typography.Text style={{ fontSize: 13 }}>
+            {decl?.label?.trim() || key}
+            {required ? (
+              <Typography.Text type="danger" style={{ fontSize: 13 }}>
+                {' '}*
+              </Typography.Text>
+            ) : null}
           </Typography.Text>
-        ) : null}
-        <Input.Password
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            <code>{key}</code>
+          </Typography.Text>
+          {serverCaption ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              {serverCaption}
+            </Typography.Text>
+          ) : null}
+        </div>
+        <Field
+          style={{ marginTop: 4 }}
           value={draft[key] ?? ''}
-          placeholder={authLike ? '敏感值，保存后存入本地 secrets.env' : ''}
+          status={empty ? 'error' : undefined}
+          placeholder={decl?.placeholder || (authLike ? '敏感值，保存后存入本机 secrets.env' : '')}
           onChange={(ev) => setDraft((prev) => ({ ...prev, [key]: ev.target.value }))}
           addonAfter={
             quickFill ? (
@@ -148,6 +198,14 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
             ) : undefined
           }
         />
+        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 2 }}>
+          {hint}
+        </Typography.Text>
+        {empty ? (
+          <Typography.Text type="danger" style={{ fontSize: 12 }}>
+            必填项：未填写不能启用插件
+          </Typography.Text>
+        ) : null}
         {draft[key] === PLATFORM_TOKEN ? (
           <Tag
             icon={<KeyRound size={11} aria-hidden />}
@@ -191,6 +249,16 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
         </Typography.Text>
       ) : (
         <div data-testid="bbc-plugin-config-body">
+          {requiredMissing.length > 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`必填配置未填写：${requiredMissing.map(labelOf).join('、')}`}
+              description="填完并保存后，插件会自动启用（未填齐前不会进 agent 工具面）。"
+              data-testid="bbc-plugin-config-required"
+            />
+          ) : null}
           {authKeys.length > 0 || hasHttpServer ? (
             <>
               {sectionTitle('认证（MCP）')}
@@ -223,7 +291,7 @@ export function PluginConfigModal({ open, pluginId, pluginName, manifest, onClos
           {envGroups.map((g) => (
             <div key={g.server}>
               {sectionTitle('环境变量')}
-              {g.keys.map((k) => renderKey(k, AUTH_KEY_RE.test(k), `${g.server} · ${k}`))}
+              {g.keys.map((k) => renderKey(k, AUTH_KEY_RE.test(k), g.server))}
             </div>
           ))}
 

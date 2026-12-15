@@ -84,6 +84,9 @@ export interface PluginManifest {
   configKeys?: string[];
   /** secret 型配置键（L4：客户端据此分流钥匙串） */
   configSecrets?: string[];
+  /** D53 配置项声明完整形态：label/description/placeholder 是填报指引，
+   *  required 决定「未填不许激活」；configKeys/configSecrets 是它的两列投影 */
+  configDecls?: PluginConfigDecl[];
   /** 界面声明（D45 §4）：带视图的插件才有 */
   ui?: PluginUi;
   /** 客户端扩展块（bbc.ext，2026-12-24 透传口径）：kind → 任意 JSON 对象，语义由消费方解释 */
@@ -91,6 +94,21 @@ export interface PluginManifest {
   /** D50 hooks 披露明细（壳 local_manifest 下发；仅本机已装/目录加载的清单带）：
    *  事件 × matcher × 命令原文——安装确认页/详情页逐条披露 */
   hooksList?: HookDisclosure[];
+}
+
+/** D53 配置项声明（清单 bbc.config[] 原样快照）：说明由插件作者在包里声明 */
+export interface PluginConfigDecl {
+  key: string;
+  /** 字段标题（≤30 字）；缺省回落 key */
+  label?: string;
+  /** secret=密码框掩码，string=明文 */
+  type?: 'secret' | 'string';
+  /** 必填：未填不许激活（默认 false） */
+  required?: boolean;
+  /** 填报指引（≤200 字）：这一行是什么、去哪拿、什么格式 */
+  description?: string;
+  /** 输入框占位（≤60 字） */
+  placeholder?: string;
 }
 
 /** D50 hooks 披露单条 */
@@ -394,6 +412,13 @@ export interface PluginLocalState {
   }[];
   /** 用户侧身份开关（plugin-state.json useIdentity） */
   useIdentity?: boolean;
+  /** D53 配置声明与必填状态（配置弹窗渲染 + 启用门禁提示） */
+  configDecls?: PluginConfigDecl[];
+  configRequired?: string[];
+  /** 必填但还没填的键（非空=不许激活；前端用 configDecls 查 label 显示） */
+  configMissing?: string[];
+  /** ready=已启用 / config_missing=装完在等必填配置 / disabled=用户手动关的 */
+  activationState?: 'ready' | 'config_missing' | 'disabled';
 }
 
 // ---- 本机已装清单（已安装页对账：服务端安装记录 ∪ 本机安装目录）----
@@ -413,6 +438,13 @@ export interface LocalPlugin {
   /** 配置状态（2026-12-27 卡片直出）：契约键总数与 secrets.env 已填数 */
   configTotal?: number;
   configSet?: number;
+  /** D53：必填声明与缺失项（configMissing 点名缺哪几项，非空=未激活） */
+  configDecls?: PluginConfigDecl[];
+  configRequired?: string[];
+  configMissing?: string[];
+  configOptionalTotal?: number;
+  configOptionalSet?: number;
+  activationState?: 'ready' | 'config_missing' | 'disabled';
 }
 
 // ---- 服务端调用 ----
@@ -607,7 +639,7 @@ export async function installLocal(
   version: string,
   downloadUrl: string,
   opts: InstallLocalOptions = {},
-): Promise<{ eventSources?: EventSourceImport[] }> {
+): Promise<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }> {
   if (!isTauriAvailable()) {
     throw new Error('插件安装需要桌面端（当前为 Web 预览环境）');
   }
@@ -702,7 +734,7 @@ export async function installLocal(
   const BATCH_ENTRIES = 256;
   const BATCH_BYTES = 8 << 20;
   const write = (list: { path: string; contentB64: string }[], finalize: boolean) =>
-    invoke<{ eventSources?: EventSourceImport[] }>('plugin_write_files', {
+    invoke<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }>('plugin_write_files', {
       pluginId, version, files: list, finalize, withUi: hasViews,
     });
   let batch: { path: string; contentB64: string }[] = [];
@@ -719,7 +751,7 @@ export async function installLocal(
     batchBytes += item.contentB64.length;
     if (isLast) return await write(batch, true);
   }
-  return { eventSources: [] };
+  return { eventSources: [], activated: true };
 }
 
 /** 一键安装（服务端记态 + 本地落盘）；opts 透传 installLocal（摘要校验 + 落盘前审查） */
@@ -727,7 +759,7 @@ export async function installPlugin(
   pluginId: string,
   version?: string,
   opts: Pick<InstallLocalOptions, 'beforeWrite'> = {},
-): Promise<{ eventSources?: EventSourceImport[] }> {
+): Promise<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }> {
   const resp = await installOnServer(pluginId, version);
   return await installLocal(resp.plugin_id, resp.version, resp.download_url, {
     expectedSha256: resp.package_sha256,
@@ -853,10 +885,13 @@ export async function setPluginUseIdentity(pluginId: string, enabled: boolean): 
   await invoke('plugin_set_use_identity', { pluginId, enabled });
 }
 
-export async function writePluginConfig(values: Record<string, string>): Promise<void> {
+export async function writePluginConfig(
+  values: Record<string, string>,
+): Promise<{ autoEnabled?: string[] }> {
   if (!isTauriAvailable()) throw new Error('需要桌面端');
-  // 声明键值统一合并写用户级 secrets.env（2026-12-27 收敛：CONFIG/SECRET 同池）
-  await invoke('plugin_write_config', { values });
+  // 声明键值统一合并写用户级 secrets.env（2026-12-27 收敛：CONFIG/SECRET 同池）；
+  // 返回 autoEnabled=因必填填齐而被自动启用的插件（D53）
+  return invoke('plugin_write_config', { values });
 }
 
 // ---- 插件视图（D45）----

@@ -229,8 +229,33 @@ pub fn plugin_write_files(
         )?;
         let mut state = read_state(&root);
         state["activeVersion"] = json!(version);
-        if state.get("enabled").is_none() {
-            state["enabled"] = json!(true);
+        // D53：必填配置没填就不激活（首次安装与「等配置」态都按当下重算）——
+        // 避免「装完显示已启用、工具却调不到」；填齐后 plugin_write_config 自动启用
+        let missing = host
+            .user_data_dir()
+            .ok()
+            .map(|ud| {
+                let pool: HashMap<String, String> = crate::agent_bridge::read_secrets_env(
+                    &ud.join("eco/secrets.env"),
+                )
+                .into_iter()
+                .collect();
+                missing_required(&ver_dir, &pool)
+            })
+            .unwrap_or_default();
+        let pending = state
+            .get("activationPending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if state.get("enabled").is_none() || pending {
+            state["enabled"] = json!(missing.is_empty());
+            if missing.is_empty() {
+                if let Some(obj) = state.as_object_mut() {
+                    obj.remove("activationPending");
+                }
+            } else {
+                state["activationPending"] = json!(true);
+            }
         }
         write_state(&root, &state)?;
         // D47 §2：插件数据目录（版本无关——升级/重装不丢运行数据）
@@ -266,9 +291,14 @@ pub fn plugin_write_files(
         }
         // 视图注册表据此重取（D45 §5.1）
         let _ = app.emit_changed(&plugin_id, "install");
-        return Ok(json!({ "eventSources": event_sources }));
+        return Ok(json!({
+            "eventSources": event_sources,
+            // D53：装完是否即启用（缺必填=false，前端据此直接弹配置框）
+            "activated": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            "configMissing": missing,
+        }));
     }
-    Ok(json!({ "eventSources": [] }))
+    Ok(json!({ "eventSources": [], "activated": true }))
 }
 
 /// keep_config=true 的卸载目录操作：删全部版本目录与 state 骨架，保留
@@ -336,7 +366,8 @@ pub fn plugin_remove_local(
     Ok(())
 }
 
-/// 启用/禁用（禁用=装配剔除与专家翻译移除；目录与配置不动）
+/// 启用/禁用（禁用=装配剔除与专家翻译移除；目录与配置不动）。
+/// 启用前置：必填配置没填就拒（D53「没配好不许激活」）；禁用永不拦
 #[tauri::command(async)]
 pub fn plugin_set_enabled(
     host: Host,
@@ -351,11 +382,49 @@ pub fn plugin_set_enabled(
     if !enabled {
         guard_bundled(&root, "禁用")?;
     }
+    if enabled {
+        let state = read_state(&root);
+        let ver_dir = root.join(
+            state
+                .get("activeVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
+        let pool: HashMap<String, String> = host
+            .user_data_dir()
+            .map(|ud| {
+                crate::agent_bridge::read_secrets_env(&ud.join("eco/secrets.env"))
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing = missing_required(&ver_dir, &pool);
+        if !missing.is_empty() {
+            return Err(format!("必填配置未填写：{}", missing.join("、")));
+        }
+    }
+    apply_enabled(&host, &app, &plugin_id, enabled)
+}
+
+/// 启用/禁用落地（门禁之后）：写标志 → 专家翻译/事件源翻译 → 装配重推 → 失效通知
+fn apply_enabled(
+    host: &Host,
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let root = plugin_root(host, plugin_id)?;
     let mut state = read_state(&root);
     state["enabled"] = json!(enabled);
+    if enabled {
+        // 真正启用成功才算「配置已就绪」，清掉装完留下的等待标记
+        if let Some(obj) = state.as_object_mut() {
+            obj.remove("activationPending");
+        }
+    }
     write_state(&root, &state)?;
     if enabled {
-        sync_plugin_experts(&root, &plugin_id);
+        sync_plugin_experts(&root, plugin_id);
         // 启用 → 其事件源恢复（源被卸载标记停用过的重新启用）
         if let (Some(active), Ok(ud)) = (
             state["activeVersion"].as_str().filter(|s| !s.is_empty()),
@@ -367,24 +436,71 @@ pub fn plugin_set_enabled(
             {
                 if decl.is_object() {
                     let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-                    if let Err(e) = center.import_plugin_events(&ud, &plugin_id, &decl) {
+                    if let Err(e) = center.import_plugin_events(&ud, plugin_id, &decl) {
                         crate::hlog!("[bbc-plugin] 事件源恢复失败（{plugin_id}）: {e}");
                     }
                 }
             }
         }
     } else {
-        remove_plugin_experts(&host, &plugin_id);
+        remove_plugin_experts(host, plugin_id);
         if let Ok(ud) = host.user_data_dir() {
             let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-            center.mark_plugin_sources_gone(&ud, &plugin_id);
+            center.mark_plugin_sources_gone(&ud, plugin_id);
         }
     }
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
-    let _ = app.emit_changed(&plugin_id, if enabled { "enable" } else { "disable" });
+    let _ = app.emit_changed(plugin_id, if enabled { "enable" } else { "disable" });
     Ok(())
+}
+
+/// 配置写完后把「等必填配置」的插件重算一遍：填齐的自动启用（D53）。
+/// 返回被自动启用的插件 id（前端据此提示「配置已保存，插件已启用」）
+fn activate_pending(host: &Host, app: &tauri::AppHandle) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(ud) = host.user_data_dir() else {
+        return out;
+    };
+    let pool: HashMap<String, String> =
+        crate::agent_bridge::read_secrets_env(&ud.join("eco/secrets.env"))
+            .into_iter()
+            .collect();
+    let Ok(rd) = fs::read_dir(ud.join("eco/plugins")) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let root = entry.path();
+        if !root.is_dir() {
+            continue;
+        }
+        let Some(id) = root.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let state = read_state(&root);
+        if !state
+            .get("activationPending")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(active) = state
+            .get("activeVersion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !missing_required(&root.join(active), &pool).is_empty() {
+            continue;
+        }
+        if apply_enabled(host, app, id, true).is_ok() {
+            out.push(id.to_string());
+        }
+    }
+    out
 }
 
 /// 本机已装版本目录名（x.y.z 升序；local_state 与已装清单共用）
@@ -439,11 +555,25 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
     for k in contract {
         config.insert(k.clone(), Value::String(pool.get(&k).cloned().unwrap_or_default()));
     }
+    // D53：配置弹窗的填报指引（label/description/placeholder）与必填状态
+    let ver_dir = root.join(active_version);
+    let decls = config_decls(&ver_dir);
+    let required = required_config_keys(&ver_dir);
+    let config_missing = if active_version.is_empty() {
+        Vec::new()
+    } else {
+        missing_required(&ver_dir, &pool)
+    };
+    let activation = activation_state(&state, &config_missing);
     Ok(json!({
         "enabled": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         "activeVersion": active_version,
         "versions": versions,
         "config": config,
+        "configDecls": decls,
+        "configRequired": required,
+        "configMissing": config_missing,
+        "activationState": activation,
         // 配置项自动发现（2026-11-25 拍板）：mcp 定义实际引用的 ${CONFIG:key}
         // ——清单未声明 configKeys 的插件也有配置入口（详情抽屉合并渲染）
         "discoveredConfigKeys": discovered,
@@ -512,16 +642,30 @@ pub(crate) fn local_plugin_summary(
     }
     let ver_dir = root.join(active);
     let contract = contract_keys(&ver_dir);
-    let (config_total, config_set) = match pool {
-        Some(p) => (
-            contract.len(),
-            contract
+    let decls = config_decls(&ver_dir);
+    let required = required_config_keys(&ver_dir);
+    let (config_total, config_set, config_missing, optional_total, optional_set) = match pool {
+        Some(p) => {
+            let filled = |k: &str| p.get(k).is_some_and(|v| !v.trim().is_empty());
+            let optional: Vec<&Value> = decls
                 .iter()
-                .filter(|k| p.get(*k).is_some_and(|v| !v.is_empty()))
-                .count(),
-        ),
-        None => (0, 0),
+                .filter(|c| !c.get("required").and_then(Value::as_bool).unwrap_or(false))
+                .collect();
+            (
+                contract.len(),
+                contract.iter().filter(|k| filled((**k).as_str())).count(),
+                required
+                    .iter()
+                    .filter(|k| !filled((**k).as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                optional.len(),
+                optional.iter().filter(|c| filled(config_key(c))).count(),
+            )
+        }
+        None => (0, 0, Vec::new(), 0, 0),
     };
+    let activation = activation_state(&state, &config_missing);
     Some(json!({
         "pluginId": plugin_id,
         "enabled": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -531,6 +675,14 @@ pub(crate) fn local_plugin_summary(
         "readme": read_local_readme(&ver_dir),
         "configTotal": config_total,
         "configSet": config_set,
+        // D53：必填配置状态——configMissing 点名缺哪几个键（UI 用 configDecls
+        // 查 label 显示），activationState 区分「装完等配置」与「用户手动关」
+        "configDecls": decls,
+        "configRequired": required,
+        "configMissing": config_missing,
+        "configOptionalTotal": optional_total,
+        "configOptionalSet": optional_set,
+        "activationState": activation,
         // 平台内置插件（bundled_plugins.rs）：前端据此出「平台内置」标签、
         // 隐藏卸载/禁用/更新入口
         "bundled": state.get("bundled").and_then(Value::as_bool).unwrap_or(false),
@@ -779,6 +931,12 @@ pub(crate) fn local_manifest(
         m["configKeys"] = json!(config_keys);
         m["configSecrets"] = json!(config_secrets);
     }
+    // D53：声明的填报指引（label/description/placeholder）与必填标记——
+    // configKeys/configSecrets 是它的两列投影，老消费方不变
+    let decls = config_decls(ver_dir);
+    if !decls.is_empty() {
+        m["configDecls"] = json!(decls);
+    }
     if !auth_audiences.is_empty() {
         m["authAudiences"] = json!(auth_audiences);
     }
@@ -994,6 +1152,59 @@ fn contract_keys(ver_dir: &std::path::Path) -> Vec<String> {
     out
 }
 
+/// 配置项声明完整形态（D53）：清单 `bbc.config[]` 原样透传——key/label/type/
+/// required/description/placeholder 由插件作者声明，宿主不解释内容
+pub(crate) fn config_decls(ver_dir: &std::path::Path) -> Vec<Value> {
+    read_plugin_json(ver_dir)
+        .and_then(|m| m["bbc"]["config"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !config_key(c).is_empty())
+        .collect()
+}
+
+/// 必填键（`bbc.config[].required == true`）：只认作者显式声明的——mcp 定义里的
+/// `${CONFIG:key}` 引用只代表「插件要用这个键」，不代表「没它就跑不起来」（D53）
+pub(crate) fn required_config_keys(ver_dir: &std::path::Path) -> Vec<String> {
+    config_decls(ver_dir)
+        .iter()
+        .filter(|c| c.get("required").and_then(Value::as_bool).unwrap_or(false))
+        .map(|c| config_key(c).to_string())
+        .collect()
+}
+
+/// 必填键里还没填的（值缺失或 trim 后为空），保持声明顺序
+pub(crate) fn missing_required(
+    ver_dir: &std::path::Path,
+    pool: &HashMap<String, String>,
+) -> Vec<String> {
+    required_config_keys(ver_dir)
+        .into_iter()
+        .filter(|k| pool.get(k).map_or(true, |v| v.trim().is_empty()))
+        .collect()
+}
+
+/// 激活态三态（D53）：`config_missing`=装完在等必填配置（不是用户关的）、
+/// `ready`=已启用、`disabled`=用户手动关的
+fn activation_state(state: &Value, missing: &[String]) -> &'static str {
+    let pending = state
+        .get("activationPending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if pending && !missing.is_empty() {
+        return "config_missing";
+    }
+    if state
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        "ready"
+    } else {
+        "disabled"
+    }
+}
+
 /// 保留名（防撞沙箱与装配注入的系统变量；BBC_ 前缀=平台身份/编译期注入保留段）
 fn reserved_config_key(k: &str) -> bool {
     k.starts_with("BBC_") || matches!(k, "PATH" | "HOME" | "TMPDIR" | "USER" | "SHELL")
@@ -1057,16 +1268,24 @@ pub(crate) fn check_config_key_conflicts(
 /// 写用户配置（2026-12-27 收敛）：声明键值统一合并写用户级 secrets.env——
 /// CONFIG 与 SECRET 同池（装配查同一张表），skill 沙箱全量透传白拿；
 /// 提交空串=撤销（删键，同旧 secret 撤销口径）。钥匙串链退役（D47 决策 1 执行完）
+///
+/// 返回 `autoEnabled`：本次写完后因必填填齐而被自动启用的插件 id（D53）
 #[tauri::command(async)]
-pub fn plugin_write_config(host: Host, values: HashMap<String, String>) -> Result<(), String> {
+pub fn plugin_write_config(
+    host: Host,
+    values: HashMap<String, String>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
     let eco = host.user_data_dir()?.join("eco");
     fs::create_dir_all(&eco).map_err(|e| format!("目录创建失败: {e}"))?;
     merge_secrets_env(&eco.join("secrets.env"), &values)?;
+    // D53：填齐了必填项的「装完待配置」插件自动启用（少一次开关点击）
+    let auto_enabled = activate_pending(&host, &app);
     // 配置变更 → 装配重推（CONFIG:* 已静态进 wire）
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 配置变更装配重推失败（降级，重启会话后生效）: {e}");
     }
-    Ok(())
+    Ok(json!({ "autoEnabled": auto_enabled }))
 }
 
 /// secrets.env 合并写多键：保留注释与顺序、有则原位覆盖无则尾部追加、
@@ -1937,6 +2156,47 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo"}]}}'
         );
         assert!(child.wait().unwrap().success());
         let _ = fs::remove_dir_all(&base);
+    }
+    /// D53：必填键只认 required:true（`${CONFIG:}` 引用不算），缺项按 trim 后判
+    #[test]
+    fn 必填配置_声明与缺失判定() {
+        let dir = scratch("required");
+        put(
+            &dir.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"x","version":"1.0.0","bbc":{"config":[
+                {"key":"gitlab_token","label":"GitLab 访问令牌","type":"secret","required":true,
+                 "description":"在 GitLab 设置里新建，勾 read_api"},
+                {"key":"default_project","label":"默认项目","type":"string"}
+            ]}}"#,
+        );
+        assert_eq!(required_config_keys(&dir), vec!["gitlab_token".to_string()]);
+        let mut pool = HashMap::new();
+        assert_eq!(missing_required(&dir, &pool), vec!["gitlab_token".to_string()]);
+        // 纯空白算没填
+        pool.insert("gitlab_token".into(), "   ".into());
+        assert_eq!(missing_required(&dir, &pool), vec!["gitlab_token".to_string()]);
+        pool.insert("gitlab_token".into(), "glpat-x".into());
+        assert!(missing_required(&dir, &pool).is_empty());
+        // 声明的填报指引原样透传（configDecls → 配置弹窗渲染）
+        let decls = config_decls(&dir);
+        assert_eq!(decls.len(), 2);
+        assert_eq!(decls[0]["label"], json!("GitLab 访问令牌"));
+        assert_eq!(decls[0]["description"], json!("在 GitLab 设置里新建，勾 read_api"));
+    }
+
+    /// D53：激活态三态——「装完等配置」与「用户手动关」不能混为一谈
+    #[test]
+    fn 激活态_缺必填与手动禁用区分() {
+        let missing = vec!["t".to_string()];
+        assert_eq!(
+            activation_state(&json!({"enabled": false, "activationPending": true}), &missing),
+            "config_missing"
+        );
+        assert_eq!(
+            activation_state(&json!({"enabled": false}), &missing),
+            "disabled"
+        );
+        assert_eq!(activation_state(&json!({"enabled": true}), &[]), "ready");
     }
 }
 

@@ -97,6 +97,17 @@ type PluginComponents struct {
 	Ext int `json:"ext"`
 }
 
+// PluginConfigDecl 配置项声明完整形态（D53，bbc.config[] 原样快照）。
+// ConfigKeys/ConfigSecrets 是它的两列投影（老客户端与已入库快照只认那两个）
+type PluginConfigDecl struct {
+	Key         string `json:"key"`
+	Label       string `json:"label,omitempty"`
+	Type        string `json:"type,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+	Description string `json:"description,omitempty"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
 // PluginManifest 校验器产出的清单快照（存 pkg/version.manifest 列）
 type PluginManifest struct {
 	Name         string           `json:"name"`
@@ -113,6 +124,10 @@ type PluginManifest struct {
 	ConfigKeys    []string `json:"configKeys,omitempty"` // bbc.config 声明（详情页配置表单）
 	// ConfigSecrets secret 型配置键（L4：客户端分流钥匙串存储的判定依据）
 	ConfigSecrets []string `json:"configSecrets,omitempty"`
+	// ConfigDecls 配置项声明完整形态（D53）：label/description/placeholder 是
+	// 给人看的填报指引，required 决定「未填不许激活」。ConfigKeys/ConfigSecrets
+	// 是本字段的两列投影——老客户端与已入库 jsonb 快照只认那两个，保留不动
+	ConfigDecls []PluginConfigDecl `json:"configDecls,omitempty"`
 	// DisplayName 人类可读显示名（bbc.displayName，中文允许；name 被 ID 正则
 	// 锁死为标识，市场/管理面标题显示优先用它，缺省回落 name）
 	DisplayName string `json:"displayName,omitempty"`
@@ -172,10 +187,12 @@ type pluginBBCRaw struct {
 	DisplayName string   `json:"displayName"`
 	NetAllow    []string `json:"netAllow"`
 	Config      []struct {
-		Key      string `json:"key"`
-		Label    string `json:"label"`
-		Type     string `json:"type"`
-		Required bool   `json:"required"`
+		Key         string `json:"key"`
+		Label       string `json:"label"`
+		Type        string `json:"type"`
+		Required    bool   `json:"required"`
+		Description string `json:"description"`
+		Placeholder string `json:"placeholder"`
 	} `json:"config"`
 	// UI 界面块（D45 §4）：views 视图清单；api / bbcApi 插件级、各视图共用
 	UI *pluginUIRaw `json:"ui"`
@@ -521,17 +538,40 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 			m.DisplayName = dn
 		}
 		m.NetAllow = raw.BBC.NetAllow
+		seenKeys := map[string]bool{}
 		for _, c := range raw.BBC.Config {
 			if !reMcpServerID.MatchString(c.Key) {
 				return nil, errx.New(errx.CodeBadRequest, "bbc.config key 非法: "+c.Key)
 			}
+			if seenKeys[c.Key] {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.config key 重复: "+c.Key)
+			}
+			seenKeys[c.Key] = true
 			if c.Type != "" && c.Type != "secret" && c.Type != "string" {
 				return nil, errx.New(errx.CodeBadRequest, "bbc.config type ∈ secret|string: "+c.Key)
+			}
+			// 填报指引（D53）：给人看的说明，只校长度、不解释内容
+			if len([]rune(c.Label)) > 30 {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.config label ≤30 字: "+c.Key)
+			}
+			if len([]rune(c.Description)) > 200 {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.config description ≤200 字: "+c.Key)
+			}
+			if len([]rune(c.Placeholder)) > 60 {
+				return nil, errx.New(errx.CodeBadRequest, "bbc.config placeholder ≤60 字: "+c.Key)
 			}
 			m.ConfigKeys = append(m.ConfigKeys, c.Key)
 			if c.Type == "secret" {
 				m.ConfigSecrets = append(m.ConfigSecrets, c.Key)
 			}
+			m.ConfigDecls = append(m.ConfigDecls, PluginConfigDecl{
+				Key:         c.Key,
+				Label:       c.Label,
+				Type:        c.Type,
+				Required:    c.Required,
+				Description: c.Description,
+				Placeholder: c.Placeholder,
+			})
 		}
 	}
 

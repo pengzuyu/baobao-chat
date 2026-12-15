@@ -373,6 +373,11 @@ export function PluginPage() {
         const sources = rep?.eventSources ?? [];
         if (sources.length > 0) setEventSourceModal(sources);
         reload();
+        // D53：必填配置未填→未激活（工具不会进 agent 工具面）——
+        // 直接弹配置框，省一次「装完没反应」的困惑
+        if (rep?.activated === false) {
+          setConfigModalFor(e);
+        }
       })
       .catch((err) => {
         if (err instanceof InstallCancelled) {
@@ -884,19 +889,31 @@ export function PluginPage() {
                   </Typography.Paragraph>
                 ) : null}
                 <BadgeTags e={e} />
-                {/* 配置状态卡片直出（2026-12-27）：契约键已填/总数，点「配置」进专门对话框补填 */}
+                {/* 配置状态卡片直出（2026-12-27）：必填声明优先点名缺项（D53），
+                    无必填声明时沿用契约键口径 */}
                 {(() => {
                   const lp = e.installed && onDevice ? localById.get(e.plugin_id) : undefined;
                   if (!lp?.configTotal) return null;
-                  const ready = (lp.configSet ?? 0) >= lp.configTotal;
+                  const labelOf = (k: string) =>
+                    (lp.configDecls ?? []).find((d) => d.key === k)?.label?.trim() || k;
+                  const missing = lp.configMissing ?? [];
+                  const requiredTotal = lp.configRequired?.length ?? 0;
+                  const text = missing.length
+                    ? `必填 ${requiredTotal - missing.length}/${requiredTotal} · 待填：${missing
+                        .map(labelOf)
+                        .join('、')}`
+                    : requiredTotal > 0
+                      ? `配置就绪${lp.configOptionalTotal ? `（可选 ${lp.configOptionalSet ?? 0}/${lp.configOptionalTotal}）` : ''}`
+                      : `配置 ${lp.configSet ?? 0}/${lp.configTotal}${
+                          (lp.configSet ?? 0) >= lp.configTotal ? ' · 就绪' : ' · 待填'
+                        }`;
                   return (
                     <Typography.Text
-                      type={ready ? 'secondary' : 'warning'}
+                      type={missing.length ? 'warning' : 'secondary'}
                       style={{ fontSize: 12, display: 'block', marginTop: 2 }}
                       data-testid={`bbc-plugin-config-status-${e.plugin_id}`}
                     >
-                      配置 {lp.configSet ?? 0}/{lp.configTotal}
-                      {ready ? ' · 就绪' : ' · 待填'}
+                      {text}
                     </Typography.Text>
                   );
                 })()}
@@ -944,7 +961,11 @@ export function PluginPage() {
                  (((e.manifest?.configKeys?.length ?? 0) + (e.manifest?.configSecrets?.length ?? 0) > 0) ||
                   (e.manifest?.components?.mcpServers ?? 0) > 0) ? (
                     <Button
-                      variant="secondary"
+                      variant={
+                        (localById.get(e.plugin_id)?.configMissing?.length ?? 0) > 0
+                          ? undefined
+                          : 'secondary'
+                      }
                       onClick={(ev) => {
                         ev.stopPropagation();
                         setConfigModalFor(e);
@@ -952,6 +973,9 @@ export function PluginPage() {
                       data-testid={`bbc-plugin-config-${e.plugin_id}`}
                     >
                       <Settings2 size={12} /> 配置
+                      {(localById.get(e.plugin_id)?.configMissing?.length ?? 0) > 0
+                        ? `（缺 ${localById.get(e.plugin_id)?.configMissing?.length} 项必填）`
+                        : ''}
                     </Button>
                   ) : null}
                   <Button
@@ -1049,14 +1073,29 @@ export function PluginPage() {
                   <Space size={8} align="center">
                     <Switch
                       checked={local.enabled}
-                      disabled={busyId === detail.plugin.plugin_id || !!local.bundled}
-                      title={local.bundled ? '平台内置插件不可禁用' : undefined}
+                      disabled={
+                        busyId === detail.plugin.plugin_id ||
+                        !!local.bundled ||
+                        (local.configMissing?.length ?? 0) > 0
+                      }
+                      title={
+                        local.bundled
+                          ? '平台内置插件不可禁用'
+                          : (local.configMissing?.length ?? 0) > 0
+                            ? `先填必填配置：${(local.configMissing ?? [])
+                                .map(
+                                  (k) =>
+                                    (local.configDecls ?? []).find((d) => d.key === k)?.label?.trim() || k,
+                                )
+                                .join('、')}`
+                            : undefined
+                      }
                       onChange={(checked) => doToggle(detail.plugin, checked)}
                     />
                     <span>
                       {local.bundled
                         ? `平台内置 · v${local.activeVersion}（随客户端升级自动更新）`
-                        : `${local.enabled ? '已启用' : '已禁用'}（v${local.activeVersion}${
+                        : `${local.enabled ? '已启用' : local.activationState === 'config_missing' ? '未启用 · 待填配置' : '已禁用'}（v${local.activeVersion}${
                             local.versions.length > 1 ? `，共 ${local.versions.length} 版` : ''
                           }）`}
                     </span>

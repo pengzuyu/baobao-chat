@@ -79,6 +79,53 @@ func TestValidatePluginPackage_Full(t *testing.T) {
 	}
 }
 
+// D53：bbc.config 的填报指引字段（label/description/placeholder/required）进快照。
+// ConfigKeys/ConfigSecrets 仍按老口径投影——老客户端与已入库快照只认那两个
+func TestValidatePluginPackage_ConfigDecls(t *testing.T) {
+	vr, err := validatePluginPackage(zipOf(t, fullPlugin(".bbc-plugin")))
+	if err != nil {
+		t.Fatalf("合法包被拒: %v", err)
+	}
+	d := vr.Manifest.ConfigDecls
+	if len(d) != 1 {
+		t.Fatalf("configDecls 应有 1 项: %+v", d)
+	}
+	if d[0].Key != "gitlab_token" || d[0].Label != "GitLab Token" || d[0].Type != "secret" || !d[0].Required {
+		t.Fatalf("声明字段漏透传: %+v", d[0])
+	}
+	// 老两列口径不受影响
+	if len(vr.Manifest.ConfigKeys) != 1 || len(vr.Manifest.ConfigSecrets) != 1 {
+		t.Fatalf("configKeys/configSecrets 应保持 1/1: %+v", vr.Manifest)
+	}
+}
+
+// D53：说明文字超长 / 同一清单 key 重复 → 拒装
+func TestValidatePluginPackage_ConfigDeclsRejects(t *testing.T) {
+	tooLong := strings.Repeat("说", 201)
+	cases := []struct {
+		name string
+		cfg  string
+		want string
+	}{
+		{"description超长", `{"key":"t","description":"` + tooLong + `"}`, "description ≤200 字"},
+		{"label超长", `{"key":"t","label":"` + strings.Repeat("名", 31) + `"}`, "label ≤30 字"},
+		{"placeholder超长", `{"key":"t","placeholder":"` + strings.Repeat("x", 61) + `"}`, "placeholder ≤60 字"},
+		{"key重复", `{"key":"dup"},{"key":"dup"}`, "key 重复"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			m := fullPlugin(".bbc-plugin")
+			m[".bbc-plugin/plugin.json"] = strings.Replace(
+				m[".bbc-plugin/plugin.json"],
+				`{"key":"gitlab_token","label":"GitLab Token","type":"secret","required":true}`,
+				c.cfg, 1)
+			if _, err := validatePluginPackage(zipOf(t, m)); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("应拒装（%s），实得: %v", c.want, err)
+			}
+		})
+	}
+}
+
 func TestValidatePluginPackage_ManifestDirFallback(t *testing.T) {
 	for _, dir := range []string{".claude-plugin", ".zcode-plugin"} {
 		if _, err := validatePluginPackage(zipOf(t, fullPlugin(dir))); err != nil {

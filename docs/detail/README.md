@@ -64,6 +64,7 @@
 | D41 | [插件应用界面与统一代理设计](D41-插件应用界面与统一代理设计.md) | D22/D28/D38/D39/D27 | **插件应用界面（设计待拍板，未编码；界面/清单/桥/导航 2026-12-07 起由 D45 接管）**：服务端应用代理 `/api/v1/ext/{pluginId}/*`（**2026-12-08 起不做：D45 决策 11 改为壳本地转发**）+管理员导航策略；§9 三平台实测沙箱 iframe 调不到 Tauri IPC（红线=`sandbox` 永不含 allow-same-origin） |
 | D45 | [插件视图贡献点设计](D45-插件视图贡献点设计.md) | D22/D27/D33/D38/D40/D41/D43 | **VS Code 式视图贡献（2026-12-08 全链落码：服务端/壳/前端/示例与指南，未提交；剩迁移 0009 真库执行与真机走查）**：清单 `bbc.ui.views[]` 声明视图与落位（`nav`=左栏主导航→内容区整页 / `dock`=工作台右坞 tab，工作台级跨会话保留）·两种外壳同一个沙箱容器 `PluginView`·桥对齐 MCP Apps+`bbc/*` 扩展方法·视图注册表单源（`plugin_list_local`+`plugin://changed`）·栏内插件入口合计≤3·协议响应 CORS 头改 `*`·页面出站请求由壳本地转发（决策 11，2026-12-08 拍板） |
 | D51 | [动手前亮发现设计](D51-动手前亮发现设计.md) | 08/D20/D49 | **提示词倾斜非门禁（2026-12-15 拍板落码）**：用户说的是状况/目标而非改动本身时（该消息写不出确切 diff），第一次编辑前先在消息里亮「看到了什么（file:line）+ 打算改哪些文件各改什么 + 不碰什么」，同回合继续实现不等确认；只有方向本身是判断题（改法有取舍/影响面超出暗示/目标得猜）才 ask_user 停下来——`SYSTEM_PROMPT_BODY` 单点加 bullet，不改 Risk tiers/收口契约/审批档位 |
+| D53 | [插件配置声明与激活门禁设计](D53-插件配置声明与激活门禁设计.md) | D22/D47/D11/D26 | **插件配置项元信息 + 必填门禁 + 装配不阻塞主循环**（2026-12-15 设计）：`bbc.config[]` 补 `label/description/placeholder`（说明由插件包声明，超长校验+快照新增 `ConfigDecls`，`ConfigKeys/ConfigSecrets` 保留）·必填口径=只认 `required:true`（`${CONFIG:}` 引用不算，老插件零必填豁免）·装完缺必填→`enabled=false`+`activationPending`，启用开关前置拒 8047，保存填齐自动启用·状态查询带 `configRequired/configMissing/activationState` 并点名缺项·附报障根因：装插件→`mcp.reconfigure` 抢 `conns` 锁，锁被后台 `ensure_connected` 持着逐个连接（每个不可达 server 30s）→ RT 串行主线停读 stdin → 壳 15s「Runtime 响应超时: workspace.register」，修法=连接不持锁+失败退避+`list_tools` 不连+主线扫描下沉+壳写队列 |
 
 
 ## 模板（D01 §13）
