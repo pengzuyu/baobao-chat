@@ -2080,9 +2080,26 @@ fn read_user_hooks_file(data_dir: &std::path::Path) -> Result<Option<Value>, Str
 
 /// D50 设置面：枚举全部 hooks（用户级 + 启用中的插件），带启停状态与
 /// disableAllHooks / disabled 名单
+/// 确保用户级 hooks.json 骨架存在（缺失则建 eco/ 目录 + 最小骨架；
+/// 已存在则原样不动——绝不覆盖用户配置）。返回文件路径。
+fn ensure_hooks_skeleton(data_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let path = data_dir.join("eco/hooks.json");
+    if path.exists() {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(data_dir.join("eco"))
+        .map_err(|e| format!("eco 目录创建失败: {e}"))?;
+    let skeleton = "{\n  \"version\": 1,\n  \"hooks\": {}\n}\n";
+    std::fs::write(&path, skeleton).map_err(|e| format!("hooks.json 创建失败: {e}"))?;
+    Ok(path)
+}
+
 #[tauri::command(async)]
 pub fn hooks_list(host: Host) -> Result<Value, String> {
     let data_dir = host.user_data_dir()?;
+    // 空态先落骨架：设置页「打开配置文件」永远有文件可开（sys_reveal_path 要求
+    // 文件存在），用户照骨架直接填 hooks
+    let hooks_path = ensure_hooks_skeleton(&data_dir)?;
     let user_file = read_user_hooks_file(&data_dir)?;
     let disabled: Vec<String> = user_file
         .as_ref()
@@ -2152,8 +2169,8 @@ pub fn hooks_list(host: Host) -> Result<Value, String> {
         "disableAllHooks": disable_all,
         "disabled": disabled,
         "items": items,
-        // 用户级配置文件路径（「打开配置文件」入口）
-        "hooksPath": data_dir.join("eco/hooks.json").to_string_lossy().into_owned(),
+        // 用户级配置文件路径（「打开配置文件」入口；空态已建骨架）
+        "hooksPath": hooks_path.to_string_lossy().into_owned(),
     }))
 }
 
@@ -2163,10 +2180,8 @@ pub fn hooks_list(host: Host) -> Result<Value, String> {
 pub fn hooks_set_disabled(host: Host, disabled: Vec<String>) -> Result<Value, String> {
     let data_dir = host.user_data_dir()?;
     let path = data_dir.join("eco/hooks.json");
-    let mut root = match read_user_hooks_file(&data_dir)? {
-        Some(v) => v,
-        None => json!({ "version": 1, "hooks": {} }),
-    };
+    ensure_hooks_skeleton(&data_dir)?;
+    let mut root = read_user_hooks_file(&data_dir)?.unwrap_or_else(|| json!({ "version": 1, "hooks": {} }));
     if !root.is_object() {
         return Err("hooks.json 顶层须为对象（8061）".into());
     }
@@ -2188,4 +2203,25 @@ pub fn hooks_set_disabled(host: Host, disabled: Vec<String>) -> Result<Value, St
         .map_err(|e| format!("hooks.json 序列化失败: {e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("hooks.json 写入失败: {e}"))?;
     Ok(json!({ "disabled": disabled }))
+}
+
+#[cfg(test)]
+mod hooks_skeleton_tests {
+    use super::*;
+
+    #[test]
+    fn skeleton_created_when_missing_and_preserved_when_present() {
+        let dir = std::env::temp_dir().join(format!("bbc-hooks-skel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = ensure_hooks_skeleton(&dir).unwrap();
+        assert!(p.exists());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["version"], 1);
+        assert!(v["hooks"].is_object());
+        std::fs::write(&p, r#"{"version":1,"hooks":{"Stop":[]}}"#).unwrap();
+        ensure_hooks_skeleton(&dir).unwrap();
+        let again = std::fs::read_to_string(&p).unwrap();
+        assert!(again.contains("Stop"), "用户配置不得被骨架覆盖: {again}");
+    }
 }
