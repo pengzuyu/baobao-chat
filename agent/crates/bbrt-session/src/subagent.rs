@@ -587,6 +587,15 @@ pub fn run_probe(
                     Some(&cc_name),
                     crate::hooks::HookScope::Subagent,
                 );
+                let plugin_root = |def: &crate::hooks::HookDef| -> Option<String> {
+                    let Some(dd) = &hooks.data_dir else { return None };
+                    match &def.source {
+                        crate::hooks::HookSource::Plugin { id, version } => Some(
+                            dd.join("eco/plugins").join(id).join(version).to_string_lossy().into_owned(),
+                        ),
+                        _ => None,
+                    }
+                };
                 for def in &defs {
                     let hook_input = serde_json::json!({
                         "session_id": session_id,
@@ -601,13 +610,18 @@ pub fn run_probe(
                         "bbc_subagent": { "runId": run_id, "kind": spec.kind },
                         "bbc_permission_mode": "bypassPermissions",
                     });
+                    let mut hook_env: Vec<(String, String)> = Vec::new();
+                    hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+                    if let Some(pr) = plugin_root(def) {
+                        hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
+                    }
                     let hook_outcome = crate::hook_runner::run_hook(
                         crate::hook_runner::SpawnCtx {
                             event: crate::hooks::HookEvent::PreToolUse,
                             def,
                             input: &hook_input,
                             cwd: Some(std::path::Path::new(&ctx.workspace)),
-                            extra_env: &[],
+                            extra_env: &hook_env,
                             interrupt: Some(&cancelled),
                             timeout_override: None,
                         },
@@ -695,13 +709,18 @@ pub fn run_probe(
                             "bbc_subagent": { "runId": run_id, "kind": spec.kind },
                             "bbc_permission_mode": "bypassPermissions",
                         });
+                        let mut hook_env: Vec<(String, String)> = Vec::new();
+                        hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+                        if let Some(pr) = plugin_root(def) {
+                            hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
+                        }
                         let hook_outcome = crate::hook_runner::run_hook(
                             crate::hook_runner::SpawnCtx {
                                 event: crate::hooks::HookEvent::PostToolUse,
                                 def,
                                 input: &hook_input,
                                 cwd: Some(std::path::Path::new(&ctx.workspace)),
-                                extra_env: &[],
+                                extra_env: &hook_env,
                                 interrupt: Some(&cancelled),
                                 timeout_override: None,
                             },
@@ -777,13 +796,18 @@ pub fn run_probe(
                     "steps": serde_json::Value::Null,
                 },
             });
+            let mut hook_env: Vec<(String, String)> = Vec::new();
+            hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+            if let Some(pr) = plugin_root(def) {
+                hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
+            }
             let hook_outcome = crate::hook_runner::run_hook(
                 crate::hook_runner::SpawnCtx {
                     event: crate::hooks::HookEvent::SubagentStop,
                     def,
                     input: &hook_input,
                     cwd: Some(std::path::Path::new(&ctx.workspace)),
-                    extra_env: &[],
+                    extra_env: &hook_env,
                     interrupt: Some(&cancelled),
                     timeout_override: None,
                 },
