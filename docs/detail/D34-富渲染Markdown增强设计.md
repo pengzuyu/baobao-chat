@@ -35,7 +35,7 @@
 
 ### 3.4 行内渲染共用（mdInline.tsx）
 
-renderInline/safeHref 自 MarkdownText 抽出（MdTable 单元格复用），避免 MdTable↔MarkdownText 循环依赖。裸 URL 自动成链（2026-12-22）：agent 常直接输出不带 `[text](url)` 包装的 `https://…`，主正则补 RFC3986 字符集备选分支，复用 safeHref 白名单与 `.agent-md__a` 样式；尾部剥离中文引号/句读标点与收尾无配对括号（wiki 类 `a_(b)` 配对保留）；裸 CJK 非法 URL 字符故截断（百分号编码的完整成链）。走查夹具 harness-md-links 14 断言。文件链接成芯片（2026-12-27 用户报修「很多文件输出都没有对应的文件路径」）：agent 按系统提示以 `[file:line](path:line)` 引用代码，href 是无协议头的本机路径被 safeHref 拒掉后整段露 `[text](path)` 语法——现改走 PathLink：文件存在=文件芯片（链接文字 + 定位图标常显，title=完整路径，右键菜单同款），不存在=路径原文普通行内码（不可定位就得让人看见路径，链接文字只是模型起的标签）；`#` 后是文档内锚点不参与路径。配套 pathToken.parsePathToken 剥 `:line(:col)` 行号后缀（`a.rs:12` 去行号才有扩展名依据；时间 `12:30`/URL 端口不受影响），行内码带行号同享定位。夹具 harness-path-reveal 补 F 段 8 断言。
+renderInline/safeHref 自 MarkdownText 抽出（MdTable 单元格复用），避免 MdTable↔MarkdownText 循环依赖。裸 URL 自动成链（2026-12-22）：agent 常直接输出不带 `[text](url)` 包装的 `https://…`，主正则补 RFC3986 字符集备选分支，复用 safeHref 白名单与 `.agent-md__a` 样式；尾部剥离中文引号/句读标点与收尾无配对括号（wiki 类 `a_(b)` 配对保留）；裸 CJK 非法 URL 字符故截断（百分号编码的完整成链）。走查夹具 harness-md-links 14 断言。文件链接成芯片（2026-12-27 用户报修「很多文件输出都没有对应的文件路径」）：agent 按系统提示以 `[file:line](path:line)` 引用代码，href 是无协议头的本机路径被 safeHref 拒掉后整段露 `[text](path)` 语法——现改走 PathLink：文件存在=文件芯片（链接文字 + 定位图标常显，title=完整路径，右键菜单同款），不存在=路径原文普通行内码（不可定位就得让人看见路径，链接文字只是模型起的标签）；`#` 后是文档内锚点不参与路径。`file://` 本机文件头（模型想把文件做成可点链接时给出，2026-12-27 续修报修）由 pathToken.fileUrlToPath 剥协议头/localhost/盘符前多余斜杠后同口径解析；夹具 harness-md-links 补 D 组 4 断言。配套 pathToken.parsePathToken 剥 `:line(:col)` 行号后缀（`a.rs:12` 去行号才有扩展名依据；时间 `12:30`/URL 端口不受影响），行内码带行号同享定位。夹具 harness-path-reveal 补 F 段 8 断言。
 
 ### 3.5 hljs 主题（global.css）
 

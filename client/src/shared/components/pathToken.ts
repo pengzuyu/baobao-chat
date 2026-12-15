@@ -4,8 +4,8 @@
  * 这些文本判定为路径并解析成可交给 sys_reveal_path 的本机路径。
  *
  * 识别口径（保守，宁漏勿错）：含分隔符或带字母扩展名、无空白/控制字符、
- * 不是 URL（`xx:` 协议头；`C:\` 盘符除外）、不带 glob/占位符（`*?[]{}` `<>`）。
- * 带参数的命令行（`python a.py --x`）因含空格自然落选。
+ * 不是 URL（`xx:` 协议头；`C:\` 盘符与 `file://` 本机文件头除外）、不带 glob/
+ * 占位符（`*?[]{}` `<>`）。带参数的命令行（`python a.py --x`）因含空格自然落选。
  *
  * 解析：绝对路径原样；`~/` 交给壳侧展开（HOME 是壳侧事实，前端拿不到）；
  * 相对路径以会话 workspace 为基准（与 RT resolve_against 同语义）——无工作目录
@@ -29,6 +29,14 @@ const BAD_CHAR_RE = /[\s\x00-\x1f*?[\]{}<>|"']/;
  *  定位只到文件，行号留在显示文本里 */
 const LINE_SUFFIX_RE = /:\d+(?::\d+)?$/;
 
+/** `file://` 本机文件头归一（模型偶尔把本机文件写成 `[名](file:///abs/path)`）：
+ *  剥协议头与 `localhost` 主机段、盘符前多余斜杠，其余原样返回 */
+export function fileUrlToPath(raw: string): string {
+  const m = /^file:\/\/(?:localhost)?(.+)$/i.exec(raw);
+  if (!m) return raw;
+  return m[1].replace(/^\/(?=[A-Za-z]:[\\/])/, '');
+}
+
 /** 文本是否像本机文件路径（纯判定，不解析） */
 export function isPathLike(raw: string): boolean {
   const s = raw.trim();
@@ -45,7 +53,7 @@ export function isPathLike(raw: string): boolean {
 /** 反引号内容 → 可定位路径；不像路径或无扩展名/分隔符依据时为 null */
 export function parsePathToken(raw: string): ParsedPath | null {
   // 先剥尾部标点与行号后缀再判「像路径」：`a.rs:12` 去掉行号才有扩展名依据
-  const s = raw.trim().replace(/[.,;:!?，。；：！？）)]+$/, '').replace(LINE_SUFFIX_RE, '');
+  const s = fileUrlToPath(raw.trim()).replace(/[.,;:!?，。；：！？）)]+$/, '').replace(LINE_SUFFIX_RE, '');
   if (!s || !isPathLike(s)) return null;
   if (WIN_DRIVE_RE.test(s) || s.startsWith('/') || s.startsWith('\\')) {
     return { kind: 'absolute', path: s };

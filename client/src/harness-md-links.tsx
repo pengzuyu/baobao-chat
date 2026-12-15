@@ -6,6 +6,8 @@
  * B. 不回归：既有 md 链接/行内码优先、javascript:/data: 与内部路径保持纯文本。
  * C. 包裹型标记内容递归（2026-12-26）：`**[文字](url)**`/`*[x](url)*` 内链接成锚、
  *    加粗内行内码/裸 URL 可见、`2*3*4` 不误判、伪协议递归后仍拒绝。
+ * D. `file://` 本机文件链接（2026-12-27 报修）：`[名](file:///abs)` 原先 safeHref/
+ *    parsePathToken 两头都不认，整段露 markdown 语法 → 剥协议头当本机路径（芯片/路径原文）。
  * 直挂 MarkdownText（无 WorkspaceProvider=路径不可定位，不影响链接断言），断言挂载后自动跑。
  */
 import { useEffect, useRef } from 'react';
@@ -47,6 +49,14 @@ const WRAP_CASES = [
   '斜体套链接：*[指南](https://example.com/guide)*',
   '运算式 2*3*4 不误判。',
   '反例：**[x](javascript:alert(1))** 保持纯文本。',
+].join('\n');
+
+/** D. `file://` 本机文件链接（2026-12-27 报修：整段露 `[名](file:///abs)` 语法） */
+const FILE_CASES = [
+  '点击直达：[小海灵指南-v4.docx](file:///Users/x/.baobaochat/u-1/workspace/inbox/小海灵指南-v4.docx)（1.3 MB，400 段）。',
+  'localhost 主机段：[a.md](file://localhost/Users/x/a.md) 归一。',
+  'Windows 盘符：[C盘.txt](file:///C:/Users/x/C盘.txt) 去前导斜杠。',
+  '反例：[空头](file://) 保持原文不动。',
 ].join('\n');
 
 /** host 内取 href 恰为指定值的锚 */
@@ -134,6 +144,17 @@ function App() {
       const c6txt = (c.textContent ?? '').includes('[x](javascript:alert(1))');
       log(`C6 伪协议仍拒绝: ${c6bad.length === 0 && c6txt ? '✅' : `❌ bad=${c6bad.length}`}`);
 
+      // D. file:// 本机文件链接：剥协议头后按路径渲染（无壳=路径原文内码，不露 md 语法）
+      const d = document.querySelector('[data-testid=d-host]')!;
+      const dText = d.textContent ?? '';
+      const dCodes = Array.from(d.querySelectorAll('code')).map((x) => x.textContent ?? '');
+      const d1 = dCodes.includes('/Users/x/.baobaochat/u-1/workspace/inbox/小海灵指南-v4.docx');
+      log(`D1 file:///abs 剥头成路径: ${d1 && !dText.includes('](file:///Users') ? '✅' : `❌ codes=${JSON.stringify(dCodes)}`}`);
+      log(`D2 localhost 主机段归一: ${dCodes.includes('/Users/x/a.md') ? '✅' : '❌'}`);
+      // 盘符前多余斜杠去掉（Windows 盘符路径原样带冒号）
+      log(`D3 Windows 盘符去前导斜杠: ${dCodes.includes('C:/Users/x/C盘.txt') ? '✅' : '❌'}`);
+      log(`D4 file:// 裸协议头保持原文: ${dText.includes('[空头](file://)') ? '✅' : '❌'}`);
+
       log('走查完成');
     }, 300);
   }, []);
@@ -155,6 +176,12 @@ function App() {
         <h5>C. 包裹型标记内容递归（加粗/斜体内链接可见）</h5>
         <div data-testid="c-host">
           <MarkdownText text={WRAP_CASES} />
+        </div>
+      </div>
+      <div className="panel">
+        <h5>D. file:// 本机文件链接（剥协议头按路径渲染）</h5>
+        <div data-testid="d-host">
+          <MarkdownText text={FILE_CASES} />
         </div>
       </div>
       <pre id="log" />

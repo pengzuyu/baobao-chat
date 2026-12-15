@@ -6,7 +6,7 @@
 
 import type { ReactNode } from 'react';
 import { PathCode, PathLink } from './PathReveal';
-import { parsePathToken } from './pathToken';
+import { fileUrlToPath, parsePathToken } from './pathToken';
 
 function safeHref(url: string): string | null {
   const u = url.trim();
@@ -37,8 +37,8 @@ function trimBareUrl(url: string): [string, string] {
 }
 
 /** 行内标记渲染：`code` → <code>，**bold** → <strong>，*em* → <em>，
- * ~~del~~ → <del>，[text](url) → <a target=_blank>（url 是无协议头的本机路径 →
- * 文件芯片，与行内码路径同口径：存在可定位 / 不存在显路径），![alt](url) → <img>（D24），
+ * ~~del~~ → <del>，[text](url) → <a target=_blank>（url 是无协议头的本机路径或
+ * `file://` 本机文件头 → 文件芯片，与行内码路径同口径：存在可定位 / 不存在显路径），![alt](url) → <img>（D24），
  * 裸 URL（https://… 无包装）→ 自动成链（safeHref 白名单同款锚）。
  * em 的环视断言（lookbehind）拒绝 `2*3*4` 类运算式误判：开/闭星号紧邻单词字符不匹配。
  * blockImages=true 时图片渲染为占位块不加载（D39：插件 readme 防 beacon——
@@ -84,11 +84,12 @@ export function renderInline(text: string, keyPrefix: string, blockImages = fals
         const href = safeHref(lm[2]);
         // 无协议头的 href 是本机文件引用（模型按「[file:line](path:line)」引用代码；
         // 2026-12-27 报修原先 safeHref 拒掉后整段露 `[text](path)` 语法）→ 文件芯片，
-        // `#` 后是文档内锚点不参与路径
-        const target = lm[2].split('#')[0];
+        // `#` 后是文档内锚点不参与路径；`file:///abs` 是同一引用的另一种写法（模型
+        // 想做成可点链接时给出），剥协议头按本机路径解析
+        const target = fileUrlToPath(lm[2].split('#')[0]);
         const fileRef = href ? null : parsePathToken(target);
         out.push(fileRef
-          ? <PathLink key={`${keyPrefix}-f${i}`} raw={target} text={lm[1] || lm[2]} />
+          ? <PathLink key={`${keyPrefix}-f${i}`} raw={target} text={lm[1] || target} />
           : href
             ? <a key={`${keyPrefix}-a${i}`} className="agent-md__a" href={href} target="_blank" rel="noreferrer noopener">{lm[1] || href}</a>
             : token);
