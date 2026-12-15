@@ -386,6 +386,39 @@ export function renderCommand(cmd: PluginCommand, args: string[]): string {
   return out.trim();
 }
 
+/** MCP 认证方式（2026-12-27）：HTTP MCP 的认证只有「用什么值传 token」这一件事 */
+export type McpAuthMode = 'identity' | 'header' | 'none';
+
+/** 某个 HTTP MCP 的有效认证态（壳 plugin_local_state 下发）：用户选择优先，
+ *  未选择则按作者声明/旧开关推导；custom=true 表示用户显式选过 */
+export interface PluginMcpAuth {
+  mode: McpAuthMode;
+  /** 自定义请求头名字（mode=header，默认 Authorization） */
+  headerName?: string;
+  /** 值来源键：secrets.env 里的键名（mode=header） */
+  envKey?: string;
+  /** config=用已有配置项，literal=直接填（存 secrets.env 自动键） */
+  valueFrom?: 'config' | 'literal';
+  custom?: boolean;
+}
+
+/** 插件 MCP server 概览 */
+export interface PluginMcpServer {
+  name: string;
+  kind: 'stdio' | 'http';
+  url: string | null;
+  /** 作者已声明统一身份（x-bbc-auth/headers 占位）——仅作默认值参考 */
+  authDeclared?: boolean;
+  /** 有效认证态（HTTP；stdio 恒 none） */
+  auth?: PluginMcpAuth;
+  command?: string | null;
+  args?: string[];
+  /** ${CONFIG:key} 按目的地分组（stdio env→环境变量、其余→其他配置项） */
+  configEnv?: string[];
+  configHeaders?: string[];
+  configOther?: string[];
+}
+
 // ---- 本地态（壳 plugin_local_state 镜像）----
 
 export interface PluginLocalState {
@@ -397,21 +430,8 @@ export interface PluginLocalState {
   bundled?: boolean;
   /** 配置项自动发现（2026-11-25）：mcp 定义实际引用的 ${CONFIG:key}（headers 引用=secret） */
   discoveredConfigKeys?: { key: string; secret: boolean }[];
-  /** MCP server 概览（身份开关可见性判定 + 目的地展示 + stdio 命令审查）；authDeclared=作者已声明统一身份（x-bbc-auth/headers 占位），无需用户开关；command/args=stdio 原始定义（占位未替换） */
-  mcpServers?: {
-    name: string;
-    kind: 'stdio' | 'http';
-    url: string | null;
-    authDeclared?: boolean;
-    command?: string | null;
-    args?: string[];
-    /** ${CONFIG:key} 按目的地分组（通用配置页分区）：headers→认证、env→环境变量、其余→基础 */
-    configEnv?: string[];
-    configHeaders?: string[];
-    configOther?: string[];
-  }[];
-  /** 用户侧身份开关（plugin-state.json useIdentity） */
-  useIdentity?: boolean;
+  /** MCP server 概览（配置页逐 server 配置认证 + stdio 命令审查）；auth=有效认证态 */
+  mcpServers?: PluginMcpServer[];
   /** D53 配置声明与必填状态（配置弹窗渲染 + 启用门禁提示） */
   configDecls?: PluginConfigDecl[];
   configRequired?: string[];
@@ -879,19 +899,16 @@ export function localToEntry(lp: LocalPlugin): PluginEntry {
   };
 }
 
-/** 用户侧身份开关（HTTP MCP 注入统一身份；装配即时重推） */
-export async function setPluginUseIdentity(pluginId: string, enabled: boolean): Promise<void> {
-  if (!isTauriAvailable()) throw new Error('需要桌面端');
-  await invoke('plugin_set_use_identity', { pluginId, enabled });
-}
-
+/** 写配置 + MCP 认证选择（认证是显式选择：每个 HTTP server 必须给出 mode） */
 export async function writePluginConfig(
+  pluginId: string,
   values: Record<string, string>,
+  mcpAuth?: Record<string, PluginMcpAuth>,
 ): Promise<{ autoEnabled?: string[] }> {
   if (!isTauriAvailable()) throw new Error('需要桌面端');
   // 声明键值统一合并写用户级 secrets.env（2026-12-27 收敛：CONFIG/SECRET 同池）；
   // 返回 autoEnabled=因必填填齐而被自动启用的插件（D53）
-  return invoke('plugin_write_config', { values });
+  return invoke('plugin_write_config', { pluginId, values, mcpAuth });
 }
 
 // ---- 插件视图（D45）----

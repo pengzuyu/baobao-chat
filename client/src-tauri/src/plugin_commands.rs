@@ -538,7 +538,7 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
     let (discovered, servers) = (!active_version.is_empty())
         .then(|| crate::agent_bridge::read_plugin_mcp_doc(&root.join(active_version)))
         .flatten()
-        .map(|doc| discover_config_keys(&doc))
+        .map(|doc| discover_config_keys(&doc, &state))
         .unwrap_or((json!([]), json!([])));
     // 声明键值同住 secrets.env（2026-12-27 收敛）：config 只出契约键
     // （清单 bbc.config ∪ mcp 定义 ${CONFIG:key} 引用）的当前值，缺=空串
@@ -547,11 +547,22 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
             .into_iter()
             .collect();
     let mut config = serde_json::Map::new();
-    let contract = if active_version.is_empty() {
+    let mut contract = if active_version.is_empty() {
         Vec::new()
     } else {
         contract_keys(&root.join(active_version))
     };
+    // MCP 自定义请求头的值来源键（用户自选/自填，不在清单契约里）也要回读——
+    // 配置页据此判断「已填」并回填编辑框
+    if let Some(map) = state.get("mcpAuth").and_then(Value::as_object) {
+        for a in map.values() {
+            if let Some(k) = a.get("envKey").and_then(Value::as_str) {
+                if !k.is_empty() && !contract.iter().any(|c| c == k) {
+                    contract.push(k.to_string());
+                }
+            }
+        }
+    }
     for k in contract {
         config.insert(k.clone(), Value::String(pool.get(&k).cloned().unwrap_or_default()));
     }
@@ -579,7 +590,6 @@ pub fn plugin_local_state(host: Host, plugin_id: String) -> Result<Value, String
         "discoveredConfigKeys": discovered,
         // MCP server 概览（身份开关可见性判定 + 目的地展示）
         "mcpServers": servers,
-        "useIdentity": state.get("useIdentity").and_then(Value::as_bool).unwrap_or(false),
         // 平台内置插件（2026-12-27）：抽屉据此禁用启用开关、文案改「随客户端升级」
         "bundled": is_bundled(&root),
     }))
@@ -990,13 +1000,19 @@ pub(crate) fn read_local_readme(ver_dir: &std::path::Path) -> Option<String> {
 /// - server 概览：name/kind/url（stdio 缺 url——command 不是网络目的地）/
 ///   stdio 的 command+args（原始定义，含 `${CONFIG:key}` 占位不含真值——用户
 ///   据此审查插件将在本机执行什么；env 不列：作者硬编码的值无审查价值，
-///   用户配置的值另在配置表单）；身份声明态
-fn discover_config_keys(doc: &Value) -> (Value, Value) {
+///   用户配置的值另在配置表单）；身份声明态；**有效认证态**（2026-12-27：
+///   用户显式选择优先，未选择按作者声明/旧开关推导——配置页据此出三选一）
+fn discover_config_keys(doc: &Value, state: &Value) -> (Value, Value) {
     let mut keys: Vec<Value> = Vec::new();
     let mut servers: Vec<Value> = Vec::new();
     let Some(map) = doc.get("mcpServers").and_then(Value::as_object) else {
         return (Value::Array(vec![]), Value::Array(vec![]));
     };
+    // 旧插件级开关（2026-11-25）——仅作未配置时的默认推导输入，新 UI 不再写它
+    let use_identity = state
+        .get("useIdentity")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     for (name, def) in map {
         let kind = if def.get("url").is_some() {
             "http"
@@ -1043,11 +1059,17 @@ fn discover_config_keys(doc: &Value) -> (Value, Value) {
             .into_iter()
             .filter(|k| !env_keys.contains(k) && !hdr_keys.contains(k))
             .collect();
+        let auth = crate::agent_bridge::effective_mcp_auth(
+            &crate::agent_bridge::auth_probe(def),
+            state.get("mcpAuth").and_then(|m| m.get(name)),
+            use_identity,
+        );
         servers.push(json!({
             "name": name,
             "kind": kind,
             "url": def.get("url").cloned().unwrap_or(Value::Null),
             "authDeclared": auth_declared,
+            "auth": auth,
             "command": command,
             "args": args,
             "configEnv": env_keys,
@@ -1113,23 +1135,6 @@ fn collect_config_keys(node: &Value, secret: bool, out: &mut Vec<Value>) {
         }
         _ => {}
     }
-}
-
-/// 用户侧身份开关（2026-11-25 拍板）：useIdentity 写 plugin-state.json +
-/// 装配重推（HTTP server 注入统一身份；前端开启时已弹身份确认）
-#[tauri::command(async)]
-pub fn plugin_set_use_identity(host: Host, plugin_id: String, enabled: bool) -> Result<(), String> {
-    let root = plugin_root(&host, &plugin_id)?;
-    if !root.exists() {
-        return Err("插件未安装".into());
-    }
-    let mut state = read_state(&root);
-    state["useIdentity"] = json!(enabled);
-    write_state(&root, &state)?;
-    if let Err(e) = host.push_mcp_assembly() {
-        crate::hlog!("[bbc-plugin] 身份开关装配重推失败（降级，重启会话后生效）: {e}");
-    }
-    Ok(())
 }
 
 /// 契约键 = 清单 bbc.config[].key ∪ mcp 定义 ${CONFIG:key} 引用（去重保序）。
@@ -1270,12 +1275,30 @@ pub(crate) fn check_config_key_conflicts(
 /// 提交空串=撤销（删键，同旧 secret 撤销口径）。钥匙串链退役（D47 决策 1 执行完）
 ///
 /// 返回 `autoEnabled`：本次写完后因必填填齐而被自动启用的插件 id（D53）
+///
+/// MCP 认证（2026-12-27 拍板）：`mcp_auth` = 本次提交的每 server 认证选择
+/// （identity/header/none），写 plugin-state.json 后即时重推装配。认证是显式
+/// 选择——缺 mode（或 header 模式缺点名/值来源）直接拒绝保存；它**不进**必填
+/// 项计数（那只算环境变量/声明配置项）
 #[tauri::command(async)]
 pub fn plugin_write_config(
     host: Host,
+    plugin_id: Option<String>,
     values: HashMap<String, String>,
+    mcp_auth: Option<Value>,
     app: tauri::AppHandle,
 ) -> Result<Value, String> {
+    if let Some(auth) = &mcp_auth {
+        validate_mcp_auth(auth)?;
+    }
+    if let (Some(id), Some(auth)) = (&plugin_id, &mcp_auth) {
+        let root = plugin_root(&host, id)?;
+        if root.exists() {
+            let mut state = read_state(&root);
+            state["mcpAuth"] = auth.clone();
+            write_state(&root, &state)?;
+        }
+    }
     let eco = host.user_data_dir()?.join("eco");
     fs::create_dir_all(&eco).map_err(|e| format!("目录创建失败: {e}"))?;
     merge_secrets_env(&eco.join("secrets.env"), &values)?;
@@ -1286,6 +1309,37 @@ pub fn plugin_write_config(
         crate::hlog!("[bbc-plugin] 配置变更装配重推失败（降级，重启会话后生效）: {e}");
     }
     Ok(json!({ "autoEnabled": auto_enabled }))
+}
+
+fn validate_mcp_auth(auth: &Value) -> Result<(), String> {
+    let Some(map) = auth.as_object() else {
+        return Err("MCP 认证配置格式非法".into());
+    };
+    for (server, a) in map {
+        match a.get("mode").and_then(Value::as_str).unwrap_or("") {
+            "identity" | "none" => {}
+            "header" => {
+                if a.get("headerName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(format!("MCP「{server}」的请求头名称不能为空"));
+                }
+                if a.get("envKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(format!("MCP「{server}」还没选凭据值"));
+                }
+            }
+            _ => return Err(format!("MCP「{server}」还没选择认证方式")),
+        }
+    }
+    Ok(())
 }
 
 /// secrets.env 合并写多键：保留注释与顺序、有则原位覆盖无则尾部追加、
@@ -1634,10 +1688,46 @@ mod tests {
             "env": { "MODEL": "${CONFIG:model}", "FIXED": "1" },
             "args": ["--opt=${CONFIG:opt}"]
         } } });
-        let (_, servers) = discover_config_keys(&doc);
+        let (_, servers) = discover_config_keys(&doc, &json!({}));
         assert_eq!(servers[0]["configHeaders"], json!(["token"]));
         assert_eq!(servers[0]["configEnv"], json!(["model"]));
         assert_eq!(servers[0]["configOther"], json!(["opt"]));
+    }
+
+    /// MCP 认证（2026-12-27）：discover 给每个 server 出有效认证态（默认推导，
+    /// 用户配置优先）；保存校验拒缺项（未选模式 / header 缺点名或值来源）
+    #[test]
+    fn 配置发现_带有效认证态_保存拒未选() {
+        let doc = json!({"mcpServers": {
+            "web": {"url": "https://w.example.com/mcp", "headers": {"Authorization": "${BBC_USER_TOKEN}"}},
+            "local": {"command": "node"},
+        }});
+        let find = |servers: &Value, n: &str| {
+            servers
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == n)
+                .unwrap()
+                .clone()
+        };
+        let (_, servers) = discover_config_keys(&doc, &json!({}));
+        assert_eq!(find(&servers, "web")["auth"]["mode"], "identity");
+        assert_eq!(find(&servers, "local")["auth"]["mode"], "none");
+
+        let state = json!({"mcpAuth": {"web": {
+            "mode": "header", "headerName": "X-Api-Key", "envKey": "k", "valueFrom": "literal"
+        }}});
+        let (_, servers) = discover_config_keys(&doc, &state);
+        let web = find(&servers, "web");
+        assert_eq!(web["auth"]["mode"], "header");
+        assert_eq!(web["auth"]["envKey"], "k");
+        assert_eq!(web["auth"]["valueFrom"], "literal");
+        assert_eq!(web["auth"]["custom"], true);
+
+        assert!(validate_mcp_auth(&json!({"web": {"mode": "header"}})).is_err(), "缺点名/值来源要拒");
+        assert!(validate_mcp_auth(&json!({"web": {}})).is_err(), "未选模式要拒");
+        assert!(validate_mcp_auth(&json!({"web": {"mode": "none"}})).is_ok());
     }
 
     use super::*;
@@ -2042,7 +2132,7 @@ mod tests {
             "tool": {"command": "node", "args": ["${PLUGIN_ROOT}/s.js", "--token", "${CONFIG:api_key}"], "env": {"SECRET": "x"}},
             "web": {"url": "https://w.example.com/mcp"}
         }});
-        let (_, servers) = discover_config_keys(&doc);
+        let (_, servers) = discover_config_keys(&doc, &json!({}));
         let servers = servers.as_array().unwrap();
         let s = |n: &str| servers.iter().find(|s| s["name"] == n).unwrap().clone();
         let tool = s("tool");

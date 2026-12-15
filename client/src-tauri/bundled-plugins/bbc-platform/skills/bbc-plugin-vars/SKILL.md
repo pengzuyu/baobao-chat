@@ -24,6 +24,7 @@ description: 写插件清单或 .mcp.json 时查装配占位符用法：PLUGIN_R
 
 - url 任何占位符都不替换（壳侧与发布校验双重禁止）——MCP 服务地址必须是字面量。
 - stdio server 声明统一身份（headers 引用户令牌或 x-bbc-auth）→ 拒装；HTTP 才能用 x-bbc-auth {"type":"obo"}。
+- **认证声明只是默认值**：用户在插件配置页可以按 server 改成「自定义请求头 / 不认证」（选择写 plugin-state.json 的 mcpAuth，装配期覆盖作者的凭据类 header——值引 ${BBC_USER_TOKEN}/${SECRET:} 或头名为 Authorization/Private-Token/X-Api-Key 等），所以别把凭据写死成字面量（会退化成必须让用户重填）；拿不准就用 x-bbc-auth 或 headers 引 ${SECRET:key}。
 - bbc.config[].key 撞保留名（BBC_ 前缀、PATH/HOME/TMPDIR/USER/SHELL）或其它已装插件同源键 → 安装被拒并列出占用方。
 - 键值统一写用户级 secrets.env（配置页保存或 secret_set 工具）；bbc.config 的 type:"secret" 只是 UI 掩码，存储无差别。
 - skill 沙箱对 secrets.env 全量透传：skill 里直接读环境变量即可拿到配置与凭据。

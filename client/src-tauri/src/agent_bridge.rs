@@ -1847,15 +1847,21 @@ fn assemble_mcp_servers(
                         "pluginName": read_plugin_display_name(&ver_dir).unwrap_or_else(|| id.clone()),
                         "version": ver,
                     });
-                    // 用户侧身份开关（D22 §6.3 用户面扩展，2026-11-25 拍板）：启用后对该
-                    // 插件 HTTP server 注入统一身份（audience=该 server url，scope 空=
-                    // 用户全量票）。作者已声明 auth（x-bbc-auth/legacy 归一）的不动——
-                    // 声明优先；受众随全量装配进 Shared.audiences → 换票链自动覆盖
+                    // MCP 认证（2026-12-27 用户拍板）：作者声明只当默认值——每个 HTTP
+                    // server 的认证方式由用户在配置页显式选择（identity=注入统一身份
+                    // 票据 / header=自定义请求头引用 secrets.env / none=不认证）。
+                    // 只有用户显式配置过（plugin-state.json 的 mcpAuth）才覆盖作者声明；
+                    // 没配过一律保持 mcp_server_wire 原样（不伤存量插件），旧插件级开关
+                    // useIdentity 继续作兼容。受众随全量装配进 Shared.audiences → 换票链自动覆盖
                     let use_identity = sv
                         .get("useIdentity")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if use_identity
+                    let configured = sv.get("mcpAuth").and_then(|m| m.get(name));
+                    if configured.is_some() {
+                        let auth = effective_mcp_auth(&auth_probe(def), configured, false);
+                        apply_mcp_auth(&mut w, &auth);
+                    } else if use_identity
                         && w["transport"]["kind"] == "http"
                         && w["transport"]["auth"].is_null()
                     {
@@ -2163,6 +2169,161 @@ pub(crate) fn mcp_server_wire(
     None
 }
 
+/// 凭据位请求头（精确名单，避免把 `X-Base: ${CONFIG:url}` 这类普通头误判）
+const AUTH_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "private-token",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-token",
+];
+
+/// 凭据类请求头判定（MCP 认证三态）：值引用平台令牌/用户凭据，或头名本身
+/// 就是凭据位。用户改了认证方式要覆盖作者声明时，据此挑出被换掉的那些
+pub(crate) fn is_auth_header(name: &str, value: &str) -> bool {
+    value.contains("${BBC_USER_TOKEN}")
+        || value.contains("${SECRET:")
+        || AUTH_HEADER_NAMES.contains(&name.to_ascii_lowercase().as_str())
+}
+
+/// 取占位符键名（首个匹配；prefix 含 `${` 与结尾冒号，如 `"${SECRET:"`）
+fn placeholder_key(value: &str, prefix: &str) -> Option<String> {
+    let start = value.find(prefix)? + prefix.len();
+    let rest = &value[start..];
+    let end = rest.find('}')?;
+    let key = &rest[..end];
+    (!key.is_empty()).then(|| key.to_string())
+}
+
+/// 某 server 的有效认证态：用户配置优先，未配置则按作者声明/旧开关推导。
+/// 返回 `{mode, headerName?, envKey?, custom?}`——配置页渲染与装配同一判据
+/// （identity=统一身份票据，header=自定义请求头引用 secrets.env，none=不认证）
+pub(crate) fn effective_mcp_auth(
+    w: &Value,
+    configured: Option<&Value>,
+    use_identity: bool,
+) -> Value {
+    if w["transport"]["kind"] != "http" {
+        return json!({ "mode": "none" });
+    }
+    if let Some(c) = configured {
+        let mode = c.get("mode").and_then(Value::as_str).unwrap_or("");
+        if matches!(mode, "identity" | "header" | "none") {
+            let mut out = json!({ "mode": mode, "custom": true });
+            if mode == "header" {
+                out["headerName"] = json!(c
+                    .get("headerName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Authorization"));
+                out["envKey"] = json!(c.get("envKey").and_then(Value::as_str).unwrap_or(""));
+                // 值来源（配置页回填用）：config=选了已有配置项，literal=直接填
+                out["valueFrom"] = json!(if c.get("valueFrom").and_then(Value::as_str) == Some("literal") {
+                    "literal"
+                } else {
+                    "config"
+                });
+            }
+            return out;
+        }
+    }
+    // 作者声明（装配期已归一成 transport.auth）→ 统一身份
+    if !w["transport"]["auth"].is_null() {
+        return json!({ "mode": "identity" });
+    }
+    if let Some(headers) = w["transport"]["headers"].as_object() {
+        for (name, v) in headers {
+            let Some(val) = v.as_str() else { continue };
+            if val.contains("${BBC_USER_TOKEN}") {
+                return json!({ "mode": "identity" });
+            }
+            if is_auth_header(name, val) {
+                // 凭据引用键（SECRET 优先，其次 CONFIG）；作者写死字面量时为空——
+                // UI 据此让用户重新指定值来源（保存前必选项）
+                let key = placeholder_key(val, "${SECRET:")
+                    .or_else(|| placeholder_key(val, "${CONFIG:"))
+                    .unwrap_or_default();
+                return json!({ "mode": "header", "headerName": name, "envKey": key, "valueFrom": "config" });
+            }
+        }
+    }
+    if use_identity {
+        return json!({ "mode": "identity" });
+    }
+    json!({ "mode": "none" })
+}
+
+/// 原始 mcp 定义 → effective_mcp_auth 认的 wire 形状（占位符原样不替换：
+/// 推导只看占位形态不看值——装配后 CONFIG 已被换掉就看不出是凭据引用）
+pub(crate) fn auth_probe(def: &Value) -> Value {
+    let kind = if def.get("url").is_some() { "http" } else { "stdio" };
+    json!({ "transport": {
+        "kind": kind,
+        "baseUrl": def.get("url").cloned().unwrap_or(Value::Null),
+        "headers": def.get("headers").cloned().unwrap_or_else(|| json!({})),
+        "auth": if def.get("x-bbc-auth").is_some() {
+            json!({ "type": "obo" })
+        } else {
+            Value::Null
+        },
+    } })
+}
+
+/// 把认证态落到 HTTP wire：先清掉作者写的凭据类 header（用户选择是覆盖不是
+/// 追加），再按 mode 生成——identity 走 transport.auth（RT 逐请求注入 Bearer），
+/// header 走 `${SECRET:key}`（RT 逐请求现读 secrets.env，改值即时生效）
+pub(crate) fn apply_mcp_auth(w: &mut Value, auth: &Value) {
+    if w["transport"]["kind"] != "http" {
+        return;
+    }
+    let mode = auth.get("mode").and_then(Value::as_str).unwrap_or("none");
+    if let Some(headers) = w["transport"]["headers"].as_object_mut() {
+        headers.retain(|name, v| !is_auth_header(name, v.as_str().unwrap_or("")));
+    }
+    let scope = w["transport"]["auth"]
+        .get("scope")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    match mode {
+        "identity" => {
+            let Some(url) = w["transport"]["baseUrl"].as_str().map(str::to_string) else {
+                return;
+            };
+            w["transport"]["auth"] = json!({ "type": "obo", "audience": url, "scope": scope });
+        }
+        "header" => {
+            let name = auth
+                .get("headerName")
+                .and_then(Value::as_str)
+                .unwrap_or("Authorization");
+            let Some(key) = auth
+                .get("envKey")
+                .and_then(Value::as_str)
+                .filter(|k| !k.is_empty())
+            else {
+                return;
+            };
+            if !w["transport"]["headers"].is_object() {
+                w["transport"]["headers"] = json!({});
+            }
+            if let Some(headers) = w["transport"]["headers"].as_object_mut() {
+                headers.insert(name.to_string(), json!(format!("${{SECRET:{key}}}")));
+            }
+            // 自带 token 的请求头会压掉自动 Bearer（RT 侧同口径）——不声明 auth
+            if let Some(t) = w["transport"].as_object_mut() {
+                t.remove("auth");
+            }
+        }
+        _ => {
+            if let Some(t) = w["transport"].as_object_mut() {
+                t.remove("auth");
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 mod shell_env {
     use std::collections::HashSet;
@@ -2277,6 +2438,141 @@ mod shell_env {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MCP 认证（2026-12-27）：默认推导三态——作者声明→身份；凭据类请求头→自定义
+    /// 请求头并点名键；都没有按旧开关；否则不认证。stdio 恒 none；用户配置优先
+    #[test]
+    fn mcp认证_默认推导三态() {
+        let http = json!({ "transport": {
+            "kind": "http", "baseUrl": "https://x/mcp",
+            "headers": { "Authorization": "${BBC_USER_TOKEN}" },
+        } });
+        assert_eq!(effective_mcp_auth(&http, None, false)["mode"], "identity");
+
+        let secret = json!({ "transport": {
+            "kind": "http", "baseUrl": "https://x/mcp",
+            "headers": { "Private-Token": "${SECRET:gitlab_token}" },
+        } });
+        let a = effective_mcp_auth(&secret, None, false);
+        assert_eq!(a["mode"], "header");
+        assert_eq!(a["headerName"], "Private-Token");
+        assert_eq!(a["envKey"], "gitlab_token");
+        assert_eq!(a["valueFrom"], "config");
+
+        let plain = json!({ "transport": { "kind": "http", "baseUrl": "https://x/mcp" } });
+        assert_eq!(effective_mcp_auth(&plain, None, false)["mode"], "none");
+        assert_eq!(effective_mcp_auth(&plain, None, true)["mode"], "identity");
+
+        let stdio = json!({ "transport": { "kind": "stdio", "command": "node" } });
+        let want_identity = json!({ "mode": "identity" });
+        assert_eq!(effective_mcp_auth(&stdio, Some(&want_identity), false)["mode"], "none");
+
+        // 用户配置优先于作者声明
+        let custom = json!({ "mode": "none" });
+        assert_eq!(effective_mcp_auth(&http, Some(&custom), false)["mode"], "none");
+
+        // 作者写死凭据字面量：仍算 header 模式，但值来源要用户重新指定
+        let hardcoded = json!({ "transport": {
+            "kind": "http", "baseUrl": "https://x/mcp",
+            "headers": { "Private-Token": "glpat-hardcoded" },
+        } });
+        let a = effective_mcp_auth(&hardcoded, None, false);
+        assert_eq!(a["mode"], "header");
+        assert_eq!(a["headerName"], "Private-Token");
+        assert_eq!(a["envKey"], "");
+    }
+
+    /// MCP 认证应用：先清作者凭据头再按选择生成——identity 走 transport.auth、
+    /// header 走 `${SECRET:key}`并去掉 auth、none 两者都清；普通头保留
+    #[test]
+    fn mcp认证_应用到wire() {
+        let mut w = json!({ "transport": {
+            "kind": "http", "baseUrl": "https://x/mcp",
+            "headers": { "Authorization": "${BBC_USER_TOKEN}", "X-Base": "${CONFIG:base}" },
+            "auth": { "type": "obo", "audience": "https://x/mcp", "scope": ["doc:read"] },
+        } });
+        apply_mcp_auth(&mut w, &json!({ "mode": "identity" }));
+        assert_eq!(w["transport"]["auth"]["type"], "obo");
+        assert_eq!(w["transport"]["auth"]["scope"], json!(["doc:read"]));
+        assert_eq!(w["transport"]["headers"]["X-Base"], "${CONFIG:base}");
+        assert!(w["transport"]["headers"].get("Authorization").is_none());
+
+        apply_mcp_auth(
+            &mut w,
+            &json!({ "mode": "header", "headerName": "X-Api-Key", "envKey": "k" }),
+        );
+        assert_eq!(w["transport"]["headers"]["X-Api-Key"], "${SECRET:k}");
+        assert!(w["transport"].get("auth").is_none(), "自定义头不叠 Bearer");
+
+        apply_mcp_auth(&mut w, &json!({ "mode": "none" }));
+        assert!(w["transport"]["headers"].get("X-Api-Key").is_none());
+        assert!(w["transport"].get("auth").is_none());
+        assert_eq!(w["transport"]["headers"]["X-Base"], "${CONFIG:base}", "普通头不动");
+    }
+
+    /// MCP 认证落盘即生效（2026-12-27）：配置页选择写进 plugin-state.json 的
+    /// mcpAuth，装配按它覆盖作者声明——header 换成 ${SECRET:key}、none 清掉凭据头；
+    /// 没配过的插件保持作者原样（不伤存量插件）
+    #[test]
+    fn 装配_按用户mcpAuth覆盖作者认证() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp/auth-assembly");
+        let _ = std::fs::remove_dir_all(&dir);
+        let plug = dir.join("eco/plugins/demo/1.0.0");
+        std::fs::create_dir_all(plug.join(".bbc-plugin")).unwrap();
+        std::fs::write(
+            plug.join(".bbc-plugin/plugin.json"),
+            r#"{"name":"demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            plug.join(".mcp.json"),
+            r#"{"mcpServers":{"m1":{"url":"https://m1.example.com/mcp","headers":{"Authorization":"${BBC_USER_TOKEN}","X-Base":"${CONFIG:base}"}},"m2":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        let state_path = dir.join("eco/plugins/demo/plugin-state.json");
+        let assemble = || {
+            let out = assemble_mcp_servers(
+                &dir,
+                "https://bbc.example",
+                &("u1".to_string(), "张三".to_string()),
+                None,
+            );
+            out.into_iter()
+                .find(|s| s["name"] == "m1")
+                .expect("m1 应在装配结果里")
+        };
+
+        // 未配过：作者声明原样（占位保留，auth 归一）
+        std::fs::write(&state_path, r#"{"activeVersion":"1.0.0","enabled":true}"#).unwrap();
+        let m1 = assemble();
+        assert_eq!(m1["transport"]["auth"]["type"], "obo");
+        assert_eq!(m1["transport"]["headers"]["Authorization"], "${BBC_USER_TOKEN}");
+
+        // 用户选自定义请求头：凭据头被换掉、普通头保留、auth 清掉
+        std::fs::write(
+            &state_path,
+            r#"{"activeVersion":"1.0.0","enabled":true,"mcpAuth":{"m1":{"mode":"header","headerName":"X-Api-Key","envKey":"demo_key"}}}"#,
+        )
+        .unwrap();
+        let m1 = assemble();
+        assert_eq!(m1["transport"]["headers"]["X-Api-Key"], "${SECRET:demo_key}");
+        assert!(m1["transport"]["headers"].get("Authorization").is_none());
+        assert_eq!(m1["transport"]["headers"]["X-Base"], "${CONFIG:base}");
+        assert!(m1["transport"].get("auth").is_none());
+
+        // 用户选不认证：凭据类头全清，普通头保留
+        std::fs::write(
+            &state_path,
+            r#"{"activeVersion":"1.0.0","enabled":true,"mcpAuth":{"m1":{"mode":"none"}}}"#,
+        )
+        .unwrap();
+        let m1 = assemble();
+        assert!(m1["transport"]["headers"].get("Authorization").is_none());
+        assert!(m1["transport"].get("auth").is_none());
+        assert_eq!(m1["transport"]["headers"]["X-Base"], "${CONFIG:base}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn snake_keys_recursive() {

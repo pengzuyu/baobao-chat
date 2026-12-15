@@ -45,9 +45,9 @@ import { SkeletonList } from '../../../shared/ui/Skeleton';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
-  devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled, setPluginUseIdentity,
+  devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled,
   uninstallOnServer, uninstallPlugin, uploadMyPlugin,
-  type CatalogQuery, type EventSourceImport, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginPackageSummary, type PluginVersion,
+  type CatalogQuery, type EventSourceImport, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginMcpServer, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
 import { pathsToFiles } from '../../../shared/attachments';
@@ -82,6 +82,14 @@ function fmtDate(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+/** MCP 认证方式摘要（抽屉只读展示；选择在配置弹窗里按 server 做） */
+function authModeText(sv: PluginMcpServer): string {
+  const a = sv.auth ?? { mode: 'none' as const };
+  if (a.mode === 'identity') return '使用 BaobaoChat 身份（自动注入平台票据）';
+  if (a.mode === 'header') return `自定义请求头 ${a.headerName || 'Authorization'} ← ${a.envKey || '（未选）'}`;
+  return '不需要认证';
 }
 
 function componentBadges(e: PluginEntry): { label: string; icon: typeof Wrench; title?: string }[] {
@@ -574,15 +582,6 @@ export function PluginPage() {
   };
 
 
-  // HTTP server 目的地（身份开关可见性判定 + 确认弹窗展示）——恒=清单 url
-  // （2026-12-27：MCP 包定死，服务地址覆盖废止）
-  const identityTargets = useMemo(
-    () =>
-      (local?.mcpServers ?? [])
-        .filter((sv) => sv.kind === 'http')
-        .map((sv) => sv.url || ''),
-    [local],
-  );
   // 本机以子进程运行的 stdio server（原始定义；用户据此审查插件在本机跑什么）
   const stdioServers = useMemo(
     () => (local?.mcpServers ?? []).filter((sv) => sv.kind === 'stdio' && !!sv.command),
@@ -593,50 +592,6 @@ export function PluginPage() {
   const detailLocal = detail ? localById.get(detail.plugin.plugin_id) : undefined;
   const localUi = detailLocal?.activeVersion ? detailLocal.manifest.ui : undefined;
   const detailViews = localUi?.views ?? detail?.plugin.manifest?.ui?.views ?? [];
-
-  const toggleIdentity = (pluginId: string, enabled: boolean) => {
-    if (!enabled) {
-      // 关闭=撤回身份（插件恢复匿名调用；作者声明的除外——见抽屉只读态）
-      setBusyId(pluginId);
-      void setPluginUseIdentity(pluginId, false)
-        .then(() => {
-          setLocal((prev) => (prev ? { ...prev, useIdentity: false } : prev));
-          setNotice('已关闭「以我的身份调用」');
-        })
-        .catch((err) => setError(`操作失败：${err instanceof Error ? err.message : '未知错误'}`))
-        .finally(() => setBusyId(null));
-      return;
-    }
-    // 开启=授权：身份确认弹窗（同安装确认口径——D22 §6.3 / D38 目的地明示）
-    Modal.confirm({
-      title: '以你的身份调用？',
-      content: (
-        <div>
-          <div>⚠️ 该插件的 HTTP MCP 将以你的身份调用系统（自动注入登录凭证，签发全量权限票据）</div>
-          {identityTargets.length ? (
-            <div style={{ marginTop: 4 }}>目的地：{identityTargets.join('、')}</div>
-          ) : null}
-          <div style={{ marginTop: 4 }}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              随时可在此关闭；禁用/卸载插件即停止注入
-            </Typography.Text>
-          </div>
-        </div>
-      ),
-      okText: '开启',
-      cancelText: '取消',
-      onOk: () => {
-        setBusyId(pluginId);
-        return setPluginUseIdentity(pluginId, true)
-          .then(() => {
-            setLocal((prev) => (prev ? { ...prev, useIdentity: true } : prev));
-            setNotice('已开启「以我的身份调用」（即时生效）');
-          })
-          .catch((err) => setError(`操作失败：${err instanceof Error ? err.message : '未知错误'}`))
-          .finally(() => setBusyId(null));
-      },
-    });
-  };
 
   return (
     /* Agent 域三页签常驻（2026-11-25 真机反馈：插件页此前无 SubNav 回不去工作台）；
@@ -930,15 +885,19 @@ export function PluginPage() {
                     (lp.configDecls ?? []).find((d) => d.key === k)?.label?.trim() || k;
                   const missing = lp.configMissing ?? [];
                   const requiredTotal = lp.configRequired?.length ?? 0;
+                  // 只报「必填缺几项」（环境变量/声明配置项）——MCP 认证是枚举选择不计数；
+                  // 没有必填声明就只报可选进度，不再露契约键比例（那会把 mcp 定义里
+                  // ${CONFIG:} 引用的键也当成「待填」，数字看着不对）
                   const text = missing.length
-                    ? `必填 ${requiredTotal - missing.length}/${requiredTotal} · 待填：${missing
-                        .map(labelOf)
-                        .join('、')}`
+                    ? `缺 ${missing.length} 项必填：${missing.map(labelOf).join('、')}`
                     : requiredTotal > 0
-                      ? `配置就绪${lp.configOptionalTotal ? `（可选 ${lp.configOptionalSet ?? 0}/${lp.configOptionalTotal}）` : ''}`
-                      : `配置 ${lp.configSet ?? 0}/${lp.configTotal}${
-                          (lp.configSet ?? 0) >= lp.configTotal ? ' · 就绪' : ' · 待填'
-                        }`;
+                      ? `配置就绪${
+                          lp.configOptionalTotal
+                            ? `（可选 ${lp.configOptionalSet ?? 0}/${lp.configOptionalTotal}）`
+                            : ''
+                        }`
+                      : '';
+                  if (!text) return <div style={slot} />;
                   return (
                     /* 用 Paragraph 而不是 Text：多行 ellipsis（rows）只对 Paragraph 开放 */
                     <Typography.Paragraph
@@ -1154,36 +1113,25 @@ export function PluginPage() {
               </div>
             ) : null}
 
-            {/* 用户侧身份开关（2026-11-25 拍板）：HTTP MCP 以我的身份调用；
-                作者声明 usesIdentity 的恒注入——只读展示（声明优先，D22 §6.3/D38） */}
-            {local && localInstalled && (identityTargets.length > 0 || detail.plugin.manifest?.usesIdentity) ? (
-              <div>
-                <Typography.Text strong>身份调用</Typography.Text>
+            {/* MCP 认证摘要（2026-12-27）：认证方式在配置弹窗里按 server 逐个选，
+                这里只读展示当前生效值（作者声明只作默认，用户选择优先） */}
+            {local && localInstalled && (local.mcpServers ?? []).some((sv) => sv.kind === 'http') ? (
+              <div data-testid="bbc-plugin-detail-auth">
+                <Typography.Text strong>MCP 认证</Typography.Text>
                 <div style={{ marginTop: 8 }}>
-                  <Space size={8} align="center">
-                    <Switch
-                      checked={detail.plugin.manifest?.usesIdentity ? true : !!local.useIdentity}
-                      disabled={
-                        !!detail.plugin.manifest?.usesIdentity || busyId === detail.plugin.plugin_id
-                      }
-                      onChange={(checked) => toggleIdentity(detail.plugin.plugin_id, checked)}
-                    />
-                    <span>
-                      {detail.plugin.manifest?.usesIdentity
-                        ? '插件声明：将以你的身份调用（卸载/禁用即停止注入）'
-                        : local.useIdentity
-                          ? '已开启（HTTP MCP 自动注入登录凭证）'
-                          : '未开启（匿名调用；HTTP server 可开启）'}
-                    </span>
-                  </Space>
-                  {identityTargets.length ? (
-                    <Typography.Text
-                      type="secondary"
-                      style={{ fontSize: 12, display: 'block', marginTop: 4 }}
-                    >
-                      目的地：{identityTargets.join('、')}
-                    </Typography.Text>
-                  ) : null}
+                  {(local.mcpServers ?? [])
+                    .filter((sv) => sv.kind === 'http')
+                    .map((sv) => (
+                      <div key={sv.name} style={{ fontSize: 13, padding: '2px 0' }}>
+                        <Typography.Text>{sv.name}</Typography.Text>
+                        <Typography.Text type="secondary" style={{ fontSize: 12, marginInlineStart: 8 }}>
+                          {authModeText(sv)}
+                        </Typography.Text>
+                      </div>
+                    ))}
+                  <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
+                    在「配置」里改——每个 HTTP server 分别选：平台身份（票据）/ 自定义请求头 / 不需要认证
+                  </Typography.Text>
                 </div>
               </div>
             ) : null}
