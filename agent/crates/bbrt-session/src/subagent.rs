@@ -257,6 +257,18 @@ fn probe_system(ctx: &ProbeCtx, spec: &ProbeSpec) -> String {
 /// 跑一个子任务：run 起始 → spawn 事件 → mini-loop（≤SUBAGENT_MAX_STEPS 步，
 /// **全量工具**经完整管线执行——写操作走同一审批/沙箱）→ done/fail 事件 +
 /// run 终态。run 行落 agent_run（kind=probe，D16 §3.1）。
+/// 插件源 hook 的 ${BBC_PLUGIN_ROOT} 解析（eco/plugins/<id>/<version>）；
+/// 用户级 hook 返回 None
+fn hook_plugin_root(hooks: &crate::hooks::HookSys, def: &crate::hooks::HookDef) -> Option<String> {
+    let dd = hooks.data_dir.as_ref()?;
+    match &def.source {
+        crate::hooks::HookSource::Plugin { id, version } => Some(
+            dd.join("eco/plugins").join(id).join(version).to_string_lossy().into_owned(),
+        ),
+        _ => None,
+    }
+}
+
 pub fn run_probe(
     ctx: ProbeCtx,
     session_id: &str,
@@ -587,15 +599,6 @@ pub fn run_probe(
                     Some(&cc_name),
                     crate::hooks::HookScope::Subagent,
                 );
-                let plugin_root = |def: &crate::hooks::HookDef| -> Option<String> {
-                    let Some(dd) = &hooks.data_dir else { return None };
-                    match &def.source {
-                        crate::hooks::HookSource::Plugin { id, version } => Some(
-                            dd.join("eco/plugins").join(id).join(version).to_string_lossy().into_owned(),
-                        ),
-                        _ => None,
-                    }
-                };
                 for def in &defs {
                     let hook_input = serde_json::json!({
                         "session_id": session_id,
@@ -612,7 +615,7 @@ pub fn run_probe(
                     });
                     let mut hook_env: Vec<(String, String)> = Vec::new();
                     hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
-                    if let Some(pr) = plugin_root(def) {
+                    if let Some(pr) = hook_plugin_root(hooks, def) {
                         hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
                     }
                     let hook_outcome = crate::hook_runner::run_hook(
@@ -711,7 +714,7 @@ pub fn run_probe(
                         });
                         let mut hook_env: Vec<(String, String)> = Vec::new();
                         hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
-                        if let Some(pr) = plugin_root(def) {
+                        if let Some(pr) = hook_plugin_root(hooks, def) {
                             hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
                         }
                         let hook_outcome = crate::hook_runner::run_hook(
@@ -798,7 +801,7 @@ pub fn run_probe(
             });
             let mut hook_env: Vec<(String, String)> = Vec::new();
             hook_env.push(("BBC_DATA_DIR".into(), hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
-            if let Some(pr) = plugin_root(def) {
+            if let Some(pr) = hook_plugin_root(hooks, def) {
                 hook_env.push(("BBC_PLUGIN_ROOT".into(), pr));
             }
             let hook_outcome = crate::hook_runner::run_hook(
