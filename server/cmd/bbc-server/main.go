@@ -158,6 +158,7 @@ func main() {
 		roleStore = adminrepo.NewMemoryRoles()
 	}
 	seedBuiltinRoles(roleStore)
+	backfillMemberRole(orgRepo, roleStore) // 存量账号补挂普通成员（无角色=无权限点，见函数注释）
 	scopesOf := func(ctx context.Context, tenantID int64, userID string) ([]string, error) {
 		return roleStore.PermissionPointsOf(ctx, tenantID, userID)
 	}
@@ -1035,7 +1036,7 @@ func main() {
 	// 自助注册（2026-11-12 用户裁决）：姓名+自设口令 → 工号自动生成（拼音基名+重名
 	// 递增，复用管理端 SuggestEmpno 口径）；不挂部门=虚拟「未分组」（管理员后续调整）；
 	// 注册成功回登录页自行登录（不自动签发——用户拍板）；单租户 v0.1=tenant 1
-	mux.HandleFunc("POST /api/v1/auth/register", handleAuthRegister(orgRepo, func(ctx context.Context, tenantID int64, name string, choices []int) (string, error) {
+	mux.HandleFunc("POST /api/v1/auth/register", handleAuthRegister(orgRepo, roleStore, func(ctx context.Context, tenantID int64, name string, choices []int) (string, error) {
 		sug, err := adminSvc.SuggestEmpnoReading(ctx, tenantID, name, choices, "")
 		if err != nil {
 			return "", err
@@ -1428,8 +1429,10 @@ func handleOrgDirectoryUsers(svc *orgservice.Service) http.HandlerFunc {
 // 优先于字典序，2026-12-24）；口令规则与改密一致（≥8 位且含字母与数字，03 篇 §5）；
 // 自设口令不置首登强制改密；邮箱=工号@BBC_MAIL_DOMAIN 自动生成（与批量导入/单建同
 // 口径；OIDC email claim 依赖非空邮箱——空邮箱用户过不了 phebs 类 RP 的 verified
-// email 校验）；成功返回工号+邮箱（前端展示后回登录页，不签发 token——用户拍板）
-func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, tenantID int64, name string, choices []int) (string, error), mailDomain string) http.HandlerFunc {
+// email 校验）；成功返回工号+邮箱（前端展示后回登录页，不签发 token——用户拍板）；
+// 建号成功后自动挂内置「普通成员」角色（2026-12-27：PG 不落 line Scopes，无角色即无
+// 有效权限点 → Agent 票无 scope）。
+func handleAuthRegister(users orgrepo.Repo, roles adminrepo.RoleRepo, suggest func(ctx context.Context, tenantID int64, name string, choices []int) (string, error), mailDomain string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// 空系统防占位：首个用户必须走 /setup 向导建管理员——否则自助注册会占住
 		// 「租户内已有用户」条件，把 bootstrap 永久关闭（1014）锁死管理面
@@ -1480,15 +1483,18 @@ func handleAuthRegister(users orgrepo.Repo, suggest func(ctx context.Context, te
 			httpx.Fail(w, r, errx.New(errx.CodeInternal, "密码哈希失败"))
 			return
 		}
-		if _, err := users.CreateUser(r.Context(), orgapi.User{
+		created, err := users.CreateUser(r.Context(), orgapi.User{
 			TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: empno, DisplayName: name,
 			Email: email, PasswordHash: hash, Status: orgapi.UserStatusActive,
-			Scopes: []string{"im:message:send"}, // 与管理端建用户同口径（内存态；PG 角色化随 RBAC 收口）
-		}); err != nil {
+			// 行内 Scopes 仅内存模式生效（PG 不落库）——PG 走下一行的默认角色授权
+			Scopes: []string{"im:message:send"},
+		})
+		if err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "注册失败："+err.Error()))
 			return
 		}
-		log.Printf("auth register: 自助注册成功（工号=%s 邮箱=%s 租户=1，未分组待管理员调整）", empno, email)
+		grantBuiltinRole(r.Context(), roles, created.ID, builtinRoleMember) // 新号基础权限（D12 §2.5）
+		log.Printf("auth register: 自助注册成功（工号=%s 邮箱=%s 租户=1，未分组待管理员调整；已授普通成员角色）", empno, email)
 		httpx.OK(w, r, map[string]any{"employee_no": empno, "email": email})
 	}
 }
@@ -3056,26 +3062,91 @@ func runAdminBootstrap(args []string) {
 		"BBC_ADMIN_ACCOUNTS 白名单仅为应急通道，默认无需配置", created.ID, *empno)
 }
 
-// grantAdminRole 给用户挂内置「管理员」角色（幂等：重复授权静默忽略；失败不阻断
-// bootstrap——降级提示走管理端手动授权或应急白名单）
+// 内置角色名（seedBuiltinRoles 种子与默认授权同源；改名需两处同步）
+const (
+	builtinRoleAdmin  = "管理员"
+	builtinRoleMember = "普通成员"
+)
+
+// grantAdminRole 给用户挂内置「管理员」角色（/setup 向导与 bootstrap 首超管；幂等）
 func grantAdminRole(ctx context.Context, store adminrepo.RoleRepo, userID string) {
+	grantBuiltinRole(ctx, store, userID, builtinRoleAdmin)
+}
+
+// grantBuiltinRole 按名给用户挂内置角色（幂等：重复授权静默；找不到角色/读取失败只告警，
+// 不阻断建号或启动——降级走管理端手动授权）。角色链路的一切默认授权都走这里，
+// 保证与 role 表种子同名同口径。
+func grantBuiltinRole(ctx context.Context, store adminrepo.RoleRepo, userID, name string) bool {
 	roles, err := store.ListRoles(ctx, 1)
 	if err != nil {
-		log.Printf("admin bootstrap: 角色读取失败（%v）——可稍后在管理端授权，或配置 BBC_ADMIN_ACCOUNTS 应急", err)
-		return
+		log.Printf("[rbac] 角色读取失败（%v）：无法授予内置「%s」角色，可稍后在管理端手动授权", err, name)
+		return false
 	}
 	for _, r := range roles {
-		if r.Name != "管理员" {
+		if r.Name != name {
 			continue
 		}
 		if err := store.InsertUserRole(ctx, adminrepo.UserRole{
-			TenantID: 1, UserID: userID, RoleID: r.ID,
+			TenantID: 1, UserID: userID, RoleID: r.ID, ScopeType: 4,
 		}); err != nil && err != adminrepo.ErrDupGrant {
-			log.Printf("admin bootstrap: 角色授权失败（%v）——可稍后在管理端授权，或配置 BBC_ADMIN_ACCOUNTS 应急", err)
+			log.Printf("[rbac] 授予内置「%s」角色失败（%v），可稍后在管理端手动授权", name, err)
+			return false
 		}
+		return true
+	}
+	log.Printf("[rbac] 未找到内置「%s」角色（种子异常），可稍后在管理端手动授权", name)
+	return false
+}
+
+// backfillMemberRole 存量回填（2026-12-27）：给「一条角色授权都没有」的启用账号补挂普通成员。
+// 根因：PG 模式 users.scopes 不落库，而普通成员角色此前从未种子、新号也不自动挂——老账号
+// 有效权限点恒空 → Agent 票（bbc-corp、scope 缺省=用户全量）不带任何 scope → 带 scope 的
+// MCP 工具全报 -32002。只补零授权的（管理员等已有角色者不动），重复启动幂等。
+func backfillMemberRole(users orgrepo.Repo, roles adminrepo.RoleRepo) {
+	ctx := context.Background()
+	list, err := roles.ListRoles(ctx, 1)
+	if err != nil {
+		log.Printf("[rbac] 存量回填：角色读取失败（%v），跳过", err)
 		return
 	}
-	log.Printf("admin bootstrap: 未找到内置「管理员」角色（种子异常）——可稍后在管理端授权，或配置 BBC_ADMIN_ACCOUNTS 应急")
+	roleID := int64(0)
+	for _, r := range list {
+		if r.Name == builtinRoleMember {
+			roleID = r.ID
+			break
+		}
+	}
+	if roleID == 0 {
+		return // 种子缺失时不回填（不阻断启动）
+	}
+	granted, cursor := 0, ""
+	for {
+		page, more, lerr := users.ListUsers(ctx, orgapi.UserListFilter{
+			TenantID: 1, Status: int(orgapi.UserStatusActive), Cursor: cursor, Limit: 100,
+		})
+		if lerr != nil {
+			log.Printf("[rbac] 存量回填：用户列表读取失败（%v），中断", lerr)
+			break
+		}
+		for _, u := range page {
+			gs, gerr := roles.ListUserRoles(ctx, 1, u.ID)
+			if gerr != nil || len(gs) > 0 {
+				continue // 已有角色（含管理员）不动；读失败也不动（宁漏不错）
+			}
+			if err := roles.InsertUserRole(ctx, adminrepo.UserRole{
+				TenantID: 1, UserID: u.ID, RoleID: roleID, ScopeType: 4,
+			}); err == nil {
+				granted++
+			}
+		}
+		if !more || len(page) == 0 {
+			break
+		}
+		cursor = page[len(page)-1].ID
+	}
+	if granted > 0 {
+		log.Printf("[rbac] 存量回填：%d 个账号补挂内置「%s」角色（原有角色者未动）", granted, builtinRoleMember)
+	}
 }
 
 // seedDemo 演示数据：alice/bob（口令 demo-pass-123）+ 单聊会话。
@@ -3613,10 +3684,17 @@ func imHistoryAttachNotes(msgType string, body json.RawMessage, ticket func(file
 // seedBuiltinRoles 内置角色（is_builtin：名称/描述锁定，仅可改权限点）
 func seedBuiltinRoles(store adminrepo.RoleRepo) {
 	ctx := context.Background()
-	// 权限集来源：D12 §2.5 内置角色定义（六角色中 member 随新用户默认授权链路
-	// 阶段二落地暂不种子、platform_ops 因 role.tenant_id NOT NULL 的 0001 DDL
-	// 偏差登记延后；"管理员"补齐 admin:* 全集——裸码 "admin" 保留兼容已部署旧种子行）。
+	// 权限集来源：D12 §2.5 内置角色定义（platform_ops 因 role.tenant_id NOT NULL 的
+	// 0001 DDL 偏差登记延后；"管理员"补齐 admin:* 全集——裸码 "admin" 保留兼容已部署旧种子行）。
+	// 「普通成员」2026-12-27 补种：PG 模式 users.scopes 不落库（org repo 只读通道），
+	// 而该角色此前从未种子、新用户也不自动挂——存量/新号权限点恒空，Agent 票（bbc-corp
+	// 受众、scope 缺省=用户全量）不带任何 scope，带 scope 的 MCP 工具全报 -32002。
+	// 权限集只取字典现存点（rtc/doc 域已瘦身移除，不照抄 D12 原文）：日常读写基本项；
+	// 高危项（doc:file:edit、im:conv:manage、mail:agent_tool 等）仍须显式授权（09 篇）。
 	builtin := []adminrepo.Role{
+		{Name: "普通成员", Description: "日常权限集（内置；新用户默认授予——Agent 票的基础 scope 亦由此而来）", IsBuiltin: true,
+			Permissions: []string{"im:message:send", "im:group:create", "file:upload",
+				"doc:file:view", "kb:query:use", "agent:session:use"}},
 		{Name: "管理员", Description: "租户管理域全集（内置；不含 platform:*）", IsBuiltin: true,
 			Permissions: []string{"admin",
 				"admin:org:manage", "admin:user:manage",

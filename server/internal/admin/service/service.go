@@ -80,6 +80,10 @@ type Options struct {
 	// MailDomain 生成邮箱后缀（2026-11-18 批量导入 工号@邮件域；main 注入 cfg.MailDomain；
 	// 空=bbc.io——与 /setup 首超管邮箱同源）
 	MailDomain string
+	// DefaultRoleName 新用户默认授予的内置角色名（空=普通成员，D12 §2.5）。建号/导入
+	// 未显式指定 role_id 时自动挂：PG 模式 users.scopes 不落库，角色授权是有效权限点
+	// （登录 perms / Agent 票 scope）的唯一来源，不挂则新号权限点恒空（03 篇 §4）
+	DefaultRoleName string
 	// KBSpaces KB 空间总览闭包（PAD-10；main 注入 kb repo 全量空间+文档数；nil=空列表）
 	KBSpaces func() []KBSpaceClosure
 	// KBGovern KB 治理写闭包（D8；main 注 kb 域——archived 即刻生效于检索/浏览）
@@ -99,7 +103,14 @@ func (o *Options) fillDefaults() {
 	if o.DeleteHoldDays <= 0 {
 		o.DeleteHoldDays = 7 // 2026-12-19 拍板：禁用满 7 天方可删除（可配）
 	}
+	if o.DefaultRoleName == "" {
+		o.DefaultRoleName = DefaultMemberRoleName
+	}
 }
+
+// DefaultMemberRoleName 内置「普通成员」角色名（D12 §2.5；种子在 bbc-server main 的
+// seedBuiltinRoles，默认授权在本文件 grantDefaultRole）
+const DefaultMemberRoleName = "普通成员"
 
 // Service 实现 adminapi.AdminService
 type Service struct {
@@ -945,6 +956,27 @@ func (s *Service) GrantRole(ctx context.Context, tenantID int64, operatorID, use
 	return s.audit(ctx, tenantID, operatorID, "role.grant", "", map[string]any{"user_id": userID, "role_id": roleID, "scope_type": scopeType, "scope_dept_id": scopeDeptID})
 }
 
+// grantDefaultRole 新用户默认授权（D12 §2.5「普通成员」）：按名取内置角色挂上，让新号的
+// 登录 perms 与 Agent 票 scope 有基础权限点（PG 模式 users.scopes 不落库，角色是唯一来源）。
+// 幂等：已挂过（ErrDupGrant）静默；角色缺失/读取失败也静默——默认授权是便利不是契约，
+// 管理端仍可改授/收回。
+func (s *Service) grantDefaultRole(ctx context.Context, tenantID int64, operatorID, userID string) {
+	if s.roles == nil {
+		return
+	}
+	roles, err := s.roles.ListRoles(ctx, tenantID)
+	if err != nil {
+		return
+	}
+	for _, r := range roles {
+		if r.Name != s.opts.DefaultRoleName {
+			continue
+		}
+		_ = s.GrantRole(ctx, tenantID, operatorID, userID, r.ID, 4, 0)
+		return
+	}
+}
+
 func (s *Service) RevokeRole(ctx context.Context, tenantID int64, operatorID string, grantID int64) error {
 	if s.roles == nil {
 		return s.internal("角色管理未装配")
@@ -1114,6 +1146,7 @@ func (s *Service) BatchImportUsers(ctx context.Context, tenantID int64, operator
 					break
 				}
 			}
+			s.grantDefaultRole(ctx, tenantID, operatorID, created.ID) // 导入账号同挂普通成员
 			row.OK = true
 		}
 		if row.OK {
@@ -1232,6 +1265,8 @@ func (s *Service) CreateUser(ctx context.Context, tenantID int64, operatorID str
 		if gerr := s.GrantRole(ctx, tenantID, operatorID, created.ID, req.RoleID, 4, 0); gerr != nil {
 			return nil, errx.New(errx.CodeBadRequest, "用户已建但授权失败："+gerr.Error())
 		}
+	} else {
+		s.grantDefaultRole(ctx, tenantID, operatorID, created.ID) // 未指定角色=挂普通成员
 	}
 	_ = s.audit(ctx, tenantID, operatorID, "user.create", "user:"+created.ID,
 		map[string]any{"employee_no": empno, "dept_id": req.DeptID, "role_id": req.RoleID})

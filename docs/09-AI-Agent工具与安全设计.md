@@ -96,6 +96,8 @@
 >
 > **B3 第二供给源注记（2026-11-23）**：壳本地能力（不经服务端）经**壳内 `/mcp/local`** 供给（复用 D30 8791 回环监听，独立轮换 token，与外部 token 互不影响），命名空间 `mcp.local.*`——schedule_* 三件为首例；治理同本表（gate 裸名归一后按行执行）。
 >
+> **scope 授予注记（2026-12-27）**：本表「OBO scope」列是**校验口径**，票里真的带哪些点由用户角色授权决定（agent 票 scope 缺省=用户有效权限点全量，D38 拍板 4）。PG 模式 `users.scopes` 不落库，所以内置「普通成员」角色默认含 `im:message:send` / `im:group:create` / `file:upload` / `doc:file:view` / `kb:query:use` / `agent:session:use`（D12 §2.5 落地注记）；写类高危 scope（`doc:file:edit`、`im:conv:manage`、`mail:agent_tool`）不默认授予，未授权时调用回 `-32002 OBO 令牌缺少 scope: …`——这是权限点缺失，不是身份没注入（身份缺失是 `-32001`）。
+>
 > 工具协议（inputSchema/结果格式）对齐 MCP tool jsonschema 概念（10 篇 §1.2）。**供给方式注记（2026-11-07 裁决，D14 §6）**：本表中公司域工具（kb_query / doc_read / doc_write / im_send / file_upload 及 app.*）经**服务端 MCP 网关动态供给**（Runtime 的 bbrt-mcp 连接期 list_tools 发现注册，D11 §2.10），不再作为 Runtime 内置工具硬编码；本地内置仅保留文件/命令/git/检索类。风险级、OBO scope 与门控要求**不变**——供给方式与治理解耦，本表仍是治理属性（风险级/scope/门控）的权威源。注册与合并规则见 10 篇 §4.6。
 
 ### 3.2 高危/重点工具详述
