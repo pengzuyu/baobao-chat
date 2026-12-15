@@ -88,6 +88,18 @@ export interface PluginManifest {
   ui?: PluginUi;
   /** 客户端扩展块（bbc.ext，2026-12-24 透传口径）：kind → 任意 JSON 对象，语义由消费方解释 */
   ext?: Record<string, unknown>;
+  /** D50 hooks 披露明细（壳 local_manifest 下发；仅本机已装/目录加载的清单带）：
+   *  事件 × matcher × 命令原文——安装确认页/详情页逐条披露 */
+  hooksList?: HookDisclosure[];
+}
+
+/** D50 hooks 披露单条 */
+export interface HookDisclosure {
+  event: string;
+  matcher: string;
+  command: string;
+  timeout: number;
+  async: boolean;
 }
 
 export interface PluginEntry {
@@ -702,6 +714,42 @@ export async function uninstallPlugin(
 }
 
 // ---- 本地态（壳 command 包装）----
+
+/** D50 hooks 设置面：单条 hook 的枚举项（id 与 Runtime 推导同源） */
+export interface HookListItem {
+  id: string;
+  /** user / plugin:<id>@<version> */
+  source: string;
+  event: string;
+  matcher: string;
+  command: string;
+  timeout: number;
+  async: boolean;
+  statusMessage?: string;
+}
+
+/** hooks_list 回执：条目 + 启停真值（disabled 名单 + 总开关） */
+export interface HooksListResult {
+  disableAllHooks: boolean;
+  disabled: string[];
+  items: HookListItem[];
+  /** 用户级配置文件绝对路径（「打开配置文件」入口） */
+  hooksPath: string;
+}
+
+/** D50：枚举全部 hooks（用户级 + 启用中的插件），带启停状态 */
+export async function hooksList(): Promise<HooksListResult> {
+  if (!isTauriAvailable()) {
+    return { disableAllHooks: false, disabled: [], items: [], hooksPath: '' };
+  }
+  return invoke<HooksListResult>('hooks_list');
+}
+
+/** D50：改写用户级 disabled 名单（全量替换；Runtime 侧 id 为准） */
+export async function hooksSetDisabled(disabled: string[]): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke('hooks_set_disabled', { disabled });
+}
 
 export async function fetchLocalState(pluginId: string): Promise<PluginLocalState | null> {
   if (!isTauriAvailable()) return null;

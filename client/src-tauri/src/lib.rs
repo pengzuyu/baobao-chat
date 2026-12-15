@@ -433,6 +433,8 @@ pub fn run() {
             plugin_commands::plugin_set_enabled,
             plugin_commands::plugin_local_state,
             plugin_commands::plugin_list_local,
+            plugin_commands::hooks_list,
+            plugin_commands::hooks_set_disabled,
             plugin_commands::plugin_write_config,
             plugin_commands::plugin_set_use_identity,
             plugin_commands::plugin_commands_list,

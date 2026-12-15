@@ -1992,3 +1992,200 @@ fn disclose_hooks_local(text: &str) -> Option<Vec<Value>> {
     }
     Some(out)
 }
+
+
+
+// ---------------------------------------------------------------------------
+// D50 hooks 设置面：hooks_list（两源枚举 + 启停状态）与 hooks_set_disabled
+// （改写用户级 eco/hooks.json 的 disabled 名单，写前 .bak 备份）。id 推导与
+// Runtime bbrt-session/src/hooks.rs 同源锁定（source#Event[gi].hooks[hi]，可选
+// 自定义 id 覆盖）——改一处须双向同步
+// ---------------------------------------------------------------------------
+
+/// hooks 事件白名单（与 Runtime HookEvent 同源）
+const HOOK_EVENTS: [&str; 11] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "Notification",
+    "Stop",
+    "SessionEnd",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "Interrupt",
+];
+
+/// 单份 hooks.json → 条目列表（source 前缀决定 id 推导；自定义 id 覆盖）。
+/// 解析失败 → None（该源跳过；Runtime 装载期同口径=8061 单源隔离）
+fn hooks_entries_from(text: &str, source_prefix: &str) -> Option<Vec<Value>> {
+    let file = serde_json::from_str::<Value>(text).ok()?;
+    let hooks = file.get("hooks")?.as_object()?;
+    let mut out = Vec::new();
+    for (event, groups) in hooks {
+        if !HOOK_EVENTS.contains(&event.as_str()) {
+            continue; // 未知事件跳过该组（Runtime 侧 8061 单源隔离同口径）
+        }
+        for (gi, group) in groups.as_array()?.iter().enumerate() {
+            let matcher = group
+                .get("matcher")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let Some(entries) = group.get("hooks").and_then(Value::as_array) else {
+                continue;
+            };
+            for (hi, entry) in entries.iter().enumerate() {
+                if entry.get("type").and_then(Value::as_str) != Some("command") {
+                    continue;
+                }
+                let command = entry.get("command").and_then(Value::as_str)?;
+                if command.trim().is_empty() {
+                    continue;
+                }
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{source_prefix}#{event}[{gi}].hooks[{hi}]"));
+                out.push(json!({
+                    "id": id,
+                    "source": source_prefix,
+                    "event": event,
+                    "matcher": matcher,
+                    "command": command,
+                    "timeout": entry.get("timeout").and_then(Value::as_u64).unwrap_or(60),
+                    "async": entry.get("async").and_then(Value::as_bool).unwrap_or(false),
+                    "statusMessage": entry.get("statusMessage").and_then(Value::as_str),
+                }));
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 用户级 hooks.json 读取（缺文件 → Ok(None)；坏 JSON → Err 带 8061 口径）
+fn read_user_hooks_file(data_dir: &std::path::Path) -> Result<Option<Value>, String> {
+    let path = data_dir.join("eco/hooks.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("hooks.json 读取失败: {e}"))?;
+    serde_json::from_str::<Value>(&text)
+        .map(Some)
+        .map_err(|e| format!("hooks.json 解析失败（8061）: {e}"))
+}
+
+/// D50 设置面：枚举全部 hooks（用户级 + 启用中的插件），带启停状态与
+/// disableAllHooks / disabled 名单
+#[tauri::command(async)]
+pub fn hooks_list(host: Host) -> Result<Value, String> {
+    let data_dir = host.user_data_dir()?;
+    let user_file = read_user_hooks_file(&data_dir)?;
+    let disabled: Vec<String> = user_file
+        .as_ref()
+        .and_then(|v| v.get("disabled"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let disable_all = user_file
+        .as_ref()
+        .and_then(|v| v.get("disableAllHooks"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut items: Vec<Value> = Vec::new();
+    // 用户级
+    if let Ok(text) = std::fs::read_to_string(data_dir.join("eco/hooks.json")) {
+        if let Some(entries) = hooks_entries_from(&text, "user") {
+            items.extend(entries);
+        }
+    }
+    // 插件源（启用中的插件；清单 hooks 字段或缺省 hooks/hooks.json）
+    let plugins_dir = data_dir.join("eco/plugins");
+    if let Ok(rd) = std::fs::read_dir(&plugins_dir) {
+        let mut bases: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        bases.sort();
+        for base in bases {
+            if !base.is_dir() {
+                continue;
+            }
+            let state = std::fs::read_to_string(base.join("plugin-state.json")).ok();
+            let state: Value =
+                state.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+            if !state.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+                continue; // 禁用插件的 hooks 不生效（Runtime 装载同口径）
+            }
+            let Some(version) = state.get("activeVersion").and_then(Value::as_str) else {
+                continue;
+            };
+            let ver_dir = base.join(version);
+            let Some(manifest) = read_plugin_json(&ver_dir) else {
+                continue;
+            };
+            let hooks_path = match manifest
+                .get("hooks")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(rel) => ver_dir.join(rel.trim_start_matches("./")),
+                None => ver_dir.join("hooks/hooks.json"),
+            };
+            let Ok(text) = std::fs::read_to_string(&hooks_path) else {
+                continue;
+            };
+            let prefix = format!("plugin:{}@{}", 
+                base.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                version);
+            if let Some(entries) = hooks_entries_from(&text, &prefix) {
+                items.extend(entries);
+            }
+        }
+    }
+    Ok(json!({
+        "disableAllHooks": disable_all,
+        "disabled": disabled,
+        "items": items,
+        // 用户级配置文件路径（「打开配置文件」入口）
+        "hooksPath": data_dir.join("eco/hooks.json").to_string_lossy().into_owned(),
+    }))
+}
+
+/// D50 设置面：改写用户级 disabled 名单（全量替换语义——前端以 hooks_list 的
+/// id 列表为真值源）。文件不存在则以最小骨架创建；写前 `.bak.<时间戳>` 备份
+#[tauri::command(async)]
+pub fn hooks_set_disabled(host: Host, disabled: Vec<String>) -> Result<Value, String> {
+    let data_dir = host.user_data_dir()?;
+    let path = data_dir.join("eco/hooks.json");
+    let mut root = match read_user_hooks_file(&data_dir)? {
+        Some(v) => v,
+        None => json!({ "version": 1, "hooks": {} }),
+    };
+    if !root.is_object() {
+        return Err("hooks.json 顶层须为对象（8061）".into());
+    }
+    // 写前备份（eb-tracker / Claude Code settings 同款 .bak.<iso> 口径）
+    if path.exists() {
+        let iso = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bak = path.with_extension(format!("json.bak.{iso}"));
+        let _ = std::fs::copy(&path, &bak);
+    }
+    root["version"] = json!(1);
+    root["disabled"] = Value::Array(disabled.iter().map(|s| json!(s)).collect());
+    if let Some(obj) = root.as_object_mut() {
+        obj.entry("hooks").or_insert_with(|| json!({}));
+    }
+    let text = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("hooks.json 序列化失败: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("hooks.json 写入失败: {e}"))?;
+    Ok(json!({ "disabled": disabled }))
+}

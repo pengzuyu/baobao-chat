@@ -16,6 +16,7 @@ import { useI18nStore } from '../../../shared/i18n';
 import { AccentSwatches } from '../../../shared/ui/AccentSwatches';
 import { SchemePreview } from '../../../shared/ui/SchemePreview';
 import { AutostartSection } from '../components/AutostartSection';
+import { HooksSection } from '../components/HooksSection';
 import { WorkspaceLocationSection } from '../components/WorkspaceLocationSection';
 
 /** 外观方案单选卡：预览缩略图 + 名称（+ 可选副文案）；选中=主色描边 */
@@ -134,6 +135,7 @@ export function GeneralSettingsPage() {
       </Card>
 
       {/* 开机自启（2026-12-09）：三平台原生登录项，默认关 */}
+      <HooksSection />
       <AutostartSection />
 
       {/* 工作空间存储位置（D40 增量 2026-11-27 二次拍板）：账号数据根可整体挪动 */}
