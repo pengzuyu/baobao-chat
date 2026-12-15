@@ -212,6 +212,27 @@ func TestValidatePluginPackage_Rejects(t *testing.T) {
 	}
 }
 
+// D50：合法 hooks 校验通过且快照带披露明细（事件 × matcher × 命令原文）
+func TestValidatePluginPackage_HooksDisclosure(t *testing.T) {
+	pkg := fullPlugin(".bbc-plugin")
+	pkg["hooks/hooks.json"] = `{"hooks":{"PostToolUse":[{"matcher":"Edit|Write","hooks":[{"type":"command","command":"python3 log.py","timeout":15,"async":true}]}]}}`
+	res, err := validatePluginPackage(zipOf(t, pkg))
+	if err != nil {
+		t.Fatalf("合法 hooks 应通过: %v", err)
+	}
+	m := res.Manifest
+	if !m.Components.Hooks {
+		t.Fatal("Components.Hooks 应为 true")
+	}
+	if len(m.HooksList) != 1 {
+		t.Fatalf("hooksList 应带 1 条: %+v", m.HooksList)
+	}
+	h := m.HooksList[0]
+	if h.Event != "PostToolUse" || h.Matcher != "Edit|Write" || h.Command != "python3 log.py" || h.Timeout != 15 || !h.Async {
+		t.Fatalf("披露明细不符: %+v", h)
+	}
+}
+
 // zip bomb：单条目各限 10MB 拦不住高压缩比多条目——累计解压量与条目数两道上限
 func TestValidatePluginPackage_ZipBomb(t *testing.T) {
 	const manifest = `{"name":"bomb-x","version":"0.0.1","description":"d"}`

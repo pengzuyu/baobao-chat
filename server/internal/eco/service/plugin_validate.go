@@ -75,6 +75,15 @@ const (
 	PluginMaxEntries    = 4000
 )
 
+// HookDisclosure hooks 披露单条（D50 §4；与 Runtime hooks.json 同形）
+type HookDisclosure struct {
+	Event   string `json:"event"`
+	Matcher string `json:"matcher"`
+	Command string `json:"command"`
+	Timeout uint64 `json:"timeout"`
+	Async   bool   `json:"async"`
+}
+
 // PluginComponents 组件统计（manifest 快照）
 type PluginComponents struct {
 	Skills     int  `json:"skills"`
@@ -109,6 +118,9 @@ type PluginManifest struct {
 	DisplayName string `json:"displayName,omitempty"`
 	// UI 界面块快照（D45 §4）：带视图时才有
 	UI *PluginUI `json:"ui,omitempty"`
+	// HooksList hooks 披露明细（D50 §4）：事件 × matcher × 命令原文——安装确认页
+	// 逐条披露；空=无 hooks
+	HooksList []HookDisclosure `json:"hooksList,omitempty"`
 	// Ext 客户端扩展块（2026-12-24 拍板「市场只管最关键的，其余客户端自己来」）：
 	// `bbc.ext.<kind>` 原样透传进快照，服务端不解析语义、不按 kind 加白名单——
 	// 新插件类型（语音包等）只改客户端。kind 须合法标识（同 plugin id 规则），
@@ -477,15 +489,19 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 		if !ok {
 			return nil, errx.New(errx.CodeBadRequest, "声明的 hooks 文件缺失: "+s)
 		}
-		if err := validateHooksJSON(data); err != nil {
+		list, err := validateHooksJSON(data)
+		if err != nil {
 			return nil, errx.New(errx.CodeBadRequest, "hooks 校验失败（"+s+"）: "+err.Error())
 		}
 		m.Components.Hooks = true
+		m.HooksList = list
 	} else if data, ok := files[join("hooks/hooks.json")]; ok {
-		if err := validateHooksJSON(data); err != nil {
+		list, err := validateHooksJSON(data)
+		if err != nil {
 			return nil, errx.New(errx.CodeBadRequest, "hooks/hooks.json 校验失败: "+err.Error())
 		}
 		m.Components.Hooks = true
+		m.HooksList = list
 	}
 
 	// bbc 扩展块
@@ -894,7 +910,7 @@ const (
 // {matcher?, hooks:[{type=command, command 非空 ≤8KB, timeout 1-600}]}；
 // 单条不合法直接报错（市场拒绝整包——Runtime 侧 8061 的单源隔离是装载期
 // 容错，发布侧把关更严）
-func validateHooksJSON(data []byte) error {
+func validateHooksJSON(data []byte) ([]HookDisclosure, error) {
 	var root struct {
 		Hooks map[string][]struct {
 			Matcher *string `json:"matcher"`
@@ -902,42 +918,57 @@ func validateHooksJSON(data []byte) error {
 				Type    string  `json:"type"`
 				Command string  `json:"command"`
 				Timeout *uint64 `json:"timeout"`
+				Async   bool    `json:"async"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
 	if err := json.Unmarshal(data, &root); err != nil {
-		return err
+		return nil, err
 	}
+	var out []HookDisclosure
 	count := 0
 	for event, groups := range root.Hooks {
 		if !hooksEventNames[event] {
-			return fmt.Errorf("事件名不认识 %q", event)
+			return nil, fmt.Errorf("事件名不认识 %q", event)
 		}
 		for gi, group := range groups {
+			matcher := ""
 			if group.Matcher != nil && *group.Matcher != "" {
 				if _, err := regexp.Compile(*group.Matcher); err != nil {
-					return fmt.Errorf("%s[%d] matcher 编译失败: %w", event, gi, err)
+					return nil, fmt.Errorf("%s[%d] matcher 编译失败: %w", event, gi, err)
 				}
+				matcher = *group.Matcher
 			}
 			for hi, entry := range group.Hooks {
 				count++
 				if count > hooksMaxPerSource {
-					return fmt.Errorf("hook 条数超上限 %d", hooksMaxPerSource)
+					return nil, fmt.Errorf("hook 条数超上限 %d", hooksMaxPerSource)
 				}
 				if entry.Type != "command" {
-					return fmt.Errorf("%s[%d].hooks[%d] type 仅支持 command", event, gi, hi)
+					return nil, fmt.Errorf("%s[%d].hooks[%d] type 仅支持 command", event, gi, hi)
 				}
 				if len(strings.TrimSpace(entry.Command)) == 0 {
-					return fmt.Errorf("%s[%d].hooks[%d] command 不能为空", event, gi, hi)
+					return nil, fmt.Errorf("%s[%d].hooks[%d] command 不能为空", event, gi, hi)
 				}
 				if len(entry.Command) > hooksMaxCommand {
-					return fmt.Errorf("%s[%d].hooks[%d] command 超过 8KB", event, gi, hi)
+					return nil, fmt.Errorf("%s[%d].hooks[%d] command 超过 8KB", event, gi, hi)
 				}
-				if entry.Timeout != nil && (*entry.Timeout < 1 || *entry.Timeout > 600) {
-					return fmt.Errorf("%s[%d].hooks[%d] timeout 需在 1-600", event, gi, hi)
+				timeout := uint64(60)
+				if entry.Timeout != nil {
+					if *entry.Timeout < 1 || *entry.Timeout > 600 {
+						return nil, fmt.Errorf("%s[%d].hooks[%d] timeout 需在 1-600", event, gi, hi)
+					}
+					timeout = *entry.Timeout
 				}
+				out = append(out, HookDisclosure{
+					Event:   event,
+					Matcher: matcher,
+					Command: entry.Command,
+					Timeout: timeout,
+					Async:   entry.Async,
+				})
 			}
 		}
 	}
-	return nil
+	return out, nil
 }
