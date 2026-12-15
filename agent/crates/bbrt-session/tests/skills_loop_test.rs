@@ -128,6 +128,7 @@ fn skill_catalog_listed_in_system_only() {
         sink: Arc::new(CollectSink(Mutex::new(vec![]))),
         skills: Arc::new(Mutex::new(SkillIndex::scan(&eco))),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new("s-skl".into(), "/ws".into(), PermissionMode::Ask, None);
 
@@ -276,6 +277,7 @@ fn pick_tools_not_narrowed_by_skill_declarations() {
         sink: Arc::new(CollectSink(std::sync::Mutex::new(vec![]))),
         skills: Arc::new(Mutex::new(skills)),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = bbrt_session::loop_runner::SessionRunner::new(
         "s-pick".into(),
@@ -319,6 +321,7 @@ fn pick_tools_keeps_full_when_undeclared() {
         sink: Arc::new(CollectSink(std::sync::Mutex::new(vec![]))),
         skills: Arc::new(Mutex::new(skills)),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = bbrt_session::loop_runner::SessionRunner::new(
         "s-pick2".into(),
@@ -347,6 +350,7 @@ fn skill_snapshot_refreshes_only_when_generation_bumps() {
         sink: Arc::new(CollectSink(Mutex::new(vec![]))),
         skills: skills.clone(),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new("s-gen".into(), "/ws".into(), PermissionMode::Ask, None);
     let system_of = |turn: usize| captured.lock().unwrap()[turn].clone();

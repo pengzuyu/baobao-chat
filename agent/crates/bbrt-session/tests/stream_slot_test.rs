@@ -214,6 +214,7 @@ fn deps<M: ChatClient + 'static>(
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 

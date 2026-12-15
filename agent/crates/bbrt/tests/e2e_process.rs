@@ -294,6 +294,7 @@ fn e2e_full_runtime_process() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _sr = until(&pump, "session.ready", &mut seen);
@@ -447,6 +448,7 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _sr = until(&pump, "session.ready", &mut seen);
@@ -664,6 +666,7 @@ fn e2e_resume_after_auth_rejection_with_fixed_key() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -930,6 +933,7 @@ fn e2e_revive_restores_assistant_context() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -1162,6 +1166,7 @@ fn e2e_model_switch_on_unloaded_session_revives() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -1394,6 +1399,7 @@ fn e2e_rollback_truncates_history_and_context() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -1620,6 +1626,7 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -1774,6 +1781,7 @@ fn e2e_model_context_window_notification_takes_effect() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -1876,6 +1884,7 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);
@@ -2257,6 +2266,7 @@ fn e2e_stale_model_ref_heals_to_default() {
             origin: None,
             conv_id: None,
             conv_type: None,
+            display_name: None,
         },
     );
     let _ = until(&pump, "session.ready", &mut seen);

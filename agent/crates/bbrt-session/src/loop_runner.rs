@@ -9,6 +9,7 @@
 //! 审批不会发生过期，与 clarify 同款；用户中断/拒绝才收口）。
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -562,6 +563,17 @@ pub struct SessionRunner {
     err_tracker: bbrt_memory::ErrorTracker,
     /// D35 定时任务：无人值守——工具面剔除 ask_user + SYSTEM_PROMPT 追加约束
     pub unattended: bool,
+    /// D50 hooks：SessionStart 注入的会话级上下文（随 system prompt 每步重拼、
+    /// 压缩不丢；空=无注入零成本）
+    hook_session_context: String,
+    /// Stop hook 连续续跑计数（模型调一次工具即清零；上限 STOP_HOOK_BLOCK_LIMIT）
+    stop_hook_cont: u32,
+    /// 回合内 prompt 序号（hook stdin 的 prompt_id）
+    hook_prompt_seq: u64,
+    /// 上一条工具被 PreToolUse hook 阻止/ask-无人值守拒（跳过该次的 PostToolUse）
+    hook_denied_tool: bool,
+    /// 最近一次工具调用的最终入参（PreToolUse updatedInput 后；PostToolUse stdin 用）
+    hook_last_args: Option<String>,
     /// 子任务同步等待窗（D16 决策④：探查/专家 spawn 后同步等窗内 join，
     /// 超窗转后台继续跑——摘要经 hub park 下一轮回填；测试注入更短值）
     pub subagent_wait_window: Duration,
@@ -918,6 +930,32 @@ fn ends_with_question(text: &str) -> bool {
     t.ends_with('?') || t.ends_with('？')
 }
 
+/// PreToolUse hooks 的合并裁决（D50 §3.5）
+#[derive(Default)]
+struct PreToolUseVerdict {
+    /// deny → Blocked{8060, reason}，不发 PostToolUse
+    deny: Option<String>,
+    /// ask → 升 Confirm（无人值守按 deny 处理）
+    ask: Option<String>,
+    /// allow → 消非 danger Confirm（scope=call，不记 grant）
+    allow: bool,
+    /// 决策来源 hook（审计/审批卡前缀）
+    actor_id: Option<String>,
+    /// `updatedInput` 改写后的调用（整体替换）
+    call_override: Option<ToolInvocation>,
+    masked_override: Option<String>,
+    risk_override: Option<&'static str>,
+}
+
+/// 权限档位线路值（hook stdin `bbc_permission_mode` 原值）
+pub(crate) fn permission_mode_str(mode: &PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ask",
+        PermissionMode::AutoEdit => "auto-edit",
+        PermissionMode::FullAuto => "full-auto",
+    }
+}
+
 /// 一轮 turn 的产物（manager 记账用）
 #[derive(Debug, Default)]
 pub struct TurnReport {
@@ -997,6 +1035,11 @@ impl SessionRunner {
             plan_touched: false,
             token_calibration: 1.0,
             ineffective_compactions: 0,
+            hook_session_context: String::new(),
+            stop_hook_cont: 0,
+            hook_prompt_seq: 0,
+            hook_denied_tool: false,
+            hook_last_args: None,
         }
     }
 
@@ -1058,6 +1101,8 @@ pub struct LoopDeps {
     pub memory: Option<Arc<MemoryEngine>>,
     pub wal: Arc<dyn EventLog>,
     pub sink: Arc<dyn SessionSink>,
+    /// D50 hooks 总入口（配置注册表 + 后台池；测试 offline 空转）
+    pub hooks: Arc<crate::hooks::HookSys>,
     /// 技能索引（10 篇 §4.5：triggers 命中正文注入 skills 区块；tools.reload 热替换）
     pub skills: Arc<Mutex<crate::skills::SkillIndex>>,
     pub budget: BudgetConfig,
@@ -1198,6 +1243,76 @@ impl SessionRunner {
         deps.wal
             .append(&self.session_id, "user.text", &user_payload.to_string());
 
+        // D50 UserPromptSubmit hooks（决策 4/6）：上下文注入 / 阻断整条消息。
+        // 阻断=回合不启动（state 回 idle，HookEvent 通知壳侧出系统行）；上下文
+        // 以 harness note 紧随用户轮入史（压缩按前缀跳过，不污染「最新真实用户
+        // 消息」判定）
+        self.hook_prompt_seq += 1;
+        let mut hook_prompt_context: Option<String> = None;
+        {
+            let hook_prompt_id = self.hook_prompt_seq;
+            let mut hook_extra = serde_json::json!({ "prompt": user_text });
+            hook_extra["prompt_id"] =
+                serde_json::json!(format!("p-{}", hook_prompt_id));
+            let hook_outcomes = crate::hook_runner::run_event_hooks(
+                crate::hook_runner::HookEventRun {
+                    session_id: &self.session_id,
+                    deps,
+                    event: crate::hooks::HookEvent::UserPromptSubmit,
+                    subject: None,
+                    cwd: self.hook_cwd(),
+                    permission_mode: permission_mode_str(&self.cur_mode()),
+                    extra: hook_extra,
+                    interrupt: Some(&self.interrupted),
+                    async_only: false,
+                },
+            );
+            if let Some(reason) = crate::hook_runner::merge_blocks(&hook_outcomes) {
+                deps.wal.append(
+                    &self.session_id,
+                    "hook.blocked",
+                    &serde_json::json!({ "reason": reason }).to_string(),
+                );
+                emit(deps, &self.session_id, |id| SessionEvent::HookEvent {
+                    session_id: id,
+                    event: crate::hooks::HookEvent::UserPromptSubmit,
+                    hook_id: String::new(),
+                    source: String::new(),
+                    phase: crate::events::HookPhase::Finished,
+                    decision: Some("block".into()),
+                    exit: None,
+                    duration_ms: None,
+                    timed_out: false,
+                    message: Some(reason.clone()),
+                });
+                self.state = state::complete_round(self.state).unwrap_or(SessionState::Idle);
+                emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                    session_id: id,
+                    state: "idle".into(),
+                    reason: "hook.blocked".into(),
+                });
+                return TurnReport::default();
+            }
+            // 上下文轮在用户轮 push 之后追加（紧随其后的模型可见注脚）
+            hook_prompt_context = crate::hook_runner::merge_context(&hook_outcomes);
+            for hook_outcome in &hook_outcomes {
+                if let Some(sm) = &hook_outcome.system_message {
+                    emit(deps, &self.session_id, |id| SessionEvent::HookEvent {
+                        session_id: id,
+                        event: crate::hooks::HookEvent::UserPromptSubmit,
+                        hook_id: hook_outcome.hook_id.clone(),
+                        source: hook_outcome.source.clone(),
+                        phase: crate::events::HookPhase::Notice,
+                        decision: None,
+                        exit: None,
+                        duration_ms: None,
+                        timed_out: false,
+                        message: Some(sm.clone()),
+                    });
+                }
+            }
+        }
+
         // 记忆召回注入（D15 §2.3；D19 分级——项目会话注
         // [用户记忆]+[项目记忆] 两段、日常仅用户段）。
         // 前缀稳定（2026-11-23 快照化）：首次 run_turn 渲染定格，整会话复用——
@@ -1216,6 +1331,26 @@ impl SessionRunner {
             content: user_text.to_string(),
             attachments: attachments.to_vec(),
         });
+        // D50：UserPromptSubmit hook 上下文紧随用户轮（harness note 语义，压缩
+        // 按前缀跳过；WAL hook.context 供过程区预览）
+        if let Some(ctx) = hook_prompt_context {
+            self.history.push(Round::User {
+                content: format!(
+                    "{HARNESS_NOTE_PREFIX} Context from session hooks:\n{ctx}"
+                ),
+                attachments: vec![],
+            });
+            deps.wal.append(
+                &self.session_id,
+                "hook.context",
+                &serde_json::json!({
+                    "event": "UserPromptSubmit",
+                    "chars": ctx.chars().count(),
+                    "preview": ctx.chars().take(200).collect::<String>(),
+                })
+                .to_string(),
+            );
+        }
         // 被动轨：用户输入的启发式记忆提示（W2①；正文取原句，标题截 40 字）
         if let Some(m) = deps.memory.as_ref() {
             if let Some(title) = bbrt_memory::detect_memory_hint(user_text) {
@@ -1275,6 +1410,44 @@ impl SessionRunner {
         };
         let seqs: Vec<u64> = batch.iter().map(|p| p.seq).collect();
         self.preload_attachments(deps, &attachments);
+        // D50 P1：补充指令同样触发 UserPromptSubmit（bbc_steer=true）——block=
+        // 丢弃本批（D49 决策⑤ 同款可见丢弃）；上下文并入本轮正文尾部
+        {
+            let hook_outcomes = crate::hook_runner::run_event_hooks(
+                crate::hook_runner::HookEventRun {
+                    session_id: &self.session_id,
+                    deps,
+                    event: crate::hooks::HookEvent::UserPromptSubmit,
+                    subject: None,
+                    cwd: self.hook_cwd(),
+                    permission_mode: permission_mode_str(&self.cur_mode()),
+                    extra: serde_json::json!({
+                        "prompt": body,
+                        "bbc_steer": true,
+                    }),
+                    interrupt: Some(&self.interrupted),
+                    async_only: false,
+                },
+            );
+            if let Some(reason) = crate::hook_runner::merge_blocks(&hook_outcomes) {
+                emit(deps, &self.session_id, |id| SessionEvent::SteerEvent {
+                    session_id: id,
+                    state: bbrt_protocol::SteerState::Dropped,
+                    seqs: seqs.clone(),
+                });
+                deps.wal.append(
+                    &self.session_id,
+                    "steer.dropped",
+                    &serde_json::json!({ "seqs": seqs }).to_string(),
+                );
+                deps.wal.append(
+                    &self.session_id,
+                    "hook.blocked",
+                    &serde_json::json!({ "reason": reason }).to_string(),
+                );
+                return None;
+            }
+        }
         emit(deps, &self.session_id, |id| SessionEvent::SteerEvent {
             session_id: id,
             state: bbrt_protocol::SteerState::Injected,
@@ -1285,6 +1458,8 @@ impl SessionRunner {
             "steer.injected",
             &serde_json::json!({ "seqs": seqs }).to_string(),
         );
+        // 注：hook 上下文并入本轮尾部（harness note 语义，压缩跳过该段）——
+        // steer 轮保持「前缀=STEER_PREFIX」不变量，单轮不拆两条
         Some(Round::User {
             content: format!("{STEER_PREFIX}\n{body}"),
             attachments,
@@ -1415,6 +1590,15 @@ impl SessionRunner {
             {
                 system_prompt.push_str(DELEGATION_NOTE);
             }
+            // D50：SessionStart hook 注入的会话级上下文（会话常量，每步随 system
+            // 重拼、压缩不丢；空=无 hooks 注入零成本）
+            if !self.hook_session_context.is_empty() {
+                system_prompt.push_str(&format!(
+                    "\n\n{}\n{}",
+                    crate::hooks::HOOKS_CONTEXT_HEADER,
+                    self.hook_session_context
+                ));
+            }
             let project_line = self.project_line();
             // 工具 schema 的粗估：几十个工具的 JSON 约 10k token，不进任何区块预算，
             // 但在请求里——触发线的分母要算它
@@ -1474,6 +1658,19 @@ impl SessionRunner {
                         })
                     },
                 };
+                // D50 PreCompact hooks（差异 ④）：只观察不阻断——自动压缩被阻会
+                // 直接撞 8010；恒异步不等
+                crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+                    session_id: &self.session_id,
+                    deps,
+                    event: crate::hooks::HookEvent::PreCompact,
+                    subject: Some("auto"),
+                    cwd: self.hook_cwd(),
+                    permission_mode: permission_mode_str(&self.cur_mode()),
+                    extra: serde_json::json!({}),
+                    interrupt: None,
+                    async_only: true,
+                });
                 // 三段式（见 bbrt_context::compact）：先清理旧工具结果（不调模型），
                 // 够用即止；不够才生成结构化摘要。停止信号贯通：置位即放弃本次压缩
                 let outcome = compact(
@@ -1526,6 +1723,25 @@ impl SessionRunner {
                                 "elapsed_ms": started.elapsed().as_millis() as u64,
                             })
                             .to_string(),
+                        );
+                        // D50 PostCompact hooks：压缩完成观察（恒异步不等）
+                        crate::hook_runner::run_event_hooks(
+                            crate::hook_runner::HookEventRun {
+                                session_id: &self.session_id,
+                                deps,
+                                event: crate::hooks::HookEvent::PostCompact,
+                                subject: Some("auto"),
+                                cwd: self.hook_cwd(),
+                                permission_mode: permission_mode_str(&self.cur_mode()),
+                                extra: serde_json::json!({
+                                    "bbc_compaction": {
+                                        "freedTokens": out.freed_tokens,
+                                        "keptRounds": out.kept_rounds,
+                                    },
+                                }),
+                                interrupt: None,
+                                async_only: true,
+                            },
                         );
                         // 压缩后复检：判定仍为 true = 本次无收效（尾部本身就超线）。
                         // 留痕供排障——此前压缩发生在 [timing] 请求发出之前，日志里
@@ -1988,6 +2204,53 @@ impl SessionRunner {
                     report.report_nudged = true;
                     continue;
                 }
+                // D50 Stop hooks（决策 7）：steer/计划/汇报续跑都排在前面——只有
+                // 真收口才触发。block=push harness note 续跑（连续 8 次上限、模型
+                // 调一次工具即重置）；超限落 hook.limit 正常收口
+                if finish == FinishReason::Stop && !self.interrupted.load(Ordering::Relaxed) {
+                    let hook_outcomes = crate::hook_runner::run_event_hooks(
+                        crate::hook_runner::HookEventRun {
+                            session_id: &self.session_id,
+                            deps,
+                            event: crate::hooks::HookEvent::Stop,
+                            subject: None,
+                            cwd: self.hook_cwd(),
+                            permission_mode: permission_mode_str(&self.cur_mode()),
+                            extra: serde_json::json!({
+                                "stop_hook_active": self.stop_hook_cont > 0,
+                                "last_assistant_message": text,
+                                "bbc_turn": {
+                                    "steps": report.steps,
+                                    "usageIn": report.usage_in,
+                                    "usageOut": report.usage_out,
+                                },
+                            }),
+                            interrupt: Some(&self.interrupted),
+                            async_only: false,
+                        },
+                    );
+                    if let Some(reason) = crate::hook_runner::merge_blocks(&hook_outcomes) {
+                        if self.stop_hook_cont < crate::hooks::STOP_HOOK_BLOCK_LIMIT {
+                            self.stop_hook_cont += 1;
+                            report.stop_hook_blocks =
+                                report.stop_hook_blocks.max(self.stop_hook_cont);
+                            self.history.push(Round::User {
+                                content: format!("{HARNESS_NOTE_PREFIX} Continue: {reason}"),
+                                attachments: vec![],
+                            });
+                            continue;
+                        }
+                        deps.wal.append(
+                            &self.session_id,
+                            "hook.limit",
+                            &serde_json::json!({
+                                "count": self.stop_hook_cont,
+                                "reason": reason,
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
                 break;
             }
 
@@ -2045,6 +2308,80 @@ impl SessionRunner {
                 );
 
                 let outcome = self.run_tool(deps, &call, &masked, risk);
+                // D50：工具真正执行过 → Stop hook 续跑计数清零（决策 7）
+                self.stop_hook_cont = 0;
+                // D50 PostToolUse hooks：工具已执行，反馈/上下文追加到回填文本
+                //（模型可见；UI 工具卡保持原摘要）。被 PreToolUse hook 阻止的
+                // 调用不触发（防双重上报）
+                let mut hook_notes: Vec<serde_json::Value> = Vec::new();
+                if std::mem::replace(&mut self.hook_denied_tool, false) {
+                    // 被 hook 阻止/无人值守拒绝：跳过 PostToolUse
+                } else {
+                    let hook_args: serde_json::Value = serde_json::from_str(
+                        self.hook_last_args.as_deref().unwrap_or(&call.args_json),
+                    )
+                    .unwrap_or(serde_json::Value::Null);
+                    let (hook_ok, hook_summary, hook_exit, hook_duration, hook_truncated, hook_blocked) =
+                        match &outcome {
+                            ToolOutcome::Ok { summary, truncated, exit_code, duration_ms } => {
+                                (true, summary.clone(), *exit_code, *duration_ms, *truncated, None)
+                            }
+                            ToolOutcome::Rejected { code, summary } => {
+                                (false, summary.clone(), None, 0, false, Some(*code))
+                            }
+                            ToolOutcome::Blocked { code, summary } => {
+                                (false, summary.clone(), None, 0, false, Some(*code))
+                            }
+                        };
+                    let hook_outcomes = crate::hook_runner::run_event_hooks(
+                        crate::hook_runner::HookEventRun {
+                            session_id: &self.session_id,
+                            deps,
+                            event: crate::hooks::HookEvent::PostToolUse,
+                            subject: Some(&crate::hooks::compat_tool_name(&tc.name)),
+                            cwd: self.hook_cwd(),
+                            permission_mode: permission_mode_str(&self.cur_mode()),
+                            extra: serde_json::json!({
+                                "tool_name": crate::hooks::compat_tool_name(&tc.name),
+                                "tool_input": crate::hooks::compat_input(&tc.name, &hook_args),
+                                "tool_use_id": tc.id,
+                                "tool_response": hook_summary,
+                                "bbc_tool_result": {
+                                    "ok": hook_ok,
+                                    "executed": true,
+                                    "exitCode": hook_exit,
+                                    "durationMs": hook_duration,
+                                    "truncated": hook_truncated,
+                                    "blockedCode": hook_blocked,
+                                },
+                            }),
+                            interrupt: Some(&self.interrupted),
+                            async_only: false,
+                        },
+                    );
+                    for hook_outcome in &hook_outcomes {
+                        if let Some(feedback) = &hook_outcome.feedback {
+                            hook_notes.push(serde_json::json!({
+                                "hookId": hook_outcome.hook_id,
+                                "note": feedback,
+                            }));
+                        }
+                        if let Some(sm) = &hook_outcome.system_message {
+                            emit(deps, &self.session_id, |id| SessionEvent::HookEvent {
+                                session_id: id,
+                                event: crate::hooks::HookEvent::PostToolUse,
+                                hook_id: hook_outcome.hook_id.clone(),
+                                source: hook_outcome.source.clone(),
+                                phase: crate::events::HookPhase::Notice,
+                                decision: None,
+                                exit: None,
+                                duration_ms: None,
+                                timed_out: false,
+                                message: Some(sm.clone()),
+                            });
+                        }
+                    }
+                }
                 // W2② 连续错误教训（D15 §2.2：同工具同错 ≥2 次 → 自动记 feedback）。
                 // Rejected（用户拒绝/审批超时）不喂——流程控制结果非执行失败
                 match &outcome {
@@ -2129,17 +2466,30 @@ impl SessionRunner {
                     }
                 };
                 batch_last_ok = matches!(outcome, ToolOutcome::Ok { .. });
+                // D50：hook 反馈追加到模型可见的回填文本（UI 卡片/事件保持原摘要）
+                let mut summary = summary;
+                for hook_note in &hook_notes {
+                    summary.push_str(&format!(
+                        "\n[hook: {}] {}",
+                        hook_note["hookId"].as_str().unwrap_or_default(),
+                        hook_note["note"].as_str().unwrap_or_default()
+                    ));
+                }
                 // ok/summary=工具结果摘要（session.history 历史加载；recovery 只读
                 // call_id 不受影响）。summary 已含 "[被阻止 code]" 前缀口径
+                let mut hook_result_payload = serde_json::json!({
+                    "call_id": tc.id,
+                    "ok": matches!(outcome, ToolOutcome::Ok { .. }),
+                    "summary": summary,
+                });
+                if !hook_notes.is_empty() {
+                    hook_result_payload["hookNotes"] =
+                        serde_json::Value::Array(hook_notes.clone());
+                }
                 deps.wal.append(
                     &self.session_id,
                     "tool.result",
-                    &serde_json::json!({
-                        "call_id": tc.id,
-                        "ok": matches!(outcome, ToolOutcome::Ok { .. }),
-                        "summary": summary,
-                    })
-                    .to_string(),
+                    &hook_result_payload.to_string(),
                 );
                 self.history.push(Round::Tool {
                     call_id: tc.id.clone(),
@@ -2525,6 +2875,21 @@ impl SessionRunner {
             );
         }
         report.stop = stop;
+        // D50 Interrupt hooks（P1）：用户停止收口——只观察（输出与退出码忽略），
+        // 恒异步不等
+        if stop == TurnStop::Interrupted {
+            crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+                session_id: &self.session_id,
+                deps,
+                event: crate::hooks::HookEvent::Interrupt,
+                subject: Some("user"),
+                cwd: self.hook_cwd(),
+                permission_mode: permission_mode_str(&self.cur_mode()),
+                extra: serde_json::json!({}),
+                interrupt: None,
+                async_only: true,
+            });
+        }
         // 输出截断落 WAL（turn.truncated 行，与 turn.limit 同构）：重开回放还原提示
         if stop == TurnStop::Truncated {
             deps.wal.append(&self.session_id, "turn.truncated", "{}");
@@ -2537,13 +2902,14 @@ impl SessionRunner {
             &self.session_id,
             "turn.end",
             &format!(
-                "{{\"steps\":{},\"paused\":{},\"interrupted\":{},\"steps_exhausted\":{},\"reason\":\"{}\",\"retries\":{}}}",
+                "{{\"steps\":{},\"paused\":{},\"interrupted\":{},\"steps_exhausted\":{},\"reason\":\"{}\",\"retries\":{},\"stop_hook_blocks\":{}}}",
                 report.steps,
                 report.paused,
                 report.interrupted,
                 report.steps_exhausted,
                 stop.as_str(),
-                report.retries
+                report.retries,
+                report.stop_hook_blocks
             ),
         );
         emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
@@ -3137,6 +3503,124 @@ impl SessionRunner {
         }
     }
 
+    /// SessionStart hook 注入的会话级上下文（manager.start 装配后回填）
+    pub(crate) fn set_hook_session_context(&mut self, ctx: String) {
+        self.hook_session_context = ctx;
+    }
+
+    /// hook 进程工作目录：项目会话=项目根（BBC_PROJECT_DIR）；日常/任务对话
+    /// 工作区为空 → None（hook cwd=RT 进程 cwd，作者指南要求绝对路径）
+    /// 会话来源线路值（SessionEnd hooks 的 subject；与 envelope origin 同词表）
+    fn scene_str(&self) -> &'static str {
+        match &self.scene {
+            Scene::Project => "workbench",
+            Scene::Embedded { .. } => "embedded",
+            Scene::Task => "task",
+        }
+    }
+
+    fn hook_cwd(&self) -> Option<&Path> {
+        if self.workspace.is_empty() {
+            None
+        } else {
+            Some(Path::new(&self.workspace))
+        }
+    }
+
+    /// D50 PreToolUse hooks（决策 1/5/6）：gate 之前跑批——`updatedInput` 改写
+    /// 后重新脱敏、重新定级，gate 与执行看到的都是真输入；`allow` 消非 danger
+    /// Confirm、`ask` 升 Confirm、`deny` 直接 Blocked{8060}（不发 PostToolUse）
+    fn run_pretooluse_hooks(
+        &mut self,
+        deps: &LoopDeps,
+        call: &ToolInvocation,
+        masked: &str,
+        risk: &str,
+    ) -> PreToolUseVerdict {
+        let mut verdict = PreToolUseVerdict::default();
+        let cc_name = crate::hooks::compat_tool_name(&call.name);
+        let hook_args: serde_json::Value =
+            serde_json::from_str(&call.args_json).unwrap_or(serde_json::Value::Null);
+        let outcomes = crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+            session_id: &self.session_id,
+            deps,
+            event: crate::hooks::HookEvent::PreToolUse,
+            subject: Some(&cc_name),
+            cwd: self.hook_cwd(),
+            permission_mode: permission_mode_str(&self.cur_mode()),
+            extra: serde_json::json!({
+                "tool_name": cc_name,
+                "tool_input": crate::hooks::compat_input(&call.name, &hook_args),
+                "tool_use_id": call.call_id,
+                "bbc_tool": { "risk": risk, "argsMasked": masked },
+            }),
+            interrupt: Some(&self.interrupted),
+            async_only: false,
+        });
+        if outcomes.is_empty() {
+            return verdict;
+        }
+        let (permission, reason, updated, conflict) =
+            crate::hook_runner::merge_pretooluse(&outcomes);
+        if let Some(conflict_reason) = conflict {
+            deps.wal.append(
+                &self.session_id,
+                "hook.conflict",
+                &serde_json::json!({
+                    "callId": call.call_id,
+                    "reason": conflict_reason,
+                })
+                .to_string(),
+            );
+        }
+        match permission {
+            Some(crate::hook_runner::HookPermission::Deny) => {
+                verdict.deny = Some(reason.unwrap_or_else(|| "hook 拒绝本次调用".into()));
+                verdict.actor_id = outcomes
+                    .iter()
+                    .find(|o| o.permission == Some(crate::hook_runner::HookPermission::Deny))
+                    .map(|o| o.hook_id.clone());
+            }
+            Some(crate::hook_runner::HookPermission::Ask) => {
+                verdict.ask = Some(reason.unwrap_or_else(|| "hook 要求人工确认".into()));
+                verdict.actor_id = outcomes
+                    .iter()
+                    .find(|o| o.permission == Some(crate::hook_runner::HookPermission::Ask))
+                    .map(|o| o.hook_id.clone());
+            }
+            Some(crate::hook_runner::HookPermission::Allow) => {
+                verdict.allow = true;
+                verdict.actor_id = outcomes
+                    .iter()
+                    .find(|o| o.permission == Some(crate::hook_runner::HookPermission::Allow))
+                    .map(|o| o.hook_id.clone());
+            }
+            None => {}
+        }
+        if let Some(rewritten) = updated {
+            // 反向别名（file_path→path…）→ 重脱敏 → 重新定级；gate 看新输入
+            let native_args = crate::hooks::uncompat_input(&call.name, &rewritten);
+            let mut new_call = call.clone();
+            new_call.args_json = native_args.to_string();
+            let new_masked = bbrt_sec::masking::mask_and_digest(&new_call.args_json).0;
+            let new_risk = deps.tools.risk_of_call(&new_call);
+            deps.wal.append(
+                &self.session_id,
+                "hook.rewrite",
+                &serde_json::json!({
+                    "callId": call.call_id,
+                    "hookId": verdict.actor_id.clone().unwrap_or_default(),
+                    "argsMasked": new_masked,
+                })
+                .to_string(),
+            );
+            verdict.call_override = Some(new_call);
+            verdict.masked_override = Some(new_masked);
+            verdict.risk_override = Some(new_risk);
+        }
+        verdict
+    }
+
     /// 单个工具调用全流程：门控 →（审批 → 记忆）→ 执行
     fn run_tool(
         &mut self,
@@ -3179,10 +3663,83 @@ impl SessionRunner {
             }
             return self.run_ask_user(deps, call);
         }
-        match deps.tools.check(self.cur_mode(), call) {
+        // D50 PreToolUse hooks（决策 1/5/6）：在 gate 之前跑批；deny/无人值守
+        // ask 在此短路，allow/ask 改写 gate 结论（见下）
+        let hook_verdict = self.run_pretooluse_hooks(deps, call, masked, risk);
+        if let Some(reason) = &hook_verdict.deny {
+            self.hook_denied_tool = true;
+            return ToolOutcome::Blocked {
+                code: crate::hooks::CODE_HOOK_BLOCKED,
+                summary: format!("被 hook 阻止：{reason}"),
+            };
+        }
+        if let Some(reason) = &hook_verdict.ask {
+            if self.unattended {
+                self.hook_denied_tool = true;
+                return ToolOutcome::Blocked {
+                    code: crate::hooks::CODE_HOOK_BLOCKED,
+                    summary: format!("hook 要求确认但会话无人值守：{reason}"),
+                };
+            }
+        }
+        let effective_call = hook_verdict.call_override.clone().unwrap_or_else(|| call.clone());
+        let effective_masked = hook_verdict
+            .masked_override
+            .clone()
+            .unwrap_or_else(|| masked.to_string());
+        let effective_risk = hook_verdict.risk_override.unwrap_or(risk);
+        self.hook_last_args = Some(effective_call.args_json.clone());
+        // hook allow/ask 对 gate 结论的合流（决策 5）：allow 消非 danger Confirm
+        // （scope=call、不记 grant，与记忆命中同口径只放行本次）；ask 把 Allow 升
+        // 为 Confirm；deny 规则恒生效（"Deny and ask rules are still evaluated"）
+        let check = {
+            let raw = deps.tools.check(self.cur_mode(), &effective_call);
+            match raw {
+                CheckOutcome::Allow { source } => match &hook_verdict.ask {
+                    Some(ask) => CheckOutcome::NeedConfirm {
+                        reason: format!("hook 要求确认：{ask}"),
+                        preview: crate::executor::ToolPreview {
+                            kind: "none".into(),
+                            content: effective_masked.clone(),
+                        },
+                        options: vec!["once".into()],
+                        double_confirm: false,
+                    },
+                    None => CheckOutcome::Allow { source },
+                },
+                CheckOutcome::NeedConfirm {
+                    reason,
+                    preview,
+                    options,
+                    double_confirm,
+                } => {
+                    if hook_verdict.allow && !double_confirm {
+                        CheckOutcome::Allow {
+                            source: format!(
+                                "hook:{}",
+                                hook_verdict.actor_id.clone().unwrap_or_default()
+                            ),
+                        }
+                    } else {
+                        let reason = match &hook_verdict.ask {
+                            Some(ask) => format!("hook 要求确认：{ask}；{reason}"),
+                            None => reason,
+                        };
+                        CheckOutcome::NeedConfirm {
+                            reason,
+                            preview,
+                            options,
+                            double_confirm,
+                        }
+                    }
+                }
+                deny => deny,
+            }
+        };
+        match check {
             CheckOutcome::Allow { source } => {
                 let _ = source;
-                self.execute_allowed(deps, call)
+                return self.execute_allowed(deps, &effective_call);
             }
             CheckOutcome::Deny { code, message } => ToolOutcome::Blocked {
                 code,
@@ -3192,6 +3749,7 @@ impl SessionRunner {
                 reason,
                 preview,
                 options,
+                ..
             } => {
                 // 状态机 → waiting_permission（D11 §3 #6）。迁移事件须在此上行
                 // （2026-12-10 用户报修「会话不显示需要审批」）：此前只改内部态不发
@@ -3209,14 +3767,34 @@ impl SessionRunner {
                     SessionEvent::PermissionRequest {
                         session_id: id,
                         request_id: request_id.clone(),
-                        tool: call.name.clone(),
-                        risk: risk.into(),
-                        args_masked: masked.to_string(),
+                        tool: effective_call.name.clone(),
+                        risk: effective_risk.into(),
+                        args_masked: effective_masked.clone(),
                         reason,
                         preview_kind: preview.kind.clone(),
                         preview: preview.content.clone(),
                         options,
                     }
+                });
+                // D50 Notification hooks（matcher permission_prompt）：即时通知
+                //（Claude Code 的 permission_prompt 是空闲约 6s 的延迟通知，本宿主
+                // 无输入空闲判定）；输出与退出码忽略，恒异步不等
+                crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+                    session_id: &self.session_id,
+                    deps,
+                    event: crate::hooks::HookEvent::Notification,
+                    subject: Some("permission_prompt"),
+                    cwd: self.hook_cwd(),
+                    permission_mode: permission_mode_str(&self.cur_mode()),
+                    extra: serde_json::json!({
+                        "message": format!("等待确认：{} {}", effective_call.name, effective_masked),
+                        "bbc_tool": {
+                            "name": effective_call.name,
+                            "requestId": request_id,
+                        },
+                    }),
+                    interrupt: None,
+                    async_only: true,
                 });
                 deps.wal.append(
                     &self.session_id,
@@ -3259,7 +3837,8 @@ impl SessionRunner {
                             if resp.request_id == request_id
                                 && resp.decision == PermissionDecision::Allow =>
                         {
-                            let _ = deps.tools.record_grant(self.cur_mode(), call, resp.scope);
+                            let _ =
+                                deps.tools.record_grant(self.cur_mode(), &effective_call, resp.scope);
                             emit(deps, &self.session_id, |id| {
                                 SessionEvent::PermissionResolved {
                                     session_id: id,
@@ -3269,7 +3848,7 @@ impl SessionRunner {
                                 }
                             });
                             // 用户编辑过命令 → 覆盖 args（D08 editedArgs）
-                            let mut exec_call = call.clone();
+                            let mut exec_call = effective_call.clone();
                             if let Some(edited) = resp.edited {
                                 exec_call.args_json = edited;
                             }
@@ -3443,6 +4022,21 @@ impl SessionRunner {
             "clarify.request",
             &format!("{{\"question_id\":\"{question_id}\"}}"),
         );
+        // D50 Notification hooks（matcher clarify_prompt）：同审批即时通知口径
+        crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+            session_id: &self.session_id,
+            deps,
+            event: crate::hooks::HookEvent::Notification,
+            subject: Some("clarify_prompt"),
+            cwd: self.hook_cwd(),
+            permission_mode: permission_mode_str(&self.cur_mode()),
+            extra: serde_json::json!({
+                "message": format!("等待回答：{} {}", header.as_deref().unwrap_or_default(), question),
+                "bbc_tool": { "name": "ask_user", "questionId": question_id },
+            }),
+            interrupt: None,
+            async_only: true,
+        });
 
         // 不超时等待：1s 轮询查中断旗标（用户「停止」→ cancelled）；迟到的
         // 其它问题回执丢弃继续等
@@ -3527,6 +4121,22 @@ impl SessionRunner {
                 &format!("{{\"count\":{saved}}}"),
             );
         }
+        // D50 SessionEnd hooks：cleanup/记录类——进程退出不发（下次启动的
+        // SessionStart 带 bbc_recovery 兜底）；恒异步不等（不拖收口）
+        crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
+            session_id: &self.session_id,
+            deps,
+            event: crate::hooks::HookEvent::SessionEnd,
+            subject: Some(self.scene_str()),
+            cwd: self.hook_cwd(),
+            permission_mode: permission_mode_str(&self.cur_mode()),
+            extra: serde_json::json!({
+                "reason": "explicit",
+                "bbc_session": { "origin": self.scene_str() },
+            }),
+            interrupt: None,
+            async_only: true,
+        });
         emit(deps, &self.session_id, |id| SessionEvent::SessionEnded {
             session_id: id,
             summary: summary.to_string(),

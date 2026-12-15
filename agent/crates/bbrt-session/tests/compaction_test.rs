@@ -371,6 +371,7 @@ fn harness(
         wal: wal.clone(),
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         budget: BudgetConfig {
             window_tokens: window,
         },

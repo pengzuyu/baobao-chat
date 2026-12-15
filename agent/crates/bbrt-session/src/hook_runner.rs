@@ -28,8 +28,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::hooks::{
-    HookDef, HookEvent, HookSource, CONTEXT_CAP_CHARS, HOOK_ASYNC_TIMEOUT_MAX_SECS,
-    REASON_CAP_CHARS,
+    HookDef, HookEvent, HookSource, CONTEXT_CAP_CHARS, CONTEXT_EVENT_CAP_CHARS,
+    HOOK_ASYNC_TIMEOUT_MAX_SECS, REASON_CAP_CHARS,
 };
 use bbrt_sec::sandbox::procgrp::{ProcGroup, SIGKILL, SIGTERM};
 use crate::loop_runner::EventLog;
@@ -202,7 +202,8 @@ pub fn run_hook(ctx: SpawnCtx) -> HookOutcome {
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(ctx.input.to_string().as_bytes());
+        // 尾部补换行：cat >> log 类记录脚本按行落盘友好（JSON 语法不受影响）
+        let _ = stdin.write_all(format!("{}\n", ctx.input.to_string()).as_bytes());
         // drop = 关闭 stdin，脚本读到 EOF
     }
     let stdout_pipe = child.stdout.take();
@@ -779,3 +780,257 @@ mod tests {
         assert!(pool.pending() == 0);
     }
 }
+
+// ---------- 回合侧编排（run_event_hooks：匹配 → stdin 组装 → 同步等齐 / 后台池 → WAL + emit） ----------
+
+use crate::events::{HookPhase, SessionEvent};
+use crate::hooks::HookSys;
+use crate::loop_runner::LoopDeps;
+
+/// 一次事件触发的全部输入（loop_runner 各插入点构造）
+pub struct HookEventRun<'a> {
+    pub session_id: &'a str,
+    pub deps: &'a LoopDeps,
+    pub event: HookEvent,
+    /// matcher subject：工具事件=归一后的工具名，其余=来源值（startup 等）
+    pub subject: Option<&'a str>,
+    /// 会话项目目录（BBC_PROJECT_DIR / cwd；None=用户工作空间由 shell 拼在 extra）
+    pub cwd: Option<&'a Path>,
+    /// ask | auto-edit | full-auto（映射 Claude Code 取值在 extra 侧完成）
+    pub permission_mode: &'a str,
+    /// 事件专属字段（prompt / tool_name / tool_input / … / bbc_*），原样并入 stdin
+    pub extra: Value,
+    pub interrupt: Option<&'a AtomicBool>,
+    /// true=全部走后台池不等（SessionEnd/Notification/压缩/中断类）
+    pub async_only: bool,
+}
+
+/// stdin 公共字段（D50 §3.2）：session_id / hook_event_name / transcript_path（恒空串
+/// 差异 ①）/ permission_mode（Claude Code 取值）+ bbc_*；cwd 由 SpawnCtx 落在进程
+/// cwd 与 BBC_PROJECT_DIR，json 里同样给一份
+fn build_stdin(r: &HookEventRun, hooks: &HookSys, prompt_id: Option<u64>) -> Value {
+    let cwd = r.cwd.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut base = serde_json::json!({
+        "session_id": r.session_id,
+        "hook_event_name": r.event.as_str(),
+        "cwd": cwd,
+        "transcript_path": "",
+        "permission_mode": cc_permission_mode(r.permission_mode),
+        "bbc_host": "baobaochat",
+        "bbc_hook_id": "", // 每条 def 覆写
+        "bbc_permission_mode": r.permission_mode,
+        "bbc_session": { "workspace": cwd, },
+        "bbc_data_dir": hooks.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+    });
+    if let Some(pid) = prompt_id {
+        base["prompt_id"] = serde_json::json!(format!("p-{pid}"));
+    }
+    if let Some(obj) = base.as_object_mut() {
+        if let Some(extra) = r.extra.as_object() {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    base
+}
+
+/// ask / auto-edit / full-auto → Claude Code 的 default / acceptEdits / bypassPermissions
+fn cc_permission_mode(native: &str) -> &'static str {
+    match native {
+        "ask" => "default",
+        "auto-edit" => "acceptEdits",
+        _ => "bypassPermissions",
+    }
+}
+
+/// 单条 outcome 的 decision 线路串（HistoryItem::Hook.decision 同词表）
+pub fn decision_str(outcome: &HookOutcome) -> Option<&'static str> {
+    if outcome.permission == Some(HookPermission::Deny) {
+        return Some("deny");
+    }
+    if outcome.permission == Some(HookPermission::Ask) {
+        return Some("ask");
+    }
+    if outcome.permission == Some(HookPermission::Allow) {
+        return Some("allow");
+    }
+    if outcome.block.is_some() {
+        return Some("block");
+    }
+    if outcome.updated_input.is_some() {
+        return Some("rewrite");
+    }
+    if outcome.additional_context.is_some() {
+        return Some("context");
+    }
+    if outcome.timed_out || outcome.interrupted || outcome.is_nonblocking_error() {
+        return Some("error");
+    }
+    None
+}
+
+/// 触发一个事件上的全部 hooks：匹配 → 逐条执行（同步等齐 / async 投池）→
+/// 每条落 WAL `hook.run` + emit `HookEvent`。返回同步路径的 outcomes（决策合并
+/// 由调用方做；async_only=true 时返回空）。
+pub fn run_event_hooks(r: HookEventRun) -> Vec<HookOutcome> {
+    let defs = r.deps.hooks.match_main(r.event, r.subject);
+    if defs.is_empty() {
+        return Vec::new();
+    }
+    let stdin = build_stdin(&r, &r.deps.hooks, None);
+    let mut outcomes = Vec::new();
+    for def in &defs {
+        let mut input = stdin.clone();
+        if let Some(obj) = input.as_object_mut() {
+            obj.insert("bbc_hook_id".into(), serde_json::json!(def.id));
+        }
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        if let Some(dir) = r.cwd {
+            extra_env.push(("BBC_PROJECT_DIR".into(), dir.to_string_lossy().into_owned()));
+            extra_env.push(("CLAUDE_PROJECT_DIR".into(), dir.to_string_lossy().into_owned()));
+        }
+        extra_env.push(("BBC_SESSION_ID".into(), r.session_id.to_string()));
+        if let Some(dd) = &r.deps.hooks.data_dir {
+            extra_env.push(("BBC_DATA_DIR".into(), dd.to_string_lossy().into_owned()));
+        }
+        if let HookSource::Plugin { id, version } = &def.source {
+            if let Some(dd) = &r.deps.hooks.data_dir {
+                extra_env.push((
+                    "BBC_PLUGIN_ROOT".into(),
+                    dd.join("eco")
+                        .join("plugins")
+                        .join(id)
+                        .join(version)
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
+            }
+        }
+        let status_message = def.status_message.as_deref();
+        if def.is_async || r.async_only {
+            let submitted = r.deps.hooks.pool.submit(AsyncJob {
+                session_id: r.session_id.to_string(),
+                event: r.event,
+                def: def.clone(),
+                input: input.clone(),
+                cwd: r.cwd.map(Path::to_path_buf),
+                extra_env: extra_env.clone(),
+            });
+            if !submitted {
+                r.deps.wal.append(
+                    r.session_id,
+                    "hook.dropped",
+                    &serde_json::json!({"hookId": def.id, "reason": "queue_full"}).to_string(),
+                );
+            }
+            continue;
+        }
+        let outcome = run_hook(SpawnCtx {
+            event: r.event,
+            def,
+            input: &input,
+            cwd: r.cwd,
+            extra_env: &extra_env,
+            interrupt: r.interrupt,
+            timeout_override: None,
+        });
+        let payload = run_payload(&outcome, status_message);
+        r.deps.wal.append(r.session_id, "hook.run", &payload.to_string());
+        let decision = decision_str(&outcome).map(str::to_string);
+        let message = outcome
+            .block
+            .clone()
+            .or_else(|| outcome.permission_reason.clone())
+            .or_else(|| outcome.system_message.clone());
+        r.deps.sink.emit(SessionEvent::HookEvent {
+            session_id: r.session_id.to_string(),
+            event: r.event,
+            hook_id: def.id.clone(),
+            source: def.source.to_string(),
+            phase: HookPhase::Finished,
+            decision,
+            exit: outcome.exit,
+            duration_ms: Some(outcome.duration_ms),
+            timed_out: outcome.timed_out,
+            message,
+        });
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+/// 合并一组 PreToolUse outcomes（deny > ask > allow；updatedInput 多源冲突全忽略）
+pub fn merge_pretooluse(outcomes: &[HookOutcome]) -> (Option<HookPermission>, Option<String>, Option<Value>, Option<String>) {
+    let mut permission: Option<HookPermission> = None;
+    let mut reason: Option<String> = None;
+    let mut updated: Option<Value> = None;
+    let mut updated_conflict = false;
+    for o in outcomes {
+        if o.updated_input.is_some() {
+            if updated.is_some() {
+                updated_conflict = true;
+            }
+        }
+        if let Some(u) = &o.updated_input {
+            if updated.is_none() {
+                updated = Some(u.clone());
+            }
+        }
+        let p = match o.permission {
+            Some(HookPermission::Deny) => Some((HookPermission::Deny, o.permission_reason.clone())),
+            Some(HookPermission::Ask) => Some((HookPermission::Ask, o.permission_reason.clone())),
+            Some(HookPermission::Allow) => Some((HookPermission::Allow, None)),
+            None => None,
+        };
+        if let Some((p2, r2)) = p {
+            let replace = match (permission, p2) {
+                (None, _) => true,
+                (Some(HookPermission::Allow), _) => p2 != HookPermission::Allow,
+                (Some(HookPermission::Ask), HookPermission::Deny) => true,
+                _ => false,
+            };
+            if replace {
+                permission = Some(p2);
+                reason = r2;
+            }
+        }
+        if let Some(b) = &o.block {
+            // exit 2 已折成 deny（PreToolUse）；block 字段不该有值——防御归并
+            if permission.is_none() {
+                permission = Some(HookPermission::Deny);
+                reason = Some(b.clone());
+            }
+        }
+    }
+    (
+        permission,
+        reason,
+        if updated_conflict { None } else { updated },
+        if updated_conflict { Some("多个 hook 同时改参".into()) } else { None },
+    )
+}
+
+/// Stop/SessionEnd 等事件的多条 block reason 合并（「; 」连接）
+pub fn merge_blocks(outcomes: &[HookOutcome]) -> Option<String> {
+    let reasons: Vec<String> = outcomes.iter().filter_map(|o| o.block.clone()).collect();
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(cap_chars(&reasons.join("; "), REASON_CAP_CHARS))
+    }
+}
+
+/// 上下文注入合并（注册序拼接；单事件合计 ≤20,000 字符）
+pub fn merge_context(outcomes: &[HookOutcome]) -> Option<String> {
+    let parts: Vec<String> = outcomes.iter().filter_map(|o| o.additional_context.clone()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut joined = parts.join("\n\n");
+    if joined.chars().count() > CONTEXT_EVENT_CAP_CHARS {
+        joined = cap_chars(&joined, CONTEXT_EVENT_CAP_CHARS);
+    }
+    Some(joined)
+}
+

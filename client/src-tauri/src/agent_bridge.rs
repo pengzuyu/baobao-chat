@@ -1387,6 +1387,12 @@ impl AgentHost {
             },
             conv_id: conv_id.map(str::to_string),
         });
+        // D50 hooks：stdin bbc_user.name（记录器做身份归属；登出/空=hook 侧回落
+        // git config user.name）
+        let display_name_opt: Option<String> = {
+            let name = self.current_user().1;
+            if name.is_empty() { None } else { Some(name) }
+        };
         let payload = json!({
             "sessionId": sid, "workspace": workspace_norm, "mode": mode,
             // model=直达引用 p:<供应商ID>:<模型>；None=本地默认模型（2026-12-06
@@ -1400,6 +1406,9 @@ impl AgentHost {
             "origin": origin,
             "convId": conv_id,
             "convType": conv_type,
+            // D50 hooks：stdin bbc_user.name（记录器做身份归属；登出/空=hook 侧
+            // 回落 git config user.name）
+            "displayName": display_name_opt,
         });
         // REQ 失败（超时/握手）或 RT 错误回执（type=error，如 8001 活跃会话超限）
         // 都须回滚缓存行——否则列表留永久 starting 幽灵行且白占 RT 名额

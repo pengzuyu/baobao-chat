@@ -94,6 +94,7 @@ fn deps(log: Arc<CaptureLog>) -> LoopDeps {
         wal: log,
         sink: Arc::new(CollectSink::default()),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         budget: Default::default(),
     }
 }
@@ -122,6 +123,7 @@ fn params(model_override: Option<&str>, restored: Option<ReplayReport>) -> Start
         restored,
         unattended: false,
         scene: Default::default(),
+        display_name: None,
     }
 }
 

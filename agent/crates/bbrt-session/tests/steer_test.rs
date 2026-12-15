@@ -205,6 +205,7 @@ fn deps(model: Arc<HookModel>, tools: Arc<FakeTools>, log: Arc<CaptureLog>, sink
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 
@@ -217,6 +218,7 @@ fn params() -> StartParams {
         restored: None,
         unattended: false,
         scene: Default::default(),
+        display_name: None,
     }
 }
 

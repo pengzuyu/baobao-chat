@@ -109,6 +109,8 @@ impl ToolExecutor for FakeTools {
                     content: format!("cat {}", call.args_json),
                 },
                 options: vec!["once".into(), "session".into(), "permanent".into()],
+                // 本组测试不覆盖 danger 双确认路径（普通 Confirm 语义）
+                double_confirm: false,
             }
         } else {
             CheckOutcome::Allow {
@@ -171,6 +173,7 @@ fn deps<M: bbrt_aigw::ChatClient + 'static>(
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 
@@ -593,6 +596,7 @@ fn interrupt_flags_through_taken_runner_while_waiting_permission() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -723,6 +727,7 @@ fn stop_during_slow_tool_interrupts_turn_without_waiting() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = Arc::new(SessionManager::new(d, None));
     mgr.start(
@@ -735,6 +740,7 @@ fn stop_during_slow_tool_interrupts_turn_without_waiting() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -823,6 +829,7 @@ fn turn_thread_panic_becomes_turn_error_and_session_continues() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new("s-panic".into(), "/ws".into(), PermissionMode::Ask, None);
     let report = runner.run_turn("读一下", &d, None);
@@ -886,6 +893,7 @@ fn set_mode_takes_effect_on_next_tool_gate() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = SessionManager::new(d, None);
     mgr.start(
@@ -898,6 +906,7 @@ fn set_mode_takes_effect_on_next_tool_gate() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -1042,6 +1051,7 @@ fn wal_records_monotonic_events() {
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new("s-6".into(), "/tmp/ws".into(), PermissionMode::Ask, None);
     runner.run_turn("记录一下", &d, None);
@@ -1078,6 +1088,7 @@ fn manager_unlimited_sessions_guard_removed() {
                 restored: None,
                 unattended: false,
                 scene: Default::default(),
+                display_name: None,
             },
         )
         .unwrap();
@@ -1095,6 +1106,7 @@ fn manager_unlimited_sessions_guard_removed() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -1126,6 +1138,7 @@ fn compaction_triggers_on_long_history() {
         wal: Arc::new(NoopEventLog),
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         budget: cfg,
     };
     let mut runner = SessionRunner::new("s-7".into(), "/tmp/ws".into(), PermissionMode::Ask, None);
@@ -1686,6 +1699,7 @@ fn manager_switch_model_emits() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = SessionManager::new(d, None);
     mgr.start(
@@ -1698,6 +1712,7 @@ fn manager_switch_model_emits() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -1770,6 +1785,7 @@ fn capture_deps(model: Arc<CapturingModel>) -> LoopDeps {
         sink: Arc::new(CollectSink::default()),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 
@@ -1828,6 +1844,7 @@ fn switch_model_override_persists() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = SessionManager::new(d, Some(store.clone()));
     mgr.start(
@@ -1840,6 +1857,7 @@ fn switch_model_override_persists() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -1962,6 +1980,7 @@ fn wait_deps(model: Arc<FakeWaitModel>, wal: Arc<SnapLog>, sink: Arc<CollectSink
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 
@@ -2191,6 +2210,7 @@ fn run_command_background_returns_task_id_and_finishes() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let started = std::time::Instant::now();
     let mut runner = SessionRunner::new(
@@ -2314,6 +2334,7 @@ fn run_command_sync_times_out_into_background() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new(
         "s-sbg1".into(),
@@ -2458,6 +2479,7 @@ fn run_command_background_must_pass_gate() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner =
         SessionRunner::new("s-bgd1".into(), "/tmp/ws".into(), PermissionMode::Ask, None);
@@ -2633,6 +2655,7 @@ fn manager_persists_scene_form_and_conv_id() {
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     // embedded：form=embedded + conv_id
     {
@@ -2653,6 +2676,7 @@ fn manager_persists_scene_form_and_conv_id() {
                     conv_id: "886".into(),
                     conv_type: "group".into(),
                 },
+                display_name: None,
             },
         )
         .unwrap();
@@ -2684,6 +2708,7 @@ fn manager_persists_scene_form_and_conv_id() {
                 restored: None,
                 unattended: false,
                 scene,
+                display_name: None,
             },
         )
         .unwrap();
@@ -3145,6 +3170,7 @@ fn tool_invocations_carry_session_interrupt_flag() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = Arc::new(SessionManager::new(d, None));
     mgr.start(
@@ -3157,6 +3183,7 @@ fn tool_invocations_carry_session_interrupt_flag() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -3254,6 +3281,7 @@ fn rollback_to_user_truncates_wal_and_allows_next_turn() {
             sink: sink.clone(),
             skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
             budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         },
         Some(store.clone()),
     ));
@@ -3267,6 +3295,7 @@ fn rollback_to_user_truncates_wal_and_allows_next_turn() {
             restored: None,
             unattended: false,
             scene: Scene::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -3343,6 +3372,7 @@ fn rollback_guards_busy_mismatch_notfound() {
             sink: sink.clone(),
             skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
             budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         },
         Some(store.clone()),
     ));
@@ -3356,6 +3386,7 @@ fn rollback_guards_busy_mismatch_notfound() {
             restored: None,
             unattended: false,
             scene: Scene::default(),
+            display_name: None,
         },
     )
     .unwrap();

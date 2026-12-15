@@ -41,11 +41,13 @@ pub struct ToolPreview {
 pub enum CheckOutcome {
     /// 直接放行（只读/矩阵命中/记忆命中；source 入审计）
     Allow { source: String },
-    /// 需用户确认（含理由与预览）
+    /// 需用户确认（含理由与预览）。`double_confirm`=danger rules 双重确认
+    /// （D50 决策 5：PreToolUse hook 的 `allow` 消得掉普通 Confirm，消不掉它）
     NeedConfirm {
         reason: String,
         preview: ToolPreview,
         options: Vec<String>,
+        double_confirm: bool,
     },
     /// 直接拒绝（策略/权限点/危险命令不可放行类）
     Deny { code: u32, message: String },

@@ -124,6 +124,7 @@ fn deps_for(
         sink,
         skills: Arc::new(Mutex::new(SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 
@@ -1031,6 +1032,7 @@ fn join_digest_and_run_summary_carry_long_reports_in_full() {
         sink: sink.clone(),
         skills: Arc::new(Mutex::new(SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = new_runner("s-fan-long");
     runner.run_turn("梳理这个项目的认证与配置", &deps, None);

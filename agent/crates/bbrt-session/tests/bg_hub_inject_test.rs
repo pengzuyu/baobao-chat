@@ -92,6 +92,7 @@ fn deps(model: Arc<CaptureModel>, sink: Arc<CollectSink>) -> LoopDeps {
         wal: Arc::new(NoopEventLog),
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         budget: Default::default(),
     }
 }
@@ -161,6 +162,7 @@ fn manager_run_cancel_unknown_run_not_found() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();
@@ -189,6 +191,7 @@ fn interrupt_cancels_session_background_runs_only() {
         restored: None,
         unattended: false,
         scene: Default::default(),
+        display_name: None,
     };
     mgr.start("s-i1".into(), params("中断传导")).unwrap();
     mgr.start("s-i2".into(), params("旁观会话")).unwrap();

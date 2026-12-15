@@ -109,6 +109,9 @@ pub struct StartParams {
     /// Project / origin=embedded=Embedded{conv_id} / 其余=Task）。落库 form+
     /// conv_id 供复活还原；注入 runner 拼 SYSTEM_PROMPT 场景段
     pub scene: crate::loop_runner::Scene,
+    /// 用户显示名（D50 hooks：stdin bbc_user.name 供记录器做身份归属；
+    /// None=hook 侧自回落 git config user.name）
+    pub display_name: Option<String>,
 }
 
 struct ManagedSession {
@@ -310,10 +313,84 @@ impl SessionManager {
                 }
             ),
         );
+        // D50：装载错误（8061）单源隔离明细——会话启动时提示一次（明细留 WAL
+        // hook.config_error；mid-session 文件变更的重扫错误下个会话启动可见）
+        for hook_err in self.deps.hooks.take_config_errors() {
+            self.deps.wal.append(
+                &session_id,
+                "hook.config_error",
+                &serde_json::json!({ "message": hook_err }).to_string(),
+            );
+            self.deps.sink.emit(SessionEvent::HookEvent {
+                session_id: session_id.clone(),
+                event: crate::hooks::HookEvent::SessionStart,
+                hook_id: String::new(),
+                source: String::new(),
+                phase: crate::events::HookPhase::Skipped,
+                decision: None,
+                exit: None,
+                duration_ms: None,
+                timed_out: false,
+                message: Some(hook_err),
+            });
+        }
         let (restored, replayed) = match &p.restored {
             Some(rep) if rep.found => (true, rep.replayed_events),
             _ => (false, 0),
         };
+        // D50 SessionStart hooks：startup（新会话）/ resume（崩溃恢复重放）——
+        // 同步等齐，additionalContext 进系统提示「hooks 上下文」区块（会话常量、
+        // 压缩不丢，合计 ≤8KB）；记录型（async）投池不等
+        {
+            let hook_subject = if restored { "resume" } else { "startup" };
+            let hook_cwd = if workspace_real.is_empty() {
+                None
+            } else {
+                Some(std::path::Path::new(workspace_real.as_str()))
+            };
+            let hook_interrupted = p
+                .restored
+                .as_ref()
+                .map(|rep| rep.interrupted_runs)
+                .unwrap_or(0);
+            let hook_outcomes = crate::hook_runner::run_event_hooks(
+                crate::hook_runner::HookEventRun {
+                    session_id: &session_id,
+                    deps: &self.deps,
+                    event: crate::hooks::HookEvent::SessionStart,
+                    subject: Some(hook_subject),
+                    cwd: hook_cwd,
+                    permission_mode: crate::loop_runner::permission_mode_str(&p.mode),
+                    extra: serde_json::json!({
+                        "source": hook_subject,
+                        "bbc_recovery": { "interruptedSessions": hook_interrupted },
+                        "bbc_user": {
+                            "uid": self
+                                .deps
+                                .hooks
+                                .data_dir
+                                .as_ref()
+                                .and_then(|d| {
+                                    d.file_name().map(|n| {
+                                        n.to_string_lossy()
+                                            .trim_start_matches("u-")
+                                            .to_string()
+                                    })
+                                })
+                                .unwrap_or_default(),
+                            "name": p.display_name,
+                        },
+                    }),
+                    interrupt: None,
+                    async_only: false,
+                },
+            );
+            // additionalContext 合计 ≤8KB（系统提示区块预算；超出截断）
+            let hook_context = crate::hook_runner::merge_context(&hook_outcomes)
+                .map(|c| c.chars().take(8192).collect::<String>())
+                .unwrap_or_default();
+            runner.set_hook_session_context(hook_context);
+        }
         // 恢复注入：重放出的历史时间线交还 runner（续会话不丢上下文，D11 §9.2-2）
         if let Some(rep) = &p.restored {
             runner.restore_history(rep.history.clone());

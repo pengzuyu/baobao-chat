@@ -21,12 +21,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
+
+/// 工具调用被 hook 阻止（blocked_code；红条「被 hook 阻止 · 8060」）
+pub const CODE_HOOK_BLOCKED: u32 = 8060;
+/// hooks 配置非法（加载期单源隔离；fatal:false）
+pub const CODE_HOOK_CONFIG: u32 = 8061;
+/// Stop hook 阻断收口的连续上限（Claude Code 同值；模型调工具即重置）
+pub const STOP_HOOK_BLOCK_LIMIT: u32 = 8;
+/// SessionStart / UserPromptSubmit 上下文进入系统提示的区块头
+pub const HOOKS_CONTEXT_HEADER: &str = "## Session hooks context";
 
 /// `timeout` 缺省 60s（差异 ②：Claude Code 默认 600）
 pub const HOOK_TIMEOUT_DEFAULT_SECS: u64 = 60;
@@ -580,6 +589,45 @@ impl HookRegistry {
     pub fn take_config_errors(&self) -> Vec<String> {
         let mut idx = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut idx.config_errors)
+    }
+}
+
+/// 运行时 hooks 总入口（LoopDeps 单字段；bin 装配 `HookSys::new`，测试
+/// `HookSys::offline`）——配置注册表 + 后台池 + 数据根（重扫要用）
+pub struct HookSys {
+    pub registry: HookRegistry,
+    pub pool: Arc<crate::hook_runner::AsyncHookPool>,
+    pub data_dir: Option<PathBuf>,
+}
+
+impl HookSys {
+    pub fn new(data_dir: Option<PathBuf>, wal: Arc<dyn crate::loop_runner::EventLog>) -> Self {
+        Self {
+            registry: data_dir
+                .as_deref()
+                .map(HookRegistry::new)
+                .unwrap_or_default(),
+            pool: crate::hook_runner::AsyncHookPool::spawn(wal),
+            data_dir,
+        }
+    }
+
+    /// 测试 / 未接数据根：空注册表 + 空转池
+    pub fn offline() -> Arc<Self> {
+        Arc::new(Self::new(
+            None,
+            Arc::new(crate::loop_runner::NoopEventLog),
+        ))
+    }
+
+    /// 主循环范围匹配（scope=main|all；子 agent 用 registry 直查）
+    pub fn match_main(&self, event: HookEvent, subject: Option<&str>) -> Vec<HookDef> {
+        self.registry
+            .match_event(self.data_dir.as_deref(), event, subject, HookScope::Main)
+    }
+
+    pub fn take_config_errors(&self) -> Vec<String> {
+        self.registry.take_config_errors()
     }
 }
 

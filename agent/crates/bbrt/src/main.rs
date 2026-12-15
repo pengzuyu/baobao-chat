@@ -218,12 +218,19 @@ fn run() -> Result<(), String> {
         pending: Mutex::new(std::collections::HashMap::new()),
         seq: Mutex::new(0),
     });
+    // D50 hooks 总入口：eco/hooks.json + 插件 hooks/hooks.json 两源装载，
+    // mtime 指纹每回合入口重扫；后台池落 hook.run 共用 store
+    let hooks_sys = std::sync::Arc::new(bbrt_session::hooks::HookSys::new(
+        Some(data_dir.clone()),
+        store.clone(),
+    ));
     let deps = LoopDeps {
         model: model.clone(), // 本体留一份给 dispatch（model.probe 测试连接）
         tools: tools.clone(), // 本体留一份给 dispatch（mcp.config 后台热重建）
         memory: Some(memory.clone()),
         wal: store.clone(),
         sink: sink.clone(),
+        hooks: hooks_sys,
         skills: skills_index.clone(),
         budget: Default::default(),
     };
@@ -401,6 +408,7 @@ fn dispatch(
             origin,
             conv_id,
             conv_type,
+            display_name,
             ..
         } => {
             // 2026-11-26 单档化：session.start 不再带档位（档位字段退役）——
@@ -456,6 +464,7 @@ fn dispatch(
                     restored,
                     unattended,
                     scene,
+                    display_name: display_name.clone(),
                 },
             ) {
                 Ok(rep) => Some(RuntimeToHost::SessionReady {
@@ -1548,6 +1557,8 @@ fn revive_session(
             // 恢复路径不带 unattended（WAL 未记录该标记；按普通会话恢复）
             unattended: false,
             scene,
+            // 恢复路径（revive）无宿主上下文：身份归属由 hook 侧回落 git config
+            display_name: None,
         },
     )
     .map(|_| true)
@@ -1646,7 +1657,7 @@ mod tests {
             &off.join("plugin-state.json"),
             r#"{"activeVersion":"1.0.0","enabled":false}"#,
         );
-        let roots = skill_roots(&data);
+        let roots = bbrt_session::skills::skill_roots(&data.join("eco/skills"), &data.join("eco/plugins"));
         assert!(
             roots.contains(&base.join("1.0.0/my-skills")),
             "声明目录入根: {roots:?}"

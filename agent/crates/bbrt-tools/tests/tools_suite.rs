@@ -788,6 +788,7 @@ fn gate_ask档run_command需确认_预览含命令原文() {
             reason,
             preview,
             options,
+            ..
         } => {
             assert!(!reason.is_empty());
             assert_eq!(preview.kind, "command");
@@ -1234,6 +1235,7 @@ fn tool_executor_trait对象可装配loopdeps() {
         memory: None,
         wal: Arc::new(bbrt_session::NoopEventLog),
         sink: Arc::new(bbrt_session::NullSink),
+        hooks: bbrt_session::hooks::HookSys::offline(),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: Default::default(),
     };
@@ -2154,6 +2156,7 @@ fn 读审批_ask档工作区外弹卡_批准once后放行且票据一次性() {
             reason,
             preview,
             options,
+            ..
         } => {
             assert!(reason.contains("工作区外"), "{reason}");
             assert_eq!(preview.kind, "read");

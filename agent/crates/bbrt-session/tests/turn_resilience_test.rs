@@ -174,6 +174,7 @@ fn deps(model: Arc<dyn ChatClient>, log: Arc<CaptureLog>, sink: Arc<CollectSink>
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     }
 }
 fn script_deps(model: &Arc<ScriptModel>, log: Arc<CaptureLog>, sink: Arc<CollectSink>) -> LoopDeps {
@@ -344,6 +345,7 @@ fn retries_exhausted_reports_turn_level_end() {
             steps: 0,
             attempts: 5,
             resumable: true,
+            stop_hook_blocks: Some(0),
         })
     );
     let errors = error_events(&evs);
@@ -1044,6 +1046,7 @@ fn manager_resume_rejects_completed_and_allows_interrupted() {
         restored: None,
         unattended: false,
         scene: Default::default(),
+        display_name: None,
     };
     mgr.start("sess-done".into(), params("done")).unwrap();
     assert_eq!(

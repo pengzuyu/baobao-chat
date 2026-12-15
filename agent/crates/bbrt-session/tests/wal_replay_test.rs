@@ -224,6 +224,7 @@ fn wal_replay_recovers_user_turn_after_fix() {
         sink: Arc::new(CollectSink(Mutex::new(vec![]))),
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mut runner = SessionRunner::new(
         "s-rp".into(),
@@ -280,6 +281,7 @@ fn manager_workspace_of() {
         sink,
         skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
         budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
     };
     let mgr = SessionManager::new(deps, None);
     mgr.start(
@@ -292,6 +294,7 @@ fn manager_workspace_of() {
             restored: None,
             unattended: false,
             scene: Default::default(),
+            display_name: None,
         },
     )
     .unwrap();

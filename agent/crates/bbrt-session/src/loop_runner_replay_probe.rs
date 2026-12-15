@@ -688,6 +688,7 @@ fn run_once(cfg: &Config, specs: &[ToolSpec], step: &Step) -> RunOutput {
         wal: wal.clone(),
         sink: Arc::new(NullSink),
         skills: Arc::new(Mutex::new(crate::SkillIndex::scan_roots(&[]))),
+        hooks: crate::hooks::HookSys::offline(),
         budget: BudgetConfig {
             window_tokens: deps_window,
         },

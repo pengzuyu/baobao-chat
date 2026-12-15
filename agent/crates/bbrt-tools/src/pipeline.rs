@@ -603,7 +603,8 @@ impl ToolExecutor for PipelineExecutor {
                                 } else {
                                     vec!["once".into(), "session".into()]
                                 },
-                            };
+                                double_confirm: false,
+                            }
                         }
                     }
                 }
@@ -624,6 +625,8 @@ impl ToolExecutor for PipelineExecutor {
                 },
                 preview: build_preview(&call.name, &args),
                 options: scopes.iter().map(scope_str).collect(),
+                // D50 决策 5：结构化区分 danger 双确认——hook `allow` 不得消掉它
+                double_confirm: double_prompt,
             },
             Decision::Deny { code, reason } => CheckOutcome::Deny {
                 code,
