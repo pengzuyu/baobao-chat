@@ -468,6 +468,9 @@ configs:
         server {
           listen 80;
           server_name _;
+          # 请求体上限：应用层才是权威（插件包常规 10MB / UI 档 32MB），nginx 默认
+          # 1MB 会在入口把插件包 413 掉（443 段同款设 0；此处留余量取 64m）
+          client_max_body_size 64m;
           # 健康检查端点（容器 healthcheck / SLB 探测专用，不记日志）
           location = /healthz { access_log off; return 200 "ok\n"; }
 
