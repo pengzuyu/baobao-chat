@@ -469,19 +469,21 @@ func validatePluginPackage(pkg []byte) (*pluginValidateResult, error) {
 	m.UsesIdentity = reIdentityVar.MatchString(mcpText) || len(authAudiences) > 0
 	m.AuthAudiences = authAudiences
 
-	// hooks：可解析即过（不执行）
+	// hooks：结构校验（D50；运行时执行面=客户端 Runtime，市场只把关结构与体量）
+	// 事件名 ∈ 白名单、matcher 可编译、type=command、command 非空 ≤8KB、
+	// timeout 1-600、条数 ≤64。校验失败整包拒（与 skills/mcp 同级）
 	if s := rawString(raw.Hooks); s != "" {
-		if data, ok := files[join(s)]; ok {
-			if !json.Valid(data) {
-				return nil, errx.New(errx.CodeBadRequest, "hooks 文件非合法 JSON: "+s)
-			}
-			m.Components.Hooks = true
-		} else {
+		data, ok := files[join(s)]
+		if !ok {
 			return nil, errx.New(errx.CodeBadRequest, "声明的 hooks 文件缺失: "+s)
 		}
+		if err := validateHooksJSON(data); err != nil {
+			return nil, errx.New(errx.CodeBadRequest, "hooks 校验失败（"+s+"）: "+err.Error())
+		}
+		m.Components.Hooks = true
 	} else if data, ok := files[join("hooks/hooks.json")]; ok {
-		if !json.Valid(data) {
-			return nil, errx.New(errx.CodeBadRequest, "hooks/hooks.json 非合法 JSON")
+		if err := validateHooksJSON(data); err != nil {
+			return nil, errx.New(errx.CodeBadRequest, "hooks/hooks.json 校验失败: "+err.Error())
 		}
 		m.Components.Hooks = true
 	}
@@ -873,4 +875,70 @@ func scanThemeUsage(files map[string][]byte, uiPrefix string) (usesVars bool, ha
 		hardcoded += len(reHexColor.FindAllIndex(data, -1)) + len(reFuncColor.FindAllIndex(data, -1))
 	}
 	return usesVars, hardcoded
+}
+
+
+// hooks 事件白名单（与 Runtime bbrt-session/src/hooks.rs HookEvent 同源锁定）
+var hooksEventNames = map[string]bool{
+	"SessionStart": true, "UserPromptSubmit": true, "PreToolUse": true,
+	"PostToolUse": true, "Notification": true, "Stop": true,
+	"SessionEnd": true, "SubagentStop": true, "PreCompact": true,
+	"PostCompact": true, "Interrupt": true,
+}
+
+const (
+	hooksMaxPerSource = 64
+	hooksMaxCommand   = 8 << 10
+)
+
+// validateHooksJSON：hooks.json 结构校验（D50 §4）。整体可解析 + 每组
+// {matcher?, hooks:[{type=command, command 非空 ≤8KB, timeout 1-600}]}；
+// 单条不合法直接报错（市场拒绝整包——Runtime 侧 8061 的单源隔离是装载期
+// 容错，发布侧把关更严）
+func validateHooksJSON(data []byte) error {
+	var root struct {
+		Hooks map[string][]struct {
+			Matcher *string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Timeout *uint64 `json:"timeout"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	count := 0
+	for event, groups := range root.Hooks {
+		if !hooksEventNames[event] {
+			return fmt.Errorf("事件名不认识 %q", event)
+		}
+		for gi, group := range groups {
+			if group.Matcher != nil && *group.Matcher != "" {
+				if _, err := regexp.Compile(*group.Matcher); err != nil {
+					return fmt.Errorf("%s[%d] matcher 编译失败: %w", event, gi, err)
+				}
+			}
+			for hi, entry := range group.Hooks {
+				count++
+				if count > hooksMaxPerSource {
+					return fmt.Errorf("hook 条数超上限 %d", hooksMaxPerSource)
+				}
+				if entry.Type != "command" {
+					return fmt.Errorf("%s[%d].hooks[%d] type 仅支持 command", event, gi, hi)
+				}
+				if len(strings.TrimSpace(entry.Command)) == 0 {
+					return fmt.Errorf("%s[%d].hooks[%d] command 不能为空", event, gi, hi)
+				}
+				if len(entry.Command) > hooksMaxCommand {
+					return fmt.Errorf("%s[%d].hooks[%d] command 超过 8KB", event, gi, hi)
+				}
+				if entry.Timeout != nil && (*entry.Timeout < 1 || *entry.Timeout > 600) {
+					return fmt.Errorf("%s[%d].hooks[%d] timeout 需在 1-600", event, gi, hi)
+				}
+			}
+		}
+	}
+	return nil
 }

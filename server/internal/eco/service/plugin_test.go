@@ -177,6 +177,27 @@ func TestValidatePluginPackage_Rejects(t *testing.T) {
 			".bbc-plugin/plugin.json": `{"name":"hooks-only","version":"0.0.1","description":"d"}`,
 			"hooks/hooks.json":        `{"hooks":{"PreToolUse":[]}}`,
 		}, "hooks 暂不支持执行"},
+		// D50 hooks 结构校验：事件名白名单 / matcher 可编译 / command 非空
+		{"hooks事件名不认识", func() map[string]string {
+			m := fullPlugin(".bbc-plugin")
+			m["hooks/hooks.json"] = `{"hooks":{"Nope":[{"hooks":[{"type":"command","command":"x"}]}]}}`
+			return m
+		}(), "事件名不认识"},
+		{"hooks matcher 编译失败", func() map[string]string {
+			m := fullPlugin(".bbc-plugin")
+			m["hooks/hooks.json"] = `{"hooks":{"PreToolUse":[{"matcher":"[","hooks":[{"type":"command","command":"x"}]}]}}`
+			return m
+		}(), "matcher 编译失败"},
+		{"hooks command 空", func() map[string]string {
+			m := fullPlugin(".bbc-plugin")
+			m["hooks/hooks.json"] = `{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":" "}]}]}}`
+			return m
+		}(), "command 不能为空"},
+		{"hooks type 非法", func() map[string]string {
+			m := fullPlugin(".bbc-plugin")
+			m["hooks/hooks.json"] = `{"hooks":{"PreToolUse":[{"hooks":[{"type":"agent","command":"x"}]}]}}`
+			return m
+		}(), "type 仅支持 command"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
