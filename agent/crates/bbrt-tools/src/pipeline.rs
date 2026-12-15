@@ -66,6 +66,14 @@ pub struct PipelineExecutor {
     /// 读授权登记表（2026-11-26 读审批化：附件自动授权 + 读审批的会话票据；
     /// Arc 跨 session_env 克隆共享，子代理直调 execute 同表校验）
     read_access: std::sync::Arc<builtin::read_access::ReadAccess>,
+    /// 写授权登记表（2026-12-28：已登记项目/用户工作空间的越界写走审批；
+    /// 批准的可写根由 session_env 并入 path_policy.writable_exceptions）
+    write_access: std::sync::Arc<builtin::write_access::WriteAccess>,
+    /// 会话写域首见快照（2026-12-28 A+，用户拍板）：session_id → 会话第一次被
+    /// 观察到的工作根。**写域由此固定**——use_project 只改相对路径基准与记忆
+    /// 分区，不碰它（否则 agent 自己换根 = 给自己发写权限）。写域只能由用户在
+    /// 审批卡上追加（WriteAccess 的会话根）
+    born_roots: std::sync::Mutex<std::collections::HashMap<String, std::path::PathBuf>>,
     /// 会话当前模型登记表（vision_analyze 看图调用用：每轮 turn 开始/切模型时
     /// 经 set_session_model 推送，session_id → 生效模型引用；查不到回本地默认模型）
     session_models: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -105,6 +113,7 @@ impl PipelineExecutor {
             read_access: None,
             full_auto: false,
             secrets_path: config.secrets_path.clone(),
+            approval_write_roots: Vec::new(),
         };
         // MCP 来源注入（连接期发现 → register_mcp_tools；D26 OQ-3 收口：构造
         // 与 reload_mcp 热重建共用同一注册函数）
@@ -120,6 +129,8 @@ impl PipelineExecutor {
             policies: std::sync::Mutex::new(std::collections::HashMap::new()),
             whitelist_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             read_access: Arc::new(builtin::read_access::ReadAccess::default()),
+            write_access: Arc::new(builtin::write_access::WriteAccess::default()),
+            born_roots: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_models: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -160,12 +171,26 @@ impl PipelineExecutor {
         // 首用确保目录存在（用户工作区可能尚未创建；项目目录天然存在）
         let _ = std::fs::create_dir_all(&ws);
         let real = std::fs::canonicalize(&ws).unwrap_or(ws);
+        // 2026-12-28 A+（用户拍板）：写域 = 首见快照，与当前目录基准解耦——
+        // use_project 改了 ws 也不影响写域，所以换根不带来写便利
+        let born = self.born_root(session_id, &real);
         let mut env = self.env.clone();
         env.workspace = real.clone();
-        env.path_policy = self.policy_for(&real);
+        env.path_policy = self.policy_for(&born);
         // 恒可信读根每次取新鲜值（用户随时登记/移除项目）：policy_for 的按根缓存
         // 只存写白名单，读根不进缓存
         env.path_policy.read_roots = self.trusted_read_roots();
+        // 2026-12-28：需审批的可写根每次取新鲜值（用户随时登记/移除项目）；
+        // 已批准的写根并入白名单（未批准仍 8020，子代理直调 execute 天然被拦）
+        env.approval_write_roots = self.approval_write_roots();
+        let approved = self.write_access.writable_extra(session_id);
+        if !approved.is_empty() {
+            env.path_policy
+                .writable_exceptions
+                .extend(approved.into_iter().map(|p| {
+                    std::fs::canonicalize(&p).unwrap_or(p)
+                }));
+        }
         // 读授权句柄（2026-11-26 读审批化）：绑定该会话——附件/审批票据按会话隔离
         env.read_access = Some(Arc::new(builtin::read_access::SessionReadAccess {
             session_id: session_id.to_string(),
@@ -206,6 +231,30 @@ impl PipelineExecutor {
             }
         }
         roots
+    }
+
+    /// 需审批的可写根（2026-12-28 用户拍板「别的项目也该能读能改，只是要审批」，
+    /// 二修「不再设置硬拒这种机制，所有的都是审批」）：用户工作空间 ∪ 工作台已登记
+    /// 项目。命中这些根的目标审批粒度=整棵树；其余路径同样可批，粒度回落目标所在
+    /// 目录（见 builtin/write_access.rs）。已批准的目录在 session_env 并入写白名单，
+    /// 未批准仍 8020。不含记忆目录（读根里有，写由 memory_* 工具负责）。
+    fn approval_write_roots(&self) -> Vec<std::path::PathBuf> {
+        let mut roots = vec![self.user_workspace()];
+        if let Some(store) = &self.config.store {
+            if let Ok(rows) = builtin::lock_store(store).list_workspaces() {
+                roots.extend(rows.into_iter().map(|w| std::path::PathBuf::from(w.path)));
+            }
+        }
+        roots
+    }
+
+    /// 会话写域（首见快照）：首次见到该会话时记下当时的工作根，此后恒返回记录值
+    /// （2026-12-28 A+：写域不随 use_project 漂移）
+    fn born_root(&self, session_id: &str, current: &std::path::Path) -> std::path::PathBuf {
+        let mut map = self.born_roots.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(session_id.to_string())
+            .or_insert_with(|| current.to_path_buf())
+            .clone()
     }
 
     /// 会话执行环境 + 当前档位覆写（读审批化：full-auto 工作区外非敏感读放行的
@@ -608,6 +657,11 @@ impl ToolExecutor for PipelineExecutor {
                         }
                     }
                 }
+                // 写审批追加判定（2026-12-28）：工作根之外的写一律弹卡
+                // （本次/本会话；2026-12-28 二修取消「界外硬拒」），full-auto 放行
+                if let Some(outcome) = write_need_confirm(self, mode, call, &args, None, false) {
+                    return outcome;
+                }
                 CheckOutcome::Allow {
                     source: allow_source_str(&source),
                 }
@@ -616,18 +670,27 @@ impl ToolExecutor for PipelineExecutor {
                 double_prompt,
                 reason,
                 scopes,
-            } => CheckOutcome::NeedConfirm {
-                // 高危双重提示前缀（A4 长按交互由宿主实现；此处标记语义）
-                reason: if double_prompt {
-                    format!("【双重提示】{reason}")
-                } else {
-                    reason
-                },
-                preview: build_preview(&call.name, &args),
-                options: scopes.iter().map(scope_str).collect(),
-                // D50 决策 5：结构化区分 danger 双确认——hook `allow` 不得消掉它
-                double_confirm: double_prompt,
-            },
+            } => {
+                // 写目标命中可审批根时，审批卡换成写审批口径（合并成一张卡：
+                // 批的是「哪个目录的写权限」，不是逐工具记忆）
+                if let Some(outcome) =
+                    write_need_confirm(self, mode, call, &args, Some(&reason), double_prompt)
+                {
+                    return outcome;
+                }
+                CheckOutcome::NeedConfirm {
+                    // 高危双重提示前缀（A4 长按交互由宿主实现；此处标记语义）
+                    reason: if double_prompt {
+                        format!("【双重提示】{reason}")
+                    } else {
+                        reason
+                    },
+                    preview: build_preview(&call.name, &args),
+                    options: scopes.iter().map(scope_str).collect(),
+                    // D50 决策 5：结构化区分 danger 双确认——hook `allow` 不得消掉它
+                    double_confirm: double_prompt,
+                }
+            }
             Decision::Deny { code, reason } => CheckOutcome::Deny {
                 code,
                 message: reason,
@@ -649,6 +712,19 @@ impl ToolExecutor for PipelineExecutor {
                 let target = builtin::read_access::read_target(&env.workspace, &args);
                 if bbrt_sec::sandbox::path::is_sensitive_file(
                     &bbrt_sec::sandbox::path::read_realpath(&target),
+                ) {
+                    return "high";
+                }
+            }
+        }
+        // 2026-12-28：跨项目/跨区写标 high（审批卡红卡依据，与敏感读同口径）
+        if builtin::write_access::is_write_tool(&call.name) {
+            if let Ok(args) = Self::parse_args(call) {
+                let env = self.session_env(&call.session_id);
+                let targets = builtin::write_access::write_targets_of(&env, &call.name, &args);
+                if matches!(
+                    self.write_access.decide(&env, &targets),
+                    builtin::write_access::WriteDecision::NeedsApproval { .. }
                 ) {
                     return "high";
                 }
@@ -765,13 +841,19 @@ impl ToolExecutor for PipelineExecutor {
                     // 任务感知工作台：工作台登记项目清单（本机登记表实时查询）
                     "list_projects" => builtin::projects::list(self.config.store.as_ref(), &args),
                     // 采纳已登记项目为会话工作根：校验通过后改会话工作区登记表，
-                    // 下个工具调用起 session_env 自动路由到项目目录
-                    "use_project" => builtin::projects::use_project(
-                        self.config.store.as_ref(),
-                        self.config.session_workspaces.as_ref(),
-                        &call.session_id,
-                        &args,
-                    ),
+                    // 下个工具调用起 session_env 自动路由到项目目录（相对路径基准/记忆
+                    // 分区）；2026-12-28 A+：**写域不动**——先把首见快照固定住，再切根
+                    "use_project" => {
+                        // 快照必须先于切根固定（否则首次会话环境可能在采纳后才建立，
+                        // 把采纳根当成写域）
+                        let _ = self.session_env(&call.session_id);
+                        builtin::projects::use_project(
+                            self.config.store.as_ref(),
+                            self.config.session_workspaces.as_ref(),
+                            &call.session_id,
+                            &args,
+                        )
+                    }
                     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
                     "session_search" => builtin::sessions::search(
                         self.config.store.as_ref(),
@@ -840,7 +922,7 @@ impl ToolExecutor for PipelineExecutor {
                     })
                 }
             };
-        match result {
+        let outcome = match result {
             // ⑦ 结果脱敏（先打码再回填上下文/UI；09 §7.2）——工作区源码的
             //    read_file/grep_files 回显只打强特征凭据（见 is_source_read）
             Ok(out) => ToolOutcome::Ok {
@@ -857,7 +939,10 @@ impl ToolExecutor for PipelineExecutor {
                 code: b.code,
                 message: mask(&b.message),
             }),
-        }
+        };
+        // 一次性写授权消费（2026-12-28：once=只放行本次调用；session 授权保留）
+        self.write_access.consume_once(&call.session_id);
+        outcome
     }
 
     /// 审批通过后落记忆（§4.2；高危 permanent 由 GrantStore 硬名单拒绝）。
@@ -880,6 +965,17 @@ impl ToolExecutor for PipelineExecutor {
                 .record_grant(&call.session_id, &resolved, scope, sensitive);
         }
         let args = Self::parse_args(call).map_err(|b| b.message)?;
+        // 写审批（2026-12-28）：目标命中可审批根 → 记写授权（session=整个可写根 /
+        // once=精确目标），再照常落 gate 的命令级记忆（两者语义各自成立：写授权
+        // 决定白名单，gate 记忆决定不再反复弹同一张卡）
+        if builtin::write_access::is_write_tool(&call.name) {
+            let env = self.session_env(&call.session_id);
+            let targets = builtin::write_access::write_targets_of(&env, &call.name, &args);
+            if let Some(roots) = self.write_access.approval_roots(&env, &targets) {
+                self.write_access
+                    .record_grant(&env, &call.session_id, &roots, &targets, scope)?;
+            }
+        }
         let pattern = grant_pattern(&call.name, &args);
         // A5 补充：命令命中危险规则 → 拒绝永久（GrantStore 硬名单只覆盖永不全自动工具）
         if scope == GrantScope::Permanent {
@@ -1074,6 +1170,70 @@ fn build_preview(name: &str, args: &Value) -> ToolPreview {
 /// 头部截断（按字符数，UTF-8 安全）
 fn head(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
+}
+
+/// 写审批卡（2026-12-28 用户拍板）：目标命中「可审批的可写根」（已登记项目/
+/// 用户工作空间）而当前会话尚未获授权时出卡；gate 放行后的追加判定与 gate
+/// Confirm 的改写共用本函数（`gate_reason` 非空=合并 gate 的判定文案）。
+/// 自由函数而非方法：PipelineExecutor 的 trait impl 只能实现 trait 方法
+fn write_need_confirm(
+    ex: &PipelineExecutor,
+    mode: bbrt_sec::gate::PermissionMode,
+    call: &ToolInvocation,
+    args: &Value,
+    gate_reason: Option<&str>,
+    double_confirm: bool,
+) -> Option<CheckOutcome> {
+    if !builtin::write_access::is_write_tool(&call.name) {
+        return None;
+    }
+    let env = ex.session_env_with_mode(&call.session_id, mode);
+    let targets = builtin::write_access::write_targets_of(&env, &call.name, args);
+    let builtin::write_access::WriteDecision::NeedsApproval {
+        targets,
+        roots,
+        allow_session,
+    } = ex.write_access.decide(&env, &targets)
+    else {
+        return None;
+    };
+    let list = targets
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    let dirs = roots
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、");
+    let mut reason = format!(
+        "Agent 想写入当前会话工作根之外的路径：{}（可授权目录：{}）。{}",
+        list,
+        dirs,
+        if allow_session {
+            "批准后本次可写这些目标，或本会话可写这些目录"
+        } else {
+            "该目录不在用户工作空间/已登记项目内，只能批准本次"
+        }
+    );
+    if let Some(g) = gate_reason {
+        reason.push_str(&format!("；同时命中上一层判定：{g}"));
+    }
+    Some(CheckOutcome::NeedConfirm {
+        reason,
+        preview: ToolPreview {
+            kind: "write".into(),
+            content: list,
+        },
+        // 2026-12-28 A+：界外路径不给会话级授权
+        options: if allow_session {
+            vec!["once".into(), "session".into()]
+        } else {
+            vec!["once".into()]
+        },
+        double_confirm,
+    })
 }
 
 /// 授权 pattern 推导：run_command = 命令原文（同调用精确匹配）；

@@ -40,7 +40,7 @@ export function gateSummary(it: GateItem): string {
   if (it.kind === 'clarify') return it.request.question;
   const p = it.request.preview;
   if (p.kind === 'command') return `$ ${p.command}`;
-  if (p.kind === 'read' || p.kind === 'read-sensitive') return p.path;
+  if (p.kind === 'read' || p.kind === 'read-sensitive' || p.kind === 'write') return p.path;
   return it.request.tool;
 }
 

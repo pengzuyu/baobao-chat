@@ -317,6 +317,7 @@ mod tests {
             read_access: None,
             full_auto: false,
             secrets_path: None,
+            approval_write_roots: Vec::new(),
         };
         (env, Arc::new(ReadAccess::default()), ws)
     }

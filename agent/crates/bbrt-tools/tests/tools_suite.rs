@@ -1667,15 +1667,19 @@ fn ws_registry(a: &Path) -> bbrt_session::SessionWorkspaces {
     reg
 }
 
-/// A 项目会话写 A 目录成功；写 B 项目目录被 8020 拦（预检）且不落盘。
+/// A 项目会话写 A 目录自动放行；写 **未登记** 的 B 目录同样弹写审批卡（2026-12-28
+/// 二修：不再有「不可批」的路径），未批准时执行层 8020 且不落盘。
 #[test]
 fn d19_项目会话沙箱根只认本项目() {
     let proj_a = tempfile::tempdir().expect("proj a");
     let proj_b = tempfile::tempdir().expect("proj b");
+    let user_ws = tempfile::tempdir().expect("user ws");
     let sink = Arc::new(MemoryViolationSink::new());
     let mut cfg = ToolsConfig::new(proj_a.path()); // 兜底根=A（真实装配=sidecar cwd）
     cfg.policy = Some(ToolPolicy::default());
     cfg.violation_sink = Some(sink.clone());
+    // 用户工作空间指向独立 tmp：proj-b 既非当前根、非用户工作空间、也未登记
+    cfg.default_workspace = Some(user_ws.path().to_path_buf());
     cfg.session_workspaces = Some(ws_registry(proj_a.path()));
     let ex = PipelineExecutor::new(Arc::new(cfg));
 
@@ -1693,24 +1697,85 @@ fn d19_项目会话沙箱根只认本项目() {
     ));
     assert!(inside.exists(), "A 内写应成功");
 
-    // B 内写：8020 + 不落盘 + violation
+    // B 内写：未登记目录也走审批卡（不再硬拒），未批准时执行层 8020 + 不落盘
     let outside = proj_b.path().join("pwn.txt");
-    let (code, msg) = blocked_code(ex.execute(
-        PermissionMode::Ask,
-        &call_in(
-            "write_file",
-            serde_json::json!({
-                "path": outside.to_string_lossy(), "content": "x"
-            }),
-            "sess-a",
+    let wb = call_in(
+        "write_file",
+        serde_json::json!({
+            "path": outside.to_string_lossy(), "content": "x"
+        }),
+        "sess-a",
+    );
+    assert!(
+        matches!(
+            ex.check(PermissionMode::AutoEdit, &wb),
+            CheckOutcome::NeedConfirm { .. }
         ),
-    ));
+        "未登记目录也应可审批"
+    );
+    let (code, msg) = blocked_code(ex.execute(PermissionMode::Ask, &wb));
     assert_eq!(code, 8020);
-    assert!(!outside.exists(), "B 项目目录不应被写入");
+    assert!(!outside.exists(), "未批准不应落盘");
     assert!(
         msg.contains("8020") || msg.contains("越界") || msg.contains("白名单"),
         "{msg}"
     );
+}
+
+/// 跨项目写（2026-12-28 用户拍板「别的项目也该能读能改，只是要审批」）：写工作台
+/// 已登记项目 → auto-edit 下弹写审批卡（kind=write）；未批准时执行层仍 8020（子
+/// 代理/专家直调 execute 同口径）；批准 session 后白名单扩整根。
+#[test]
+fn 跨项目写_已登记项目走审批_批准后白名单扩根() {
+    let sf = StoreFixture::new(); // sess-test=日常会话（工作根=user-ws）
+    let proj_b = register_project(&sf.store, sf.f.ws.path(), "proj-b");
+    let ex = sf.executor();
+    let target = proj_b.join("demo.txt");
+    let c = call(
+        "write_file",
+        serde_json::json!({"path": target.to_string_lossy(), "content": "hi"}),
+    );
+
+    // 门控：审批卡（本次=精确目标 / 本会话=整个目录），风险 high
+    assert_eq!(ex.risk_of_call(&c), "high", "跨项目写应标红");
+    match ex.check(PermissionMode::AutoEdit, &c) {
+        CheckOutcome::NeedConfirm {
+            preview,
+            options,
+            reason,
+            ..
+        } => {
+            assert_eq!(preview.kind, "write");
+            assert_eq!(options, vec!["once".to_string(), "session".to_string()]);
+            assert!(reason.contains("proj-b"), "{reason}");
+        }
+        other => panic!("期望 NeedConfirm，实际 {other:?}"),
+    }
+
+    // 未批准：执行层 8020 + 不落盘
+    let (code, msg) = blocked_code(ex.execute(PermissionMode::AutoEdit, &c));
+    assert_eq!(code, 8020, "{msg}");
+    assert!(!target.exists(), "未批准不应落盘");
+
+    // 批准 session：整根可写（同根另一文件也不再弹卡）
+    ex.record_grant(PermissionMode::AutoEdit, &c, GrantScope::Session)
+        .unwrap();
+    ok_of(ex.execute(PermissionMode::AutoEdit, &c));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "hi");
+    let other_file = proj_b.join("other.txt");
+    let c2 = call(
+        "write_file",
+        serde_json::json!({"path": other_file.to_string_lossy(), "content": "y"}),
+    );
+    assert!(
+        matches!(
+            ex.check(PermissionMode::AutoEdit, &c2),
+            CheckOutcome::Allow { .. }
+        ),
+        "session 授权应覆盖整根，不再弹卡"
+    );
+    ok_of(ex.execute(PermissionMode::AutoEdit, &c2));
+    assert_eq!(fs::read_to_string(&other_file).unwrap(), "y");
 }
 
 /// 日常会话（无目录）：2026-11-12 ZCode 式口径修订——workspace 类工具挂
@@ -2277,10 +2342,10 @@ fn list_projects_管线执行与只读放行() {
     );
 }
 
-/// use_project 采纳后：相对路径写入落在项目目录（而非用户工作区），用户工作区暂不可写；
-/// 切回后相对路径回到用户工作区
+/// use_project 采纳后（2026-12-28 A+ 用户拍板）：相对路径基准跟着走（解析到项目目录），
+/// 但**写域不跟着走**——写采纳根仍需审批（弹卡 → 未批准 8020 → 批准后写入）。
 #[test]
-fn use_project_采纳后文件工具落项目目录() {
+fn use_project_采纳后相对路径落项目目录但写仍需审批() {
     let sf = StoreFixture::new();
     seed_session(&sf.store, "sess-test", "workbench");
     let proj = register_project(&sf.store, sf.f.ws.path(), "proj-a");
@@ -2292,30 +2357,47 @@ fn use_project_采纳后文件工具落项目目录() {
         &call("use_project", serde_json::json!({"path": path})),
     ));
     assert!(summary.contains("switched to project"), "{summary}");
-    ok_of(ex.execute(
-        PermissionMode::Ask,
-        &call(
-            "write_file",
-            serde_json::json!({"path": "notes.txt", "content": "hello\n"}),
-        ),
-    ));
+
+    // 相对路径以采纳根为基准 → 弹写审批卡（写域仍是用户工作空间）
+    let w = call(
+        "write_file",
+        serde_json::json!({"path": "notes.txt", "content": "hello\n"}),
+    );
+    match ex.check(PermissionMode::AutoEdit, &w) {
+        CheckOutcome::NeedConfirm {
+            preview,
+            options,
+            ..
+        } => {
+            assert_eq!(preview.kind, "write");
+            assert!(
+                preview.content.ends_with("proj-a/notes.txt"),
+                "相对路径应落到采纳根: {}",
+                preview.content
+            );
+            assert_eq!(
+                options,
+                vec!["once".to_string(), "session".to_string()],
+                "已登记项目可会话级授权"
+            );
+        }
+        other => panic!("采纳根写应弹审批卡，实际 {other:?}"),
+    }
+    // 未批准：8020 且不落盘
+    let (code, _) = blocked_code(ex.execute(PermissionMode::Ask, &w));
+    assert_eq!(code, 8020);
+    assert!(!proj.join("notes.txt").exists(), "未批准不应落盘");
+
+    // 批准 session → 写域扩到该根 → 写入成功
+    ex.record_grant(PermissionMode::Ask, &w, GrantScope::Session)
+        .unwrap();
+    ok_of(ex.execute(PermissionMode::Ask, &w));
     assert_eq!(
         fs::read_to_string(proj.join("notes.txt")).unwrap(),
         "hello\n"
     );
-    assert!(!sf.user_ws().join("notes.txt").exists(), "不应落用户工作区");
 
-    // 采纳期间根=项目目录：用户工作区越界 8020（与项目会话一致）
-    let outside = sf.user_ws().join("x.txt");
-    let (code, _) = blocked_code(ex.execute(
-        PermissionMode::Ask,
-        &call(
-            "write_file",
-            serde_json::json!({"path": outside.to_string_lossy().as_ref(), "content": "x"}),
-        ),
-    ));
-    assert_eq!(code, 8020);
-
+    // 切回：相对路径回用户工作空间（写域本来就在那）
     ok_of(ex.execute(
         PermissionMode::Ask,
         &call("use_project", serde_json::json!({})),
@@ -2719,9 +2801,9 @@ fn read_call(sid: &str, path: &Path) -> ToolInvocation {
 }
 
 /// 行 1：用户工作空间恒在可信读区——项目会话读它 ask 档不弹卡；但读根不进写
-/// 白名单，项目会话写它照旧 8020
+/// 白名单，项目会话写它走审批（2026-12-28）——未批准的 execute 仍 8020
 #[test]
-fn 可信读区_项目会话读用户工作空间免审批_写仍8020() {
+fn 可信读区_项目会话读用户工作空间免审批_写未批准仍拒() {
     let tf = TrustedReadFixture::new();
     let user_ws = tf.user_ws();
     let brief = user_ws.join("brief.md");
@@ -2735,7 +2817,7 @@ fn 可信读区_项目会话读用户工作空间免审批_写仍8020() {
     let (summary, ..) = ok_of(tf.ex.execute(PermissionMode::Ask, &c));
     assert!(summary.contains("需求说明"), "{summary}");
 
-    // 写不放开：项目会话往用户工作空间写 → 执行层 8020
+    // 写不放开：项目会话往用户工作空间写 → 未批准时执行层 8020
     let w = call_in(
         "write_file",
         serde_json::json!({"path": user_ws.join("x.txt").to_string_lossy(), "content": "x"}),

@@ -62,22 +62,37 @@ pub(crate) fn prepare_run_spec(
     args: &Value,
     cmd_text: &str,
 ) -> Result<RunSpec, ToolBlock> {
-    // cwd：默认工作区；显式给出则须在工作区白名单内（相对路径以工作区根为基准；8020）
+    // cwd：默认工作区；显式给出则须在可进出域内（2026-12-28：写域收窄为出生根后，
+    // 采纳根/已登记项目仍可进出——「进目录」不是写（读允许），写目标另由 precheck 判）
     let cwd = match str_arg(args, "cwd") {
         Some(c) => {
             let cwd_buf = super::resolve_against(&env.workspace, &c);
-            match env.path_policy.validate(&cwd_buf, PathIntent::Write) {
-                Ok(p) => p,
-                Err(e) => {
-                    let code = path_error_code(&e);
-                    env.record_violation(
-                        bbrt_sec::sandbox::launcher::ViolationKind::Path,
-                        code,
-                        format!("run_command cwd 越界: {e}"),
-                    );
-                    return Err(deny(code, format!("cwd {c} 不在工作区白名单内（{code}）")));
-                }
+            let resolved = bbrt_sec::sandbox::path::read_realpath(&cwd_buf);
+            let allowed = env
+                .path_policy
+                .workspace_roots
+                .iter()
+                .chain(env.path_policy.writable_exceptions.iter())
+                .chain(env.path_policy.read_roots.iter())
+                .any(|r| {
+                    resolved.starts_with(std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
+                });
+            if !allowed {
+                let code = bbrt_sec::errors::CODE_SANDBOX_DENIED;
+                env.record_violation(
+                    bbrt_sec::sandbox::launcher::ViolationKind::Path,
+                    code,
+                    format!("run_command cwd 越界: {}", resolved.display()),
+                );
+                return Err(deny(
+                    code,
+                    format!(
+                        "cwd {c} 不在可进出域内（{code}）：仅当前工作根、用户工作空间与已登记项目\
+                         可作为命令目录"
+                    ),
+                ));
             }
+            resolved
         }
         None => env.workspace.clone(),
     };
@@ -476,18 +491,28 @@ fn basename(p: &str) -> String {
     p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
+/// 命令写意图目标（与 [`precheck_write_targets`] / 写审批同源的唯一解析口径）：
+/// 返回（命令中的原始目标串, 绝对路径）。`/dev/null` 等永放行目标与 fd 复制
+/// 目标（`&1`）不作为写目标。
+pub(crate) fn write_paths(cwd: &Path, cmd: &str) -> Vec<(String, PathBuf)> {
+    let tokens = tokenize(cmd);
+    write_targets(&tokens)
+        .into_iter()
+        .filter(|t| !ALWAYS_OK_TARGETS.contains(&t.as_str()) && !t.starts_with('&'))
+        .map(|t| {
+            let abs = if t.starts_with('/') {
+                PathBuf::from(&t)
+            } else {
+                cwd.join(&t)
+            };
+            (t, abs)
+        })
+        .collect()
+}
+
 /// 写意图预检：目标 ∈ 工作区白名单（相对路径按 cwd 解析）；越界 → violation + 8020/8024
 fn precheck_write_targets(env: &ExecEnv, cmd: &str, cwd: &Path) -> Result<(), ToolBlock> {
-    let tokens = tokenize(cmd);
-    for target in write_targets(&tokens) {
-        if ALWAYS_OK_TARGETS.contains(&target.as_str()) || target.starts_with('&') {
-            continue;
-        }
-        let abs = if target.starts_with('/') {
-            PathBuf::from(&target)
-        } else {
-            cwd.join(&target)
-        };
+    for (target, abs) in write_paths(cwd, cmd) {
         if let Err(e) = env.path_policy.validate(&abs, PathIntent::Write) {
             let code = path_error_code(&e);
             env.record_violation(
@@ -578,6 +603,7 @@ mod tests {
             read_access: None,
             full_auto: false,
             secrets_path: Some(secrets.clone()),
+            approval_write_roots: Vec::new(),
         };
         let spec = prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
         assert_eq!(
@@ -763,6 +789,7 @@ mod tests {
             read_access: None,
             full_auto: false,
             secrets_path: None,
+            approval_write_roots: Vec::new(),
         }
     }
 

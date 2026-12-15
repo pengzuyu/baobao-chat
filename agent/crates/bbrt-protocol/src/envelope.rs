@@ -480,6 +480,10 @@ pub enum Preview {
         path: String,
         sensitive: bool,
     },
+    /// 文件写入审批（2026-12-28 写审批化）：会话工作根之外的已登记目录写入
+    Write {
+        path: String,
+    },
     Obo {
         scopes: Vec<String>,
     },

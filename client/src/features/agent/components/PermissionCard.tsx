@@ -163,11 +163,17 @@ export const PermissionControls = memo(function PermissionControls({
             />
           </div>
         </>
-      ) : request.preview.kind === 'read' || request.preview.kind === 'read-sensitive' ? (
+      ) : request.preview.kind === 'read' ||
+        request.preview.kind === 'read-sensitive' ||
+        request.preview.kind === 'write' ? (
         <>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, fontSize: 13 }}>
             <Typography.Text type="secondary" style={{ flexShrink: 0, minWidth: 60 }}>
-              {request.preview.kind === 'read-sensitive' ? '敏感文件' : '读取文件'}
+              {request.preview.kind === 'read-sensitive'
+                ? '敏感文件'
+                : request.preview.kind === 'write'
+                  ? '写入位置'
+                  : '读取文件'}
             </Typography.Text>
             <Typography.Text
               style={{
@@ -175,7 +181,12 @@ export const PermissionControls = memo(function PermissionControls({
                 fontSize: 12,
                 wordBreak: 'break-all',
                 minWidth: 0,
-                color: request.preview.kind === 'read-sensitive' ? token.colorError : undefined,
+                color:
+                  request.preview.kind === 'read-sensitive'
+                    ? token.colorError
+                    : request.preview.kind === 'write'
+                      ? token.colorWarning
+                      : undefined,
               }}
             >
               {request.preview.path}
@@ -184,6 +195,13 @@ export const PermissionControls = memo(function PermissionControls({
           {request.preview.kind === 'read-sensitive' ? (
             <Typography.Text type="warning" style={{ fontSize: 12 }}>
               密钥/凭据类文件：批准后仅本次可读，不提供会话/永久记忆
+            </Typography.Text>
+          ) : request.preview.kind === 'write' ? (
+            <Typography.Text type="warning" style={{ fontSize: 12 }}>
+              当前会话工作根之外的路径：批准后
+              {request.options.includes('session')
+                ? '本次可写这些目标，或本会话可写这些目录'
+                : '仅本次可写这些目标（该目录不提供会话级授权）'}
             </Typography.Text>
           ) : null}
         </>

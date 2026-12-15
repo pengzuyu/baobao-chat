@@ -320,6 +320,7 @@ export type PermissionPreview =
   | { kind: 'diff'; file: string; addLines: number; delLines: number }
   | { kind: 'read'; path: string }
   | { kind: 'read-sensitive'; path: string }
+  | { kind: 'write'; path: string }
   | { kind: 'obo'; target: string; scopes: string[] };
 
 /** 工具结果被拦截信息（D11 §4 tool.result blocked；code=8020-8026） */

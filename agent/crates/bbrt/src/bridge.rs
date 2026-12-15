@@ -305,6 +305,10 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
                         path: preview.clone(),
                         sensitive: preview_kind.as_str() == "read-sensitive",
                     },
+                    // 写审批（2026-12-28）：工作根之外的已登记目录写入
+                    "write" => Preview::Write {
+                        path: preview.clone(),
+                    },
                     _ => Preview::Command {
                         command: preview.clone(),
                     },

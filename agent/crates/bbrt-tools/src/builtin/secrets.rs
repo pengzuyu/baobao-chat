@@ -185,6 +185,7 @@ mod tests {
             read_access: None,
             full_auto: false,
             secrets_path: path,
+            approval_write_roots: Vec::new(),
         };
         (env, ws)
     }

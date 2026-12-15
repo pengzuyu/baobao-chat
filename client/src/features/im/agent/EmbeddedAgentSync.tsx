@@ -313,6 +313,8 @@ function previewText(p: { kind: string } | undefined): string {
       return `读取文件 ${String(o.path)}`;
     case 'read-sensitive':
       return `读取敏感文件（密钥/凭据类，仅本次） ${String(o.path)}`;
+    case 'write':
+      return `写入文件 ${String(o.path)}`;
     case 'obo':
       return `OBO ${String(o.target)}  scopes: ${(o.scopes as string[])?.join(', ')}`;
     default:

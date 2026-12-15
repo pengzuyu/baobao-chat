@@ -39,8 +39,10 @@ pub fn list_projects_def() -> ToolDef {
         description: "List the projects registered in your workbench: name, path, whether it is \
                       a git repository, session count and last opened time. Use when the user \
                       asks what projects they have or are working on. Reading files in any of \
-                      them needs no approval; to modify files inside one of them from a task \
-                      session, call use_project with its path"
+                      them needs no approval; writing them goes through a per-call approval \
+                      (any path outside this session's own working root asks the user). \
+                      use_project only changes where relative paths resolve and which \
+                      project partition memory goes to — it grants no write permission"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -57,11 +59,12 @@ pub fn use_project_def() -> ToolDef {
         name: "use_project".into(),
         description: "Switch the working root of this task session to a project registered in \
                       the workbench (call list_projects first to get exact paths). After a \
-                      successful call, file tools, commands and git operate inside that project \
-                      — it can be read and written there, while writing outside it (including \
-                      the user workspace) is rejected; reading the user workspace and the \
-                      other registered projects stays allowed without approval, and memory \
-                      saves go to that project's partition. \
+                      successful call, file tools and commands resolve relative paths there \
+                      and memory saves go to that project's partition; reading the user \
+                      workspace and other registered projects stays allowed without approval. \
+                      It grants no write privilege: writing outside this session's own \
+                      working root (including that project directory) still asks the user \
+                      for approval each time. \
                       Only projects the user has already opened in the workbench can be adopted. \
                       Call it again without path to return to the default user workspace. Not \
                       available in project-bound or chat-invoked sessions"
