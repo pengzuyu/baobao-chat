@@ -4727,11 +4727,6 @@ fn emit_memory_saved(deps: &LoopDeps, session_id: &str, outcome: &bbrt_memory::S
     }
 }
 
-/// 真实会话 × 真实模型回放探针（2026-12-07；`#[ignore]` + 环境变量门控，说明见文件头）
-#[cfg(test)]
-#[path = "loop_runner_replay_probe.rs"]
-mod replay_probe;
-
 #[cfg(test)]
 mod tests {
     use super::*;
