@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // JSON-RPC 服务器错误码（-32000~-32099 规范保留段；-32700/-32601/-32602 规范码）
@@ -195,6 +197,35 @@ func corpTools() []ToolDef {
 			Risk:     "low",
 		},
 		{
+			// 身份面（2026-12-16 补）：agent 不知道自己服务的用户是谁——im_history 行
+			// 里分不清哪条是自己说的、im_search 的 from_uid 无从填。零参数，只回本人
+			// 通讯录行（与“给同事看”的 /org/users 同口径，不额外露邮箱/口令类字段）
+			Name:        "me",
+			Description: "取我自己的资料（uid/姓名/工号/部门路径）——判断会话里哪条消息是自己说的、填 im_search 的 from_uid、以本人身份描述自己时用。无需参数。",
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+			ReadOnly: true,
+			Risk:     "low",
+		},
+		{
+			// uid → 名片（反向查）：org_search 只认工号/姓名/拼音，不认 uid——会话
+			// 成员、消息发送人、presences 的 key 都是 uid，没这个工具就无从落地
+			Name:        "user_get",
+			Description: "按 uid 取同事资料（姓名/工号/部门路径）。uid 来自 im_convs、im_history 的发送人、conv_members 成员行或 presences；按姓名/工号找人用 org_search。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"uid": map[string]any{"type": "string", "description": "用户 uid（uuid 串，必填）"},
+				},
+				"required": []string{"uid"},
+			},
+			ReadOnly: true,
+			Risk:     "low",
+		},
+		{
 			Name:        "im_convs",
 			Description: "列出我的会话（单聊含对端 uid 与姓名，群聊含成员数与最近消息摘要）。query 可选按会话名/对端名过滤——把『发给张三』解析成 conv_id 的入口。",
 			InputSchema: map[string]any{
@@ -207,6 +238,21 @@ func corpTools() []ToolDef {
 			Risk:     "low",
 		},
 		{
+			// 群聊“群里都有谁”：im_convs 只给成员数——回报 uid/姓名/角色，uid 接
+			// user_get（看部门）或 group_invite（拉人）；成员校验在域服务（非成员 3019）
+			Name:        "conv_members",
+			Description: "列会话成员（uid/姓名/群角色/入群时间）。群聊里确认都有谁、取 uid 配 user_get 看部门或 group_invite 拉人时用。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conv_id": map[string]any{"type": "integer", "description": "会话 ID（必填）"},
+				},
+				"required": []string{"conv_id"},
+			},
+			ReadOnly: true,
+			Risk:     "low",
+		},
+		{
 			Name:        "im_search",
 			Description: "跨会话搜索我可见的历史消息（关键词 AND 过滤器）。返回命中消息摘要与所在会话。",
 			InputSchema: map[string]any{
@@ -214,7 +260,7 @@ func corpTools() []ToolDef {
 				"properties": map[string]any{
 					"keyword":  map[string]any{"type": "string", "description": "关键词（必填，≤64 字）"},
 					"conv_id":  map[string]any{"type": "integer", "description": "限定会话（可选）"},
-					"from_uid": map[string]any{"type": "string", "description": "限定发送人 uid（可选；uuid 串，org_search 反查）"},
+					"from_uid": map[string]any{"type": "string", "description": "限定发送人 uid（可选；uuid 串，取自 im_history 发送人/conv_members 成员行，本人用 me）"},
 					"type":     map[string]any{"type": "string", "description": "限定消息类型（可选，如 text）"},
 					"from_ts":  map[string]any{"type": "integer", "description": "起始时间 ms 含边界（可选）"},
 					"to_ts":    map[string]any{"type": "integer", "description": "截止时间 ms 含边界（可选）"},
@@ -672,6 +718,45 @@ func (g *Gateway) invokeOrgSearch(ctx context.Context, tenantID int64, _ string,
 	return okText(res)
 }
 
+// invokeMe me 执行：零参数——闭包按调用者 uid 取自己的通讯录行（身份面，2026-12-16）
+func (g *Gateway) invokeMe(ctx context.Context, tenantID int64, uid string, _ json.RawMessage) (any, *rpcError) {
+	if g.opts.OrgUserByUID == nil {
+		return nil, rpcErr(codeUnknownTool, "me 未装配（org 域不可用）")
+	}
+	res, err := g.opts.OrgUserByUID(ctx, tenantID, uid)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
+// invokeUserGet user_get 执行：uid 必填且须 uuid 串（非法 uuid 在 PG 会报 22P02
+// 变 500，提前拦成参数错）；找不到人由域服务回用户不存在
+func (g *Gateway) invokeUserGet(ctx context.Context, tenantID int64, _ string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		UID string `json:"uid"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.UID == "" {
+		return nil, rpcErr(codeInvalidParams, "uid 必填")
+	}
+	if uuid.Validate(args.UID) != nil {
+		return nil, rpcErr(codeInvalidParams, "uid 须是 uuid 串（用 im_convs/im_history/conv_members 的 uid）")
+	}
+	if g.opts.OrgUserByUID == nil {
+		return nil, rpcErr(codeUnknownTool, "user_get 未装配（org 域不可用）")
+	}
+	res, err := g.opts.OrgUserByUID(ctx, tenantID, args.UID)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
 // invokeImConvs im_convs 执行：query 过滤在闭包内（服务端无对应参数）
 func (g *Gateway) invokeImConvs(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
@@ -728,6 +813,29 @@ func (g *Gateway) invokeImSearch(ctx context.Context, _ int64, uid string, raw j
 		Keyword: args.Keyword, ConvID: args.ConvID, FromUID: args.FromUID, Type: args.Type,
 		FromTS: args.FromTS, ToTS: args.ToTS, Cursor: args.Cursor, Limit: args.Limit,
 	})
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
+// invokeConvMembers conv_members 执行：成员校验在域服务（非成员 3019 拒）
+func (g *Gateway) invokeConvMembers(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		ConvID int64 `json:"conv_id"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.ConvID <= 0 {
+		return nil, rpcErr(codeInvalidParams, "conv_id 必填（正整数）")
+	}
+	if g.opts.ConvMembers == nil {
+		return nil, rpcErr(codeUnknownTool, "conv_members 未装配（message 域不可用）")
+	}
+	res, err := g.opts.ConvMembers(ctx, uid, args.ConvID)
 	if err != nil {
 		return errText(err.Error()), nil
 	}

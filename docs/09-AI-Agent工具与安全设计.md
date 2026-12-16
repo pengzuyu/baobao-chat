@@ -80,6 +80,9 @@
 | im_convs | 列我的会话（人名→conv_id 反查入口） | 低 | 全模式自动 | OBO `im:conv:read` |
 | im_search | 跨会话搜索我可见的历史消息 | 低 | 全模式自动 | OBO `im:message:search` |
 | org_search | 通讯录搜人（工号/姓名/拼音） | 低 | 全模式自动 | OBO `org:directory:read` |
+| me | 取本人资料（uid/姓名/工号/部门路径——身份面 **2026-12-16** 补：agent 此前不知道自己服务的用户是谁，im_history 分不清哪条是自己说的、im_search 的 from_uid 无从填；零参数） | 低 | 全模式自动 | —（低敏只读不设点） |
+| user_get | 按 uid 取同事资料（uid→姓名/工号/部门路径/主部门 id；org_search 的反向——uid 来自 im_convs/im_history 发送人/conv_members/presences） | 低 | 全模式自动 | —（同上） |
+| conv_members | 列会话成员（uid/姓名/群角色/入群时间；成员校验在域服务，非成员 3019） | 低 | 全模式自动 | —（同上） |
 | kb_spaces / kb_nodes | 知识库空间与目录树浏览 | 低 | 全模式自动 | OBO `kb:read` |
 | calendar_query | 查工作日历（工作日/休息日/节假日三态） | 低 | 全模式自动 | OBO `calendar:read` |
 | file_list | 列我的云盘/会话文件元数据 | 低 | 全模式自动 | OBO `file:read` |

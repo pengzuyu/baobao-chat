@@ -180,6 +180,10 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         "read_file" | "list_dir" | "glob" | "glob_files" | "grep_files"
         | "kb_query" | "doc_read" | "im_history" | "mail_read" | "org_search" | "im_convs"
         | "im_search" | "kb_spaces" | "kb_nodes" | "calendar_query" | "file_list" | "presences"
+        // 身份面三件（2026-12-16，mcpgw 供给；低风险只读、无 scope）：me=本人资料、
+        // user_get=uid→名片（org_search 只认姓名/工号，uid 反向靠它）、conv_members=
+        // 会话成员——漏登记会落兜底任意命令档（确认档逐次弹卡、风险级误标中危）
+        | "me" | "user_get" | "conv_members"
         | "schedule_list"
         // 工作台自省四件（2026-11-25）：插件自省 list_plugins + 项目清单/采纳/会话
         // 检索——纯本机读，只读档全档自动（use_project 本身不落盘，采纳后的写
@@ -1077,11 +1081,15 @@ mod tests {
                 );
             }
         }
-        // 只读全名：全档自动（归一化缺失时 ask 档曾被过度确认）
+        // 只读全名：全档自动（归一化缺失时 ask 档曾被过度确认）；身份面三件
+        // （2026-12-16 me/user_get/conv_members）同登记—漏项会落兜底档
         for tool in [
             "mcp.corp.kb_query",
             "mcp.corp.im_history",
             "mcp.corp.mail_read",
+            "mcp.corp.me",
+            "mcp.corp.user_get",
+            "mcp.corp.conv_members",
         ] {
             for mode in MODES {
                 assert!(

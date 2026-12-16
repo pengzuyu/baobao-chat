@@ -86,6 +86,11 @@ type Options struct {
 
 	// OrgSearch 通讯录搜人（org 域注入：工号/姓名/拼音模糊；全员可见口径）
 	OrgSearch func(ctx context.Context, tenantID int64, q string, limit int) (any, error)
+	// OrgUserByUID 按 uid 取用户面通讯录行（org 域注入：me / user_get 两工具共用——
+	// 全员可见口径同 /org/users，只回本租户启用中账号；防线三在域服务）
+	OrgUserByUID func(ctx context.Context, tenantID int64, uid string) (any, error)
+	// ConvMembers 会话成员清单（message 域注入：成员校验在域服务，非成员 3019 拒）
+	ConvMembers func(ctx context.Context, uid string, convID int64) (any, error)
 	// ImConvs 我的会话列表（message 域注入：按成员身份聚合；query 可选名称过滤）
 	ImConvs func(ctx context.Context, uid string, query string) (any, error)
 	// ImSearch 全局消息搜索（message 域注入：仅本人可见会话；SearchParams 的 mcpgw 投影）

@@ -42,6 +42,8 @@ type fixture struct {
 	mailSends      []map[string]any
 	// B1 只读九件的调用记录
 	orgSearches   []map[string]any
+	orgUserByUID  []map[string]any
+	convMembers   []map[string]any
 	imConvsCalls  []map[string]any
 	imSearchCalls []map[string]any
 	docReads      []map[string]any
@@ -119,6 +121,14 @@ func newFixture(t *testing.T) *fixture {
 		OrgSearch: func(_ context.Context, tenantID int64, q string, limit int) (any, error) {
 			f.orgSearches = append(f.orgSearches, map[string]any{"tenant": tenantID, "q": q, "limit": limit})
 			return []map[string]any{{"uid": testUID12, "display_name": "张三", "employee_no": "E001", "org_path": "/公司/研发部"}}, nil
+		},
+		OrgUserByUID: func(_ context.Context, tenantID int64, uid string) (any, error) {
+			f.orgUserByUID = append(f.orgUserByUID, map[string]any{"tenant": tenantID, "uid": uid})
+			return map[string]any{"uid": uid, "display_name": "李四", "employee_no": "E002", "org_path": "/公司/研发部/平台组", "dept_id": "7"}, nil
+		},
+		ConvMembers: func(_ context.Context, uid string, convID int64) (any, error) {
+			f.convMembers = append(f.convMembers, map[string]any{"uid": uid, "conv_id": convID})
+			return map[string]any{"items": []map[string]any{{"uid": testUID12, "displayName": "张三", "role": 1}}, "has_more": false}, nil
 		},
 		ImConvs: func(_ context.Context, uid string, query string) (any, error) {
 			f.imConvsCalls = append(f.imConvsCalls, map[string]any{"uid": uid, "query": query})
@@ -250,8 +260,8 @@ func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 18 {
-		t.Fatalf("供给应为 18 工具（六件+B1 九件+B2 doc_write+B4 群管理两件）: %d 项", len(tools))
+	if len(tools) != 21 {
+		t.Fatalf("供给应为 21 工具（六件+B1 九件+身份面三件+B2 doc_write+B4 群管理两件）: %d 项", len(tools))
 	}
 	// 风险级与 09 篇 §3.1 权威表逐项对齐（客户端 gate 按此分档）
 	want := map[string]string{
@@ -261,6 +271,8 @@ func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 		"kb_spaces": "low", "kb_nodes": "low", "calendar_query": "low",
 		"file_list": "low", "presences": "low", "doc_write": "high",
 		"group_create": "high", "group_invite": "high",
+		// 身份面三件（2026-12-16）：只读、无 scope
+		"me": "low", "user_get": "low", "conv_members": "low",
 	}
 	got := map[string]string{}
 	for _, tl := range tools {
@@ -290,6 +302,8 @@ func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
 		"kb_spaces": true, "kb_nodes": true, "calendar_query": true,
 		"file_list": true, "presences": true, "doc_write": false,
 		"group_create": false, "group_invite": false,
+		// 身份面三件（2026-12-16）：me/user_get/conv_members 均只读
+		"me": true, "user_get": true, "conv_members": true,
 	}
 	got := map[string]bool{}
 	for _, tl := range tools {
@@ -301,8 +315,8 @@ func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
 			t.Fatalf("%s readOnlyHint 应为 %v，得到 %v（全集: %v）", name, ro, got[name], got)
 		}
 	}
-	if len(got) != 18 {
-		t.Fatalf("应逐工具下发 readOnlyHint（18 项），得到 %d", len(got))
+	if len(got) != 21 {
+		t.Fatalf("应逐工具下发 readOnlyHint（21 项），得到 %d", len(got))
 	}
 }
 
@@ -342,8 +356,8 @@ func TestTrialGatedKbToolsHidden(t *testing.T) {
 	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":30,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 14 {
-		t.Fatalf("收口后供给应为 14 工具（18-kb 四件）: %d 项", len(tools))
+	if len(tools) != 17 {
+		t.Fatalf("收口后供给应为 17 工具（21-kb 四件）: %d 项", len(tools))
 	}
 	for _, tl := range tools {
 		name := tl.(map[string]any)["name"].(string)
@@ -702,6 +716,53 @@ func TestCallImConvsAndSearch(t *testing.T) {
 	}
 	if len(f.imSearchCalls) != 1 || f.imSearchCalls[0]["keyword"] != "报销" || f.imSearchCalls[0]["conv_id"] != int64(5) {
 		t.Fatalf("ImSearch 参数: %+v", f.imSearchCalls)
+	}
+}
+
+// 身份面三件（2026-12-16）：me 取调用者本人、user_get 按 uid 且拦非 uuid 串、
+// conv_members 校验 conv_id——三件均低风险只读、无 scope（见 TestScopeRegistry）
+func TestCallIdentityTools(t *testing.T) {
+	f := newFixture(t)
+	tok := f.mint(t, testUID9, false)
+	// me：零参数，闭包收到的 uid 必须是调用者本人
+	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"me","arguments":{}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("me 应成功: %v", res)
+	}
+	if len(f.orgUserByUID) != 1 || f.orgUserByUID[0]["uid"] != testUID9 {
+		t.Fatalf("me 应取调用者本人: %+v", f.orgUserByUID)
+	}
+	// user_get：缺 uid / 非 uuid → -32602；合法 uid 透传
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"user_get","arguments":{}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("缺 uid 应 -32602: %v", c)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"user_get","arguments":{"uid":"李四"}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("非 uuid 的 uid 应 -32602: %v", c)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"user_get","arguments":{"uid":"`+testUID12+`"}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("user_get 应成功: %v", res)
+	}
+	if len(f.orgUserByUID) != 2 || f.orgUserByUID[1]["uid"] != testUID12 {
+		t.Fatalf("user_get 应透传目标 uid: %+v", f.orgUserByUID)
+	}
+	// conv_members：缺 conv_id → -32602；合法 conv_id 透传
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"conv_members","arguments":{}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("缺 conv_id 应 -32602: %v", c)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"conv_members","arguments":{"conv_id":5}}}`, tok)
+	res := decode(t, rec)["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("conv_members 应成功: %v", res)
+	}
+	if text := res["content"].([]any)[0].(map[string]any)["text"].(string); !strings.Contains(text, "张三") {
+		t.Fatalf("conv_members 结果应含成员姓名: %s", text)
+	}
+	if len(f.convMembers) != 1 || f.convMembers[0]["conv_id"] != int64(5) || f.convMembers[0]["uid"] != testUID9 {
+		t.Fatalf("conv_members 参数: %+v", f.convMembers)
 	}
 }
 

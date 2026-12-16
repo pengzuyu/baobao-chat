@@ -156,6 +156,16 @@ func (g *Gateway) handleCall(r *http.Request, claims *authjwt.Claims, params jso
 	case "org_search":
 		res, err := g.invokeOrgSearch(r.Context(), tenant, uid, p.Arguments)
 		return res, err
+	// 身份面三件（2026-12-16）：me/user_get 取本人与同事资料，conv_members 列会话成员
+	case "me":
+		res, err := g.invokeMe(r.Context(), tenant, uid, p.Arguments)
+		return res, err
+	case "user_get":
+		res, err := g.invokeUserGet(r.Context(), tenant, uid, p.Arguments)
+		return res, err
+	case "conv_members":
+		res, err := g.invokeConvMembers(r.Context(), tenant, uid, p.Arguments)
+		return res, err
 	case "im_convs":
 		res, err := g.invokeImConvs(r.Context(), tenant, uid, p.Arguments)
 		return res, err

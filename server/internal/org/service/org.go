@@ -195,6 +195,51 @@ type DirectoryFilter struct {
 	Limit     int
 }
 
+// deptMeta 部门 id→名字/父链（org_path 计算用；flattenDepts 的展平产物）
+type deptMeta struct {
+	name   string
+	parent int64
+}
+
+// flattenDepts ListTree 嵌套树展平为 id→(name,parent)（一次深度遍历；重复 id 保首见）
+func flattenDepts(tree []orgapi.DeptNode) map[int64]deptMeta {
+	depts := make(map[int64]deptMeta)
+	var walk func(n orgapi.DeptNode, parentID int64)
+	walk = func(n orgapi.DeptNode, parentID int64) {
+		if _, dup := depts[n.ID]; dup {
+			return
+		}
+		depts[n.ID] = deptMeta{name: n.Name, parent: parentID}
+		for _, c := range n.Children {
+			walk(c, n.ID)
+		}
+	}
+	for _, r := range tree {
+		walk(r, 0)
+	}
+	return depts
+}
+
+// orgPathOf 部门 id → 「根/子/叶」路径（沿父链回溯后反转以 / 连接；未挂部门/断链=空串）
+func orgPathOf(depts map[int64]deptMeta, deptID int64) string {
+	var names []string
+	cur, visited := deptID, map[int64]bool{}
+	for cur != 0 && !visited[cur] {
+		visited[cur] = true
+		d, ok := depts[cur]
+		if !ok {
+			break
+		}
+		names = append(names, d.name)
+		cur = d.parent
+	}
+	// names 目前 dept→root，反转成 root→dept 后以 / 连接
+	for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+		names[i], names[j] = names[j], names[i]
+	}
+	return strings.Join(names, "/")
+}
+
 // UserDirectorySearch 登录页搜人（预登录公开）：薄委托共享内核，剥 uid 出公开卡片。
 func (s *Service) UserDirectorySearch(ctx context.Context, tenantID int64, q, cursor string, limit int) ([]UserCard, string, error) {
 	rows, next, err := s.directory(ctx, tenantID, DirectoryFilter{Q: q, Cursor: cursor, Limit: limit})
@@ -211,6 +256,41 @@ func (s *Service) UserDirectorySearch(ctx context.Context, tenantID int64, q, cu
 // DirectoryUsers 用户面通讯录检索（登录后；含 uid + 部门/未分组过滤）。
 func (s *Service) DirectoryUsers(ctx context.Context, tenantID int64, f DirectoryFilter) ([]DirectoryUser, string, error) {
 	return s.directory(ctx, tenantID, f)
+}
+
+// DirectoryUserByUID 按 uid 取用户面通讯录行（me / user_get 工具，2026-12-16）：
+// 与 DirectoryUsers 同口径（仅启用中人类账号，org_path 按主部门算），但单个用户
+// 直接取行，不做全量扫描。跨租户/非启用/不存在 → orgapi.ErrUserNotFound。
+func (s *Service) DirectoryUserByUID(ctx context.Context, tenantID int64, uid string) (*DirectoryUser, error) {
+	u, err := s.repo.GetUser(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	// 租户隔离与可见口径同 directory()：只回本租户启用中的人类账号
+	if u.TenantID != tenantID || u.Type != orgapi.UserTypeHuman || u.Status != orgapi.UserStatusActive {
+		return nil, orgapi.ErrUserNotFound
+	}
+	_, primary, err := s.UserDeptIDsOf(ctx, tenantID, uid)
+	if err != nil {
+		return nil, err
+	}
+	deptID, orgPath := "", ""
+	if primary != 0 {
+		tree, terr := s.repo.ListTree(ctx, tenantID)
+		if terr != nil {
+			return nil, terr
+		}
+		deptID = strconv.FormatInt(primary, 10)
+		orgPath = orgPathOf(flattenDepts(tree), primary)
+	}
+	return &DirectoryUser{
+		UID:        u.ID,
+		EmployeeNo: u.EmployeeNo,
+		Name:       u.DisplayName,
+		OrgPath:    orgPath,
+		DeptID:     deptID,
+		Signature:  u.Signature,
+	}, nil
 }
 
 // directory 共享内核：q 命中 工号/姓名/拼音全拼/拼音首字母（不区分大小写）；
@@ -231,46 +311,12 @@ func (s *Service) directory(ctx context.Context, tenantID int64, f DirectoryFilt
 	}
 
 	// 部门 id→名字/父链（ListTree 嵌套树展平，一次深度遍历）
-	type deptMeta struct {
-		name   string
-		parent int64
-	}
-	depts := make(map[int64]deptMeta)
-	var walk func(n orgapi.DeptNode, parentID int64)
-	walk = func(n orgapi.DeptNode, parentID int64) {
-		if _, dup := depts[n.ID]; dup {
-			return
-		}
-		depts[n.ID] = deptMeta{name: n.Name, parent: parentID}
-		for _, c := range n.Children {
-			walk(c, n.ID)
-		}
-	}
 	tree, err := s.repo.ListTree(ctx, tenantID)
 	if err != nil {
 		return nil, "", err
 	}
-	for _, r := range tree {
-		walk(r, 0)
-	}
-	orgPath := func(deptID int64) string {
-		var names []string
-		cur, visited := deptID, map[int64]bool{}
-		for cur != 0 && !visited[cur] {
-			visited[cur] = true
-			d, ok := depts[cur]
-			if !ok {
-				break
-			}
-			names = append(names, d.name)
-			cur = d.parent
-		}
-		// names 目前 dept→root，反转成 root→dept 后以 / 连接
-		for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
-			names[i], names[j] = names[j], names[i]
-		}
-		return strings.Join(names, "/")
-	}
+	depts := flattenDepts(tree)
+	orgPath := func(deptID int64) string { return orgPathOf(depts, deptID) }
 
 	// 用户→部门集 + 主部门（按部门聚合成员，primary 优先；部门集兼做
 	// deptID 过滤与「未分组」判定）

@@ -763,6 +763,25 @@ func main() {
 			})
 			return rows, err
 		},
+		// me / user_get（2026-12-16）：按 uid 取通讯录行——口径同 /org/users
+		// （只回本租户启用中账号；org_path 按主部门算）
+		OrgUserByUID: func(ctx context.Context, tenantID int64, uid string) (any, error) {
+			return orgMod.DirectoryAPI().DirectoryUserByUID(ctx, tenantID, uid)
+		},
+		// conv_members（2026-12-16）：成员清单（ListMembers 内部 GetConvDetail 成员校验=非成员 3019）
+		ConvMembers: func(ctx context.Context, uid string, convID int64) (any, error) {
+			rows, err := msgMod.API().ListMembers(ctx, uid, convID)
+			if err != nil {
+				return nil, err
+			}
+			// 大群截断（与已读面板 OQ-B04 的 200 人口径一致）：500 行成员在 agent
+			// 上下文里没有用处——member_count/has_more 让它知道被截了
+			total := len(rows)
+			if total > 200 {
+				rows = rows[:200]
+			}
+			return map[string]any{"items": rows, "member_count": total, "has_more": total > 200}, nil
+		},
 		// im_convs：会话列表（agent 反查 conv_id 的入口；query 在此过滤——
 		// 服务端无对应参数，单聊对端名经 PeerUID 无名，暂按会话名+摘要包含匹配）
 		ImConvs: func(ctx context.Context, uid string, query string) (any, error) {

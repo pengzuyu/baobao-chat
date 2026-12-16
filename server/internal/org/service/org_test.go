@@ -3,6 +3,7 @@ package orgservice
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -181,4 +182,37 @@ func TestDirectoryUsers(t *testing.T) {
 		t.Fatalf("未分组+首字母 ww 应王五: %+v", ungQ)
 	}
 	_ = ww
+}
+
+// TestDirectoryUserByUID me/user_get 工具底座：按 uid 取通讯录行（org_path 按主
+// 部门算）；跨租户/禁用/不存在一律 ErrUserNotFound（与 directory() 可见口径同）
+func TestDirectoryUserByUID(t *testing.T) {
+	r := orgrepo.NewMemory()
+	ctx := context.Background()
+	root, _ := r.CreateDept(ctx, 1, 0, "总公司", 0)
+	tech, _ := r.CreateDept(ctx, 1, root.ID, "技术部", 0)
+	zs, _ := r.CreateUser(ctx, orgapi.User{TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: "zhangsan", DisplayName: "张三", Status: 1})
+	_ = r.AttachUser(ctx, 1, zs.ID, tech.ID, true)
+	disabled, _ := r.CreateUser(ctx, orgapi.User{TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: "lisi", DisplayName: "李四", Status: 0})
+	other, _ := r.CreateUser(ctx, orgapi.User{TenantID: 2, Type: orgapi.UserTypeHuman, EmployeeNo: "wangwu", DisplayName: "王五", Status: 1})
+	svc := New(r)
+
+	// 命中：uid/工号/姓名/部门路径/主部门 id/签名
+	row, err := svc.DirectoryUserByUID(ctx, 1, zs.ID)
+	if err != nil {
+		t.Fatalf("按 uid 取行应成功: %v", err)
+	}
+	if row.UID != zs.ID || row.EmployeeNo != "zhangsan" || row.Name != "张三" {
+		t.Fatalf("行内容不符: %+v", row)
+	}
+	if row.OrgPath != "总公司/技术部" || row.DeptID != strconv.FormatInt(tech.ID, 10) {
+		t.Fatalf("部门路径/主部门应按挂靠算: %+v", row)
+	}
+
+	// 未找到 / 非启用 / 跨租户 → ErrUserNotFound（不泄露存在性）
+	for _, uid := range []string{"0197a2d0-0000-7000-8000-000000000000", disabled.ID, other.ID} {
+		if _, err := svc.DirectoryUserByUID(ctx, 1, uid); !errors.Is(err, orgapi.ErrUserNotFound) {
+			t.Fatalf("uid=%s 应 ErrUserNotFound: %v", uid, err)
+		}
+	}
 }
