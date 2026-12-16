@@ -28,6 +28,33 @@ const LIST_RE = /^(\s*)([-*]|\d+[.)])\s+(.*)$/;
 /** 表格分隔行单元格（:--- / :--: / ---:）→ 对齐方式 */
 const ALIGN_RE = /^(:?)(-{2,})(:?)$/;
 
+/** 表格行切单元格：按**未转义**的 `|` 切，并把 `\|` 还原成字面竖线（GFM 口径——
+ * 单元格内容里的竖线必须写 `\|`，行内码内的竖线同样要转义）。原先裸 `split('|')`
+ * 会把 `\|` 当分隔符切开：单元格数目超出表头、内容右移、行内码跨两格露 `\`
+ * （2026-12-16 报修：`owner==我 \|\| shared` 让「做法」列被劈成三段）。
+ * 已知边界：只认 `\|`，其余反斜杠（Windows 路径、正则转义）原样保留。 */
+function splitRow(line: string): string[] {
+  const cells: string[] = [];
+  let cur = '';
+  for (let j = 0; j < line.length; j += 1) {
+    const ch = line[j];
+    if (ch === '\\' && line[j + 1] === '|') {
+      cur += '|';
+      j += 1;
+    } else if (ch === '|') {
+      cells.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur);
+  // 行首尾的竖线只是表格边框：去掉首空段与尾空段（行尾允许带空格）
+  if (cells.length > 0 && cells[0].trim() === '') cells.shift();
+  if (cells.length > 0 && cells[cells.length - 1].trim() === '') cells.pop();
+  return cells.map((c) => c.trim());
+}
+
 function cellAlign(c: string): 'left' | 'center' | 'right' | null {
   const m = ALIGN_RE.exec(c);
   if (!m) return null;
@@ -94,7 +121,7 @@ function renderBlocks(lines: string[], keyPrefix: string, blockImages = false): 
       const raw: string[][] = [];
       let aligns: ('left' | 'center' | 'right')[] | null = null;
       while (i < lines.length && TABLE_RE.test(lines[i])) {
-        const cells = lines[i].split('|').slice(1, -1).map((c) => c.trim());
+        const cells = splitRow(lines[i]);
         if (raw.length <= 1 && cells.length > 0 && cells.every((c) => ALIGN_RE.test(c))) {
           aligns = cells.map((c) => cellAlign(c) ?? 'left');
         } else {

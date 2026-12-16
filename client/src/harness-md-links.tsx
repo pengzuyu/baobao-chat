@@ -8,6 +8,8 @@
  *    加粗内行内码/裸 URL 可见、`2*3*4` 不误判、伪协议递归后仍拒绝。
  * D. `file://` 本机文件链接（2026-12-27 报修）：`[名](file:///abs)` 原先 safeHref/
  *    parsePathToken 两头都不认，整段露 markdown 语法 → 剥协议头当本机路径（芯片/路径原文）。
+ * E. 表格单元格内转义竖线（2026-12-16 报修）：`\|` 被裸 split('|') 当分隔符切开 →
+ *    单元格数与表头不符、内容右移；修=按未转义竖线切并还原 `\|`。
  * 直挂 MarkdownText（无 WorkspaceProvider=路径不可定位，不影响链接断言），断言挂载后自动跑。
  */
 import { useEffect, useRef } from 'react';
@@ -57,6 +59,14 @@ const FILE_CASES = [
   'localhost 主机段：[a.md](file://localhost/Users/x/a.md) 归一。',
   'Windows 盘符：[C盘.txt](file:///C:/Users/x/C盘.txt) 去前导斜杠。',
   '反例：[空头](file://) 保持原文不动。',
+].join('\n');
+
+/** E. 表格单元格内转义竖线（2026-12-16 报修：`owner==我 \|\| shared` 把「做法」列劈成三段） */
+const TABLE_CASES = [
+  '| 方案 | 做法 | 代价 |',
+  '|---|---|---|',
+  '| **A. 数据源共享标记** | `InstanceStore` 加 `shared` 字段，`allFor` 返回 `owner==我 \\|\\| shared`；数据源列表加「共享给全员」开关 | 4 个 Store 的 InstanceDef + allFor 一处 |',
+  '| **B. 令牌带回** | 令牌仍属于人 | 概念绕回去 |',
 ].join('\n');
 
 /** host 内取 href 恰为指定值的锚 */
@@ -155,6 +165,19 @@ function App() {
       log(`D3 Windows 盘符去前导斜杠: ${dCodes.includes('C:/Users/x/C盘.txt') ? '✅' : '❌'}`);
       log(`D4 file:// 裸协议头保持原文: ${dText.includes('[空头](file://)') ? '✅' : '❌'}`);
 
+      // E. 表格内转义竖线：`\|` 还原成字面竖线，单元格数目与表头一致、内容不右移
+      const e = document.querySelector('[data-testid=e-host]')!;
+      const ths = e.querySelectorAll('th');
+      const trs = Array.from(e.querySelectorAll('tbody tr'));
+      const tdCounts = trs.map((r) => r.querySelectorAll('td').length);
+      log(`E1 表头三列: ${ths.length === 3 ? '✅' : `❌ ${ths.length}`}`);
+      log(`E2 每行三格: ${tdCounts.length === 2 && tdCounts.every((n) => n === 3) ? '✅' : `❌ ${JSON.stringify(tdCounts)}`}`);
+      const eCodes = Array.from(e.querySelectorAll('tbody td code')).map((x) => x.textContent ?? '');
+      log(`E3 转义竖线还原: ${eCodes.includes('owner==我 || shared') ? '✅' : `❌ codes=${JSON.stringify(eCodes)}`}`);
+      log(`E4 无残留反斜杠: ${!(e.textContent ?? '').includes('\\') ? '✅' : '❌'}`);
+      const e5 = (trs[1]?.querySelectorAll('td')[2]?.textContent ?? '').trim();
+      log(`E5 内容不右移: ${e5 === '概念绕回去' ? '✅' : `❌ 「${e5}」`}`);
+
       log('走查完成');
     }, 300);
   }, []);
@@ -182,6 +205,12 @@ function App() {
         <h5>D. file:// 本机文件链接（剥协议头按路径渲染）</h5>
         <div data-testid="d-host">
           <MarkdownText text={FILE_CASES} />
+        </div>
+      </div>
+      <div className="panel">
+        <h5>E. 表格单元格内转义竖线（`\|` 还原）</h5>
+        <div data-testid="e-host">
+          <MarkdownText text={TABLE_CASES} />
         </div>
       </div>
       <pre id="log" />
