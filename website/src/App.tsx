@@ -389,6 +389,7 @@ function Footer() {
       <div className="container">
         <div className="footer-inner">
           <span>© {new Date().getFullYear()} BaobaoChat · 企业协作工作台</span>
+          <span>Baobao 读作「包包」（bāo bāo）· 取自《喜羊羊与灰太狼》里的「包包大人」</span>
           <span>私有化部署 · 数据留在内网 · 内部使用</span>
         </div>
       </div>

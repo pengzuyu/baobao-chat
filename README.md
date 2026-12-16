@@ -8,6 +8,8 @@
 
 `MIT License` · `Windows / macOS / Linux` · `Docker Compose / Kubernetes`
 
+**Baobao 读作「包包」（bāo bāo）** —— 不是「宝宝」，见[名字由来](#名字由来)
+
 </div>
 
 ---
@@ -174,6 +176,12 @@ docker compose ps
 
 产品名、标语、logo、邮箱域全部收敛在 [`brand/`](brand/README.md)：改一个目录、跑一条生成命令，
 即可换成自己公司的品牌（MIT 协议允许，含商用与内网分发）。
+
+## 名字由来
+
+**Baobao** 就是中文的「包包」，读 **bāo bāo**。
+
+名字来自国产动画《喜羊羊与灰太狼》里的「包包大人」——作者家里那位自称「包包大人」，产品名就这么定下了。
 
 ## 贡献与反馈
 

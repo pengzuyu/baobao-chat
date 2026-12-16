@@ -8,6 +8,8 @@ Team chat · Directory · Knowledge base · A locally-executed AI agent · Plugi
 
 `MIT License` · `Windows / macOS / Linux` · `Docker Compose / Kubernetes`
 
+**"Baobao" is pronounced "bao-bao"** — Chinese 包包 (bāo bāo, "little bag"), not "baby". See [About the name](#about-the-name).
+
 [中文 README](README.md)
 
 </div>
@@ -113,6 +115,12 @@ See [deploy/compose/README.md](deploy/compose/README.md) for the full walkthroug
 
 Design documents (Chinese) live in [`docs/`](docs/); the index and reading paths are in the
 [中文 README](README.md#设计文档).
+
+## About the name
+
+**Baobao** is the Chinese word 包包 (pinyin **bāo bāo**) — literally "little bag", and definitely not "baby".
+
+The name comes from 包包大人 (Lord Baobao), a character in the Chinese animated series *Pleasant Goat and Big Big Wolf* (喜羊羊与灰太狼). The author's wife calls herself 包包大人, and the product name stuck.
 
 ## White-label
 
