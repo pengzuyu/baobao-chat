@@ -462,6 +462,12 @@ pub(crate) fn connect(
         let _ = tcp.set_nodelay(true);
         return Ok(Conn::Plain(tcp));
     }
+    // 握手期的读写超时必须在进入握手前就设好：handshake 靠每个轮询片回来一次
+    // 才能查预算与取消旗。此前只在请求期（exchange_inner 的 set_timeouts）设，
+    // 对端握手半途停发（连接 ESTABLISHED 却再无字节）时 read 永久阻塞——30s 预算
+    // 与用户停止都到不了（真机 sess_60980069 就这样卡死）。
+    let _ = tcp.set_read_timeout(Some(POLL_SLICE));
+    let _ = tcp.set_write_timeout(Some(WRITE_TIMEOUT));
     let config = match tls {
         Some(c) => Arc::clone(c),
         None => default_tls_config(),
@@ -1529,5 +1535,37 @@ u302HHahi4L183Bxfi5ZPTft1Bcixn2XrNIwTJNyqxmbFOvFXH13oKdQ
         assert!(err.is_retryable());
         assert!(err.to_string().contains("不是 HTTPS"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5), "应快速失败");
+    }
+
+    /// 对端建连后握手半途停发（连接 ESTABLISHED 却再无字节；真机 sess_60980069
+    /// 就这样卡了 11 分钟+）→ 必须在握手预算内报「TLS 握手超时」归「连不上」。
+    /// 此前握手期没设读超时，read 永久阻塞，预算与取消旗都到不了。
+    #[test]
+    fn tls_handshake_stall_times_out_within_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 黑洞服务端：收下连接后一个字节都不回，也不关
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(sock);
+        });
+        let base = parse_base_url(&format!("https://127.0.0.1:{port}")).unwrap();
+        let started = Instant::now();
+        let err = connect(
+            &base,
+            Duration::from_secs(2),
+            None,
+            Some(&trusting_config()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectFailed, "{err}");
+        assert!(err.is_retryable());
+        assert!(err.to_string().contains("TLS 握手超时"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "应在预算附近失败：{:?}",
+            started.elapsed()
+        );
     }
 }
