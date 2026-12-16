@@ -166,6 +166,18 @@ func (g *Gateway) handleCall(r *http.Request, claims *authjwt.Claims, params jso
 	case "conv_members":
 		res, err := g.invokeConvMembers(r.Context(), tenant, uid, p.Arguments)
 		return res, err
+	case "conv_open":
+		res, err := g.invokeConvOpen(r.Context(), tenant, uid, p.Arguments)
+		return res, err
+	case "im_recall":
+		res, err := g.invokeImRecall(r.Context(), tenant, uid, p.Arguments)
+		return res, err
+	case "im_edit":
+		res, err := g.invokeImEdit(r.Context(), tenant, uid, p.Arguments)
+		return res, err
+	case "file_download":
+		res, err := g.invokeFileDownload(r.Context(), tenant, uid, p.Arguments)
+		return res, err
 	case "im_convs":
 		res, err := g.invokeImConvs(r.Context(), tenant, uid, p.Arguments)
 		return res, err

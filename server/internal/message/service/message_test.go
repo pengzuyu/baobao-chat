@@ -294,6 +294,41 @@ func TestListMessages(t *testing.T) {
 	}
 }
 
+// TestListMessagesBefore agent 读历史前翻（im_history before_seq，2026-12-16）：
+// seq<before 的最新 limit 条、升序返回；页满时再往前不重叠；无更早=空集
+func TestListMessagesBefore(t *testing.T) {
+	svc, _, _ := seedFixture(t, Options{})
+	ctx := context.Background()
+	for i := 1; i <= 5; i++ {
+		_, _ = svc.Send(ctx, "10001", textPayload(1, fmt.Sprintf("l-%d", i), "x"))
+	}
+	// 第一页：before=0 同 latest → 4,5（limit=2）
+	first, err := svc.ListMessagesBefore(ctx, 1, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 2 || first[0].Seq != 4 || first[1].Seq != 5 {
+		t.Fatalf("before=0 应回最新两条: %+v", first)
+	}
+	// 前翻：before=4 → 2,3（与上页不重叠）
+	prev, err := svc.ListMessagesBefore(ctx, 1, first[0].Seq, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prev) != 2 || prev[0].Seq != 2 || prev[1].Seq != 3 {
+		t.Fatalf("前翻应回 2,3: %+v", prev)
+	}
+	// 首页边界：before=2 → 仅 1 条（不越界、不报错）
+	head, _ := svc.ListMessagesBefore(ctx, 1, prev[0].Seq, 2)
+	if len(head) != 1 || head[0].Seq != 1 {
+		t.Fatalf("最早页应仅 seq=1: %+v", head)
+	}
+	// 再往前：空集
+	if empty, _ := svc.ListMessagesBefore(ctx, 1, 1, 2); len(empty) != 0 {
+		t.Fatalf("无更早消息应回空: %+v", empty)
+	}
+}
+
 // ── 文件消息（D06 阶段一）──
 
 // filePayload file/image 消息构造（body.file_id 字符串口径，与客户端一致）

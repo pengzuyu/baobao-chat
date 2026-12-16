@@ -419,6 +419,43 @@ func (p *Postgres) ListMessages(ctx context.Context, convID, after, before int64
 	return out, rows.Err()
 }
 
+// ListMessagesBefore 向前翻页：seq<before 的最新 N 条（倒序取再反转成升序；before≤0 同 latest）。
+// 2026-12-16 agent 历史前翻（im_history before_seq）
+func (p *Postgres) ListMessagesBefore(ctx context.Context, convID, before int64, limit int) ([]messageapi.Message, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	q := `SELECT ` + msgCols + ` FROM message WHERE conv_id=$1`
+	args := []any{convID}
+	if before > 0 {
+		args = append(args, before)
+		q += ` AND seq < $` + strconv.Itoa(len(args))
+	}
+	args = append(args, limit)
+	q += ` ORDER BY seq DESC LIMIT $` + strconv.Itoa(len(args))
+
+	rows, err := p.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []messageapi.Message{}
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
 // LastMessage 会话最后一条（按 seq；空会话返回 nil,nil）
 func (p *Postgres) LastMessage(ctx context.Context, convID int64) (*messageapi.Message, error) {
 	m, err := scanMessage(p.pool.QueryRow(ctx,

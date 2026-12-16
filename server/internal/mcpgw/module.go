@@ -69,11 +69,15 @@ type Options struct {
 	Verify func(ctx context.Context, token string) (*authjwt.Claims, error)
 	// KBQuery 知识库混合检索（kb 域注入：空间可见性按 uid 前置过滤=防线三）
 	KBQuery func(ctx context.Context, tenantID int64, uid string, spaceIDs []string, keyword string, topK int) (any, error)
-	// ImSend 消息发送（message 域注入：成员资格/敏感词/频率校验在域服务）
-	ImSend func(ctx context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage) (any, error)
+	// ImSend 消息发送（message 域注入：成员资格/敏感词/频率校验在域服务）。
+	// mentions/mentionAll/replyToSeq（2026-12-16）：agent 引用回复与 @人——@全体
+	// 仍需过群策略（域服务 3013 拒）；range 为端内渲染用，agent 不传（零值）
+	ImSend func(ctx context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage, mentions []string, mentionAll bool, replyToSeq int64) (any, error)
 	// ImHistory 会话历史读取（D18 §3.5 修订：agent 持 conv_id 自读上下文——含
-	// agent_card 结论提炼；成员校验+行摘要在闭包内，message 域注入）
-	ImHistory func(ctx context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error)
+	// agent_card 结论提炼；成员校验+行摘要在闭包内，message 域注入）。
+	// beforeSeq>0 = 前翻（取 seq<beforeSeq 的最新 limit 条），回 nextBefore>0 表示
+	// 还可能有更早（2026-12-16 前翻游标）
+	ImHistory func(ctx context.Context, tenantID int64, uid string, convID, beforeSeq int64, limit int) (lines []string, nextBefore int64, err error)
 	// FileUpload 文件上传（file 域注入：b64 已解码为流；去重/限长在域服务）
 	FileUpload func(ctx context.Context, tenantID int64, uid string, name, contentType string, convID int64, r io.Reader) (any, error)
 	// MailRead 邮件检索/读取（mail 域注入：本人邮箱归属=防线三；22 §4.7）
@@ -91,6 +95,15 @@ type Options struct {
 	OrgUserByUID func(ctx context.Context, tenantID int64, uid string) (any, error)
 	// ConvMembers 会话成员清单（message 域注入：成员校验在域服务，非成员 3019 拒）
 	ConvMembers func(ctx context.Context, uid string, convID int64) (any, error)
+	// ConvOpen 打开/新建单聊（message 域注入：type=1 同对成员已有则复用）
+	ConvOpen func(ctx context.Context, uid string, peerUID string) (any, error)
+	// ImRecall / ImEdit 按会话内 seq 撤回/编辑本人消息（msgID 解析与窗口校验
+	// （≤24h/≤5min）在装配层与域服务）；reason/text 为回显内容
+	ImRecall func(ctx context.Context, uid string, convID, seq int64, reason string) (any, error)
+	ImEdit   func(ctx context.Context, uid string, convID, seq int64, text string) (any, error)
+	// FileTicket 文件一次性下载票据（file 域注入：归属/可见性校验在域服务；
+	// 返回 120s 有效 URL——与 im_history 附件行同链）
+	FileTicket func(ctx context.Context, tenantID int64, uid string, fileID int64) (any, error)
 	// ImConvs 我的会话列表（message 域注入：按成员身份聚合；query 可选名称过滤）
 	ImConvs func(ctx context.Context, uid string, query string) (any, error)
 	// ImSearch 全局消息搜索（message 域注入：仅本人可见会话；SearchParams 的 mcpgw 投影）

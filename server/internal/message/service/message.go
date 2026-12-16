@@ -550,6 +550,23 @@ func (s *Service) ListMessages(ctx context.Context, convID, after, before int64,
 	return msgs, nil
 }
 
+// ListMessagesBefore 向前翻页：seq<before 的最新 limit 条（升序返回；before≤0 同 latest）
+func (s *Service) ListMessagesBefore(ctx context.Context, convID, before int64, limit int) ([]messageapi.Message, error) {
+	if _, err := s.repo.GetConversation(ctx, convID); err != nil {
+		return nil, errx.New(errx.CodeIMConvNotFound, "会话不存在")
+	}
+	msgs, err := s.repo.ListMessagesBefore(ctx, convID, before, limit)
+	if err != nil {
+		return nil, errx.From(err)
+	}
+	for i := range msgs {
+		if msgs[i].SenderName == "" {
+			msgs[i].SenderName = s.nameOf(msgs[i].SenderID)
+		}
+	}
+	return msgs, nil
+}
+
 // ListMessagesLatest 最新 N 条（首屏，order=-seq；升序返回供端内直接渲染）
 func (s *Service) ListMessagesLatest(ctx context.Context, convID int64, limit int) ([]messageapi.Message, error) {
 	if _, err := s.repo.GetConversation(ctx, convID); err != nil {

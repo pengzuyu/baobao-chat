@@ -228,6 +228,9 @@ type MessageService interface {
 	Forward(ctx context.Context, userID string, p ForwardPayload) (*ForwardResult, error)
 	// ListMessages 历史翻页/补洞（after<seq<before 升序，14 篇 §4.2）
 	ListMessages(ctx context.Context, convID, after, before int64, limit int) ([]Message, error)
+	// ListMessagesBefore 向前翻页：seq<before 的最新 limit 条（升序返回；before≤0 同 latest）
+	// ——agent 读历史（im_history before_seq，2026-12-16）
+	ListMessagesBefore(ctx context.Context, convID, before int64, limit int) ([]Message, error)
 	// ListMessagesLatest 最新 N 条（order=-seq 首屏拉取，D03 API-IM-04）
 	ListMessagesLatest(ctx context.Context, convID int64, limit int) ([]Message, error)
 	// ListUserConversations 会话列表（API-IM-02：按成员身份聚合 + 我的态）

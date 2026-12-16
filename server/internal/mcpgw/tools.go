@@ -82,16 +82,19 @@ func corpTools() []ToolDef {
 			// B2（2026-11-23）：msg_type 扩 file——云盘文件发到会话（file_share 并入
 			// 本工具，file 归属/未删校验走域 FileCheck 同链）
 			Name:        "im_send",
-			Description: "以发起用户身份发送消息到会话（text / agent_card / file）。file=把我的云盘文件发到会话（file_id 从 file_list 取）。高风险：外发影响他人且不可撤回；广播群目标会醒目提示。",
+			Description: "以发起用户身份发送消息到会话（text / agent_card / file）。file=把我的云盘文件发到会话（file_id 从 file_list 取）。可选 @成员（mentions）与引用回复（reply_to_seq）。高风险：外发影响他人且不可撤回；广播群目标会醒目提示。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"conv_id":  map[string]any{"type": "integer", "description": "目标会话 ID（必填）"},
-					"msg_type": map[string]any{"type": "string", "enum": []string{"text", "agent_card", "file"}, "description": "消息类型"},
-					"text":     map[string]any{"type": "string", "description": "msg_type=text 时的正文（≤5000 字）"},
-					"card":     map[string]any{"type": "object", "description": "msg_type=agent_card 时的卡片体（08 篇）"},
-					"file_id":  map[string]any{"type": "integer", "description": "msg_type=file 时的云盘文件 ID（必填）"},
-					"name":     map[string]any{"type": "string", "description": "msg_type=file 时的展示文件名（可选，缺省 file）"},
+					"conv_id":      map[string]any{"type": "integer", "description": "目标会话 ID（必填）"},
+					"msg_type":     map[string]any{"type": "string", "enum": []string{"text", "agent_card", "file"}, "description": "消息类型"},
+					"text":         map[string]any{"type": "string", "description": "msg_type=text 时的正文（≤5000 字）；要 @人就在正文里写 @姓名"},
+					"card":         map[string]any{"type": "object", "description": "msg_type=agent_card 时的卡片体（08 篇）"},
+					"file_id":      map[string]any{"type": "integer", "description": "msg_type=file 时的云盘文件 ID（必填）"},
+					"name":         map[string]any{"type": "string", "description": "msg_type=file 时的展示文件名（可选，缺省 file）"},
+					"mentions":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "要提醒的成员 uid（可选；uid 从 conv_members 取，正文里写 @姓名）"},
+					"mention_all":  map[string]any{"type": "boolean", "description": "@全体（可选；需群策略允许，否则 3013 拒）"},
+					"reply_to_seq": map[string]any{"type": "integer", "description": "引用回复的目标 seq（可选；取自 im_history 行首 #n）"},
 				},
 				"required": []string{"conv_id", "msg_type"},
 			},
@@ -99,16 +102,54 @@ func corpTools() []ToolDef {
 			Scope: "im:message:send",
 		},
 		{
-			// D18 §3.5（2026-11-10 修订）：agent 上下文自读通道——升级/继续不搬
-			// 运卡片内容，agent 持 conv_id 自行读取会话记录（含此前 agent_card
-			// 结论）。低风险只读；成员校验在闭包（防线三）
-			Name:        "im_history",
-			Description: "读取会话最近消息（自读上下文：了解群聊讨论与此前 Agent 回答）。返回按时间升序的摘要行数组（行首 #n=会话内 seq）；图片/文件/视频/语音及混排消息内的图/文件段随行附一次性下载 URL（120s 内有效，需要文件本体时尽快下载保存后读取）；agent_card 提炼为【Agent】结论。",
+			// 2026-12-16：agent 发错了的补救口。只动本人消息（域服务按 uid 校验
+			// + 撤回 24h/编辑 5min 窗口）——属「降低影响」而非扩大影响，故 medium
+			// （ask 确认、auto-edit+ 自动）。scope 复用 im:message:send（消息写入
+			// 语义；只为 OBO 票的纵深防线，不为新增字典点——管理端勾点含义不漂移）；
+			// seq 取自 im_history 行首 #n（agent 拿不到 msg_id）
+			Name:        "im_recall",
+			Description: "撤回本人消息（≤24h，仅本人）。seq 取自 im_history 行首 #n（或 im_send 返回的 seq）。撤回后全端不可见，不可恢复。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"conv_id": map[string]any{"type": "integer", "description": "会话 ID（必填）"},
-					"limit":   map[string]any{"type": "integer", "description": "条数（默认 50，≤100）"},
+					"seq":     map[string]any{"type": "integer", "description": "目标消息 seq（必填）"},
+					"reason":  map[string]any{"type": "string", "description": "撤回理由（可选，≤64 字）"},
+				},
+				"required": []string{"conv_id", "seq"},
+			},
+			Risk:  "medium",
+			Scope: "im:message:send",
+		},
+		{
+			// 同 im_recall：本人 text 消息 ≤5min 窗口（D03 INT-IM-02）；改完广播
+			// msg.updated 全端可见——medium（ask 确认、auto-edit+ 自动）
+			Name:        "im_edit",
+			Description: "编辑本人 text 消息（≤5 分钟窗口，仅本人）。seq 取自 im_history 行首 #n；改完对所有人可见（标「已编辑」）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conv_id": map[string]any{"type": "integer", "description": "会话 ID（必填）"},
+					"seq":     map[string]any{"type": "integer", "description": "目标消息 seq（必填）"},
+					"text":    map[string]any{"type": "string", "description": "新正文（必填，≤5000 字）"},
+				},
+				"required": []string{"conv_id", "seq", "text"},
+			},
+			Risk:  "medium",
+			Scope: "im:message:send",
+		},
+		{
+			// D18 §3.5（2026-11-10 修订）：agent 上下文自读通道——升级/继续不搬
+			// 运卡片内容，agent 持 conv_id 自行读取会话记录（含此前 agent_card
+			// 结论）。低风险只读；成员校验在闭包（防线三）
+			Name:        "im_history",
+			Description: "读取会话消息（自读上下文：了解群聊讨论与此前 Agent 回答）。返回按时间升序的摘要行数组（行首 #n=会话内 seq，可用于 im_send 的 reply_to_seq 或 im_recall/im_edit）；图片/文件/视频/语音及混排消息内的图/文件段随行附一次性下载 URL（120s 内有效）；agent_card 提炼为【Agent】结论。默认取最新 limit 条；要往前读更早的用 before_seq（取首页最前那条的 #n）——页末会给出下一段 before_seq。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"conv_id":    map[string]any{"type": "integer", "description": "会话 ID（必填）"},
+					"limit":      map[string]any{"type": "integer", "description": "条数（默认 50，≤100）"},
+					"before_seq": map[string]any{"type": "integer", "description": "往前翻页游标：取 seq 小于它的消息（可选；用上一页最前那行的 #n）"},
 				},
 				"required": []string{"conv_id"},
 			},
@@ -253,6 +294,22 @@ func corpTools() []ToolDef {
 			Risk:     "low",
 		},
 		{
+			// 单聊入口（2026-12-16）：im_send 要 conv_id，但与没聊过的人之间没有会话——
+			// im_convs 查不到就卡死。type=1 同对成员已有则复用（域服务 FindSingleConv），
+			// 所以本工具幂等；取到 conv_id 后再走 im_send（后者仍高危确认）
+			Name:        "conv_open",
+			Description: "打开与某位同事的单聊：已有单聊直接复用，没有就新建，返回 conv_id。im_convs 查不到对方时用它拿 conv_id 再 im_send。uid 从 org_search 取。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"peer_uid": map[string]any{"type": "string", "description": "对端用户 uid（uuid 串，必填）"},
+				},
+				"required": []string{"peer_uid"},
+			},
+			Risk:  "medium",
+			Scope: "im:conv:manage",
+		},
+		{
 			Name:        "im_search",
 			Description: "跨会话搜索我可见的历史消息（关键词 AND 过滤器）。返回命中消息摘要与所在会话。",
 			InputSchema: map[string]any{
@@ -331,12 +388,28 @@ func corpTools() []ToolDef {
 		},
 		{
 			Name:        "file_list",
-			Description: "列我的云盘文件或某会话的文件（名称/大小/类型/上传时间元数据；不含内容——下载走 file_upload 反向通道或前端）。",
+			Description: "列我的云盘文件或某会话的文件（名称/大小/类型/上传时间元数据；不含内容——要拿本体用 file_download 换一次性 URL）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"conv_id": map[string]any{"type": "integer", "description": "会话文件（>0 生效；0/缺省=我的云盘）"},
 				},
+			},
+			ReadOnly: true,
+			Risk:     "low",
+		},
+		{
+			// 2026-12-16：file_list 只给元数据、im_history 只给消息内附件的一次性 URL，
+			// 云盘文件本体没有取用通道——这里补一个开票入口（归属/可见性校验同
+			// 用户点击下载：域服务 canAccess）
+			Name:        "file_download",
+			Description: "取文件的一次性下载 URL（120s 有效；之后用 curl/http 拉取本体）。file_id 来自 file_list 或 im_history 附件行。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"file_id": map[string]any{"type": "integer", "description": "文件 ID（必填）"},
+				},
+				"required": []string{"file_id"},
 			},
 			ReadOnly: true,
 			Risk:     "low",
@@ -500,12 +573,15 @@ func okText(res any) (map[string]any, *rpcError) {
 // invokeImSend im_send 执行：成员资格/敏感词/频率校验在 message 域服务（防线三）
 func (g *Gateway) invokeImSend(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
-		ConvID  int64           `json:"conv_id"`
-		MsgType string          `json:"msg_type"`
-		Text    string          `json:"text"`
-		Card    json.RawMessage `json:"card"`
-		FileID  int64           `json:"file_id"`
-		Name    string          `json:"name"`
+		ConvID     int64           `json:"conv_id"`
+		MsgType    string          `json:"msg_type"`
+		Text       string          `json:"text"`
+		Card       json.RawMessage `json:"card"`
+		FileID     int64           `json:"file_id"`
+		Name       string          `json:"name"`
+		Mentions   []string        `json:"mentions"`
+		MentionAll bool            `json:"mention_all"`
+		ReplyToSeq int64           `json:"reply_to_seq"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -514,6 +590,14 @@ func (g *Gateway) invokeImSend(ctx context.Context, tenantID int64, uid string, 
 	}
 	if args.ConvID <= 0 {
 		return nil, rpcErr(codeInvalidParams, "conv_id 必填")
+	}
+	if args.ReplyToSeq < 0 {
+		return nil, rpcErr(codeInvalidParams, "reply_to_seq 须为正整数")
+	}
+	for _, mu := range args.Mentions {
+		if uuid.Validate(mu) != nil {
+			return nil, rpcErr(codeInvalidParams, "mentions 里的 uid 须是 uuid 串（从 conv_members 取）")
+		}
 	}
 	var body json.RawMessage
 	switch args.MsgType {
@@ -546,18 +630,20 @@ func (g *Gateway) invokeImSend(ctx context.Context, tenantID int64, uid string, 
 	if g.opts.ImSend == nil {
 		return nil, rpcErr(codeUnknownTool, "im_send 未装配（message 域不可用）")
 	}
-	res, err := g.opts.ImSend(ctx, tenantID, uid, args.ConvID, args.MsgType, body)
+	res, err := g.opts.ImSend(ctx, tenantID, uid, args.ConvID, args.MsgType, body, args.Mentions, args.MentionAll, args.ReplyToSeq)
 	if err != nil {
 		return errText(err.Error()), nil
 	}
 	return okText(res)
 }
 
-// invokeImHistory im_history 执行：低风险只读；成员校验经闭包（message 域 GetConvDetail）
+// invokeImHistory im_history 执行：低风险只读；成员校验经闭包（message 域 GetConvDetail）。
+// before_seq 前翻（2026-12-16）：页末追加一行下段游标，agent 拿它读更早的消息
 func (g *Gateway) invokeImHistory(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
 	var args struct {
-		ConvID int64 `json:"conv_id"`
-		Limit  int   `json:"limit"`
+		ConvID    int64 `json:"conv_id"`
+		Limit     int   `json:"limit"`
+		BeforeSeq int64 `json:"before_seq"`
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &args); err != nil {
@@ -566,6 +652,9 @@ func (g *Gateway) invokeImHistory(ctx context.Context, tenantID int64, uid strin
 	}
 	if args.ConvID <= 0 {
 		return nil, rpcErr(codeInvalidParams, "conv_id 必填")
+	}
+	if args.BeforeSeq < 0 {
+		return nil, rpcErr(codeInvalidParams, "before_seq 须为正整数")
 	}
 	if args.Limit <= 0 {
 		args.Limit = 50
@@ -576,11 +665,119 @@ func (g *Gateway) invokeImHistory(ctx context.Context, tenantID int64, uid strin
 	if g.opts.ImHistory == nil {
 		return nil, rpcErr(codeUnknownTool, "im_history 未装配（message 域不可用）")
 	}
-	lines, err := g.opts.ImHistory(ctx, tenantID, uid, args.ConvID, args.Limit)
+	lines, nextBefore, err := g.opts.ImHistory(ctx, tenantID, uid, args.ConvID, args.BeforeSeq, args.Limit)
 	if err != nil {
 		return errText(err.Error()), nil
 	}
+	if nextBefore > 0 {
+		lines = append(lines, fmt.Sprintf("[更早消息未完：传 before_seq=%d 继续往前读]", nextBefore))
+	}
 	return okText(lines)
+}
+
+// invokeConvOpen conv_open 执行：peer_uid 必填且须 uuid 串（建单聊幂等：已有则复用）
+func (g *Gateway) invokeConvOpen(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		PeerUID string `json:"peer_uid"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.PeerUID == "" {
+		return nil, rpcErr(codeInvalidParams, "peer_uid 必填")
+	}
+	if uuid.Validate(args.PeerUID) != nil {
+		return nil, rpcErr(codeInvalidParams, "peer_uid 须是 uuid 串（从 org_search 取）")
+	}
+	if g.opts.ConvOpen == nil {
+		return nil, rpcErr(codeUnknownTool, "conv_open 未装配（message 域不可用）")
+	}
+	res, err := g.opts.ConvOpen(ctx, uid, args.PeerUID)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
+// invokeImRecall im_recall 执行：按会话内 seq 定位（取 im_history 行首 #n）
+func (g *Gateway) invokeImRecall(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		ConvID int64  `json:"conv_id"`
+		Seq    int64  `json:"seq"`
+		Reason string `json:"reason"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.ConvID <= 0 || args.Seq <= 0 {
+		return nil, rpcErr(codeInvalidParams, "conv_id 与 seq 必填（正整数）")
+	}
+	if len([]rune(args.Reason)) > 64 {
+		return nil, rpcErr(codeInvalidParams, "reason ≤64 字")
+	}
+	if g.opts.ImRecall == nil {
+		return nil, rpcErr(codeUnknownTool, "im_recall 未装配（message 域不可用）")
+	}
+	res, err := g.opts.ImRecall(ctx, uid, args.ConvID, args.Seq, args.Reason)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
+// invokeImEdit im_edit 执行：按会话内 seq 定位；正文长度与 5min 窗口在域服务
+func (g *Gateway) invokeImEdit(ctx context.Context, _ int64, uid string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		ConvID int64  `json:"conv_id"`
+		Seq    int64  `json:"seq"`
+		Text   string `json:"text"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.ConvID <= 0 || args.Seq <= 0 {
+		return nil, rpcErr(codeInvalidParams, "conv_id 与 seq 必填（正整数）")
+	}
+	if args.Text == "" {
+		return nil, rpcErr(codeInvalidParams, "text 必填")
+	}
+	if g.opts.ImEdit == nil {
+		return nil, rpcErr(codeUnknownTool, "im_edit 未装配（message 域不可用）")
+	}
+	res, err := g.opts.ImEdit(ctx, uid, args.ConvID, args.Seq, args.Text)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
+}
+
+// invokeFileDownload file_download 执行：file_id → 一次性 URL（120s；归属校验在域服务）
+func (g *Gateway) invokeFileDownload(ctx context.Context, tenantID int64, uid string, raw json.RawMessage) (any, *rpcError) {
+	var args struct {
+		FileID int64 `json:"file_id"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return nil, rpcErr(codeInvalidParams, "arguments 非法: "+err.Error())
+		}
+	}
+	if args.FileID <= 0 {
+		return nil, rpcErr(codeInvalidParams, "file_id 必填（正整数）")
+	}
+	if g.opts.FileTicket == nil {
+		return nil, rpcErr(codeUnknownTool, "file_download 未装配（file 域不可用）")
+	}
+	res, err := g.opts.FileTicket(ctx, tenantID, uid, args.FileID)
+	if err != nil {
+		return errText(err.Error()), nil
+	}
+	return okText(res)
 }
 
 // invokeFileUpload file_upload 执行：b64 解码后交 file 域（去重/限长/票据=防线三）

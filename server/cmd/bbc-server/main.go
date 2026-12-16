@@ -663,12 +663,22 @@ func main() {
 			return kbSvc.Query(ctx, tenantID, uid, spaceIDs, keyword, topK)
 		},
 		// im_send：以发起用户身份走消息主干（成员/敏感词/频率校验在 message 域；
-		// 幂等键 mcp- 前缀与 REST 客户端段隔离）
-		ImSend: func(ctx context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage) (any, error) {
+		// 幂等键 mcp- 前缀与 REST 客户端段隔离）。mentions/reply_to_seq（2026-12-16）：
+		// agent 可 @人（@全体仍过群策略 3013）与引用回复（域服务校验目标存在并冗余
+		// reply_digest）；mention 的 range 留给端内渲染，agent 侧零值
+		ImSend: func(ctx context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage, mentions []string, mentionAll bool, replyToSeq int64) (any, error) {
+			ms := make([]messageapi.Mention, 0, len(mentions)+1)
+			for _, mu := range mentions {
+				ms = append(ms, messageapi.Mention{UID: mu})
+			}
+			if mentionAll {
+				ms = append(ms, messageapi.Mention{All: true})
+			}
 			res, err := msgMod.API().Send(ctx, uid, messageapi.SendPayload{
 				ConvID:      messageapi.ConvID(strconv.FormatInt(convID, 10)),
 				ClientMsgID: "mcp-" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				Type:        msgType, Body: body,
+				Mentions: ms, ReplyToSeq: replyToSeq,
 			})
 			if err != nil {
 				return nil, err
@@ -680,14 +690,29 @@ func main() {
 		// agent_card 提炼结论首段。附件下载（2026-12-01）：image/file/video/语音与
 		// 混排 segs 的图/文件段随行附一次性下载票据 URL——与用户点击查看/下载完全
 		// 同链路（canAccess 同款校验）；S3=预签名绝对地址直接用，Local=dl 相对路径
-		// 经 BBC_PUBLIC_BASE_URL 绝对化（未配保持相对），agent 拿 URL 自行拉取本体
-		ImHistory: func(ctx context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error) {
+		// 经 BBC_PUBLIC_BASE_URL 绝对化（未配保持相对），agent 拿 URL 自行拉取本体。
+		// 前翻（2026-12-16）：beforeSeq>0 走 ListMessagesBefore（seq<beforeSeq 的最新
+		// limit 条），回 nextBefore=本页首条 seq（再用额外一次探测确认无更早则回 0）
+		ImHistory: func(ctx context.Context, tenantID int64, uid string, convID, beforeSeq int64, limit int) ([]string, int64, error) {
 			if _, err := msgMod.API().GetConvDetail(ctx, uid, convID); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
-			msgs, err := msgMod.API().ListMessagesLatest(ctx, convID, limit)
+			var msgs []messageapi.Message
+			var err error
+			if beforeSeq > 0 {
+				msgs, err = msgMod.API().ListMessagesBefore(ctx, convID, beforeSeq, limit)
+			} else {
+				msgs, err = msgMod.API().ListMessagesLatest(ctx, convID, limit)
+			}
 			if err != nil {
-				return nil, err
+				return nil, 0, err
+			}
+			nextBefore := int64(0)
+			if len(msgs) > 0 { // 有无更早：只要 seq<首条 存在任一条（一次索引查询）
+				older, oerr := msgMod.API().ListMessages(ctx, convID, 0, msgs[0].Seq, 1)
+				if oerr == nil && len(older) > 0 {
+					nextBefore = msgs[0].Seq
+				}
 			}
 			ticketURL := func(fileID string) string {
 				id, perr := strconv.ParseInt(fileID, 10, 64)
@@ -704,14 +729,18 @@ func main() {
 				return strings.TrimRight(cfg.PublicBaseURL, "/") + t.URL
 			}
 			lines := make([]string, 0, len(msgs))
-			for _, m := range msgs { // ListMessagesLatest 为倒序——翻成升序贴近阅读
+			for _, m := range msgs { // ListMessagesLatest/ListMessagesBefore 均升序——顺序直用
 				switch m.Type {
 				case "text":
 					var b struct {
 						Text string `json:"text"`
 					}
 					_ = json.Unmarshal(m.Body, &b)
-					line := fmt.Sprintf("%s(#%d): %s", m.SenderName, m.Seq, truncateRunesForMCP(b.Text, 300))
+					txt, cut := truncateRunesForMCP(b.Text, imHistoryTextCap)
+					if cut {
+						txt += fmt.Sprintf("（截断：全文 %d 字）", len([]rune(b.Text)))
+					}
+					line := fmt.Sprintf("%s(#%d): %s", m.SenderName, m.Seq, txt)
 					for _, note := range imHistoryAttachNotes(m.Type, m.Body, ticketURL) {
 						line += " " + note
 					}
@@ -730,10 +759,10 @@ func main() {
 					}
 				}
 			}
-			for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
-				lines[i], lines[j] = lines[j], lines[i]
-			}
-			return lines, nil
+			// 2026-12-16：不再整体反转——repo 两个读取口都升序返回，此处反转会把输出
+			// 变成最新在前（与工具描述「按时间升序」相反）；前翻游标行接在页末也才
+			// 读得顺（最早一条在前，页面往前 extend）
+			return lines, nextBefore, nil
 		},
 		// file_upload：b64 已解码为流，直接交 file 域（去重/20MB 上限/软删归域）
 		FileUpload: func(ctx context.Context, tenantID int64, uid string, name, contentType string, convID int64, r io.Reader) (any, error) {
@@ -781,6 +810,62 @@ func main() {
 				rows = rows[:200]
 			}
 			return map[string]any{"items": rows, "member_count": total, "has_more": total > 200}, nil
+		},
+		// conv_open（2026-12-16）：找/建单聊（域服务 type=1 同对成员已有则复用）。
+		// 只回标识与名称——agent 拿到 conv_id 后走 im_send（后者仍高危确认）
+		ConvOpen: func(ctx context.Context, uid string, peerUID string) (any, error) {
+			d, err := msgMod.API().CreateConversation(ctx, uid, messageapi.ConvCreatePayload{
+				Type: 1, MemberIDs: []string{peerUID},
+			})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"conv_id": d.ID, "type": d.Type, "name": d.Name}, nil
+		},
+		// im_recall / im_edit（2026-12-16）：agent 发错了的补救口。参数用会话内 seq
+		// （im_history 行首 #n：agent 拿不到 msg_id）——先按 (conv,seq) 解析 msg_id，
+		// 再走域服务（本人归属 + 24h/5min 窗口校验在 service）
+		ImRecall: func(ctx context.Context, uid string, convID, seq int64, reason string) (any, error) {
+			m, err := msgRepo.GetMessageBySeq(ctx, convID, seq)
+			if err != nil {
+				return nil, err
+			}
+			if m == nil {
+				return nil, errx.New(errx.CodeIMInvalidCursor, "目标消息不存在")
+			}
+			res, err := msgMod.API().Recall(ctx, uid, m.ID, reason)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"conv_id": res.ConvID, "seq": res.Seq, "status": res.Status}, nil
+		},
+		ImEdit: func(ctx context.Context, uid string, convID, seq int64, text string) (any, error) {
+			m, err := msgRepo.GetMessageBySeq(ctx, convID, seq)
+			if err != nil {
+				return nil, err
+			}
+			if m == nil {
+				return nil, errx.New(errx.CodeIMInvalidCursor, "目标消息不存在")
+			}
+			res, err := msgMod.API().Edit(ctx, uid, m.ID, text)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"conv_id": res.ConvID, "seq": res.Seq, "edit_version": res.EditVersion}, nil
+		},
+		// file_download（2026-12-16）：云盘文件本体取用口（file_list 只给元数据）。
+		// 与 im_history 附件行同链（IssueClientTicket → canAccess 校验），Local
+		// 形态的相对路径按 BBC_PUBLIC_BASE_URL 绝对化，与 im_history 一致
+		FileTicket: func(ctx context.Context, tenantID int64, uid string, fileID int64) (any, error) {
+			t, err := fileSvc.IssueClientTicket(ctx, tenantID, uid, fileID, "origin")
+			if err != nil {
+				return nil, err
+			}
+			url := t.URL
+			if !strings.HasPrefix(url, "http") && cfg.PublicBaseURL != "" {
+				url = strings.TrimRight(cfg.PublicBaseURL, "/") + url
+			}
+			return map[string]any{"url": url, "expires_in": t.ExpiresIn}, nil
 		},
 		// im_convs：会话列表（agent 反查 conv_id 的入口；query 在此过滤——
 		// 服务端无对应参数，单聊对端名经 PeerUID 无名，暂按会话名+摘要包含匹配）
@@ -3602,13 +3687,19 @@ func handleFileTransfers(svc fileapi.FileService) http.HandlerFunc {
 	}
 }
 
-// truncateRunesForMCP MCP 通道 rune 截断（im_history 行摘要用）
-func truncateRunesForMCP(s string, n int) string {
+// imHistoryTextCap im_history 单条正文截断（rune；2026-12-16 从 300 放宽——
+// 长消息（会议纪要/日志片段）在 300 字处一刀切位 agent 读不到结论；仍保留上限
+// 防 100 条×长文本灌满上下文，截断时行内标注全文长度）
+const imHistoryTextCap = 1000
+
+// truncateRunesForMCP MCP 通道 rune 截断（im_history 行摘要用）——
+// 返回截断后文本与是否发生截断（调用方据此标注全文长度）
+func truncateRunesForMCP(s string, n int) (string, bool) {
 	r := []rune(s)
 	if len(r) <= n {
-		return s
+		return s, false
 	}
-	return string(r[:n]) + "…"
+	return string(r[:n]) + "…", true
 }
 
 // agentCardDigestForMCP agent_card 体摘要（D18 §4.1 stages 投影：结论首段）

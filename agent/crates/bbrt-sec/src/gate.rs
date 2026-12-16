@@ -182,8 +182,9 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "im_search" | "kb_spaces" | "kb_nodes" | "calendar_query" | "file_list" | "presences"
         // 身份面三件（2026-12-16，mcpgw 供给；低风险只读、无 scope）：me=本人资料、
         // user_get=uid→名片（org_search 只认姓名/工号，uid 反向靠它）、conv_members=
-        // 会话成员——漏登记会落兜底任意命令档（确认档逐次弹卡、风险级误标中危）
-        | "me" | "user_get" | "conv_members"
+        // 会话成员；file_download=文件一次性票据 URL（归属校验在 file 域）——
+        // 漏登记会落兜底任意命令档（确认档逐次弹卡、风险级误标中危）
+        | "me" | "user_get" | "conv_members" | "file_download"
         | "schedule_list"
         // 工作台自省四件（2026-11-25）：插件自省 list_plugins + 项目清单/采纳/会话
         // 检索——纯本机读，只读档全档自动（use_project 本身不落盘，采纳后的写
@@ -218,6 +219,11 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         }
         // 网络出站（A2 行 6）
         "http_fetch" => Some(ActionCategory::NetworkEgress),
+        // 消息撤回/编辑与单聊入口（2026-12-16，mcpgw 供给）：中等风险=编辑档
+        // （ask 逐次确认、auto-edit+ 自动）——只动本人消息（撤回≤24h/编辑≤5min、
+        // 域服务按 uid 校验），属「降低影响」而非扩大影响；conv_open 幂等（已有单聊
+        // 直接复用）。不落兜底任意命令档：auto-edit 语义与工具卡风险级会错位
+        "im_recall" | "im_edit" | "conv_open" => Some(ActionCategory::FileEdit),
         // 公司域写（A2 行 7，永不全自动）；mail_send=22 篇邮件外发（高危同档补登记）；
         // B2 doc_write/im_send file 扩展；B4 group_create/group_invite（触人面最大，
         // 单机无租户面以三档确认兜底，租户开关=policy.disabled_tools 机制已覆盖）；
@@ -1090,6 +1096,7 @@ mod tests {
             "mcp.corp.me",
             "mcp.corp.user_get",
             "mcp.corp.conv_members",
+            "mcp.corp.file_download",
         ] {
             for mode in MODES {
                 assert!(
@@ -1098,6 +1105,37 @@ mod tests {
                         Decision::Allow { .. }
                     ),
                     "{tool} @ {mode:?} 只读应放行"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_message_fix_tools_gate_file_edit() {
+        // 消息撤回/编辑与单聊入口（2026-12-16）：中等风险=编辑档——ask 逐次确认、
+        // auto-edit+ 自动；既不能落兜底任意命令档（auto-edit 下同样放行但风险级
+        // 误标），也不能当 CorpWrite 硬闸（只动本人消息）
+        let f = Fixture::new();
+        for tool in [
+            "mcp.corp.im_recall",
+            "mcp.corp.im_edit",
+            "mcp.corp.conv_open",
+        ] {
+            let args = json!({"conv_id": 5, "seq": 12, "text": "x"});
+            assert!(
+                matches!(
+                    permission_gate(PermissionMode::Ask, &call(tool, &args), &f.ctx()),
+                    Decision::Confirm { .. }
+                ),
+                "{tool} @ ask 应确认"
+            );
+            for mode in [PermissionMode::AutoEdit, PermissionMode::FullAuto] {
+                assert!(
+                    matches!(
+                        permission_gate(mode, &call(tool, &args), &f.ctx()),
+                        Decision::Allow { .. }
+                    ),
+                    "{tool} @ {mode:?} 应放行（编辑档）"
                 );
             }
         }

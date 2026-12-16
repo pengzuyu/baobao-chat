@@ -170,6 +170,28 @@ func (m *Memory) FindByClientMsgID(_ context.Context, convID int64, clientMsgID 
 	return nil, nil
 }
 
+// ListMessagesBefore 向前翻页：seq<before 的最新 N 条（升序返回）；before≤0 同 latest。
+// 2026-12-16 agent 历史前翻（im_history before_seq）——客户端只消费最新 N 与向后补洞，
+// 此前没有「从某 seq 往前取一页」的读取口
+func (m *Memory) ListMessagesBefore(_ context.Context, convID, before int64, limit int) ([]messageapi.Message, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	out := []messageapi.Message{}
+	for _, msg := range m.msgs[convID] { // 升序：保留尾部 limit 条 = 最新 limit 条
+		if before > 0 && msg.Seq >= before {
+			continue
+		}
+		out = append(out, *msg)
+		if len(out) > limit {
+			out = out[1:]
+		}
+	}
+	return out, nil
+}
+
 // ListMessages after<seq<before（after/before=0 表示不限）；按 seq 升序，limit≤0 取 20
 func (m *Memory) ListMessages(_ context.Context, convID, after, before int64, limit int) ([]messageapi.Message, error) {
 	m.mu.Lock()

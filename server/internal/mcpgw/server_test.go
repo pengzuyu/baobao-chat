@@ -44,6 +44,10 @@ type fixture struct {
 	orgSearches   []map[string]any
 	orgUserByUID  []map[string]any
 	convMembers   []map[string]any
+	convOpens     []map[string]any
+	imRecalls     []map[string]any
+	imEdits       []map[string]any
+	fileTickets   []map[string]any
 	imConvsCalls  []map[string]any
 	imSearchCalls []map[string]any
 	docReads      []map[string]any
@@ -83,15 +87,21 @@ func newFixture(t *testing.T) *fixture {
 			})
 			return map[string]any{"items": []map[string]any{{"doc_id": "d1", "title": "架构"}}, "took_ms": 3}, nil
 		},
-		ImSend: func(_ context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage) (any, error) {
+		ImSend: func(_ context.Context, tenantID int64, uid string, convID int64, msgType string, body json.RawMessage, mentions []string, mentionAll bool, replyToSeq int64) (any, error) {
 			f.imSends = append(f.imSends, map[string]any{
 				"tenant": tenantID, "uid": uid, "conv_id": convID, "msg_type": msgType, "body": string(body),
+				"mentions": mentions, "mention_all": mentionAll, "reply_to_seq": replyToSeq,
 			})
 			return map[string]any{"msg_id": 801, "seq": 42}, nil
 		},
-		ImHistory: func(_ context.Context, tenantID int64, uid string, convID int64, limit int) ([]string, error) {
-			f.imHistoryCalls = append(f.imHistoryCalls, map[string]any{"tenant": tenantID, "uid": uid, "conv_id": convID, "limit": limit})
-			return []string{"Alice: 报销流程是什么", "【Agent】(done) 1. 提交入口：OA-报销中心…"}, nil
+		ImHistory: func(_ context.Context, tenantID int64, uid string, convID, beforeSeq int64, limit int) ([]string, int64, error) {
+			f.imHistoryCalls = append(f.imHistoryCalls, map[string]any{
+				"tenant": tenantID, "uid": uid, "conv_id": convID, "before_seq": beforeSeq, "limit": limit,
+			})
+			if beforeSeq > 0 { // 前翻页：假装还有更早（回 nextBefore）
+				return []string{"Alice(#3): 更早的讨论"}, 3, nil
+			}
+			return []string{"Alice: 报销流程是什么", "【Agent】(done) 1. 提交入口：OA-报销中心…"}, 0, nil
 		},
 		FileUpload: func(_ context.Context, tenantID int64, uid string, name, contentType string, convID int64, r io.Reader) (any, error) {
 			data, _ := io.ReadAll(r)
@@ -129,6 +139,22 @@ func newFixture(t *testing.T) *fixture {
 		ConvMembers: func(_ context.Context, uid string, convID int64) (any, error) {
 			f.convMembers = append(f.convMembers, map[string]any{"uid": uid, "conv_id": convID})
 			return map[string]any{"items": []map[string]any{{"uid": testUID12, "displayName": "张三", "role": 1}}, "has_more": false}, nil
+		},
+		ConvOpen: func(_ context.Context, uid string, peerUID string) (any, error) {
+			f.convOpens = append(f.convOpens, map[string]any{"uid": uid, "peer_uid": peerUID})
+			return map[string]any{"conv_id": "9", "type": 1, "name": ""}, nil
+		},
+		ImRecall: func(_ context.Context, uid string, convID, seq int64, reason string) (any, error) {
+			f.imRecalls = append(f.imRecalls, map[string]any{"uid": uid, "conv_id": convID, "seq": seq, "reason": reason})
+			return map[string]any{"conv_id": "5", "seq": seq, "status": 2}, nil
+		},
+		ImEdit: func(_ context.Context, uid string, convID, seq int64, text string) (any, error) {
+			f.imEdits = append(f.imEdits, map[string]any{"uid": uid, "conv_id": convID, "seq": seq, "text": text})
+			return map[string]any{"conv_id": "5", "seq": seq, "edit_version": 2}, nil
+		},
+		FileTicket: func(_ context.Context, tenantID int64, uid string, fileID int64) (any, error) {
+			f.fileTickets = append(f.fileTickets, map[string]any{"tenant": tenantID, "uid": uid, "file_id": fileID})
+			return map[string]any{"url": "https://dl.test/f/91", "expires_in": 120}, nil
 		},
 		ImConvs: func(_ context.Context, uid string, query string) (any, error) {
 			f.imConvsCalls = append(f.imConvsCalls, map[string]any{"uid": uid, "query": query})
@@ -260,8 +286,8 @@ func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 21 {
-		t.Fatalf("供给应为 21 工具（六件+B1 九件+身份面三件+B2 doc_write+B4 群管理两件）: %d 项", len(tools))
+	if len(tools) != 25 {
+		t.Fatalf("供给应为 25 工具（六件+B1 九件+身份面三件+消息补救/protected 面四件+B2 doc_write+B4 群管理两件）: %d 项", len(tools))
 	}
 	// 风险级与 09 篇 §3.1 权威表逐项对齐（客户端 gate 按此分档）
 	want := map[string]string{
@@ -273,6 +299,8 @@ func TestToolsListDeclaresRiskAnnotation(t *testing.T) {
 		"group_create": "high", "group_invite": "high",
 		// 身份面三件（2026-12-16）：只读、无 scope
 		"me": "low", "user_get": "low", "conv_members": "low",
+		// P1 四件（2026-12-16）：撤回/编辑/开单聊=medium，文件票据=low
+		"conv_open": "medium", "im_recall": "medium", "im_edit": "medium", "file_download": "low",
 	}
 	got := map[string]string{}
 	for _, tl := range tools {
@@ -304,6 +332,8 @@ func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
 		"group_create": false, "group_invite": false,
 		// 身份面三件（2026-12-16）：me/user_get/conv_members 均只读
 		"me": true, "user_get": true, "conv_members": true,
+		// P1 四件：file_download 只读；conv_open/im_recall/im_edit 是写
+		"file_download": true, "conv_open": false, "im_recall": false, "im_edit": false,
 	}
 	got := map[string]bool{}
 	for _, tl := range tools {
@@ -315,8 +345,8 @@ func TestToolsListDeclaresReadOnlyHint(t *testing.T) {
 			t.Fatalf("%s readOnlyHint 应为 %v，得到 %v（全集: %v）", name, ro, got[name], got)
 		}
 	}
-	if len(got) != 21 {
-		t.Fatalf("应逐工具下发 readOnlyHint（21 项），得到 %d", len(got))
+	if len(got) != 25 {
+		t.Fatalf("应逐工具下发 readOnlyHint（25 项），得到 %d", len(got))
 	}
 }
 
@@ -356,8 +386,8 @@ func TestTrialGatedKbToolsHidden(t *testing.T) {
 	tok := f.mint(t, testUID7, false)
 	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":30,"method":"tools/list","params":{}}`, tok)
 	tools := decode(t, rec)["result"].(map[string]any)["tools"].([]any)
-	if len(tools) != 17 {
-		t.Fatalf("收口后供给应为 17 工具（21-kb 四件）: %d 项", len(tools))
+	if len(tools) != 21 {
+		t.Fatalf("收口后供给应为 21 工具（25-kb 四件）: %d 项", len(tools))
 	}
 	for _, tl := range tools {
 		name := tl.(map[string]any)["name"].(string)
@@ -763,6 +793,106 @@ func TestCallIdentityTools(t *testing.T) {
 	}
 	if len(f.convMembers) != 1 || f.convMembers[0]["conv_id"] != int64(5) || f.convMembers[0]["uid"] != testUID9 {
 		t.Fatalf("conv_members 参数: %+v", f.convMembers)
+	}
+}
+
+// im_history 前翻（2026-12-16）：before_seq 透传闭包；闭包回 nextBefore>0 时
+// 页末追加下段游标行（agent 靠它继续往前读）；首页无更早不出该行
+func TestCallImHistoryPaging(t *testing.T) {
+	f := newFixture(t)
+	tok := f.mint(t, testUID7, false)
+	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"im_history","arguments":{"conv_id":7,"before_seq":9,"limit":20}}}`, tok)
+	res := decode(t, rec)["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("im_history 前翻应成功: %v", res)
+	}
+	if len(f.imHistoryCalls) != 1 || f.imHistoryCalls[0]["before_seq"] != int64(9) {
+		t.Fatalf("before_seq 应透传: %+v", f.imHistoryCalls)
+	}
+	text := res["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(text, "before_seq=3") {
+		t.Fatalf("页末应给下段游标: %s", text)
+	}
+	// 首页（latest，无更早）：不出游标行
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"im_history","arguments":{"conv_id":7}}}`, tok)
+	home := decode(t, rec)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if strings.Contains(home, "更早消息未完") {
+		t.Fatalf("无更早时不应出游标行: %s", home)
+	}
+}
+
+// im_send 补的 @人与引用回复（2026-12-16）：三参透传；mentions 非 uuid 串提前拦 -32602
+func TestCallImSendMentionsAndReply(t *testing.T) {
+	f := newFixture(t)
+	tok := f.mint(t, testUID7, false)
+	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"im_send","arguments":{"conv_id":5,"msg_type":"text","text":"@张三 看下","mentions":["`+testUID12+`"],"mention_all":true,"reply_to_seq":12}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("im_send 应成功: %v", res)
+	}
+	if len(f.imSends) != 1 {
+		t.Fatalf("imSends: %+v", f.imSends)
+	}
+	ms, _ := f.imSends[0]["mentions"].([]string)
+	if len(ms) != 1 || ms[0] != testUID12 || f.imSends[0]["mention_all"] != true || f.imSends[0]["reply_to_seq"] != int64(12) {
+		t.Fatalf("mentions/mention_all/reply_to_seq 应透传: %+v", f.imSends[0])
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"im_send","arguments":{"conv_id":5,"msg_type":"text","text":"hi","mentions":["张三"]}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("mentions 非 uuid 应 -32602: %v", c)
+	}
+}
+
+// P1 四件（2026-12-16）：conv_open/im_recall/im_edit 参数校验与透传、file_download 开票
+func TestCallConvAndMessageFixTools(t *testing.T) {
+	f := newFixture(t)
+	tok := f.mint(t, testUID7, false)
+	// conv_open：合法 peer_uid 透传；缺/非 uuid → -32602
+	rec := post(t, f.gw, `{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"conv_open","arguments":{"peer_uid":"`+testUID12+`"}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("conv_open 应成功: %v", res)
+	}
+	if len(f.convOpens) != 1 || f.convOpens[0]["peer_uid"] != testUID12 {
+		t.Fatalf("conv_open 参数: %+v", f.convOpens)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"conv_open","arguments":{"peer_uid":"张三"}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("peer_uid 非 uuid 应 -32602: %v", c)
+	}
+	// im_recall：seq 必填；reason 可选透传
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"im_recall","arguments":{"conv_id":5,"seq":12,"reason":"错字"}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("im_recall 应成功: %v", res)
+	}
+	if len(f.imRecalls) != 1 || f.imRecalls[0]["seq"] != int64(12) || f.imRecalls[0]["reason"] != "错字" {
+		t.Fatalf("im_recall 参数: %+v", f.imRecalls)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"im_recall","arguments":{"conv_id":5}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("缺 seq 应 -32602: %v", c)
+	}
+	// im_edit：text 必填
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"im_edit","arguments":{"conv_id":5,"seq":12,"text":"改好"}}}`, tok)
+	if res := decode(t, rec)["result"].(map[string]any); res["isError"] == true {
+		t.Fatalf("im_edit 应成功: %v", res)
+	}
+	if len(f.imEdits) != 1 || f.imEdits[0]["text"] != "改好" {
+		t.Fatalf("im_edit 参数: %+v", f.imEdits)
+	}
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"im_edit","arguments":{"conv_id":5,"seq":12}}}`, tok)
+	if c := errCode(t, decode(t, rec)); c != codeInvalidParams {
+		t.Fatalf("缺 text 应 -32602: %v", c)
+	}
+	// file_download：file_id 必填；回一次性 URL
+	rec = post(t, f.gw, `{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"file_download","arguments":{"file_id":91}}}`, tok)
+	res := decode(t, rec)["result"].(map[string]any)
+	if res["isError"] == true {
+		t.Fatalf("file_download 应成功: %v", res)
+	}
+	if text := res["content"].([]any)[0].(map[string]any)["text"].(string); !strings.Contains(text, "https://dl.test/f/91") {
+		t.Fatalf("file_download 应回 URL: %s", text)
+	}
+	if len(f.fileTickets) != 1 || f.fileTickets[0]["file_id"] != int64(91) {
+		t.Fatalf("file_download 参数: %+v", f.fileTickets)
 	}
 }
 

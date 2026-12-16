@@ -75,14 +75,18 @@
 | kb_query | 知识库混合检索 | 低 | 全模式自动 | OBO `kb:query:use` |
 | doc_read | 读知识库文档详情与全文分块（**B1 2026-11-23** 以 kb 域供给；旧文档中心域版本已随瘦身移除） | 低 | 全模式自动 | OBO `doc:file:view` |
 | doc_write | 新建知识库文档（text/markdown 正文；**B2 2026-11-23 供给**，D24「API 留给 AI」兑现；编辑/重摄入后续扩展） | 高 | 全模式确认（永不全自动，§7.3） | OBO `doc:file:edit` |
-| im_send | 发送消息到会话（text/agent_card/**file**——B2 扩云盘文件发会话，file_share 并入） | 高 | 全模式确认（永不全自动） | OBO `im:message:send` |
-| im_history | 读会话最近消息（agent 上下文自读，D18 §3.5） | 低 | 全模式自动 | — |
+| im_send | 发送消息到会话（text/agent_card/**file**——B2 扩云盘文件发会话，file_share 并入；**2026-12-16** 补 `mentions`/`mention_all`/`reply_to_seq`——agent 可 @人与引用回复，@全体仍过群策略 3013） | 高 | 全模式确认（永不全自动） | OBO `im:message:send` |
+| im_history | 读会话消息（agent 上下文自读，D18 §3.5）；**2026-12-16** 加 `before_seq` 前翻游标（页末给下段游标行），单条正文截断 300→1000 字并标注全文长度 | 低 | 全模式自动 | — |
 | im_convs | 列我的会话（人名→conv_id 反查入口） | 低 | 全模式自动 | OBO `im:conv:read` |
 | im_search | 跨会话搜索我可见的历史消息 | 低 | 全模式自动 | OBO `im:message:search` |
 | org_search | 通讯录搜人（工号/姓名/拼音） | 低 | 全模式自动 | OBO `org:directory:read` |
 | me | 取本人资料（uid/姓名/工号/部门路径——身份面 **2026-12-16** 补：agent 此前不知道自己服务的用户是谁，im_history 分不清哪条是自己说的、im_search 的 from_uid 无从填；零参数） | 低 | 全模式自动 | —（低敏只读不设点） |
 | user_get | 按 uid 取同事资料（uid→姓名/工号/部门路径/主部门 id；org_search 的反向——uid 来自 im_convs/im_history 发送人/conv_members/presences） | 低 | 全模式自动 | —（同上） |
 | conv_members | 列会话成员（uid/姓名/群角色/入群时间；成员校验在域服务，非成员 3019） | 低 | 全模式自动 | —（同上） |
+| conv_open | 找/建单聊（已有同对单聊直接复用，幂等；返回 conv_id——im_convs 查不到对方时接 im_send） | 中 | ask 确认；auto-edit+ 自动 | OBO `im:conv:manage`（复用会话管理点） |
+| im_recall | 撤回本人消息（≤24h，仅本人；seq 取自 im_history 行首 #n）——agent 发错了的补救口 | 中 | ask 确认；auto-edit+ 自动 | OBO `im:message:send`（复用消息写入点） |
+| im_edit | 编辑本人 text 消息（≤5min 窗口，仅本人；改完全端标「已编辑」） | 中 | ask 确认；auto-edit+ 自动 | OBO `im:message:send`（同上） |
+| file_download | 取文件一次性下载 URL（120s；file_id 来自 file_list/im_history 附件行；归属校验同用户点击下载） | 低 | 全模式自动 | —（低敏只读不设点） |
 | kb_spaces / kb_nodes | 知识库空间与目录树浏览 | 低 | 全模式自动 | OBO `kb:read` |
 | calendar_query | 查工作日历（工作日/休息日/节假日三态） | 低 | 全模式自动 | OBO `calendar:read` |
 | file_list | 列我的云盘/会话文件元数据 | 低 | 全模式自动 | OBO `file:read` |

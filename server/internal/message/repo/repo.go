@@ -64,6 +64,9 @@ type Repo interface {
 	// 编辑窗口 5min 内同一消息并发编辑由 service 层窗口校验兜底）
 	UpdateMessage(ctx context.Context, m messageapi.Message) error
 	ListMessages(ctx context.Context, convID, after, before int64, limit int) ([]messageapi.Message, error)
+	// ListMessagesBefore 向前翻页：seq<before 的最新 N 条（升序返回；before≤0 同 latest）
+	// ——agent 读历史（im_history before_seq）专用
+	ListMessagesBefore(ctx context.Context, convID, before int64, limit int) ([]messageapi.Message, error)
 	// ListMessagesLatest 最新 N 条（order=-seq 语义：倒序取 N 再升序返回，D03 API-IM-04）
 	ListMessagesLatest(ctx context.Context, convID int64, limit int) ([]messageapi.Message, error)
 	// MemberOf 成员查询（含角色/禁言/状态；userID uuid 字符串）

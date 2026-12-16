@@ -372,6 +372,35 @@ func TestPGSmoke(t *testing.T) {
 		t.Fatalf("InsertMergedNotification(已读行不合并): %v %+v merged=%v", err, n4, merged)
 	}
 
+	// ListMessagesBefore（2026-12-16 agent 历史前翻）：seq<before 的最新 N 条升序。
+	// 放在本段末尾——插入新消息会影响上面 LatestSeq/LastMessage 的断言；seq 不写死
+	// （前面各段已消耗过 seq 分配）
+	var lastSeqs []int64
+	for i := 0; i < 2; i++ {
+		s, aerr := mr.AllocSeq(ctx, conv.ID)
+		if aerr != nil {
+			t.Fatalf("AllocSeq(前翻#%d): %v", i, aerr)
+		}
+		m := msg
+		m.ID, m.Seq, m.ClientMsgID = 9_900_000_100+int64(i), s, fmt.Sprintf("pgsmoke-b%d-%s", i, sfx)
+		if ierr := mr.InsertMessage(ctx, m); ierr != nil {
+			t.Fatalf("InsertMessage(前翻#%d): %v", i, ierr)
+		}
+		lastSeqs = append(lastSeqs, s)
+	}
+	s2, s3 := lastSeqs[0], lastSeqs[1]
+	if list, err := mr.ListMessagesBefore(ctx, conv.ID, 0, 2); err != nil || len(list) != 2 ||
+		list[0].Seq != s2 || list[1].Seq != s3 {
+		t.Fatalf("ListMessagesBefore(before=0) 应回最新两条 %d,%d: %v %+v", s2, s3, err, list)
+	}
+	if list, err := mr.ListMessagesBefore(ctx, conv.ID, s3, 5); err != nil || len(list) == 0 ||
+		list[len(list)-1].Seq != s2 || list[len(list)-1].Seq == s3 {
+		t.Fatalf("ListMessagesBefore(before=%d) 末条应为 %d: %v %+v", s3, s2, err, list)
+	}
+	if list, err := mr.ListMessagesBefore(ctx, conv.ID, 1, 5); err != nil || len(list) != 0 {
+		t.Fatalf("ListMessagesBefore(before=首条) 应空: %v %+v", err, list)
+	}
+
 	if err := mr.DissolveConversation(ctx, conv.ID); err != nil {
 		t.Fatalf("DissolveConversation: %v", err)
 	}
