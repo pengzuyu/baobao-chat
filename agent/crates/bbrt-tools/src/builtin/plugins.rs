@@ -34,7 +34,7 @@ pub fn list_plugins_def() -> ToolDef {
                       reflects the latest install, upgrade or uninstall. Use when the user asks \
                       what plugins, extensions, skills or MCP servers you have, or before \
                       claiming a capability might be missing. MCP tools appear as \
-                      mcp.{server}.{tool} in your tools list; load a skill by name with the \
+                      mcp__{server}__{tool} in your tools list; load a skill by name with the \
                       skill tool; commands are typed by the user as /name"
             .into(),
         input_schema: json!({
@@ -309,7 +309,7 @@ fn render(
 
     let mut tips = vec![];
     if !inventory.is_empty() {
-        tips.push("MCP tools are named mcp.{server}.{tool} in your tools list");
+        tips.push("MCP tools are named mcp__{server}__{tool} in your tools list");
     }
     if plugins.iter().any(|p| !p.skills.is_empty()) {
         tips.push("load a skill by name with the skill tool");
@@ -420,7 +420,7 @@ mod tests {
                 "Plugins: 1",
                 "- deploy-helper (发版流程助手) v1.2.0 [enabled]",
                 "  mcp: gitlab (stdio, disconnected)",
-                "MCP tools are named mcp.{server}.{tool} in your tools list.",
+                "MCP tools are named mcp__{server}__{tool} in your tools list.",
             ]
             .join("\n")
         );
@@ -512,7 +512,7 @@ mod tests {
                 "Standalone MCP servers (not from a plugin): 2",
                 "- corp-gw [corp] http connected",
                 "- personal [unknown (env boot)] http disconnected",
-                "MCP tools are named mcp.{server}.{tool} in your tools list; load a skill by \
+                "MCP tools are named mcp__{server}__{tool} in your tools list; load a skill by \
                  name with the skill tool; commands are typed by the user as /name.",
             ]
             .join("\n")
@@ -578,7 +578,7 @@ mod tests {
             .contains("pending (MCP not assembled; connection status unavailable)"));
         assert!(!out.summary.contains("not loaded"), "{}", out.summary);
         assert!(
-            !out.summary.contains("mcp.{server}.{tool}"),
+            !out.summary.contains("mcp__{server}__{tool}"),
             "无 MCP 不提示命名规则"
         );
     }

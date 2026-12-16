@@ -38,6 +38,7 @@ use crate::classify::{classify_stream_error_for, parse_upstream_error, ErrorKind
 use crate::error::{AigwError, StreamBreak};
 use crate::http::BodyReader;
 use crate::profile::{self, CodeRule, FinishRule, ProviderProfile};
+use crate::toolname::ToolNameMap;
 use crate::types::{FinishReason, StreamEvent, Usage};
 
 /// 流解析要知道的供应商习惯（取自画像）
@@ -249,6 +250,15 @@ struct ToolSlot {
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
+/// 上游工具名 → 内部名（没接映射表时原样返回）。写成自由函数是因为调用点还握着
+/// `self.slots` 的可变借用——只能按字段拆借
+fn native_tool_name(map: Option<&ToolNameMap>, wire: &str) -> String {
+    match map {
+        Some(map) => map.native_name(wire).into_owned(),
+        None => wire.to_string(),
+    }
+}
+
 /// 扣住缓冲末尾可能是不完整标签的开头（如 `<thi`、`</`），等下一片到齐再处理。
 /// 返回（可处理的部分，扣住的部分）
 fn hold_partial_tag(buf: &str) -> (&str, &str) {
@@ -285,6 +295,8 @@ pub(crate) struct SseEventIterator<R: Read> {
     in_think: Option<bool>,
     /// 被扣住的正文尾巴（可能是半个标签）
     text_tail: String,
+    /// 本次请求的工具名映射表（出站名 → 内部名）。None = 不还原（单元测试的裸流）
+    tool_names: Option<std::sync::Arc<crate::toolname::ToolNameMap>>,
 }
 
 impl<R: Read> SseEventIterator<R> {
@@ -311,7 +323,19 @@ impl<R: Read> SseEventIterator<R> {
             slot_of_upstream: HashMap::new(),
             in_think: None,
             text_tail: String::new(),
+            tool_names: None,
         }
+    }
+
+    /// 接上本次请求的工具名映射表：上游回吐的是出站名（`mcp__corp__im_send`），
+    /// `ToolCallBegin` 必须发内部名（`mcp.corp.im_send`）——下游注册表/门控/UI 都按
+    /// 内部名认。映射走表不切分（见 `toolname.rs`）
+    pub(crate) fn with_tool_names(
+        mut self,
+        names: std::sync::Arc<crate::toolname::ToolNameMap>,
+    ) -> Self {
+        self.tool_names = Some(names);
+        self
     }
 
     /// 处理一个完整 SSE 事件的 data 载荷：解析 chunk 并更新汇总状态。
@@ -540,17 +564,22 @@ impl<R: Read> SseEventIterator<R> {
         let out = slot_at;
         if !slot.begun {
             slot.begun = true;
-            let (id, name) = (slot.id.clone(), slot.name.clone());
+            let (id, wire, held) = (
+                slot.id.clone(),
+                std::mem::take(&mut slot.name),
+                std::mem::take(&mut slot.held),
+            );
+            let name = native_tool_name(self.tool_names.as_deref(), &wire);
             events.push(StreamEvent::ToolCallBegin {
                 index: out,
                 id,
                 name,
             });
             // 工具名没到时攒下的参数片段先于本片发出（保持到达顺序）
-            if !slot.held.is_empty() {
+            if !held.is_empty() {
                 events.push(StreamEvent::ToolCallDelta {
                     index: out,
-                    args_delta: std::mem::take(&mut slot.held),
+                    args_delta: held,
                 });
             }
         }
@@ -568,15 +597,20 @@ impl<R: Read> SseEventIterator<R> {
                 continue;
             }
             slot.begun = true;
+            let (id, wire, held) = (
+                std::mem::take(&mut slot.id),
+                std::mem::take(&mut slot.name),
+                std::mem::take(&mut slot.held),
+            );
             events.push(StreamEvent::ToolCallBegin {
                 index: out,
-                id: std::mem::take(&mut slot.id),
-                name: std::mem::take(&mut slot.name),
+                id,
+                name: native_tool_name(self.tool_names.as_deref(), &wire),
             });
-            if !slot.held.is_empty() {
+            if !held.is_empty() {
                 events.push(StreamEvent::ToolCallDelta {
                     index: out,
-                    args_delta: std::mem::take(&mut slot.held),
+                    args_delta: held,
                 });
             }
         }
@@ -1414,5 +1448,34 @@ mod tests {
             panic!()
         };
         assert_eq!(c.kind, ErrorKind::RateLimit);
+    }
+
+    /// 工具名线上化（2026-12-16 修复）：上游回吐的是出站名，ToolCallBegin 必须发内部名
+    /// （下游注册表/门控/UI 都按内部名认）；映射走表——server 与 tool 名里的下划线不会
+    /// 把它切错
+    #[test]
+    fn 回吐的工具名按映射表还原成内部名() {
+        let names = std::sync::Arc::new(ToolNameMap::build(["mcp.corp.im_send", "read_file"]));
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__corp__im_send\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let mut reader = BodyReader::new(ChunksReader::new(body.as_bytes(), 8));
+        reader.set_mode(crate::http::BodyMode::Eof);
+        let events: Vec<StreamEvent> = SseEventIterator::new(reader)
+            .with_tool_names(names)
+            .map(|e| e.expect("应为 Ok 事件"))
+            .collect();
+        assert_eq!(
+            events[0],
+            StreamEvent::ToolCallBegin {
+                index: 0,
+                id: "call-1".to_string(),
+                name: "mcp.corp.im_send".to_string(),
+            },
+            "应还原成内部名"
+        );
     }
 }

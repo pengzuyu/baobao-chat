@@ -493,6 +493,51 @@ fn chunked_tool_call_stream_and_merge() {
     assert_eq!(gw.connection_count(), 1);
 }
 
+/// 工具名线上化（2026-12-16「k3.1-pro 报 function name is invalid」修复，端到端）：
+/// 带点的 MCP 工具名出站换成 `mcp__server__tool`；上游回吐的出站名再还原成内部名——
+/// 模型只认工具面里的名字，下游（注册表/门控/UI/WAL）只认内部名，两边都不能错
+#[test]
+fn dotted_mcp_tool_names_are_mapped_on_the_wire() {
+    let frames = [
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__corp__im_send\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ];
+    let response = chunked_sse_response(&frames);
+    let gw = MockGateway::start(Arc::new(move |_idx, _req, mut stream| {
+        write_all(&mut stream, &response);
+    }));
+
+    let mut req = sample_request();
+    req.tools = vec![ToolSpec {
+        name: "mcp.corp.im_send".to_string(),
+        description: "发消息".to_string(),
+        input_schema: serde_json::json!({"type":"object"}),
+    }];
+    let client = fast_client(&one_provider(&gw.base_url));
+    let (events, error) = collect_events(expect_stream(client.chat(&req), "工具名映射"));
+    assert!(error.is_none(), "unexpected error: {error:?}");
+
+    let body = gw.body(0);
+    assert!(
+        body.contains(r#"{"type":"function","function":{"name":"mcp__corp__im_send""#),
+        "出站名必须是合法函数名：{body}"
+    );
+    assert!(!body.contains("mcp.corp.im_send"), "点号名不得出站：{body}");
+
+    let merged: MergedTurn = merge_stream_events(events);
+    assert_eq!(
+        merged.tool_calls,
+        vec![ToolCallMsg {
+            id: "c1".to_string(),
+            name: "mcp.corp.im_send".to_string(),
+            arguments: "{\"text\":\"hi\"}".to_string(),
+        }],
+        "回吐的出站名应还原成内部名"
+    );
+}
+
 // ── 3. 重试 ─────────────────────────────────────────────────────────────────
 
 /// 429 → 退避重试成功（第 2 条连接 200），重发请求体一致（幂等重发）。

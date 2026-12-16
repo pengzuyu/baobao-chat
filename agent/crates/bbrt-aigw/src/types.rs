@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::{ClassifiedError, ErrorKind};
 use crate::profile::{ProviderProfile, ReasoningReplay, ThinkingIntent};
+use crate::toolname::ToolNameMap;
 
 /// 一条对话消息。role 取值：system / user / assistant / tool。
 ///
@@ -399,7 +400,9 @@ pub struct Usage {
 
 #[derive(Serialize)]
 struct WireFunction<'a> {
-    name: &'a str,
+    /// 工具名（出站形态）：内部名经 [`ToolNameMap`] 映射——`mcp.corp.im_send` 这类带点
+    /// 的名字不在模型 API 的函数名字符集里（见 `toolname.rs`）
+    name: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
     /// 工具调用里的参数（JSON 字符串）
@@ -501,12 +504,15 @@ fn reasoning_mode(profile: &ProviderProfile, compat: &RequestCompat) -> Reasonin
 /// 构造发往上游的请求体：ChatRequest + `stream: true`，OpenAI Chat Completions
 /// 形态。`upstream_model` 是模型引用解析出的上游模型名（`req.model` 是引用）；
 /// `profile` 决定思考参数的形态与历史思考的去留，`compat` 叠加现场学到的去掉项。
-pub(crate) fn wire_body(
+/// 请求体 + 本次请求的工具名映射表（客户端据此把上游回吐的工具名还原成内部名，
+/// 见 `toolname.rs`）
+pub(crate) fn wire_body_with_names(
     req: &ChatRequest,
     upstream_model: &str,
     profile: &ProviderProfile,
     compat: &RequestCompat,
-) -> String {
+) -> (String, ToolNameMap) {
+    let names = tool_name_map(req);
     let tool_call_ids = normalize_tool_call_ids(&req.messages);
     let reasoning = reasoning_mode(profile, compat);
     let messages: Vec<WireMessage<'_>> = req
@@ -521,7 +527,7 @@ pub(crate) fn wire_body(
                     id: &tc.id,
                     kind: "function",
                     function: WireFunction {
-                        name: &tc.name,
+                        name: names.wire_name(&tc.name),
                         description: None,
                         arguments: Some(&tc.arguments),
                         parameters: None,
@@ -567,7 +573,7 @@ pub(crate) fn wire_body(
                 .map(|t| WireTool {
                     kind: "function",
                     function: WireFunction {
-                        name: &t.name,
+                        name: names.wire_name(&t.name),
                         description: Some(&t.description),
                         parameters: Some(&t.input_schema),
                         arguments: None,
@@ -580,12 +586,39 @@ pub(crate) fn wire_body(
             include_usage: true,
         }),
     };
-    serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
+    let body = serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string());
+    (body, names)
+}
+
+/// 本次请求涉及的全部工具名（工具面 + 历史里的工具调用名）建映射表。
+///
+/// 历史名必须一起映射：前一轮发出去的是什么，这一轮必须同名——否则模型看到「上一轮
+/// 我调过 `mcp__corp__im_send`、这一轮工具面里叫 `mcp.corp.im_send`」的不一致。工具
+/// 已下线（不在工具面里）也照样映射，避免点号再从历史里漏给上游。
+fn tool_name_map(req: &ChatRequest) -> ToolNameMap {
+    ToolNameMap::build(
+        req.tools.iter().map(|t| t.name.as_str()).chain(
+            req.messages
+                .iter()
+                .flat_map(|m| m.tool_calls.iter())
+                .map(|tc| tc.name.as_str()),
+        ),
+    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::profile::GENERIC_ID;
+
+    /// 只要请求体（工具名映射表另有用处时才取第二个返回值）
+    fn wire_body(
+        req: &ChatRequest,
+        upstream_model: &str,
+        profile: &ProviderProfile,
+        compat: &RequestCompat,
+    ) -> String {
+        wire_body_with_names(req, upstream_model, profile, compat).0
+    }
 
     fn profile(id: &str) -> &'static ProviderProfile {
         crate::profile::by_id(id).unwrap_or_else(|| panic!("没有这个画像：{id}"))
@@ -1230,5 +1263,31 @@ mod tests {
             body.contains(r#""reasoning_content":"先读文件""#),
             "body={body}"
         );
+    }
+
+    /// 工具名线上化（2026-12-16「k3.1-pro 报 function name is invalid」修复）：
+    /// 带点的内部名（MCP 工具）出站时换成 `mcp__server__tool`，工具面与历史工具调用
+    /// 一并映射；点号一个都不能漏给上游（严格校验的供应商会整份 400）
+    #[test]
+    fn wire_body_maps_dotted_tool_names() {
+        let mut req = sample_request();
+        req.tools = vec![ToolSpec {
+            name: "mcp.corp.im_send".to_string(),
+            description: "发消息".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        // 上一轮调过同一个工具：历史里的名字必须跟着映射，否则模型看到同一工具两个名字
+        req.messages[1].tool_calls[0].name = "mcp.corp.im_send".to_string();
+        let (body, names) =
+            wire_body_with_names(&req, "m", profile("openai"), &RequestCompat::default());
+        assert!(
+            body.contains(r#""name":"mcp__corp__im_send""#),
+            "工具定义与历史都应是出站名：{body}"
+        );
+        assert!(!body.contains("mcp.corp.im_send"), "点号名不得出站：{body}");
+        // 内置工具名本就合法，一个字符都不动
+        assert!(body.contains(r#""tool_call_id""#), "body={body}");
+        assert_eq!(names.native_name("mcp__corp__im_send"), "mcp.corp.im_send");
+        assert_eq!(names.wire_name("read_file"), "read_file");
     }
 }

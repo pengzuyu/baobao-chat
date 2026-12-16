@@ -40,6 +40,8 @@
 //! - `error.rs`    [`AigwError`] 与流中断形态
 //! - `http.rs`     手写 HTTP/1.1 + TLS：连接、请求写、响应头解析、三种 body 读法、等待控制
 //! - `sse.rs`      SSE 行解析 → StreamEvent 迭代器
+//! - `toolname.rs` 工具名线上化：内部层级名（`mcp.{server}.{tool}`）↔ 模型 API 合法的
+//!   函数名（`mcp__{server}__{tool}`，点与非法字符不在其字符集里）
 //! - `retry.rs`    重试策略：指数退避+抖动+时间预算+Retry-After
 //! - `client.rs`   [`AigwClient`] 与 [`ChatClient`] trait、测试连接
 //! - `merge.rs`    [`merge_stream_events`]：流事件合并为一轮（session 收尾用）
@@ -53,6 +55,7 @@ mod model;
 pub mod profile;
 mod retry;
 mod sse;
+mod toolname;
 mod types;
 
 pub use classify::{ClassifiedError, ErrorKind};

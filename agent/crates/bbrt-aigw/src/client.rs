@@ -46,7 +46,7 @@ use crate::model::{redact_key, snapshot_registry, ModelRegistryHandle, ResolvedM
 use crate::profile::{self, CodeRule, ProviderProfile};
 use crate::retry::RetryPolicy;
 use crate::sse::{SseEventIterator, StreamRules};
-use crate::types::{wire_body, ChatRequest, RequestCompat, StreamEvent};
+use crate::types::{wire_body_with_names, ChatRequest, RequestCompat, StreamEvent};
 
 /// 错误体的等待上限（不该像聊天首字那样久等）
 const ERROR_BODY_WAIT: Duration = Duration::from_secs(10);
@@ -220,7 +220,7 @@ impl AigwClient {
         let mut adapted = 0u32;
 
         loop {
-            let body = wire_body(req, &target.model, target.profile, &compat);
+            let (body, names) = wire_body_with_names(req, &target.model, target.profile, &compat);
             let rejected = match self.exchange(&target, &base, &body, cancel, attempt_no)? {
                 Exchange::Stream(reader) => {
                     if adapted > 0 {
@@ -230,7 +230,9 @@ impl AigwClient {
                         inner: SseEventIterator::with_rules(
                             *reader,
                             StreamRules::from(target.profile),
-                        ),
+                        )
+                        // 回吐的工具名是出站形态，按本次的映射表还原成内部名
+                        .with_tool_names(Arc::new(names)),
                         api_key: target.api_key.clone(),
                     }));
                 }
