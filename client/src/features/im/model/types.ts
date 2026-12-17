@@ -378,8 +378,19 @@ export interface MergeItem {
   origin_seq: number;
 }
 
-/** 通知分组（D03 §3.9 PIM-09 五分组；agent_done=Agent 完成预留） */
-export type NotificationKind = 'mention' | 'reply' | 'apply' | 'agent_done' | 'announcement';
+/** 通知分组（D03 §3.9 PIM-09 五分组；agent_done=Agent 完成；integration=跨系统通知 D54） */
+export type NotificationKind = 'mention' | 'reply' | 'apply' | 'agent_done' | 'announcement' | 'integration';
+
+/** 跨系统通知附加信息（kind=integration；服务端 Meta 列 jsonb 原样下发，键为 snake） */
+export interface NotificationMeta {
+  system?: string;
+  event_type?: string;
+  severity?: 'low' | 'normal' | 'high' | 'critical' | string;
+  /** 聚合/过滤维度：project/object/iid 等（卡片副标题与将来按项目静音用） */
+  scope?: Record<string, string>;
+  links?: Array<{ label?: string; url: string }>;
+  event_id?: string;
+}
 
 /** 通知中心列表项（API-IM-14 REST camel） */
 export interface NotificationItem {
@@ -396,6 +407,8 @@ export interface NotificationItem {
   createdAt: number;
   /** 0/缺省=未读 */
   readAt?: number;
+  /** 跨系统通知附加信息（kind=integration 时有值，D54） */
+  meta?: NotificationMeta;
 }
 
 /** notification.new 推送（D03 §5.3 snake；合并命中时 count 为合并后值，真值经 REST 回读） */

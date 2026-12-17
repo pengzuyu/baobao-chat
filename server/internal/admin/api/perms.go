@@ -82,8 +82,13 @@ var permDictionary = []PermGroup{
 		{"admin:agent:revoke", "admin", "吊销 Agent 会话"},
 		{"admin:notice:publish", "admin", "租户公告发布（12 篇 §6.3）"},
 		{"admin:mail:govern", "admin", "邮件域治理（22 篇）"},
+		{"admin:integration:manage", "admin", "外部系统通知源治理（D54：建源/轮换 secret/统计）"},
 		{"admin:calendar:manage", "admin", "工作日日历维护（D35）"},
 		{"admin:release:manage", "admin", "客户端发布管理（D39：上传/发布/撤回/回滚）"},
+	}},
+	{"integration", "系统通知", []PermPoint{
+		{"integration:bind", "integration", "绑定自己的外部系统账号（D54：GitLab 用户名/数字 ID）"},
+		{"integration:pref", "integration", "系统通知订阅偏好（D54：按系统/语义类型/项目静音）"},
 	}},
 	{"platform", "平台运营", []PermPoint{
 		{"platform:tenant:manage", "platform", "租户生命周期"},
@@ -112,9 +117,11 @@ func init() {
 // v3=2026-11-18 删 admin:user:offboard——离职交接功能整域下线；
 // v4=2026-12-23 补 Agent 工具 OBO scope 三点——im:conv:manage（group_create/
 // group_invite）、doc:file:edit（doc_write）与 doc:file:view（doc_read），此前
-// tools.go 字面量已引用但字典未登记，KnownPermPoint 校验与 TestScopeRegistry 锁不住）
+// tools.go 字面量已引用但字典未登记，KnownPermPoint 校验与 TestScopeRegistry 锁不住；
+// v5=2026-12-16 补跨系统通知平台三点——integration:bind / integration:pref（普通成员默认授予）
+// 与 admin:integration:manage（D54））
 func PermPoints() PermPointsDoc {
-	return PermPointsDoc{Version: 4, Total: permDocTotal, Groups: permDictionary}
+	return PermPointsDoc{Version: 5, Total: permDocTotal, Groups: permDictionary}
 }
 
 // KnownPermPoint 权限点是否在权威字典内（角色保存校验用）

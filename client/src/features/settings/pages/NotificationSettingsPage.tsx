@@ -10,11 +10,12 @@
 
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Card, List, Select, Space, Switch, Typography } from 'antd';
-import { Volume2 } from 'lucide-react';
+import { Alert, Card, Input, List, Select, Space, Switch, Typography } from 'antd';
+import { Volume2, Webhook } from 'lucide-react';
 import { ApiError, getErrorText, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { fetchNotifyPref, patchNotifyPref, type NotifyPref } from '../api/notifyPref';
+import { bindIntegrationIdentity, fetchIntegrationIdentities, unbindIntegrationIdentity } from '../api/integrations';
 import { useVoicePref } from '../../../shared/voice/voicePref';
 import { useVoicePacksSync, playVoice } from '../../../shared/voice/playVoice';
 import { VOICE_EVENTS, VOICE_EVENT_LABELS, voiceDeclOf } from '../../../shared/voice/voicePack';
@@ -152,6 +153,8 @@ export function NotificationSettingsPage() {
       </Card>
 
       <VoiceCard />
+
+      <IntegrationAccountsCard />
     </div>
   );
 }
@@ -228,6 +231,126 @@ function VoiceCard() {
           </Button>
         ))}
       </Space>
+    </Card>
+  );
+}
+
+/**
+ * 外部系统账号卡（D54 跨系统通知平台）：把「我的 GitLab 账号」绑到平台账号。
+ * 绑定是收通知的前提——平台只按 actors（被加检视人/被指派/@到的人）→ uid 映射投递，
+ * 不看项目权限（红线 3：这里不做权限控制）。P0 由用户填数字 id；配置上游只读账号后
+ * 可改为「填用户名自动解析」（LookupExternal 未接）。
+ */
+function IntegrationAccountsCard() {
+  const qc = useQueryClient();
+  const query = useQuery({ queryKey: ['settings', 'integration-identities'], queryFn: fetchIntegrationIdentities });
+  const [extId, setExtId] = useState('');
+  const [extName, setExtName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const rows = query.data ?? [];
+
+  const invalidate = () => qc.invalidateQueries({ queryKey: ['settings', 'integration-identities'] });
+
+  const doBind = () => {
+    const id = extId.trim();
+    if (!id) {
+      setError('请填 GitLab 数字 user id');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    void bindIntegrationIdentity({ system: 'gitlab', external_id: id, external_name: extName.trim() || undefined })
+      .then(() => {
+        setExtId('');
+        setExtName('');
+        return invalidate();
+      })
+      .catch((e) => setError(errText(e, '绑定失败')))
+      .finally(() => setBusy(false));
+  };
+
+  const doUnbind = (system: string) => {
+    setBusy(true);
+    setError('');
+    void unbindIntegrationIdentity(system)
+      .then(() => invalidate())
+      .catch((e) => setError(errText(e, '解绑失败')))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <Card
+      size="small"
+      style={{ marginTop: 16 }}
+      data-testid="integration-accounts-card"
+      title={
+        <Space size={6}>
+          <Webhook size={15} aria-hidden />
+          外部系统账号
+        </Space>
+      }
+    >
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        绑定后，GitLab 上与你相关的事件（被加为检视人、被指派、评论 @你、流水线失败）会直接进通知中心——
+        不需要任何项目权限，也不会打扰别人。
+      </Typography.Text>
+      {error ? (
+        <Alert type="error" showIcon message={error} data-testid="integration-bind-error" style={{ margin: '8px 0' }} />
+      ) : null}
+      <List
+        size="small"
+        split
+        dataSource={rows}
+        locale={{ emptyText: '尚未绑定外部账号' }}
+        renderItem={(row) => (
+          <List.Item
+            key={`${row.system}:${row.external_id}`}
+            actions={[
+              <Button
+                key="unbind"
+                size="small"
+                variant="text"
+                disabled={busy}
+                onClick={() => doUnbind(row.system)}
+                data-testid="integration-unbind-btn"
+              >
+                解绑
+              </Button>,
+            ]}
+          >
+            <Space size={8}>
+              <Typography.Text>{row.system}</Typography.Text>
+              <Typography.Text type="secondary">#{row.external_id}</Typography.Text>
+              {row.external_name ? <Typography.Text type="secondary">{row.external_name}</Typography.Text> : null}
+            </Space>
+          </List.Item>
+        )}
+      />
+      <Space size={8} wrap style={{ marginTop: 12 }}>
+        <Input
+          size="small"
+          style={{ width: 160 }}
+          placeholder="GitLab 数字 user id"
+          value={extId}
+          onChange={(e) => setExtId(e.target.value)}
+          data-testid="integration-ext-id"
+        />
+        <Input
+          size="small"
+          style={{ width: 190 }}
+          placeholder="GitLab 用户名（可选，@提及用）"
+          value={extName}
+          onChange={(e) => setExtName(e.target.value)}
+          data-testid="integration-ext-name"
+        />
+        <Button size="small" loading={busy} onClick={doBind} data-testid="integration-bind-btn">
+          绑定 GitLab 账号
+        </Button>
+      </Space>
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
+        数字 id 在 GitLab 个人页用户名旁（管理端 users API 的 id 字段）；填用户名后评论里 @你 也能解析到。
+      </Typography.Text>
     </Card>
   );
 }

@@ -45,6 +45,10 @@ import (
 	fileservice "github.com/baobaochat/server/internal/file/service"
 	filestore "github.com/baobaochat/server/internal/file/store"
 	"github.com/baobaochat/server/internal/gateway"
+	integration "github.com/baobaochat/server/internal/integration"
+	integrationapi "github.com/baobaochat/server/internal/integration/api"
+	integrationrepo "github.com/baobaochat/server/internal/integration/repo"
+	integrationservice "github.com/baobaochat/server/internal/integration/service"
 	"github.com/baobaochat/server/internal/kb"
 	kbapi "github.com/baobaochat/server/internal/kb/api"
 	kbrepo "github.com/baobaochat/server/internal/kb/repo"
@@ -59,7 +63,6 @@ import (
 	"github.com/baobaochat/server/internal/message/repo"
 	"github.com/baobaochat/server/internal/message/service"
 	"github.com/baobaochat/server/internal/oidc"
-	"github.com/baobaochat/server/internal/release"
 	"github.com/baobaochat/server/internal/org"
 	orgacl "github.com/baobaochat/server/internal/org/acl"
 	"github.com/baobaochat/server/internal/org/api"
@@ -72,6 +75,7 @@ import (
 	"github.com/baobaochat/server/internal/platform/eventbus"
 	"github.com/baobaochat/server/internal/platform/httpx"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
+	"github.com/baobaochat/server/internal/release"
 	stickerapi "github.com/baobaochat/server/internal/sticker/api"
 	stickerrepo "github.com/baobaochat/server/internal/sticker/repo"
 	stickerservice "github.com/baobaochat/server/internal/sticker/service"
@@ -1427,6 +1431,32 @@ func main() {
 	mailapi.RegisterRoutes(mux, authed, mailMod.API())
 	mailapi.RegisterAdminRoutes(mux, requirePerm("admin:mail:govern"), mailMod.API())
 
+	// 跨系统通知平台（D54）：连接器（外部系统）→ 路由（actors→uid/过滤）→ 投递（复用 notify 域）。
+	// 跨域只用闭包（D02 §4）：integration 域不 import message 包，落卡经 EmitIntegration。
+	var integrationRepoInst integrationrepo.Repo
+	if pgPool != nil {
+		integrationRepoInst = integrationrepo.NewPostgres(pgPool)
+	} else {
+		integrationRepoInst = integrationrepo.NewMemory()
+	}
+	integrationMod := integration.NewModule(integrationservice.Options{
+		// 落通知卡：kind=integration（D54 决策 4），meta 列带 system/event_type/severity/scope/links
+		Notify: func(ctx context.Context, n integrationservice.Notice) error {
+			links := make([]map[string]string, 0, len(n.Links))
+			for _, l := range n.Links {
+				links = append(links, map[string]string{"label": l.Label, "url": l.URL})
+			}
+			return msgMod.API().EmitIntegration(ctx, n.UserID, messageapi.IntegrationNotice{
+				System: n.System, EventType: n.EventType, Severity: n.Severity,
+				Scope: n.Scope, Links: links, DedupGroup: n.DedupGroup, EventID: n.EventID,
+				Title: n.Title, Digest: n.Digest,
+			})
+		},
+		// LookupExternal 留空（D54 §7.2）：P0 由用户填上游数字 ID；配上游只读账号后再接解析
+	}, integrationRepoInst)
+	integrationapi.RegisterRoutes(mux, authed, integrationMod.API())
+	integrationapi.RegisterAdminRoutes(mux, requirePerm("admin:integration:manage"), integrationMod.API())
+
 	// 客户端发布管理（D39）：管理后台上传→发布→/update/* 动态清单（pgPool nil=内存模式不可用）
 	if pgPool != nil {
 		var releasePresigner release.Presigner
@@ -1436,9 +1466,9 @@ func main() {
 			releaseFetcher = s3s   // register 时拉回制品做验签/版本校验（0.1.5）
 		}
 		releaseMod := release.NewModule(pgPool, release.Options{
-			PublicBase:       cfg.PublicBaseURL,                     // 优先对外基址：接入层 $host 透传剥端口，清单直链落 80 被拒（2026-12-01）
-			ObjectPublicBase: envOr("BBC_S3_PUBLIC_ENDPOINT", ""),   // /update/releases/ 302 兜底（无接入层形态）
-			UpdaterPubkey:    envOr("BBC_UPDATER_PUBKEY", ""),       // 空=register 跳过验签（仅告警日志）
+			PublicBase:       cfg.PublicBaseURL,                   // 优先对外基址：接入层 $host 透传剥端口，清单直链落 80 被拒（2026-12-01）
+			ObjectPublicBase: envOr("BBC_S3_PUBLIC_ENDPOINT", ""), // /update/releases/ 302 兜底（无接入层形态）
+			UpdaterPubkey:    envOr("BBC_UPDATER_PUBKEY", ""),     // 空=register 跳过验签（仅告警日志）
 		}, releasePresigner, releaseFetcher,
 			func(ctx context.Context, action, target string) {
 				_ = adminSvc.RecordAudit(ctx, bbcpg.DefaultTenantID, httpx.Claims(ctx).Subject, action, target, nil) // sub 直通（uuid v7）
@@ -1448,7 +1478,7 @@ func main() {
 	}
 
 	// 全局中间件链（D02 §6 固定顺序：trace→recovery→access-log→rate-limit→…）
-	limiter := httpx.NewLimiter(50, 100)                                                  // 阶段一按 IP；三档（租户/用户/Agent）阶段二接 Redis
+	limiter := httpx.NewLimiter(50, 100) // 阶段一按 IP；三档（租户/用户/Agent）阶段二接 Redis
 	// 开发态跨域（vite 5173）+ 桌面端生产包（Tauri webview 页面 origin：
 	// macOS=tauri://localhost、Windows/Linux=http://tauri.localhost——页面与 API
 	// 服务器必跨源，webview 拦无 CORS 头的响应；首版真机装机实测暴露）
@@ -1693,6 +1723,7 @@ func handlePublicConfig(mailDomain string, selfCancelEnabled bool) http.HandlerF
 		httpx.OK(w, r, map[string]any{"mail_domain": mailDomain, "self_cancel_enabled": selfCancelEnabled})
 	}
 }
+
 // handleSetupStatus 初始化状态（免认证；仅回布尔）
 func handleSetupStatus(orgs orgrepo.Repo) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -3804,14 +3835,15 @@ func seedBuiltinRoles(store adminrepo.RoleRepo) {
 	builtin := []adminrepo.Role{
 		{Name: "普通成员", Description: "日常权限集（内置；新用户默认授予——Agent 票的基础 scope 亦由此而来）", IsBuiltin: true,
 			Permissions: []string{"im:message:send", "im:group:create", "file:upload",
-				"doc:file:view", "kb:query:use", "agent:session:use"}},
+				"doc:file:view", "kb:query:use", "agent:session:use",
+				"integration:bind", "integration:pref"}},
 		{Name: "管理员", Description: "租户管理域全集（内置；不含 platform:*）", IsBuiltin: true,
 			Permissions: []string{"admin",
 				"admin:org:manage", "admin:user:manage",
 				"admin:role:manage", "admin:role:assign", "admin:app:publish",
 				"admin:policy:manage", "admin:audit:read", "admin:audit:export",
 				"admin:usage:read", "admin:kb:govern", "admin:agent:revoke",
-				"admin:notice:publish", "admin:mail:govern"}},
+				"admin:notice:publish", "admin:mail:govern", "admin:integration:manage"}},
 		{Name: "部门管理员", Description: "部门用户/群/知识库管理（内置；⚠ 数据范围收敛随 D12 组织树阶段二——当前授权即全租户生效，谨慎授予）", IsBuiltin: true,
 			Permissions: []string{"im:group:manage", "im:group:create_broadcast",
 				"kb:space:create", "kb:space:admin", "kb:doc:sensitive",

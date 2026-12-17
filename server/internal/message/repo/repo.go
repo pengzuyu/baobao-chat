@@ -171,16 +171,20 @@ type Favorite struct {
 
 // Notification 用户通知行（点击路由表依据 kind+conv_id+seq）
 type Notification struct {
-	ID        int64
-	TenantID  int64
-	UserID    string
-	Kind      string // mention|reply|apply|agent_done|announcement
-	ConvID    int64  // 可空（agent_done 预留场景 0）
-	MsgID     int64  // 可空（apply/announcement 关联系统消息，尽力携带）
-	Seq       int64  // 可空（mention/reply 定位闪烁依据）
-	Title     string
-	Digest    string
-	Count     int // 同 (user,kind,conv) 10s 窗口合并计数（首条=1，"×N"渲染依据）
+	ID       int64
+	TenantID int64
+	UserID   string
+	Kind     string // mention|reply|apply|agent_done|announcement|integration
+	ConvID   int64  // 可空（agent_done 预留场景 0）
+	MsgID    int64  // 可空（apply/announcement 关联系统消息，尽力携带）
+	Seq      int64  // 可空（mention/reply 定位闪烁依据）
+	Title    string
+	Digest   string
+	Count    int // 同 (user,kind,conv,dedup_group) 10s 窗口合并计数（首条=1，"×N"渲染依据）
+	// DedupGroup 跨系统通知聚合键（D54；空=沿用 kind+conv 口径）
+	DedupGroup string
+	// Meta 跨系统通知附加信息 JSON（{system,event_type,severity,scope,links}；可空）
+	Meta      []byte
 	CreatedAt time.Time
 	ReadAt    time.Time // 零值=未读
 }

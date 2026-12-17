@@ -24,7 +24,7 @@ const (
 	CodeAuthBrowserLoginExpired Code = 1010 // 浏览器登录请求过期/已使用
 	CodeAuthBrowserLoginDenied  Code = 1011 // 浏览器端已拒绝
 	CodeAuthConfirmMismatch     Code = 1012 // 确认码不匹配
-	CodeAuthOBOKillswitch    Code = 1013 // Agent 平台总闸（killswitch：OBO 签发/网关请求拒）
+	CodeAuthOBOKillswitch       Code = 1013 // Agent 平台总闸（killswitch：OBO 签发/网关请求拒）
 	CodeAuthCodeInvalidDevice   Code = 1013 // code 已使用或非发起设备
 	CodeAuthSetupDone           Code = 1014 // 系统已初始化（setup 引导已关闭）
 	CodeAuthAudienceInvalid     Code = 1015 // agent 票受众非法（D38 §3.3 格式闸：非 https URL 且非保留名/重复/超上限/缺 audiences）
@@ -156,7 +156,6 @@ const (
 	CodeAuditChainBroken     Code = 8027 // 审计哈希链断裂
 	CodeKeychainDenied       Code = 8028 // 钥匙串访问被拒
 
-
 	CodeEcoMinRuntime      Code = 8040 // 生态包 minRuntime 不满足
 	CodeEcoPackageInvalid  Code = 8041 // 技能包结构非法
 	CodeEcoCanaryMissed    Code = 8042 // 灰度未命中
@@ -204,4 +203,14 @@ const (
 	CodeWorkdayImportInvalid Code = 9041 // 日历导入格式非法（缺字段/枚举非法/version 不支持）
 	CodeWorkdayYearMismatch  Code = 9042 // 日历导入年份不匹配
 	CodeWorkdayTooManyDays   Code = 9043 // 日历条目数超限（>366）
+
+	// 跨系统通知平台子段（D54；9050-9069）
+	CodeIntegrationSourceUnknown    Code = 9050 // 事件源未配置/已停用
+	CodeIntegrationSignatureInvalid Code = 9051 // 签名/令牌不匹配
+	CodeIntegrationEnvelopeInvalid  Code = 9052 // 信封不合法（details 带字段路径）
+	CodeIntegrationBodyTooLarge     Code = 9053 // 事件体超限
+	CodeIntegrationRateLimited      Code = 9054 // 事件源限流
+	CodeIntegrationTypeUnknown      Code = 9056 // 类型不在目录（落库不投递）
+	CodeIntegrationIdentityConflict Code = 9057 // 外部账号已被他人绑定
+	CodeIntegrationIdentityNotFound Code = 9058 // 上游账号查询失败/不存在
 )

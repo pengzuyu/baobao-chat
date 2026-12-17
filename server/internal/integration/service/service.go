@@ -1,0 +1,633 @@
+// Package integrationservice 跨系统通知平台服务（D54）。
+//
+// 四步固定管道（对所有系统一致）：验签 → 幂等 → actors→uid 映射 → 默认口径过滤 → 投递。
+// 「该通知谁」不在这里推导——由连接器放进信封 actors（红线 1）；平台不代理内容（红线 2，
+// 只发标题+摘要+链接，正文与权限留上游）；没有用户订阅表，P0 只做默认口径（红线 3 的前提）。
+package integrationservice
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	integrationapi "github.com/baobaochat/server/internal/integration/api"
+	integrationrepo "github.com/baobaochat/server/internal/integration/repo"
+	errx "github.com/baobaochat/server/internal/platform/errors"
+)
+
+const (
+	maxBodyLimit    = 1 << 20 // 1MB（D54 §5.4）
+	idempotentTTL   = 7 * 24 * time.Hour
+	maxSubjectRunes = 200
+	maxSummaryRunes = 500
+	maxLinks        = 8
+	maxActors       = 200
+	purgeEveryN     = 500
+)
+
+// Notice 投递内容（main 侧闭包转成 message 域通知卡）
+type Notice struct {
+	TenantID   int64
+	UserID     string
+	System     string
+	EventType  string
+	Severity   string
+	Title      string
+	Digest     string
+	Scope      map[string]string
+	Links      []integrationapi.Link
+	DedupGroup string
+	EventID    string
+}
+
+// Options 服务配置（跨域能力全闭包，D02 §4：不 import 其它域的 service/repo）
+type Options struct {
+	// Now 时钟注入（测试）
+	Now func() time.Time
+	// Notify 落通知卡（main 装配接 message 域；nil=不投递，仅统计）
+	Notify func(ctx context.Context, n Notice) error
+	// LookupExternal 绑定校验：按上游用户名解析数字 id（GitLab API；nil=不支持仅名绑定）
+	LookupExternal func(ctx context.Context, system, instance, username string) (string, error)
+	// Audit 管理端写操作审计（nil=跳过）
+	Audit func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error
+}
+
+func (o *Options) fillDefaults() {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+}
+
+// Service 服务实现
+type Service struct {
+	repo integrationrepo.Repo
+	opts Options
+
+	rlMu  sync.Mutex
+	rlHit map[string][]time.Time // "tenant|system" → 最近 1s 时间戳
+	purge int
+}
+
+var _ integrationapi.Service = (*Service)(nil)
+
+// New 构造
+func New(opts Options, r integrationrepo.Repo) *Service {
+	opts.fillDefaults()
+	return &Service{repo: r, opts: opts, rlHit: map[string][]time.Time{}}
+}
+
+// ── 入站 ────────────────────────────────────────────────────────────────────
+
+// Ingest 公共信封入口
+func (s *Service) Ingest(ctx context.Context, tenantID int64, body []byte, hdr http.Header) (*integrationapi.IngestResult, error) {
+	if len(body) > maxBodyLimit {
+		return nil, errx.New(errx.CodeIntegrationBodyTooLarge, "事件体超过 1MB")
+	}
+	system := strings.TrimSpace(hdr.Get("X-BBC-Source"))
+	if system == "" {
+		return nil, errx.New(errx.CodeIntegrationEnvelopeInvalid, "缺少 X-BBC-Source 头")
+	}
+	src, err := s.activeSource(ctx, tenantID, system)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verify(src, body, hdr, "X-BBC-Token", "X-BBC-Signature"); err != nil {
+		return nil, err
+	}
+	var env integrationapi.Envelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil, errx.New(errx.CodeIntegrationEnvelopeInvalid, "信封不是合法 JSON: "+err.Error())
+	}
+	if missing := validate(&env, system); len(missing) > 0 {
+		return nil, errx.New(errx.CodeIntegrationEnvelopeInvalid, "信封字段非法: "+strings.Join(missing, ", "))
+	}
+	return s.deliver(ctx, tenantID, src, &env)
+}
+
+// IngestGitlab GitLab 原始 payload 入口（内置连接器）
+func (s *Service) IngestGitlab(ctx context.Context, tenantID int64, body []byte, hdr http.Header) (*integrationapi.IngestResult, error) {
+	if len(body) > maxBodyLimit {
+		return nil, errx.New(errx.CodeIntegrationBodyTooLarge, "事件体超过 1MB")
+	}
+	src, err := s.activeSource(ctx, tenantID, "gitlab")
+	if err != nil {
+		return nil, err
+	}
+	// GitLab 自带 X-Gitlab-Token（裸令牌）；XB-BBC-Token 兼容自建发送方
+	if err := s.verify(src, body, hdr, "X-Gitlab-Token", "X-BBC-Signature"); err != nil {
+		return nil, err
+	}
+	envs, err := NormalizeGitlab(body, src.Instance, s.opts.Now)
+	if err != nil {
+		return nil, errx.New(errx.CodeIntegrationEnvelopeInvalid, "GitLab payload 解析失败: "+err.Error())
+	}
+	out := &integrationapi.IngestResult{Accepted: true}
+	if len(envs) == 0 {
+		out.Note = "该事件不在本连接器处理范围（忽略）"
+		return out, nil
+	}
+	for i := range envs {
+		r, err := s.deliver(ctx, tenantID, src, &envs[i])
+		if err != nil {
+			return out, err
+		}
+		out.Delivered += r.Delivered
+		out.DroppedUnbound += r.DroppedUnbound
+		out.DroppedMuted += r.DroppedMuted
+		out.Duplicate = out.Duplicate || r.Duplicate
+	}
+	return out, nil
+}
+
+// activeSource 取启用的源（未配置/停用 → 9050）
+func (s *Service) activeSource(ctx context.Context, tenantID int64, system string) (*integrationrepo.Source, error) {
+	src, err := s.repo.GetSource(ctx, tenantID, system)
+	if err != nil {
+		if errors.Is(err, integrationrepo.ErrNotFound) {
+			return nil, errx.New(errx.CodeIntegrationSourceUnknown, "事件源未配置："+system)
+		}
+		return nil, err
+	}
+	if !src.Enabled {
+		return nil, errx.New(errx.CodeIntegrationSourceUnknown, "事件源已停用："+system)
+	}
+	if !s.allow(src) {
+		return nil, errx.New(errx.CodeIntegrationRateLimited, "事件源触发限流："+system)
+	}
+	return src, nil
+}
+
+// allow 简单滑动窗口限流（每源 QPS）
+func (s *Service) allow(src *integrationrepo.Source) bool {
+	limit := src.RateLimit
+	if limit <= 0 {
+		limit = 20
+	}
+	key := strconv.FormatInt(src.TenantID, 10) + "|" + src.System
+	now := s.opts.Now()
+	cut := now.Add(-time.Second)
+
+	s.rlMu.Lock()
+	defer s.rlMu.Unlock()
+	hits := s.rlHit[key][:0]
+	for _, t := range s.rlHit[key] {
+		if t.After(cut) {
+			hits = append(hits, t)
+		}
+	}
+	if len(hits) >= limit {
+		s.rlHit[key] = hits
+		return false
+	}
+	s.rlHit[key] = append(hits, now)
+	return true
+}
+
+// verify 验签（token 比对哈希 / hmac 比对签名；轮换期旧值 24h 双活）
+func (s *Service) verify(src *integrationrepo.Source, body []byte, hdr http.Header, tokenHeader, sigHeader string) error {
+	if src.Verify == integrationrepo.VerifyToken {
+		got := strings.TrimSpace(hdr.Get(tokenHeader))
+		if got == "" {
+			got = strings.TrimSpace(hdr.Get("X-BBC-Token"))
+		}
+		if got == "" {
+			return errx.New(errx.CodeIntegrationSignatureInvalid, "缺少令牌头 "+tokenHeader)
+		}
+		sum := sha256.Sum256([]byte(got))
+		if hashEqual(hex.EncodeToString(sum[:]), src.SecretHash) ||
+			(src.RotatedAt != nil && s.opts.Now().Sub(*src.RotatedAt) < 24*time.Hour &&
+				hashEqual(hex.EncodeToString(sum[:]), src.PrevSecretHash)) {
+			return nil
+		}
+		return errx.New(errx.CodeIntegrationSignatureInvalid, "令牌不匹配")
+	}
+	// hmac-sha256：签名头形如 "sha256=<hex>"（body 原文的 HMAC）
+	got := strings.TrimSpace(hdr.Get(sigHeader))
+	got = strings.TrimPrefix(got, "sha256=")
+	if got == "" {
+		return errx.New(errx.CodeIntegrationSignatureInvalid, "缺少签名头 "+sigHeader)
+	}
+	for _, key := range []string{src.SecretHash, src.PrevSecretHash} {
+		if key == "" {
+			continue
+		}
+		mac := hmac.New(sha256.New, []byte(key))
+		mac.Write(body)
+		if hashEqual(got, hex.EncodeToString(mac.Sum(nil))) {
+			return nil
+		}
+	}
+	return errx.New(errx.CodeIntegrationSignatureInvalid, "签名不匹配")
+}
+
+func hashEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return hmac.Equal([]byte(a), []byte(b))
+}
+
+// validate 信封校验（返回缺失/非法字段名；空=通过）
+func validate(env *integrationapi.Envelope, system string) []string {
+	var bad []string
+	if env.V != 0 && env.V != 1 {
+		bad = append(bad, "v")
+	}
+	if strings.TrimSpace(env.ID) == "" || len(env.ID) > 128 {
+		bad = append(bad, "id")
+	}
+	if env.Source.System != "" && env.Source.System != system {
+		bad = append(bad, "source.system")
+	}
+	if strings.TrimSpace(env.Type) == "" {
+		bad = append(bad, "type")
+	}
+	if strings.TrimSpace(env.Subject) == "" || len([]rune(env.Subject)) > maxSubjectRunes {
+		bad = append(bad, "subject")
+	}
+	if len([]rune(env.Summary)) > maxSummaryRunes {
+		bad = append(bad, "summary")
+	}
+	if len(env.Actors) == 0 || len(env.Actors) > maxActors {
+		bad = append(bad, "actors")
+	}
+	for _, a := range env.Actors {
+		if strings.TrimSpace(a.ExternalID) == "" && strings.TrimSpace(a.Username) == "" {
+			bad = append(bad, "actors[].external_id|username")
+			break
+		}
+	}
+	if len(env.Links) > maxLinks {
+		bad = append(bad, "links")
+	}
+	for _, l := range env.Links {
+		u, err := url.Parse(l.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			bad = append(bad, "links[].url")
+			break
+		}
+	}
+	switch env.Severity {
+	case "", "low", "normal", "high":
+	default:
+		bad = append(bad, "severity")
+	}
+	env.Source.System = system
+	if env.DedupKey == "" {
+		env.DedupKey = env.ID
+	}
+	return bad
+}
+
+// deliver 幂等 → 映射 → 过滤 → 投递
+func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationrepo.Source, env *integrationapi.Envelope) (*integrationapi.IngestResult, error) {
+	out := &integrationapi.IngestResult{Accepted: true}
+	now := s.opts.Now()
+	scopeJSON, _ := json.Marshal(env.Scope)
+
+	fresh, err := s.repo.ClaimEvent(ctx, &integrationrepo.Event{
+		TenantID: tenantID, SourceSystem: src.System, EventID: env.DedupKey,
+		Type: env.Type, Scope: scopeJSON, ReceivedAt: now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.maybePurge(ctx, now)
+	if !fresh {
+		out.Duplicate = true
+		out.Note = "重复事件（幂等命中，未重复投递）"
+		return out, nil
+	}
+
+	if !integrationapi.KnownTypes[env.Type] {
+		out.TypeUnknown = true
+		out.Note = "类型不在目录内（" + env.Type + "），未投递"
+		return out, nil
+	}
+	if !integrationapi.DefaultPushTypes[env.Type] {
+		out.Note = "该类型默认不推送（" + env.Type + "）"
+		return out, nil
+	}
+
+	uids, unbound := s.resolveActors(ctx, tenantID, env.Actors)
+	out.DroppedUnbound = unbound
+	confirm := ""
+	for _, uid := range uids {
+		if s.opts.Notify == nil {
+			continue
+		}
+		n := Notice{
+			TenantID: tenantID, UserID: uid, System: src.System, EventType: env.Type,
+			Severity: defaultSeverity(env.Severity, env.Type), Title: env.Subject, Digest: env.Summary,
+			Scope: env.Scope, Links: env.Links, DedupGroup: env.DedupGroup, EventID: env.DedupKey,
+		}
+		if err := s.opts.Notify(ctx, n); err != nil {
+			confirm = err.Error()
+			continue
+		}
+		out.Delivered++
+	}
+	if confirm != "" {
+		out.Note = "部分投递失败: " + confirm
+	}
+	if err := s.repo.BumpEventStats(ctx, tenantID, src.System, env.DedupKey, out.Delivered, out.DroppedUnbound, out.DroppedMuted); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// resolveActors actors → 平台 uid（未绑定静默丢弃并计数；输出有序去重，便于断言）
+func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []integrationapi.Actor) ([]string, int) {
+	seen := map[string]bool{}
+	unbound := 0
+	for _, a := range actors {
+		var id *integrationrepo.Identity
+		var err error
+		if strings.TrimSpace(a.ExternalID) != "" {
+			id, err = s.repo.GetIdentityByExternal(ctx, tenantID, a.System, a.ExternalID)
+		} else {
+			id, err = s.repo.GetIdentityByName(ctx, tenantID, a.System, a.Username)
+		}
+		if err != nil || id.UserID == "" {
+			unbound++
+			continue
+		}
+		seen[id.UserID] = true
+	}
+	out := make([]string, 0, len(seen))
+	for uid := range seen {
+		out = append(out, uid)
+	}
+	sort.Strings(out)
+	return out, unbound
+}
+
+func defaultSeverity(got, typ string) string {
+	if got != "" {
+		return got
+	}
+	if typ == integrationapi.TypeFailed {
+		return "high"
+	}
+	return "normal"
+}
+
+// maybePurge 低频清理幂等行（7 天窗口外）
+func (s *Service) maybePurge(ctx context.Context, now time.Time) {
+	s.purge++
+	if s.purge%purgeEveryN != 0 {
+		return
+	}
+	_, _ = s.repo.PurgeEvents(ctx, now.Add(-idempotentTTL))
+}
+
+// ── 管理端 ──────────────────────────────────────────────────────────────────
+
+// ListSources 源列表
+func (s *Service) ListSources(ctx context.Context, tenantID int64) ([]integrationapi.SourceDTO, error) {
+	rows, err := s.repo.ListSources(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]integrationapi.SourceDTO, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, toSourceDTO(&r))
+	}
+	return out, nil
+}
+
+// CreateSource 建源（返回明文 secret，仅此一次）
+func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID string, req integrationapi.CreateSourceReq) (*integrationapi.SourceSecretResp, error) {
+	system := strings.ToLower(strings.TrimSpace(req.System))
+	if !validSystem(system) {
+		return nil, errx.New(errx.CodeBadRequest, "system 只能是小写字母/数字/中划线")
+	}
+	verify := strings.TrimSpace(req.Verify)
+	if verify == "" {
+		verify = integrationrepo.VerifyHMAC
+	}
+	if verify != integrationrepo.VerifyHMAC && verify != integrationrepo.VerifyToken {
+		return nil, errx.New(errx.CodeBadRequest, "verify 只能是 token 或 hmac-sha256")
+	}
+	secret, err := randomSecret()
+	if err != nil {
+		return nil, err
+	}
+	src := &integrationrepo.Source{
+		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
+		Verify: verify, SecretHash: hashSecret(secret), Enabled: true, RateLimit: req.RateLimit,
+	}
+	if err := s.repo.UpsertSource(ctx, src); err != nil {
+		return nil, err
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.create", system, map[string]any{"verify": verify})
+	return &integrationapi.SourceSecretResp{Source: toSourceDTO(src), Secret: secret}, nil
+}
+
+// RotateSecret 轮换 secret（旧值 24h 双活）
+func (s *Service) RotateSecret(ctx context.Context, tenantID int64, operatorID, system string) (*integrationapi.SourceSecretResp, error) {
+	src, err := s.repo.GetSource(ctx, tenantID, system)
+	if err != nil {
+		return nil, s.wrapSourceErr(err, system)
+	}
+	secret, err := randomSecret()
+	if err != nil {
+		return nil, err
+	}
+	now := s.opts.Now()
+	if err := s.repo.RotateSecret(ctx, tenantID, system, hashSecret(secret), "", now); err != nil {
+		return nil, s.wrapSourceErr(err, system)
+	}
+	src.SecretHash, src.SecretEnc, src.PrevSecretHash, src.RotatedAt = hashSecret(secret), "", "", &now
+	s.audit(ctx, tenantID, operatorID, "integration.source.rotate", system, nil)
+	return &integrationapi.SourceSecretResp{Source: toSourceDTO(src), Secret: secret}, nil
+}
+
+// SetSourceEnabled 启停
+func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operatorID, system string, enabled bool) error {
+	if err := s.repo.SetSourceEnabled(ctx, tenantID, system, enabled); err != nil {
+		return s.wrapSourceErr(err, system)
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.enabled", system, map[string]any{"enabled": enabled})
+	return nil
+}
+
+// TestEvent 发一条 system.test 走完整管道（不依赖外部系统推）
+func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID, system string) (*integrationapi.IngestResult, error) {
+	src, err := s.repo.GetSource(ctx, tenantID, system)
+	if err != nil {
+		return nil, s.wrapSourceErr(err, system)
+	}
+	env := &integrationapi.Envelope{
+		V: 1, ID: "test-" + system + "-" + strconv.FormatInt(s.opts.Now().UnixNano(), 10),
+		Source:  integrationapi.SourceRef{System: src.System, Instance: src.Instance},
+		Type:    integrationapi.TypeSystemTest,
+		Subject: "【连通性测试】" + src.System + " 事件通道",
+		Summary: "管理端触发的测试事件，确认源配置与投递链路可用",
+		Actors:  []integrationapi.Actor{{System: src.System, ExternalID: operatorID, Username: operatorID}},
+	}
+	return s.deliver(ctx, tenantID, src, env)
+}
+
+// SourceStats 投递统计（近 7 天 + 最近事件）
+func (s *Service) SourceStats(ctx context.Context, tenantID int64, system string) (*integrationapi.SourceStats, error) {
+	st, err := s.repo.Stats(ctx, tenantID, system)
+	if err != nil {
+		return nil, err
+	}
+	out := &integrationapi.SourceStats{
+		Events: st.Events, Delivered: st.Delivered,
+		DroppedUnbound: st.DroppedUnbound, DroppedMuted: st.DroppedMuted,
+	}
+	rows, err := s.repo.ListEvents(ctx, tenantID, system, 20)
+	if err == nil {
+		for _, e := range rows {
+			out.Recent = append(out.Recent, integrationapi.EventDTO{
+				EventID: e.EventID, Type: e.Type, ReceivedAt: e.ReceivedAt.Format(time.RFC3339),
+				Delivered: e.Delivered, DroppedUnbound: e.DroppedUnbound, DroppedMuted: e.DroppedMuted,
+			})
+		}
+	}
+	return out, nil
+}
+
+// ── 用户端 ──────────────────────────────────────────────────────────────────
+
+// ListIdentities 我的绑定
+func (s *Service) ListIdentities(ctx context.Context, tenantID int64, userID string) ([]integrationapi.IdentityDTO, error) {
+	rows, err := s.repo.ListIdentities(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]integrationapi.IdentityDTO, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, integrationapi.IdentityDTO{
+			System: r.System, ExternalID: r.ExternalID, ExternalName: r.ExternalName,
+			VerifiedAt: r.VerifiedAt.Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+// BindIdentity 绑定外部账号（只能绑自己；外部 id 冲突 9057）
+func (s *Service) BindIdentity(ctx context.Context, tenantID int64, userID string, req integrationapi.BindReq) (*integrationapi.IdentityDTO, error) {
+	system := strings.ToLower(strings.TrimSpace(req.System))
+	name := strings.TrimSpace(strings.TrimPrefix(req.ExternalName, "@"))
+	extID := strings.TrimSpace(req.ExternalID)
+
+	if extID == "" {
+		if name == "" {
+			return nil, errx.New(errx.CodeBadRequest, "external_name 或 external_id 必填")
+		}
+		if s.opts.LookupExternal == nil {
+			return nil, errx.New(errx.CodeIntegrationIdentityNotFound,
+				"当前未配置上游查询，请填写 "+system+" 的用户数字 ID（个人资料页可见）")
+		}
+		src, err := s.repo.GetSource(ctx, tenantID, system)
+		if err != nil {
+			return nil, s.wrapSourceErr(err, system)
+		}
+		resolved, err := s.opts.LookupExternal(ctx, system, src.Instance, name)
+		if err != nil {
+			return nil, errx.New(errx.CodeIntegrationIdentityNotFound, "上游账号查询失败："+err.Error())
+		}
+		extID = resolved
+	}
+	id := &integrationrepo.Identity{
+		TenantID: tenantID, UserID: userID, System: system, ExternalID: extID, ExternalName: name,
+	}
+	if err := s.repo.UpsertIdentity(ctx, id); err != nil {
+		if errors.Is(err, integrationrepo.ErrConflict) {
+			return nil, errx.New(errx.CodeIntegrationIdentityConflict, "该 "+system+" 账号已被其他用户绑定")
+		}
+		return nil, err
+	}
+	return &integrationapi.IdentityDTO{
+		System: id.System, ExternalID: id.ExternalID, ExternalName: id.ExternalName,
+		VerifiedAt: id.VerifiedAt.Format(time.RFC3339),
+	}, nil
+}
+
+// UnbindIdentity 解绑
+func (s *Service) UnbindIdentity(ctx context.Context, tenantID int64, userID, system string) error {
+	return s.repo.DeleteIdentity(ctx, tenantID, userID, system)
+}
+
+// ── 工具 ────────────────────────────────────────────────────────────────────
+
+func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
+	dto := integrationapi.SourceDTO{
+		System: s.System, Instance: s.Instance, Verify: s.Verify, Enabled: s.Enabled,
+		RateLimit: s.RateLimit, SecretMask: mask(s.SecretHash),
+	}
+	if s.RotatedAt != nil {
+		dto.RotatedAt = s.RotatedAt.Format(time.RFC3339)
+	}
+	return dto
+}
+
+// mask secret 掩码：只留前 4 位（secret 本体不回显）
+func mask(secret string) string {
+	if secret == "" {
+		return ""
+	}
+	if len(secret) <= 4 {
+		return "****"
+	}
+	return secret[:4] + "****"
+}
+
+func (s *Service) wrapSourceErr(err error, system string) error {
+	if errors.Is(err, integrationrepo.ErrNotFound) {
+		return errx.New(errx.CodeIntegrationSourceUnknown, "事件源不存在："+system)
+	}
+	return err
+}
+
+func (s *Service) audit(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) {
+	if s.opts.Audit == nil {
+		return
+	}
+	_ = s.opts.Audit(ctx, tenantID, operatorID, action, target, detail)
+}
+
+// validSystem system 标识：小写字母/数字/中划线，≤32
+func validSystem(v string) bool {
+	if v == "" || len(v) > 32 {
+		return false
+	}
+	for _, r := range v {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// hashSecret token 模式只存哈希（明文仅在建源/轮换响应里出现一次）
+func hashSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// randomSecret 32 字节十六进制
+func randomSecret() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}

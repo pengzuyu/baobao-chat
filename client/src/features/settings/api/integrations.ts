@@ -1,0 +1,36 @@
+/**
+ * 外部系统账号绑定（D54 跨系统通知平台）：GET/POST/DELETE /integrations/identities。
+ * 语义：把「我在 GitLab 的数字 user id」映射到平台账号——平台只按这个映射决定谁该收到通知，
+ * 不做任何权限判断（红线 3）。DTO 由服务端下发，键为 snake（api.IdentityDTO 无 camel 标签）。
+ */
+
+import { http } from '../../../shared/api/http';
+
+/** 一条绑定：system（gitlab…）+ 外部数字 id（@ 提及解析还需 external_name） */
+export interface IntegrationIdentity {
+  system: string;
+  external_id: string;
+  external_name?: string;
+  /** 绑定时间（服务端 RFC3339；P0 不展示） */
+  verified_at?: string;
+}
+
+/** 我的绑定清单 */
+export async function fetchIntegrationIdentities(): Promise<IntegrationIdentity[]> {
+  const data = await http.get<IntegrationIdentity[] | null>(`/integrations/identities`);
+  return data ?? [];
+}
+
+/** 绑定（同一 (system,external_id) 撞别人 → 服务端 9057） */
+export async function bindIntegrationIdentity(p: {
+  system: string;
+  external_id: string;
+  external_name?: string;
+}): Promise<IntegrationIdentity> {
+  return http.post<IntegrationIdentity>(`/integrations/identities`, p);
+}
+
+/** 解绑（按系统；幂等） */
+export async function unbindIntegrationIdentity(system: string): Promise<void> {
+  await http.delete(`/integrations/identities/${encodeURIComponent(system)}`);
+}

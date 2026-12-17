@@ -1,0 +1,221 @@
+package integrationapi
+
+// REST 壳（D54 §11）：入站两条不走 authed（验签在 service 内），
+// 用户端挂 authed，管理端挂 requirePerm("admin:integration:manage")。
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+
+	errx "github.com/baobaochat/server/internal/platform/errors"
+	"github.com/baobaochat/server/internal/platform/httpx"
+)
+
+const bodyLimit = 1<<20 + 1 // 1MB + 1 字节：用于区分「刚好 1MB」与超限
+
+// RegisterRoutes 注册用户端与入站路由
+func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handler, svc Service) {
+	// 入站：外部系统直接推，不能挂 authed（它验用户 JWT）
+	mux.HandleFunc("POST /api/v1/integrations/events", handleIngest(svc))
+	mux.HandleFunc("POST /api/v1/integrations/events/gitlab", handleIngestGitlab(svc))
+
+	// 用户端：自助绑定（integration:bind 由角色授予，路由本身只要求登录）
+	mux.Handle("GET /api/v1/integrations/identities", authed(handleListIdentities(svc)))
+	mux.Handle("POST /api/v1/integrations/identities", authed(handleBindIdentity(svc)))
+	mux.Handle("DELETE /api/v1/integrations/identities/{system}", authed(handleUnbindIdentity(svc)))
+}
+
+// RegisterAdminRoutes 注册管理端路由（guard 由 main 注入 requirePerm）
+func RegisterAdminRoutes(mux *http.ServeMux, guard func(http.HandlerFunc) http.Handler, svc Service) {
+	mux.Handle("GET /api/v1/admin/integrations/sources", guard(handleListSources(svc)))
+	mux.Handle("POST /api/v1/admin/integrations/sources", guard(handleCreateSource(svc)))
+	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/rotate-secret", guard(handleRotateSecret(svc)))
+	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/enabled", guard(handleSetEnabled(svc)))
+	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/test", guard(handleTestEvent(svc)))
+	mux.Handle("GET /api/v1/admin/integrations/sources/{system}/stats", guard(handleSourceStats(svc)))
+}
+
+// ── 入站 ────────────────────────────────────────────────────────────────────
+
+func handleIngest(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		recv(w, r, func(body []byte) (*IngestResult, error) {
+			return svc.Ingest(r.Context(), tenantOf(r), body, r.Header)
+		})
+	}
+}
+
+func handleIngestGitlab(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		recv(w, r, func(body []byte) (*IngestResult, error) {
+			return svc.IngestGitlab(r.Context(), tenantOf(r), body, r.Header)
+		})
+	}
+}
+
+// recv 读体 + 结果落地（入站响应码按 D54 §5.3：202/200/400/401/404/413/429）
+func recv(w http.ResponseWriter, r *http.Request, fn func([]byte) (*IngestResult, error)) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, bodyLimit))
+	if err != nil {
+		ingressWrite(w, http.StatusBadRequest, errx.CodeIntegrationEnvelopeInvalid, "读取请求体失败")
+		return
+	}
+	if len(body) > bodyLimit-1 {
+		ingressWrite(w, http.StatusRequestEntityTooLarge, errx.CodeIntegrationBodyTooLarge, "事件体超过 1MB")
+		return
+	}
+	res, err := fn(body)
+	if err != nil {
+		code := errx.From(err).Code
+		status := http.StatusBadRequest
+		switch code {
+		case errx.CodeIntegrationSignatureInvalid:
+			status = http.StatusUnauthorized
+		case errx.CodeIntegrationSourceUnknown:
+			status = http.StatusNotFound
+		case errx.CodeIntegrationRateLimited:
+			status = http.StatusTooManyRequests
+		case errx.CodeIntegrationBodyTooLarge:
+			status = http.StatusRequestEntityTooLarge
+		}
+		ingressWrite(w, status, code, errx.From(err).Msg)
+		return
+	}
+	status := http.StatusAccepted
+	if res.Duplicate {
+		status = http.StatusOK
+	}
+	payload := map[string]any{
+		"accepted": res.Accepted, "duplicate": res.Duplicate,
+		"delivered": res.Delivered, "dropped_unbound": res.DroppedUnbound,
+		"type_unknown": res.TypeUnknown,
+	}
+	if res.Note != "" {
+		payload["note"] = res.Note
+	}
+	code := errx.CodeOK
+	if res.TypeUnknown {
+		code = errx.CodeIntegrationTypeUnknown
+	}
+	ingressWriteData(w, status, code, payload)
+}
+
+func ingressWrite(w http.ResponseWriter, status int, code errx.Code, msg string) {
+	ingressWriteData(w, status, code, msg)
+}
+
+func ingressWriteData(w http.ResponseWriter, status int, code errx.Code, data any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "data": data})
+}
+
+// ── 用户端 ──────────────────────────────────────────────────────────────────
+
+func handleListIdentities(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.ListIdentities(r.Context(), tenantOf(r), actorOf(r))
+		respond(w, r, items, err)
+	}
+}
+
+func handleBindIdentity(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req BindReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		item, err := svc.BindIdentity(r.Context(), tenantOf(r), actorOf(r), req)
+		respond(w, r, item, err)
+	}
+}
+
+func handleUnbindIdentity(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		system := strings.TrimSpace(r.PathValue("system"))
+		if system == "" {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "system 必填"))
+			return
+		}
+		respond(w, r, map[string]any{"ok": true}, svc.UnbindIdentity(r.Context(), tenantOf(r), actorOf(r), system))
+	}
+}
+
+// ── 管理端 ──────────────────────────────────────────────────────────────────
+
+func handleListSources(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.ListSources(r.Context(), tenantOf(r))
+		respond(w, r, items, err)
+	}
+}
+
+func handleCreateSource(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req CreateSourceReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		out, err := svc.CreateSource(r.Context(), tenantOf(r), actorOf(r), req)
+		respond(w, r, out, err)
+	}
+}
+
+func handleRotateSecret(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.RotateSecret(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")))
+		respond(w, r, out, err)
+	}
+}
+
+func handleSetEnabled(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")), req.Enabled)
+		respond(w, r, map[string]any{"ok": true}, err)
+	}
+}
+
+func handleTestEvent(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		res, err := svc.TestEvent(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")))
+		respond(w, r, res, err)
+	}
+}
+
+func handleSourceStats(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.SourceStats(r.Context(), tenantOf(r), strings.TrimSpace(r.PathValue("system")))
+		respond(w, r, out, err)
+	}
+}
+
+// ── 工具 ────────────────────────────────────────────────────────────────────
+
+func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	httpx.OK(w, r, data)
+}
+
+// actorOf 当前登录用户（uid 是 uuid 串）
+func actorOf(r *http.Request) string { return httpx.Claims(r.Context()).Subject }
+
+// tenantOf 租户（阶段一单租户恒 1；与 mail 域同口径）
+func tenantOf(r *http.Request) int64 {
+	if id := httpx.TenantID(r.Context()); id > 0 {
+		return id
+	}
+	return 1
+}

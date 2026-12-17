@@ -17,7 +17,8 @@ import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Flex, Modal, Segmented, Space, Typography, theme } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowLeft, AtSign, BadgeCheck, Bell, Bot, CheckCheck, Megaphone, Reply, X } from 'lucide-react';
+import { ArrowLeft, AtSign, BadgeCheck, Bell, Bot, CheckCheck, Megaphone, Reply, Webhook, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { formatListTime } from '../../../shared/utils/time';
 import { Button } from '../../../shared/ui/Button';
 import { SkeletonList } from '../../../shared/ui/Skeleton';
@@ -36,6 +37,7 @@ const KIND_TABS: Array<{ value: NotificationKind | 'all'; label: string; disable
   { value: 'apply', label: '审批' },
   { value: 'announcement', label: '公告' },
   { value: 'agent_done', label: 'Agent 完成' }, // 事件源已接：宿主上报 /notify/agent-tasks（14 篇 §3.3 OQ-C32）
+  { value: 'integration', label: '系统通知' }, // D54 跨系统通知平台：GitLab/Jenkins 等外部系统按人投递
 ];
 
 const KIND_ICON: Record<NotificationKind, typeof AtSign> = {
@@ -44,6 +46,7 @@ const KIND_ICON: Record<NotificationKind, typeof AtSign> = {
   apply: BadgeCheck,
   agent_done: Bot,
   announcement: Megaphone,
+  integration: Webhook,
 };
 
 const KIND_LABEL: Record<NotificationKind, string> = {
@@ -52,7 +55,17 @@ const KIND_LABEL: Record<NotificationKind, string> = {
   apply: '审批',
   agent_done: 'Agent 完成',
   announcement: '公告',
+  integration: '系统通知',
 };
+
+/** 打开外部链接：桌面壳走 sys_open_url（wry 丢弃 window.open），浏览器回退新窗口 */
+async function openExternal(url: string): Promise<void> {
+  try {
+    await invoke('sys_open_url', { url });
+  } catch {
+    window.open(url, '_blank', 'noopener');
+  }
+}
 
 export function NotificationCenterPage() {
   const { token } = theme.useToken();
@@ -103,6 +116,12 @@ export function NotificationCenterPage() {
     if (!item.readAt) {
       // 未读项点击即读（单条；失败不阻断路由）
       void markNotificationsRead({ ids: [item.id] }).then(invalidateNotifications);
+    }
+    if (item.kind === 'integration') {
+      // 跨系统通知（D54）：点卡片打开事件外链（MR/流水线页）；无外链则仅标已读
+      const url = item.meta?.links?.[0]?.url;
+      if (url) void openExternal(url);
+      return;
     }
     if (item.kind === 'agent_done') {
       // Agent 任务终态（14 篇 §3.3 OQ-C32）：跳工作台 run 面板（conv 关联为 0，非会话派生）
@@ -217,6 +236,15 @@ export function NotificationCenterPage() {
                         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                           {KIND_LABEL[item.kind] ?? item.kind}
                         </Typography.Text>
+                        {item.meta?.system ? (
+                          <Typography.Text
+                            type="secondary"
+                            data-testid="notif-system"
+                            style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
+                          >
+                            {item.meta.system}
+                          </Typography.Text>
+                        ) : null}
                         {item.count > 1 ? (
                           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                             ×{item.count}
@@ -226,7 +254,16 @@ export function NotificationCenterPage() {
                           {formatListTime(item.createdAt)}
                         </Typography.Text>
                       </span>
-                      <span>{item.title}</span>
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        {item.meta?.severity === 'high' || item.meta?.severity === 'critical' ? (
+                          <span
+                            data-testid="notif-severity"
+                            title={item.meta.severity === 'critical' ? '紧急' : '重要'}
+                            style={{ width: 6, height: 6, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                          />
+                        ) : null}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                      </span>
                       {item.digest ? (
                         <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
                           {item.digest}

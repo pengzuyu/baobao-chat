@@ -663,7 +663,7 @@ func (p *Postgres) MuteMember(ctx context.Context, convID int64, userID string, 
 }
 
 // UpdateConversationMeta 群名/群主变更（空串 = 不变；转让用）。
-// owner_id 为 uuid 列：NULLIF($n,'') 会让参数被推断成 text，COALESCE(text, uuid)
+// owner_id 为 uuid 列：NULLIF($n,”) 会让参数被推断成 text，COALESCE(text, uuid)
 // 直接类型失配（2026-11-30 真机建会话 9004 案）——须显式 ::uuid 收口
 func (p *Postgres) UpdateConversationMeta(ctx context.Context, convID int64, name string, ownerID string) error {
 	_, err := p.pool.Exec(ctx, `
@@ -1096,7 +1096,7 @@ func (p *Postgres) ExistsFavorite(ctx context.Context, userID string, msgID int6
 // ── 通知（D03 §3.9 PIM-09；user_notification，迁移 0007）──
 
 // scanNotifCols 通知行统一列清单（与 scanNotif 对齐）
-const notifCols = `id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at`
+const notifCols = `id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at, dedup_group, meta`
 
 // scanNotif 行扫描（可空列用指针承接）
 func scanNotif(row pgx.Row) (*Notification, error) {
@@ -1105,8 +1105,9 @@ func scanNotif(row pgx.Row) (*Notification, error) {
 		convID, msgID, seq *int64
 		readAt             *time.Time
 	)
+	var meta []byte
 	if err := row.Scan(&n.ID, &n.TenantID, &n.UserID, &n.Kind, &convID, &msgID, &seq,
-		&n.Title, &n.Digest, &n.Count, &n.CreatedAt, &readAt); err != nil {
+		&n.Title, &n.Digest, &n.Count, &n.CreatedAt, &readAt, &n.DedupGroup, &meta); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, messageapi.ErrNotFound
 		}
@@ -1124,6 +1125,7 @@ func scanNotif(row pgx.Row) (*Notification, error) {
 	if readAt != nil {
 		n.ReadAt = *readAt
 	}
+	n.Meta = meta
 	return &n, nil
 }
 
@@ -1147,11 +1149,11 @@ func (p *Postgres) InsertNotification(ctx context.Context, n Notification) (Noti
 	tenantExpr := notifTenantExpr()
 	if _, err = tx.Exec(ctx, `
 		INSERT INTO user_notification
-			(id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at)
+			(id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at, dedup_group, meta)
 		VALUES ($1, `+tenantExpr+`, $3, $4, NULLIF($5::bigint,0), NULLIF($6::bigint,0), NULLIF($7::bigint,0),
-			$8, $9, $10, $11, NULL)`,
+			$8, $9, $10, $11, NULL, $12, $13)`,
 		n.ID, n.ConvID, n.UserID, n.Kind, n.ConvID, n.MsgID, n.Seq,
-		n.Title, n.Digest, n.Count, n.CreatedAt); err != nil {
+		n.Title, n.Digest, n.Count, n.CreatedAt, n.DedupGroup, n.Meta); err != nil {
 		return Notification{}, err
 	}
 	if err = tx.Commit(ctx); err != nil {
@@ -1170,11 +1172,15 @@ func (p *Postgres) InsertMergedNotification(ctx context.Context, n Notification,
 	defer tx.Rollback(ctx) //nolint:errcheck // 提交后 Rollback 为 no-op
 	cutoff := n.CreatedAt.Add(-window)
 	var mergeID int64
+	// conv_id 可空：NULLIF(0)=NULL 存储，故用 IS NOT DISTINCT FROM 才命中（D54 顺带修
+	// agent_done/announcement 等 conv-less 通知在 PG 下永不聚合的老问题）；
+	// dedup_group 是跨系统通知的独立聚合维度（空串=旧口径）。
 	err = tx.QueryRow(ctx, `
 		SELECT id FROM user_notification
-		WHERE user_id=$1 AND kind=$2 AND conv_id=$3 AND read_at IS NULL AND created_at > $4
+		WHERE user_id=$1 AND kind=$2 AND conv_id IS NOT DISTINCT FROM NULLIF($3::bigint,0)
+		  AND dedup_group=$5 AND read_at IS NULL AND created_at > $4
 		ORDER BY id DESC LIMIT 1 FOR UPDATE`,
-		n.UserID, n.Kind, n.ConvID, cutoff).Scan(&mergeID)
+		n.UserID, n.Kind, n.ConvID, cutoff, n.DedupGroup).Scan(&mergeID)
 	if err == nil {
 		// 命中窗口内行：count+1、digest 覆盖最新内容（"×N"由 count 列承载）
 		if _, err = tx.Exec(ctx,
@@ -1201,11 +1207,11 @@ func (p *Postgres) InsertMergedNotification(ctx context.Context, n Notification,
 	}
 	if _, err = tx.Exec(ctx, `
 		INSERT INTO user_notification
-			(id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at)
+			(id, tenant_id, user_id, kind, conv_id, msg_id, seq, title, digest, count, created_at, read_at, dedup_group, meta)
 		VALUES ($1, `+notifTenantExpr()+`, $3, $4, NULLIF($5::bigint,0), NULLIF($6::bigint,0), NULLIF($7::bigint,0),
-			$8, $9, $10, $11, NULL)`,
+			$8, $9, $10, $11, NULL, $12, $13)`,
 		n.ID, n.ConvID, n.UserID, n.Kind, n.ConvID, n.MsgID, n.Seq,
-		n.Title, n.Digest, n.Count, n.CreatedAt); err != nil {
+		n.Title, n.Digest, n.Count, n.CreatedAt, n.DedupGroup, n.Meta); err != nil {
 		return Notification{}, false, err
 	}
 	if err = tx.Commit(ctx); err != nil {

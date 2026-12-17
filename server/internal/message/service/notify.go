@@ -25,6 +25,7 @@ package messageservice
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"strconv"
 
@@ -159,6 +160,42 @@ func (s *Service) notifyAnnouncement(ctx context.Context, conv *messagerepo.Conv
 	}
 }
 
+// EmitIntegration 跨系统通知落卡（D54）：kind=integration + 聚合键 dedup_group，
+// 结构化附加信息进 meta 列（卡内 system/event_type/severity/scope/links）。
+// 调用方是 main 装配的闭包（integration 域 → message 域单向依赖），与 BroadcastNotice 同口径。
+func (s *Service) EmitIntegration(ctx context.Context, userID string, n messageapi.IntegrationNotice) error {
+	meta := map[string]any{"system": n.System, "event_type": n.EventType}
+	if n.Severity != "" {
+		meta["severity"] = n.Severity
+	}
+	if len(n.Scope) > 0 {
+		meta["scope"] = n.Scope
+	}
+	if len(n.Links) > 0 {
+		meta["links"] = n.Links
+	}
+	if n.EventID != "" {
+		meta["event_id"] = n.EventID
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	row, _, err := s.repo.InsertMergedNotification(ctx, messagerepo.Notification{
+		UserID: userID, Kind: messageapi.NotifyKindIntegration,
+		Title: n.Title, Digest: n.Digest, Count: 1, DedupGroup: n.DedupGroup,
+		Meta: raw, CreatedAt: s.opts.Now(),
+	}, s.opts.NotifyMergeWindow)
+	if err != nil {
+		return err
+	}
+	push := messageapi.NotificationPushPayload{
+		ID: strconv.FormatInt(row.ID, 10), Kind: row.Kind,
+		Title: row.Title, Digest: row.Digest, Count: row.Count, TS: row.CreatedAt.UnixMilli(),
+	}
+	return s.bus.Publish(ctx, eventbus.TopicNotification, messageapi.NotificationEvent{UserID: userID, Push: push})
+}
+
 // notifyEmit 消息源通知落行（mention/reply 统一入口）
 func (s *Service) notifyEmit(ctx context.Context, userID string, kind string, msg messageapi.Message, title, digest string) {
 	s.notifyEmitRaw(ctx, userID, kind, msg.ConvID, msg.ID, msg.Seq, title, digest)
@@ -200,8 +237,8 @@ func (s *Service) convNameOf(ctx context.Context, convID int64) string {
 func (s *Service) ListNotifications(ctx context.Context, userID string, kind string, unreadOnly bool, cursor int64, limit int) (*messageapi.NotificationListResult, error) {
 	if kind != "" && kind != messageapi.NotifyKindMention && kind != messageapi.NotifyKindReply &&
 		kind != messageapi.NotifyKindApply && kind != messageapi.NotifyKindAgentDone &&
-		kind != messageapi.NotifyKindAnnouncement {
-		return nil, errx.New(errx.CodeBadRequest, "kind 应为 mention/reply/apply/agent_done/announcement")
+		kind != messageapi.NotifyKindAnnouncement && kind != messageapi.NotifyKindIntegration {
+		return nil, errx.New(errx.CodeBadRequest, "kind 应为 mention/reply/apply/agent_done/announcement/integration")
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 20
@@ -226,6 +263,12 @@ func (s *Service) ListNotifications(ctx context.Context, userID string, kind str
 		}
 		if !n.ReadAt.IsZero() {
 			item.ReadAt = n.ReadAt.UnixMilli()
+		}
+		if len(n.Meta) > 0 {
+			var meta map[string]any
+			if json.Unmarshal(n.Meta, &meta) == nil {
+				item.Meta = meta
+			}
 		}
 		if n.ConvID == 0 {
 			item.ConvID = ""

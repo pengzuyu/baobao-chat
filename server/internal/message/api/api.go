@@ -291,6 +291,8 @@ type MessageService interface {
 	// ReportAgentTask Agent 任务终态上报（宿主→notify 域，OQ-C32 事件源④）：
 	// 幂等（run_id+status）→ 通知中心落卡（kind=agent_done）+ 发布 agent.task.completed
 	ReportAgentTask(ctx context.Context, userID string, p AgentTaskReportPayload) error
+	// EmitIntegration 跨系统通知落卡（D54）：integration 域经 main 装配的闭包调用，不引包
+	EmitIntegration(ctx context.Context, userID string, n IntegrationNotice) error
 
 	// ── 内嵌 Agent 卡（D18 §4.2：发起者 PATCH 卡片 body，msg.updated 扇出） ──
 	// UpdateAgentCard 阶段更新（仅发起者本人 + type=agent_card 可写；body 不透明透传）
@@ -760,6 +762,7 @@ const (
 	NotifyKindApply        = "apply"        // conv.apply 推 owner/admin（PIM-06 审批卡）
 	NotifyKindAgentDone    = "agent_done"   // agent 任务终态（宿主上报 POST /notify/agent-tasks 生成，OQ-C32/14 篇 §3.3）
 	NotifyKindAnnouncement = "announcement" // notice.broadcast / 群公告变更
+	NotifyKindIntegration  = "integration"  // 跨系统通知（D54：外部系统事件 → 人）
 )
 
 // NotificationItem 通知中心列表项（REST camel，对齐客户端 NotificationItem）
@@ -774,6 +777,22 @@ type NotificationItem struct {
 	Count     int    `json:"count"` // 10s 窗口合并计数（"×N"渲染依据）
 	CreatedAt int64  `json:"createdAt"`
 	ReadAt    int64  `json:"readAt,omitempty"` // 0=未读
+	// Meta 跨系统通知附加信息（kind=integration 时有值）：system/event_type/severity/scope/links
+	Meta map[string]any `json:"meta,omitempty"`
+}
+
+// IntegrationNotice 跨系统通知入参（D54）：main 装配把 integration 域的投递内容转成它，
+// 再调 message.Service.EmitIntegration——跨域不引包，与 BroadcastNotice 同款闭包口径。
+type IntegrationNotice struct {
+	System     string              `json:"system"`
+	EventType  string              `json:"event_type"`
+	Severity   string              `json:"severity,omitempty"`
+	Scope      map[string]string   `json:"scope,omitempty"`
+	Links      []map[string]string `json:"links,omitempty"`
+	DedupGroup string              `json:"dedup_group,omitempty"`
+	EventID    string              `json:"event_id,omitempty"`
+	Title      string              `json:"title"`
+	Digest     string              `json:"digest,omitempty"`
 }
 
 // NotificationListResult GET /notifications 响应（cursor=通知 id）

@@ -861,7 +861,7 @@ func (m *Memory) InsertMergedNotification(_ context.Context, n Notification, win
 	rows := m.notif[n.UserID]
 	for i := len(rows) - 1; i >= 0; i-- {
 		r := rows[i]
-		if r.Kind != n.Kind || r.ConvID != n.ConvID || !r.ReadAt.IsZero() {
+		if r.Kind != n.Kind || r.ConvID != n.ConvID || r.DedupGroup != n.DedupGroup || !r.ReadAt.IsZero() {
 			continue
 		}
 		if n.CreatedAt.Sub(r.CreatedAt) >= window {
@@ -869,6 +869,9 @@ func (m *Memory) InsertMergedNotification(_ context.Context, n Notification, win
 		}
 		r.Count++
 		r.Digest = n.Digest // digest 展示最新内容；"×N"由 count 列承载
+		if len(n.Meta) > 0 {
+			r.Meta = n.Meta
+		}
 		return *r, true, nil
 	}
 	m.notifNextID++
