@@ -6,8 +6,7 @@
  * D26-O3：卡片壳→Card、行→List.Item、错误条→Alert（settings-* 退役）。
  * 2026-12-24 加「语音提醒」卡：设备级偏好（localStorage，shared/voice/voicePref），
  * 不走服务端——开关/语音包下拉/逐事件试听。
- * 2026-12-17 外部系统通知两卡（账号绑定 / 系统通知偏好）搬去通知中心「系统 → 偏好」页签
- * （IntegrationPrefsPanel），这里只留一张指路卡。
+ * 外部系统连接与订阅在通知中心「外部系统管理」配置，这里只留指路卡。
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
@@ -161,7 +160,7 @@ export function NotificationSettingsPage() {
   );
 }
 
-/** 外部系统通知指路卡：配置在通知中心「系统 → 偏好」（账号绑定、连接订阅、通知偏好都收口在那边） */
+/** 外部系统通知指路卡：配置在通知中心「外部系统管理」 */
 function IntegrationPointerCard() {
   const navigate = useNavigate();
   return (
@@ -177,11 +176,11 @@ function IntegrationPointerCard() {
       }
     >
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        GitLab / Jenkins 等外部系统的账号绑定、连接订阅与「收哪些事件」都在通知中心配置，不在设置里。
+        请前往通知中心的「外部系统管理」，管理 GitLab、Jenkins 等系统的连接和订阅。
       </Typography.Text>
       <div style={{ marginTop: 8 }}>
-        <Button size="small" onClick={() => navigate('/notifications?kind=system&tab=prefs')} data-testid="settings-integration-go">
-          去通知中心配置
+        <Button size="small" onClick={() => navigate('/notifications?kind=integrations')} data-testid="settings-integration-go">
+          去外部系统管理
         </Button>
       </div>
     </Card>

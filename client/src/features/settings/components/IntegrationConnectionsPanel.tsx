@@ -1,19 +1,22 @@
 /**
- * 外部系统连接面板（D54）：外部系统 → 平台按人投递的接入配置。
- * 2026-12-27 住进通知中心（/notifications?kind=system&tab=connections）：通知中心是外部系统通知的
- * 总入口——「通知」页签收卡，「连接」页签建连接/订阅/分享/轮换/统计；原 /settings/integrations 重定向过来。
+ * 外部系统管理面板（D54）：外部系统 → 平台按人投递的接入配置，住通知中心一级入口
+ * （/notifications?kind=integrations；设置·通知只留指路，原 /settings/integrations、
+ * ?kind=system&tab=connections|prefs 都重定向过来）。
  * 分享模型：连接人人可建，**能看见谁由创建者定的受众决定**（audience_mode=all|refs），
- * 改受众/轮换/启停/试推/统计只限创建者或管理员（can_manage）。受众只是可见性，投递收件人
+ * 改受众/轮换/启停/试推只限创建者或管理员（can_manage）。受众只是可见性，投递收件人
  * 仍由事件 actors 经身份映射得出（红线 1 不变）。
- * - 每连接一卡：系统/上游组织 / 验签方式 / 限流 / secret 掩码 / 启停开关 / 创建者 / 受众
+ * - 2026-12-17 用户拍板「直接是外部系统管理，每个连接按卡片呈现」：列表按关系分组
+ *   （我订阅的 / 我创建的 / 分享给我·可订阅，组头带数；分组网格 minmax(300px,1fr)——外层 antd
+ *   Space vertical 的 item 默认不拉伸，要显式 styles.item 撑满，否则卡片缩成内容宽度偏在左边），
+ *   卡片只做入口——点开右侧抽屉里
+ *   配这条连接：我收哪些事件（个人通知设置，按连接隔离 0018）/ 谁能访问（受众名单、
+ *   待接受的邀请、已订阅的人）/ 接入信息 / 管理操作（开放订阅、启停、试推、统计、分享、轮换）
  * - 建连接与轮换 secret 后弹「只显示一次」的明文 + 该连接的 webhook 地址（GitLab 用内置连接器路由）
  * - 试推：服务端按连接造一条示例事件走同一管道，回显投递人数 / 幂等命中 / 类型门禁
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
  * - 订阅（0017）：创建者开「开放订阅」→ 全公司可发现、自己订自己收；受众里被点名的部门
  *   要先在通知中心置顶的「待处理的邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
- * - 列表按关系分三组（2026-12-17 用户要求「一进去就知道自己订阅了哪些、创建了哪些」）：
- *   我订阅的 / 我创建的 / 分享给我·可订阅，组头带数，空组显式写「暂无」；我建的又订了的归「我创建的」（卡上带「已订阅」标）
- * 六态：loading 文本 / error 重试 / empty「还没有配置任何外部系统」
+ * 六态：loading 文本 / error 重试 / empty「还没有连接」
  */
 
 import { useMemo, useState, type ReactNode } from 'react';
@@ -22,6 +25,7 @@ import {
   Alert,
   Card,
   Descriptions,
+  Drawer,
   Flex,
   Input,
   InputNumber,
@@ -37,6 +41,8 @@ import {
 } from 'antd';
 import {
   ArrowLeft,
+  Bell,
+  ChevronRight,
   ClipboardList,
   Copy,
   GitMerge,
@@ -44,6 +50,7 @@ import {
   RefreshCw,
   Send,
   Share2,
+  Users,
   Webhook,
   Wrench,
 } from 'lucide-react';
@@ -65,10 +72,12 @@ import {
   rotateIntegrationSecret,
   setIntegrationSourceEnabled,
   testIntegrationSource,
+  type IntegrationAccessEntry,
   type IntegrationSource,
   type IntegrationSystemCaps,
   type SourceSecretResp,
 } from '../api/integrations';
+import { IntegrationAccountsCard, IntegrationPrefsPanel } from './IntegrationPrefsPanel';
 
 /** 图标键 → lucide 图标 + 品牌色（认不出的键用通用 Webhook 图标，跟随主题色） */
 const SYSTEM_ICONS: Record<string, { icon: typeof Webhook; tint: string }> = {
@@ -107,7 +116,7 @@ function audienceText(src: IntegrationSource): string {
   return `仅指定 ${src.audience_refs.length} 个受众可见`;
 }
 
-/** 我能看见的连接（通知中心「连接」页签带数与本面板共用一份缓存） */
+/** 我能看见的连接（本面板与详情抽屉共用一份缓存） */
 export function useIntegrationSources(enabled = true) {
   return useQuery({ queryKey: ['integration-sources'], queryFn: fetchIntegrationSources, enabled });
 }
@@ -119,6 +128,8 @@ export function IntegrationConnectionsPanel() {
   const [secretResp, setSecretResp] = useState<SourceSecretResp | null>(null);
   const [statsFor, setStatsFor] = useState<IntegrationSource | null>(null);
   const [shareFor, setShareFor] = useState<IntegrationSource | null>(null);
+  const [detailFor, setDetailFor] = useState<IntegrationSource | null>(null);
+  const [accountsOpen, setAccountsOpen] = useState(false);
   const [busy, setBusy] = useState('');
 
   const invalidate = () => qc.invalidateQueries({ queryKey: ['integration-sources'] });
@@ -134,19 +145,14 @@ export function IntegrationConnectionsPanel() {
   const mine = sources.filter((s) => s.mine);
   const subscribed = sources.filter((s) => !s.mine && s.subscribed);
   const others = sources.filter((s) => !s.mine && !s.subscribed);
+  // 抽屉里的「统计/分享」沿用面板级的两个弹层；打开哪条连接记在 detailFor
+  const openDetail = (s: IntegrationSource) => {
+    setDetailFor(s);
+    setStatsFor(null);
+    setShareFor(null);
+  };
   const renderCard = (s: IntegrationSource) => (
-    <SourceCard
-      key={s.id}
-      src={s}
-      busy={busy}
-      onRotate={() => doRotate(s)}
-      onToggle={(v) => doToggle(s, v)}
-      onTest={() => doTest(s)}
-      onStats={() => setStatsFor(s)}
-      onShare={() => setShareFor(s)}
-      onSubscribe={(on) => doSubscribe(s, on)}
-      onSubscribable={(open) => doSubscribable(s, open)}
-    />
+    <SourceCard key={s.id} src={s} busy={busy} onOpen={() => openDetail(s)} onSubscribe={(on) => doSubscribe(s, on)} />
   );
 
   const doRotate = (src: IntegrationSource) => {
@@ -207,7 +213,7 @@ export function IntegrationConnectionsPanel() {
           message.success(`试推成功：投递 ${r.delivered} 人，未绑定丢弃 ${r.dropped_unbound} 人`);
         } else {
           message.warning(
-            `管道通了但没有收件人：${r.dropped_unbound} 个收件人未绑定平台账号（让对方在 通知中心 → 系统 → 偏好 绑定）`,
+            `管道通了但没有收件人：${r.dropped_unbound} 个收件人未绑定平台账号（让对方在外部系统管理里绑定账号）`,
           );
         }
         return invalidate();
@@ -223,13 +229,12 @@ export function IntegrationConnectionsPanel() {
           <Typography.Title level={5} style={{ margin: 0 }}>
             <Space size={6}>
               <Webhook size={16} aria-hidden />
-              外部系统连接
+              外部系统管理
             </Space>
           </Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            外部系统（GitLab / Jenkins / 自研）把事件推到这里，平台算出该谁收，投到各自的「通知」页签。
-            谁都能建连接；「分享给谁」只决定这条连接在别人的列表里看不看得见——收不收得到，由事件里点到的人
-            和他自己的订阅/接受决定。
+            GitLab / Jenkins / 自研系统把事件推到这里，平台算出该谁收，投到通知中心「系统」。
+            点开一条连接可以设自己收哪些事件、看谁能访问、管接入凭据。
           </Typography.Text>
         </div>
         <Button onClick={() => setCreating(true)} data-testid="integration-create-btn" style={{ flexShrink: 0 }}>
@@ -259,11 +264,11 @@ export function IntegrationConnectionsPanel() {
           </Typography.Text>
         </Card>
       ) : (
-        <Space direction="vertical" size={8} style={{ width: '100%' }}>
-          <SourceGroup testid="subscribed" title="我订阅的" hint="我订了的连接：事件会投到我的通知中心" count={subscribed.length}>
+        <Space direction="vertical" size={4} style={{ width: '100%' }} styles={{ item: { width: '100%' } }}>
+          <SourceGroup testid="subscribed" title="我订阅的" hint="事件会投到我的通知中心" count={subscribed.length}>
             {subscribed.map(renderCard)}
           </SourceGroup>
-          <SourceGroup testid="mine" title="我创建的" hint="我建的连接：能改受众、轮换、启停、试推" count={mine.length}>
+          <SourceGroup testid="mine" title="我创建的" hint="我建的连接，能管受众和接入凭据" count={mine.length}>
             {mine.map(renderCard)}
           </SourceGroup>
           {others.length > 0 ? (
@@ -273,6 +278,31 @@ export function IntegrationConnectionsPanel() {
           ) : null}
         </Space>
       )}
+
+      <SourceDetailDrawer
+        src={list.data?.find((x) => x.id === detailFor?.id) ?? null}
+        busy={busy}
+        onClose={() => setDetailFor(null)}
+        onRotate={() => detailFor && doRotate(detailFor)}
+        onToggle={(v) => detailFor && doToggle(detailFor, v)}
+        onTest={() => detailFor && doTest(detailFor)}
+        onStats={() => detailFor && setStatsFor(detailFor)}
+        onShare={() => detailFor && setShareFor(detailFor)}
+        onSubscribe={(on) => detailFor && doSubscribe(detailFor, on)}
+        onSubscribable={(open) => detailFor && doSubscribable(detailFor, open)}
+        onShowAccounts={() => setAccountsOpen(true)}
+      />
+      {/* 账号绑定弹层：外部系统点名到我（被加检视人/@我）要靠它把上游账号对到平台账号 */}
+      <Modal
+        open={accountsOpen}
+        title="绑定外部系统账号"
+        onCancel={() => setAccountsOpen(false)}
+        footer={null}
+        width={640}
+        data-testid="integration-accounts-modal"
+      >
+        <IntegrationAccountsCard />
+      </Modal>
 
       <CreateSourceFlow
         open={creating}
@@ -379,9 +409,15 @@ function SourceGroup(props: {
         </Typography.Text>
       </Flex>
       {props.children != null && props.count > 0 ? (
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
+            gap: 12,
+          }}
+        >
           {props.children}
-        </Space>
+        </div>
       ) : (
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', padding: '2px 0 8px' }}>
           暂无
@@ -391,10 +427,151 @@ function SourceGroup(props: {
   );
 }
 
-/** 单连接卡片 */
-function SourceCard(props: {
-  src: IntegrationSource;
+/** 连接卡片（入口）：点开看详情与配置；订阅钮留在卡上——「分享给我/可订阅」组的人第一步就是订阅 */
+function SourceCard(props: { src: IntegrationSource; busy: string; onOpen: () => void; onSubscribe: (on: boolean) => void }) {
+  const { src, busy } = props;
+  const Icon = (SYSTEM_ICONS[src.system] ?? SYSTEM_ICONS.gitlab).icon;
+  const tint = (SYSTEM_ICONS[src.system] ?? SYSTEM_ICONS.gitlab).tint;
+  return (
+    <Card
+      size="small"
+      hoverable
+      onClick={props.onOpen}
+      data-testid="integration-source-card"
+      data-source-id={src.id}
+      styles={{ body: { padding: '12px 14px' } }}
+    >
+      <Flex align="center" gap={10}>
+        <span
+          aria-hidden
+          style={{
+            width: 34,
+            height: 34,
+            borderRadius: 8,
+            flexShrink: 0,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: tint,
+            background: `color-mix(in srgb, ${tint} 12%, transparent)`,
+          }}
+        >
+          <Icon size={19} />
+        </span>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Typography.Text strong ellipsis style={{ display: 'block', fontSize: 14 }}>
+            {labelOf(src)}
+          </Typography.Text>
+          <Typography.Text type="secondary" ellipsis style={{ display: 'block', fontSize: 12 }}>
+            {src.instance || '未填实例地址'}
+          </Typography.Text>
+        </div>
+        <ChevronRight size={16} aria-hidden style={{ color: 'var(--bbc-text-tertiary)', flexShrink: 0 }} />
+      </Flex>
+      <Space size={[4, 6]} wrap style={{ marginTop: 10 }}>
+        <Tag color={src.enabled ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
+          {src.enabled ? '启用中' : '已停用'}
+        </Tag>
+        {src.mine ? (
+          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+            我创建的
+          </Tag>
+        ) : src.creator_uid ? (
+          <Tag style={{ marginInlineEnd: 0 }}>他人分享</Tag>
+        ) : (
+          <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+            平台级
+          </Tag>
+        )}
+        {src.subscribed ? (
+          <Tag color="green" style={{ marginInlineEnd: 0 }}>
+            已订阅
+          </Tag>
+        ) : src.subscribable ? (
+          <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+            可订阅
+          </Tag>
+        ) : null}
+        {src.invite_pending ? (
+          <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+            待接受
+          </Tag>
+        ) : null}
+      </Space>
+      <Flex align="center" justify="space-between" gap={8} style={{ marginTop: 10 }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {src.audience_mode === 'refs' ? audienceText(src) : '全公司可见'}
+        </Typography.Text>
+        {src.subscribable || src.subscribed ? (
+          <Button
+            size="small"
+            variant={src.subscribed ? 'text' : 'secondary'}
+            loading={busy === `sub:${src.id}`}
+            onClick={(e) => {
+              // 卡片整体可点开详情；订阅钮自己消化点击，不冒泡成「打开抽屉」
+              e.stopPropagation();
+              props.onSubscribe(!src.subscribed);
+            }}
+            data-testid="integration-subscribe-btn"
+          >
+            {src.subscribed ? '退订' : '订阅'}
+          </Button>
+        ) : null}
+      </Flex>
+    </Card>
+  );
+}
+
+/** 抽屉里的一节：标题行（图标 + 文字 + 右侧补充）+ 正文 */
+function DetailSection(props: { icon: ReactNode; title: string; extra?: ReactNode; children: ReactNode }) {
+  return (
+    <div style={{ marginTop: 18 }}>
+      <Flex align="center" gap={6} style={{ marginBottom: 8 }}>
+        {props.icon}
+        <Typography.Text strong>{props.title}</Typography.Text>
+        <span style={{ flex: 1 }} />
+        {props.extra}
+      </Flex>
+      {props.children}
+    </div>
+  );
+}
+
+/** 访问名单里的一行：姓名（或 uid 前 8 位）/ 部门名 + 状态标 */
+function AccessRow(props: { entry: IntegrationAccessEntry; kind: 'member' | 'pending' | 'subscriber' }) {
+  const { entry, kind } = props;
+  const who = entry.dept_id
+    ? entry.dept || `部门 ${entry.dept_id}`
+    : entry.name || (entry.uid ? entry.uid.slice(0, 8) : '未知');
+  return (
+    <Flex align="center" justify="space-between" gap={8} style={{ padding: '4px 0' }}>
+      <Space size={6}>
+        {entry.dept_id ? <Users size={13} aria-hidden /> : null}
+        <Typography.Text style={{ fontSize: 13 }}>{who}</Typography.Text>
+        {entry.invited ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>· 由 {entry.invited.slice(0, 8)} 邀请</Typography.Text> : null}
+      </Space>
+      {kind === 'pending' ? (
+        <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+          待接受
+        </Tag>
+      ) : kind === 'subscriber' ? (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          在收推送类事件
+        </Typography.Text>
+      ) : null}
+    </Flex>
+  );
+}
+
+/**
+ * 连接详情抽屉：这条连接的全部配置都在这里（用户拍板「点开卡片去配置和呈现」）。
+ * 顺序按「我 → 我们 → 接入」：① 我收哪些事件（个人，按连接隔离）② 谁能访问（创建者/管理员）
+ * ③ 接入信息 ④ 管理操作（创建者/管理员）。
+ */
+function SourceDetailDrawer(props: {
+  src: IntegrationSource | null;
   busy: string;
+  onClose: () => void;
   onRotate: () => void;
   onToggle: (enabled: boolean) => void;
   onTest: () => void;
@@ -402,152 +579,249 @@ function SourceCard(props: {
   onShare: () => void;
   onSubscribe: (on: boolean) => void;
   onSubscribable: (open: boolean) => void;
+  onShowAccounts: () => void;
 }) {
   const { src, busy } = props;
-  const url = ingressUrl(src.system);
+  const url = src ? ingressUrl(src.system) : '';
   return (
-    <Card
-      size="small"
-      data-testid="integration-source-card"
+    <Drawer
+      open={!!src}
+      onClose={props.onClose}
+      width={560}
       title={
-        <Space size={8} wrap>
-          <span>{labelOf(src)}</span>
-          <Tag color={src.enabled ? 'green' : 'default'}>{src.enabled ? '启用中' : '已停用'}</Tag>
-          <Tag>{VERIFY_LABEL[src.verify] ?? src.verify}</Tag>
-          {src.mine ? (
-            <Tag color="blue">我创建的</Tag>
-          ) : src.creator_uid ? (
-            <Tag>他人分享</Tag>
-          ) : (
-            <Tag color="purple">平台级</Tag>
-          )}
-          {src.subscribed ? <Tag color="green">已订阅</Tag> : null}
-          {src.invite_pending ? <Tag color="orange">待接受</Tag> : null}
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            {src.instance || '未填实例地址'}
-          </Typography.Text>
-        </Space>
-      }
-      extra={
-        src.can_manage ? (
-          <Space size={6}>
-            <Space size={4} data-testid="integration-subscribable-ctl">
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                开放订阅
-              </Typography.Text>
-              <Switch
-                size="small"
-                checked={src.subscribable}
-                loading={busy === `subable:${src.id}`}
-                onChange={props.onSubscribable}
-              />
-            </Space>
-            <Switch
-              size="small"
-              checked={src.enabled}
-              loading={busy === `toggle:${src.id}`}
-              onChange={props.onToggle}
-              data-testid="integration-source-switch"
-            />
-            <Button size="small" variant="text" loading={busy === `test:${src.id}`} onClick={props.onTest}>
-              <Send size={14} />
-              试推
-            </Button>
-            <Button size="small" variant="text" onClick={props.onStats}>
-              统计
-            </Button>
-            {src.subscribable || src.subscribed ? (
-              <Button
-                size="small"
-                variant="text"
-                loading={busy === `sub:${src.id}`}
-                onClick={() => props.onSubscribe(!src.subscribed)}
-                data-testid="integration-subscribe-btn"
-              >
-                {src.subscribed ? '退订' : '订阅'}
-              </Button>
-            ) : null}
-            <Button size="small" variant="text" onClick={props.onShare} data-testid="integration-share-btn">
-              <Share2 size={14} />
-              分享
-            </Button>
-            <Button
-              size="small"
-              variant="text"
-              loading={busy === `rotate:${src.id}`}
-              onClick={props.onRotate}
-              data-testid="integration-rotate-btn"
-            >
-              <RefreshCw size={14} />
-              轮换 Secret
-            </Button>
+        src ? (
+          <Space size={8} wrap>
+            <span>{labelOf(src)}</span>
+            <Tag color={src.enabled ? 'green' : 'default'}>{src.enabled ? '启用中' : '已停用'}</Tag>
+            {src.mine ? <Tag color="blue">我创建的</Tag> : null}
+            {src.subscribed ? <Tag color="green">已订阅</Tag> : null}
           </Space>
-        ) : (
-          <Space size={6}>
-            <Button size="small" variant="text" onClick={props.onStats}>
-              统计
-            </Button>
-            {src.subscribable || src.subscribed ? (
-              <Button
-                size="small"
-                variant={src.subscribed ? 'text' : 'secondary'}
-                loading={busy === `sub:${src.id}`}
-                onClick={() => props.onSubscribe(!src.subscribed)}
-                data-testid="integration-subscribe-btn"
-              >
-                {src.subscribed ? '退订' : '订阅'}
-              </Button>
-            ) : (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                创建者或管理员才能操作
-              </Typography.Text>
-            )}
-          </Space>
-        )
+        ) : null
       }
+      data-testid="integration-source-drawer"
     >
-      <Descriptions size="small" column={{ xs: 1, md: 2 }} styles={{ label: { width: 120 } }}>
-        <Descriptions.Item label="Webhook 地址">
-          {/* Flex + minWidth:0 让长 URL 在复制钮之前省略（Space 行内盒不收缩，会把按钮顶出去） */}
-          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
-            <Typography.Text style={{ fontSize: 12, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: url }}>
-              {url}
+      {src ? (
+        <>
+          {/* ① 我收哪些事件：个人通知设置，只影响自己在这条连接的通知 */}
+          <DetailSection
+            icon={<Bell size={15} aria-hidden />}
+            title="我收哪些事件"
+            extra={
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                只影响你，不影响别人
+              </Typography.Text>
+            }
+          >
+            {/* 订阅类事件（push/tag…）要有订阅记录才有收件人：没订时先给订阅入口 */}
+            {src.subscribable && !src.subscribed ? (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 8 }}
+                message="你还没订阅这条连接"
+                description="「有新提交 / 新标签 / 发布 / 部署」这类事件只投给订阅者；被 @、被加为检视人这类点名事件不受订阅影响。"
+                action={
+                  <Button
+                    size="small"
+                    variant="primary"
+                    loading={busy === `sub:${src.id}`}
+                    onClick={() => props.onSubscribe(true)}
+                    data-testid="integration-subscribe-btn"
+                  >
+                    订阅
+                  </Button>
+                }
+              />
+            ) : null}
+            <IntegrationPrefsPanel src={src} />
+            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+              上游账号没绑定的话，点名到你的事件找不到人
+              {' — '}
+              <Button size="small" variant="text" style={{ padding: 0, height: 'auto' }} onClick={props.onShowAccounts} data-testid="integration-show-accounts">
+                绑定账号
+              </Button>
             </Typography.Text>
-            <Button size="small" variant="text" onClick={() => copyText(url, '地址已复制')} aria-label="复制地址" style={{ flexShrink: 0 }}>
-              <Copy size={13} />
-            </Button>
-          </Flex>
-        </Descriptions.Item>
-        <Descriptions.Item label="Secret">
-          <Typography.Text style={{ fontSize: 12 }}>{src.secret_mask}</Typography.Text>
-        </Descriptions.Item>
-        <Descriptions.Item label="可见范围">
-          <Space size={6} wrap>
-            <Tag color={src.audience_mode === 'refs' ? 'orange' : 'default'}>{audienceText(src)}</Tag>
-            {src.audience_mode === 'refs' && src.audience_refs.length
-              ? src.audience_refs.slice(0, 4).map((ref) => (
-                  <Tag key={ref}>{ref.startsWith('dept:') ? `部门 ${ref.slice(5)}` : '指定成员'}</Tag>
-                ))
-              : null}
-          </Space>
-        </Descriptions.Item>
-        <Descriptions.Item label="订阅">
-          <Space size={6} wrap>
-            <Tag color={src.subscribable ? 'cyan' : 'default'}>{src.subscribable ? '开放订阅' : '不开放订阅'}</Tag>
-            {src.subscribed ? <Tag color="green">我已订阅</Tag> : null}
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {src.subscribable
-                ? '全公司可发现，订阅后收 push/tag/release/deploy 这类「按项目推送」的事件'
-                : '只有受众能看到；推送类事件需订阅才有收件人'}
-            </Typography.Text>
-          </Space>
-        </Descriptions.Item>
-        <Descriptions.Item label="限流">{src.rate_limit ? `${src.rate_limit} 次/分` : '默认 600 次/分'}</Descriptions.Item>
-        <Descriptions.Item label="最近轮换">
-          {src.rotated_at ? new Date(src.rotated_at).toLocaleString() : '从未轮换'}
-        </Descriptions.Item>
-      </Descriptions>
-    </Card>
+          </DetailSection>
+
+          {/* ② 谁能访问：可见受众 + 待接受邀请 + 订阅者（仅创建者/管理员能看，服务端只对他们下发） */}
+          {src.can_manage ? (
+            <DetailSection
+              icon={<Users size={15} aria-hidden />}
+              title="谁能访问"
+              extra={
+                <Button size="small" variant="text" onClick={props.onShare} data-testid="integration-share-btn">
+                  <Share2 size={13} />
+                  邀请 / 改可见范围
+                </Button>
+              }
+            >
+              <AccessList src={src} />
+            </DetailSection>
+          ) : null}
+
+          {/* ③ 接入信息 */}
+          <DetailSection icon={<Webhook size={15} aria-hidden />} title="接入信息">
+            <Descriptions size="small" column={1} styles={{ label: { width: 110 } }}>
+              <Descriptions.Item label="验签方式">{VERIFY_LABEL[src.verify] ?? src.verify}</Descriptions.Item>
+              <Descriptions.Item label="Webhook 地址">
+                <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+                  <Typography.Text style={{ fontSize: 12, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: url }}>
+                    {url}
+                  </Typography.Text>
+                  <Button
+                    size="small"
+                    variant="text"
+                    onClick={() => copyText(url, '地址已复制')}
+                    aria-label="复制地址"
+                    style={{ flexShrink: 0 }}
+                  >
+                    <Copy size={13} />
+                  </Button>
+                </Flex>
+              </Descriptions.Item>
+              <Descriptions.Item label="Secret">
+                <Space size={6}>
+                  <Typography.Text style={{ fontSize: 12 }}>{src.secret_mask}</Typography.Text>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    （{src.rotated_at ? `最近轮换 ${new Date(src.rotated_at).toLocaleString()}` : '从未轮换'}）
+                  </Typography.Text>
+                </Space>
+              </Descriptions.Item>
+              <Descriptions.Item label="限流">{src.rate_limit ? `${src.rate_limit} 次/分` : '默认 600 次/分'}</Descriptions.Item>
+            </Descriptions>
+          </DetailSection>
+
+          {/* ④ 管理操作：创建者/管理员 */}
+          {src.can_manage ? (
+            <DetailSection icon={<Wrench size={15} aria-hidden />} title="管理">
+              <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                <Flex align="center" justify="space-between" gap={12}>
+                  <div>
+                    <Typography.Text>启用这条连接</Typography.Text>
+                    <br />
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {src.enabled ? '外部系统可以推送' : '推送会被拒（9050）'}
+                    </Typography.Text>
+                  </div>
+                  <Switch
+                    checked={src.enabled}
+                    loading={busy === `toggle:${src.id}`}
+                    onChange={props.onToggle}
+                    data-testid="integration-source-switch"
+                  />
+                </Flex>
+                <Flex align="center" justify="space-between" gap={12}>
+                  <div>
+                    <Typography.Text>开放订阅</Typography.Text>
+                    <br />
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {src.subscribable ? '全公司都能发现并自己订阅' : '只有受众能看到；推送类事件需订阅才有收件人'}
+                    </Typography.Text>
+                  </div>
+                  <Space size={6} data-testid="integration-subscribable-ctl">
+                    <Switch
+                      checked={src.subscribable}
+                      loading={busy === `subable:${src.id}`}
+                      onChange={props.onSubscribable}
+                    />
+                  </Space>
+                </Flex>
+                <Space wrap>
+                  <Button size="small" loading={busy === `test:${src.id}`} onClick={props.onTest}>
+                    <Send size={14} />
+                    试推
+                  </Button>
+                  <Button size="small" onClick={props.onStats}>
+                    近 7 天统计
+                  </Button>
+                  <Button
+                    size="small"
+                    loading={busy === `rotate:${src.id}`}
+                    onClick={props.onRotate}
+                    data-testid="integration-rotate-btn"
+                  >
+                    <RefreshCw size={14} />
+                    轮换 Secret
+                  </Button>
+                  {src.subscribed ? (
+                    <Button size="small" variant="text" loading={busy === `sub:${src.id}`} onClick={() => props.onSubscribe(false)}>
+                      退订
+                    </Button>
+                  ) : null}
+                </Space>
+              </Space>
+            </DetailSection>
+          ) : (
+            <DetailSection icon={<Wrench size={15} aria-hidden />} title="管理">
+              <Space wrap>
+                <Button size="small" onClick={props.onStats}>
+                  近 7 天统计
+                </Button>
+                {src.subscribed ? (
+                  <Button size="small" variant="text" loading={busy === `sub:${src.id}`} onClick={() => props.onSubscribe(false)}>
+                    退订
+                  </Button>
+                ) : null}
+              </Space>
+              <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+                受众、凭据、启停由创建者或管理员管理
+              </Typography.Text>
+            </DetailSection>
+          )}
+        </>
+      ) : null}
+    </Drawer>
+  );
+}
+
+/** 「谁能访问」名单：可见受众 / 待接受邀请 / 已订阅的人；空名单写清「空」的含义 */
+function AccessList({ src }: { src: IntegrationSource }) {
+  const a = src.access;
+  const none = (
+    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+      暂无
+    </Typography.Text>
+  );
+  const sub = (label: string, body: ReactNode) => (
+    <div style={{ marginBottom: 8 }}>
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 2 }}>
+        {label}
+      </Typography.Text>
+      {body}
+    </div>
+  );
+  return (
+    <div data-testid="integration-access-list">
+      {sub(
+        `可见的受众${src.audience_mode === 'refs' ? '' : '（全公司可见）'}`,
+        src.audience_mode !== 'refs' ? (
+          <Typography.Text style={{ fontSize: 13 }}>全公司的人都能在列表里看到这条连接</Typography.Text>
+        ) : a?.members.length ? (
+          a.members.map((m) => <AccessRow key={`${m.uid ?? ''}${m.dept_id ?? ''}`} entry={m} kind="member" />)
+        ) : (
+          none
+        ),
+      )}
+      {sub(
+        '待接受的邀请',
+        a?.pending.length ? (
+          a.pending.map((m) => <AccessRow key={`p${m.dept_id ?? ''}${m.uid ?? ''}`} entry={m} kind="pending" />)
+        ) : (
+          none
+        ),
+      )}
+      {sub(
+        '已订阅的人',
+        a?.subscribers.length ? (
+          a.subscribers.map((m) => <AccessRow key={`s${m.uid ?? ''}`} entry={m} kind="subscriber" />)
+        ) : (
+          none
+        ),
+      )}
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 4 }}>
+        可见 ≠ 会收到：被 @、被加为检视人这类点名事件投给当事人；推送类事件只投给订阅者。
+      </Typography.Text>
+    </div>
   );
 }
 

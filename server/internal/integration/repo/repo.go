@@ -94,8 +94,9 @@ type Event struct {
 	DroppedMuted   int
 }
 
-// Pref 用户订阅偏好（一系统一条；缺行=按目录默认口径）
+// Pref 用户订阅偏好（连接优先，缺行继承系统；缺行=按目录默认口径）
 type Pref struct {
+	SourceID    int64 // 0 为系统偏好
 	TenantID    int64
 	UserID      string
 	System      string
@@ -186,8 +187,9 @@ type Repo interface {
 	// PurgeEvents 清理窗口外幂等行（ingest 低频调用）
 	PurgeEvents(ctx context.Context, before time.Time) (int64, error)
 
-	// ── 订阅偏好（D54 §6.3；缺行=全收）──
+	// ── 订阅偏好（D54 §6.3）──
 	GetPref(ctx context.Context, tenantID int64, userID, system string) (*Pref, error)
+	GetEffectivePref(ctx context.Context, tenantID int64, userID, system string, sourceID int64) (*Pref, error)
 	ListPrefs(ctx context.Context, tenantID int64, userID string) ([]Pref, error)
 	UpsertPref(ctx context.Context, p *Pref) error
 

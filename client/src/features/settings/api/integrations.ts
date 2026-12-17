@@ -38,6 +38,8 @@ export async function unbindIntegrationIdentity(system: string): Promise<void> {
 /** 订阅偏好（D54 §6.3）：缺行=全收；muted 列表整表替换 */
 export interface IntegrationPref {
   system: string;
+  /** 缺省或 0 为可继承的系统级偏好 */
+  source_id?: number;
   enabled: boolean;
   /** 旧口径（0015 前落库的类型静音表），仅为兼容存量行回读，界面写 type_states */
   muted_types: string[];
@@ -54,9 +56,13 @@ export async function fetchIntegrationPrefs(): Promise<IntegrationPref[]> {
 
 export async function saveIntegrationPref(
   system: string,
-  p: { enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
+  p: { source_id: number; enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
 ): Promise<IntegrationPref> {
-  return http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
+  const saved = await http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
+  if (saved?.source_id !== p.source_id) {
+    throw new Error('服务端返回的连接 ID 与当前连接不符，无法确认偏好已保存');
+  }
+  return saved;
 }
 
 /** 系统能力描述：偏好卡与连接页只读它渲染类型与 scope 文案 */
@@ -100,6 +106,28 @@ export async function fetchIntegrationSystems(): Promise<IntegrationSystemCaps[]
 // 连接不再是管理端专属：所有人都能建，能看见谁由创建者定的受众决定（audience_mode/refs）；
 // 改受众/轮换/启停/试推/统计只限创建者或管理员（can_manage）。投递仍由事件 actors 决定。
 
+/** 访问者一行：具体人是 uid+姓名；部门行是 dept_id+部门名 */
+export interface IntegrationAccessEntry {
+  uid?: string;
+  name?: string;
+  dept_id?: number;
+  dept?: string;
+  /** 部门邀请的邀请人 uid */
+  invited?: string;
+  /** accepted | pending | rejected（部门邀请要本人/管理员接受后才可见） */
+  state?: string;
+}
+
+/** 连接的访问者快照：受众名单决定「谁看得到这条连接」，订阅者才是「谁在收推送类事件」 */
+export interface IntegrationSourceAccess {
+  /** 已可见的受众（指定成员 / 已接受的部门）；audience_mode=all 时为空=全公司可见 */
+  members: IntegrationAccessEntry[];
+  /** 待接受的邀请（接受前对部门成员不显不投） */
+  pending: IntegrationAccessEntry[];
+  /** 已订阅的人（订阅类事件的收件人；actor 类事件看点名不看这个） */
+  subscribers: IntegrationAccessEntry[];
+}
+
 /** 一连接一行：同一系统可多条（一个 GitLab 组一条），按 id 定位 */
 export interface IntegrationSource {
   id: number;
@@ -123,6 +151,8 @@ export interface IntegrationSource {
   mine: boolean;
   /** 我能改（创建者或管理员） */
   can_manage: boolean;
+  /** 谁能访问（仅创建者/管理员下发）：可见 ≠ 会收到，见三个名单各自的注释 */
+  access?: IntegrationSourceAccess;
   /** 开放订阅：全公司的人都能发现并自己订阅（跨组共同关注同一系统走这条） */
   subscribable: boolean;
   /** 我订了没：收是自己选的，无需任何人授权 */

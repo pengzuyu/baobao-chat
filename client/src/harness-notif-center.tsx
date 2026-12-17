@@ -1,18 +1,21 @@
 /**
- * 走查夹具（2026-12-27，通知中心重排：去返回箭头 / 分组按「要你干什么」/ 系统→通知|连接页签）：
+ * 走查夹具（通知中心：去返回箭头 / 分组按「要你干什么」/ 外部系统管理一级入口 + 连接卡片 → 详情抽屉）：
  * 挂**真实** NotificationCenterPage（MemoryRouter 定位 /notifications），window.fetch 桩给
  * 未读数（按 kind）+ 各分组列表 + 1 条待处理邀请 + 3 条连接（我建的/我订的/可订阅的各一）+ 1 条绑定。验证：
  *   S1 页头无返回箭头，有标题「通知」与「通知设置」
- *   S2 六个分组齐；「待处理」带数=审批未读 1 + 邀请 1=2；「系统」带数=系统通知未读 1
+ *   S2 六个分组齐 + 「外部系统管理」；「待处理」带数=审批未读 1 + 邀请 1=2；「系统」带数=系统通知未读 1
  *   S3 「全部」下邀请置顶区：1 行，含部门名/邀请人，接受/拒绝钮在
  *   S4 「全部」列表 3 条（mention/apply/integration）
  *   S5 切「待处理」：URL kind=pending，列表只剩 apply，邀请区仍在
- *   S6 切「系统」：URL kind=system，出「通知 | 连接 3 | 偏好」页签
- *   S7 点「连接」：URL tab=connections，连接面板出现，「全部已读」隐藏
+ *   S6 切「系统」：URL kind=system，只剩系统通知（不再有二级页签）
+ *   S7 点「外部系统管理」：URL kind=integrations，3 张连接卡，「全部已读」隐藏
  *   S7b 连接按关系分组：我订阅的 1 · 我创建的 1 · 分享给我/可订阅 1，各组卡数对（我建的又订了的归「我创建的」）
- *   S8 点「偏好」：URL tab=prefs，账号卡+偏好卡在，GitLab 配置行在（绑定∪订阅），订阅类开关可用（不再「未上线」禁用）
- *   S9 点「通知」页签：列表只剩 integration
- *   S10 回「待处理」点接受：POST 一次，邀请区消失，「待处理」带数降为 1
+ *   S8 点开我建的连接：右侧抽屉开，「我收哪些事件 / 谁能访问 / 接入信息 / 管理」四节在；谁能访问列出
+ *      全公司可见（all 模式）+ 1 个待接受部门 + 1 个订阅者（含姓名）
+ *   S9 抽屉里拨「有新提交」开关：PUT /integrations/prefs/gitlab 且 body 带 source_id=3011（按连接保存，不是按系统）
+ *   S10 点开「我订阅的」那条（非创建者）：有「我收哪些事件」与统计，**没有**「谁能访问」与管理开关
+ *   S11 回「待处理」点接受：POST 一次，邀请区消失，「待处理」带数降为 1
+ *   S12 旧深链 ?kind=system&tab=prefs 进入外部系统管理（不留死页签）
  * 断言写进 #log（✅/❌）。
  */
 declare global {
@@ -69,6 +72,7 @@ const envelope = (data: unknown) =>
   new Response(JSON.stringify({ code: 0, data }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 let inviteAccepted = false;
 const invitePosts: string[] = [];
+const prefPuts: string[] = [];
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const u = new URL(url, window.location.href);
@@ -132,6 +136,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         subscribable: true,
         subscribed: true,
         invite_pending: false,
+        // 谁能访问（仅创建者/管理员下发）
+        access: {
+          members: [{ uid: 'u-zhao', name: '赵六', state: 'accepted' }],
+          pending: [{ dept_id: 21, dept: '测试组', state: 'pending', invited: 'u-me' }],
+          subscribers: [{ uid: 'u-zhao', name: '赵六' }],
+        },
       },
       // 周八建、开放订阅、我订了 → 「我订阅的」
       {
@@ -175,6 +185,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (p.endsWith('/integrations/identities')) return envelope([{ system: 'gitlab', external_id: '1024', external_name: 'me' }]);
   if (p.endsWith('/integrations/prefs')) return envelope([]);
+  if (/\/integrations\/prefs\/[^/]+$/.test(p) && init?.method === 'PUT') {
+    prefPuts.push(String(init.body ?? ''));
+    return envelope(JSON.parse(String(init.body ?? '{}')));
+  }
   if (p.endsWith('/integrations/systems'))
     return envelope([
       {
@@ -190,6 +204,19 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         ],
         scope_kinds: [{ key: 'project', label: '项目', placeholder: 'team-a/backend', match: 'prefix' }],
       },
+      {
+        system: 'jenkins',
+        name: 'Jenkins',
+        icon: 'jenkins',
+        kind: 'builtin',
+        verify: ['token', 'hmac-sha256'],
+        needs_instance: true,
+        types: [
+          { type: 'deployed', label: '已部署', default_push: true, delivery: 'actor' },
+          { type: 'pushed', label: '有新提交', default_push: false, delivery: 'subscription' },
+        ],
+        scope_kinds: [{ key: 'job', label: '任务', placeholder: 'order-center/api', match: 'prefix' }],
+      },
     ]);
   return envelope({});
 }) as typeof window.fetch;
@@ -203,11 +230,16 @@ const clickSegment = (g: string) => {
   const input = span?.closest('label')?.querySelector('input') as HTMLElement | null;
   (input ?? (span as HTMLElement | null))?.click();
 };
-const clickSystemTab = (t: 'notices' | 'connections' | 'prefs') => {
-  const span = document.querySelector(`[data-testid="notif-system-tab-${t}"]`);
-  const input = span?.closest('label')?.querySelector('input') as HTMLElement | null;
-  (input ?? (span as HTMLElement | null))?.click();
+/** 点开某张连接卡 */
+const openCard = (id: number) => {
+  document
+    .querySelector(`[data-testid="integration-source-card"][data-source-id="${id}"]`)
+    ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 };
+const drawerText = () => document.querySelector('[data-testid="integration-source-drawer"]')?.textContent ?? '';
+const inDrawer = (sel: string) => !!document.querySelector(`[data-testid="integration-source-drawer"] ${sel}`);
+const closeDrawer = () =>
+  document.querySelector('[data-testid="integration-source-drawer"] .ant-drawer-close')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 
 function UrlProbe() {
   const loc = useLocation();
@@ -229,9 +261,11 @@ async function runAll() {
   log(`S1 页头：无返回箭头 · 有「通知」标题与「通知设置」 ${ok(s1)}`);
 
   // S2 分组齐 + 带数
-  const tabs = ['all', 'mention', 'reply', 'pending', 'system', 'announcement'].map((g) => !!document.querySelector(`[data-testid="notif-tab-${g}"]`));
+  const tabs = ['all', 'mention', 'reply', 'pending', 'system', 'announcement', 'integrations'].map((g) =>
+    !!document.querySelector(`[data-testid="notif-tab-${g}"]`),
+  );
   const s2 = tabs.every(Boolean) && tabLabel('pending').includes('2') && tabLabel('system').includes('1');
-  log(`S2 六个分组齐 · 待处理带数 2（审批 1 + 邀请 1）· 系统带数 1 ${ok(s2)}（pending=${tabLabel('pending')} system=${tabLabel('system')}）`);
+  log(`S2 六个分组 + 「外部系统管理」齐 · 待处理带数 2 · 系统带数 1 ${ok(s2)}（pending=${tabLabel('pending')} system=${tabLabel('system')}）`);
 
   // S3 邀请置顶区
   const inv = document.querySelector('[data-testid="notif-invite-item"]')?.textContent ?? '';
@@ -249,23 +283,22 @@ async function runAll() {
   const s5 = itemsOf() === 1 && itemsOf('apply') === 1 && !!document.querySelector('[data-testid="notif-invites"]');
   log(`S5 切「待处理」：URL=${window.__notifUrl} · 只剩审批 1 条 · 邀请区仍在 ${ok(s5)}`);
 
-  // S6 切系统
+  // S6 切系统：只剩系统通知，不再有二级页签
   clickSegment('system');
-  await until(() => window.__notifUrl.includes('kind=system') && !!document.querySelector('[data-testid="notif-system-tab-connections"]'));
-  await sleep(200);
-  const connLabel = document.querySelector('[data-testid="notif-system-tab-connections"]')?.textContent ?? '';
-  const s6 =
-    !!document.querySelector('[data-testid="notif-system-tab-notices"]') &&
-    !!document.querySelector('[data-testid="notif-system-tab-prefs"]') &&
-    connLabel.includes('3');
-  log(`S6 切「系统」：出「通知 | 连接 | 偏好」页签，连接带数 3 ${ok(s6)}（${connLabel}）`);
-
-  // S7 点连接页签
-  clickSystemTab('connections');
-  await until(() => window.__notifUrl.includes('tab=connections') && !!document.querySelector('[data-testid="integration-sources"]'));
+  await until(() => window.__notifUrl.includes('kind=system') && itemsOf() === 1);
   await sleep(150);
-  const s7 = document.querySelectorAll('[data-testid="integration-source-card"]').length === 3 && !document.querySelector('[data-testid="notif-read-all-btn"]');
-  log(`S7 「连接」页签：面板出现（3 张连接卡）· 「全部已读」隐藏 ${ok(s7)}`);
+  const s6 = itemsOf('integration') === 1 && !document.querySelector('[data-testid="notif-system-tab-connections"]') && !document.querySelector('[data-testid="integration-sources"]');
+  log(`S6 切「系统」：URL=${window.__notifUrl} · 只剩系统通知 1 条 · 无二级页签 ${ok(s6)}`);
+
+  // S7 点「外部系统管理」
+  clickSegment('integrations');
+  await until(() => window.__notifUrl.includes('kind=integrations') && !!document.querySelector('[data-testid="integration-sources"]'));
+  await sleep(150);
+  const s7 =
+    document.querySelectorAll('[data-testid="integration-source-card"]').length === 3 &&
+    !document.querySelector('[data-testid="notif-read-all-btn"]') &&
+    (document.querySelector('[data-testid="integration-sources"]')?.textContent ?? '').includes('外部系统管理');
+  log(`S7 「外部系统管理」：URL=${window.__notifUrl} · 3 张连接卡 · 「全部已读」隐藏 ${ok(s7)}`);
 
   // S7b 按关系分组：组头带数 + 各组卡数（我建的又订了的 3011 归「我创建的」，不重复）
   const grp = (k: string) => document.querySelector(`[data-testid="integration-group-${k}"]`);
@@ -276,28 +309,44 @@ async function runAll() {
     cardsIn('subscribed') === 1 && cardsIn('mine') === 1 && cardsIn('others') === 1;
   log(`S7b 连接按关系分组：我订阅的 1 · 我创建的 1 · 分享给我/可订阅 1，各组卡数对 ${ok(s7b)}（${cnt('subscribed')}/${cnt('mine')}/${cnt('others')}，卡 ${cardsIn('subscribed')}/${cardsIn('mine')}/${cardsIn('others')}）`);
 
-  // S8 点偏好页签：两卡在 + GitLab 配置行（绑定∪订阅）+ 订阅类开关可用
-  clickSystemTab('prefs');
-  await until(
-    () => window.__notifUrl.includes('tab=prefs') && !!document.querySelector('[data-testid="integration-pref-gitlab"]'),
-  );
-  await sleep(150);
-  // rc-switch 4 的 disabled 直接挂在 <button> 上（没有内层 input）
-  const pushSw = document.querySelector('[data-testid="integration-pref-type-pushed"]') as HTMLButtonElement | null;
+  // S8 点开我建的连接：抽屉四节 + 谁能访问三份名单
+  openCard(3011);
+  await until(() => !!document.querySelector('[data-testid="integration-source-drawer"]') && inDrawer('[data-testid="integration-access-list"]'));
+  await sleep(200);
+  const dt = drawerText();
   const s8 =
-    !!document.querySelector('[data-testid="integration-accounts-card"]') &&
-    !!document.querySelector('[data-testid="integration-prefs-card"]') &&
-    !!pushSw &&
-    !pushSw.disabled &&
-    !document.querySelector('[data-testid="notif-read-all-btn"]');
-  log(`S8 「偏好」页签：URL=${window.__notifUrl} · 账号卡+偏好卡在 · GitLab 配置行在 · 订阅类开关可用 · 「全部已读」隐藏 ${ok(s8)}（push.disabled=${pushSw?.disabled}）`);
+    ['我收哪些事件', '谁能访问', '接入信息', '管理'].every((t) => dt.includes(t)) &&
+    dt.includes('赵六') && dt.includes('测试组') && dt.includes('待接受') &&
+    inDrawer('[data-testid="integration-pref-type-pushed"]') &&
+    inDrawer('[data-testid="integration-share-btn"]') &&
+    inDrawer('[data-testid="integration-source-switch"]');
+  log(`S8 点开卡片 → 抽屉：四节齐 · 事件开关可用 · 谁能访问=全公司可见 / 待接受 测试组 / 订阅者 赵六 ${ok(s8)}`);
 
-  // S9 回通知页签
-  clickSystemTab('notices');
-  await until(() => !window.__notifUrl.includes('tab=') && itemsOf() === 1);
+  // S9 抽屉里拨「有新提交」：PUT 偏好带 source_id（按连接保存）
+  prefPuts.length = 0;
+  const sw = document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-pref-type-pushed"]') as HTMLButtonElement | null;
+  sw?.click();
+  const put = await until(() => prefPuts.length === 1);
   await sleep(100);
-  const s9 = itemsOf() === 1 && itemsOf('integration') === 1;
-  log(`S9 「通知」页签：列表只剩系统通知 1 条 ${ok(s9)}（${itemsOf()}）`);
+  await until(() => sw?.disabled === false);
+  const body = put ? JSON.parse(prefPuts[0]) : {};
+  const s9 = put && body.source_id === 3011 && body.type_states?.pushed === true && sw?.disabled === false;
+  log(`S9 拨「有新提交」：PUT /integrations/prefs/jenkins 带本连接 source_id=3011 · 开关可用 ${ok(s9)}（${prefPuts[0] ?? '无请求'}）`);
+
+  // S10 点开「我订阅的」那条（非创建者）：有我的通知设置与统计，没有「谁能访问」和管理开关
+  closeDrawer();
+  await until(() => !document.querySelector('.ant-drawer-open'));
+  await sleep(200);
+  openCard(3012);
+  await until(() => !!document.querySelector('[data-testid="integration-source-drawer"]') && inDrawer('[data-testid="integration-pref-type-pushed"]'));
+  await sleep(150);
+  const dt2 = drawerText();
+  const s10 =
+    dt2.includes('我收哪些事件') && dt2.includes('近 7 天统计') && inDrawer('[data-testid="integration-pref-type-pushed"]') &&
+    !dt2.includes('谁能访问') && !inDrawer('[data-testid="integration-source-switch"]') && !inDrawer('[data-testid="integration-rotate-btn"]');
+  log(`S10 非创建者的连接：有「我收哪些事件」与统计 · 无「谁能访问」与管理开关 ${ok(s10)}`);
+  closeDrawer();
+  await until(() => !document.querySelector('.ant-drawer-open'));
 
   // S10 回待处理点接受
   clickSegment('pending');
@@ -305,8 +354,9 @@ async function runAll() {
   document.querySelector('[data-testid="notif-invite-accept"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   const gone = await until(() => !document.querySelector('[data-testid="notif-invites"]'));
   await sleep(150);
-  const s10 = gone && invitePosts.length === 1 && invitePosts[0].includes('"accept":true') && tabLabel('pending').includes('1');
-  log(`S10 点接受：POST 一次 · 邀请区消失 · 「待处理」带数降为 1 ${ok(s10)}（posts=${JSON.stringify(invitePosts)} pending=${tabLabel('pending')}）`);
+  const s11 = gone && invitePosts.length === 1 && invitePosts[0].includes('"accept":true') && tabLabel('pending').includes('1');
+  log(`S11 点接受：POST 一次 · 邀请区消失 · 「待处理」带数降为 1 ${ok(s11)}（posts=${JSON.stringify(invitePosts)} pending=${tabLabel('pending')}）`);
+
 
   log(window.__errs.length ? `页面错误：${JSON.stringify(window.__errs.slice(0, 3))}` : '页面无运行时错误');
   document.title = 'DONE';
@@ -314,20 +364,48 @@ async function runAll() {
 
 /** ?manual=1：只灌数据不跑断言（截图/人工走查用；分组与页签由 ?kind=&tab= 带入） */
 const MANUAL = new URLSearchParams(window.location.search).has('manual');
+/** ?deeplink=1：只验旧深链 ?kind=system&tab=prefs 是否落在外部系统管理（file:// 下不能 pushState，单独一次加载验） */
+const DEEPLINK = new URLSearchParams(window.location.search).has('deeplink');
 
 function AutoRun() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   useEffect(() => {
     useAuthStore.setState({ user: { uid: 'u-me', name: '走查员', perms: [] }, token: 't' });
     useConnectionStore.setState({ status: 'online' });
-    if (MANUAL) return;
+    if (MANUAL) {
+      // ?manual=1&open=<id>：等卡片出来后自动点开，给抽屉打开态截图
+      const open = Number(new URLSearchParams(window.location.search).get('open') ?? 0);
+      if (open) void until(() => !!document.querySelector('[data-testid="integration-source-card"]')).then(() => openCard(open));
+      return;
+    }
+    if (DEEPLINK) {
+      void sleep(1200).then(async () => {
+        await until(() => !!document.querySelector('[data-testid="integration-sources"]'));
+        const hit = window.__notifUrl.includes('kind=integrations') && !!document.querySelector('[data-testid="integration-sources"]');
+        log(`S12 旧深链 ?kind=system&tab=prefs → 外部系统管理 ${ok(hit)}（URL=${window.__notifUrl}）`);
+        document.title = 'DONE';
+      });
+      return;
+    }
     void sleep(300).then(() => runAll().catch((e) => log(`runAll 异常：${String(e)}`)));
   }, []);
   return (
     <ConfigProvider theme={antdThemeFrom('light')}>
       <div style={{ height: '100%', ...(cssVarsFrom('light') as React.CSSProperties) }} data-theme="light">
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={[MANUAL ? `/notifications${window.location.search.replace('manual=1', '').replace(/^&/, '?')}` : '/notifications']}>
+          <MemoryRouter
+            initialEntries={[
+              MANUAL || DEEPLINK
+                ? `/notifications${(() => {
+                    const q = new URLSearchParams(window.location.search);
+                    q.delete('manual');
+                    q.delete('deeplink');
+                    const str = q.toString();
+                    return str ? `?${str}` : '';
+                  })()}`
+                : '/notifications',
+            ]}
+          >
             <Routes>
               <Route
                 path="/notifications"

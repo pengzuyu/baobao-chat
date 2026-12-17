@@ -250,6 +250,29 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	if _, err := r.GetPref(ctx, tenantID, wangwu, sysGitlab); err == nil {
 		t.Fatalf("缺行应报 ErrNotFound")
 	}
+	// 连接级偏好（0018）：主键带 source_id——同系统另一条连接各自成行；缺行继承系统偏好
+	srcPref := &Pref{TenantID: tenantID, UserID: lisi, System: sysGitlab, SourceID: grpA.ID, Enabled: true,
+		TypeStates: map[string]bool{"merged": false}, UpdatedAt: now}
+	if err := r.UpsertPref(ctx, srcPref); err != nil {
+		t.Fatalf("写连接偏好: %v", err)
+	}
+	if got, err := r.GetEffectivePref(ctx, tenantID, lisi, sysGitlab, grpA.ID); err != nil || !got.Enabled || got.SourceID != grpA.ID || got.TypeStates["merged"] {
+		t.Fatalf("连接偏好应优先且原样回读: %+v %v", got, err)
+	}
+	if got, err := r.GetEffectivePref(ctx, tenantID, lisi, sysGitlab, grpB.ID); err != nil || !got.Enabled || got.SourceID != 0 || len(got.TypeStates) != 2 {
+		t.Fatalf("另一条连接应继承系统偏好: %+v %v", got, err)
+	}
+	if list, err := r.ListPrefs(ctx, tenantID, lisi); err != nil || len(list) != 2 {
+		t.Fatalf("系统行 + 连接行应各一条: %+v %v", list, err)
+	}
+	// 覆盖式：同连接重写不新增行
+	srcPref.TypeStates = map[string]bool{"mention": true}
+	if err := r.UpsertPref(ctx, srcPref); err != nil {
+		t.Fatalf("重写连接偏好: %v", err)
+	}
+	if list, err := r.ListPrefs(ctx, tenantID, lisi); err != nil || len(list) != 2 {
+		t.Fatalf("同连接重写不应新增行: %+v %v", list, err)
+	}
 
 	// ── 未绑定登记（累加 + 用户名补写 + 清除）──
 	if err := r.BumpUnbound(ctx, tenantID, sysGitlab, []Unbound{

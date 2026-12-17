@@ -335,19 +335,25 @@ func (p *Postgres) PurgeEvents(ctx context.Context, before time.Time) (int64, er
 
 // ── 订阅偏好（D54 §6.3）──
 
-// GetPref 取偏好（缺行 ErrNotFound → 调用方按「全收」处理）
+// GetPref 取系统偏好。
 func (p *Postgres) GetPref(ctx context.Context, tenantID int64, userID, system string) (*Pref, error) {
+	return p.GetEffectivePref(ctx, tenantID, userID, system, 0)
+}
+
+// GetEffectivePref 优先取连接偏好，缺行继承系统偏好。
+func (p *Postgres) GetEffectivePref(ctx context.Context, tenantID int64, userID, system string, sourceID int64) (*Pref, error) {
 	row := p.pool.QueryRow(ctx, `
-		SELECT system, enabled, muted_types, muted_scopes, type_states, updated_at
+		SELECT source_id, system, enabled, muted_types, muted_scopes, type_states, updated_at
 		  FROM public.integration_prefs
-		 WHERE tenant_id=$1 AND user_id=$2::uuid AND system=$3`, tenantID, userID, system)
+		 WHERE tenant_id=$1 AND user_id=$2::uuid AND system=$3 AND source_id IN (0,$4)
+ ORDER BY source_id DESC LIMIT 1`, tenantID, userID, system, sourceID)
 	var (
 		out    Pref
 		types  []byte
 		scopes []byte
 		states []byte
 	)
-	if err := row.Scan(&out.System, &out.Enabled, &types, &scopes, &states, &out.UpdatedAt); err != nil {
+	if err := row.Scan(&out.SourceID, &out.System, &out.Enabled, &types, &scopes, &states, &out.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -363,10 +369,10 @@ func (p *Postgres) GetPref(ctx context.Context, tenantID int64, userID, system s
 // ListPrefs 列本人全部偏好
 func (p *Postgres) ListPrefs(ctx context.Context, tenantID int64, userID string) ([]Pref, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT system, enabled, muted_types, muted_scopes, type_states, updated_at
+		SELECT source_id, system, enabled, muted_types, muted_scopes, type_states, updated_at
 		  FROM public.integration_prefs
 		 WHERE tenant_id=$1 AND user_id=$2::uuid
-		 ORDER BY system`, tenantID, userID)
+		 ORDER BY source_id, system`, tenantID, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -379,7 +385,7 @@ func (p *Postgres) ListPrefs(ctx context.Context, tenantID int64, userID string)
 			scopes []byte
 			states []byte
 		)
-		if err := rows.Scan(&item.System, &item.Enabled, &types, &scopes, &states, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.SourceID, &item.System, &item.Enabled, &types, &scopes, &states, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal(types, &item.MutedTypes)
@@ -401,13 +407,13 @@ func (p *Postgres) UpsertPref(ctx context.Context, pref *Pref) error {
 	}
 	_, err := p.pool.Exec(ctx, `
 		INSERT INTO public.integration_prefs
-			(tenant_id, user_id, system, enabled, muted_types, muted_scopes, type_states, updated_at)
-		VALUES ($1,$2::uuid,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8)
-		ON CONFLICT (tenant_id, user_id, system) DO UPDATE SET
+			(tenant_id, user_id, system, enabled, muted_types, muted_scopes, type_states, updated_at, source_id)
+		VALUES ($1,$2::uuid,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8,$9)
+		ON CONFLICT (tenant_id, user_id, system, source_id) DO UPDATE SET
 			enabled=EXCLUDED.enabled, muted_types=EXCLUDED.muted_types,
 			muted_scopes=EXCLUDED.muted_scopes, type_states=EXCLUDED.type_states,
 			updated_at=EXCLUDED.updated_at`,
-		pref.TenantID, pref.UserID, pref.System, pref.Enabled, types, scopes, states, pref.UpdatedAt)
+		pref.TenantID, pref.UserID, pref.System, pref.Enabled, types, scopes, states, pref.UpdatedAt, pref.SourceID)
 	return err
 }
 

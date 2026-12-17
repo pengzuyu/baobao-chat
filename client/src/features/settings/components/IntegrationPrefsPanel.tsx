@@ -1,17 +1,16 @@
 /**
- * 外部系统通知偏好面板（D54 §6.3 / P1）：住通知中心「系统 → 偏好」页签（2026-12-17 从设置·通知搬来，
- * 外部系统通知的配置——连接/订阅/偏好——全部收口在通知中心；设置页只留一行指路）。
- * 两张卡上下排：
- * - 「外部系统账号」：把「我的 GitLab 账号」绑到平台账号——收 actor 类通知的前提
- * - 「系统通知偏好」：按**系统**配（不是按连接）——系统总开关 / 逐类型三态开关 / scope 静音，
- *   对同系统的所有连接生效；只给「绑了账号 or 订阅了连接」的系统出配置行（没这两样谈不上收不收）。
- * 订阅（0017）是另一层、按连接：决定「谁有资格收这条连接的事件」；偏好在收件人确定后再过滤。
+ * 外部系统的两块个人配置（D54 §6.3）：
+ * - IntegrationPrefsPanel({ src })：**这条连接**我收哪些事件——住在连接详情抽屉「我收哪些事件」节。
+ *   偏好按连接隔离（0018 主键加 source_id）：没在这条连接上设过时，展示并沿用同系统的旧设置
+ *   （设置页时代按系统配的那份），一动就落成本连接自己的行，其他连接不受影响。
+ *   订阅（0017）是另一层、也按连接：决定「谁有资格收推送类事件」；偏好在收件人确定后再过滤。
+ * - IntegrationAccountsCard()：把「我的 GitLab 账号」绑到平台账号——点名类事件靠它找收件人。
  */
 
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Card, Input, List, Space, Switch, Typography } from 'antd';
-import { Bell, Webhook } from 'lucide-react';
+import { Webhook } from 'lucide-react';
 import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import {
@@ -22,14 +21,13 @@ import {
   saveIntegrationPref,
   unbindIntegrationIdentity,
   type IntegrationPref,
+  type IntegrationSource,
 } from '../api/integrations';
-import { useIntegrationSources } from './IntegrationConnectionsPanel';
 
-export function IntegrationPrefsPanel() {
+export function IntegrationPrefsPanel({ src }: { src: IntegrationSource }) {
   return (
     <div data-testid="integration-prefs-panel">
-      <IntegrationAccountsCard />
-      <IntegrationPrefsCard />
+      <IntegrationPrefsCard key={src.id} src={src} />
     </div>
   );
 }
@@ -40,7 +38,7 @@ export function IntegrationPrefsPanel() {
  * 不看项目权限（红线 3：这里不做权限控制）。P0 由用户填数字 id；配置上游只读账号后
  * 可改为「填用户名自动解析」（LookupExternal 未接）。
  */
-function IntegrationAccountsCard() {
+export function IntegrationAccountsCard() {
   const qc = useQueryClient();
   const query = useQuery({ queryKey: ['integration-identities'], queryFn: fetchIntegrationIdentities });
   const [extId, setExtId] = useState('');
@@ -153,202 +151,138 @@ function IntegrationAccountsCard() {
   );
 }
 
-/**
- * 系统通知偏好卡：按系统分开配——系统总开关 / 逐类型三态开关（缺键回落到目录 default_push）/
- * scope 前缀静音。改一下就落库。配置行的系统 = 绑了账号的系统 ∪ 订阅了连接的系统。
- */
-function IntegrationPrefsCard() {
+function IntegrationPrefsCard({ src }: { src: IntegrationSource }) {
+  const { system } = src;
   const qc = useQueryClient();
-  const idsQuery = useQuery({ queryKey: ['integration-identities'], queryFn: fetchIntegrationIdentities });
-  const sourcesQuery = useIntegrationSources();
   const prefsQuery = useQuery({ queryKey: ['integration-prefs'], queryFn: fetchIntegrationPrefs });
-  const [scopesDraft, setScopesDraft] = useState<Record<string, string>>({});
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState('');
-
-  // 类型清单与 scope 文案由服务端「系统能力描述」驱动：加系统不改这里
   const capsQuery = useQuery({ queryKey: ['integration-systems'], queryFn: fetchIntegrationSystems });
-  const capsOf = (system: string) => (capsQuery.data ?? []).find((c) => c.system === system);
+  const [scopesDraft, setScopesDraft] = useState<string>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  const sources = sourcesQuery.data ?? [];
-  const systems = Array.from(
-    new Set([
-      ...(idsQuery.data ?? []).map((r) => r.system),
-      ...sources.filter((s) => s.subscribed).map((s) => s.system),
-    ]),
-  ).sort();
-  const prefOf = (system: string): IntegrationPref =>
-    prefsQuery.data?.find((p) => p.system === system) ?? {
-      system,
-      enabled: true,
-      muted_types: [],
-      muted_scopes: [],
-      type_states: {},
-    };
+  if (prefsQuery.isError || capsQuery.isError) {
+    return <Alert type="error" showIcon message={errText(prefsQuery.error ?? capsQuery.error, '加载通知偏好失败')} />;
+  }
+  if (prefsQuery.isPending || capsQuery.isPending) return <Typography.Text>加载中…</Typography.Text>;
 
-  const save = (
-    system: string,
-    next: { enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
-  ) => {
-    setBusy(system);
+  const rows = prefsQuery.data.filter((p) => p.system === system);
+  const own = rows.find((p) => p.source_id === src.id);
+  // 早先设置页时代按系统配的那份（source_id 缺省或 0）——没设过本连接时沿用
+  const inheritedRow = rows.find((p) => p.source_id === undefined || p.source_id === 0);
+  const pref = own ?? inheritedRow;
+  const inherited = !own && !!inheritedRow;
+  const caps = capsQuery.data.find((c) => c.system === system);
+  const enabled = pref?.enabled ?? true;
+  const scopes = pref?.muted_scopes ?? [];
+  const draft = scopesDraft ?? scopes.join(', ');
+  const states = pref?.type_states ?? {};
+  const customized = Object.keys(states).length > 0;
+  const scopeKind = caps?.scope_kinds?.[0];
+  const scopeLabel = scopeKind?.label ?? '范围';
+  const scopePlaceholder = scopeKind?.placeholder
+    ? `静音的${scopeLabel}（逗号分隔，前缀匹配）如 ${scopeKind.placeholder}`
+    : `静音的${scopeLabel}（逗号分隔，前缀匹配）`;
+
+  const save = (patch: Partial<Pick<IntegrationPref, 'enabled' | 'muted_scopes' | 'type_states'>>) => {
+    setBusy(true);
     setError('');
-    void saveIntegrationPref(system, next)
+    void saveIntegrationPref(system, {
+      source_id: src.id,
+      enabled,
+      muted_types: pref?.muted_types ?? [],
+      muted_scopes: scopes,
+      type_states: states,
+      ...patch,
+    })
       .then(() => qc.invalidateQueries({ queryKey: ['integration-prefs'] }))
       .catch((e) => setError(errText(e, '保存失败')))
-      .finally(() => setBusy(''));
+      .finally(() => setBusy(false));
   };
 
   return (
-    <Card
-      size="small"
-      style={{ marginTop: 16 }}
-      data-testid="integration-prefs-card"
-      title={
-        <Space size={6}>
-          <Bell size={15} aria-hidden />
-          系统通知偏好
-        </Space>
-      }
-    >
+    <div data-testid="integration-prefs-card">
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        偏好按<strong>系统</strong>生效（GitLab 的所有连接共用这一份，不区分事件来自哪条连接）。开关只是「别投给我」——
-        事件照常进系统，别人的通知不受影响。每个类型默认按系统推荐，自己点一下就是你的选择；点「恢复系统默认」清空自定义。
+        {pref && pref.source_id === src.id
+          ? '这是你在这条连接上的设置，不影响其他连接。'
+          : inherited
+            ? `沿用了你早先对${caps?.name ?? system}的设置；改一下就只作用于这条连接。`
+            : '未自定义的事件类型按系统推荐设置。'}
       </Typography.Text>
       {error ? (
         <Alert type="error" showIcon message={error} data-testid="integration-pref-error" style={{ margin: '8px 0' }} />
       ) : null}
-      {idsQuery.isPending || prefsQuery.isPending || sourcesQuery.isPending ? (
-        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
-          加载中…
-        </Typography.Text>
-      ) : systems.length === 0 ? (
-        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
-          绑定外部账号或订阅一条连接后，这里才会出现可配的系统。
-        </Typography.Text>
-      ) : (
-        <List
-          size="small"
-          split
-          dataSource={systems}
-          renderItem={(system) => {
-            const pref = prefOf(system);
-            const caps = capsOf(system);
-            const draft = scopesDraft[system] ?? (pref.muted_scopes ?? []).join(', ');
-            const states = pref.type_states ?? {};
-            const customized = Object.keys(states).length > 0;
-            const scopeKind = caps?.scope_kinds?.[0];
-            const scopeLabel = scopeKind?.label ?? '范围';
-            const scopePlaceholder = scopeKind?.placeholder
-              ? `静音的${scopeLabel}（逗号分隔，前缀匹配）如 ${scopeKind.placeholder}`
-              : `静音的${scopeLabel}（逗号分隔，前缀匹配）`;
+      <div data-testid={`integration-pref-${system}`} style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+        <Space size={10} wrap>
+          <Switch
+            size="small"
+            checked={enabled}
+            loading={busy}
+            onChange={(v) => save({ enabled: v })}
+            data-testid="integration-pref-enabled"
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {enabled ? '接收这条连接的通知' : '这条连接全部静音'}
+          </Typography.Text>
+        </Space>
+        <Space size={8} wrap align="center">
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            收哪些事件
+          </Typography.Text>
+          {customized ? (
+            <Button
+              variant="text"
+              size="small"
+              disabled={busy}
+              onClick={() => save({ type_states: {} })}
+              data-testid={`integration-pref-types-reset-${system}`}
+            >
+              恢复系统默认
+            </Button>
+          ) : null}
+        </Space>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }}>
+          {(caps?.types ?? []).map((t) => {
+            // 订阅类（push/tag/…）payload 里没有「该通知谁」，订阅了开放订阅的连接才有收件人；
+            // 开关照常生效（wantsType 对所有事件都判）
+            const sub = t.delivery === 'subscription';
+            const on = states[t.type] ?? t.default_push;
+            const hint = [t.desc, sub ? '订阅类：订阅了开放订阅的连接后才会收到' : '']
+              .filter(Boolean)
+              .join('｜');
             return (
-              <List.Item key={system} data-testid={`integration-pref-${system}`}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
-                  <Space size={10} wrap>
-                    <Typography.Text style={{ width: 90 }}>{caps?.name ?? system}</Typography.Text>
-                    <Switch
-                      size="small"
-                      checked={pref.enabled}
-                      loading={busy === system}
-                      onChange={(v) =>
-                        save(system, {
-                          enabled: v,
-                          muted_types: pref.muted_types,
-                          muted_scopes: pref.muted_scopes,
-                          type_states: states,
-                        })
-                      }
-                      data-testid="integration-pref-enabled"
-                    />
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      {pref.enabled ? '接收此系统的通知' : '此系统全部静音'}
-                    </Typography.Text>
-                  </Space>
-                  <Space size={8} wrap align="center">
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      收哪些事件
-                    </Typography.Text>
-                    {customized ? (
-                      <Button
-                        variant="text"
-                        size="small"
-                        onClick={() =>
-                          save(system, {
-                            enabled: pref.enabled,
-                            muted_types: pref.muted_types,
-                            muted_scopes: pref.muted_scopes,
-                            type_states: {},
-                          })
-                        }
-                        data-testid={`integration-pref-types-reset-${system}`}
-                      >
-                        恢复系统默认
-                      </Button>
-                    ) : null}
-                  </Space>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }}>
-                    {(caps?.types ?? []).map((t) => {
-                      // 订阅类（push/tag/…）payload 里没有「该通知谁」，订阅了开放订阅的连接才有收件人；
-                      // 开关照常生效（wantsType 对所有事件都判）
-                      const sub = t.delivery === 'subscription';
-                      const on = states[t.type] ?? t.default_push;
-                      const hint = [t.desc, sub ? '订阅类：订阅了开放订阅的连接后才会收到' : '']
-                        .filter(Boolean)
-                        .join('｜');
-                      return (
-                        <span
-                          key={t.type}
-                          title={hint || undefined}
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
-                        >
-                          <Switch
-                            size="small"
-                            checked={on}
-                            disabled={busy === system}
-                            onChange={(v) =>
-                              save(system, {
-                                enabled: pref.enabled,
-                                muted_types: pref.muted_types,
-                                muted_scopes: pref.muted_scopes,
-                                type_states: { ...states, [t.type]: v },
-                              })
-                            }
-                            data-testid={`integration-pref-type-${t.type}`}
-                          />
-                          <Typography.Text style={{ fontSize: 12 }}>{t.label}</Typography.Text>
-                        </span>
-                      );
-                    })}
-                  </div>
-                  <Space size={8} wrap>
-                    <Input
-                      size="small"
-                      style={{ width: 300 }}
-                      placeholder={scopePlaceholder}
-                      value={draft}
-                      onChange={(e) => setScopesDraft((prev) => ({ ...prev, [system]: e.target.value }))}
-                      onBlur={() => {
-                        const scopes = draft
-                          .split(',')
-                          .map((x) => x.trim())
-                          .filter(Boolean);
-                        if (scopes.join(',') === (pref.muted_scopes ?? []).join(',')) return;
-                        save(system, {
-                          enabled: pref.enabled,
-                          muted_types: pref.muted_types,
-                          muted_scopes: scopes,
-                          type_states: states,
-                        });
-                      }}
-                      data-testid="integration-pref-scopes"
-                    />
-                  </Space>
-                </div>
-              </List.Item>
+              <span
+                key={t.type}
+                title={hint || undefined}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              >
+                <Switch
+                  size="small"
+                  checked={on}
+                    disabled={busy}
+                    onChange={(v) => save({ type_states: { ...states, [t.type]: v } })}
+                  data-testid={`integration-pref-type-${t.type}`}
+                />
+                <Typography.Text style={{ fontSize: 12 }}>{t.label}</Typography.Text>
+              </span>
             );
-          }}
-        />
-      )}
-    </Card>
+          })}
+        </div>
+        <Space size={8} wrap>
+          <Input
+            size="small"
+            style={{ width: 300 }}
+            placeholder={scopePlaceholder}
+            value={draft}
+            disabled={busy}
+            onChange={(e) => setScopesDraft(e.target.value)}
+            onBlur={() => {
+              const next = draft.split(',').map((x) => x.trim()).filter(Boolean);
+              if (next.join(',') !== scopes.join(',')) save({ muted_scopes: next });
+            }}
+            data-testid="integration-pref-scopes"
+          />
+        </Space>
+      </div>
+    </div>
   );
 }

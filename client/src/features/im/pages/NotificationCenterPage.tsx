@@ -3,12 +3,11 @@
  * 2026-12-27 重排（D54 §10.2）：分组按「要你干什么」而不是按来源——
  * - 全部 / @我 / 回复我 / 公告：原口径不变（kind 一对一）
  * - 待处理：审批（apply，点进会话处理）+ 置顶的「连接邀请」（原地接受/拒绝，处理完即消失）
- * - 系统：系统通知（integration）+ Agent 完成（agent_done），页头下再分「通知 | 连接 | 偏好」三页签——
- *   「连接」= 外部系统连接面板（建连接/订阅/分享/轮换/统计，按 我订阅的/我创建的 分组），
- *   「偏好」= 外部系统账号绑定 + 系统通知偏好（2026-12-17 从设置·通知搬来）；通知中心是外部系统通知的总入口
+ * - 系统：系统通知（integration）+ Agent 完成（agent_done）
+ * - 外部系统管理：直接展示连接面板
  * - 分组带数：未读数按 kind 分组下发（by_kind），待处理/系统是各 kind 之和（待处理再加邀请）
- * - 右侧「通知设置」直达会话消息/免打扰/语音等设备级偏好（外部系统的偏好在「偏好」页签）
- * - 分组与页签记在 URL（?kind=&tab=），深链/刷新不丢
+ * - 右侧「通知设置」直达会话消息/免打扰/语音等设备级偏好
+ * - 一级分组记在 URL（?kind=），深链/刷新不丢
  * - 列表项：kind 图标 + 标题 + digest + ×N 合并计数（同会话 10s 窗口聚合）+ 时间 + 未读点
  * - 点击路由（D03 §3.9 点击路由表）：mention/reply → 会话定位 seq 闪烁；apply → 会话；
  *   announcement → 全文弹层；agent_done → 工作台；integration → 单链接直开、多链接详情弹层
@@ -17,7 +16,7 @@
  *   forbidden、degraded 不适用（通知列表无 7xxx/降级语义，登记）。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Flex, Modal, Segmented, Space, Typography, message, theme } from 'antd';
@@ -48,17 +47,10 @@ import { fetchConvDetail, markNotificationsRead } from '../api/im';
 import { useNotifications, usePendingIntegrationInvites, useUnreadNotificationCount } from '../api/hooks';
 import { useImStore } from '../store/im';
 import { respondIntegrationInvite, type IntegrationInvite } from '../../settings/api/integrations';
-import {
-  IntegrationConnectionsPanel,
-  useIntegrationSources,
-} from '../../settings/components/IntegrationConnectionsPanel';
-import { IntegrationPrefsPanel } from '../../settings/components/IntegrationPrefsPanel';
+import { IntegrationConnectionsPanel } from '../../settings/components/IntegrationConnectionsPanel';
 
 /** 分组（按「要你干什么」）；kinds 空=全部。「待处理」「系统」是多个 kind 的并集 */
 type Group = 'all' | 'mention' | 'reply' | 'pending' | 'system' | 'announcement';
-
-/** 「系统」分组下的页签（记 URL ?tab=）：通知列表 / 连接面板 / 偏好面板 */
-type SystemTab = 'notices' | 'connections' | 'prefs';
 
 const GROUPS: Array<{ value: Group; label: string; kinds: NotificationKind[] }> = [
   { value: 'all', label: '全部', kinds: [] },
@@ -111,14 +103,17 @@ export function NotificationCenterPage() {
   const surface = useSurface();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  // 分组与页签记 URL：深链（?kind=system&tab=connections）/刷新/返回都保持
+  // 旧「系统」二级页签深链统一进入外部系统管理。
   const [params, setParams] = useSearchParams();
-  const group = (GROUPS.some((g) => g.value === params.get('kind')) ? params.get('kind') : 'all') as Group;
-  const tabParam = params.get('tab');
-  const systemTab: SystemTab = tabParam === 'connections' || tabParam === 'prefs' ? tabParam : 'notices';
-  const setGroup = (g: Group) => setParams(g === 'all' ? {} : { kind: g }, { replace: true });
-  const setSystemTab = (t: SystemTab) =>
-    setParams(t === 'notices' ? { kind: 'system' } : { kind: 'system', tab: t }, { replace: true });
+  const tab = params.get('tab');
+  const kind = tab === 'connections' || tab === 'prefs' ? 'integrations' : params.get('kind');
+  const showPanel = kind === 'integrations';
+  const { value: group, kinds } = GROUPS.find((g) => g.value === (showPanel ? 'system' : kind)) ?? GROUPS[0];
+  const setGroup = (g: Group | 'integrations') => setParams(g === 'all' ? {} : { kind: g }, { replace: true });
+  // 旧二级页签深链归一化成规范 URL（面板照常渲染；刷新/分享链接不再带死参数）
+  useEffect(() => {
+    if (showPanel && tab) setParams({ kind: 'integrations' }, { replace: true });
+  }, [showPanel, tab, setParams, params]);
 
   const [markingAll, setMarkingAll] = useState(false);
   /** 公告全文弹层（简版 Modal：标题 + 全文 + 关闭） */
@@ -132,17 +127,11 @@ export function NotificationCenterPage() {
   const degradedText = useConnectionStore((s) => s.degradedText);
   const setPendingLocate = useImStore((s) => s.setPendingLocate);
 
-  const kinds = GROUPS.find((g) => g.value === group)!.kinds;
-  const showConnections = group === 'system' && systemTab === 'connections';
-  const showPrefs = group === 'system' && systemTab === 'prefs';
-  const showPanel = showConnections || showPrefs;
   const listQuery = useNotifications(group, kinds, false);
   const unreadQuery = useUnreadNotificationCount();
   // 待处理邀请只在「全部」「待处理」两组置顶（@我/系统等分组里不掺）
   const invitesQuery = usePendingIntegrationInvites(group === 'all' || group === 'pending');
   const invites = invitesQuery.data ?? [];
-  // 「连接」页签带数：只在系统分组取（与连接面板共用一份缓存）
-  const sourcesQuery = useIntegrationSources(group === 'system');
 
   const items = useMemo(() => listQuery.data?.pages.flatMap((p) => p.items) ?? [], [listQuery.data]);
   const byKind = unreadQuery.data?.byKind ?? {};
@@ -261,25 +250,31 @@ export function NotificationCenterPage() {
         </Typography.Title>
         {/* 分组：按「要你干什么」，带未读数（待处理含邀请） */}
         <Segmented
-          value={group}
-          onChange={(v) => setGroup(v as Group)}
+          value={showPanel ? 'integrations' : group}
+          onChange={(v) => setGroup(v as Group | 'integrations')}
           aria-label="通知分组"
-          options={GROUPS.map((g) => {
-            const n = groupCount(g.value);
-            return {
-              value: g.value,
-              label: (
-                <span data-testid={`notif-tab-${g.value}`}>
-                  {g.label}
-                  {n > 0 ? (
-                    <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
-                      {n}
-                    </Typography.Text>
-                  ) : null}
-                </span>
-              ),
-            };
-          })}
+          options={[
+            ...GROUPS.map((g) => {
+              const n = groupCount(g.value);
+              return {
+                value: g.value,
+                label: (
+                  <span data-testid={`notif-tab-${g.value}`}>
+                    {g.label}
+                    {n > 0 ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
+                        {n}
+                      </Typography.Text>
+                    ) : null}
+                  </span>
+                ),
+              };
+            }),
+            {
+              value: 'integrations',
+              label: <span data-testid="notif-tab-integrations">外部系统管理</span>,
+            },
+          ]}
         />
         <span style={{ flex: 1 }} />
         {showPanel ? null : (
@@ -305,39 +300,14 @@ export function NotificationCenterPage() {
           overflowY: 'auto',
           minHeight: 0,
           padding: 16,
-          // 连接/偏好面板卡片信息多，比通知列表宽一档
+          // 外部系统管理面板比通知列表宽一档
           maxWidth: showPanel ? 860 : 720,
           width: '100%',
           margin: '0 auto',
         }}
       >
-        {group === 'system' ? (
-          <Segmented
-            size="small"
-            value={systemTab}
-            onChange={(v) => setSystemTab(v as SystemTab)}
-            aria-label="系统分组页签"
-            style={{ marginBottom: 12 }}
-            options={[
-              { value: 'notices', label: <span data-testid="notif-system-tab-notices">通知</span> },
-              {
-                value: 'connections',
-                label: (
-                  <span data-testid="notif-system-tab-connections">
-                    连接
-                    {sourcesQuery.data?.length ? ` ${sourcesQuery.data.length}` : ''}
-                  </span>
-                ),
-              },
-              { value: 'prefs', label: <span data-testid="notif-system-tab-prefs">偏好</span> },
-            ]}
-          />
-        ) : null}
-
-        {showConnections ? (
+        {showPanel ? (
           <IntegrationConnectionsPanel />
-        ) : showPrefs ? (
-          <IntegrationPrefsPanel />
         ) : (
           <>
             {invites.length > 0 ? (

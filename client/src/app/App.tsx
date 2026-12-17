@@ -484,9 +484,9 @@ export function App() {
           <Route path="profile" element={<ProfileSettingsPage />} />
           <Route path="general" element={<GeneralSettingsPage />} />
           <Route path="notification" element={<NotificationSettingsPage />} />
-          {/* 外部系统连接已搬进通知中心（/notifications?kind=system&tab=connections，2026-12-27）；
+          {/* 外部系统的连接/订阅/偏好都在通知中心「外部系统管理」（/notifications?kind=integrations）；
               旧地址重定向，深链不失效 */}
-          <Route path="integrations" element={<Navigate to="/notifications?kind=system&tab=connections" replace />} />
+          <Route path="integrations" element={<Navigate to="/notifications?kind=integrations" replace />} />
           <Route path="transfer" element={<TransferSettingsPage />} />
           <Route path="shortcuts" element={<ShortcutSettingsPage />} />
           <Route path="authorized" element={<AuthorizedAppsPage />} />

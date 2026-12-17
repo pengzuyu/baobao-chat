@@ -8,6 +8,12 @@ import (
 	"time"
 )
 
+type prefKey struct {
+	tenantID       int64
+	userID, system string
+	sourceID       int64
+}
+
 // Memory 内存实现（单测与无 PG 启动兜底）
 type Memory struct {
 	mu           sync.RWMutex
@@ -16,7 +22,7 @@ type Memory struct {
 	idents       map[string]map[string]*Identity // "tenant|system" → externalID → 映射
 	identsByUser map[string]map[string]*Identity // "tenant|userID" → system → 映射
 	events       map[string]*Event               // "tenant|sourceID|eventID" → 行
-	prefs        map[string]*Pref                // "tenant|user|system" → 订阅偏好
+	prefs        map[prefKey]*Pref               // 订阅偏好
 	unbound      map[string]*Unbound             // "tenant|system|externalID" → 未绑定登记
 	subs         map[string]bool                 // "tenant|sourceID|userID" → 已订阅
 	grants       map[int64]*AudienceGrant        // grant id → 受众邀请状态（0017）
@@ -33,7 +39,7 @@ func NewMemory() *Memory {
 		idents:       map[string]map[string]*Identity{},
 		identsByUser: map[string]map[string]*Identity{},
 		events:       map[string]*Event{},
-		prefs:        map[string]*Pref{},
+		prefs:        map[prefKey]*Pref{},
 		unbound:      map[string]*Unbound{},
 		subs:         map[string]bool{},
 		grants:       map[int64]*AudienceGrant{},
@@ -376,17 +382,25 @@ func (m *Memory) PurgeEvents(_ context.Context, before time.Time) (int64, error)
 
 // ── 订阅偏好 ──
 
-// GetPref 取偏好（缺行=ErrNotFound，调用方按「全收」处理）
-func (m *Memory) GetPref(_ context.Context, tenantID int64, userID, system string) (*Pref, error) {
+// GetPref 取系统偏好。
+func (m *Memory) GetPref(ctx context.Context, tenantID int64, userID, system string) (*Pref, error) {
+	return m.GetEffectivePref(ctx, tenantID, userID, system, 0)
+}
+
+// GetEffectivePref 优先取连接偏好，缺行继承系统偏好。
+func (m *Memory) GetEffectivePref(_ context.Context, tenantID int64, userID, system string, sourceID int64) (*Pref, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if p, ok := m.prefs[tenantKey(tenantID, userID+"|"+system)]; ok {
+	if p, ok := m.prefs[prefKey{tenantID, userID, system, sourceID}]; ok {
+		return clonePref(p), nil
+	}
+	if p, ok := m.prefs[prefKey{tenantID, userID, system, 0}]; ok {
 		return clonePref(p), nil
 	}
 	return nil, ErrNotFound
 }
 
-// ListPrefs 列本人全部偏好（按系统升序）
+// ListPrefs 列本人全部偏好（系统行在前）
 func (m *Memory) ListPrefs(_ context.Context, tenantID int64, userID string) ([]Pref, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -396,7 +410,12 @@ func (m *Memory) ListPrefs(_ context.Context, tenantID int64, userID string) ([]
 			out = append(out, *clonePref(p))
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].System < out[j].System })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SourceID != out[j].SourceID {
+			return out[i].SourceID < out[j].SourceID
+		}
+		return out[i].System < out[j].System
+	})
 	return out, nil
 }
 
@@ -407,7 +426,7 @@ func (m *Memory) UpsertPref(_ context.Context, p *Pref) error {
 	if p.UpdatedAt.IsZero() {
 		p.UpdatedAt = time.Now().UTC()
 	}
-	m.prefs[tenantKey(p.TenantID, p.UserID+"|"+p.System)] = clonePref(p)
+	m.prefs[prefKey{p.TenantID, p.UserID, p.System, p.SourceID}] = clonePref(p)
 	return nil
 }
 

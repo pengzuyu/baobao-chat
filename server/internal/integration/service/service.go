@@ -379,7 +379,7 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 			out.Note = "未绑定登记失败: " + err.Error()
 		}
 	}
-	prefs := s.prefsOf(ctx, tenantID, uids, src.System)
+	prefs := s.prefsOf(ctx, tenantID, uids, src)
 	confirm := ""
 	for _, uid := range uids {
 		// 类型口径按人判：有显式开关用开关，没有就用目录默认（D54 P1 三态）。
@@ -517,11 +517,11 @@ func intersects(a, b []int64) bool {
 	return false
 }
 
-// prefsOf 批量取收件人订阅偏好（缺行=nil=全收；一次请求内每系统最多查 N 人）
-func (s *Service) prefsOf(ctx context.Context, tenantID int64, uids []string, system string) map[string]*integrationrepo.Pref {
+// prefsOf 取收件人的连接偏好，缺行继承系统偏好
+func (s *Service) prefsOf(ctx context.Context, tenantID int64, uids []string, src *integrationrepo.Source) map[string]*integrationrepo.Pref {
 	out := make(map[string]*integrationrepo.Pref, len(uids))
 	for _, uid := range uids {
-		p, err := s.repo.GetPref(ctx, tenantID, uid, system)
+		p, err := s.repo.GetEffectivePref(ctx, tenantID, uid, src.System, src.ID)
 		if err != nil || p == nil {
 			continue
 		}
@@ -638,9 +638,75 @@ func (s *Service) ListSources(ctx context.Context, tenantID int64, userID string
 		dto.CanManage = admin || mine
 		dto.Subscribed = subs[src.ID]
 		dto.InvitePending = pending[src.ID]
+		if dto.CanManage {
+			dto.Access = s.accessOf(ctx, tenantID, src, grants)
+		}
 		out = append(out, dto)
 	}
 	return out, nil
+}
+
+// accessOf 连接的访问者快照（创建者/管理员视角）：受众名单（uid/dept，含邀请状态）+ 订阅者名单。
+// 订阅者只对开放订阅/受众内的连接存在；list 一次取全，姓名经 OrgLabel 解析（nil=只给 uid）。
+func (s *Service) accessOf(ctx context.Context, tenantID int64, src *integrationrepo.Source, grants []integrationrepo.AudienceGrant) *integrationapi.SourceAccessDTO {
+	out := &integrationapi.SourceAccessDTO{
+		Members:     []integrationapi.AccessEntryDTO{},
+		Pending:     []integrationapi.AccessEntryDTO{},
+		Subscribers: []integrationapi.AccessEntryDTO{},
+	}
+	label := func(uid string, deptID int64) (string, string) {
+		if s.opts.OrgLabel == nil {
+			return "", ""
+		}
+		return s.opts.OrgLabel(ctx, tenantID, uid, deptID)
+	}
+	// 受众：refs 里的每一项；dept 走 0017 邀请-接受（pending 不显不投），uid 直接可见
+	for _, ref := range src.AudienceRefs {
+		switch {
+		case strings.HasPrefix(ref, "uid:"):
+			uid := strings.TrimPrefix(ref, "uid:")
+			name, _ := label(uid, 0)
+			out.Members = append(out.Members, integrationapi.AccessEntryDTO{UID: uid, Name: name, State: "accepted"})
+		case strings.HasPrefix(ref, "dept:"):
+			id, err := strconv.ParseInt(strings.TrimPrefix(ref, "dept:"), 10, 64)
+			if err != nil {
+				continue
+			}
+			_, deptName := label("", id)
+			g := findGrant(grants, src.ID, integrationrepo.RefKindDept, ref)
+			state := "pending"
+			if g != nil {
+				state = g.State
+			}
+			entry := integrationapi.AccessEntryDTO{DeptID: id, Dept: deptName, State: state}
+			if g != nil {
+				entry.Invited = g.InvitedBy
+			}
+			if state == integrationrepo.GrantAccepted {
+				out.Members = append(out.Members, entry)
+			} else {
+				out.Pending = append(out.Pending, entry)
+			}
+		}
+	}
+	// 订阅者：这条连接现在谁在收
+	if uids, err := s.repo.ListSubscribers(ctx, tenantID, src.ID); err == nil {
+		for _, uid := range uids {
+			name, _ := label(uid, 0)
+			out.Subscribers = append(out.Subscribers, integrationapi.AccessEntryDTO{UID: uid, Name: name})
+		}
+	}
+	return out
+}
+
+func findGrant(grants []integrationrepo.AudienceGrant, sourceID int64, kind, ref string) *integrationrepo.AudienceGrant {
+	for i := range grants {
+		g := &grants[i]
+		if g.SourceID == sourceID && g.Kind == kind && g.Ref == ref {
+			return g
+		}
+	}
+	return nil
 }
 
 // CreateSource 建连接（返回明文 secret，仅此一次）；创建者自动成为受众维护人
@@ -1304,16 +1370,32 @@ func randomSecret() (string, error) {
 
 // ── 订阅偏好（D54 §6.3）────────────────────────────────────────────────────
 
-// ListPrefs 我的系统通知偏好（缺行不补齐——前端按「未配置=全收」渲染）
+// ListPrefs 列本人系统偏好和当前可见连接的显式覆盖
 func (s *Service) ListPrefs(ctx context.Context, tenantID int64, userID string) ([]integrationapi.PrefDTO, error) {
 	rows, err := s.repo.ListPrefs(ctx, tenantID, userID)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]integrationapi.PrefDTO, 0, len(rows))
+	var visible map[int64]string
 	for _, p := range rows {
+		if p.SourceID != 0 {
+			if visible == nil {
+				sources, err := s.ListSources(ctx, tenantID, userID)
+				if err != nil {
+					return nil, err
+				}
+				visible = make(map[int64]string, len(sources))
+				for _, src := range sources {
+					visible[src.ID] = src.System
+				}
+			}
+			if visible[p.SourceID] != p.System {
+				continue
+			}
+		}
 		out = append(out, integrationapi.PrefDTO{
-			System: p.System, Enabled: p.Enabled,
+			SourceID: p.SourceID, System: p.System, Enabled: p.Enabled,
 			MutedTypes: nonNilList(p.MutedTypes), MutedScopes: nonNilList(p.MutedScopes),
 			TypeStates: nonNilStates(p.TypeStates),
 			UpdatedAt:  p.UpdatedAt.Format(time.RFC3339),
@@ -1328,12 +1410,33 @@ func (s *Service) SetPref(ctx context.Context, tenantID int64, userID, system st
 	if system == "" {
 		return nil, errx.New(errx.CodeBadRequest, "system 必填")
 	}
+	var sourceID int64
+	if req.SourceID != nil {
+		sourceID = *req.SourceID
+		if sourceID <= 0 {
+			return nil, errx.New(errx.CodeBadRequest, "source_id 必须为正整数")
+		}
+		src, err := s.repo.GetSourceByID(ctx, tenantID, sourceID)
+		if err != nil {
+			return nil, s.wrapSourceErr(err, sourceID, "")
+		}
+		if src.CreatorUID != userID && !src.Subscribable && !s.isAdmin(ctx, tenantID, userID) {
+			depts, _ := s.deptChain(ctx, tenantID, userID)
+			grants, _ := s.repo.ListAudienceGrants(ctx, tenantID, sourceID)
+			if !visibleTo(src, userID, depts, acceptedDeptsOf(grants)) {
+				return nil, errx.New(errx.CodePermPointDenied, "连接不可见")
+			}
+		}
+		if src.System != system {
+			return nil, errx.New(errx.CodeBadRequest, "连接与 system 不匹配")
+		}
+	}
 	states, err := normalizeStates(req.TypeStates)
 	if err != nil {
 		return nil, err
 	}
 	pref := &integrationrepo.Pref{
-		TenantID: tenantID, UserID: userID, System: system,
+		TenantID: tenantID, UserID: userID, System: system, SourceID: sourceID,
 		Enabled: req.Enabled, MutedTypes: normalizeList(req.MutedTypes), MutedScopes: normalizeList(req.MutedScopes),
 		TypeStates: states,
 		UpdatedAt:  s.opts.Now().UTC(),
@@ -1342,7 +1445,7 @@ func (s *Service) SetPref(ctx context.Context, tenantID int64, userID, system st
 		return nil, err
 	}
 	return &integrationapi.PrefDTO{
-		System: pref.System, Enabled: pref.Enabled, MutedTypes: nonNilList(pref.MutedTypes),
+		SourceID: pref.SourceID, System: pref.System, Enabled: pref.Enabled, MutedTypes: nonNilList(pref.MutedTypes),
 		MutedScopes: nonNilList(pref.MutedScopes), TypeStates: nonNilStates(pref.TypeStates),
 		UpdatedAt: pref.UpdatedAt.Format(time.RFC3339),
 	}, nil

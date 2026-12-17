@@ -217,6 +217,29 @@ type SourceDTO struct {
 	// Mine 我创建的；CanManage 我能改（创建者或管理员）
 	Mine      bool `json:"mine"`
 	CanManage bool `json:"can_manage"`
+	// Access 谁能访问这条连接（仅创建者/管理员下发；其他人 nil）——卡片详情「谁能访问」区
+	Access *SourceAccessDTO `json:"access,omitempty"`
+}
+
+// SourceAccessDTO 连接的访问者快照：可见受众（已接受/无需邀请）+ 待接受邀请 + 已订阅的人。
+// 可见 ≠ 会收到：actor 类事件投给 payload 点到的人，subscription 类投给订阅者（D54 §3 可见性 vs 投递）
+type SourceAccessDTO struct {
+	// Members 受众里的具体人/部门（all 模式为空 = 全公司可见）
+	Members []AccessEntryDTO `json:"members"`
+	// Pending 待接受的邀请（部门或个人，接受前不显不投）
+	Pending []AccessEntryDTO `json:"pending"`
+	// Subscribers 已订阅的人（开放订阅的连接谁都能自己订）
+	Subscribers []AccessEntryDTO `json:"subscribers"`
+}
+
+// AccessEntryDTO 访问者一行：uid / 姓名；部门行带 DeptID + 部门名
+type AccessEntryDTO struct {
+	UID     string `json:"uid,omitempty"`
+	Name    string `json:"name,omitempty"`
+	DeptID  int64  `json:"dept_id,omitempty"`
+	Dept    string `json:"dept,omitempty"`
+	Invited string `json:"invited,omitempty"`
+	State   string `json:"state,omitempty"`
 }
 
 // CreateSourceReq 新建连接（任何人可建；创建者自动成为受众维护人）
@@ -302,6 +325,7 @@ type IdentityDTO struct {
 
 // PrefDTO 用户订阅偏好视图（缺行=按目录默认口径；type_states 是显式覆盖表）
 type PrefDTO struct {
+	SourceID    int64           `json:"source_id,omitempty"`
 	System      string          `json:"system"`
 	Enabled     bool            `json:"enabled"`
 	MutedTypes  []string        `json:"muted_types"`
@@ -312,6 +336,7 @@ type PrefDTO struct {
 
 // SetPrefReq 写偏好（muted 列表整表替换；type_states 整表替换，缺键=回默认口径）
 type SetPrefReq struct {
+	SourceID    *int64          `json:"source_id,omitempty"`
 	Enabled     bool            `json:"enabled"`
 	MutedTypes  []string        `json:"muted_types"`
 	MutedScopes []string        `json:"muted_scopes"`

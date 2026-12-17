@@ -1435,3 +1435,107 @@ func TestInvitesToMyDept(t *testing.T) {
 		t.Fatalf("管理员应看到剩下那条待处理邀请: %+v", rows)
 	}
 }
+
+func TestSourcePrefIsolation(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	second, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.svc.SetPref(ctx, tenant, uLisi, "GitLab", integrationapi.SetPrefReq{SourceID: &h.sourceID, Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.svc.ListPrefs(ctx, tenant, uLisi)
+	if err != nil || len(rows) != 2 || rows[0].SourceID != 0 || rows[0].Enabled || rows[1].SourceID != h.sourceID || !rows[1].Enabled {
+		t.Fatalf("偏好未隔离: %+v %v", rows, err)
+	}
+	if other, err := h.svc.ListPrefs(ctx, tenant, uWangwu); err != nil || len(other) != 0 {
+		t.Fatalf("跨用户: %+v %v", other, err)
+	}
+	for _, id := range []int64{h.sourceID, second.Source.ID} {
+		src, err := h.repo.GetSourceByID(ctx, tenant, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := h.svc.deliver(ctx, tenant, src, &integrationapi.Envelope{V: 1, ID: "pref-isolation", Type: integrationapi.TypeReviewRequested, Subject: "review", Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (id == h.sourceID && res.Delivered != 1) || (id == second.Source.ID && res.DroppedMuted != 1) {
+			t.Fatalf("连接 %d 投递错误: %+v", id, res)
+		}
+	}
+}
+
+func TestSourcePrefValidation(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	set := func(tid, id int64, system string) error {
+		_, err := h.svc.SetPref(ctx, tid, uWangwu, system, integrationapi.SetPrefReq{SourceID: &id})
+		return err
+	}
+	if err := set(tenant, h.sourceID, "gitlab"); err != nil {
+		t.Fatal(err)
+	}
+	if set(tenant+1, h.sourceID, "gitlab") == nil || set(tenant, h.sourceID, "jenkins") == nil || set(tenant, 0, "gitlab") == nil {
+		t.Fatal("未拒绝跨租户、错误系统或无效 ID")
+	}
+	if err := h.repo.UpdateSourceAudience(ctx, tenant, h.sourceID, integrationrepo.AudienceRefs, []string{"uid:" + uZhaoliu}, h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if set(tenant, h.sourceID, "gitlab") == nil {
+		t.Fatal("不可见连接仍可写")
+	}
+	if rows, err := h.svc.ListPrefs(ctx, tenant, uWangwu); err != nil || len(rows) != 0 {
+		t.Fatalf("不可见连接偏好泄露: %+v %v", rows, err)
+	}
+}
+
+func TestSourceAccessSnapshot(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	// 姓名解析桩：uid → 固定名，便于断言（生产经 OrgLabel 走通讯录）
+	h.svc.opts.OrgLabel = func(_ context.Context, _ int64, uid string, deptID int64) (string, string) {
+		if deptID != 0 {
+			return "", "研发部"
+		}
+		return map[string]string{uWangwu: "王五", uZhaoliu: "赵六"}[uid], ""
+	}
+	if err := h.repo.UpdateSourceAudience(ctx, tenant, h.sourceID, integrationrepo.AudienceRefs, []string{"uid:" + uZhaoliu, "dept:7"}, h.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := h.svc.ListSources(ctx, tenant, uLisi)
+	if err != nil || len(rows) != 1 || rows[0].Access == nil {
+		t.Fatalf("创建者应拿到访问快照: %+v %v", rows, err)
+	}
+	a := rows[0].Access
+	if len(a.Members) != 1 || a.Members[0].UID != uZhaoliu || a.Members[0].Name != "赵六" || a.Members[0].State != "accepted" {
+		t.Fatalf("受众成员不对: %+v", a.Members)
+	}
+	if len(a.Pending) != 1 || a.Pending[0].DeptID != 7 || a.Pending[0].Dept != "研发部" || a.Pending[0].State != integrationrepo.GrantPending {
+		t.Fatalf("待接受邀请不对: %+v", a.Pending)
+	}
+	if len(a.Subscribers) != 1 || a.Subscribers[0].UID != uWangwu || a.Subscribers[0].Name != "王五" {
+		t.Fatalf("订阅者不对: %+v", a.Subscribers)
+	}
+	// refs 受众外的王五：整条连接不可见（可见性判定先于名单）
+	if other, err := h.svc.ListSources(ctx, tenant, uWangwu); err != nil || len(other) != 0 {
+		t.Fatalf("受众外不应看到连接: %+v %v", other, err)
+	}
+	// 开放订阅后王五可见（他是订阅者），但不是创建者/管理员 → 不下发访问名单
+	if err := h.repo.SetSubscribable(ctx, tenant, h.sourceID, true); err != nil {
+		t.Fatal(err)
+	}
+	other, err := h.svc.ListSources(ctx, tenant, uWangwu)
+	if err != nil || len(other) != 1 || other[0].Access != nil {
+		t.Fatalf("非管理者不应拿到访问名单: %+v %v", other, err)
+	}
+	// 管理员看得到全量连接，也拿得到名单
+	if admin, err := h.svc.ListSources(ctx, tenant, "admin"); err != nil || len(admin) != 1 || admin[0].Access == nil {
+		t.Fatalf("管理员应拿到访问名单: %+v %v", admin, err)
+	}
+}
