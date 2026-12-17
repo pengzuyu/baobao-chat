@@ -161,7 +161,8 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 
 	// ── 订阅偏好（jsonb 数组 + 覆盖式 upsert）──
 	pref := &Pref{TenantID: tenantID, UserID: lisi, System: sysGitlab, Enabled: false,
-		MutedTypes: []string{"merged", "closed"}, MutedScopes: []string{"team-a"}, UpdatedAt: now}
+		MutedTypes: []string{"merged", "closed"}, MutedScopes: []string{"team-a"},
+		TypeStates: map[string]bool{"merged": true, "mention": false}, UpdatedAt: now}
 	if err := r.UpsertPref(ctx, pref); err != nil {
 		t.Fatalf("写偏好: %v", err)
 	}
@@ -171,6 +172,10 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	}
 	if gotPref.Enabled || len(gotPref.MutedTypes) != 2 || gotPref.MutedScopes[0] != "team-a" {
 		t.Fatalf("偏好内容不符: %+v", gotPref)
+	}
+	// 类型三态开关走 jsonb（0015）：显式 true 与显式 false 都要原样回读
+	if !gotPref.TypeStates["merged"] || gotPref.TypeStates["mention"] {
+		t.Fatalf("type_states 未往返: %+v", gotPref.TypeStates)
 	}
 	// 覆盖式：muted 列表整表替换
 	pref.Enabled, pref.MutedTypes = true, []string{"mention"}

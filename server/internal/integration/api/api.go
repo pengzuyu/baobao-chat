@@ -19,10 +19,27 @@ const (
 	TypeCommented       = "commented"        // 你参与的对象有新评论
 	TypeFailed          = "failed"           // 你相关的任务失败
 	TypeDeadline        = "deadline"         // 截止临近/超期
-	TypeSucceeded       = "succeeded"        // 完成（默认不推）
-	TypeMerged          = "merged"           // 合入（默认不推）
-	TypeClosed          = "closed"           // 关闭（默认不推）
+	TypeSucceeded       = "succeeded"        // 完成
+	TypeMerged          = "merged"           // 合入
+	TypeClosed          = "closed"           // 关闭
+	TypeApproved        = "approved"         // 你的对象被通过/批准
+	TypeCreated         = "created"          // 你相关的对象被新建
+	TypeUpdated         = "updated"          // 你相关的对象被更新
+	TypePushed          = "pushed"           // 有新提交
+	TypeTagged          = "tagged"           // 有新标签
+	TypeReleased        = "released"         // 有新发布
+	TypeDeployed        = "deployed"         // 已部署
+	TypeReacted         = "reacted"          // 有人对你的对象表态
+	TypeMemberAdded     = "member_added"     // 被加入项目/组
 	TypeSystemTest      = "system.test"      // 连通性测试
+)
+
+// 事件性质（TypeCap.Delivery）：决定「收件人从哪来」
+//   - actor：payload 点名了人（reviewer/assignee/被 @ 者/操作人等）→ 声明 + 开关即可用
+//   - subscription：payload 只有操作人、没有「该通知谁」→ 必须有订阅记录才有收件人
+const (
+	DeliveryActor        = "actor"
+	DeliverySubscription = "subscription"
 )
 
 // TypeCap 语义类型目录条目：标签与默认口径由服务端持有，
@@ -33,21 +50,36 @@ type TypeCap struct {
 	Label       string `json:"label"`
 	Desc        string `json:"desc,omitempty"`
 	DefaultPush bool   `json:"default_push"`
+	Delivery    string `json:"delivery"` // actor | subscription
 }
 
 // TypeCatalog 语义类型目录（D54 §6.1；跨系统共享，system 是独立维度）。
-// 单一事实源：KnownTypes / DefaultPushTypes 由它派生。
+// 单一事实源：KnownTypes / DefaultPushTypes / TypeDelivery 由它派生。
+//
+// 全声明口径（2026-12-27 用户拍板）：19 型一次声明完，用户按需开关；
+// 默认只开「需要我动手」的，其余默认关但可自行打开。
 var TypeCatalog = []TypeCap{
-	{Type: TypeReviewRequested, Label: "要求我检视", Desc: "被加为评审人", DefaultPush: true},
-	{Type: TypeAssigned, Label: "指派给我", Desc: "被设为负责人/处理人", DefaultPush: true},
-	{Type: TypeMention, Label: "@我", Desc: "评论或正文里点到我的名字", DefaultPush: true},
-	{Type: TypeCommented, Label: "有新评论", Desc: "我参与的对象来了新评论", DefaultPush: true},
-	{Type: TypeFailed, Label: "失败", Desc: "我相关的构建/任务失败", DefaultPush: true},
-	{Type: TypeDeadline, Label: "临近截止", Desc: "截止日期临近或已超期", DefaultPush: true},
-	{Type: TypeSucceeded, Label: "已完成", Desc: "构建/任务成功", DefaultPush: false},
-	{Type: TypeMerged, Label: "已合入", Desc: "变更已合并", DefaultPush: false},
-	{Type: TypeClosed, Label: "已关闭", Desc: "对象被关闭/取消", DefaultPush: false},
-	{Type: TypeSystemTest, Label: "连通性测试", Desc: "管理端试推", DefaultPush: true},
+	// 定向类（payload 点名了人）：声明 + 开关即可用
+	{Type: TypeReviewRequested, Label: "要求我检视", Desc: "被加为评审人", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeAssigned, Label: "指派给我", Desc: "被设为负责人/处理人", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeMention, Label: "@我", Desc: "评论或正文里点到我的名字", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeCommented, Label: "有新评论", Desc: "我参与的对象来了新评论", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeFailed, Label: "失败", Desc: "我相关的构建/任务失败", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeDeadline, Label: "临近截止", Desc: "截止日期临近或已超期", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeMemberAdded, Label: "被加入项目/组", Desc: "我被加进某个项目或组", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeApproved, Label: "已通过", Desc: "我提的/我检视的对象被通过", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeCreated, Label: "新建", Desc: "我相关的对象被新建", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeUpdated, Label: "更新", Desc: "我相关的对象被更新（标题/分支/状态）", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeSucceeded, Label: "已完成", Desc: "构建/任务成功", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeMerged, Label: "已合入", Desc: "变更已合并", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeClosed, Label: "已关闭", Desc: "对象被关闭/取消", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeReacted, Label: "被表态", Desc: "有人对我的对象点赞/表态", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeSystemTest, Label: "连通性测试", Desc: "管理端试推", DefaultPush: true, Delivery: DeliveryActor},
+	// 订阅类（payload 只有操作人，没有「该通知谁」）：必须有人订阅项目才有收件人
+	{Type: TypePushed, Label: "有新提交", Desc: "项目/分支收到提交（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
+	{Type: TypeTagged, Label: "有新标签", Desc: "打了新 tag（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
+	{Type: TypeReleased, Label: "有新发布", Desc: "发布了新版本（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
+	{Type: TypeDeployed, Label: "已部署", Desc: "部署完成/失败（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
 }
 
 // KnownTypes 目录内类型集合（由 TypeCatalog 派生）
@@ -55,6 +87,20 @@ var KnownTypes = map[string]bool{}
 
 // DefaultPushTypes 默认推送给收件人的类型（D54 决策 6：只推「需要我动手/我关心」的）
 var DefaultPushTypes = map[string]bool{}
+
+// TypeDeliveries 类型 → 收件人来源（actor / subscription）
+var TypeDeliveries = map[string]string{}
+
+// TypeDelivery 查类型的事件性质（未知类型按 actor 处理）
+func TypeDelivery(t string) string {
+	if d, ok := TypeDeliveries[t]; ok {
+		return d
+	}
+	return DeliveryActor
+}
+
+// NeedsSubscription 该类型是否必须有订阅记录才有收件人
+func NeedsSubscription(t string) bool { return TypeDelivery(t) == DeliverySubscription }
 
 // TypeLabel 目录标签查询（未知类型回落原样）
 func TypeLabel(t string) string {
@@ -70,6 +116,7 @@ func init() {
 	for _, c := range TypeCatalog {
 		KnownTypes[c.Type] = true
 		DefaultPushTypes[c.Type] = c.DefaultPush
+		TypeDeliveries[c.Type] = c.Delivery
 	}
 }
 
@@ -203,20 +250,22 @@ type IdentityDTO struct {
 	VerifiedAt   string `json:"verified_at"`
 }
 
-// PrefDTO 用户订阅偏好视图（缺行=全收，前端按未配置渲染）
+// PrefDTO 用户订阅偏好视图（缺行=按目录默认口径；type_states 是显式覆盖表）
 type PrefDTO struct {
-	System      string   `json:"system"`
-	Enabled     bool     `json:"enabled"`
-	MutedTypes  []string `json:"muted_types"`
-	MutedScopes []string `json:"muted_scopes"`
-	UpdatedAt   string   `json:"updated_at,omitempty"`
+	System      string          `json:"system"`
+	Enabled     bool            `json:"enabled"`
+	MutedTypes  []string        `json:"muted_types"`
+	MutedScopes []string        `json:"muted_scopes"`
+	TypeStates  map[string]bool `json:"type_states"` // 类型 → 收/不收（缺键=按 DefaultPush）
+	UpdatedAt   string          `json:"updated_at,omitempty"`
 }
 
-// SetPrefReq 写偏好（muted 列表整表替换；值含逗号会自动拆开）
+// SetPrefReq 写偏好（muted 列表整表替换；type_states 整表替换，缺键=回默认口径）
 type SetPrefReq struct {
-	Enabled     bool     `json:"enabled"`
-	MutedTypes  []string `json:"muted_types"`
-	MutedScopes []string `json:"muted_scopes"`
+	Enabled     bool            `json:"enabled"`
+	MutedTypes  []string        `json:"muted_types"`
+	MutedScopes []string        `json:"muted_scopes"`
+	TypeStates  map[string]bool `json:"type_states"`
 }
 
 // UnboundDTO 未绑定账号（管理端排查「少的是谁」）

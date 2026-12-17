@@ -68,14 +68,15 @@ type Event struct {
 	DroppedMuted   int
 }
 
-// Pref 用户订阅偏好（一系统一条；缺行=全收——默认不打扰靠 muted 列表表达）
+// Pref 用户订阅偏好（一系统一条；缺行=按目录默认口径）
 type Pref struct {
 	TenantID    int64
 	UserID      string
 	System      string
 	Enabled     bool
-	MutedTypes  []string // 语义类型静音
-	MutedScopes []string // 项目/仓库前缀静音
+	MutedTypes  []string        // 旧口径（0015 前）：保留字段供存量行读取，UI 不再写
+	MutedScopes []string        // 项目/仓库前缀静音
+	TypeStates  map[string]bool // 类型 → 收/不收（缺键=按 TypeCatalog.DefaultPush）
 	UpdatedAt   time.Time
 }
 

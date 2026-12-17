@@ -366,8 +366,8 @@ function IntegrationAccountsCard() {
 }
 
 /**
- * 系统通知偏好卡（D54 §6.3）：按系统分开配——
- * 系统总开关 / 语义类型静音 / 项目（scope）前缀静音。缺行=全收，改一下就落库。
+ * 系统通知偏好卡（D54 §6.3 / P1）：按系统分开配——
+ * 系统总开关 / 逐类型三态开关（缺键回落到目录 default_push）/ 项目（scope）前缀静音。改一下就落库。
  * 只给「已绑定外部账号的系统」出配置行（没绑定的人谈不上收不收）。
  */
 function IntegrationPrefsCard() {
@@ -389,9 +389,13 @@ function IntegrationPrefsCard() {
       enabled: true,
       muted_types: [],
       muted_scopes: [],
+      type_states: {},
     };
 
-  const save = (system: string, next: { enabled: boolean; muted_types: string[]; muted_scopes: string[] }) => {
+  const save = (
+    system: string,
+    next: { enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
+  ) => {
     setBusy(system);
     setError('');
     void saveIntegrationPref(system, next)
@@ -413,7 +417,8 @@ function IntegrationPrefsCard() {
       }
     >
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-        静音只是「别投给我」——事件照常进系统，别人的通知不受影响；缺省全收。
+        开关只是「别投给我」——事件照常进系统，别人的通知不受影响。每个类型默认按系统推荐（灰底说明），
+        自己点一下就是你的选择；点「恢复系统默认」清空自定义。
       </Typography.Text>
       {error ? (
         <Alert type="error" showIcon message={error} data-testid="integration-pref-error" style={{ margin: '8px 0' }} />
@@ -435,7 +440,8 @@ function IntegrationPrefsCard() {
             const pref = prefOf(system);
             const caps = capsOf(system);
             const draft = scopesDraft[system] ?? (pref.muted_scopes ?? []).join(', ');
-            const typeOptions = (caps?.types ?? []).map((t) => ({ value: t.type, label: t.label, title: t.desc }));
+            const states = pref.type_states ?? {};
+            const customized = Object.keys(states).length > 0;
             const scopeKind = caps?.scope_kinds?.[0];
             const scopeLabel = scopeKind?.label ?? '范围';
             const scopePlaceholder = scopeKind?.placeholder
@@ -451,7 +457,12 @@ function IntegrationPrefsCard() {
                       checked={pref.enabled}
                       loading={busy === system}
                       onChange={(v) =>
-                        save(system, { enabled: v, muted_types: pref.muted_types, muted_scopes: pref.muted_scopes })
+                        save(system, {
+                          enabled: v,
+                          muted_types: pref.muted_types,
+                          muted_scopes: pref.muted_scopes,
+                          type_states: states,
+                        })
                       }
                       data-testid="integration-pref-enabled"
                     />
@@ -459,20 +470,63 @@ function IntegrationPrefsCard() {
                       {pref.enabled ? '接收此系统的通知' : '此系统全部静音'}
                     </Typography.Text>
                   </Space>
+                  <Space size={8} wrap align="center">
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      收哪些事件
+                    </Typography.Text>
+                    {customized ? (
+                      <Button
+                        variant="text"
+                        size="small"
+                        onClick={() =>
+                          save(system, {
+                            enabled: pref.enabled,
+                            muted_types: pref.muted_types,
+                            muted_scopes: pref.muted_scopes,
+                            type_states: {},
+                          })
+                        }
+                        data-testid={`integration-pref-types-reset-${system}`}
+                      >
+                        恢复系统默认
+                      </Button>
+                    ) : null}
+                  </Space>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }}>
+                    {(caps?.types ?? []).map((t) => {
+                      const sub = t.delivery === 'subscription';
+                      const on = states[t.type] ?? t.default_push;
+                      const hint = [t.desc, sub ? '需要订阅项目才有收件人（订阅功能未上线）' : '']
+                        .filter(Boolean)
+                        .join('｜');
+                      return (
+                        <span
+                          key={t.type}
+                          title={hint || undefined}
+                          style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                        >
+                          <Switch
+                            size="small"
+                            checked={on}
+                            disabled={sub || busy === system}
+                            onChange={(v) =>
+                              save(system, {
+                                enabled: pref.enabled,
+                                muted_types: pref.muted_types,
+                                muted_scopes: pref.muted_scopes,
+                                type_states: { ...states, [t.type]: v },
+                              })
+                            }
+                            data-testid={`integration-pref-type-${t.type}`}
+                          />
+                          <Typography.Text style={{ fontSize: 12, opacity: sub ? 0.45 : 1 }}>
+                            {t.label}
+                          </Typography.Text>
+                        </span>
+                      );
+                    })}
+                  </div>
                   <Space size={8} wrap>
-                    <Select
-                      size="small"
-                      mode="multiple"
-                      allowClear
-                      style={{ minWidth: 280 }}
-                      placeholder="静音的类型（留空=都收）"
-                      value={pref.muted_types ?? []}
-                      options={typeOptions}
-                      onChange={(v) =>
-                        save(system, { enabled: pref.enabled, muted_types: v, muted_scopes: pref.muted_scopes })
-                      }
-                      data-testid="integration-pref-types"
-                    />
                     <Input
                       size="small"
                       style={{ width: 300 }}
@@ -485,7 +539,12 @@ function IntegrationPrefsCard() {
                           .map((x) => x.trim())
                           .filter(Boolean);
                         if (scopes.join(',') === (pref.muted_scopes ?? []).join(',')) return;
-                        save(system, { enabled: pref.enabled, muted_types: pref.muted_types, muted_scopes: scopes });
+                        save(system, {
+                          enabled: pref.enabled,
+                          muted_types: pref.muted_types,
+                          muted_scopes: scopes,
+                          type_states: states,
+                        });
                       }}
                       data-testid="integration-pref-scopes"
                     />

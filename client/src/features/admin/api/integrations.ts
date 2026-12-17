@@ -113,6 +113,8 @@ export interface IntegrationTypeCap {
   label: string;
   desc?: string;
   default_push: boolean;
+  /** 投递性质：actor=payload 点名（声明即可用）/ subscription=需订阅才有收件人 */
+  delivery?: 'actor' | 'subscription';
 }
 
 /** scope 维度说明：偏好卡的文案与填法由它驱动 */

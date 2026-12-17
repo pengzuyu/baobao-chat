@@ -18,10 +18,21 @@ var builtinCaps = map[string]integrationapi.SystemCaps{
 		System: "gitlab", Name: "GitLab", Icon: "gitlab", Kind: "builtin",
 		Verify:        []string{integrationrepo.VerifyToken},
 		NeedsInstance: true,
-		Types:         catalogTypes(integrationapi.TypeReviewRequested, integrationapi.TypeAssigned, integrationapi.TypeMention, integrationapi.TypeFailed, integrationapi.TypeMerged, integrationapi.TypeClosed),
-		ScopeKinds:    []integrationapi.ScopeKind{{Key: "project", Label: "项目", Placeholder: "team-a/backend", Match: "prefix"}},
+		// 全声明（2026-12-27 用户拍板）：GitLab 能给的事件一次列全，默认只开「需要我动手」的，
+		// 其余（新建/更新/合入/关闭/成功）默认关但用户可自己打开。
+		Types: catalogTypes(
+			integrationapi.TypeReviewRequested, integrationapi.TypeAssigned, integrationapi.TypeMention,
+			integrationapi.TypeCommented, integrationapi.TypeFailed, integrationapi.TypeMemberAdded,
+			integrationapi.TypeApproved, integrationapi.TypeCreated, integrationapi.TypeUpdated,
+			integrationapi.TypeSucceeded, integrationapi.TypeMerged, integrationapi.TypeClosed,
+			// 订阅类：payload 里没有「该通知谁」，需要订阅项目（P3 上线，界面先灰置）
+			integrationapi.TypePushed, integrationapi.TypeTagged, integrationapi.TypeReleased, integrationapi.TypeDeployed,
+		),
+		ScopeKinds: []integrationapi.ScopeKind{{Key: "project", Label: "项目", Placeholder: "team-a/backend", Match: "prefix"}},
 		Notes: []string{
-			"GitLab 侧：Group → Settings → Webhooks 填本源的 Webhook 地址与 Secret token，勾选 Merge request events / Comments / Pipeline events",
+			"GitLab 侧：Group → Settings → Webhooks 填本源的 Webhook 地址与 Secret token，勾选 Merge request events / Comments / Pipeline events / Issues events",
+			"要收「被加入项目/组」需在 GitLab 侧勾选 Member events（组级 hook）",
+			"「有新提交/新标签/新发布/已部署」属于订阅类事件：payload 里没有指定的收件人，需订阅项目后才有人收，订阅功能尚未上线",
 			"目标地址是内网时，需 GitLab 实例管理员打开 Admin Area → Settings → Network → Allow requests to the local network from webhooks and integrations",
 		},
 	},

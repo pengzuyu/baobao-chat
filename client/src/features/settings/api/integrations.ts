@@ -39,8 +39,11 @@ export async function unbindIntegrationIdentity(system: string): Promise<void> {
 export interface IntegrationPref {
   system: string;
   enabled: boolean;
+  /** 旧口径（0015 前落库的类型静音表），仅为兼容存量行回读，界面写 type_states */
   muted_types: string[];
   muted_scopes: string[];
+  /** 类型开关三态：显式键=用户选择，缺键=按目录 default_push */
+  type_states: Record<string, boolean>;
   updated_at?: string;
 }
 
@@ -51,7 +54,7 @@ export async function fetchIntegrationPrefs(): Promise<IntegrationPref[]> {
 
 export async function saveIntegrationPref(
   system: string,
-  p: { enabled: boolean; muted_types: string[]; muted_scopes: string[] },
+  p: { enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
 ): Promise<IntegrationPref> {
   return http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
 }
@@ -62,6 +65,8 @@ export interface IntegrationTypeCap {
   label: string;
   desc?: string;
   default_push: boolean;
+  /** 投递性质：actor=payload 点名（声明即可用）/ subscription=需订阅才有收件人 */
+  delivery?: 'actor' | 'subscription';
 }
 
 export interface IntegrationScopeKind {

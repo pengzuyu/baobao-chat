@@ -60,6 +60,9 @@ var integrationDeliverySQL string
 //go:embed 0014_integration_secret_prefix.sql
 var integrationSecretPrefixSQL string
 
+//go:embed 0015_integration_pref_types.sql
+var integrationPrefTypesSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -76,4 +79,5 @@ var List = []Migration{
 	{Version: 12, Name: "0012_notify_integration", Probe: "", SQL: notifyIntegrationSQL},     // D54 通知表补 dedup_group/meta
 	{Version: 13, Name: "0013_integration_delivery", Probe: "", SQL: integrationDeliverySQL}, // D54 订阅偏好 + 未绑定登记
 	{Version: 14, Name: "0014_integration_secret_prefix", Probe: "", SQL: integrationSecretPrefixSQL}, // D54 secret 明文前缀（卡片掩码与弹层一致）
+	{Version: 15, Name: "0015_integration_pref_types", Probe: "", SQL: integrationPrefTypesSQL},       // D54 P1 类型三态开关（type_states）
 }

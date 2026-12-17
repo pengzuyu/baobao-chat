@@ -377,9 +377,16 @@ func TestGitlabIgnoresIrrelevantEvents(t *testing.T) {
 	if err != nil || len(envs) != 0 {
 		t.Fatalf("push 应忽略: %d %v", len(envs), err)
 	}
+	// 成功流水线只在有触发者时才产事件（这条没有 user → 算不出收件人）
 	envs, err = NormalizeGitlab([]byte(`{"object_kind":"pipeline","object_attributes":{"id":1,"status":"success"}}`), "", time.Now)
 	if err != nil || len(envs) != 0 {
-		t.Fatalf("成功流水线应忽略: %d %v", len(envs), err)
+		t.Fatalf("无触发者的成功流水线应忽略: %d %v", len(envs), err)
+	}
+	// 非 failed/success 的状态（running/canceled）一律不产事件
+	envs, err = NormalizeGitlab([]byte(`{"object_kind":"pipeline","user":{"id":5678,"username":"lisi"},
+	  "object_attributes":{"id":2,"status":"running"}}`), "", time.Now)
+	if err != nil || len(envs) != 0 {
+		t.Fatalf("running 流水线应忽略: %d %v", len(envs), err)
 	}
 }
 
@@ -388,7 +395,8 @@ func TestGitlabDigestNoEmptyParens(t *testing.T) {
 	payload := `{"object_kind":"merge_request","user":{"id":1234,"username":"zhangsan","name":"张三"},
 	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
 	  "object_attributes":{"id":9001,"iid":42,"title":"修复登录超时","action":"update",
-	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42","reviewer_ids":[5678]}}`
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42","reviewer_ids":[5678]},
+	  "changes":{"reviewers":{"previous":[],"current":[{"id":5678}]}}}`
 	envs, err := NormalizeGitlab([]byte(payload), "", time.Now)
 	if err != nil || len(envs) != 1 {
 		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
@@ -546,6 +554,7 @@ func TestPrefRoundTrip(t *testing.T) {
 	h := newHarness(t)
 	out, err := h.svc.SetPref(context.Background(), tenant, uLisi, "GitLab", integrationapi.SetPrefReq{
 		Enabled: true, MutedTypes: []string{"merged, closed", "merged"}, MutedScopes: []string{" team-a , team-b "},
+		TypeStates: map[string]bool{integrationapi.TypeMerged: true, integrationapi.TypeClosed: false},
 	})
 	if err != nil {
 		t.Fatalf("写偏好失败: %v", err)
@@ -553,9 +562,15 @@ func TestPrefRoundTrip(t *testing.T) {
 	if out.System != "gitlab" || len(out.MutedTypes) != 2 || len(out.MutedScopes) != 2 || out.MutedScopes[1] != "team-b" {
 		t.Fatalf("归一化不符: %+v", out)
 	}
+	if !out.TypeStates[integrationapi.TypeMerged] || out.TypeStates[integrationapi.TypeClosed] {
+		t.Fatalf("类型开关未回读: %+v", out.TypeStates)
+	}
 	mine, err := h.svc.ListPrefs(context.Background(), tenant, uLisi)
 	if err != nil || len(mine) != 1 {
 		t.Fatalf("列本人偏好失败: %+v %v", mine, err)
+	}
+	if !mine[0].TypeStates[integrationapi.TypeMerged] {
+		t.Fatalf("列偏好应带 type_states: %+v", mine[0])
 	}
 	if other, _ := h.svc.ListPrefs(context.Background(), tenant, uWangwu); len(other) != 0 {
 		t.Fatalf("他人不应看到我的偏好: %+v", other)
@@ -719,6 +734,34 @@ func TestGitlabCapsCoverEverythingConnectorEmits(t *testing.T) {
 		`{"object_kind":"pipeline","user":{"id":5678,"username":"lisi","name":"李四"},
 		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
 		  "object_attributes":{"id":1832,"status":"failed","ref":"main","sha":"abcdef1234567890"}}`, // failed
+		`{"object_kind":"pipeline","user":{"id":5678,"username":"lisi","name":"李四"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":1833,"status":"success","ref":"main","sha":"abcdef1234567890"}}`, // succeeded
+		`{"object_kind":"merge_request","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":9003,"iid":44,"title":"t","action":"approved",
+		    "url":"http://gitlab.corp/p/-/merge_requests/44","author_id":2222,"reviewer_ids":[5678]}}`, // approved
+		`{"object_kind":"merge_request","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":9004,"iid":45,"title":"t","action":"update",
+		    "url":"http://gitlab.corp/p/-/merge_requests/45","author_id":2222,"reviewer_ids":[5678]}}`, // updated
+		`{"object_kind":"issue","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":5001,"iid":7,"title":"t","action":"update","url":"http://gitlab.corp/p/-/issues/7",
+		    "author_id":2222,"assignee_ids":[5678]},
+		  "changes":{"assignees":{"previous":[],"current":[{"id":5678}]}}}`, // assigned
+		`{"object_kind":"issue","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":5002,"iid":8,"title":"t","action":"close","url":"http://gitlab.corp/p/-/issues/8",
+		    "author_id":2222,"assignee_ids":[5678]}}`, // closed
+		`{"object_kind":"note","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":7100,"note":"收到，我看下","noteable_type":"MergeRequest","noteable_iid":42,
+		    "url":"http://gitlab.corp/p/-/merge_requests/42#note_7100"},
+		  "merge_request":{"iid":42,"title":"t","author_id":2222,"reviewer_ids":[5678]}}`, // commented
+		`{"object_kind":"group_member","event_name":"user_create","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "user_id":2222,"user_name":"王五","user_username":"wangwu","group_name":"team-a",
+		  "group":{"id":9,"path_with_namespace":"team-a"},"created_at":"2026-12-27 10:00:00 UTC"}`, // member_added
 	} {
 		envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", h.clock.Now)
 		if err != nil {
@@ -739,4 +782,237 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatalf("序列化失败: %v", err)
 	}
 	return b
+}
+
+// ── P1：类型三态开关（type_states 优先，缺键回落目录 default_push） ──
+
+func TestPrefTypeStatesOverrideDefault(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	review := func(id string) []byte {
+		return mustJSON(t, integrationapi.Envelope{
+			V: 1, ID: id, Type: integrationapi.TypeReviewRequested, Subject: "请你检视",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+			Scope:  map[string]string{"project": "team-a/backend"},
+		})
+	}
+	merged := func(id string) []byte {
+		return mustJSON(t, integrationapi.Envelope{
+			V: 1, ID: id, Type: integrationapi.TypeMerged, Subject: "已合入",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		})
+	}
+
+	// ① 显式关掉默认开的类型 → 不投
+	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]bool{integrationapi.TypeReviewRequested: false},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	if res, _ := h.svc.Ingest(ctx, tenant, review("s1"), h.hdr()); res.Delivered != 0 || res.DroppedMuted != 1 {
+		t.Fatalf("显式关掉应静音: %+v", res)
+	}
+
+	// ② 显式打开默认关的类型 → 投
+	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]bool{integrationapi.TypeMerged: true},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	if res, _ := h.svc.Ingest(ctx, tenant, merged("s2"), h.hdr()); res.Delivered != 1 {
+		t.Fatalf("显式打开应投递: %+v", res)
+	}
+
+	// ③ 清空（恢复默认）→ merged 回默认不推、review 回默认推
+	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]bool{},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	if res, _ := h.svc.Ingest(ctx, tenant, merged("s3"), h.hdr()); res.Delivered != 0 {
+		t.Fatalf("恢复默认后 merged 仍不该推: %+v", res)
+	}
+	if res, _ := h.svc.Ingest(ctx, tenant, review("s4"), h.hdr()); res.Delivered != 1 {
+		t.Fatalf("恢复默认后 review 应推: %+v", res)
+	}
+}
+
+// 目录外类型不许写进 type_states（脏键会永驻）
+func TestSetPrefRejectsUnknownTypeState(t *testing.T) {
+	h := newHarness(t)
+	_, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]bool{"gitlab.nonsense": true},
+	})
+	if err == nil || errx.From(err).Code != errx.CodeBadRequest {
+		t.Fatalf("应拒绝未知类型: %v", err)
+	}
+}
+
+// 订阅类事件：payload 里没有收件人，没有订阅表之前一律不投（P3 落地）
+func TestSubscriptionTypeNotDeliveredYet(t *testing.T) {
+	h := newHarness(t)
+	res, err := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "sub1", Type: integrationapi.TypePushed, Subject: "有新提交",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+	}), h.hdr())
+	if err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	if res.Delivered != 0 || !strings.Contains(res.Note, "订阅") {
+		t.Fatalf("订阅类事件不该投递: %+v", res)
+	}
+	if n := len(h.notices()); n != 0 {
+		t.Fatalf("不应有通知: %d", n)
+	}
+}
+
+// ── P1：GitLab 事件全声明（新增 object_kind） ──
+
+// issue 受派 / 关闭：#7 派给 5678 → assigned；#8 关闭 → closed（参与人−操作者）
+func TestGitlabIssueAssignedAndClosed(t *testing.T) {
+	h := newHarness(t)
+	assigned := `{"object_kind":"issue",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":5001,"iid":7,"title":"登录页报错","action":"update",
+	    "url":"http://gitlab.corp/team-a/backend/-/issues/7","author_id":2222,"assignee_ids":[5678]},
+	  "changes":{"assignees":{"previous":[],"current":[{"id":5678}]}}}`
+	envs, err := NormalizeGitlab([]byte(assigned), "http://gitlab.corp", h.clock.Now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
+	}
+	if envs[0].Type != integrationapi.TypeAssigned || envs[0].Actors[0].ExternalID != "5678" {
+		t.Fatalf("应产出 assigned 给 5678: %+v", envs[0])
+	}
+	if envs[0].Scope["object"] != "issue" || envs[0].Scope["iid"] != "7" {
+		t.Fatalf("scope 不符: %+v", envs[0].Scope)
+	}
+
+	closed := `{"object_kind":"issue",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":5002,"iid":8,"title":"登录页报错","action":"close",
+	    "url":"http://gitlab.corp/team-a/backend/-/issues/8","author_id":2222,"assignee_ids":[5678]}}`
+	envs, err = NormalizeGitlab([]byte(closed), "http://gitlab.corp", h.clock.Now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
+	}
+	got := map[string]bool{}
+	for _, a := range envs[0].Actors {
+		got[a.ExternalID] = true
+	}
+	if envs[0].Type != integrationapi.TypeClosed || !got["2222"] || !got["5678"] || got["1234"] {
+		t.Fatalf("closed 应给作者+受派人、不给操作者: %+v", envs[0].Actors)
+	}
+}
+
+// 无 @ 的评论 → commented，收件人取被评论对象的参与人（作者/受派/检视人）− 操作者
+func TestGitlabNoteWithoutMentionGoesToParticipants(t *testing.T) {
+	payload := `{"object_kind":"note",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":7100,"note":"收到，我看下","noteable_type":"MergeRequest","noteable_iid":42,
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42#note_7100"},
+	  "merge_request":{"iid":42,"title":"修复登录超时","author_id":2222,"assignee_ids":[1234],"reviewer_ids":[5678]}}`
+	envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", time.Now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
+	}
+	e := envs[0]
+	if e.Type != integrationapi.TypeCommented {
+		t.Fatalf("类型不符: %s", e.Type)
+	}
+	got := map[string]bool{}
+	for _, a := range e.Actors {
+		got[a.ExternalID] = true
+	}
+	if !got["2222"] || !got["5678"] || got["1234"] || len(e.Actors) != 2 {
+		t.Fatalf("收件人应为作者+检视人（操作者 1234 既是评论人也是受派人，须排除）: %+v", e.Actors)
+	}
+	if !strings.Contains(e.Subject, "!42") {
+		t.Fatalf("标题应含 MR 号: %q", e.Subject)
+	}
+	// payload 里没有 merge_request/issue 子对象 → 算不出参与人，不产事件（宁漏不错）
+	noRef := `{"object_kind":"note","user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend"},
+	  "object_attributes":{"id":7101,"note":"+1","noteable_type":"Issue","noteable_iid":9,"url":""}}`
+	if envs, err := NormalizeGitlab([]byte(noRef), "http://gitlab.corp", time.Now); err != nil || len(envs) != 0 {
+		t.Fatalf("缺参与人名单时不该产事件: %d %v", len(envs), err)
+	}
+}
+
+// 流水线成功 → succeeded（只给触发者，不惊动受派人），severity 不升
+func TestGitlabPipelineSucceeded(t *testing.T) {
+	h := newHarness(t)
+	payload := `{"object_kind":"pipeline",
+	  "user":{"id":5678,"username":"lisi","name":"李四"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":1833,"status":"success","ref":"main","sha":"abcdef1234567890"},
+	  "merge_request":{"iid":42,"assignee_ids":[2222]}}`
+	envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", h.clock.Now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
+	}
+	e := envs[0]
+	if e.Type != integrationapi.TypeSucceeded || e.Severity != "" {
+		t.Fatalf("成功应为 succeeded 且不标 severity: %+v", e)
+	}
+	if len(e.Actors) != 1 || e.Actors[0].ExternalID != "5678" {
+		t.Fatalf("成功只该给触发者: %+v", e.Actors)
+	}
+}
+
+// 被加入组 → member_added；幂等键按「谁+加到哪+时间」，重投同一 payload 不重复
+func TestGitlabMemberAddedIdempotentKey(t *testing.T) {
+	payload := `{"object_kind":"group_member","event_name":"user_create",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "user_id":2222,"user_name":"王五","user_username":"wangwu","group_name":"team-a",
+	  "group":{"id":9,"path_with_namespace":"team-a","web_url":"http://gitlab.corp/groups/team-a"},
+	  "created_at":"2026-12-27 10:00:00 UTC"}`
+	a, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", time.Now)
+	if err != nil || len(a) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(a), err)
+	}
+	if a[0].Type != integrationapi.TypeMemberAdded || a[0].Actors[0].ExternalID != "2222" {
+		t.Fatalf("应产出 member_added 给被加入者: %+v", a[0])
+	}
+	if a[0].Scope["group"] != "team-a" {
+		t.Fatalf("scope 应带组路径: %+v", a[0].Scope)
+	}
+	b, _ := NormalizeGitlab([]byte(payload), "http://gitlab.corp", time.Now)
+	if b[0].ID != a[0].ID || b[0].DedupKey != a[0].DedupKey {
+		t.Fatalf("同一 payload 的幂等键必须稳定: %s vs %s", a[0].ID, b[0].ID)
+	}
+	// 用户自己改名的成员事件不产通知
+	renamed := `{"object_kind":"group_member","event_name":"user_update",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "user_id":2222,"user_username":"wangwu","group_name":"team-a",
+	  "group":{"id":9,"path_with_namespace":"team-a"}}`
+	if envs, err := NormalizeGitlab([]byte(renamed), "http://gitlab.corp", time.Now); err != nil || len(envs) != 0 {
+		t.Fatalf("非 user_create 不该产通知: %d %v", len(envs), err)
+	}
+}
+
+// MR 通过 → approved 给作者+检视人（操作者不通知自己）
+func TestGitlabMergeApproved(t *testing.T) {
+	payload := `{"object_kind":"merge_request",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":9003,"iid":44,"title":"修复登录超时","action":"approved",
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/44",
+	    "author_id":2222,"assignee_ids":[],"reviewer_ids":[5678]}}`
+	envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", time.Now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("应归一化出 1 条: %d %v", len(envs), err)
+	}
+	if envs[0].Type != integrationapi.TypeApproved {
+		t.Fatalf("类型不符: %s", envs[0].Type)
+	}
+	got := map[string]bool{}
+	for _, a := range envs[0].Actors {
+		got[a.ExternalID] = true
+	}
+	if !got["2222"] || !got["5678"] || got["1234"] {
+		t.Fatalf("应给作者+检视人: %+v", envs[0].Actors)
+	}
 }

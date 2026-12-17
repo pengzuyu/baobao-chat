@@ -61,6 +61,12 @@ func clonePref(p *Pref) *Pref {
 	c := *p
 	c.MutedTypes = append([]string(nil), p.MutedTypes...)
 	c.MutedScopes = append([]string(nil), p.MutedScopes...)
+	if p.TypeStates != nil {
+		c.TypeStates = make(map[string]bool, len(p.TypeStates))
+		for k, v := range p.TypeStates {
+			c.TypeStates[k] = v
+		}
+	}
 	return &c
 }
 

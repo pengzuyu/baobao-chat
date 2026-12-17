@@ -319,8 +319,9 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 		out.Note = "类型不在目录内（" + env.Type + "），未投递"
 		return out, nil
 	}
-	if !integrationapi.DefaultPushTypes[env.Type] {
-		out.Note = "该类型默认不推送（" + env.Type + "）"
+	// 订阅类事件没有 actors（payload 只有操作人），得有订阅表才算得出收件人（P3 落地）
+	if integrationapi.NeedsSubscription(env.Type) {
+		out.Note = "订阅类事件（" + env.Type + "）：尚无订阅记录，未投递"
 		return out, nil
 	}
 
@@ -335,6 +336,11 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 	prefs := s.prefsOf(ctx, tenantID, uids, src.System)
 	confirm := ""
 	for _, uid := range uids {
+		// 类型口径按人判：有显式开关用开关，没有就用目录默认（D54 P1 三态）
+		if !wantsType(prefs[uid], env.Type) {
+			out.DroppedMuted++
+			continue
+		}
 		if mutedByPref(prefs[uid], env) {
 			out.DroppedMuted++
 			continue
@@ -406,7 +412,17 @@ func (s *Service) prefsOf(ctx context.Context, tenantID int64, uids []string, sy
 	return out
 }
 
-// mutedByPref 订阅过滤（D54 §6.3）：系统整关 / 类型静音 / scope 静音（前缀匹配）
+// wantsType 类型开关（三态）：缺行/缺键 = 按目录 default_push；显式键值优先
+func wantsType(p *integrationrepo.Pref, typ string) bool {
+	if p != nil {
+		if v, ok := p.TypeStates[typ]; ok {
+			return v
+		}
+	}
+	return integrationapi.DefaultPushTypes[typ]
+}
+
+// mutedByPref 订阅过滤（D54 §6.3）：系统整关 / 类型静音（旧口径）/ scope 静音（前缀匹配）
 // 静音只影响「投不投给我」，事件本身照常落幂等行与统计（宁漏不错）。
 func mutedByPref(p *integrationrepo.Pref, env *integrationapi.Envelope) bool {
 	if p == nil {
@@ -732,7 +748,8 @@ func (s *Service) ListPrefs(ctx context.Context, tenantID int64, userID string) 
 		out = append(out, integrationapi.PrefDTO{
 			System: p.System, Enabled: p.Enabled,
 			MutedTypes: nonNilList(p.MutedTypes), MutedScopes: nonNilList(p.MutedScopes),
-			UpdatedAt: p.UpdatedAt.Format(time.RFC3339),
+			TypeStates: nonNilStates(p.TypeStates),
+			UpdatedAt:  p.UpdatedAt.Format(time.RFC3339),
 		})
 	}
 	return out, nil
@@ -744,18 +761,51 @@ func (s *Service) SetPref(ctx context.Context, tenantID int64, userID, system st
 	if system == "" {
 		return nil, errx.New(errx.CodeBadRequest, "system 必填")
 	}
+	states, err := normalizeStates(req.TypeStates)
+	if err != nil {
+		return nil, err
+	}
 	pref := &integrationrepo.Pref{
 		TenantID: tenantID, UserID: userID, System: system,
 		Enabled: req.Enabled, MutedTypes: normalizeList(req.MutedTypes), MutedScopes: normalizeList(req.MutedScopes),
-		UpdatedAt: s.opts.Now().UTC(),
+		TypeStates: states,
+		UpdatedAt:  s.opts.Now().UTC(),
 	}
 	if err := s.repo.UpsertPref(ctx, pref); err != nil {
 		return nil, err
 	}
 	return &integrationapi.PrefDTO{
 		System: pref.System, Enabled: pref.Enabled, MutedTypes: nonNilList(pref.MutedTypes),
-		MutedScopes: nonNilList(pref.MutedScopes), UpdatedAt: pref.UpdatedAt.Format(time.RFC3339),
+		MutedScopes: nonNilList(pref.MutedScopes), TypeStates: nonNilStates(pref.TypeStates),
+		UpdatedAt: pref.UpdatedAt.Format(time.RFC3339),
 	}, nil
+}
+
+// normalizeStates 类型开关表：只收目录内类型（目录外键丢弃，避免脏键永驻）
+func normalizeStates(in map[string]bool) (map[string]bool, error) {
+	if len(in) == 0 {
+		return map[string]bool{}, nil
+	}
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if !integrationapi.KnownTypes[k] {
+			return nil, errx.New(errx.CodeBadRequest, "未知事件类型: "+k)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// nonNilStates 空表按 {} 下发（前端「未配置」与「全关」要能区分）
+func nonNilStates(m map[string]bool) map[string]bool {
+	if m == nil {
+		return map[string]bool{}
+	}
+	return m
 }
 
 // ListUnbound 管理端：该源下「还没绑账号的人」（按最近命中倒序）

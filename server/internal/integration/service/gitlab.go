@@ -36,6 +36,7 @@ type glChanges struct {
 	Current  []any `json:"current"`
 }
 
+// glMergeAttrs MR 与 issue 的 object_attributes 同形（issue 无分支字段，解析为空即可）
 type glMergeAttrs struct {
 	ID           int64   `json:"id"`
 	IID          int64   `json:"iid"`
@@ -48,6 +49,16 @@ type glMergeAttrs struct {
 	AuthorID     int64   `json:"author_id"`
 	AssigneeIDs  []int64 `json:"assignee_ids"`
 	ReviewerIDs  []int64 `json:"reviewer_ids"`
+}
+
+// glRef note/流水线事件里夹带的所属对象（merge_request / issue），用于推导参与人
+type glRef struct {
+	IID         int64   `json:"iid"`
+	Title       string  `json:"title"`
+	URL         string  `json:"url"`
+	AuthorID    int64   `json:"author_id"`
+	AssigneeIDs []int64 `json:"assignee_ids"`
+	ReviewerIDs []int64 `json:"reviewer_ids"`
 }
 
 type glNoteAttrs struct {
@@ -73,12 +84,17 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		Project      glProject       `json:"project"`
 		ObjectAttrs  json.RawMessage `json:"object_attributes"`
 		Changes      json.RawMessage `json:"changes"`
-		MergeRequest *struct {
-			IID         int64   `json:"iid"`
-			Title       string  `json:"title"`
-			URL         string  `json:"url"`
-			AssigneeIDs []int64 `json:"assignee_ids"`
-		} `json:"merge_request"`
+		MergeRequest *glRef          `json:"merge_request"`
+		Issue        *glRef          `json:"issue"`
+		Group        glProject       `json:"group"`
+		// 成员事件（group_member / project_member）是扁平字段，不套 object_attributes
+		MemberUserID       int64  `json:"user_id"`
+		MemberUserName     string `json:"user_name"`
+		MemberUserUsername string `json:"user_username"`
+		GroupName          string `json:"group_name"`
+		ProjectName        string `json:"project_name"`
+		EventName          string `json:"event_name"`
+		MemberCreatedAt    string `json:"created_at"` // 成员事件自带，用于幂等键（无独立事件 id）
 	}
 	if err := json.Unmarshal(body, &head); err != nil {
 		return nil, err
@@ -117,8 +133,11 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		var out []integrationapi.Envelope
 
 		// ① 新增检视人 → review_requested（操作者自己不发给自己）
+		// 只有 payload 真给了 changes.reviewers（或初次新建 MR）才算「新增」——否则 approved/merge
+		// 这类动作也带 reviewer_ids 列表，会被误判成刚被加为检视人（实测踩过）
+		_, reviewerChanged := changes["reviewers"]
 		added := minusIDs(oa.ReviewerIDs, idsFromAny(changes["reviewers"].Previous), head.User.ID)
-		if len(added) > 0 {
+		if len(added) > 0 && (reviewerChanged || oa.Action == "open") {
 			out = append(out, mk(
 				fmt.Sprintf("gitlab:mr:%d:%d:review:%s", head.Project.ID, oa.IID, joinIDs(added)),
 				integrationapi.TypeReviewRequested,
@@ -128,8 +147,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		}
 
 		// ② 新增受派人 / 新建 MR 带受派人 → assigned
+		_, assigneeChanged := changes["assignees"]
 		addedAssignees := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous), head.User.ID)
-		if len(addedAssignees) > 0 {
+		if len(addedAssignees) > 0 && (assigneeChanged || oa.Action == "open") {
 			out = append(out, mk(
 				fmt.Sprintf("gitlab:mr:%d:%d:assign:%s", head.Project.ID, oa.IID, joinIDs(addedAssignees)),
 				integrationapi.TypeAssigned,
@@ -152,6 +172,39 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 				fmt.Sprintf("%s 在 %s %s了该 MR", actorName(head.User), proj, verb),
 				reviewerActors(minusIDs(acts, nil, head.User.ID)), []integrationapi.Link{link}, scope, group))
 		}
+
+		// ④ 通过 / 新建 / 更新：默认不推，用户可在偏好卡自行打开（P1 全声明）
+		// 收件人=参与人（作者+受派+检视人）− 操作者；操作者自己动的手不通知自己
+		parts := participantActors(minusIDs(
+			unionIDs([]int64{oa.AuthorID}, oa.AssigneeIDs, oa.ReviewerIDs), nil, head.User.ID))
+		switch oa.Action {
+		case "approved":
+			out = append(out, mk(
+				fmt.Sprintf("gitlab:mr:%d:%d:approved", head.Project.ID, oa.IID),
+				integrationapi.TypeApproved,
+				link.Label+" 已通过："+oa.Title,
+				fmt.Sprintf("%s 在 %s 通过了该 MR%s", actorName(head.User), proj, branchSuffix),
+				parts, []integrationapi.Link{link}, scope, group))
+		case "open":
+			if len(parts) > 0 {
+				out = append(out, mk(
+					fmt.Sprintf("gitlab:mr:%d:%d:open", head.Project.ID, oa.IID),
+					integrationapi.TypeCreated,
+					"新建 MR "+link.Label+"："+oa.Title,
+					fmt.Sprintf("%s 在 %s 新建了该 MR%s", actorName(head.User), proj, branchSuffix),
+					parts, []integrationapi.Link{link}, scope, group))
+			}
+		case "update":
+			// 只报「没引起检视人/受派人变化」的更新，避免与上面两条重复计数
+			if len(added) == 0 && len(addedAssignees) == 0 && len(parts) > 0 {
+				out = append(out, mk(
+					fmt.Sprintf("gitlab:mr:%d:%d:update", head.Project.ID, oa.IID),
+					integrationapi.TypeUpdated,
+					"MR "+link.Label+" 有更新："+oa.Title,
+					fmt.Sprintf("%s 在 %s 更新了该 MR", actorName(head.User), proj),
+					parts, []integrationapi.Link{link}, scope, group))
+			}
+		}
 		return out, nil
 
 	case "note":
@@ -159,58 +212,83 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		if err := json.Unmarshal(head.ObjectAttrs, &oa); err != nil {
 			return nil, err
 		}
-		names := mentionNames(oa.Note)
-		if len(names) == 0 {
-			return nil, nil // 无 @ 的评论：GitLab 参与人口径不在 payload 里，P0 不处理（见 D54 §9.3）
-		}
-		// 不许给操作者自己发（正文里 @ 了自己也算）
-		filtered := make([]string, 0, len(names))
-		for _, n := range names {
-			if !strings.EqualFold(n, head.User.Username) {
-				filtered = append(filtered, n)
-			}
-		}
-		if len(filtered) == 0 {
-			return nil, nil
-		}
 		obj := "merge_request"
 		if strings.EqualFold(oa.NoteableType, "Issue") {
 			obj = "issue"
 		}
 		link := integrationapi.Link{Label: "评论", URL: oa.URL}
-		acts := make([]integrationapi.Actor, 0, len(filtered))
-		for _, n := range filtered {
-			acts = append(acts, integrationapi.Actor{System: "gitlab", Username: n, Role: "mention"})
+		scope := map[string]string{
+			"project": proj, "object": obj,
+			"iid": strconv.FormatInt(oa.NoteableIID, 10),
+		}
+		group := fmt.Sprintf("gitlab:note-thread:%d:%d", head.Project.ID, oa.NoteableIID)
+
+		// ① 正文里 @ 了人 → mention（GitLab Note Hook 不直接给被提及者，从正文解析）
+		names := mentionNames(oa.Note)
+		filtered := make([]string, 0, len(names))
+		for _, n := range names {
+			// 不许给操作者自己发（正文里 @ 了自己也算）
+			if !strings.EqualFold(n, head.User.Username) {
+				filtered = append(filtered, n)
+			}
+		}
+		if len(filtered) > 0 {
+			acts := make([]integrationapi.Actor, 0, len(filtered))
+			for _, n := range filtered {
+				acts = append(acts, integrationapi.Actor{System: "gitlab", Username: n, Role: "mention"})
+			}
+			return []integrationapi.Envelope{mk(
+				fmt.Sprintf("gitlab:note:%d", oa.ID),
+				integrationapi.TypeMention,
+				actorName(head.User)+" 在 "+proj+" 提到了你",
+				truncate(oa.Note, 120),
+				acts, []integrationapi.Link{link}, scope, group)}, nil
+		}
+
+		// ② 没 @ 人 → commented：收件人取被评论对象的参与人（作者/受派/检视人）− 操作者
+		// payload 里夹带的 merge_request/issue 子对象才有这份名单；缺了就不产事件（宁漏不错）
+		ref := head.MergeRequest
+		if ref == nil {
+			ref = head.Issue
+		}
+		if ref == nil {
+			return nil, nil
+		}
+		acts := participantActors(minusIDs(
+			unionIDs([]int64{ref.AuthorID}, ref.AssigneeIDs, ref.ReviewerIDs), nil, head.User.ID))
+		if len(acts) == 0 {
+			return nil, nil
+		}
+		title := "有新评论"
+		if ref.IID > 0 {
+			title = fmt.Sprintf("%s %s!%d 有新评论", proj, map[string]string{"issue": "#", "merge_request": "!"}[obj], ref.IID)
 		}
 		return []integrationapi.Envelope{mk(
-			fmt.Sprintf("gitlab:note:%d", oa.ID),
-			integrationapi.TypeMention,
-			actorName(head.User)+" 在 "+proj+" 提到了你",
-			truncate(oa.Note, 120),
-			acts, []integrationapi.Link{link},
-			map[string]string{
-				"project": proj, "object": obj,
-				"iid": strconv.FormatInt(oa.NoteableIID, 10),
-			},
-			fmt.Sprintf("gitlab:note-thread:%d:%d", head.Project.ID, oa.NoteableIID))}, nil
+			fmt.Sprintf("gitlab:note:%d:commented", oa.ID),
+			integrationapi.TypeCommented,
+			title,
+			actorName(head.User)+"："+truncate(oa.Note, 120),
+			acts, []integrationapi.Link{link}, scope, group)}, nil
 
 	case "pipeline":
 		var oa glPipelineAttrs
 		if err := json.Unmarshal(head.ObjectAttrs, &oa); err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(oa.Status, "failed") {
-			return nil, nil
+		status := strings.ToLower(oa.Status)
+		if status != "failed" && status != "success" {
+			return nil, nil // 其余状态（running/pending/canceled）不产事件
 		}
-		var acts []integrationapi.Actor
+		acts := []integrationapi.Actor{}
 		if head.User.ID > 0 {
 			acts = append(acts, integrationapi.Actor{
 				System: "gitlab", ExternalID: strconv.FormatInt(head.User.ID, 10), Username: head.User.Username, Role: "triggerer",
 			})
 		}
-		if m := head.MergeRequest; m != nil {
-			for _, id := range m.AssigneeIDs {
-				acts = append(acts, integrationapi.Actor{System: "gitlab", ExternalID: strconv.FormatInt(id, 10), Role: "assignee"})
+		// 失败才惊动受派人；成功只告诉触发者（否则每次绿都刷一遍全组）
+		if status == "failed" {
+			if m := head.MergeRequest; m != nil {
+				acts = append(acts, assigneeActors(m.AssigneeIDs)...)
 			}
 		}
 		if len(acts) == 0 {
@@ -220,23 +298,155 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		if projWeb != "" && oa.ID > 0 {
 			url = fmt.Sprintf("%s/-/pipelines/%d", projWeb, oa.ID)
 		}
-		title := fmt.Sprintf("%s 流水线 #%d 失败", proj, oa.ID)
+		typ, verb := integrationapi.TypeFailed, "失败"
+		if status == "success" {
+			typ, verb = integrationapi.TypeSucceeded, "成功"
+		}
+		title := fmt.Sprintf("%s 流水线 #%d %s", proj, oa.ID, verb)
 		if oa.Ref != "" {
 			title += "（" + oa.Ref + "）"
 		}
 		env := mk(
-			fmt.Sprintf("gitlab:pipeline:%d:%d:failed", head.Project.ID, oa.ID),
-			integrationapi.TypeFailed,
+			fmt.Sprintf("gitlab:pipeline:%d:%d:%s", head.Project.ID, oa.ID, status),
+			typ,
 			title,
-			fmt.Sprintf("提交 %s 触发的流水线失败", shortSHA(oa.SHA)),
+			fmt.Sprintf("提交 %s 触发的流水线%s", shortSHA(oa.SHA), verb),
 			acts,
 			[]integrationapi.Link{{Label: "#" + strconv.FormatInt(oa.ID, 10), URL: url}},
 			map[string]string{"project": proj, "object": "pipeline", "pipeline_id": strconv.FormatInt(oa.ID, 10), "ref": oa.Ref},
 			fmt.Sprintf("gitlab:pipeline:%d:%d", head.Project.ID, oa.ID))
-		env.Severity = "high"
+		if status == "failed" {
+			env.Severity = "high"
+		}
 		return []integrationapi.Envelope{env}, nil
+
+	case "issue":
+		var oa glMergeAttrs // issue 与 MR 的 object_attributes 同形
+		if err := json.Unmarshal(head.ObjectAttrs, &oa); err != nil {
+			return nil, err
+		}
+		var changes map[string]glChanges
+		_ = json.Unmarshal(head.Changes, &changes)
+		scope := map[string]string{
+			"project": proj, "repo_id": strconv.FormatInt(head.Project.ID, 10),
+			"object": "issue", "iid": strconv.FormatInt(oa.IID, 10),
+		}
+		group := fmt.Sprintf("gitlab:issue:%d:%d", head.Project.ID, oa.IID)
+		link := integrationapi.Link{Label: "#" + strconv.FormatInt(oa.IID, 10), URL: oa.URL}
+		parts := participantActors(minusIDs(
+			unionIDs([]int64{oa.AuthorID}, oa.AssigneeIDs), nil, head.User.ID))
+		var out []integrationapi.Envelope
+
+		// ① 新增受派人 → assigned（同上：只在 changes 真给了受派人变动时判定）
+		_, assigneeChanged := changes["assignees"]
+		added := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous), head.User.ID)
+		if len(added) > 0 && (assigneeChanged || oa.Action == "open") {
+			out = append(out, mk(
+				fmt.Sprintf("gitlab:issue:%d:%d:assign:%s", head.Project.ID, oa.IID, joinIDs(added)),
+				integrationapi.TypeAssigned,
+				"派给你 "+link.Label+" "+oa.Title,
+				fmt.Sprintf("%s 在 %s 把 issue 指派给你", actorName(head.User), proj),
+				assigneeActors(added), []integrationapi.Link{link}, scope, group))
+		}
+
+		// ② 新建 / 关闭 / 其余更新（默认不推，可在偏好卡打开）
+		switch oa.Action {
+		case "open":
+			if len(parts) > 0 {
+				out = append(out, mk(
+					fmt.Sprintf("gitlab:issue:%d:%d:open", head.Project.ID, oa.IID),
+					integrationapi.TypeCreated,
+					"新建 issue "+link.Label+"："+oa.Title,
+					fmt.Sprintf("%s 在 %s 新建了该 issue", actorName(head.User), proj),
+					parts, []integrationapi.Link{link}, scope, group))
+			}
+		case "close":
+			if len(parts) > 0 {
+				out = append(out, mk(
+					fmt.Sprintf("gitlab:issue:%d:%d:close", head.Project.ID, oa.IID),
+					integrationapi.TypeClosed,
+					"Issue "+link.Label+" 已关闭："+oa.Title,
+					fmt.Sprintf("%s 在 %s 关闭了该 issue", actorName(head.User), proj),
+					parts, []integrationapi.Link{link}, scope, group))
+			}
+		case "reopen", "update":
+			if len(added) == 0 && len(parts) > 0 {
+				out = append(out, mk(
+					fmt.Sprintf("gitlab:issue:%d:%d:update", head.Project.ID, oa.IID),
+					integrationapi.TypeUpdated,
+					"Issue "+link.Label+" 有更新："+oa.Title,
+					fmt.Sprintf("%s 在 %s 更新了该 issue", actorName(head.User), proj),
+					parts, []integrationapi.Link{link}, scope, group))
+			}
+		}
+		return out, nil
+
+	case "group_member", "project_member":
+		// 成员事件是扁平字段：user_id 是被加入者，user 是操作者（管理员）
+		if head.MemberUserID <= 0 {
+			return nil, nil
+		}
+		if head.EventName != "" && head.EventName != "user_create" {
+			return nil, nil // 只报「被加入」，改权限/改名不报
+		}
+		name := head.GroupName
+		scope := map[string]string{"object": strings.TrimSuffix(head.ObjectKind, "_member")}
+		if name == "" {
+			name = head.ProjectName
+		}
+		if head.Group.ID > 0 {
+			scope["group"] = head.Group.PathWithNamespace
+			name = head.Group.PathWithNamespace
+		} else if proj != "" {
+			scope["project"] = proj
+			name = proj
+		}
+		if name == "" {
+			return nil, nil
+		}
+		label := "组"
+		if head.ObjectKind == "project_member" {
+			label = "项目"
+		}
+		acts := []integrationapi.Actor{{
+			System: "gitlab", ExternalID: strconv.FormatInt(head.MemberUserID, 10),
+			Username: head.MemberUserUsername, Role: "member",
+		}}
+		// 幂等键：成员事件没有独立 id，用「谁+加到哪+发生时间」——重投同一 webhook 不会重复通知
+		return []integrationapi.Envelope{mk(
+			fmt.Sprintf("gitlab:member:%s:%d:%s:%s", head.ObjectKind, head.MemberUserID, name, head.MemberCreatedAt),
+			integrationapi.TypeMemberAdded,
+			"你被加入 "+label+" "+name,
+			actorName(head.User)+" 把你加入了该"+label,
+			acts, nil, scope,
+			fmt.Sprintf("gitlab:member:%s:%s", head.ObjectKind, name))}, nil
 	}
 	return nil, nil
+}
+
+// unionIDs 合并多组 id（去重、忽略 0、保序）
+func unionIDs(groups ...[]int64) []int64 {
+	seen := map[int64]bool{}
+	out := make([]int64, 0, 8)
+	for _, g := range groups {
+		for _, id := range g {
+			if id <= 0 || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// participantActors 参与人（作者/受派/检视人）——非「专门点你」，所以单独一个角色
+func participantActors(ids []int64) []integrationapi.Actor {
+	out := make([]integrationapi.Actor, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, integrationapi.Actor{System: "gitlab", ExternalID: strconv.FormatInt(id, 10), Role: "participant"})
+	}
+	return out
 }
 
 // ── 小工具 ──────────────────────────────────────────────────────────────────
