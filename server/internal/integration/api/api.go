@@ -25,17 +25,74 @@ const (
 	TypeSystemTest      = "system.test"      // 连通性测试
 )
 
-// KnownTypes 目录内类型集合
-var KnownTypes = map[string]bool{
-	TypeReviewRequested: true, TypeAssigned: true, TypeMention: true, TypeCommented: true,
-	TypeFailed: true, TypeDeadline: true, TypeSucceeded: true, TypeMerged: true,
-	TypeClosed: true, TypeSystemTest: true,
+// TypeCap 语义类型目录条目：标签与默认口径由服务端持有，
+// 客户端只渲染不下定义——加类型/接新系统不需要改客户端（2026-12-17 用户拍板：
+// 差异化由连接器消化，用户只面对一套固定逻辑）。
+type TypeCap struct {
+	Type        string `json:"type"`
+	Label       string `json:"label"`
+	Desc        string `json:"desc,omitempty"`
+	DefaultPush bool   `json:"default_push"`
 }
 
+// TypeCatalog 语义类型目录（D54 §6.1；跨系统共享，system 是独立维度）。
+// 单一事实源：KnownTypes / DefaultPushTypes 由它派生。
+var TypeCatalog = []TypeCap{
+	{Type: TypeReviewRequested, Label: "要求我检视", Desc: "被加为评审人", DefaultPush: true},
+	{Type: TypeAssigned, Label: "指派给我", Desc: "被设为负责人/处理人", DefaultPush: true},
+	{Type: TypeMention, Label: "@我", Desc: "评论或正文里点到我的名字", DefaultPush: true},
+	{Type: TypeCommented, Label: "有新评论", Desc: "我参与的对象来了新评论", DefaultPush: true},
+	{Type: TypeFailed, Label: "失败", Desc: "我相关的构建/任务失败", DefaultPush: true},
+	{Type: TypeDeadline, Label: "临近截止", Desc: "截止日期临近或已超期", DefaultPush: true},
+	{Type: TypeSucceeded, Label: "已完成", Desc: "构建/任务成功", DefaultPush: false},
+	{Type: TypeMerged, Label: "已合入", Desc: "变更已合并", DefaultPush: false},
+	{Type: TypeClosed, Label: "已关闭", Desc: "对象被关闭/取消", DefaultPush: false},
+	{Type: TypeSystemTest, Label: "连通性测试", Desc: "管理端试推", DefaultPush: true},
+}
+
+// KnownTypes 目录内类型集合（由 TypeCatalog 派生）
+var KnownTypes = map[string]bool{}
+
 // DefaultPushTypes 默认推送给收件人的类型（D54 决策 6：只推「需要我动手/我关心」的）
-var DefaultPushTypes = map[string]bool{
-	TypeReviewRequested: true, TypeAssigned: true, TypeMention: true, TypeCommented: true,
-	TypeFailed: true, TypeDeadline: true, TypeSystemTest: true,
+var DefaultPushTypes = map[string]bool{}
+
+// TypeLabel 目录标签查询（未知类型回落原样）
+func TypeLabel(t string) string {
+	for _, c := range TypeCatalog {
+		if c.Type == t {
+			return c.Label
+		}
+	}
+	return t
+}
+
+func init() {
+	for _, c := range TypeCatalog {
+		KnownTypes[c.Type] = true
+		DefaultPushTypes[c.Type] = c.DefaultPush
+	}
+}
+
+// ScopeKind scope 维度说明：UI 的文案与填法由它驱动（GitLab 叫「项目」、TAPD 叫「需求目录」）
+type ScopeKind struct {
+	Key         string `json:"key"`
+	Label       string `json:"label"`
+	Placeholder string `json:"placeholder,omitempty"`
+	Match       string `json:"match"` // prefix | exact
+}
+
+// SystemCaps 系统能力描述：连接器声明「我能发哪些类型、scope 叫什么、怎么验签」，
+// 客户端据此渲染新建流程与偏好卡——加系统不改客户端。
+type SystemCaps struct {
+	System        string      `json:"system"`
+	Name          string      `json:"name"`
+	Icon          string      `json:"icon,omitempty"`
+	Kind          string      `json:"kind"` // builtin=内置连接器 | envelope=通用信封
+	Verify        []string    `json:"verify"`
+	Types         []TypeCap   `json:"types"`
+	ScopeKinds    []ScopeKind `json:"scope_kinds"`
+	NeedsInstance bool        `json:"needs_instance"`
+	Notes         []string    `json:"notes,omitempty"`
 }
 
 // Actor 收件人（外部账号；external_id 与 username 至少给一个）
@@ -195,4 +252,6 @@ type Service interface {
 	SetPref(ctx context.Context, tenantID int64, userID, system string, req SetPrefReq) (*PrefDTO, error)
 	// ── 未绑定明细（管理端）──
 	ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]UnboundDTO, error)
+	// ── 系统能力描述（客户端渲染的唯一依据）──
+	SystemCaps(ctx context.Context, tenantID int64) ([]SystemCaps, error)
 }

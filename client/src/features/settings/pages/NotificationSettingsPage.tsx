@@ -19,6 +19,7 @@ import {
   bindIntegrationIdentity,
   fetchIntegrationIdentities,
   fetchIntegrationPrefs,
+  fetchIntegrationSystems,
   saveIntegrationPref,
   unbindIntegrationIdentity,
   type IntegrationPref,
@@ -364,17 +365,6 @@ function IntegrationAccountsCard() {
   );
 }
 
-/** 语义类型清单（与服务端目录同名；只列最常用的几个，其余按「全收」） */
-const INTEGRATION_TYPES = [
-  { value: 'review_requested', label: '要求我检视' },
-  { value: 'assigned', label: '指派给我' },
-  { value: 'mention', label: '@我' },
-  { value: 'failed', label: '流水线失败' },
-  { value: 'approved', label: '已通过' },
-  { value: 'merged', label: '已合入' },
-  { value: 'closed', label: '已关闭' },
-];
-
 /**
  * 系统通知偏好卡（D54 §6.3）：按系统分开配——
  * 系统总开关 / 语义类型静音 / 项目（scope）前缀静音。缺行=全收，改一下就落库。
@@ -387,6 +377,10 @@ function IntegrationPrefsCard() {
   const [scopesDraft, setScopesDraft] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
+
+  // 类型清单与 scope 文案由服务端「系统能力描述」驱动：加系统不改这里
+  const capsQuery = useQuery({ queryKey: ['settings', 'integration-systems'], queryFn: fetchIntegrationSystems });
+  const capsOf = (system: string) => (capsQuery.data ?? []).find((c) => c.system === system);
 
   const systems = Array.from(new Set((idsQuery.data ?? []).map((r) => r.system))).sort();
   const prefOf = (system: string): IntegrationPref =>
@@ -439,12 +433,19 @@ function IntegrationPrefsCard() {
           dataSource={systems}
           renderItem={(system) => {
             const pref = prefOf(system);
+            const caps = capsOf(system);
             const draft = scopesDraft[system] ?? (pref.muted_scopes ?? []).join(', ');
+            const typeOptions = (caps?.types ?? []).map((t) => ({ value: t.type, label: t.label, title: t.desc }));
+            const scopeKind = caps?.scope_kinds?.[0];
+            const scopeLabel = scopeKind?.label ?? '范围';
+            const scopePlaceholder = scopeKind?.placeholder
+              ? `静音的${scopeLabel}（逗号分隔，前缀匹配）如 ${scopeKind.placeholder}`
+              : `静音的${scopeLabel}（逗号分隔，前缀匹配）`;
             return (
               <List.Item key={system} data-testid={`integration-pref-${system}`}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
                   <Space size={10} wrap>
-                    <Typography.Text style={{ width: 90 }}>{system}</Typography.Text>
+                    <Typography.Text style={{ width: 90 }}>{caps?.name ?? system}</Typography.Text>
                     <Switch
                       size="small"
                       checked={pref.enabled}
@@ -466,7 +467,7 @@ function IntegrationPrefsCard() {
                       style={{ minWidth: 280 }}
                       placeholder="静音的类型（留空=都收）"
                       value={pref.muted_types ?? []}
-                      options={INTEGRATION_TYPES}
+                      options={typeOptions}
                       onChange={(v) =>
                         save(system, { enabled: pref.enabled, muted_types: v, muted_scopes: pref.muted_scopes })
                       }
@@ -475,7 +476,7 @@ function IntegrationPrefsCard() {
                     <Input
                       size="small"
                       style={{ width: 300 }}
-                      placeholder="静音的项目（逗号分隔，前缀匹配）如 team-a, team-b/legacy"
+                      placeholder={scopePlaceholder}
                       value={draft}
                       onChange={(e) => setScopesDraft((prev) => ({ ...prev, [system]: e.target.value }))}
                       onBlur={() => {

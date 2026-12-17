@@ -24,6 +24,7 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("GET /api/v1/integrations/identities", authed(handleListIdentities(svc)))
 	mux.Handle("POST /api/v1/integrations/identities", authed(handleBindIdentity(svc)))
 	mux.Handle("DELETE /api/v1/integrations/identities/{system}", authed(handleUnbindIdentity(svc)))
+	mux.Handle("GET /api/v1/integrations/systems", authed(handleSystemCaps(svc)))
 	mux.Handle("GET /api/v1/integrations/prefs", authed(handleListPrefs(svc)))
 	mux.Handle("PUT /api/v1/integrations/prefs/{system}", authed(handleSetPref(svc)))
 }
@@ -144,6 +145,14 @@ func handleUnbindIdentity(svc Service) http.HandlerFunc {
 			return
 		}
 		respond(w, r, map[string]any{"ok": true}, svc.UnbindIdentity(r.Context(), tenantOf(r), actorOf(r), system))
+	}
+}
+
+// 系统能力描述：客户端渲染新建流程与偏好卡的唯一依据（加系统不发版）
+func handleSystemCaps(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.SystemCaps(r.Context(), tenantOf(r))
+		respond(w, r, items, err)
 	}
 }
 

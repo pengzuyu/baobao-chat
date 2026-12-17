@@ -106,3 +106,39 @@ export async function fetchIntegrationUnbound(system: string): Promise<Integrati
   );
   return data ?? [];
 }
+
+/** 语义类型能力（目录条目，服务端持有标签与默认口径） */
+export interface IntegrationTypeCap {
+  type: string;
+  label: string;
+  desc?: string;
+  default_push: boolean;
+}
+
+/** scope 维度说明：偏好卡的文案与填法由它驱动 */
+export interface IntegrationScopeKind {
+  key: string;
+  label: string;
+  placeholder?: string;
+  match?: string;
+}
+
+/** 系统能力描述：新建流程与偏好卡只读它——加系统不改客户端 */
+export interface IntegrationSystemCaps {
+  /** 空串=通用信封兜底（"其他系统"） */
+  system: string;
+  name: string;
+  icon?: string;
+  /** builtin=内置连接器 | envelope=通用信封 */
+  kind: 'builtin' | 'envelope' | string;
+  verify: string[];
+  types: IntegrationTypeCap[];
+  scope_kinds: IntegrationScopeKind[];
+  needs_instance: boolean;
+  notes?: string[];
+}
+
+export async function fetchIntegrationSystems(): Promise<IntegrationSystemCaps[]> {
+  const data = await http.get<IntegrationSystemCaps[] | null>(`/integrations/systems`);
+  return data ?? [];
+}

@@ -32,14 +32,23 @@ import {
   createIntegrationSource,
   fetchIntegrationSourceStats,
   fetchIntegrationSources,
+  fetchIntegrationSystems,
   fetchIntegrationUnbound,
   ingressUrl,
   rotateIntegrationSecret,
   setIntegrationSourceEnabled,
   testIntegrationSource,
   type IntegrationSource,
+  type IntegrationSystemCaps,
   type SourceSecretResp,
 } from '../api/integrations';
+
+/** 图标键 → lucide 图标 + 品牌色（认不出的键用通用 Webhook 图标，跟随主题色） */
+const SYSTEM_ICONS: Record<string, { icon: typeof Webhook; tint: string }> = {
+  gitlab: { icon: GitMerge, tint: '#FC6D26' },
+  jenkins: { icon: Wrench, tint: '#D33833' },
+  tapd: { icon: ClipboardList, tint: '#0052D9' },
+};
 
 const VERIFY_OPTIONS = [
   { value: 'token', label: '头令牌（GitLab：X-Gitlab-Token）' },
@@ -422,78 +431,22 @@ function Stat({ label, value }: { label: string; value: number }) {
   );
 }
 
-/** 事件源预设：定制化系统单独出卡（图标 + 品牌色 + 专属说明），其余走通用信封 */
-interface SourcePreset {
-  key: string;
-  name: string;
-  desc: string;
-  icon: typeof Webhook;
-  tint: string;
-  /** 内置连接器：系统标识固定、验签方式固定（GitLab 只发裸令牌头） */
-  builtin?: boolean;
-  /** 固定系统标识（自定义为空=用户填） */
-  system: string;
-  verify: string;
-  events?: string[];
-}
-
-const SOURCE_PRESETS: SourcePreset[] = [
-  {
-    key: 'gitlab',
-    name: 'GitLab',
-    desc: '内置连接器：直接认 GitLab 原生 payload，不用自己拼信封',
-    icon: GitMerge,
-    tint: '#FC6D26',
-    builtin: true,
-    system: 'gitlab',
-    verify: 'token',
-    events: ['Merge request events', 'Comments', 'Pipeline events'],
-  },
-  {
-    key: 'jenkins',
-    name: 'Jenkins',
-    desc: '走通用信封（暂无专用连接器，按 D54 信封格式推送）',
-    icon: Wrench,
-    tint: '#D33833',
-    system: 'jenkins',
-    verify: 'hmac-sha256',
-  },
-  {
-    key: 'tapd',
-    name: 'TAPD',
-    desc: '走通用信封（暂无专用连接器，按 D54 信封格式推送）',
-    icon: ClipboardList,
-    tint: '#0052D9',
-    system: 'tapd',
-    verify: 'hmac-sha256',
-  },
-  {
-    key: 'custom',
-    name: '其他系统',
-    desc: '自研 / 监控 / 任意能发 HTTP 的系统，走统一信封',
-    icon: Webhook,
-    tint: '',
-    system: '',
-    verify: 'hmac-sha256',
-  },
-];
-
 /** 通用信封最小示例（自定义/Jenkins/TAPD 用户拿去改字段即可） */
 const ENVELOPE_SAMPLE = `{
   "v": 1,
-  "id": "jenkins:build:42:failed",
+  "id": "SYSTEM:build:42:failed",
   "type": "failed",
   "subject": "构建 #42 失败",
   "summary": "release/1.2 分支构建失败",
-  "actors": [{"system": "jenkins", "external_id": "42"}],
+  "actors": [{"system": "SYSTEM", "external_id": "42"}],
   "links": [{"label": "#42", "url": "http://jenkins.corp/job/42"}],
-  "dedup_group": "jenkins:build:42"
+  "dedup_group": "SYSTEM:build:42"
 }`;
 
 /**
  * 新建事件源：先选「哪个系统」（卡片，和新建供应商同款交互），再填该系统专属表单。
- * 定制化系统（GitLab 内置连接器）只在卡上暴露它真正需要填的东西——系统标识与验签方式
- * 由连接器决定，不让用户选（选错就是一辈子 401）。
+ * 系统清单、能发哪些类型、scope 叫什么、验签方式、注意事项——全部来自服务端的
+ * 「系统能力描述」（GET /integrations/systems）。加系统只加连接器，客户端不发版。
  */
 function CreateSourceFlow(props: {
   open: boolean;
@@ -501,7 +454,8 @@ function CreateSourceFlow(props: {
   onClose: () => void;
   onCreated: (r: SourceSecretResp) => void;
 }) {
-  const [preset, setPreset] = useState<SourcePreset | null>(null);
+  const systemsQuery = useQuery({ queryKey: ['admin', 'integration-systems'], queryFn: fetchIntegrationSystems });
+  const [preset, setPreset] = useState<IntegrationSystemCaps | null>(null);
   const [system, setSystem] = useState('');
   const [instance, setInstance] = useState('');
   const [verify, setVerify] = useState('hmac-sha256');
@@ -515,10 +469,10 @@ function CreateSourceFlow(props: {
     props.onClose();
   };
 
-  const pick = (p: SourcePreset) => {
+  const pick = (p: IntegrationSystemCaps) => {
     setPreset(p);
     setSystem(p.system);
-    setVerify(p.verify);
+    setVerify(p.verify[0] ?? 'hmac-sha256');
     setInstance('');
     setRateLimit(600);
     setError('');
@@ -527,7 +481,7 @@ function CreateSourceFlow(props: {
   const submit = () => {
     const name = (preset?.system || system).trim().toLowerCase();
     if (!name) {
-      setError('请填系统标识（如 jenkins / jira）');
+      setError('请填系统标识（如 jira / sonarqube）');
       return;
     }
     setBusy(true);
@@ -542,70 +496,85 @@ function CreateSourceFlow(props: {
       .finally(() => setBusy(false));
   };
 
+  const systems = systemsQuery.data ?? [];
+
   // ── 第一步：选系统 ──
   if (!preset) {
     return (
-      <Modal open={props.open} title="新建事件源" onCancel={close} footer={null} width={720} data-testid="integration-create-modal">
+      <Modal open={props.open} title="新建事件源" onCancel={close} footer={null} width={760} data-testid="integration-create-modal">
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          选一个系统——不同系统的接入方式不同：能用内置连接器的，payload 原样推过来就行；
-          其余系统按统一信封推送（一段 JSON）。
+          选一个系统——能用内置连接器的，payload 原样推过来就行；其余系统按统一信封推送。
         </Typography.Text>
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))',
-            gap: 12,
-            marginTop: 12,
-          }}
-        >
-          {SOURCE_PRESETS.map((p) => {
-            const Icon = p.icon;
-            const taken = !!p.system && props.existing.includes(p.system);
-            return (
-              <Card
-                key={p.key}
-                size="small"
-                hoverable={!taken}
-                data-testid={`source-preset-${p.key}`}
-                onClick={() => {
-                  if (!taken) pick(p);
-                }}
-                style={{ cursor: taken ? 'not-allowed' : 'pointer', opacity: taken ? 0.55 : 1 }}
-              >
-                <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                  <span
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 8,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      background: p.tint ? `${p.tint}1a` : undefined,
-                      color: p.tint || undefined,
-                    }}
-                  >
-                    <Icon size={20} strokeWidth={1.8} />
-                  </span>
-                  <Space size={6}>
-                    <Typography.Text strong>{p.name}</Typography.Text>
-                    {p.builtin ? <Tag color="processing">内置连接器</Tag> : null}
-                    {taken ? <Tag>已配置</Tag> : null}
+        {systemsQuery.isPending ? (
+          <Typography.Text type="secondary" style={{ display: 'block', marginTop: 12 }}>
+            加载系统能力…
+          </Typography.Text>
+        ) : systemsQuery.isError ? (
+          <Alert type="error" showIcon message={errText(systemsQuery.error, '系统能力加载失败')} style={{ marginTop: 12 }} />
+        ) : (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))',
+              gap: 12,
+              marginTop: 12,
+            }}
+          >
+            {systems.map((p) => {
+              const meta = SYSTEM_ICONS[p.icon ?? ''] ?? { icon: Webhook, tint: '' };
+              const Icon = meta.icon;
+              const taken = !!p.system && props.existing.includes(p.system);
+              return (
+                <Card
+                  key={p.system || '_custom'}
+                  size="small"
+                  hoverable={!taken}
+                  data-testid={`source-preset-${p.system || 'custom'}`}
+                  onClick={() => {
+                    if (!taken) pick(p);
+                  }}
+                  style={{ cursor: taken ? 'not-allowed' : 'pointer', opacity: taken ? 0.55 : 1 }}
+                >
+                  <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                    <span
+                      style={{
+                        width: 34,
+                        height: 34,
+                        borderRadius: 8,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        background: meta.tint ? `${meta.tint}1a` : undefined,
+                        color: meta.tint || undefined,
+                      }}
+                    >
+                      <Icon size={20} strokeWidth={1.8} />
+                    </span>
+                    <Space size={6}>
+                      <Typography.Text strong>{p.name}</Typography.Text>
+                      {p.kind === 'builtin' ? <Tag color="processing">内置连接器</Tag> : null}
+                      {taken ? <Tag>已配置</Tag> : null}
+                    </Space>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {p.kind === 'builtin'
+                        ? `内置连接器：能发 ${p.types.filter((t) => t.default_push).map((t) => t.label).join('、')}`
+                        : `走通用信封：可选 ${p.types.length} 种语义类型`}
+                    </Typography.Text>
                   </Space>
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {p.desc}
-                  </Typography.Text>
-                </Space>
-              </Card>
-            );
-          })}
-        </div>
+                </Card>
+              );
+            })}
+          </div>
+        )}
       </Modal>
     );
   }
 
   // ── 第二步：该系统专属表单 ──
-  const Icon = preset.icon;
+  const meta = SYSTEM_ICONS[preset.icon ?? ''] ?? { icon: Webhook, tint: '' };
+  const Icon = meta.icon;
+  const fixedVerify = preset.verify.length <= 1;
+  const sample = ENVELOPE_SAMPLE.replaceAll('SYSTEM', preset.system || 'monitor');
   return (
     <Modal
       open={props.open}
@@ -620,8 +589,8 @@ function CreateSourceFlow(props: {
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
-              background: preset.tint ? `${preset.tint}1a` : undefined,
-              color: preset.tint || undefined,
+              background: meta.tint ? `${meta.tint}1a` : undefined,
+              color: meta.tint || undefined,
             }}
           >
             <Icon size={14} strokeWidth={1.8} />
@@ -642,7 +611,7 @@ function CreateSourceFlow(props: {
         {!preset.system ? (
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              系统标识（小写英文，事件里 actors.system 要和它一致）
+              系统标识（小写英文；事件里 actors.system 要与它一致）
             </Typography.Text>
             <Input
               value={system}
@@ -656,34 +625,42 @@ function CreateSourceFlow(props: {
             <Descriptions.Item label="系统标识">
               <Typography.Text code>{preset.system}</Typography.Text>
             </Descriptions.Item>
-            <Descriptions.Item label="验签方式">
-              {preset.verify === 'token' ? (
-                <Typography.Text>
-                  头令牌 <Typography.Text code>{preset.system === 'gitlab' ? 'X-Gitlab-Token' : 'X-BBC-Token'}</Typography.Text>
-                  （由连接器决定，不可改）
-                </Typography.Text>
-              ) : (
-                <Typography.Text>
-                  HMAC-SHA256 签名，头 <Typography.Text code>X-BBC-Signature: sha256=&lt;hex&gt;</Typography.Text>
-                </Typography.Text>
-              )}
-            </Descriptions.Item>
           </Descriptions>
         )}
 
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            实例地址（可选，卡片上标注用）
+            实例地址{preset.needs_instance ? '（GitLab 这类内置连接器建议填，链接跳转会用到）' : '（可选，卡片上标注用）'}
           </Typography.Text>
           <Input
             value={instance}
             onChange={(e) => setInstance(e.target.value)}
-            placeholder={preset.system === 'gitlab' ? 'http://gitlab.corp' : 'http://jenkins.corp'}
+            placeholder={preset.system === 'gitlab' ? 'http://gitlab.corp' : 'http://your-system.corp'}
             data-testid="integration-create-instance"
           />
         </div>
 
-        {!preset.system ? (
+        {fixedVerify ? (
+          <Descriptions size="small" column={1}>
+            <Descriptions.Item label="验签方式">
+              <Typography.Text>
+                {verify === 'token' ? '头令牌' : 'HMAC-SHA256 签名'}
+                {verify === 'token' ? (
+                  <>
+                    {' '}
+                    <Typography.Text code>{preset.system === 'gitlab' ? 'X-Gitlab-Token' : 'X-BBC-Token'}</Typography.Text>
+                  </>
+                ) : (
+                  <>
+                    {' '}
+                    <Typography.Text code>X-BBC-Signature: sha256=&lt;hex&gt;</Typography.Text>
+                  </>
+                )}
+                （由{preset.kind === 'builtin' ? '连接器' : '系统'}决定，不可改）
+              </Typography.Text>
+            </Descriptions.Item>
+          </Descriptions>
+        ) : (
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               验签方式
@@ -692,11 +669,11 @@ function CreateSourceFlow(props: {
               style={{ width: '100%' }}
               value={verify}
               onChange={setVerify}
-              options={VERIFY_OPTIONS}
+              options={VERIFY_OPTIONS.filter((o) => preset.verify.includes(o.value))}
               data-testid="integration-create-verify"
             />
           </div>
-        ) : null}
+        )}
 
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
@@ -712,43 +689,43 @@ function CreateSourceFlow(props: {
           />
         </div>
 
-        {preset.system === 'gitlab' ? (
+        {preset.notes?.length ? (
           <Alert
             type="info"
             showIcon
-            data-testid="integration-gitlab-hint"
-            message="GitLab 侧要做的两件事"
+            data-testid="integration-create-notes"
+            message={preset.kind === 'builtin' ? `${preset.name} 侧要做的事` : '推送约定'}
             description={
-              <div style={{ fontSize: 12 }}>
-                <div>
-                  ① Group → Settings → Webhooks 填本源的 Webhook 地址 + Secret token，勾选{' '}
-                  {preset.events?.join(' / ')}
-                </div>
-                <div>
-                  ② 目标地址是内网时，需实例管理员打开 Admin Area → Settings → Network →{' '}
-                  <Typography.Text code>Allow requests to the local network from webhooks and integrations</Typography.Text>
-                </div>
-              </div>
+              <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12 }}>
+                {preset.notes.map((n) => (
+                  <li key={n}>{n}</li>
+                ))}
+              </ol>
             }
           />
-        ) : (
+        ) : null}
+
+        {preset.kind !== 'builtin' ? (
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              推送格式（统一信封，actors 决定谁收）
+              推送示例（统一信封，actors 决定谁收；可用类型见下方）
             </Typography.Text>
             <Input.TextArea
               readOnly
-              value={ENVELOPE_SAMPLE.replace('jenkins', preset.system || 'monitor')}
+              value={sample}
               autoSize={{ minRows: 6, maxRows: 10 }}
               style={{ fontFamily: 'monospace', fontSize: 12 }}
               data-testid="integration-envelope-sample"
             />
-            <Button size="small" variant="text" onClick={() => copyText(ENVELOPE_SAMPLE.replace('jenkins', preset.system || 'monitor'), '示例已复制')}>
+            <Button size="small" variant="text" onClick={() => copyText(sample, '示例已复制')}>
               <Copy size={13} />
               复制示例
             </Button>
+            <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 6 }}>
+              可用类型：{preset.types.map((t) => `${t.label}(${t.type})`).join('、')}
+            </Typography.Text>
           </div>
-        )}
+        ) : null}
       </Space>
     </Modal>
   );

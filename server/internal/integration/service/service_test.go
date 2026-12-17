@@ -661,6 +661,77 @@ func TestSecretMaskMatchesPlaintextPrefix(t *testing.T) {
 	}
 }
 
+// ── 系统能力描述（加系统不发版的依据）──
+
+// 内置连接器必须给出完整能力；通用源兜底也存在（任何人都能按信封推）
+func TestSystemCapsCoverBuiltinAndGeneric(t *testing.T) {
+	h := newHarness(t)
+	caps, err := h.svc.SystemCaps(context.Background(), tenant)
+	if err != nil {
+		t.Fatalf("取能力失败: %v", err)
+	}
+	bySystem := map[string]integrationapi.SystemCaps{}
+	for _, c := range caps {
+		bySystem[c.System] = c
+	}
+	gl, ok := bySystem["gitlab"]
+	if !ok {
+		t.Fatalf("缺 gitlab 能力: %+v", caps)
+	}
+	if gl.Kind != "builtin" || len(gl.Types) == 0 || len(gl.ScopeKinds) == 0 || !gl.NeedsInstance {
+		t.Fatalf("gitlab 能力不完整: %+v", gl)
+	}
+	if gl.ScopeKinds[0].Key != "project" || gl.ScopeKinds[0].Label != "项目" {
+		t.Fatalf("scope 维度文案应由能力声明: %+v", gl.ScopeKinds)
+	}
+	if _, ok := bySystem[""]; !ok {
+		t.Fatalf("应提供通用信封兜底能力（system 为空）: %+v", caps)
+	}
+	// 能力里出现的类型必须在目录内（否则前端选了也投不出去）
+	for _, c := range caps {
+		for _, tc := range c.Types {
+			if !integrationapi.KnownTypes[tc.Type] {
+				t.Fatalf("能力声明了目录外类型 %s/%s", c.System, tc.Type)
+			}
+		}
+	}
+}
+
+// 连接器实际会发的类型，必须都在它的能力声明里——否则用户在偏好页根本静音不了
+func TestGitlabCapsCoverEverythingConnectorEmits(t *testing.T) {
+	h := newHarness(t)
+	caps, _ := h.svc.SystemCaps(context.Background(), tenant)
+	declared := map[string]bool{}
+	for _, c := range caps {
+		if c.System != "gitlab" {
+			continue
+		}
+		for _, tc := range c.Types {
+			declared[tc.Type] = true
+		}
+	}
+	// 用真实 payload 走一遍各类事件，收集实际产出的类型
+	for _, payload := range []string{
+		mrReviewerPayload, // review_requested
+		`{"object_kind":"merge_request","user":{"id":1234,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":9002,"iid":43,"title":"t","action":"merge","url":"http://gitlab.corp/p/-/merge_requests/43","author_id":5678}}`, // merged
+		`{"object_kind":"pipeline","user":{"id":5678,"username":"lisi","name":"李四"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/p"},
+		  "object_attributes":{"id":1832,"status":"failed","ref":"main","sha":"abcdef1234567890"}}`, // failed
+	} {
+		envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", h.clock.Now)
+		if err != nil {
+			t.Fatalf("归一化失败: %v", err)
+		}
+		for _, e := range envs {
+			if !declared[e.Type] {
+				t.Fatalf("连接器会发 %s，但能力声明里没有（偏好页静音不了）", e.Type)
+			}
+		}
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

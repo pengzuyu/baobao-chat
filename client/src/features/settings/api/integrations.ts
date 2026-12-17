@@ -55,3 +55,35 @@ export async function saveIntegrationPref(
 ): Promise<IntegrationPref> {
   return http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
 }
+
+/** 系统能力描述（与 admin/api/integrations.ts 同形；偏好卡只读它渲染类型与 scope 文案） */
+export interface IntegrationTypeCap {
+  type: string;
+  label: string;
+  desc?: string;
+  default_push: boolean;
+}
+
+export interface IntegrationScopeKind {
+  key: string;
+  label: string;
+  placeholder?: string;
+  match?: string;
+}
+
+export interface IntegrationSystemCaps {
+  system: string;
+  name: string;
+  icon?: string;
+  kind: string;
+  verify: string[];
+  types: IntegrationTypeCap[];
+  scope_kinds: IntegrationScopeKind[];
+  needs_instance: boolean;
+  notes?: string[];
+}
+
+export async function fetchIntegrationSystems(): Promise<IntegrationSystemCaps[]> {
+  const data = await http.get<IntegrationSystemCaps[] | null>(`/integrations/systems`);
+  return data ?? [];
+}
