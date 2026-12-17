@@ -123,6 +123,12 @@ export interface IntegrationSource {
   mine: boolean;
   /** 我能改（创建者或管理员） */
   can_manage: boolean;
+  /** 开放订阅：全公司的人都能发现并自己订阅（跨组共同关注同一系统走这条） */
+  subscribable: boolean;
+  /** 我订了没：收是自己选的，无需任何人授权 */
+  subscribed: boolean;
+  /** 有发往我所在部门、还没被接受的邀请——接受前这条连接对我不生效 */
+  invite_pending: boolean;
 }
 
 /** 建连接/轮换响应：明文 secret 只此一次（弹层展示 + 一键复制后即弃） */
@@ -189,6 +195,7 @@ export async function createIntegrationSource(p: {
   rate_limit?: number;
   audience_mode?: string;
   audience_refs?: string[];
+  subscribable?: boolean;
 }): Promise<SourceSecretResp> {
   return http.post<SourceSecretResp>(`/integrations/sources`, p);
 }
@@ -221,4 +228,44 @@ export async function fetchIntegrationSourceStats(id: number): Promise<Integrati
 export async function fetchIntegrationUnbound(id: number): Promise<IntegrationUnboundRow[]> {
   const data = await http.get<IntegrationUnboundRow[] | null>(`/integrations/sources/${id}/unbound`);
   return data ?? [];
+}
+
+/** 开放/关闭订阅（创建者或管理员）：打开后全公司可发现并自行订阅 */
+export async function setIntegrationSubscribable(id: number, open: boolean): Promise<IntegrationSource> {
+  return http.post<IntegrationSource>(`/integrations/sources/${id}/subscribable`, { open });
+}
+
+/** 订阅（收件权在自己手里）：受众里的人也能订；未开放订阅且不在受众里则 9051 */
+export async function subscribeIntegrationSource(id: number): Promise<IntegrationSource> {
+  return http.post<IntegrationSource>(`/integrations/sources/${id}/subscribe`);
+}
+
+/** 退订（幂等）：不再收这条连接的事件 */
+export async function unsubscribeIntegrationSource(id: number): Promise<void> {
+  await http.delete(`/integrations/sources/${id}/subscribe`);
+}
+
+/** 待处理的受众邀请（发往我所在部门、还没接受/拒绝） */
+export interface IntegrationInvite {
+  id: number;
+  source_id: number;
+  system: string;
+  upstream_scope?: string;
+  /** dept=部门受众邀请（须接受才生效） */
+  kind: string;
+  ref: string;
+  label: string;
+  state: string;
+  invited_by?: string;
+  created_at?: string;
+}
+
+export async function fetchIntegrationInvites(): Promise<IntegrationInvite[]> {
+  const data = await http.get<IntegrationInvite[] | null>(`/integrations/invites`);
+  return data ?? [];
+}
+
+/** 接受/拒绝：接受后这条连接的通知才投到本部门成员（谁收仍由事件 actors 决定） */
+export async function respondIntegrationInvite(id: number, accept: boolean): Promise<IntegrationInvite> {
+  return http.post<IntegrationInvite>(`/integrations/invites/${id}`, { accept });
 }

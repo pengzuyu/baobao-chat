@@ -39,6 +39,8 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	tenantID := 9_100_000_000 + time.Now().UnixNano()%1_000_000_000
 	t.Cleanup(func() {
 		for _, q := range []string{
+			`DELETE FROM public.integration_audience_grants WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_subscriptions WHERE tenant_id=$1`,
 			`DELETE FROM public.integration_events WHERE tenant_id=$1`,
 			`DELETE FROM public.integration_prefs WHERE tenant_id=$1`,
 			`DELETE FROM public.integration_unbound WHERE tenant_id=$1`,
@@ -174,8 +176,8 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 		t.Fatalf("解绑后仍查得到")
 	}
 
-	// ── 事件幂等（ON CONFLICT DO NOTHING）+ 投递计数 ──
-	ev := &Event{TenantID: tenantID, SourceSystem: sysGitlab, EventID: "gitlab:mr:88:42:review",
+	// ── 事件幂等（ON CONFLICT DO NOTHING）+ 投递计数：0017 起幂等键带连接维度 ──
+	ev := &Event{TenantID: tenantID, SourceID: grpA.ID, SourceSystem: sysGitlab, EventID: "gitlab:mr:88:42:review",
 		Type: "review_requested", Scope: []byte(`{"project":"team-a/backend"}`), ReceivedAt: now}
 	first, err := r.ClaimEvent(ctx, ev)
 	if err != nil || !first {
@@ -185,22 +187,32 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	if err != nil || second {
 		t.Fatalf("重投应幂等命中: %v %v", second, err)
 	}
-	if err := r.BumpEventStats(ctx, tenantID, sysGitlab, ev.EventID, 2, 1, 0); err != nil {
+	// 同 event_id 落在另一条连接上不算重复（0017 修的就是这里）
+	other := &Event{TenantID: tenantID, SourceID: grpB.ID, SourceSystem: sysGitlab, EventID: ev.EventID,
+		Type: "review_requested", ReceivedAt: now}
+	if fresh, err := r.ClaimEvent(ctx, other); err != nil || !fresh {
+		t.Fatalf("同 event_id 不同连接应各自认领: %v %v", fresh, err)
+	}
+	if err := r.BumpEventStats(ctx, tenantID, grpA.ID, ev.EventID, 2, 1, 0); err != nil {
 		t.Fatalf("计数: %v", err)
 	}
-	st, err := r.Stats(ctx, tenantID, sysGitlab)
+	st, err := r.Stats(ctx, tenantID, grpA.ID)
 	if err != nil {
 		t.Fatalf("统计: %v", err)
 	}
 	if st.Events != 1 || st.Delivered != 2 || st.DroppedUnbound != 1 {
 		t.Fatalf("统计不符: %+v", st)
 	}
-	if evs, err := r.ListEvents(ctx, tenantID, sysGitlab, 10); err != nil || len(evs) != 1 || evs[0].Type != "review_requested" {
+	if evs, err := r.ListEvents(ctx, tenantID, grpA.ID, 10); err != nil || len(evs) != 1 || evs[0].Type != "review_requested" {
 		t.Fatalf("事件列表不符: %+v %v", evs, err)
 	}
+	// 另一条连接的统计与列表互不相干
+	if stB, err := r.Stats(ctx, tenantID, grpB.ID); err != nil || stB.Events != 1 || stB.Delivered != 0 {
+		t.Fatalf("按连接统计串味: %+v %v", stB, err)
+	}
 
-	// 清理：7 天窗口外的事件应被删掉
-	if n, err := r.PurgeEvents(ctx, now.Add(8*24*time.Hour)); err != nil || n != 1 {
+	// 清理：7 天窗口外的事件应被删掉（两条连接各一行）
+	if n, err := r.PurgeEvents(ctx, now.Add(8*24*time.Hour)); err != nil || n != 2 {
 		t.Fatalf("过期清理应删 1 行: %d %v", n, err)
 	}
 
@@ -259,5 +271,129 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	}
 	if unb, _ = r.ListUnbound(ctx, tenantID, sysGitlab, 10); len(unb) != 0 {
 		t.Fatalf("清除后应为空: %+v", unb)
+	}
+}
+
+// TestPGIntegrationSubscriptionRepo 0017：订阅表 + 受众邀请状态（dept 待批 / uid 直接生效）
+func TestPGIntegrationSubscriptionRepo(t *testing.T) {
+	dsn := os.Getenv("BBC_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("BBC_PG_TEST_DSN 未设置，跳过 PG 集成测试")
+	}
+	ctx := context.Background()
+	pool, err := bbcpg.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("建池: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := bbcpg.Migrate(ctx, pool); err != nil {
+		t.Fatalf("迁移（应幂等）: %v", err)
+	}
+	tenantID := 9_200_000_000 + time.Now().UnixNano()%1_000_000_000
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM public.integration_audience_grants WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_subscriptions WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_sources WHERE tenant_id=$1`,
+		} {
+			_, _ = pool.Exec(ctx, q, tenantID)
+		}
+	})
+
+	r := NewPostgres(pool)
+	now := time.Now().UTC().Truncate(time.Second)
+	creator, fan := ids.NewUserID(), ids.NewUserID()
+
+	src := &Source{TenantID: tenantID, System: "jenkins", UpstreamScope: "deploy",
+		CreatorUID: creator, AudienceMode: AudienceRefs, AudienceRefs: []string{"dept:7"},
+		Verify: VerifyToken, SecretHash: "h-sub", Enabled: true, RateLimit: 600, CreatedAt: now, UpdatedAt: now}
+	if err := r.UpsertSource(ctx, src); err != nil {
+		t.Fatalf("建源: %v", err)
+	}
+
+	// 订阅：幂等、可退订、可按人反查
+	if err := r.Subscribe(ctx, tenantID, src.ID, fan, now); err != nil {
+		t.Fatalf("订阅: %v", err)
+	}
+	if err := r.Subscribe(ctx, tenantID, src.ID, fan, now); err != nil {
+		t.Fatalf("重复订阅应幂等: %v", err)
+	}
+	if subs, err := r.ListSubscribers(ctx, tenantID, src.ID); err != nil || len(subs) != 1 || subs[0] != fan {
+		t.Fatalf("订阅者不符: %+v %v", subs, err)
+	}
+	if idsOf, err := r.ListSubscriptionsOf(ctx, tenantID, fan); err != nil || len(idsOf) != 1 || idsOf[0] != src.ID {
+		t.Fatalf("我的订阅不符: %+v %v", idsOf, err)
+	}
+
+	// subscribable 开关
+	if err := r.SetSubscribable(ctx, tenantID, src.ID, true); err != nil {
+		t.Fatalf("开放订阅: %v", err)
+	}
+	if got, _ := r.GetSourceByID(ctx, tenantID, src.ID); !got.Subscribable {
+		t.Fatalf("subscribable 未回读: %+v", got)
+	}
+	if err := r.SetSubscribable(ctx, tenantID, src.ID+999999, true); err != ErrNotFound {
+		t.Fatalf("不存在的连接应 ErrNotFound: %v", err)
+	}
+
+	// 受众邀请：dept 待批 → accept；uid 直接生效；重设受众不把已拒绝冲回待批
+	g := &AudienceGrant{TenantID: tenantID, SourceID: src.ID, Kind: RefKindDept, Ref: "7", InvitedBy: creator}
+	if err := r.UpsertAudienceGrant(ctx, g); err != nil {
+		t.Fatalf("建邀请: %v", err)
+	}
+	if g.ID == 0 || g.State != GrantPending {
+		t.Fatalf("邀请初态应为 pending: %+v", g)
+	}
+	dup := &AudienceGrant{TenantID: tenantID, SourceID: src.ID, Kind: RefKindDept, Ref: "7", State: GrantPending}
+	if err := r.UpsertAudienceGrant(ctx, dup); err != nil {
+		t.Fatalf("重设受众: %v", err)
+	}
+	if dup.ID != g.ID {
+		t.Fatalf("同 (source,kind,ref) 应命中同一行: %d != %d", dup.ID, g.ID)
+	}
+	if err := r.SetGrantState(ctx, tenantID, g.ID, GrantRejected, creator, now.Add(time.Minute)); err != nil {
+		t.Fatalf("拒绝: %v", err)
+	}
+	again := &AudienceGrant{TenantID: tenantID, SourceID: src.ID, Kind: RefKindDept, Ref: "7", State: GrantPending}
+	if err := r.UpsertAudienceGrant(ctx, again); err != nil {
+		t.Fatalf("再重设受众: %v", err)
+	}
+	if again.State != GrantRejected {
+		t.Fatalf("重设受众不该把已拒绝冲回待批: %+v", again)
+	}
+
+	uidGrant := &AudienceGrant{TenantID: tenantID, SourceID: src.ID, Kind: RefKindUser, Ref: fan, State: GrantAccepted, InvitedBy: creator}
+	if err := r.UpsertAudienceGrant(ctx, uidGrant); err != nil {
+		t.Fatalf("uid 受众: %v", err)
+	}
+	grants, err := r.ListAudienceGrants(ctx, tenantID, src.ID)
+	if err != nil || len(grants) != 2 {
+		t.Fatalf("受众状态应 2 条: %+v %v", grants, err)
+	}
+	if pending, err := r.ListPendingGrants(ctx, tenantID, 10); err != nil || len(pending) != 0 {
+		t.Fatalf("无待处理邀请时应为空: %+v %v", pending, err)
+	}
+	if err := r.SetGrantState(ctx, tenantID, g.ID, GrantPending, "", now); err != nil {
+		t.Fatalf("复活邀请: %v", err)
+	}
+	if pending, err := r.ListPendingGrants(ctx, tenantID, 10); err != nil || len(pending) != 1 || pending[0].ID != g.ID {
+		t.Fatalf("待处理邀请不符: %+v %v", pending, err)
+	}
+
+	// 受众被移除 → 行删；退订 → 反查为空
+	if err := r.DeleteAudienceGrant(ctx, tenantID, src.ID, RefKindDept, "7"); err != nil {
+		t.Fatalf("删受众: %v", err)
+	}
+	if grants, _ = r.ListAudienceGrants(ctx, tenantID, src.ID); len(grants) != 1 {
+		t.Fatalf("删后应剩 1 条: %+v", grants)
+	}
+	if err := r.Unsubscribe(ctx, tenantID, src.ID, fan); err != nil {
+		t.Fatalf("退订: %v", err)
+	}
+	if subs, _ := r.ListSubscribers(ctx, tenantID, src.ID); len(subs) != 0 {
+		t.Fatalf("退订后应为空: %+v", subs)
+	}
+	if _, err := r.GetAudienceGrant(ctx, tenantID, 987654321); err != ErrNotFound {
+		t.Fatalf("不存在的邀请应 ErrNotFound: %v", err)
 	}
 }

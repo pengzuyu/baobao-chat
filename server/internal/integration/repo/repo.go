@@ -45,6 +45,7 @@ type Source struct {
 	CreatorUID     string   // 创建者 uid；''=平台级（管理端建/历史存量,全租户可见）
 	AudienceMode   string   // all 全租户可见 / refs 仅受众可见
 	AudienceRefs   []string // 受众 token：uid:<uuid> / dept:<id>
+	Subscribable   bool     // 开放订阅：全租户可发现并自行订阅
 	Verify         string
 	SecretHash     string // token 模式：sha256 hex
 	SecretPrefix   string // 明文 secret 前 4 位（仅用于卡片掩码展示，非凭据）
@@ -79,9 +80,10 @@ type Identity struct {
 	UpdatedAt    time.Time
 }
 
-// Event 事件幂等行 + 投递统计
+// Event 事件幂等行 + 投递统计（0017 起按连接聚合：同系统多连接不再互相吞事件）
 type Event struct {
 	TenantID       int64
+	SourceID       int64
 	SourceSystem   string
 	EventID        string
 	Type           string
@@ -111,6 +113,34 @@ type Unbound struct {
 	Hits        int
 	FirstSeenAt time.Time
 	LastSeenAt  time.Time
+}
+
+// 受众 token 的 kind（AudienceGrant.Kind 的取值，与 RefPrefix 对应）
+const (
+	RefKindUser = "uid"
+	RefKindDept = "dept"
+)
+
+// 受众接受状态（0017；uid 受众恒 accepted，dept 受众须被邀请方批准）
+const (
+	GrantPending  = "pending"
+	GrantAccepted = "accepted"
+	GrantRejected = "rejected"
+)
+
+// AudienceGrant 受众邀请状态（一连接·一 kind·一 ref 一条）
+type AudienceGrant struct {
+	ID          int64
+	TenantID    int64
+	SourceID    int64
+	Kind        string // dept | uid
+	Ref         string // 部门 id / uid
+	State       string // pending | accepted | rejected
+	InvitedBy   string
+	RespondedBy string
+	RespondedAt *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // Stats 每源投递统计（管理端观测）
@@ -148,11 +178,11 @@ type Repo interface {
 	// ClaimEvent 插入幂等行；已存在返 false（幂等命中，不重复投递）
 	ClaimEvent(ctx context.Context, e *Event) (bool, error)
 	// BumpEventStats 累加本次投递计数
-	BumpEventStats(ctx context.Context, tenantID int64, system, eventID string, delivered, unbound, muted int) error
-	// Stats 近 7 天统计
-	Stats(ctx context.Context, tenantID int64, system string) (*Stats, error)
+	BumpEventStats(ctx context.Context, tenantID, sourceID int64, eventID string, delivered, unbound, muted int) error
+	// Stats 近 7 天统计（按连接）
+	Stats(ctx context.Context, tenantID, sourceID int64) (*Stats, error)
 	// ListEvents 最近事件（管理端排障，limit ≤200）
-	ListEvents(ctx context.Context, tenantID int64, system string, limit int) ([]Event, error)
+	ListEvents(ctx context.Context, tenantID, sourceID int64, limit int) ([]Event, error)
 	// PurgeEvents 清理窗口外幂等行（ingest 低频调用）
 	PurgeEvents(ctx context.Context, before time.Time) (int64, error)
 
@@ -165,4 +195,25 @@ type Repo interface {
 	BumpUnbound(ctx context.Context, tenantID int64, system string, rows []Unbound, at time.Time) error
 	ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]Unbound, error)
 	ClearUnbound(ctx context.Context, tenantID int64, system, externalID string) error
+
+	// ── 订阅（0017：订阅即同意收；缺行=不订）──
+	SetSubscribable(ctx context.Context, tenantID, sourceID int64, open bool) error
+	Subscribe(ctx context.Context, tenantID, sourceID int64, userID string, at time.Time) error
+	Unsubscribe(ctx context.Context, tenantID, sourceID int64, userID string) error
+	// ListSubscribers 该连接的全部订阅者（投递时构造收件人集合）
+	ListSubscribers(ctx context.Context, tenantID, sourceID int64) ([]string, error)
+	// ListSubscriptionsOf 我订阅的连接 id
+	ListSubscriptionsOf(ctx context.Context, tenantID int64, userID string) ([]int64, error)
+
+	// ── 受众邀请状态（0017；dept 受众待批期间不投不显）──
+	// UpsertAudienceGrant 按 (tenant, source, kind, ref) 建/更新；已有行的 state 由调用方决定是否保留
+	UpsertAudienceGrant(ctx context.Context, g *AudienceGrant) error
+	DeleteAudienceGrant(ctx context.Context, tenantID, sourceID int64, kind, ref string) error
+	ListAudienceGrants(ctx context.Context, tenantID, sourceID int64) ([]AudienceGrant, error)
+	GetAudienceGrant(ctx context.Context, tenantID, id int64) (*AudienceGrant, error)
+	SetGrantState(ctx context.Context, tenantID, id int64, state, responderID string, at time.Time) error
+	// ListPendingGrants 全租户待处理邀请（管理端/代拟人处理队列）
+	ListPendingGrants(ctx context.Context, tenantID int64, limit int) ([]AudienceGrant, error)
+	// ListAudienceGrantsOfTenant 全租户受众状态（列连接的可见性判定用，避免逐连接查询）
+	ListAudienceGrantsOfTenant(ctx context.Context, tenantID int64) ([]AudienceGrant, error)
 }

@@ -7,6 +7,8 @@
  * - 建连接与轮换 secret 后弹「只显示一次」的明文 + 该连接的 webhook 地址（GitLab 用内置连接器路由）
  * - 试推：服务端按连接造一条示例事件走同一管道，回显投递人数 / 幂等命中 / 类型门禁
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
+ * - 订阅（0017）：创建者开「开放订阅」→ 全公司可发现、自己订自己收；受众里被点名的部门
+ *   要先在「待处理邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
  * 六态：loading 文本 / error 重试 / empty「还没有配置任何外部系统」
  */
 
@@ -31,6 +33,8 @@ import {
 } from 'antd';
 import {
   ArrowLeft,
+  BellRing,
+  Check,
   ClipboardList,
   Copy,
   GitMerge,
@@ -47,8 +51,14 @@ import { fetchAllDirectoryUsers, fetchOrgTree } from '../../contacts/api/contact
 import type { DeptNode } from '../../admin/api/admin';
 import {
   createIntegrationSource,
+  fetchIntegrationInvites,
   fetchIntegrationSourceStats,
+  respondIntegrationInvite,
   setIntegrationAudience,
+  setIntegrationSubscribable,
+  subscribeIntegrationSource,
+  unsubscribeIntegrationSource,
+  type IntegrationInvite,
   fetchIntegrationSources,
   fetchIntegrationSystems,
   fetchIntegrationUnbound,
@@ -107,7 +117,12 @@ export function IntegrationSourcesPage() {
   const [shareFor, setShareFor] = useState<IntegrationSource | null>(null);
   const [busy, setBusy] = useState('');
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ['integration-sources'] });
+  const invites = useQuery({ queryKey: ['integration-invites'], queryFn: fetchIntegrationInvites });
+
+  const invalidate = () => {
+    void qc.invalidateQueries({ queryKey: ['integration-sources'] });
+    void qc.invalidateQueries({ queryKey: ['integration-invites'] });
+  };
 
   const stats = useQuery({
     queryKey: ['integration-stats', statsFor?.id],
@@ -136,6 +151,43 @@ export function IntegrationSourcesPage() {
         return invalidate();
       })
       .catch((e) => message.error(errText(e, '操作失败')))
+      .finally(() => setBusy(''));
+  };
+
+  const doSubscribe = (src: IntegrationSource, on: boolean) => {
+    setBusy(`sub:${src.id}`);
+    void (on ? subscribeIntegrationSource(src.id) : unsubscribeIntegrationSource(src.id))
+      .then(() => {
+        message.success(
+          on ? '已订阅：这条连接的通知会投到你的通知中心' : '已退订：不再收这条连接的通知',
+        );
+        return invalidate();
+      })
+      .catch((e) => message.error(errText(e, on ? '订阅失败' : '退订失败')))
+      .finally(() => setBusy(''));
+  };
+
+  const doSubscribable = (src: IntegrationSource, open: boolean) => {
+    setBusy(`subable:${src.id}`);
+    void setIntegrationSubscribable(src.id, open)
+      .then(() => {
+        message.success(open ? '已开放订阅：全公司都能发现并自己订阅' : '已关闭订阅：只有受众能看到');
+        return invalidate();
+      })
+      .catch((e) => message.error(errText(e, '操作失败')))
+      .finally(() => setBusy(''));
+  };
+
+  const inviteRows = invites.data ?? [];
+
+  const doRespond = (inv: IntegrationInvite, accept: boolean) => {
+    setBusy(`invite:${inv.id}`);
+    void respondIntegrationInvite(inv.id, accept)
+      .then(() => {
+        message.success(accept ? `已接受：${inv.label} 的通知会投给本部门成员` : '已拒绝：这条连接对你不生效');
+        return invalidate();
+      })
+      .catch((e) => message.error(errText(e, '处理失败')))
       .finally(() => setBusy(''));
   };
 
@@ -181,6 +233,53 @@ export function IntegrationSourcesPage() {
         </Button>
       </Flex>
 
+      {inviteRows.length ? (
+        <Card
+          size="small"
+          style={{ marginBottom: 12 }}
+          data-testid="integration-invites"
+          title={
+            <Space size={6}>
+              <BellRing size={15} aria-hidden />
+              待处理的邀请（{inviteRows.length}）
+            </Space>
+          }
+        >
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            有人把下面这些连接分享给了你所在的部门。接受之后，这条连接才会出现在列表里、通知才会投到本部门成员；
+            不接受就当作没这回事。
+          </Typography.Text>
+          <Space direction="vertical" size={8} style={{ marginTop: 10, width: '100%' }}>
+            {inviteRows.map((inv) => (
+              <Flex key={inv.id} align="center" justify="space-between" gap={8} wrap>
+                <Typography.Text style={{ fontSize: 13 }}>
+                  {inv.label}
+                  <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                    {inv.invited_by ? `${inv.invited_by} 邀请` : ''}
+                    {inv.created_at ? ` · ${new Date(inv.created_at).toLocaleDateString()}` : ''}
+                  </Typography.Text>
+                </Typography.Text>
+                <Space size={6}>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    loading={busy === `invite:${inv.id}`}
+                    onClick={() => doRespond(inv, true)}
+                    data-testid="integration-invite-accept"
+                  >
+                    <Check size={14} />
+                    接受
+                  </Button>
+                  <Button size="small" variant="text" onClick={() => doRespond(inv, false)}>
+                    拒绝
+                  </Button>
+                </Space>
+              </Flex>
+            ))}
+          </Space>
+        </Card>
+      ) : null}
+
       {list.isPending ? (
         <Typography.Text type="secondary">加载中…</Typography.Text>
       ) : list.isError ? (
@@ -212,6 +311,8 @@ export function IntegrationSourcesPage() {
               onTest={() => doTest(s)}
               onStats={() => setStatsFor(s)}
               onShare={() => setShareFor(s)}
+              onSubscribe={(on) => doSubscribe(s, on)}
+              onSubscribable={(open) => doSubscribable(s, open)}
             />
           ))}
         </Space>
@@ -307,6 +408,8 @@ function SourceCard(props: {
   onTest: () => void;
   onStats: () => void;
   onShare: () => void;
+  onSubscribe: (on: boolean) => void;
+  onSubscribable: (open: boolean) => void;
 }) {
   const { src, busy } = props;
   const url = ingressUrl(src.system);
@@ -326,6 +429,8 @@ function SourceCard(props: {
           ) : (
             <Tag color="purple">平台级</Tag>
           )}
+          {src.subscribed ? <Tag color="green">已订阅</Tag> : null}
+          {src.invite_pending ? <Tag color="orange">待接受</Tag> : null}
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {src.instance || '未填实例地址'}
           </Typography.Text>
@@ -334,6 +439,17 @@ function SourceCard(props: {
       extra={
         src.can_manage ? (
           <Space size={6}>
+            <Space size={4} data-testid="integration-subscribable-ctl">
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                开放订阅
+              </Typography.Text>
+              <Switch
+                size="small"
+                checked={src.subscribable}
+                loading={busy === `subable:${src.id}`}
+                onChange={props.onSubscribable}
+              />
+            </Space>
             <Switch
               size="small"
               checked={src.enabled}
@@ -348,6 +464,17 @@ function SourceCard(props: {
             <Button size="small" variant="text" onClick={props.onStats}>
               统计
             </Button>
+            {src.subscribable || src.subscribed ? (
+              <Button
+                size="small"
+                variant="text"
+                loading={busy === `sub:${src.id}`}
+                onClick={() => props.onSubscribe(!src.subscribed)}
+                data-testid="integration-subscribe-btn"
+              >
+                {src.subscribed ? '退订' : '订阅'}
+              </Button>
+            ) : null}
             <Button size="small" variant="text" onClick={props.onShare} data-testid="integration-share-btn">
               <Share2 size={14} />
               分享
@@ -365,12 +492,24 @@ function SourceCard(props: {
           </Space>
         ) : (
           <Space size={6}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              创建者或管理员才能操作
-            </Typography.Text>
             <Button size="small" variant="text" onClick={props.onStats}>
               统计
             </Button>
+            {src.subscribable || src.subscribed ? (
+              <Button
+                size="small"
+                variant={src.subscribed ? 'text' : 'secondary'}
+                loading={busy === `sub:${src.id}`}
+                onClick={() => props.onSubscribe(!src.subscribed)}
+                data-testid="integration-subscribe-btn"
+              >
+                {src.subscribed ? '退订' : '订阅'}
+              </Button>
+            ) : (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                创建者或管理员才能操作
+              </Typography.Text>
+            )}
           </Space>
         )
       }
@@ -397,6 +536,17 @@ function SourceCard(props: {
                   <Tag key={ref}>{ref.startsWith('dept:') ? `部门 ${ref.slice(5)}` : '指定成员'}</Tag>
                 ))
               : null}
+          </Space>
+        </Descriptions.Item>
+        <Descriptions.Item label="订阅">
+          <Space size={6} wrap>
+            <Tag color={src.subscribable ? 'cyan' : 'default'}>{src.subscribable ? '开放订阅' : '不开放订阅'}</Tag>
+            {src.subscribed ? <Tag color="green">我已订阅</Tag> : null}
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {src.subscribable
+                ? '全公司可发现，订阅后收 push/tag/release/deploy 这类「按项目推送」的事件'
+                : '只有受众能看到；推送类事件需订阅才有收件人'}
+            </Typography.Text>
           </Space>
         </Descriptions.Item>
         <Descriptions.Item label="限流">{src.rate_limit ? `${src.rate_limit} 次/分` : '默认 600 次/分'}</Descriptions.Item>
@@ -640,6 +790,7 @@ function CreateSourceFlow(props: {
   const [scope, setScope] = useState('');
   const [verify, setVerify] = useState('hmac-sha256');
   const [rateLimit, setRateLimit] = useState<number | null>(600);
+  const [subscribable, setSubscribable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -656,6 +807,7 @@ function CreateSourceFlow(props: {
     setInstance('');
     setScope('');
     setRateLimit(600);
+    setSubscribable(false);
     setError('');
   };
 
@@ -673,6 +825,7 @@ function CreateSourceFlow(props: {
       upstream_scope: scope.trim(),
       verify,
       rate_limit: rateLimit ?? 600,
+      subscribable,
     })
       .then((r) => {
         message.success('事件源已创建，记得保存下面的 Secret');
@@ -885,6 +1038,19 @@ function CreateSourceFlow(props: {
             data-testid="integration-create-ratelimit"
           />
         </div>
+
+        <Flex align="center" justify="space-between" gap={8} data-testid="integration-create-subscribable">
+          <div>
+            <Typography.Text style={{ fontSize: 13 }}>开放订阅</Typography.Text>
+            <div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                打开后全公司都能发现这条连接、自己订阅；「push / tag / release / deploy」这类按项目推送的事件
+                只有订阅者会收到（创建者也是订阅了才收）。
+              </Typography.Text>
+            </div>
+          </div>
+          <Switch checked={subscribable} onChange={setSubscribable} />
+        </Flex>
 
         {preset.notes?.length ? (
           <Alert

@@ -64,8 +64,8 @@ type Options struct {
 	Audit func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error
 	// IsAdmin 是否管理员（D54 分享模型：管理员看全部连接、跨创建者管；nil=全部当非管理员）
 	IsAdmin func(ctx context.Context, tenantID int64, userID string) bool
-	// MyDeptIDs 用户所属部门 id 集合（解析受众 dept: token；nil=部门受众不展开）
-	MyDeptIDs func(ctx context.Context, tenantID int64, userID string) ([]int64, error)
+	// MyDeptChain 用户所属部门 ∪ 祖先链（解析受众 dept: token——父部门受众要能覆盖子部门成员，也要能从子部门反查父部门；nil=部门受众不展开）
+	MyDeptChain func(ctx context.Context, tenantID int64, userID string) ([]int64, error)
 }
 
 func (o *Options) fillDefaults() {
@@ -283,7 +283,11 @@ func validate(env *integrationapi.Envelope, system string) []string {
 	if len([]rune(env.Summary)) > maxSummaryRunes {
 		bad = append(bad, "summary")
 	}
-	if len(env.Actors) == 0 || len(env.Actors) > maxActors {
+	// 订阅类事件（push/tag/release/deploy）收件人来自订阅表，信封不需要 actors
+	if !integrationapi.NeedsSubscription(env.Type) && len(env.Actors) == 0 {
+		bad = append(bad, "actors")
+	}
+	if len(env.Actors) > maxActors {
 		bad = append(bad, "actors")
 	}
 	for _, a := range env.Actors {
@@ -325,7 +329,7 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 	scopeJSON, _ := json.Marshal(env.Scope)
 
 	fresh, err := s.repo.ClaimEvent(ctx, &integrationrepo.Event{
-		TenantID: tenantID, SourceSystem: src.System, EventID: env.DedupKey,
+		TenantID: tenantID, SourceID: src.ID, SourceSystem: src.System, EventID: env.DedupKey,
 		Type: env.Type, Scope: scopeJSON, ReceivedAt: now,
 	})
 	if err != nil {
@@ -343,13 +347,28 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 		out.Note = "类型不在目录内（" + env.Type + "），未投递"
 		return out, nil
 	}
-	// 订阅类事件没有 actors（payload 只有操作人），得有订阅表才算得出收件人（P3 落地）
+	// 收件人：actor 类事件按 actors 映射并收敛到「自己同意/被同意」的范围；
+	// 订阅类事件（push/tag/release/deploy）payload 只有操作人，收件人=订阅者（0017）
+	var uids []string
+	var unboundRows []integrationrepo.Unbound
 	if integrationapi.NeedsSubscription(env.Type) {
-		out.Note = "订阅类事件（" + env.Type + "）：尚无订阅记录，未投递"
-		return out, nil
+		subs, err := s.repo.ListSubscribers(ctx, tenantID, src.ID)
+		if err != nil {
+			return nil, err
+		}
+		uids = subs
+		if len(uids) == 0 {
+			out.Note = "订阅类事件（" + env.Type + "）：该连接暂无订阅者，未投递"
+			return out, nil
+		}
+	} else {
+		uids, unboundRows = s.resolveActors(ctx, tenantID, env.Actors)
+		var dropped int
+		uids, dropped = s.restrictRecipients(ctx, tenantID, src, uids)
+		if dropped > 0 {
+			out.Note = strconv.Itoa(dropped) + " 位收件人未订阅该连接（订阅或受众接受后才投）"
+		}
 	}
-
-	uids, unboundRows := s.resolveActors(ctx, tenantID, env.Actors)
 	out.DroppedUnbound = len(unboundRows)
 	if len(unboundRows) > 0 {
 		// 登记未绑定账号，管理端才能说清「少的是谁」（D54 §7.3）
@@ -360,7 +379,8 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 	prefs := s.prefsOf(ctx, tenantID, uids, src.System)
 	confirm := ""
 	for _, uid := range uids {
-		// 类型口径按人判：有显式开关用开关，没有就用目录默认（D54 P1 三态）
+		// 类型口径按人判：有显式开关用开关，没有就用目录默认（D54 P1 三态）。
+		// 订阅类事件的默认口径是「收」——订阅就是同意，订完还得再逐个开类型等于白订
 		if !wantsType(prefs[uid], env.Type) {
 			out.DroppedMuted++
 			continue
@@ -384,9 +404,12 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 		out.Delivered++
 	}
 	if confirm != "" {
-		out.Note = "部分投递失败: " + confirm
+		if out.Note != "" {
+			out.Note += "；"
+		}
+		out.Note += "部分投递失败: " + confirm
 	}
-	if err := s.repo.BumpEventStats(ctx, tenantID, src.System, env.DedupKey, out.Delivered, out.DroppedUnbound, out.DroppedMuted); err != nil {
+	if err := s.repo.BumpEventStats(ctx, tenantID, src.ID, env.DedupKey, out.Delivered, out.DroppedUnbound, out.DroppedMuted); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -421,6 +444,74 @@ func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []in
 	}
 	sort.Strings(out)
 	return out, unbound
+}
+
+// restrictRecipients 把 actors 映射出的收件人收敛到「自己同意或被同意」的范围（0017）。
+//
+// 授权模型（用户拍板）：订阅（opt-in，收是自己选的，无需任何人批）+ 邀请-接受
+// （dept: 受众只在你所在部门、且你已接受后才生效）。唯一不允许的是创建者单方面
+// 把一群人塞进收件人范围——所以 uid: 受众直接生效（只针对本人），dept: 必须 accepted。
+//
+// 平台级连接（creator 为空，管理员建的全租户通道）不收敛，保持 0017 前的行为。
+func (s *Service) restrictRecipients(ctx context.Context, tenantID int64, src *integrationrepo.Source, uids []string) ([]string, int) {
+	if len(uids) == 0 || src.CreatorUID == "" {
+		return uids, 0
+	}
+	allowed := map[string]bool{src.CreatorUID: true}
+	if subs, err := s.repo.ListSubscribers(ctx, tenantID, src.ID); err == nil {
+		for _, u := range subs {
+			allowed[u] = true
+		}
+	}
+	grants, err := s.repo.ListAudienceGrants(ctx, tenantID, src.ID)
+	if err != nil {
+		return uids, 0 // 存储故障时宁可按老口径投，也不静默吞通知
+	}
+	deptIDs := make([]int64, 0, len(grants))
+	for _, g := range grants {
+		switch {
+		case g.Kind == integrationrepo.RefKindUser && g.State != integrationrepo.GrantRejected:
+			allowed[g.Ref] = true
+		case g.Kind == integrationrepo.RefKindDept && g.State == integrationrepo.GrantAccepted:
+			if id, err := strconv.ParseInt(g.Ref, 10, 64); err == nil {
+				deptIDs = append(deptIDs, id)
+			}
+		}
+	}
+	out := make([]string, 0, len(uids))
+	for _, uid := range uids {
+		if allowed[uid] {
+			out = append(out, uid)
+			continue
+		}
+		if len(deptIDs) > 0 {
+			if chain, err := s.deptChain(ctx, tenantID, uid); err == nil && intersects(chain, deptIDs) {
+				out = append(out, uid)
+				continue
+			}
+		}
+	}
+	return out, len(uids) - len(out)
+}
+
+func containsInt(list []int64, v int64) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func intersects(a, b []int64) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // prefsOf 批量取收件人订阅偏好（缺行=nil=全收；一次请求内每系统最多查 N 人）
@@ -509,17 +600,41 @@ func (s *Service) ListSources(ctx context.Context, tenantID int64, userID string
 		return nil, err
 	}
 	admin := s.isAdmin(ctx, tenantID, userID)
-	depts, _ := s.myDepts(ctx, tenantID, userID)
+	depts, _ := s.deptChain(ctx, tenantID, userID)
+	subs := map[int64]bool{}
+	if ids, err := s.repo.ListSubscriptionsOf(ctx, tenantID, userID); err == nil {
+		for _, id := range ids {
+			subs[id] = true
+		}
+	}
+	pending := map[int64]bool{}  // 该连接有待处理邀请（管理员提示去处理）
+	accepted := map[int64][]int64{} // 连接 → 已接受 dept（可见性判定）
+	grants, _ := s.repo.ListAudienceGrantsOfTenant(ctx, tenantID)
+	for _, g := range grants {
+		if g.State == integrationrepo.GrantPending {
+			pending[g.SourceID] = true
+		}
+	}
+	for _, g := range grants {
+		if g.Kind == integrationrepo.RefKindDept && g.State == integrationrepo.GrantAccepted {
+			if id, err := strconv.ParseInt(g.Ref, 10, 64); err == nil {
+				accepted[g.SourceID] = append(accepted[g.SourceID], id)
+			}
+		}
+	}
 	out := make([]integrationapi.SourceDTO, 0, len(rows))
 	for i := range rows {
 		src := &rows[i]
 		mine := src.CreatorUID != "" && src.CreatorUID == userID
-		if !admin && !mine && !visibleTo(src, userID, depts) {
+		// 开放订阅的连接对全租户可见——跨组共同关注同一业务系统的通知，靠这条发现并自助订阅
+		if !admin && !mine && !src.Subscribable && !visibleTo(src, userID, depts, accepted[src.ID]) {
 			continue
 		}
 		dto := toSourceDTO(src)
 		dto.Mine = mine
 		dto.CanManage = admin || mine
+		dto.Subscribed = subs[src.ID]
+		dto.InvitePending = pending[src.ID]
 		out = append(out, dto)
 	}
 	return out, nil
@@ -554,15 +669,20 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
 		UpstreamScope: normalizeScope(req.UpstreamScope),
 		CreatorUID:    operatorID, AudienceMode: mode, AudienceRefs: refs,
-		Verify: verify, SecretHash: hashSecret(secret), SecretPrefix: prefixOf(secret), Enabled: true, RateLimit: rateLimit,
+		Subscribable: req.Subscribable,
+		Verify:       verify, SecretHash: hashSecret(secret), SecretPrefix: prefixOf(secret), Enabled: true, RateLimit: rateLimit,
 	}
 	if err := s.repo.UpsertSource(ctx, src); err != nil {
+		return nil, err
+	}
+	if err := s.syncGrants(ctx, tenantID, src, operatorID); err != nil {
 		return nil, err
 	}
 	dto := toSourceDTO(src)
 	dto.Mine, dto.CanManage = true, true
 	s.audit(ctx, tenantID, operatorID, "integration.source.create", sourceTarget(src), map[string]any{
 		"verify": verify, "upstream_scope": src.UpstreamScope, "audience_mode": mode, "audience": len(refs),
+		"subscribable": src.Subscribable,
 	})
 	return &integrationapi.SourceSecretResp{Source: dto, Secret: secret}, nil
 }
@@ -581,6 +701,9 @@ func (s *Service) UpdateAudience(ctx context.Context, tenantID int64, operatorID
 		return nil, s.wrapSourceErr(err, id, "")
 	}
 	src.AudienceMode, src.AudienceRefs = mode, refs
+	if err := s.syncGrants(ctx, tenantID, src, operatorID); err != nil {
+		return nil, err
+	}
 	dto := toSourceDTO(src)
 	dto.CanManage = true
 	if src.CreatorUID == operatorID {
@@ -626,6 +749,26 @@ func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operator
 	return nil
 }
 
+// SetSubscribable 开放/关闭订阅（创建者或管理员）：开放后全租户可发现并自助订阅，
+// 这是跨组共同关注同一系统通知的通道，不需要任何人批；关掉不影响已订阅的人。
+func (s *Service) SetSubscribable(ctx context.Context, tenantID int64, operatorID string, id int64, open bool) (*integrationapi.SourceDTO, error) {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.SetSubscribable(ctx, tenantID, id, open); err != nil {
+		return nil, s.wrapSourceErr(err, id, "")
+	}
+	src.Subscribable = open
+	dto := toSourceDTO(src)
+	dto.CanManage = true
+	if src.CreatorUID == operatorID {
+		dto.Mine = true
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.subscribable", sourceTarget(src), map[string]any{"open": open})
+	return &dto, nil
+}
+
 // TestEvent 发一条 system.test 走完整管道（不依赖外部系统推）
 func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID string, id int64) (*integrationapi.IngestResult, error) {
 	src, err := s.mustManage(ctx, tenantID, operatorID, id)
@@ -658,14 +801,13 @@ func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID stri
 	return s.deliver(ctx, tenantID, src, env)
 }
 
-// SourceStats 投递统计（近 7 天 + 最近事件；统计口径=该系统全部连接合计）
+// SourceStats 投递统计（近 7 天 + 最近事件；统计口径=这条连接，0017 前是整系统合计）
 func (s *Service) SourceStats(ctx context.Context, tenantID int64, userID string, id int64) (*integrationapi.SourceStats, error) {
 	src, err := s.mustManage(ctx, tenantID, userID, id)
 	if err != nil {
 		return nil, err
 	}
-	system := src.System
-	st, err := s.repo.Stats(ctx, tenantID, system)
+	st, err := s.repo.Stats(ctx, tenantID, src.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -673,7 +815,7 @@ func (s *Service) SourceStats(ctx context.Context, tenantID int64, userID string
 		Events: st.Events, Delivered: st.Delivered,
 		DroppedUnbound: st.DroppedUnbound, DroppedMuted: st.DroppedMuted,
 	}
-	rows, err := s.repo.ListEvents(ctx, tenantID, system, 20)
+	rows, err := s.repo.ListEvents(ctx, tenantID, src.ID, 20)
 	if err == nil {
 		for _, e := range rows {
 			out.Recent = append(out.Recent, integrationapi.EventDTO{
@@ -686,6 +828,178 @@ func (s *Service) SourceStats(ctx context.Context, tenantID int64, userID string
 }
 
 // ── 用户端 ──────────────────────────────────────────────────────────────────
+
+// ── 订阅（0017）──
+
+// Subscribe 订阅一条连接：收件权在自己手里，不需要创建者批（跨组共看同一系统通知靠这条）
+func (s *Service) Subscribe(ctx context.Context, tenantID int64, userID string, id int64) (*integrationapi.SourceDTO, error) {
+	src, err := s.repo.GetSourceByID(ctx, tenantID, id)
+	if err != nil {
+		return nil, s.wrapSourceErr(err, id, "")
+	}
+	admin := s.isAdmin(ctx, tenantID, userID)
+	mine := src.CreatorUID != "" && src.CreatorUID == userID
+	depts, _ := s.deptChain(ctx, tenantID, userID)
+	grants, _ := s.repo.ListAudienceGrants(ctx, tenantID, id)
+	if !admin && !mine && !src.Subscribable && !visibleTo(src, userID, depts, acceptedDeptsOf(grants)) {
+		return nil, errx.New(errx.CodePermPointDenied, "这条连接没有开放订阅："+src.Label())
+	}
+	if err := s.repo.Subscribe(ctx, tenantID, id, userID, s.opts.Now()); err != nil {
+		return nil, err
+	}
+	dto := toSourceDTO(src)
+	dto.Mine, dto.CanManage, dto.Subscribed = mine, admin || mine, true
+	return &dto, nil
+}
+
+// Unsubscribe 退订（幂等）
+func (s *Service) Unsubscribe(ctx context.Context, tenantID int64, userID string, id int64) error {
+	return s.repo.Unsubscribe(ctx, tenantID, id, userID)
+}
+
+// ── 受众邀请（0017）──
+
+// syncGrants 把受众 refs 同步成邀请行：uid: 直接生效；dept: 创建者在那个部门里
+// 就直接生效（自己的部门自己有数），否则记 pending 等被邀请方接受。
+func (s *Service) syncGrants(ctx context.Context, tenantID int64, src *integrationrepo.Source, operatorID string) error {
+	if src.ID == 0 {
+		return nil
+	}
+	creatorChain, _ := s.deptChain(ctx, tenantID, src.CreatorUID)
+	existing := map[string]integrationrepo.AudienceGrant{}
+	if rows, err := s.repo.ListAudienceGrants(ctx, tenantID, src.ID); err == nil {
+		for _, g := range rows {
+			existing[g.Kind+"|"+g.Ref] = g
+		}
+	}
+	want := map[string]bool{}
+	for _, raw := range src.AudienceRefs {
+		k, r, ok := splitAudienceRef(raw)
+		if !ok {
+			continue
+		}
+		key := k + "|" + r
+		want[key] = true
+		if _, ok := existing[key]; ok {
+			continue
+		}
+		state := integrationrepo.GrantAccepted
+		if k == integrationrepo.RefKindDept {
+			if id, err := strconv.ParseInt(r, 10, 64); err != nil || !contains(creatorChain, id) {
+				state = integrationrepo.GrantPending
+			}
+		}
+		g := &integrationrepo.AudienceGrant{
+			TenantID: tenantID, SourceID: src.ID, Kind: k, Ref: r,
+			State: state, InvitedBy: operatorID,
+		}
+		if err := s.repo.UpsertAudienceGrant(ctx, g); err != nil {
+			return err
+		}
+	}
+	for key, g := range existing {
+		if want[key] {
+			continue
+		}
+		if err := s.repo.DeleteAudienceGrant(ctx, tenantID, src.ID, g.Kind, g.Ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func splitAudienceRef(ref string) (kind, value string, ok bool) {
+	switch {
+	case strings.HasPrefix(ref, integrationrepo.RefPrefixUser):
+		return integrationrepo.RefKindUser, strings.TrimPrefix(ref, integrationrepo.RefPrefixUser), true
+	case strings.HasPrefix(ref, integrationrepo.RefPrefixDept):
+		return integrationrepo.RefKindDept, strings.TrimPrefix(ref, integrationrepo.RefPrefixDept), true
+	}
+	return "", "", false
+}
+
+func contains(ids []int64, want int64) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ListInvites 待处理的受众邀请：管理员看全租户（dept 邀请要有人代表部门点头）；
+// 非管理员无待办（uid 受众对他本人直接生效，不需要同意）
+func (s *Service) ListInvites(ctx context.Context, tenantID int64, userID string) ([]integrationapi.InviteDTO, error) {
+	rows, err := s.repo.ListPendingGrants(ctx, tenantID, 100)
+	if err != nil {
+		return nil, err
+	}
+	admin := s.isAdmin(ctx, tenantID, userID)
+	out := make([]integrationapi.InviteDTO, 0, len(rows))
+	for i := range rows {
+		// 普通成员只看得到发往自己部门的邀请（管理员看全量，便于代部门处理）
+		if !admin && !s.grantMine(ctx, tenantID, userID, &rows[i]) {
+			continue
+		}
+		out = append(out, s.inviteDTO(ctx, tenantID, &rows[i]))
+	}
+	return out, nil
+}
+
+// grantMine 这条待处理邀请是不是发给我的部门（被邀请方自己就能点头，不用等管理员）
+func (s *Service) grantMine(ctx context.Context, tenantID int64, userID string, g *integrationrepo.AudienceGrant) bool {
+	if g.Kind != integrationrepo.RefKindDept {
+		return false
+	}
+	deptID, err := strconv.ParseInt(g.Ref, 10, 64)
+	if err != nil {
+		return false
+	}
+	chain, _ := s.deptChain(ctx, tenantID, userID)
+	return containsInt(chain, deptID)
+}
+
+// RespondInvite 接受/拒绝邀请（管理员代部门处置）
+func (s *Service) RespondInvite(ctx context.Context, tenantID int64, userID string, grantID int64, accept bool) (*integrationapi.InviteDTO, error) {
+	g, err := s.repo.GetAudienceGrant(ctx, tenantID, grantID)
+	if err != nil {
+		return nil, errx.New(errx.CodeNotFound, "邀请不存在")
+	}
+	if g.State != integrationrepo.GrantPending {
+		return nil, errx.New(errx.CodeIntegrationInviteHandled, "这条邀请已经处理过了")
+	}
+	if !s.isAdmin(ctx, tenantID, userID) && !s.grantMine(ctx, tenantID, userID, g) {
+		return nil, errx.New(errx.CodePermPointDenied, "这条邀请不是发给你的部门")
+	}
+	state := integrationrepo.GrantRejected
+	if accept {
+		state = integrationrepo.GrantAccepted
+	}
+	if err := s.repo.SetGrantState(ctx, tenantID, grantID, state, userID, s.opts.Now()); err != nil {
+		return nil, errx.New(errx.CodeNotFound, "邀请不存在")
+	}
+	s.audit(ctx, tenantID, userID, "integration.grant."+state, "source#"+strconv.FormatInt(g.SourceID, 10), map[string]any{
+		"grant": grantID, "kind": g.Kind, "ref": g.Ref,
+	})
+	dto := s.inviteDTO(ctx, tenantID, g)
+	dto.State = state
+	return &dto, nil
+}
+
+func (s *Service) inviteDTO(ctx context.Context, tenantID int64, g *integrationrepo.AudienceGrant) integrationapi.InviteDTO {
+	dto := integrationapi.InviteDTO{
+		ID: g.ID, SourceID: g.SourceID, Kind: g.Kind, Ref: g.Ref, State: g.State,
+		InvitedBy: g.InvitedBy, CreatedAt: g.CreatedAt.Format(time.RFC3339),
+	}
+	if src, err := s.repo.GetSourceByID(ctx, tenantID, g.SourceID); err == nil {
+		dto.System, dto.UpstreamScope = src.System, src.UpstreamScope
+		dto.Label = src.Label()
+	}
+	if dto.Label == "" {
+		dto.Label = "连接 #" + strconv.FormatInt(g.SourceID, 10)
+	}
+	return dto
+}
 
 // ListIdentities 我的绑定
 func (s *Service) ListIdentities(ctx context.Context, tenantID int64, userID string) ([]integrationapi.IdentityDTO, error) {
@@ -756,6 +1070,7 @@ func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 		ID: s.ID, System: s.System, Instance: s.Instance, UpstreamScope: s.UpstreamScope,
 		Verify: s.Verify, Enabled: s.Enabled, RateLimit: s.RateLimit, SecretMask: secretMask(s.SecretPrefix),
 		CreatorUID: s.CreatorUID, AudienceMode: s.AudienceMode,
+		Subscribable: s.Subscribable,
 	}
 	dto.AudienceRefs = append([]string{}, s.AudienceRefs...)
 	if s.RotatedAt != nil {
@@ -766,9 +1081,23 @@ func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 
 // ── 受众（分享模型）─────────────────────────────────────────────────────
 
-// visibleTo 受众可见性：mode=refs 时只有列名的人（user 或所属部门）看得到。
+// acceptedDeptsOf 该连接已接受的 dept:<id>（0016/0017：待批的部门受众不显不投）
+func acceptedDeptsOf(grants []integrationrepo.AudienceGrant) []int64 {
+	out := make([]int64, 0, len(grants))
+	for _, g := range grants {
+		if g.Kind != integrationrepo.RefKindDept || g.State != integrationrepo.GrantAccepted {
+			continue
+		}
+		if id, err := strconv.ParseInt(g.Ref, 10, 64); err == nil {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// visibleTo 受众可见性：mode=refs 时只有列名的人（user 或已接受的部门）看得到。
 // 只管「这个连接能不能被看到」，不管事件发给谁。
-func visibleTo(src *integrationrepo.Source, userID string, deptIDs []int64) bool {
+func visibleTo(src *integrationrepo.Source, userID string, deptIDs, acceptedDepts []int64) bool {
 	if src.AudienceMode != integrationrepo.AudienceRefs {
 		return true
 	}
@@ -780,8 +1109,8 @@ func visibleTo(src *integrationrepo.Source, userID string, deptIDs []int64) bool
 			}
 		case strings.HasPrefix(ref, integrationrepo.RefPrefixDept):
 			id, err := strconv.ParseInt(strings.TrimPrefix(ref, integrationrepo.RefPrefixDept), 10, 64)
-			if err != nil {
-				continue
+			if err != nil || !containsInt(acceptedDepts, id) {
+				continue // 待批/被拒的部门受众不显
 			}
 			for _, d := range deptIDs {
 				if d == id {
@@ -861,11 +1190,11 @@ func (s *Service) isAdmin(ctx context.Context, tenantID int64, userID string) bo
 	return s.opts.IsAdmin(ctx, tenantID, userID)
 }
 
-func (s *Service) myDepts(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
-	if s.opts.MyDeptIDs == nil || userID == "" {
+func (s *Service) deptChain(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
+	if s.opts.MyDeptChain == nil || userID == "" {
 		return nil, nil
 	}
-	return s.opts.MyDeptIDs(ctx, tenantID, userID)
+	return s.opts.MyDeptChain(ctx, tenantID, userID)
 }
 
 // canManage 连接的管理权：创建者或管理员（平台级存量连接 creator 为空 → 只管理员）

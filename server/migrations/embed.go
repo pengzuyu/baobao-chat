@@ -66,6 +66,9 @@ var integrationPrefTypesSQL string
 //go:embed 0016_integration_source_share.sql
 var integrationSourceShareSQL string
 
+//go:embed 0017_integration_subscription.sql
+var integrationSubscriptionSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -84,4 +87,5 @@ var List = []Migration{
 	{Version: 14, Name: "0014_integration_secret_prefix", Probe: "", SQL: integrationSecretPrefixSQL}, // D54 secret 明文前缀（卡片掩码与弹层一致）
 	{Version: 15, Name: "0015_integration_pref_types", Probe: "", SQL: integrationPrefTypesSQL},       // D54 P1 类型三态开关（type_states）
 	{Version: 16, Name: "0016_integration_source_share", Probe: "", SQL: integrationSourceShareSQL},     // D54 分享模型：连接归创建者 + 受众可见性
+	{Version: 17, Name: "0017_integration_subscription", Probe: "", SQL: integrationSubscriptionSQL},     // D54 订阅 + 邀请-接受（幂等键加连接维度）
 }

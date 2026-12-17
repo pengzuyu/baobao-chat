@@ -15,9 +15,13 @@ type Memory struct {
 	sources      map[int64]map[int64]*Source     // tenant → 源 id → 源（同系统可多条）
 	idents       map[string]map[string]*Identity // "tenant|system" → externalID → 映射
 	identsByUser map[string]map[string]*Identity // "tenant|userID" → system → 映射
-	events       map[string]*Event               // "tenant|system|eventID" → 行
+	events       map[string]*Event               // "tenant|sourceID|eventID" → 行
 	prefs        map[string]*Pref                // "tenant|user|system" → 订阅偏好
 	unbound      map[string]*Unbound             // "tenant|system|externalID" → 未绑定登记
+	subs         map[string]bool                 // "tenant|sourceID|userID" → 已订阅
+	grants       map[int64]*AudienceGrant        // grant id → 受众邀请状态（0017）
+	grantByRef   map[string]*AudienceGrant       // "tenant|source|kind|ref" → grant
+	grantSeq     int64
 }
 
 var _ Repo = (*Memory)(nil)
@@ -31,6 +35,9 @@ func NewMemory() *Memory {
 		events:       map[string]*Event{},
 		prefs:        map[string]*Pref{},
 		unbound:      map[string]*Unbound{},
+		subs:         map[string]bool{},
+		grants:       map[int64]*AudienceGrant{},
+		grantByRef:   map[string]*AudienceGrant{},
 	}
 }
 
@@ -283,15 +290,15 @@ func (m *Memory) DeleteIdentity(_ context.Context, tenantID int64, userID, syste
 
 // ── 事件 ──
 
-func eventKey(tenantID int64, system, eventID string) string {
-	return itoa(tenantID) + "|" + system + "|" + eventID
+func eventKey(tenantID, sourceID int64, eventID string) string {
+	return itoa(tenantID) + "|" + itoa(sourceID) + "|" + eventID
 }
 
 // ClaimEvent 幂等插入
 func (m *Memory) ClaimEvent(_ context.Context, e *Event) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := eventKey(e.TenantID, e.SourceSystem, e.EventID)
+	k := eventKey(e.TenantID, e.SourceID, e.EventID)
 	if _, ok := m.events[k]; ok {
 		return false, nil
 	}
@@ -299,17 +306,17 @@ func (m *Memory) ClaimEvent(_ context.Context, e *Event) (bool, error) {
 		e.ReceivedAt = time.Now().UTC()
 	}
 	m.events[k] = &Event{
-		TenantID: e.TenantID, SourceSystem: e.SourceSystem, EventID: e.EventID,
+		TenantID: e.TenantID, SourceID: e.SourceID, SourceSystem: e.SourceSystem, EventID: e.EventID,
 		Type: e.Type, Scope: e.Scope, ReceivedAt: e.ReceivedAt,
 	}
 	return true, nil
 }
 
 // BumpEventStats 累加投递计数
-func (m *Memory) BumpEventStats(_ context.Context, tenantID int64, system, eventID string, delivered, unbound, muted int) error {
+func (m *Memory) BumpEventStats(_ context.Context, tenantID, sourceID int64, eventID string, delivered, unbound, muted int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.events[eventKey(tenantID, system, eventID)]; ok {
+	if e, ok := m.events[eventKey(tenantID, sourceID, eventID)]; ok {
 		e.Delivered += delivered
 		e.DroppedUnbound += unbound
 		e.DroppedMuted += muted
@@ -318,13 +325,13 @@ func (m *Memory) BumpEventStats(_ context.Context, tenantID int64, system, event
 }
 
 // Stats 近 7 天统计
-func (m *Memory) Stats(_ context.Context, tenantID int64, system string) (*Stats, error) {
+func (m *Memory) Stats(_ context.Context, tenantID, sourceID int64) (*Stats, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
 	out := &Stats{}
 	for _, e := range m.events {
-		if e.TenantID != tenantID || e.SourceSystem != system || e.ReceivedAt.Before(cutoff) {
+		if e.TenantID != tenantID || e.SourceID != sourceID || e.ReceivedAt.Before(cutoff) {
 			continue
 		}
 		out.Events++
@@ -336,12 +343,12 @@ func (m *Memory) Stats(_ context.Context, tenantID int64, system string) (*Stats
 }
 
 // ListEvents 最近事件（管理端排障；limit ≤200）
-func (m *Memory) ListEvents(_ context.Context, tenantID int64, system string, limit int) ([]Event, error) {
+func (m *Memory) ListEvents(_ context.Context, tenantID, sourceID int64, limit int) ([]Event, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := []Event{}
 	for _, e := range m.events {
-		if e.TenantID != tenantID || e.SourceSystem != system {
+		if e.TenantID != tenantID || e.SourceID != sourceID {
 			continue
 		}
 		out = append(out, *e)
@@ -460,4 +467,193 @@ func (m *Memory) ClearUnbound(_ context.Context, tenantID int64, system, externa
 	defer m.mu.Unlock()
 	delete(m.unbound, tenantKey(tenantID, system+"|"+externalID))
 	return nil
+}
+
+// ── 订阅（0017）──
+
+func subKey(tenantID, sourceID int64, userID string) string {
+	return itoa(tenantID) + "|" + itoa(sourceID) + "|" + userID
+}
+
+// SetSubscribable 开放/关闭订阅
+func (m *Memory) SetSubscribable(_ context.Context, tenantID, sourceID int64, open bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sources[tenantID][sourceID]
+	if !ok {
+		return ErrNotFound
+	}
+	s.Subscribable = open
+	return nil
+}
+
+// Subscribe 订阅（幂等）
+func (m *Memory) Subscribe(_ context.Context, tenantID, sourceID int64, userID string, _ time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subs[subKey(tenantID, sourceID, userID)] = true
+	return nil
+}
+
+// Unsubscribe 退订（幂等）
+func (m *Memory) Unsubscribe(_ context.Context, tenantID, sourceID int64, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.subs, subKey(tenantID, sourceID, userID))
+	return nil
+}
+
+// ListSubscribers 该连接的全部订阅者
+func (m *Memory) ListSubscribers(_ context.Context, tenantID, sourceID int64) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []string{}
+	for k := range m.subs {
+		parts := strings.Split(k, "|")
+		if len(parts) != 3 || parts[0] != itoa(tenantID) || parts[1] != itoa(sourceID) {
+			continue
+		}
+		out = append(out, parts[2])
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// ListSubscriptionsOf 我订阅的连接 id
+func (m *Memory) ListSubscriptionsOf(_ context.Context, tenantID int64, userID string) ([]int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []int64{}
+	for k := range m.subs {
+		parts := strings.Split(k, "|")
+		if len(parts) != 3 || parts[0] != itoa(tenantID) || parts[2] != userID {
+			continue
+		}
+		out = append(out, parseInt64(parts[1]))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, nil
+}
+
+func parseInt64(s string) int64 {
+	var v int64
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		v = v*10 + int64(c-'0')
+	}
+	return v
+}
+
+func grantKey(tenantID, sourceID int64, kind, ref string) string {
+	return itoa(tenantID) + "|" + itoa(sourceID) + "|" + kind + "|" + ref
+}
+
+// UpsertAudienceGrant 按 (tenant, source, kind, ref) 建行（已存在只刷新时间）
+func (m *Memory) UpsertAudienceGrant(_ context.Context, g *AudienceGrant) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g.State == "" {
+		g.State = GrantPending
+	}
+	now := time.Now().UTC()
+	k := grantKey(g.TenantID, g.SourceID, g.Kind, g.Ref)
+	if cur, ok := m.grantByRef[k]; ok {
+		cur.UpdatedAt = now
+		g.ID, g.State, g.CreatedAt = cur.ID, cur.State, cur.CreatedAt
+		return nil
+	}
+	m.grantSeq++
+	g.ID, g.CreatedAt, g.UpdatedAt = m.grantSeq, now, now
+	c := *g
+	m.grants[g.ID] = &c
+	m.grantByRef[k] = &c
+	return nil
+}
+
+// DeleteAudienceGrant 受众被移除时删行
+func (m *Memory) DeleteAudienceGrant(_ context.Context, tenantID, sourceID int64, kind, ref string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := grantKey(tenantID, sourceID, kind, ref)
+	if cur, ok := m.grantByRef[k]; ok {
+		delete(m.grants, cur.ID)
+		delete(m.grantByRef, k)
+	}
+	return nil
+}
+
+// ListAudienceGrants 该连接的全部受众状态
+func (m *Memory) ListAudienceGrants(_ context.Context, tenantID, sourceID int64) ([]AudienceGrant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []AudienceGrant{}
+	for _, g := range m.grants {
+		if g.TenantID == tenantID && g.SourceID == sourceID {
+			out = append(out, *g)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].Ref < out[j].Ref
+	})
+	return out, nil
+}
+
+// GetAudienceGrant 按 id 取
+func (m *Memory) GetAudienceGrant(_ context.Context, tenantID, id int64) (*AudienceGrant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.grants[id]
+	if !ok || g.TenantID != tenantID {
+		return nil, ErrNotFound
+	}
+	c := *g
+	return &c, nil
+}
+
+// SetGrantState 接受/拒绝
+func (m *Memory) SetGrantState(_ context.Context, tenantID, id int64, state, responderID string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.grants[id]
+	if !ok || g.TenantID != tenantID {
+		return ErrNotFound
+	}
+	g.State, g.RespondedBy, g.RespondedAt, g.UpdatedAt = state, responderID, &at, at
+	return nil
+}
+
+// ListAudienceGrantsOfTenant 全租户受众状态
+func (m *Memory) ListAudienceGrantsOfTenant(_ context.Context, tenantID int64) ([]AudienceGrant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []AudienceGrant{}
+	for _, g := range m.grants {
+		if g.TenantID == tenantID {
+			out = append(out, *g)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// ListPendingGrants 全租户待处理邀请
+func (m *Memory) ListPendingGrants(_ context.Context, tenantID int64, limit int) ([]AudienceGrant, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []AudienceGrant{}
+	for _, g := range m.grants {
+		if g.TenantID == tenantID && g.State == GrantPending {
+			out = append(out, *g)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }

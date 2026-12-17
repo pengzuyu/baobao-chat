@@ -76,10 +76,11 @@ var TypeCatalog = []TypeCap{
 	{Type: TypeReacted, Label: "被表态", Desc: "有人对我的对象点赞/表态", DefaultPush: false, Delivery: DeliveryActor},
 	{Type: TypeSystemTest, Label: "连通性测试", Desc: "管理端试推", DefaultPush: true, Delivery: DeliveryActor},
 	// 订阅类（payload 只有操作人，没有「该通知谁」）：必须有人订阅项目才有收件人
-	{Type: TypePushed, Label: "有新提交", Desc: "项目/分支收到提交（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
-	{Type: TypeTagged, Label: "有新标签", Desc: "打了新 tag（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
-	{Type: TypeReleased, Label: "有新发布", Desc: "发布了新版本（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
-	{Type: TypeDeployed, Label: "已部署", Desc: "部署完成/失败（需订阅项目）", DefaultPush: false, Delivery: DeliverySubscription},
+	// 订阅类：订阅了连接就默认收（订阅即同意，2026-12-27）；取消订阅即停，不必再逐个类型关
+	{Type: TypePushed, Label: "有新提交", Desc: "项目/分支收到提交（订阅连接后默认收）", DefaultPush: true, Delivery: DeliverySubscription},
+	{Type: TypeTagged, Label: "有新标签", Desc: "打了新 tag（订阅连接后默认收）", DefaultPush: true, Delivery: DeliverySubscription},
+	{Type: TypeReleased, Label: "有新发布", Desc: "发布了新版本（订阅连接后默认收）", DefaultPush: true, Delivery: DeliverySubscription},
+	{Type: TypeDeployed, Label: "已部署", Desc: "部署完成/失败（订阅连接后默认收）", DefaultPush: true, Delivery: DeliverySubscription},
 }
 
 // KnownTypes 目录内类型集合（由 TypeCatalog 派生）
@@ -208,6 +209,11 @@ type SourceDTO struct {
 	CreatorUID    string   `json:"creator_uid,omitempty"`
 	AudienceMode  string   `json:"audience_mode"`
 	AudienceRefs  []string `json:"audience_refs"`
+	// Subscribable 开放订阅（全租户可发现并自行订阅）；Subscribed 我订了没（收件权在自己手里）
+	Subscribable bool `json:"subscribable"`
+	Subscribed   bool `json:"subscribed"`
+	// InvitePending 有发往我所在部门、还没被接受的邀请（需创建者/管理员处理）
+	InvitePending bool `json:"invite_pending"`
 	// Mine 我创建的；CanManage 我能改（创建者或管理员）
 	Mine      bool `json:"mine"`
 	CanManage bool `json:"can_manage"`
@@ -223,12 +229,33 @@ type CreateSourceReq struct {
 	// AudienceMode all 全租户可见（缺省）/ refs 仅受众可见；AudienceRefs 形如 uid:<uuid>、dept:<id>
 	AudienceMode string   `json:"audience_mode"`
 	AudienceRefs []string `json:"audience_refs"`
+	// Subscribable 开放订阅：全租户可发现并自行订阅（跨组共同关注同一系统的通知走这条）
+	Subscribable bool `json:"subscribable"`
 }
 
 // SetAudienceReq 创建者维护受众（整体替换）
 type SetAudienceReq struct {
 	Mode string   `json:"mode"`
 	Refs []string `json:"refs"`
+}
+
+// SetSubscribableReq 开放/关闭订阅
+type SetSubscribableReq struct {
+	Open bool `json:"open"`
+}
+
+// InviteDTO 待处理的受众邀请（dept 受众须被邀请方接受才生效；uid 受众无需接受）
+type InviteDTO struct {
+	ID            int64  `json:"id"`
+	SourceID      int64  `json:"source_id"`
+	System        string `json:"system"`
+	UpstreamScope string `json:"upstream_scope,omitempty"`
+	Kind          string `json:"kind"` // dept | uid
+	Ref           string `json:"ref"`  // 部门 id / uid
+	Label         string `json:"label"`
+	State         string `json:"state"`
+	InvitedBy     string `json:"invited_by,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
 }
 
 // SourceSecretResp 建源/轮换响应（**明文 secret 仅此一次**）
@@ -310,6 +337,8 @@ type Service interface {
 	UpdateAudience(ctx context.Context, tenantID int64, operatorID string, id int64, req SetAudienceReq) (*SourceDTO, error)
 	RotateSecret(ctx context.Context, tenantID int64, operatorID string, id int64) (*SourceSecretResp, error)
 	SetSourceEnabled(ctx context.Context, tenantID int64, operatorID string, id int64, enabled bool) error
+	// SetSubscribable 开放/关闭订阅（创建者或管理员）
+	SetSubscribable(ctx context.Context, tenantID int64, operatorID string, id int64, open bool) (*SourceDTO, error)
 	TestEvent(ctx context.Context, tenantID int64, operatorID string, id int64) (*IngestResult, error)
 	SourceStats(ctx context.Context, tenantID int64, userID string, id int64) (*SourceStats, error)
 
@@ -317,6 +346,14 @@ type Service interface {
 	ListIdentities(ctx context.Context, tenantID int64, userID string) ([]IdentityDTO, error)
 	BindIdentity(ctx context.Context, tenantID int64, userID string, req BindReq) (*IdentityDTO, error)
 	UnbindIdentity(ctx context.Context, tenantID int64, userID, system string) error
+
+	// ── 订阅（0017：订阅即同意收，跨组共同关注不用任何人批）──
+	Subscribe(ctx context.Context, tenantID int64, userID string, id int64) (*SourceDTO, error)
+	Unsubscribe(ctx context.Context, tenantID int64, userID string, id int64) error
+
+	// ── 受众邀请（0017：dept 受众待被邀请方接受才生效）──
+	ListInvites(ctx context.Context, tenantID int64, userID string) ([]InviteDTO, error)
+	RespondInvite(ctx context.Context, tenantID int64, userID string, grantID int64, accept bool) (*InviteDTO, error)
 
 	// ── 订阅偏好（用户自助）──
 	ListPrefs(ctx context.Context, tenantID int64, userID string) ([]PrefDTO, error)

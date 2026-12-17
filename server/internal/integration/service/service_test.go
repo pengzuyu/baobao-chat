@@ -84,6 +84,10 @@ func newHarness(t *testing.T) *harness {
 			t.Fatalf("绑定失败: %v", err)
 		}
 	}
+	// 0017 起收件人要自己同意（订阅即同意）：王五订阅这条连接，投递类断言才成立
+	if _, err := h.svc.Subscribe(context.Background(), tenant, uWangwu, h.sourceID); err != nil {
+		t.Fatalf("订阅失败: %v", err)
+	}
 	return h
 }
 
@@ -853,21 +857,40 @@ func TestSetPrefRejectsUnknownTypeState(t *testing.T) {
 	}
 }
 
-// 订阅类事件：payload 里没有收件人，没有订阅表之前一律不投（P3 落地）
-func TestSubscriptionTypeNotDeliveredYet(t *testing.T) {
+// 订阅类事件（0017）：收件人=订阅者，与 actors 无关；没人订阅就不投
+func TestSubscriptionTypeDeliversToSubscribers(t *testing.T) {
 	h := newHarness(t)
+	// 王五是唯一订阅者，payload 里只有操作人（张三，未绑定）→ 仍然投给王五
 	res, err := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
 		V: 1, ID: "sub1", Type: integrationapi.TypePushed, Subject: "有新提交",
-		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "9999", Username: "zhangsan"}},
+	}), h.hdr())
+	if err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	if res.Delivered != 1 || res.DroppedUnbound != 0 {
+		t.Fatalf("应只投给订阅者（不按 actors 算未绑定）: %+v", res)
+	}
+	got := h.notices()
+	if len(got) != 1 || got[0].UserID != uWangwu {
+		t.Fatalf("收件人应是订阅者王五: %+v", got)
+	}
+
+	// 退订后无人订阅 → 不投，回执说明原因
+	if err := h.svc.Unsubscribe(context.Background(), tenant, uWangwu, h.sourceID); err != nil {
+		t.Fatalf("退订: %v", err)
+	}
+	res, err = h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "sub2", Type: integrationapi.TypeTagged, Subject: "有新标签",
 	}), h.hdr())
 	if err != nil {
 		t.Fatalf("入站失败: %v", err)
 	}
 	if res.Delivered != 0 || !strings.Contains(res.Note, "订阅") {
-		t.Fatalf("订阅类事件不该投递: %+v", res)
+		t.Fatalf("无订阅者时不该投递: %+v", res)
 	}
-	if n := len(h.notices()); n != 0 {
-		t.Fatalf("不应有通知: %d", n)
+	if n := len(h.notices()); n != 1 {
+		t.Fatalf("退订后不应再增通知: %d", n)
 	}
 }
 
@@ -1086,12 +1109,12 @@ func TestSourceVisibilityFollowsAudience(t *testing.T) {
 	}
 }
 
-// dept:<id> 受众命中看部门归属（MyDeptIDs 注入）
+// dept:<id> 受众命中看部门归属（MyDeptChain 注入）
 func TestSourceVisibilityDeptAudience(t *testing.T) {
 	h := newHarness(t)
-	h.svc.opts.MyDeptIDs = func(_ context.Context, _ int64, userID string) ([]int64, error) {
-		if userID == uWangwu {
-			return []int64{7}, nil
+	h.svc.opts.MyDeptChain = func(_ context.Context, _ int64, userID string) ([]int64, error) {
+		if userID == uWangwu || userID == uLisi {
+			return []int64{7}, nil // 创建者也在 7 → 自部门受众自动接受；王五同部门应可见
 		}
 		return nil, nil
 	}
@@ -1168,5 +1191,243 @@ func TestIngestRoutesBySecretAmongSameSystem(t *testing.T) {
 	}
 	if _, err := h.svc.Ingest(context.Background(), tenant, body("x3"), withToken(first)); err != nil {
 		t.Fatalf("停一条不该影响另一条: %v", err)
+	}
+}
+
+// ── 0017：订阅 + 邀请-接受（授权模型第二轮）────────────────────────────────
+
+// 个人建的连接不能把通知推给没同意的人：actors 里点名也投不到（伪造防护）
+func TestPersonalSourceCannotNotifyWithoutConsent(t *testing.T) {
+	h := newHarness(t)
+	// 赵六已绑定，但既不是创建者、也不在受众里、也没订阅
+	if _, err := h.svc.BindIdentity(context.Background(), tenant, uZhaoliu, integrationapi.BindReq{
+		System: "gitlab", ExternalID: "3333",
+	}); err != nil {
+		t.Fatalf("绑定: %v", err)
+	}
+	res, err := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "forge-1", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !7",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "3333", Role: "reviewer"}},
+	}), h.hdr())
+	if err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	if res.Delivered != 0 || !strings.Contains(res.Note, "未订阅") {
+		t.Fatalf("未同意的收件人不该收到: %+v", res)
+	}
+	if got := h.notices(); len(got) != 0 {
+		t.Fatalf("不该落卡: %+v", got)
+	}
+
+	// 赵六自己订阅后就能收到（订阅=自己同意）
+	if _, err := h.svc.Subscribe(context.Background(), tenant, uZhaoliu, h.sourceID); err != nil {
+		t.Fatalf("订阅: %v", err)
+	}
+	res, err = h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "forge-2", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !8",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "3333", Role: "reviewer"}},
+	}), h.hdr())
+	if err != nil || res.Delivered != 1 {
+		t.Fatalf("订阅后应投递: %+v %v", res, err)
+	}
+}
+
+// dept 受众：创建者不在该部门 → 待批期间不投不显；接受后才生效
+func TestDeptAudienceNeedsAccept(t *testing.T) {
+	h := newHarness(t)
+	h.svc.opts.MyDeptChain = func(_ context.Context, _ int64, userID string) ([]int64, error) {
+		if userID == uZhaoliu {
+			return []int64{9, 3}, nil // 赵六在部门 9（父部门 3）
+		}
+		return []int64{7}, nil
+	}
+	resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "jenkins", Verify: integrationrepo.VerifyToken, UpstreamScope: "deploy",
+		AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{"dept:9"},
+	})
+	if err != nil {
+		t.Fatalf("建连接: %v", err)
+	}
+	if _, err := h.svc.BindIdentity(context.Background(), tenant, uZhaoliu, integrationapi.BindReq{
+		System: "jenkins", ExternalID: "3333",
+	}); err != nil {
+		t.Fatalf("绑定: %v", err)
+	}
+
+	// 待批：赵六看不到连接，也收不到通知
+	visible := false
+	rows, _ := h.svc.ListSources(context.Background(), tenant, uZhaoliu)
+	for _, r := range rows {
+		if r.ID == resp.Source.ID {
+			visible = true
+		}
+	}
+	if visible {
+		t.Fatalf("pending 期间不该对受众可见")
+	}
+	hdr := http.Header{"X-Bbc-Source": []string{"jenkins"}, "X-Bbc-Token": []string{resp.Secret}}
+	res, err := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "j1", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !1",
+		Actors: []integrationapi.Actor{{System: "jenkins", ExternalID: "3333", Role: "reviewer"}},
+	}), hdr)
+	if err != nil || res.Delivered != 0 {
+		t.Fatalf("pending 期间不该投递: %+v %v", res, err)
+	}
+
+	// 管理员在「待我接受」里看到这条邀请，接受后生效
+	invites, err := h.svc.ListInvites(context.Background(), tenant, "admin")
+	if err != nil {
+		t.Fatalf("列邀请: %v", err)
+	}
+	var hit *integrationapi.InviteDTO
+	for i := range invites {
+		if invites[i].SourceID == resp.Source.ID {
+			hit = &invites[i]
+		}
+	}
+	if hit == nil || hit.Kind != integrationrepo.RefKindDept || hit.Ref != "9" || hit.State != integrationrepo.GrantPending {
+		t.Fatalf("待处理邀请不符: %+v", invites)
+	}
+	if _, err := h.svc.RespondInvite(context.Background(), tenant, "admin", hit.ID, true); err != nil {
+		t.Fatalf("接受邀请: %v", err)
+	}
+	res, err = h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "j2", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !2",
+		Actors: []integrationapi.Actor{{System: "jenkins", ExternalID: "3333", Role: "reviewer"}},
+	}), hdr)
+	if err != nil || res.Delivered != 1 {
+		t.Fatalf("接受后订阅者应收到: %+v %v", res, err)
+	}
+	if got := h.notices(); len(got) != 1 || got[0].UserID != uZhaoliu {
+		t.Fatalf("收件人应是赵六: %+v", got)
+	}
+}
+
+// 创建者给自己部门配受众 → 直接 accepted（自部门无需邀请）
+func TestCreatorOwnDeptAutoAccepted(t *testing.T) {
+	h := newHarness(t)
+	h.svc.opts.MyDeptChain = func(_ context.Context, _ int64, userID string) ([]int64, error) {
+		if userID == uLisi {
+			return []int64{7, 3}, nil
+		}
+		if userID == uWangwu {
+			return []int64{7}, nil
+		}
+		return nil, nil
+	}
+	resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-a",
+		AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{"dept:7"},
+	})
+	if err != nil {
+		t.Fatalf("建连接: %v", err)
+	}
+	if invites, _ := h.svc.ListInvites(context.Background(), tenant, "admin"); len(invites) != 0 {
+		t.Fatalf("自部门受众不该产生待批邀请: %+v", invites)
+	}
+	// 王五同部门 + 已订阅（harness 默认只订了 harness 那条，这里补订）
+	if _, err := h.svc.Subscribe(context.Background(), tenant, uWangwu, resp.Source.ID); err != nil {
+		t.Fatalf("订阅: %v", err)
+	}
+	res, err := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "own-1", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !9",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "2222"}},
+	}), h.hdr())
+	if err != nil || res.Delivered != 1 {
+		t.Fatalf("同部门同事应收到: %+v %v", res, err)
+	}
+}
+
+// 开放订阅：subscribable=true 时全租户可发现并自助订阅；关闭时外人订阅被拒
+func TestSubscribableDiscovery(t *testing.T) {
+	h := newHarness(t)
+	// refs 受众 + 未开放订阅：赵六既看不到也订不了
+	closed, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-x",
+		AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{"uid:" + uLisi},
+	})
+	if err != nil {
+		t.Fatalf("建连接: %v", err)
+	}
+	if _, err := h.svc.Subscribe(context.Background(), tenant, uZhaoliu, closed.Source.ID); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("未开放订阅的连接应拒订: %v", err)
+	}
+	// 创建者打开订阅 → 连接对全租户可见且可订阅
+	out, err := h.svc.SetSubscribable(context.Background(), tenant, uLisi, closed.Source.ID, true)
+	if err != nil {
+		t.Fatalf("开放订阅: %v", err)
+	}
+	if !out.Subscribable {
+		t.Fatalf("subscribable 应为 true: %+v", out)
+	}
+	var seen bool
+	rows, _ := h.svc.ListSources(context.Background(), tenant, uZhaoliu)
+	for _, r := range rows {
+		if r.ID == closed.Source.ID {
+			seen = true
+			if r.Subscribed {
+				t.Fatalf("还没订，Subscribed 应为 false: %+v", r)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("开放订阅的连接应对全租户可见")
+	}
+	sub, err := h.svc.Subscribe(context.Background(), tenant, uZhaoliu, closed.Source.ID)
+	if err != nil || !sub.Subscribed {
+		t.Fatalf("订阅应成功: %+v %v", sub, err)
+	}
+	// 被分享者不能改开关（只有创建者/管理员）
+	if _, err := h.svc.SetSubscribable(context.Background(), tenant, uWangwu, closed.Source.ID, false); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("非创建者不该能开关订阅: %v", err)
+	}
+}
+
+// 邀请：发给我的部门 → 我看得到也能接受；发给别的部门 → 看不见、也处理不了（管理员看全量）
+func TestInvitesToMyDept(t *testing.T) {
+	h := newHarness(t)
+	h.svc.opts.MyDeptChain = func(_ context.Context, _ int64, userID string) ([]int64, error) {
+		if userID == uWangwu {
+			return []int64{7, 3}, nil // 王五在部门 7（父部门 3）
+		}
+		return nil, nil
+	}
+	mk := func(scope, ref string) int64 {
+		resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+			System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: scope,
+			AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{ref},
+		})
+		if err != nil {
+			t.Fatalf("建连接: %v", err)
+		}
+		return resp.Source.ID
+	}
+	mineID := mk("team-a", "dept:7")
+	otherID := mk("team-b", "dept:9")
+
+	invites, err := h.svc.ListInvites(context.Background(), tenant, uWangwu)
+	if err != nil || len(invites) != 1 || invites[0].SourceID != mineID {
+		t.Fatalf("应只看到发往本部门的邀请: %+v %v", invites, err)
+	}
+	// 别人的部门邀请：看不见也处理不了
+	if _, err := h.svc.RespondInvite(context.Background(), tenant, uWangwu, invites[0].ID, true); err != nil {
+		t.Fatalf("本部门邀请应能接受: %v", err)
+	}
+	all, _ := h.svc.ListSources(context.Background(), tenant, uWangwu)
+	var sawOther bool
+	for _, r := range all {
+		if r.ID == otherID {
+			sawOther = true
+		}
+	}
+	if sawOther {
+		t.Fatalf("别的部门的待接受连接不该出现在我的列表里")
+	}
+	if _, err := h.svc.RespondInvite(context.Background(), tenant, uWangwu, 987654321, true); codeOf(err) != int(errx.CodeNotFound) {
+		t.Fatalf("不存在的邀请应 9002: %v", err)
+	}
+	// 管理员看全量
+	if rows, _ := h.svc.ListInvites(context.Background(), tenant, "admin"); len(rows) != 1 || rows[0].SourceID != otherID {
+		t.Fatalf("管理员应看到剩下那条待处理邀请: %+v", rows)
 	}
 }

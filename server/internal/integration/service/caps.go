@@ -25,7 +25,7 @@ var builtinCaps = map[string]integrationapi.SystemCaps{
 			integrationapi.TypeCommented, integrationapi.TypeFailed, integrationapi.TypeMemberAdded,
 			integrationapi.TypeApproved, integrationapi.TypeCreated, integrationapi.TypeUpdated,
 			integrationapi.TypeSucceeded, integrationapi.TypeMerged, integrationapi.TypeClosed,
-			// 订阅类：payload 里没有「该通知谁」，需要订阅项目（P3 上线，界面先灰置）
+			// 订阅类：payload 里没有「该通知谁」，收件人=订阅这条连接的人
 			integrationapi.TypePushed, integrationapi.TypeTagged, integrationapi.TypeReleased, integrationapi.TypeDeployed,
 		),
 		UpstreamLabel:       "GitLab 组/项目路径",
@@ -34,7 +34,7 @@ var builtinCaps = map[string]integrationapi.SystemCaps{
 		Notes: []string{
 			"GitLab 侧：Group → Settings → Webhooks 填本源的 Webhook 地址与 Secret token，勾选 Merge request events / Comments / Pipeline events / Issues events",
 			"要收「被加入项目/组」需在 GitLab 侧勾选 Member events（组级 hook）",
-			"「有新提交/新标签/新发布/已部署」属于订阅类事件：payload 里没有指定的收件人，需订阅项目后才有人收，订阅功能尚未上线",
+			"「有新提交/新标签/新发布/已部署」属于订阅类事件：payload 里没有指定的收件人，谁订阅了这条连接就发给谁（连接开放订阅后全公司都能自行订阅）",
 			"目标地址是内网时，需 GitLab 实例管理员打开 Admin Area → Settings → Network → Allow requests to the local network from webhooks and integrations",
 		},
 	},
@@ -73,7 +73,7 @@ func (s *Service) SystemCaps(ctx context.Context, tenantID int64) ([]integration
 			continue
 		}
 		caps := genericCaps(src.System)
-		caps.ScopeKinds = s.discoveredScopeKinds(ctx, tenantID, src.System)
+		caps.ScopeKinds = s.discoveredScopeKinds(ctx, tenantID, src.ID)
 		out = append(out, caps)
 		seen[src.System] = true
 	}
@@ -108,8 +108,8 @@ func genericCaps(system string) integrationapi.SystemCaps {
 }
 
 // discoveredScopeKinds 从最近事件里聚合 scope 维度（不依赖上游 API；新维度随首条事件出现）
-func (s *Service) discoveredScopeKinds(ctx context.Context, tenantID int64, system string) []integrationapi.ScopeKind {
-	rows, err := s.repo.ListEvents(ctx, tenantID, system, 50)
+func (s *Service) discoveredScopeKinds(ctx context.Context, tenantID, sourceID int64) []integrationapi.ScopeKind {
+	rows, err := s.repo.ListEvents(ctx, tenantID, sourceID, 50)
 	if err != nil {
 		return nil
 	}

@@ -1457,9 +1457,9 @@ func main() {
 		IsAdmin: func(ctx context.Context, tenantID int64, userID string) bool {
 			return adminSvc.HasPerm(ctx, tenantID, userID, "admin:integration:manage")
 		},
-		// MyDeptIDs 受众 dept:<id> 解析（用户直接所属部门）
-		MyDeptIDs: func(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
-			ids, _, err := orgMod.DeptScopeAPI().UserDeptIDsOf(ctx, tenantID, userID)
+		// MyDeptChain 受众 dept:<id> 解析：直接部门 ∪ 祖先链——父部门的受众要能覆盖子部门成员
+		MyDeptChain: func(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
+			ids, err := orgMod.DeptScopeAPI().UserDeptChainOf(ctx, tenantID, userID)
 			if err != nil {
 				return nil, err
 			}

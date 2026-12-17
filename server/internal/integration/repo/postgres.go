@@ -22,7 +22,7 @@ var _ Repo = (*Postgres)(nil)
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 
 const srcCols = `id, tenant_id, system, instance, upstream_scope, COALESCE(creator_uid::text,''),
-	audience_mode, audience_refs, verify, secret_hash, secret_enc, secret_prefix,
+	audience_mode, audience_refs, subscribable, verify, secret_hash, secret_enc, secret_prefix,
 	prev_secret_hash, prev_secret_enc, rotated_at, enabled, rate_limit, cursor, created_at, updated_at`
 
 func scanSource(row pgx.Row) (*Source, error) {
@@ -31,7 +31,7 @@ func scanSource(row pgx.Row) (*Source, error) {
 		refs []byte
 	)
 	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.UpstreamScope, &s.CreatorUID,
-		&s.AudienceMode, &refs, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
+		&s.AudienceMode, &refs, &s.Subscribable, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
 		&s.PrevSecretHash, &s.PrevSecretEnc, &s.RotatedAt, &s.Enabled, &s.RateLimit, &s.Cursor,
 		&s.CreatedAt, &s.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -110,12 +110,13 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO public.integration_sources
 			(tenant_id, system, instance, upstream_scope, creator_uid, audience_mode, audience_refs,
-			 verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$14)
+			 subscribable, verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$15)
 		ON CONFLICT (tenant_id, system, upstream_scope,
 		             COALESCE(creator_uid, '00000000-0000-0000-0000-000000000000'::uuid)) DO UPDATE SET
 			instance=EXCLUDED.instance,
 			audience_mode=EXCLUDED.audience_mode, audience_refs=EXCLUDED.audience_refs,
+			subscribable=EXCLUDED.subscribable,
 			verify=EXCLUDED.verify,
 			secret_hash=CASE WHEN EXCLUDED.secret_hash='' THEN public.integration_sources.secret_hash ELSE EXCLUDED.secret_hash END,
 			secret_enc=CASE WHEN EXCLUDED.secret_enc='' THEN public.integration_sources.secret_enc ELSE EXCLUDED.secret_enc END,
@@ -123,7 +124,7 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 			enabled=EXCLUDED.enabled, rate_limit=EXCLUDED.rate_limit, updated_at=EXCLUDED.updated_at
 		RETURNING id, created_at, secret_hash, secret_enc, secret_prefix`,
 		s.TenantID, s.System, s.Instance, s.UpstreamScope, s.CreatorUID, s.AudienceMode,
-		jsonOf(refs), s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
+		jsonOf(refs), s.Subscribable, s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
 	return row.Scan(&s.ID, &s.CreatedAt, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix)
 }
 
@@ -265,9 +266,9 @@ func (p *Postgres) ClaimEvent(ctx context.Context, e *Event) (bool, error) {
 		e.ReceivedAt = time.Now().UTC()
 	}
 	tag, err := p.pool.Exec(ctx, `
-		INSERT INTO public.integration_events (tenant_id, source_system, event_id, type, scope, received_at)
-		VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-		e.TenantID, e.SourceSystem, e.EventID, e.Type, e.Scope, e.ReceivedAt)
+		INSERT INTO public.integration_events (tenant_id, source_id, source_system, event_id, type, scope, received_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+		e.TenantID, e.SourceID, e.SourceSystem, e.EventID, e.Type, e.Scope, e.ReceivedAt)
 	if err != nil {
 		return false, err
 	}
@@ -275,23 +276,23 @@ func (p *Postgres) ClaimEvent(ctx context.Context, e *Event) (bool, error) {
 }
 
 // BumpEventStats 累加投递计数
-func (p *Postgres) BumpEventStats(ctx context.Context, tenantID int64, system, eventID string, delivered, unbound, muted int) error {
+func (p *Postgres) BumpEventStats(ctx context.Context, tenantID, sourceID int64, eventID string, delivered, unbound, muted int) error {
 	_, err := p.pool.Exec(ctx, `
 		UPDATE public.integration_events
 		   SET delivered=delivered+$4, dropped_unbound=dropped_unbound+$5, dropped_muted=dropped_muted+$6
-		 WHERE tenant_id=$1 AND source_system=$2 AND event_id=$3`,
-		tenantID, system, eventID, delivered, unbound, muted)
+		 WHERE tenant_id=$1 AND source_id=$2 AND event_id=$3`,
+		tenantID, sourceID, eventID, delivered, unbound, muted)
 	return err
 }
 
 // Stats 近 7 天统计
-func (p *Postgres) Stats(ctx context.Context, tenantID int64, system string) (*Stats, error) {
+func (p *Postgres) Stats(ctx context.Context, tenantID, sourceID int64) (*Stats, error) {
 	out := &Stats{}
 	err := p.pool.QueryRow(ctx, `
 		SELECT count(*), coalesce(sum(delivered),0), coalesce(sum(dropped_unbound),0), coalesce(sum(dropped_muted),0)
 		  FROM public.integration_events
-		 WHERE tenant_id=$1 AND source_system=$2 AND received_at > now() - interval '7 days'`,
-		tenantID, system).Scan(&out.Events, &out.Delivered, &out.DroppedUnbound, &out.DroppedMuted)
+		 WHERE tenant_id=$1 AND source_id=$2 AND received_at > now() - interval '7 days'`,
+		tenantID, sourceID).Scan(&out.Events, &out.Delivered, &out.DroppedUnbound, &out.DroppedMuted)
 	if err != nil {
 		return nil, err
 	}
@@ -299,14 +300,14 @@ func (p *Postgres) Stats(ctx context.Context, tenantID int64, system string) (*S
 }
 
 // ListEvents 最近事件（管理端排障）
-func (p *Postgres) ListEvents(ctx context.Context, tenantID int64, system string, limit int) ([]Event, error) {
+func (p *Postgres) ListEvents(ctx context.Context, tenantID, sourceID int64, limit int) ([]Event, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT tenant_id, source_system, event_id, type, scope, received_at, delivered, dropped_unbound, dropped_muted
-		  FROM public.integration_events WHERE tenant_id=$1 AND source_system=$2
-		 ORDER BY received_at DESC LIMIT $3`, tenantID, system, limit)
+		SELECT tenant_id, source_id, source_system, event_id, type, scope, received_at, delivered, dropped_unbound, dropped_muted
+		  FROM public.integration_events WHERE tenant_id=$1 AND source_id=$2
+		 ORDER BY received_at DESC LIMIT $3`, tenantID, sourceID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +315,7 @@ func (p *Postgres) ListEvents(ctx context.Context, tenantID int64, system string
 	out := []Event{}
 	for rows.Next() {
 		var e Event
-		if err := rows.Scan(&e.TenantID, &e.SourceSystem, &e.EventID, &e.Type, &e.Scope, &e.ReceivedAt,
+		if err := rows.Scan(&e.TenantID, &e.SourceID, &e.SourceSystem, &e.EventID, &e.Type, &e.Scope, &e.ReceivedAt,
 			&e.Delivered, &e.DroppedUnbound, &e.DroppedMuted); err != nil {
 			return nil, err
 		}
@@ -468,4 +469,199 @@ func (p *Postgres) ClearUnbound(ctx context.Context, tenantID int64, system, ext
 		DELETE FROM public.integration_unbound
 		 WHERE tenant_id=$1 AND system=$2 AND external_id=$3`, tenantID, system, externalID)
 	return err
+}
+
+// ── 订阅（0017）──
+
+// SetSubscribable 开放/关闭订阅（创建者或管理员）
+func (p *Postgres) SetSubscribable(ctx context.Context, tenantID, sourceID int64, open bool) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE public.integration_sources SET subscribable=$3, updated_at=now()
+		 WHERE tenant_id=$1 AND id=$2`, tenantID, sourceID, open)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// Subscribe 订阅（幂等：重复订阅不报错）
+func (p *Postgres) Subscribe(ctx context.Context, tenantID, sourceID int64, userID string, at time.Time) error {
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO public.integration_subscriptions (tenant_id, source_id, user_id, created_at)
+		VALUES ($1,$2,$3::uuid,$4) ON CONFLICT DO NOTHING`, tenantID, sourceID, userID, at)
+	return err
+}
+
+// Unsubscribe 退订（幂等）
+func (p *Postgres) Unsubscribe(ctx context.Context, tenantID, sourceID int64, userID string) error {
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM public.integration_subscriptions
+		 WHERE tenant_id=$1 AND source_id=$2 AND user_id=$3::uuid`, tenantID, sourceID, userID)
+	return err
+}
+
+// ListSubscribers 该连接的全部订阅者
+func (p *Postgres) ListSubscribers(ctx context.Context, tenantID, sourceID int64) ([]string, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT user_id::text FROM public.integration_subscriptions
+		 WHERE tenant_id=$1 AND source_id=$2 ORDER BY created_at`, tenantID, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+// ListSubscriptionsOf 我订阅的连接 id
+func (p *Postgres) ListSubscriptionsOf(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT source_id FROM public.integration_subscriptions
+		 WHERE tenant_id=$1 AND user_id=$2::uuid ORDER BY source_id`, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ── 受众邀请状态（0017）──
+
+const grantCols = `id, tenant_id, source_id, kind, ref, state,
+	COALESCE(invited_by::text,''), COALESCE(responded_by::text,''), responded_at, created_at, updated_at`
+
+func scanGrant(row pgx.Row) (*AudienceGrant, error) {
+	var g AudienceGrant
+	if err := row.Scan(&g.ID, &g.TenantID, &g.SourceID, &g.Kind, &g.Ref, &g.State,
+		&g.InvitedBy, &g.RespondedBy, &g.RespondedAt, &g.CreatedAt, &g.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &g, nil
+}
+
+// UpsertAudienceGrant 按 (tenant, source, kind, ref) 建行；已存在则只刷新 updated_at
+// （state 由调用方用 SetGrantState 显式改，避免重设受众把「已拒绝」冲回待批）
+func (p *Postgres) UpsertAudienceGrant(ctx context.Context, g *AudienceGrant) error {
+	if g.State == "" {
+		g.State = GrantPending
+	}
+	now := time.Now().UTC()
+	row := p.pool.QueryRow(ctx, `
+		INSERT INTO public.integration_audience_grants
+			(tenant_id, source_id, kind, ref, state, invited_by, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,$7,$7)
+		ON CONFLICT (tenant_id, source_id, kind, ref) DO UPDATE SET updated_at=EXCLUDED.updated_at
+		RETURNING id, state, created_at`,
+		g.TenantID, g.SourceID, g.Kind, g.Ref, g.State, g.InvitedBy, now)
+	return row.Scan(&g.ID, &g.State, &g.CreatedAt)
+}
+
+// DeleteAudienceGrant 受众被移除时删行
+func (p *Postgres) DeleteAudienceGrant(ctx context.Context, tenantID, sourceID int64, kind, ref string) error {
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM public.integration_audience_grants
+		 WHERE tenant_id=$1 AND source_id=$2 AND kind=$3 AND ref=$4`, tenantID, sourceID, kind, ref)
+	return err
+}
+
+// ListAudienceGrants 该连接的全部受众状态
+func (p *Postgres) ListAudienceGrants(ctx context.Context, tenantID, sourceID int64) ([]AudienceGrant, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+grantCols+` FROM public.integration_audience_grants
+		 WHERE tenant_id=$1 AND source_id=$2 ORDER BY kind, ref`, tenantID, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AudienceGrant{}
+	for rows.Next() {
+		g, err := scanGrant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *g)
+	}
+	return out, rows.Err()
+}
+
+// GetAudienceGrant 按 id 取
+func (p *Postgres) GetAudienceGrant(ctx context.Context, tenantID, id int64) (*AudienceGrant, error) {
+	return scanGrant(p.pool.QueryRow(ctx, `SELECT `+grantCols+` FROM public.integration_audience_grants
+		 WHERE tenant_id=$1 AND id=$2`, tenantID, id))
+}
+
+// SetGrantState 接受/拒绝（记账人与时间）
+func (p *Postgres) SetGrantState(ctx context.Context, tenantID, id int64, state, responderID string, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE public.integration_audience_grants
+		   SET state=$3, responded_by=NULLIF($4,'')::uuid, responded_at=$5, updated_at=$5
+		 WHERE tenant_id=$1 AND id=$2`, tenantID, id, state, responderID, at)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListAudienceGrantsOfTenant 全租户受众状态（列连接可见性判定）
+func (p *Postgres) ListAudienceGrantsOfTenant(ctx context.Context, tenantID int64) ([]AudienceGrant, error) {
+	rows, err := p.pool.Query(ctx, `SELECT `+grantCols+` FROM public.integration_audience_grants
+		 WHERE tenant_id=$1 ORDER BY id`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AudienceGrant{}
+	for rows.Next() {
+		g, err := scanGrant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *g)
+	}
+	return out, rows.Err()
+}
+
+// ListPendingGrants 全租户待处理邀请
+func (p *Postgres) ListPendingGrants(ctx context.Context, tenantID int64, limit int) ([]AudienceGrant, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `SELECT `+grantCols+` FROM public.integration_audience_grants
+		 WHERE tenant_id=$1 AND state='pending' ORDER BY created_at LIMIT $2`, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []AudienceGrant{}
+	for rows.Next() {
+		g, err := scanGrant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *g)
+	}
+	return out, rows.Err()
 }

@@ -38,6 +38,13 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("POST /api/v1/integrations/sources/{id}/test", authed(handleTestEvent(svc)))
 	mux.Handle("GET /api/v1/integrations/sources/{id}/stats", authed(handleSourceStats(svc)))
 	mux.Handle("GET /api/v1/integrations/sources/{id}/unbound", authed(handleListUnbound(svc)))
+
+	// 订阅与邀请（0017）：订阅是自己同意（跨组共看同一系统通知），邀请是 dept 受众的点头
+	mux.Handle("POST /api/v1/integrations/sources/{id}/subscribable", authed(handleSetSubscribable(svc)))
+	mux.Handle("POST /api/v1/integrations/sources/{id}/subscribe", authed(handleSubscribe(svc)))
+	mux.Handle("DELETE /api/v1/integrations/sources/{id}/subscribe", authed(handleUnsubscribe(svc)))
+	mux.Handle("GET /api/v1/integrations/invites", authed(handleListInvites(svc)))
+	mux.Handle("POST /api/v1/integrations/invites/{id}", authed(handleRespondInvite(svc)))
 }
 
 // ── 入站 ────────────────────────────────────────────────────────────────────
@@ -226,6 +233,58 @@ func handleSetEnabled(svc Service) http.HandlerFunc {
 		}
 		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Enabled)
 		respond(w, r, map[string]any{"ok": true}, err)
+	}
+}
+
+func handleSetSubscribable(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req SetSubscribableReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		out, err := svc.SetSubscribable(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Open)
+		respond(w, r, out, err)
+	}
+}
+
+func handleSubscribe(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, err := svc.Subscribe(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
+		respond(w, r, out, err)
+	}
+}
+
+func handleUnsubscribe(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := svc.Unsubscribe(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
+		respond(w, r, map[string]any{"ok": true}, err)
+	}
+}
+
+func handleListInvites(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.ListInvites(r.Context(), tenantOf(r), actorOf(r))
+		respond(w, r, items, err)
+	}
+}
+
+func handleRespondInvite(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Accept bool `json:"accept"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "邀请 id 不合法"))
+			return
+		}
+		out, err := svc.RespondInvite(r.Context(), tenantOf(r), actorOf(r), id, req.Accept)
+		respond(w, r, out, err)
 	}
 }
 
