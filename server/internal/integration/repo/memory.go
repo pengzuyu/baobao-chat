@@ -3,6 +3,7 @@ package integrationrepo
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,6 +16,8 @@ type Memory struct {
 	idents       map[string]map[string]*Identity // "tenant|system" → externalID → 映射
 	identsByUser map[string]map[string]*Identity // "tenant|userID" → system → 映射
 	events       map[string]*Event               // "tenant|system|eventID" → 行
+	prefs        map[string]*Pref                // "tenant|user|system" → 订阅偏好
+	unbound      map[string]*Unbound             // "tenant|system|externalID" → 未绑定登记
 }
 
 var _ Repo = (*Memory)(nil)
@@ -26,6 +29,8 @@ func NewMemory() *Memory {
 		idents:       map[string]map[string]*Identity{},
 		identsByUser: map[string]map[string]*Identity{},
 		events:       map[string]*Event{},
+		prefs:        map[string]*Pref{},
+		unbound:      map[string]*Unbound{},
 	}
 }
 
@@ -50,6 +55,13 @@ func itoa(v int64) string {
 		return "-" + string(b)
 	}
 	return string(b)
+}
+
+func clonePref(p *Pref) *Pref {
+	c := *p
+	c.MutedTypes = append([]string(nil), p.MutedTypes...)
+	c.MutedScopes = append([]string(nil), p.MutedScopes...)
+	return &c
 }
 
 func cloneSource(s *Source) *Source       { c := *s; return &c }
@@ -296,4 +308,99 @@ func (m *Memory) PurgeEvents(_ context.Context, before time.Time) (int64, error)
 		}
 	}
 	return n, nil
+}
+
+// ── 订阅偏好 ──
+
+// GetPref 取偏好（缺行=ErrNotFound，调用方按「全收」处理）
+func (m *Memory) GetPref(_ context.Context, tenantID int64, userID, system string) (*Pref, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if p, ok := m.prefs[tenantKey(tenantID, userID+"|"+system)]; ok {
+		return clonePref(p), nil
+	}
+	return nil, ErrNotFound
+}
+
+// ListPrefs 列本人全部偏好（按系统升序）
+func (m *Memory) ListPrefs(_ context.Context, tenantID int64, userID string) ([]Pref, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []Pref{}
+	for _, p := range m.prefs {
+		if p.TenantID == tenantID && p.UserID == userID {
+			out = append(out, *clonePref(p))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].System < out[j].System })
+	return out, nil
+}
+
+// UpsertPref 写入偏好（覆盖式；muted 列表整表替换）
+func (m *Memory) UpsertPref(_ context.Context, p *Pref) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now().UTC()
+	}
+	m.prefs[tenantKey(p.TenantID, p.UserID+"|"+p.System)] = clonePref(p)
+	return nil
+}
+
+// ── 未绑定账号登记 ──
+
+// BumpUnbound 累加登记（同一外部 id 多次命中累加 hits，首次时间保留）
+func (m *Memory) BumpUnbound(_ context.Context, tenantID int64, system string, rows []Unbound, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range rows {
+		k := tenantKey(tenantID, system+"|"+r.ExternalID)
+		cur, ok := m.unbound[k]
+		if !ok {
+			cp := r
+			cp.FirstSeenAt, cp.LastSeenAt = at, at
+			if cp.Hits == 0 {
+				cp.Hits = 1
+			}
+			m.unbound[k] = &cp
+			continue
+		}
+		add := r.Hits
+		if add <= 0 {
+			add = 1
+		}
+		cur.Hits += add
+		cur.LastSeenAt = at
+		if r.Username != "" {
+			cur.Username = r.Username
+		}
+	}
+	return nil
+}
+
+// ListUnbound 按最近命中倒序列「还没绑的人」
+func (m *Memory) ListUnbound(_ context.Context, tenantID int64, system string, limit int) ([]Unbound, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	prefix := tenantKey(tenantID, system+"|")
+	out := []Unbound{}
+	for k, r := range m.unbound {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LastSeenAt.After(out[j].LastSeenAt) })
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ClearUnbound 删除登记（绑定成功后调用）
+func (m *Memory) ClearUnbound(_ context.Context, tenantID int64, system, externalID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.unbound, tenantKey(tenantID, system+"|"+externalID))
+	return nil
 }

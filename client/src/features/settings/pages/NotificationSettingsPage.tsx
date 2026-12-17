@@ -11,11 +11,18 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, Card, Input, List, Select, Space, Switch, Typography } from 'antd';
-import { Volume2, Webhook } from 'lucide-react';
+import { Bell, Volume2, Webhook } from 'lucide-react';
 import { ApiError, getErrorText, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { fetchNotifyPref, patchNotifyPref, type NotifyPref } from '../api/notifyPref';
-import { bindIntegrationIdentity, fetchIntegrationIdentities, unbindIntegrationIdentity } from '../api/integrations';
+import {
+  bindIntegrationIdentity,
+  fetchIntegrationIdentities,
+  fetchIntegrationPrefs,
+  saveIntegrationPref,
+  unbindIntegrationIdentity,
+  type IntegrationPref,
+} from '../api/integrations';
 import { useVoicePref } from '../../../shared/voice/voicePref';
 import { useVoicePacksSync, playVoice } from '../../../shared/voice/playVoice';
 import { VOICE_EVENTS, VOICE_EVENT_LABELS, voiceDeclOf } from '../../../shared/voice/voicePack';
@@ -155,6 +162,8 @@ export function NotificationSettingsPage() {
       <VoiceCard />
 
       <IntegrationAccountsCard />
+
+      <IntegrationPrefsCard />
     </div>
   );
 }
@@ -351,6 +360,141 @@ function IntegrationAccountsCard() {
       <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 8 }}>
         数字 id 在 GitLab 个人页用户名旁（管理端 users API 的 id 字段）；填用户名后评论里 @你 也能解析到。
       </Typography.Text>
+    </Card>
+  );
+}
+
+/** 语义类型清单（与服务端目录同名；只列最常用的几个，其余按「全收」） */
+const INTEGRATION_TYPES = [
+  { value: 'review_requested', label: '要求我检视' },
+  { value: 'assigned', label: '指派给我' },
+  { value: 'mention', label: '@我' },
+  { value: 'failed', label: '流水线失败' },
+  { value: 'approved', label: '已通过' },
+  { value: 'merged', label: '已合入' },
+  { value: 'closed', label: '已关闭' },
+];
+
+/**
+ * 系统通知偏好卡（D54 §6.3）：按系统分开配——
+ * 系统总开关 / 语义类型静音 / 项目（scope）前缀静音。缺行=全收，改一下就落库。
+ * 只给「已绑定外部账号的系统」出配置行（没绑定的人谈不上收不收）。
+ */
+function IntegrationPrefsCard() {
+  const qc = useQueryClient();
+  const idsQuery = useQuery({ queryKey: ['settings', 'integration-identities'], queryFn: fetchIntegrationIdentities });
+  const prefsQuery = useQuery({ queryKey: ['settings', 'integration-prefs'], queryFn: fetchIntegrationPrefs });
+  const [scopesDraft, setScopesDraft] = useState<Record<string, string>>({});
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+
+  const systems = Array.from(new Set((idsQuery.data ?? []).map((r) => r.system))).sort();
+  const prefOf = (system: string): IntegrationPref =>
+    prefsQuery.data?.find((p) => p.system === system) ?? {
+      system,
+      enabled: true,
+      muted_types: [],
+      muted_scopes: [],
+    };
+
+  const save = (system: string, next: { enabled: boolean; muted_types: string[]; muted_scopes: string[] }) => {
+    setBusy(system);
+    setError('');
+    void saveIntegrationPref(system, next)
+      .then(() => qc.invalidateQueries({ queryKey: ['settings', 'integration-prefs'] }))
+      .catch((e) => setError(errText(e, '保存失败')))
+      .finally(() => setBusy(''));
+  };
+
+  return (
+    <Card
+      size="small"
+      style={{ marginTop: 16 }}
+      data-testid="integration-prefs-card"
+      title={
+        <Space size={6}>
+          <Bell size={15} aria-hidden />
+          系统通知偏好
+        </Space>
+      }
+    >
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        静音只是「别投给我」——事件照常进系统，别人的通知不受影响；缺省全收。
+      </Typography.Text>
+      {error ? (
+        <Alert type="error" showIcon message={error} data-testid="integration-pref-error" style={{ margin: '8px 0' }} />
+      ) : null}
+      {idsQuery.isPending || prefsQuery.isPending ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+          加载中…
+        </Typography.Text>
+      ) : systems.length === 0 ? (
+        <Typography.Text type="secondary" style={{ display: 'block', marginTop: 8 }}>
+          先在上面绑定一个外部账号，这里才会出现可配的系统。
+        </Typography.Text>
+      ) : (
+        <List
+          size="small"
+          split
+          dataSource={systems}
+          renderItem={(system) => {
+            const pref = prefOf(system);
+            const draft = scopesDraft[system] ?? (pref.muted_scopes ?? []).join(', ');
+            return (
+              <List.Item key={system} data-testid={`integration-pref-${system}`}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+                  <Space size={10} wrap>
+                    <Typography.Text style={{ width: 90 }}>{system}</Typography.Text>
+                    <Switch
+                      size="small"
+                      checked={pref.enabled}
+                      loading={busy === system}
+                      onChange={(v) =>
+                        save(system, { enabled: v, muted_types: pref.muted_types, muted_scopes: pref.muted_scopes })
+                      }
+                      data-testid="integration-pref-enabled"
+                    />
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {pref.enabled ? '接收此系统的通知' : '此系统全部静音'}
+                    </Typography.Text>
+                  </Space>
+                  <Space size={8} wrap>
+                    <Select
+                      size="small"
+                      mode="multiple"
+                      allowClear
+                      style={{ minWidth: 280 }}
+                      placeholder="静音的类型（留空=都收）"
+                      value={pref.muted_types ?? []}
+                      options={INTEGRATION_TYPES}
+                      onChange={(v) =>
+                        save(system, { enabled: pref.enabled, muted_types: v, muted_scopes: pref.muted_scopes })
+                      }
+                      data-testid="integration-pref-types"
+                    />
+                    <Input
+                      size="small"
+                      style={{ width: 300 }}
+                      placeholder="静音的项目（逗号分隔，前缀匹配）如 team-a, team-b/legacy"
+                      value={draft}
+                      onChange={(e) => setScopesDraft((prev) => ({ ...prev, [system]: e.target.value }))}
+                      onBlur={() => {
+                        const scopes = draft
+                          .split(',')
+                          .map((x) => x.trim())
+                          .filter(Boolean);
+                        if (scopes.join(',') === (pref.muted_scopes ?? []).join(',')) return;
+                        save(system, { enabled: pref.enabled, muted_types: pref.muted_types, muted_scopes: scopes });
+                      }}
+                      data-testid="integration-pref-scopes"
+                    />
+                  </Space>
+                </div>
+              </List.Item>
+            );
+          }}
+        />
+      )}
     </Card>
   );
 }

@@ -436,6 +436,164 @@ func TestIngestResultJSONKeys(t *testing.T) {
 	}
 }
 
+// ── 订阅偏好与未绑定明细（D54 §6.3 / §7.3）──
+
+// 系统整关 → 不投递但计入 dropped_muted（事件仍落幂等行）
+func TestPrefSystemDisabledMutes(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{Enabled: false}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	body := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "m1", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !42",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+	})
+	res, err := h.svc.Ingest(context.Background(), tenant, body, h.hdr())
+	if err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	if res.Delivered != 0 || res.DroppedMuted != 1 {
+		t.Fatalf("应静音 1 人: %+v", res)
+	}
+}
+
+// 类型静音与 scope 静音（项目前缀匹配）
+func TestPrefTypeAndScopeMute(t *testing.T) {
+	h := newHarness(t)
+	if _, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, MutedTypes: []string{"merged"}, MutedScopes: []string{"team-a/"},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	// ① scope 命中：team-a/backend 在 team-a 前缀内 → 静音
+	inScope := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "m2", Type: integrationapi.TypeReviewRequested, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		Scope:  map[string]string{"project": "team-a/backend"},
+	})
+	if res, _ := h.svc.Ingest(context.Background(), tenant, inScope, h.hdr()); res.Delivered != 0 || res.DroppedMuted != 1 {
+		t.Fatalf("scope 静音应生效: %+v", res)
+	}
+	// ② 别的项目 → 照常投递
+	outScope := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "m3", Type: integrationapi.TypeReviewRequested, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		Scope:  map[string]string{"project": "team-b/api"},
+	})
+	if res, _ := h.svc.Ingest(context.Background(), tenant, outScope, h.hdr()); res.Delivered != 1 {
+		t.Fatalf("别的项目应照常投递: %+v", res)
+	}
+	// ③ 类型静音：merged 本来默认不推，用默认推的类型对调——直接断言 muted 列表生效于 catalog 内类型
+	if _, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, MutedTypes: []string{integrationapi.TypeMention},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	mention := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "m4", Type: integrationapi.TypeMention, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		Scope:  map[string]string{"project": "team-b/api"},
+	})
+	if res, _ := h.svc.Ingest(context.Background(), tenant, mention, h.hdr()); res.Delivered != 0 || res.DroppedMuted != 1 {
+		t.Fatalf("类型静音应生效: %+v", res)
+	}
+	// ④ 偏好是本人维度：王五不受影响
+	if res, _ := h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "m5", Type: integrationapi.TypeMention, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "2222"}},
+	}), h.hdr()); res.Delivered != 1 {
+		t.Fatalf("他人偏好不应影响王五: %+v", res)
+	}
+}
+
+// 未绑定账号要登记（管理端能说清少的是谁），绑定后自动摘除
+func TestUnboundRegisterAndClearOnBind(t *testing.T) {
+	h := newHarness(t)
+	body := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "u1", Type: integrationapi.TypeReviewRequested, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "9999", Username: "wangwu"}},
+	})
+	if res, _ := h.svc.Ingest(context.Background(), tenant, body, h.hdr()); res.DroppedUnbound != 1 {
+		t.Fatalf("应记 1 个未绑定: %+v", res)
+	}
+	rows, err := h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10)
+	if err != nil || len(rows) != 1 || rows[0].ExternalID != "9999" || rows[0].Username != "wangwu" {
+		t.Fatalf("未绑定明细不符: %+v %v", rows, err)
+	}
+	// 重投同一事件（幂等）不重复登记；另一事件同一个人 → hits 累加
+	body2 := mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "u2", Type: integrationapi.TypeAssigned, Subject: "s",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "9999"}},
+	})
+	_, _ = h.svc.Ingest(context.Background(), tenant, body2, h.hdr())
+	rows, _ = h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10)
+	if len(rows) != 1 || rows[0].Hits != 2 {
+		t.Fatalf("同一外部账号应累加 hits: %+v", rows)
+	}
+	// 绑上之后自动从清单消失
+	if _, err := h.svc.BindIdentity(context.Background(), tenant, uZhaoliu, integrationapi.BindReq{
+		System: "gitlab", ExternalID: "9999",
+	}); err != nil {
+		t.Fatalf("绑定失败: %v", err)
+	}
+	if rows, _ = h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10); len(rows) != 0 {
+		t.Fatalf("绑定后应清空登记: %+v", rows)
+	}
+}
+
+// 偏好读写：整串逗号输入归一 + 本人维度隔离
+func TestPrefRoundTrip(t *testing.T) {
+	h := newHarness(t)
+	out, err := h.svc.SetPref(context.Background(), tenant, uLisi, "GitLab", integrationapi.SetPrefReq{
+		Enabled: true, MutedTypes: []string{"merged, closed", "merged"}, MutedScopes: []string{" team-a , team-b "},
+	})
+	if err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	if out.System != "gitlab" || len(out.MutedTypes) != 2 || len(out.MutedScopes) != 2 || out.MutedScopes[1] != "team-b" {
+		t.Fatalf("归一化不符: %+v", out)
+	}
+	mine, err := h.svc.ListPrefs(context.Background(), tenant, uLisi)
+	if err != nil || len(mine) != 1 {
+		t.Fatalf("列本人偏好失败: %+v %v", mine, err)
+	}
+	if other, _ := h.svc.ListPrefs(context.Background(), tenant, uWangwu); len(other) != 0 {
+		t.Fatalf("他人不应看到我的偏好: %+v", other)
+	}
+}
+
+// 偏好出参空列表必须是 [] 而不是 null（前端 .join/.map 会炸）——内存仓 clone 曾把空切片退成 nil
+func TestPrefEmptyListsAreArrays(t *testing.T) {
+	h := newHarness(t)
+	out, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{Enabled: true})
+	if err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	b, _ := json.Marshal(out)
+	if strings.Contains(string(b), `"muted_types":null`) || strings.Contains(string(b), `"muted_scopes":null`) {
+		t.Fatalf("空列表不能是 null: %s", string(b))
+	}
+	list, _ := h.svc.ListPrefs(context.Background(), tenant, uLisi)
+	b2, _ := json.Marshal(list)
+	if strings.Contains(string(b2), "null") {
+		t.Fatalf("列表出参不能含 null: %s", string(b2))
+	}
+}
+
+// 建源不填限流时落 600（不是 0——0 会让卡片显示「默认」而实现按 0 处理）
+func TestCreateSourceDefaultRateLimit(t *testing.T) {
+	h := newHarness(t)
+	resp, err := h.svc.CreateSource(context.Background(), tenant, "admin", integrationapi.CreateSourceReq{
+		System: "jenkins", Verify: integrationrepo.VerifyToken,
+	})
+	if err != nil {
+		t.Fatalf("建源失败: %v", err)
+	}
+	if resp.Source.RateLimit != 600 {
+		t.Fatalf("限流应默认 600: %+v", resp.Source)
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

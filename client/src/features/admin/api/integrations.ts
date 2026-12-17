@@ -91,3 +91,18 @@ export async function testIntegrationSource(system: string): Promise<IngestResul
 export async function fetchIntegrationSourceStats(system: string): Promise<IntegrationSourceStats> {
   return http.get<IntegrationSourceStats>(`/admin/integrations/sources/${encodeURIComponent(system)}/stats`);
 }
+
+/** 未绑定账号（投递时登记；绑定成功后自动消失） */
+export interface IntegrationUnboundRow {
+  external_id: string;
+  username?: string;
+  hits: number;
+  last_seen_at: string;
+}
+
+export async function fetchIntegrationUnbound(system: string): Promise<IntegrationUnboundRow[]> {
+  const data = await http.get<IntegrationUnboundRow[] | null>(
+    `/admin/integrations/sources/${encodeURIComponent(system)}/unbound`,
+  );
+  return data ?? [];
+}

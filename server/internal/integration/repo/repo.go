@@ -67,6 +67,26 @@ type Event struct {
 	DroppedMuted   int
 }
 
+// Pref 用户订阅偏好（一系统一条；缺行=全收——默认不打扰靠 muted 列表表达）
+type Pref struct {
+	TenantID    int64
+	UserID      string
+	System      string
+	Enabled     bool
+	MutedTypes  []string // 语义类型静音
+	MutedScopes []string // 项目/仓库前缀静音
+	UpdatedAt   time.Time
+}
+
+// Unbound 未绑定的外部账号（投递时登记，管理端排查「谁没绑」）
+type Unbound struct {
+	ExternalID  string
+	Username    string
+	Hits        int
+	FirstSeenAt time.Time
+	LastSeenAt  time.Time
+}
+
 // Stats 每源投递统计（管理端观测）
 type Stats struct {
 	Events         int
@@ -105,4 +125,14 @@ type Repo interface {
 	ListEvents(ctx context.Context, tenantID int64, system string, limit int) ([]Event, error)
 	// PurgeEvents 清理窗口外幂等行（ingest 低频调用）
 	PurgeEvents(ctx context.Context, before time.Time) (int64, error)
+
+	// ── 订阅偏好（D54 §6.3；缺行=全收）──
+	GetPref(ctx context.Context, tenantID int64, userID, system string) (*Pref, error)
+	ListPrefs(ctx context.Context, tenantID int64, userID string) ([]Pref, error)
+	UpsertPref(ctx context.Context, p *Pref) error
+
+	// ── 未绑定账号登记（管理端排查用；绑定成功后由 service 清除）──
+	BumpUnbound(ctx context.Context, tenantID int64, system string, rows []Unbound, at time.Time) error
+	ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]Unbound, error)
+	ClearUnbound(ctx context.Context, tenantID int64, system, externalID string) error
 }

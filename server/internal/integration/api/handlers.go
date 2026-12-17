@@ -24,6 +24,8 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("GET /api/v1/integrations/identities", authed(handleListIdentities(svc)))
 	mux.Handle("POST /api/v1/integrations/identities", authed(handleBindIdentity(svc)))
 	mux.Handle("DELETE /api/v1/integrations/identities/{system}", authed(handleUnbindIdentity(svc)))
+	mux.Handle("GET /api/v1/integrations/prefs", authed(handleListPrefs(svc)))
+	mux.Handle("PUT /api/v1/integrations/prefs/{system}", authed(handleSetPref(svc)))
 }
 
 // RegisterAdminRoutes 注册管理端路由（guard 由 main 注入 requirePerm）
@@ -34,6 +36,7 @@ func RegisterAdminRoutes(mux *http.ServeMux, guard func(http.HandlerFunc) http.H
 	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/enabled", guard(handleSetEnabled(svc)))
 	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/test", guard(handleTestEvent(svc)))
 	mux.Handle("GET /api/v1/admin/integrations/sources/{system}/stats", guard(handleSourceStats(svc)))
+	mux.Handle("GET /api/v1/admin/integrations/sources/{system}/unbound", guard(handleListUnbound(svc)))
 }
 
 // ── 入站 ────────────────────────────────────────────────────────────────────
@@ -89,7 +92,8 @@ func recv(w http.ResponseWriter, r *http.Request, fn func([]byte) (*IngestResult
 	payload := map[string]any{
 		"accepted": res.Accepted, "duplicate": res.Duplicate,
 		"delivered": res.Delivered, "dropped_unbound": res.DroppedUnbound,
-		"type_unknown": res.TypeUnknown,
+		"dropped_muted": res.DroppedMuted,
+		"type_unknown":  res.TypeUnknown,
 	}
 	if res.Note != "" {
 		payload["note"] = res.Note
@@ -143,6 +147,25 @@ func handleUnbindIdentity(svc Service) http.HandlerFunc {
 	}
 }
 
+func handleListPrefs(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.ListPrefs(r.Context(), tenantOf(r), actorOf(r))
+		respond(w, r, items, err)
+	}
+}
+
+func handleSetPref(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req SetPrefReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		out, err := svc.SetPref(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")), req)
+		respond(w, r, out, err)
+	}
+}
+
 // ── 管理端 ──────────────────────────────────────────────────────────────────
 
 func handleListSources(svc Service) http.HandlerFunc {
@@ -189,6 +212,13 @@ func handleTestEvent(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		res, err := svc.TestEvent(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")))
 		respond(w, r, res, err)
+	}
+}
+
+func handleListUnbound(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := svc.ListUnbound(r.Context(), tenantOf(r), strings.TrimSpace(r.PathValue("system")), 50)
+		respond(w, r, items, err)
 	}
 }
 

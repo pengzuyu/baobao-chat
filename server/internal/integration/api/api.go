@@ -146,6 +146,30 @@ type IdentityDTO struct {
 	VerifiedAt   string `json:"verified_at"`
 }
 
+// PrefDTO 用户订阅偏好视图（缺行=全收，前端按未配置渲染）
+type PrefDTO struct {
+	System      string   `json:"system"`
+	Enabled     bool     `json:"enabled"`
+	MutedTypes  []string `json:"muted_types"`
+	MutedScopes []string `json:"muted_scopes"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+// SetPrefReq 写偏好（muted 列表整表替换；值含逗号会自动拆开）
+type SetPrefReq struct {
+	Enabled     bool     `json:"enabled"`
+	MutedTypes  []string `json:"muted_types"`
+	MutedScopes []string `json:"muted_scopes"`
+}
+
+// UnboundDTO 未绑定账号（管理端排查「少的是谁」）
+type UnboundDTO struct {
+	ExternalID string `json:"external_id"`
+	Username   string `json:"username,omitempty"`
+	Hits       int    `json:"hits"`
+	LastSeenAt string `json:"last_seen_at"`
+}
+
 // Service 跨系统通知平台对外接口
 type Service interface {
 	// Ingest 公共信封入口（验签 → 幂等 → 映射 → 过滤 → 投递）
@@ -165,4 +189,10 @@ type Service interface {
 	ListIdentities(ctx context.Context, tenantID int64, userID string) ([]IdentityDTO, error)
 	BindIdentity(ctx context.Context, tenantID int64, userID string, req BindReq) (*IdentityDTO, error)
 	UnbindIdentity(ctx context.Context, tenantID int64, userID, system string) error
+
+	// ── 订阅偏好（用户自助）──
+	ListPrefs(ctx context.Context, tenantID int64, userID string) ([]PrefDTO, error)
+	SetPref(ctx context.Context, tenantID int64, userID, system string, req SetPrefReq) (*PrefDTO, error)
+	// ── 未绑定明细（管理端）──
+	ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]UnboundDTO, error)
 }

@@ -1453,6 +1453,10 @@ func main() {
 			})
 		},
 		// LookupExternal 留空（D54 §7.2）：P0 由用户填上游数字 ID；配上游只读账号后再接解析
+		// Audit 建源/轮换 secret/启停都落审计（谁配的、谁换的凭据事后查得到）
+		Audit: func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error {
+			return adminSvc.RecordAudit(ctx, tenantID, operatorID, action, target, detail)
+		},
 	}, integrationRepoInst)
 	integrationapi.RegisterRoutes(mux, authed, integrationMod.API())
 	integrationapi.RegisterAdminRoutes(mux, requirePerm("admin:integration:manage"), integrationMod.API())

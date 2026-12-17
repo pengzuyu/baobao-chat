@@ -3,6 +3,7 @@ package integrationrepo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -264,4 +265,136 @@ func (p *Postgres) PurgeEvents(ctx context.Context, before time.Time) (int64, er
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// ── 订阅偏好（D54 §6.3）──
+
+// GetPref 取偏好（缺行 ErrNotFound → 调用方按「全收」处理）
+func (p *Postgres) GetPref(ctx context.Context, tenantID int64, userID, system string) (*Pref, error) {
+	row := p.pool.QueryRow(ctx, `
+		SELECT system, enabled, muted_types, muted_scopes, updated_at
+		  FROM public.integration_prefs
+		 WHERE tenant_id=$1 AND user_id=$2::uuid AND system=$3`, tenantID, userID, system)
+	var (
+		out    Pref
+		types  []byte
+		scopes []byte
+	)
+	if err := row.Scan(&out.System, &out.Enabled, &types, &scopes, &out.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	_ = json.Unmarshal(types, &out.MutedTypes)
+	_ = json.Unmarshal(scopes, &out.MutedScopes)
+	out.TenantID, out.UserID = tenantID, userID
+	return &out, nil
+}
+
+// ListPrefs 列本人全部偏好
+func (p *Postgres) ListPrefs(ctx context.Context, tenantID int64, userID string) ([]Pref, error) {
+	rows, err := p.pool.Query(ctx, `
+		SELECT system, enabled, muted_types, muted_scopes, updated_at
+		  FROM public.integration_prefs
+		 WHERE tenant_id=$1 AND user_id=$2::uuid
+		 ORDER BY system`, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Pref{}
+	for rows.Next() {
+		var (
+			item   Pref
+			types  []byte
+			scopes []byte
+		)
+		if err := rows.Scan(&item.System, &item.Enabled, &types, &scopes, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(types, &item.MutedTypes)
+		_ = json.Unmarshal(scopes, &item.MutedScopes)
+		item.TenantID, item.UserID = tenantID, userID
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// UpsertPref 写入偏好（muted 列表整表替换）
+func (p *Postgres) UpsertPref(ctx context.Context, pref *Pref) error {
+	types, _ := json.Marshal(pref.MutedTypes)
+	scopes, _ := json.Marshal(pref.MutedScopes)
+	if pref.UpdatedAt.IsZero() {
+		pref.UpdatedAt = time.Now().UTC()
+	}
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO public.integration_prefs
+			(tenant_id, user_id, system, enabled, muted_types, muted_scopes, updated_at)
+		VALUES ($1,$2::uuid,$3,$4,$5::jsonb,$6::jsonb,$7)
+		ON CONFLICT (tenant_id, user_id, system) DO UPDATE SET
+			enabled=EXCLUDED.enabled, muted_types=EXCLUDED.muted_types,
+			muted_scopes=EXCLUDED.muted_scopes, updated_at=EXCLUDED.updated_at`,
+		pref.TenantID, pref.UserID, pref.System, pref.Enabled, types, scopes, pref.UpdatedAt)
+	return err
+}
+
+// ── 未绑定账号登记 ──
+
+// BumpUnbound 累加登记（hits 累加、首次时间保留、用户名后到时补上）
+func (p *Postgres) BumpUnbound(ctx context.Context, tenantID int64, system string, rows []Unbound, at time.Time) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for _, r := range rows {
+		hits := r.Hits
+		if hits <= 0 {
+			hits = 1
+		}
+		batch.Queue(`
+			INSERT INTO public.integration_unbound
+				(tenant_id, system, external_id, username, hits, first_seen_at, last_seen_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$6)
+			ON CONFLICT (tenant_id, system, external_id) DO UPDATE SET
+				hits=public.integration_unbound.hits + EXCLUDED.hits,
+				username=CASE WHEN EXCLUDED.username<>'' THEN EXCLUDED.username ELSE public.integration_unbound.username END,
+				last_seen_at=EXCLUDED.last_seen_at`,
+			tenantID, system, r.ExternalID, r.Username, hits, at)
+	}
+	return p.pool.SendBatch(ctx, batch).Close()
+}
+
+// ListUnbound 按最近命中倒序列未绑定账号
+func (p *Postgres) ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]Unbound, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT external_id, username, hits, first_seen_at, last_seen_at
+		  FROM public.integration_unbound
+		 WHERE tenant_id=$1 AND system=$2
+		 ORDER BY last_seen_at DESC
+		 LIMIT $3`, tenantID, system, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Unbound{}
+	for rows.Next() {
+		var item Unbound
+		if err := rows.Scan(&item.ExternalID, &item.Username, &item.Hits, &item.FirstSeenAt, &item.LastSeenAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ClearUnbound 绑定成功后清掉该外部 id 的登记
+func (p *Postgres) ClearUnbound(ctx context.Context, tenantID int64, system, externalID string) error {
+	_, err := p.pool.Exec(ctx, `
+		DELETE FROM public.integration_unbound
+		 WHERE tenant_id=$1 AND system=$2 AND external_id=$3`, tenantID, system, externalID)
+	return err
 }

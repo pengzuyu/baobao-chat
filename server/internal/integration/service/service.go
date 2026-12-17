@@ -324,10 +324,21 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 		return out, nil
 	}
 
-	uids, unbound := s.resolveActors(ctx, tenantID, env.Actors)
-	out.DroppedUnbound = unbound
+	uids, unboundRows := s.resolveActors(ctx, tenantID, env.Actors)
+	out.DroppedUnbound = len(unboundRows)
+	if len(unboundRows) > 0 {
+		// 登记未绑定账号，管理端才能说清「少的是谁」（D54 §7.3）
+		if err := s.repo.BumpUnbound(ctx, tenantID, src.System, unboundRows, now); err != nil {
+			out.Note = "未绑定登记失败: " + err.Error()
+		}
+	}
+	prefs := s.prefsOf(ctx, tenantID, uids, src.System)
 	confirm := ""
 	for _, uid := range uids {
+		if mutedByPref(prefs[uid], env) {
+			out.DroppedMuted++
+			continue
+		}
 		if s.opts.Notify == nil {
 			continue
 		}
@@ -351,10 +362,11 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 	return out, nil
 }
 
-// resolveActors actors → 平台 uid（未绑定静默丢弃并计数；输出有序去重，便于断言）
-func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []integrationapi.Actor) ([]string, int) {
+// resolveActors actors → 平台 uid（未绑定不落卡，改为带回明细供登记；输出有序去重，便于断言）
+func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []integrationapi.Actor) ([]string, []integrationrepo.Unbound) {
 	seen := map[string]bool{}
-	unbound := 0
+	unbound := make([]integrationrepo.Unbound, 0, len(actors))
+	unboundSeen := map[string]bool{}
 	for _, a := range actors {
 		var id *integrationrepo.Identity
 		var err error
@@ -364,7 +376,11 @@ func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []in
 			id, err = s.repo.GetIdentityByName(ctx, tenantID, a.System, a.Username)
 		}
 		if err != nil || id.UserID == "" {
-			unbound++
+			key := a.ExternalID + "|" + a.Username
+			if !unboundSeen[key] {
+				unboundSeen[key] = true
+				unbound = append(unbound, integrationrepo.Unbound{ExternalID: a.ExternalID, Username: a.Username, Hits: 1})
+			}
 			continue
 		}
 		seen[id.UserID] = true
@@ -375,6 +391,48 @@ func (s *Service) resolveActors(ctx context.Context, tenantID int64, actors []in
 	}
 	sort.Strings(out)
 	return out, unbound
+}
+
+// prefsOf 批量取收件人订阅偏好（缺行=nil=全收；一次请求内每系统最多查 N 人）
+func (s *Service) prefsOf(ctx context.Context, tenantID int64, uids []string, system string) map[string]*integrationrepo.Pref {
+	out := make(map[string]*integrationrepo.Pref, len(uids))
+	for _, uid := range uids {
+		p, err := s.repo.GetPref(ctx, tenantID, uid, system)
+		if err != nil || p == nil {
+			continue
+		}
+		out[uid] = p
+	}
+	return out
+}
+
+// mutedByPref 订阅过滤（D54 §6.3）：系统整关 / 类型静音 / scope 静音（前缀匹配）
+// 静音只影响「投不投给我」，事件本身照常落幂等行与统计（宁漏不错）。
+func mutedByPref(p *integrationrepo.Pref, env *integrationapi.Envelope) bool {
+	if p == nil {
+		return false
+	}
+	if !p.Enabled {
+		return true
+	}
+	for _, t := range p.MutedTypes {
+		if t == "*" || t == env.Type {
+			return true
+		}
+	}
+	for _, muted := range p.MutedScopes {
+		muted = strings.TrimSpace(strings.Trim(muted, "/"))
+		if muted == "" {
+			continue
+		}
+		for _, v := range env.Scope {
+			v = strings.Trim(v, "/")
+			if v == muted || strings.HasPrefix(v, muted+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func defaultSeverity(got, typ string) string {
@@ -428,9 +486,13 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	if err != nil {
 		return nil, err
 	}
+	rateLimit := req.RateLimit
+	if rateLimit <= 0 {
+		rateLimit = 600 // 与卡片提示、限流默认一致
+	}
 	src := &integrationrepo.Source{
 		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
-		Verify: verify, SecretHash: hashSecret(secret), Enabled: true, RateLimit: req.RateLimit,
+		Verify: verify, SecretHash: hashSecret(secret), Enabled: true, RateLimit: rateLimit,
 	}
 	if err := s.repo.UpsertSource(ctx, src); err != nil {
 		return nil, err
@@ -571,6 +633,8 @@ func (s *Service) BindIdentity(ctx context.Context, tenantID int64, userID strin
 		}
 		return nil, err
 	}
+	// 绑定成功即从「未绑定」清单里摘掉，管理端不用人工清理
+	_ = s.repo.ClearUnbound(ctx, tenantID, system, id.ExternalID)
 	return &integrationapi.IdentityDTO{
 		System: id.System, ExternalID: id.ExternalID, ExternalName: id.ExternalName,
 		VerifiedAt: id.VerifiedAt.Format(time.RFC3339),
@@ -648,4 +712,84 @@ func randomSecret() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// ── 订阅偏好（D54 §6.3）────────────────────────────────────────────────────
+
+// ListPrefs 我的系统通知偏好（缺行不补齐——前端按「未配置=全收」渲染）
+func (s *Service) ListPrefs(ctx context.Context, tenantID int64, userID string) ([]integrationapi.PrefDTO, error) {
+	rows, err := s.repo.ListPrefs(ctx, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]integrationapi.PrefDTO, 0, len(rows))
+	for _, p := range rows {
+		out = append(out, integrationapi.PrefDTO{
+			System: p.System, Enabled: p.Enabled,
+			MutedTypes: nonNilList(p.MutedTypes), MutedScopes: nonNilList(p.MutedScopes),
+			UpdatedAt: p.UpdatedAt.Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+// SetPref 写我的偏好（幂等覆盖；muted 列表整表替换，不按项追加）
+func (s *Service) SetPref(ctx context.Context, tenantID int64, userID, system string, req integrationapi.SetPrefReq) (*integrationapi.PrefDTO, error) {
+	system = strings.ToLower(strings.TrimSpace(system))
+	if system == "" {
+		return nil, errx.New(errx.CodeBadRequest, "system 必填")
+	}
+	pref := &integrationrepo.Pref{
+		TenantID: tenantID, UserID: userID, System: system,
+		Enabled: req.Enabled, MutedTypes: normalizeList(req.MutedTypes), MutedScopes: normalizeList(req.MutedScopes),
+		UpdatedAt: s.opts.Now().UTC(),
+	}
+	if err := s.repo.UpsertPref(ctx, pref); err != nil {
+		return nil, err
+	}
+	return &integrationapi.PrefDTO{
+		System: pref.System, Enabled: pref.Enabled, MutedTypes: nonNilList(pref.MutedTypes),
+		MutedScopes: nonNilList(pref.MutedScopes), UpdatedAt: pref.UpdatedAt.Format(time.RFC3339),
+	}, nil
+}
+
+// ListUnbound 管理端：该源下「还没绑账号的人」（按最近命中倒序）
+func (s *Service) ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]integrationapi.UnboundDTO, error) {
+	rows, err := s.repo.ListUnbound(ctx, tenantID, strings.ToLower(strings.TrimSpace(system)), limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]integrationapi.UnboundDTO, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, integrationapi.UnboundDTO{
+			ExternalID: r.ExternalID, Username: r.Username, Hits: r.Hits,
+			LastSeenAt: r.LastSeenAt.Format(time.RFC3339),
+		})
+	}
+	return out, nil
+}
+
+// nonNilList 保证 JSON 出 [] 而不是 null（前端直接 .join/.map 会炸）
+func nonNilList(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+// normalizeList 去空白/去重/保序（前端可能传逗号分隔的整串）
+func normalizeList(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		for _, part := range strings.Split(raw, ",") {
+			v := strings.TrimSpace(part)
+			if v == "" || seen[v] {
+				continue
+			}
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }

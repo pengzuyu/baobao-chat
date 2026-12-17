@@ -79,6 +79,8 @@ export function NotificationCenterPage() {
   const [annModal, setAnnModal] = useState<{ title: string; text: string } | null>(null);
   /** 公告全文拉取中（弹层内 loading 态） */
   const [annLoading, setAnnLoading] = useState(false);
+  /** 系统通知多链接（D54 §8.2：单链接直开外链，多链接出详情逐条可点） */
+  const [linkModal, setLinkModal] = useState<{ title: string; digest?: string; links: Array<{ label?: string; url: string }> } | null>(null);
 
   const connStatus = useConnectionStore((s) => s.status);
   const degradedText = useConnectionStore((s) => s.degradedText);
@@ -118,9 +120,13 @@ export function NotificationCenterPage() {
       void markNotificationsRead({ ids: [item.id] }).then(invalidateNotifications);
     }
     if (item.kind === 'integration') {
-      // 跨系统通知（D54）：点卡片打开事件外链（MR/流水线页）；无外链则仅标已读
-      const url = item.meta?.links?.[0]?.url;
-      if (url) void openExternal(url);
+      // 跨系统通知（D54 §8.2）：单链接直开外链，多链接出详情弹层逐条可点
+      const links = (item.meta?.links ?? []).filter((l) => !!l.url);
+      if (links.length > 1) {
+        setLinkModal({ title: item.title, digest: item.digest, links });
+      } else if (links.length === 1) {
+        void openExternal(links[0].url);
+      }
       return;
     }
     if (item.kind === 'agent_done') {
@@ -308,9 +314,40 @@ export function NotificationCenterPage() {
         )}
       </div>
 
+      {/* 系统通知多链接详情（D54）：逐条可点开外链 */}
+      <Modal
+        open={!!linkModal}
+        title={linkModal?.title ?? '事件链接'}
+        onCancel={() => setLinkModal(null)}
+        footer={<Button onClick={() => setLinkModal(null)}>关闭</Button>}
+        data-testid="notif-links-modal"
+      >
+        {linkModal?.digest ? (
+          <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 12 }}>
+            {linkModal.digest}
+          </Typography.Paragraph>
+        ) : null}
+        <Space direction="vertical" size={6} style={{ width: '100%' }}>
+          {linkModal?.links.map((l) => (
+            <Button
+              key={l.url}
+              variant="text"
+              onClick={() => {
+                void openExternal(l.url);
+                setLinkModal(null);
+              }}
+              data-testid="notif-link-item"
+            >
+              {l.label || l.url}
+            </Button>
+          ))}
+        </Space>
+      </Modal>
+
       {/* 公告全文弹层（antd Modal，D03 §3.9 系统公告点击路由） */}
       {annModal ? (
-        <Modal
+  
+      <Modal
           open
           width={520}
           onCancel={() => setAnnModal(null)}

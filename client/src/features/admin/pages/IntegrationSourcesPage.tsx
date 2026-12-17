@@ -32,6 +32,7 @@ import {
   createIntegrationSource,
   fetchIntegrationSourceStats,
   fetchIntegrationSources,
+  fetchIntegrationUnbound,
   ingressUrl,
   rotateIntegrationSecret,
   setIntegrationSourceEnabled,
@@ -217,6 +218,7 @@ export function IntegrationSourcesPage() {
               <Stat label="未绑定丢弃" value={stats.data.dropped_unbound} />
               <Stat label="订阅过滤" value={stats.data.dropped_muted} />
             </Space>
+            <UnboundSection system={statsFor} />
             <Table
               size="small"
               rowKey="event_id"
@@ -365,6 +367,44 @@ function SecretBody({ resp }: { resp: SourceSecretResp }) {
         复制地址 + Secret
       </Button>
     </Space>
+  );
+}
+
+/** 未绑定账号（管理端唯一抓手：少了的那条是谁的） */
+function UnboundSection({ system }: { system: string }) {
+  const q = useQuery({
+    queryKey: ['admin', 'integration-unbound', system],
+    queryFn: () => fetchIntegrationUnbound(system),
+    enabled: !!system,
+  });
+  const rows = q.data ?? [];
+  return (
+    <div style={{ marginBottom: 16 }} data-testid="integration-unbound">
+      <Typography.Text strong style={{ fontSize: 13 }}>
+        未绑定账号
+      </Typography.Text>
+      {q.isPending ? (
+        <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+          加载中…
+        </Typography.Text>
+      ) : rows.length === 0 ? (
+        <Typography.Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>
+          没有人未绑定——事件里点到的人都能收到
+        </Typography.Text>
+      ) : (
+        <Space size={8} wrap style={{ marginTop: 6 }}>
+          {rows.map((r) => (
+            <Tag key={r.external_id} color="orange">
+              {r.external_id}
+              {r.username ? `（${r.username}）` : ''} ×{r.hits}
+            </Tag>
+          ))}
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            让对方在 设置·通知 → 外部系统账号 填这些 ID 绑定，绑好自动从清单消失
+          </Typography.Text>
+        </Space>
+      )}
+    </div>
   );
 }
 

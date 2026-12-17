@@ -40,6 +40,8 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	t.Cleanup(func() {
 		for _, q := range []string{
 			`DELETE FROM public.integration_events WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_prefs WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_unbound WHERE tenant_id=$1`,
 			`DELETE FROM public.integration_identities WHERE tenant_id=$1`,
 			`DELETE FROM public.integration_sources WHERE tenant_id=$1`,
 		} {
@@ -152,5 +154,57 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	// 清理：7 天窗口外的事件应被删掉
 	if n, err := r.PurgeEvents(ctx, now.Add(8*24*time.Hour)); err != nil || n != 1 {
 		t.Fatalf("过期清理应删 1 行: %d %v", n, err)
+	}
+
+	// ── 订阅偏好（jsonb 数组 + 覆盖式 upsert）──
+	pref := &Pref{TenantID: tenantID, UserID: lisi, System: sysGitlab, Enabled: false,
+		MutedTypes: []string{"merged", "closed"}, MutedScopes: []string{"team-a"}, UpdatedAt: now}
+	if err := r.UpsertPref(ctx, pref); err != nil {
+		t.Fatalf("写偏好: %v", err)
+	}
+	gotPref, err := r.GetPref(ctx, tenantID, lisi, sysGitlab)
+	if err != nil {
+		t.Fatalf("读偏好: %v", err)
+	}
+	if gotPref.Enabled || len(gotPref.MutedTypes) != 2 || gotPref.MutedScopes[0] != "team-a" {
+		t.Fatalf("偏好内容不符: %+v", gotPref)
+	}
+	// 覆盖式：muted 列表整表替换
+	pref.Enabled, pref.MutedTypes = true, []string{"mention"}
+	if err := r.UpsertPref(ctx, pref); err != nil {
+		t.Fatalf("重写偏好: %v", err)
+	}
+	gotPref, _ = r.GetPref(ctx, tenantID, lisi, sysGitlab)
+	if !gotPref.Enabled || len(gotPref.MutedTypes) != 1 || gotPref.MutedTypes[0] != "mention" {
+		t.Fatalf("覆盖式 upsert 不符: %+v", gotPref)
+	}
+	if list, err := r.ListPrefs(ctx, tenantID, lisi); err != nil || len(list) != 1 {
+		t.Fatalf("列偏好不符: %+v %v", list, err)
+	}
+	// 缺行 → ErrNotFound（service 按「全收」处理）
+	if _, err := r.GetPref(ctx, tenantID, wangwu, sysGitlab); err == nil {
+		t.Fatalf("缺行应报 ErrNotFound")
+	}
+
+	// ── 未绑定登记（累加 + 用户名补写 + 清除）──
+	if err := r.BumpUnbound(ctx, tenantID, sysGitlab, []Unbound{
+		{ExternalID: "9999", Username: "wangwu", Hits: 1},
+	}, now); err != nil {
+		t.Fatalf("登记未绑定: %v", err)
+	}
+	if err := r.BumpUnbound(ctx, tenantID, sysGitlab, []Unbound{
+		{ExternalID: "9999", Hits: 2},
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("再次登记: %v", err)
+	}
+	unb, err := r.ListUnbound(ctx, tenantID, sysGitlab, 10)
+	if err != nil || len(unb) != 1 || unb[0].Hits != 3 || unb[0].Username != "wangwu" {
+		t.Fatalf("未绑定累加不符: %+v %v", unb, err)
+	}
+	if err := r.ClearUnbound(ctx, tenantID, sysGitlab, "9999"); err != nil {
+		t.Fatalf("清除未绑定: %v", err)
+	}
+	if unb, _ = r.ListUnbound(ctx, tenantID, sysGitlab, 10); len(unb) != 0 {
+		t.Fatalf("清除后应为空: %+v", unb)
 	}
 }

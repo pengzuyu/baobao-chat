@@ -34,3 +34,24 @@ export async function bindIntegrationIdentity(p: {
 export async function unbindIntegrationIdentity(system: string): Promise<void> {
   await http.delete(`/integrations/identities/${encodeURIComponent(system)}`);
 }
+
+/** 订阅偏好（D54 §6.3）：缺行=全收；muted 列表整表替换 */
+export interface IntegrationPref {
+  system: string;
+  enabled: boolean;
+  muted_types: string[];
+  muted_scopes: string[];
+  updated_at?: string;
+}
+
+export async function fetchIntegrationPrefs(): Promise<IntegrationPref[]> {
+  const data = await http.get<IntegrationPref[] | null>(`/integrations/prefs`);
+  return data ?? [];
+}
+
+export async function saveIntegrationPref(
+  system: string,
+  p: { enabled: boolean; muted_types: string[]; muted_scopes: string[] },
+): Promise<IntegrationPref> {
+  return http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
+}
