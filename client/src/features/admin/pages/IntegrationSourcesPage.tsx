@@ -25,7 +25,7 @@ import {
   Typography,
   message,
 } from 'antd';
-import { Copy, Plus, RefreshCw, Send, Webhook } from 'lucide-react';
+import { ArrowLeft, ClipboardList, Copy, GitMerge, Plus, RefreshCw, Send, Webhook, Wrench } from 'lucide-react';
 import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import {
@@ -176,8 +176,9 @@ export function IntegrationSourcesPage() {
         </Space>
       )}
 
-      <CreateSourceModal
+      <CreateSourceFlow
         open={creating}
+        existing={sources.map((x) => x.system)}
         onClose={() => setCreating(false)}
         onCreated={(r) => {
           setCreating(false);
@@ -421,62 +422,255 @@ function Stat({ label, value }: { label: string; value: number }) {
   );
 }
 
-/** 建源弹窗 */
-function CreateSourceModal(props: {
+/** 事件源预设：定制化系统单独出卡（图标 + 品牌色 + 专属说明），其余走通用信封 */
+interface SourcePreset {
+  key: string;
+  name: string;
+  desc: string;
+  icon: typeof Webhook;
+  tint: string;
+  /** 内置连接器：系统标识固定、验签方式固定（GitLab 只发裸令牌头） */
+  builtin?: boolean;
+  /** 固定系统标识（自定义为空=用户填） */
+  system: string;
+  verify: string;
+  events?: string[];
+}
+
+const SOURCE_PRESETS: SourcePreset[] = [
+  {
+    key: 'gitlab',
+    name: 'GitLab',
+    desc: '内置连接器：直接认 GitLab 原生 payload，不用自己拼信封',
+    icon: GitMerge,
+    tint: '#FC6D26',
+    builtin: true,
+    system: 'gitlab',
+    verify: 'token',
+    events: ['Merge request events', 'Comments', 'Pipeline events'],
+  },
+  {
+    key: 'jenkins',
+    name: 'Jenkins',
+    desc: '走通用信封（暂无专用连接器，按 D54 信封格式推送）',
+    icon: Wrench,
+    tint: '#D33833',
+    system: 'jenkins',
+    verify: 'hmac-sha256',
+  },
+  {
+    key: 'tapd',
+    name: 'TAPD',
+    desc: '走通用信封（暂无专用连接器，按 D54 信封格式推送）',
+    icon: ClipboardList,
+    tint: '#0052D9',
+    system: 'tapd',
+    verify: 'hmac-sha256',
+  },
+  {
+    key: 'custom',
+    name: '其他系统',
+    desc: '自研 / 监控 / 任意能发 HTTP 的系统，走统一信封',
+    icon: Webhook,
+    tint: '',
+    system: '',
+    verify: 'hmac-sha256',
+  },
+];
+
+/** 通用信封最小示例（自定义/Jenkins/TAPD 用户拿去改字段即可） */
+const ENVELOPE_SAMPLE = `{
+  "v": 1,
+  "id": "jenkins:build:42:failed",
+  "type": "failed",
+  "subject": "构建 #42 失败",
+  "summary": "release/1.2 分支构建失败",
+  "actors": [{"system": "jenkins", "external_id": "42"}],
+  "links": [{"label": "#42", "url": "http://jenkins.corp/job/42"}],
+  "dedup_group": "jenkins:build:42"
+}`;
+
+/**
+ * 新建事件源：先选「哪个系统」（卡片，和新建供应商同款交互），再填该系统专属表单。
+ * 定制化系统（GitLab 内置连接器）只在卡上暴露它真正需要填的东西——系统标识与验签方式
+ * 由连接器决定，不让用户选（选错就是一辈子 401）。
+ */
+function CreateSourceFlow(props: {
   open: boolean;
+  existing: string[];
   onClose: () => void;
   onCreated: (r: SourceSecretResp) => void;
 }) {
-  const [system, setSystem] = useState('gitlab');
+  const [preset, setPreset] = useState<SourcePreset | null>(null);
+  const [system, setSystem] = useState('');
   const [instance, setInstance] = useState('');
-  const [verify, setVerify] = useState('token');
+  const [verify, setVerify] = useState('hmac-sha256');
   const [rateLimit, setRateLimit] = useState<number | null>(600);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const close = () => {
+    setPreset(null);
+    setError('');
+    props.onClose();
+  };
+
+  const pick = (p: SourcePreset) => {
+    setPreset(p);
+    setSystem(p.system);
+    setVerify(p.verify);
+    setInstance('');
+    setRateLimit(600);
+    setError('');
+  };
+
   const submit = () => {
-    const name = system.trim().toLowerCase();
+    const name = (preset?.system || system).trim().toLowerCase();
     if (!name) {
-      setError('请填系统标识（如 gitlab / jenkins）');
+      setError('请填系统标识（如 jenkins / jira）');
       return;
     }
     setBusy(true);
     setError('');
     void createIntegrationSource({ system: name, instance: instance.trim(), verify, rate_limit: rateLimit ?? 600 })
       .then((r) => {
-        message.success('源已创建，记得保存下面的 Secret');
+        message.success('事件源已创建，记得保存下面的 Secret');
+        setPreset(null);
         props.onCreated(r);
       })
       .catch((e) => setError(errText(e, '创建失败')))
       .finally(() => setBusy(false));
   };
 
+  // ── 第一步：选系统 ──
+  if (!preset) {
+    return (
+      <Modal open={props.open} title="新建事件源" onCancel={close} footer={null} width={720} data-testid="integration-create-modal">
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          选一个系统——不同系统的接入方式不同：能用内置连接器的，payload 原样推过来就行；
+          其余系统按统一信封推送（一段 JSON）。
+        </Typography.Text>
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))',
+            gap: 12,
+            marginTop: 12,
+          }}
+        >
+          {SOURCE_PRESETS.map((p) => {
+            const Icon = p.icon;
+            const taken = !!p.system && props.existing.includes(p.system);
+            return (
+              <Card
+                key={p.key}
+                size="small"
+                hoverable={!taken}
+                data-testid={`source-preset-${p.key}`}
+                onClick={() => {
+                  if (!taken) pick(p);
+                }}
+                style={{ cursor: taken ? 'not-allowed' : 'pointer', opacity: taken ? 0.55 : 1 }}
+              >
+                <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                  <span
+                    style={{
+                      width: 34,
+                      height: 34,
+                      borderRadius: 8,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      background: p.tint ? `${p.tint}1a` : undefined,
+                      color: p.tint || undefined,
+                    }}
+                  >
+                    <Icon size={20} strokeWidth={1.8} />
+                  </span>
+                  <Space size={6}>
+                    <Typography.Text strong>{p.name}</Typography.Text>
+                    {p.builtin ? <Tag color="processing">内置连接器</Tag> : null}
+                    {taken ? <Tag>已配置</Tag> : null}
+                  </Space>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {p.desc}
+                  </Typography.Text>
+                </Space>
+              </Card>
+            );
+          })}
+        </div>
+      </Modal>
+    );
+  }
+
+  // ── 第二步：该系统专属表单 ──
+  const Icon = preset.icon;
   return (
     <Modal
       open={props.open}
-      title="新建外部系统源"
-      onCancel={props.onClose}
+      title={
+        <Space size={8}>
+          <Button variant="text" size="small" icon={<ArrowLeft size={15} />} onClick={() => setPreset(null)} aria-label="返回选择" />
+          <span
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 6,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: preset.tint ? `${preset.tint}1a` : undefined,
+              color: preset.tint || undefined,
+            }}
+          >
+            <Icon size={14} strokeWidth={1.8} />
+          </span>
+          {preset.name} · 接入配置
+        </Space>
+      }
+      onCancel={close}
       onOk={submit}
       okText="创建"
       confirmLoading={busy}
-      data-testid="integration-create-modal"
+      width={640}
+      data-testid="integration-create-form"
     >
-      <Space direction="vertical" size={10} style={{ width: '100%' }}>
+      <Space direction="vertical" size={12} style={{ width: '100%' }}>
         {error ? <Alert type="error" showIcon message={error} data-testid="integration-create-error" /> : null}
-        <div>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            系统标识
-          </Typography.Text>
-          <Input
-            value={system}
-            onChange={(e) => setSystem(e.target.value)}
-            placeholder="gitlab / jenkins / jira"
-            data-testid="integration-create-system"
-          />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            填 gitlab 走内置 GitLab 连接器（直接认 GitLab 原生 payload）；其它标识走通用信封入口。
-          </Typography.Text>
-        </div>
+
+        {!preset.system ? (
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              系统标识（小写英文，事件里 actors.system 要和它一致）
+            </Typography.Text>
+            <Input
+              value={system}
+              onChange={(e) => setSystem(e.target.value)}
+              placeholder="jira / sonarqube / monitor"
+              data-testid="integration-create-system"
+            />
+          </div>
+        ) : (
+          <Descriptions size="small" column={1} data-testid="integration-create-fixed">
+            <Descriptions.Item label="系统标识">
+              <Typography.Text code>{preset.system}</Typography.Text>
+            </Descriptions.Item>
+            <Descriptions.Item label="验签方式">
+              {preset.verify === 'token' ? (
+                <Typography.Text>
+                  头令牌 <Typography.Text code>{preset.system === 'gitlab' ? 'X-Gitlab-Token' : 'X-BBC-Token'}</Typography.Text>
+                  （由连接器决定，不可改）
+                </Typography.Text>
+              ) : (
+                <Typography.Text>
+                  HMAC-SHA256 签名，头 <Typography.Text code>X-BBC-Signature: sha256=&lt;hex&gt;</Typography.Text>
+                </Typography.Text>
+              )}
+            </Descriptions.Item>
+          </Descriptions>
+        )}
+
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             实例地址（可选，卡片上标注用）
@@ -484,25 +678,26 @@ function CreateSourceModal(props: {
           <Input
             value={instance}
             onChange={(e) => setInstance(e.target.value)}
-            placeholder="http://gitlab.corp"
+            placeholder={preset.system === 'gitlab' ? 'http://gitlab.corp' : 'http://jenkins.corp'}
             data-testid="integration-create-instance"
           />
         </div>
-        <div>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            验签方式
-          </Typography.Text>
-          <Select
-            style={{ width: '100%' }}
-            value={verify}
-            onChange={setVerify}
-            options={VERIFY_OPTIONS}
-            data-testid="integration-create-verify"
-          />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            GitLab 只发头令牌（Secret Token），选「头令牌」；自研系统能算 HMAC 时才选签名。
-          </Typography.Text>
-        </div>
+
+        {!preset.system ? (
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              验签方式
+            </Typography.Text>
+            <Select
+              style={{ width: '100%' }}
+              value={verify}
+              onChange={setVerify}
+              options={VERIFY_OPTIONS}
+              data-testid="integration-create-verify"
+            />
+          </div>
+        ) : null}
+
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             限流（每分钟事件数）
@@ -516,6 +711,44 @@ function CreateSourceModal(props: {
             data-testid="integration-create-ratelimit"
           />
         </div>
+
+        {preset.system === 'gitlab' ? (
+          <Alert
+            type="info"
+            showIcon
+            data-testid="integration-gitlab-hint"
+            message="GitLab 侧要做的两件事"
+            description={
+              <div style={{ fontSize: 12 }}>
+                <div>
+                  ① Group → Settings → Webhooks 填本源的 Webhook 地址 + Secret token，勾选{' '}
+                  {preset.events?.join(' / ')}
+                </div>
+                <div>
+                  ② 目标地址是内网时，需实例管理员打开 Admin Area → Settings → Network →{' '}
+                  <Typography.Text code>Allow requests to the local network from webhooks and integrations</Typography.Text>
+                </div>
+              </div>
+            }
+          />
+        ) : (
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              推送格式（统一信封，actors 决定谁收）
+            </Typography.Text>
+            <Input.TextArea
+              readOnly
+              value={ENVELOPE_SAMPLE.replace('jenkins', preset.system || 'monitor')}
+              autoSize={{ minRows: 6, maxRows: 10 }}
+              style={{ fontFamily: 'monospace', fontSize: 12 }}
+              data-testid="integration-envelope-sample"
+            />
+            <Button size="small" variant="text" onClick={() => copyText(ENVELOPE_SAMPLE.replace('jenkins', preset.system || 'monitor'), '示例已复制')}>
+              <Copy size={13} />
+              复制示例
+            </Button>
+          </div>
+        )}
       </Space>
     </Modal>
   );
