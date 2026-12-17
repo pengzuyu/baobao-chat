@@ -10,7 +10,7 @@
 //! 3.  重试：429 退避重试成功、`Retry-After` 优先采用、5xx 重试耗尽、确定性错误
 //!     0 次重试（400 / 401 / 内容安全）、chat_once 单次尝试、响应头前断连可重试；
 //! 4.  请求体自适应：上游 400 点名 `thinking` / `reasoning_content` 时换形态重发，
-//!     并按（供应商, 模型）记住；
+//!     并按（供应商, 模型）记住；关档强度值被拒（模型关不掉思考）只记关 / 低不发强度；
 //! 5.  流：中途断连、流中错误帧、内容过滤 finish_reason、等响应头超时、流空闲超时；
 //! 6.  取消：等响应头期间、流中途，取消旗置位即断开；
 //! 7.  注册表：多供应商按引用路由（密钥与地址绑定）、整代替换、默认模型、
@@ -767,6 +767,75 @@ fn drops_stream_options_after_400_and_remembers() {
     assert!(err.is_none(), "{err:?}");
     assert_eq!(gw.connection_count(), 3, "已学形态不再被拒");
     assert!(!gw.body(2).contains("stream_options"), "{}", gw.body(2));
+}
+
+/// 模型关不掉思考（2026-12-17 报修：gpt-6.3-astra 对 `reasoning_effort: "none"` 回
+/// 400「does not support reasoning effort "none"; use low, medium, high, xhigh or
+/// max」，压缩摘要因此退化成机械整理）：关档的强度值被拒 → 去掉后重发成功，并按
+/// （供应商, 模型）记住「关 / 低不发强度」；高档的强度照旧发——不是整个参数不认。
+#[test]
+fn off_effort_rejected_learns_cant_switch_off_and_keeps_high() {
+    let gw = MockGateway::start(Arc::new(|_idx, req, mut stream| {
+        if req.contains(r#""reasoning_effort":"none""#) {
+            write_all(
+                &mut stream,
+                &error_response(
+                    400,
+                    "Bad Request",
+                    r#"{"error":{"message":"gpt-6.3-astra does not support reasoning effort \"none\"; use low, medium, high, xhigh or max","type":"invalid_request_error"}}"#,
+                ),
+            );
+        } else {
+            write_all(&mut stream, &done_sse("好"));
+        }
+    }));
+    // Ollama 画像：只有强度参数、没有开关——关档发 "none"
+    let registry = new_registry();
+    replace_registry(
+        &registry,
+        ModelRegistry {
+            providers: vec![ProviderEntry {
+                id: "p1".into(),
+                name: "测试供应商".into(),
+                base_url: gw.base_url.clone(),
+                api_key: KEY.into(),
+                models: vec![],
+                profile: "ollama".into(),
+            }],
+            default_model: Some("p1:gpt-6.3-astra".into()),
+        },
+    );
+    let client = fast_client(&registry);
+    let mut req = sample_request();
+    req.model = "p:p1:gpt-6.3-astra".to_string();
+    req.thinking = bbrt_aigw::ThinkingIntent::Off;
+
+    let (_e, err) = collect_events(expect_stream(client.chat(&req), "关档"));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(gw.connection_count(), 2, "被拒 1 次 + 去掉强度重发 1 次");
+    assert!(
+        gw.body(0).contains(r#""reasoning_effort":"none""#),
+        "{}",
+        gw.body(0)
+    );
+    assert!(!gw.body(1).contains("reasoning_effort"), "{}", gw.body(1));
+
+    // 记住：之后的关档请求只发一次，且不带强度
+    let (_e, err) = collect_events(expect_stream(client.chat(&req), "关档第二次"));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(gw.connection_count(), 3, "已学形态不再被拒");
+    assert!(!gw.body(2).contains("reasoning_effort"), "{}", gw.body(2));
+
+    // 高档不受影响：强度照发、一次通过（参数本身认，只是 none 不认）
+    req.thinking = bbrt_aigw::ThinkingIntent::High;
+    let (_e, err) = collect_events(expect_stream(client.chat(&req), "高档"));
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(gw.connection_count(), 4, "高档不被拒");
+    assert!(
+        gw.body(3).contains(r#""reasoning_effort":"high""#),
+        "{}",
+        gw.body(3)
+    );
 }
 
 /// OpenAI 本家的流式用量形态：`include_usage` 之后收尾处多一帧只带 usage、choices

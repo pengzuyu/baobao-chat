@@ -190,6 +190,10 @@ pub struct RequestCompat {
     pub send_thinking: bool,
     /// 是否发强度参数（`reasoning_effort`）
     pub send_effort: bool,
+    /// 上游拒收了「关 / 低」档的强度值（`does not support reasoning effort "none"`：参数
+    /// 本身认，只是这个模型关不掉思考——画像里没列进 forced_models 的模型在此现场
+    /// 学）。之后关 / 低两档不发强度（开关照旧），中 / 高档的强度不受影响
+    pub effort_off_rejected: bool,
     /// 通用兼容画像下 `reasoning_content` 的处理方式（其余画像由画像决定，不看它）
     pub reasoning: ReasoningMode,
     /// 是否发送 `stream_options: {"include_usage": true}`。OpenAI 本家等不带它就
@@ -204,6 +208,7 @@ impl Default for RequestCompat {
         Self {
             send_thinking: true,
             send_effort: true,
+            effort_off_rejected: false,
             reasoning: ReasoningMode::Keep,
             stream_options: true,
         }
@@ -214,10 +219,23 @@ impl Default for RequestCompat {
 /// 路径形态（`thinking.type`、`messages[1].reasoning_content`）、裸词
 /// （`Unrecognized request argument supplied: thinking`）都算。分词只把 ASCII 字母
 /// 数字、下划线、点当作标识符字符——中文紧贴字段名（「参数thinking不存在」）也要
-/// 切得开
+/// 切得开。下划线写成空格或点也算点名（`does not support reasoning effort "none"`、
+/// `reasoning.effort`）
 fn mentions_field(text: &str, field: &str) -> bool {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-        .any(|tok| tok == field || tok.starts_with(&format!("{field}.")))
+    let tokens: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .collect();
+    let dotted = field.replace('_', ".");
+    let nested = format!("{field}.");
+    if tokens
+        .iter()
+        .any(|tok| *tok == field || *tok == dotted || tok.starts_with(&nested))
+    {
+        return true;
+    }
+    // 空格形态：字段名按下划线拆成的词序列在文本里连着出现
+    let words: Vec<&str> = field.split('_').collect();
+    tokens.windows(words.len()).any(|w| w == words.as_slice())
 }
 
 /// 「这个参数本身有问题」的措辞：拒收 / 不支持 / 缺失 / 取值非法。**只有点名字段
@@ -233,6 +251,10 @@ const PARAM_REJECTION_CUES: &[&str] = &[
     "unsupported request argument",
     "unsupported value",
     "not supported",
+    "not support",
+    "doesn't support",
+    "does not recognize",
+    "doesn't recognize",
     "not allowed",
     "extra inputs are not permitted",
     "additional properties",
@@ -271,6 +293,14 @@ fn has_reasoning(req: &ChatRequest) -> bool {
 }
 
 impl RequestCompat {
+    /// 这一档意图下强度参数发不发：被整个拒收的不发；关 / 低档的值被拒时关 / 低两档
+    /// 不发（没有比它更低的档可试，等同「关不掉思考」），中 / 高档照旧
+    pub(crate) fn sends_effort(&self, intent: ThinkingIntent) -> bool {
+        self.send_effort
+            && !(self.effort_off_rejected
+                && matches!(intent, ThinkingIntent::Off | ThinkingIntent::Low))
+    }
+
     /// 上游因请求体里的某个字段拒收时，给出下一个可试的形态；None = 与可去掉的字段
     /// 无关，或都试过了（此时按原错误收口）。
     ///
@@ -316,15 +346,27 @@ impl RequestCompat {
             };
             return Some(Self { reasoning, ..*self });
         }
-        // 强度参数被该模型拒收：只去强度，开关保留
-        if self.send_effort
+        // 强度参数被该模型拒收（请求本就没带时无从去掉）。关 / 低档被拒 = 这个模型关
+        // 掉思考（参数认、只是这一档不认；关档下不猜措辞，参数整个不认的留给高档那次
+        // 发现）：只记「关 / 低不发强度」，中 / 高档的强度照旧；中 / 高档被拒（参数整个
+        // 不认，或高档的值不认）：只去强度，开关保留
+        if self.sends_effort(req.thinking)
             && profile.effort_for(model, req.thinking).is_some()
             && named("reasoning_effort")
         {
-            return Some(Self {
-                send_effort: false,
-                ..*self
-            });
+            return Some(
+                if matches!(req.thinking, ThinkingIntent::Off | ThinkingIntent::Low) {
+                    Self {
+                        effort_off_rejected: true,
+                        ..*self
+                    }
+                } else {
+                    Self {
+                        send_effort: false,
+                        ..*self
+                    }
+                },
+            );
         }
         // 开关参数被拒收（如通义托管的强制思考模型不收 enable_thinking）：去掉。
         // 请求本就没带开关（ChatTemplateKwarg 的「开」= 不发）时无从去掉
@@ -557,7 +599,7 @@ pub(crate) fn wire_body_with_names(
         .thinking_params(upstream_model, req.thinking)
         .into_iter()
         .filter(|(key, _)| match *key {
-            "reasoning_effort" => compat.send_effort,
+            "reasoning_effort" => compat.sends_effort(req.thinking),
             k if Some(k) == switch => compat.send_thinking,
             _ => true,
         })
@@ -1028,6 +1070,103 @@ mod tests {
                 .unwrap()
                 .send_thinking
         );
+    }
+
+    /// 字段名在报错里的各种写法都算点名：下划线连写、路径、点形态、空格形态
+    #[test]
+    fn mentions_field_accepts_spaced_and_dotted_forms() {
+        assert!(mentions_field(
+            "Unrecognized request argument supplied: thinking",
+            "thinking"
+        ));
+        assert!(mentions_field("参数thinking不存在", "thinking"));
+        assert!(mentions_field("Invalid 'thinking.type'", "thinking"));
+        // 2026-12-17 报修（gpt-6.3-astra，HTTP 400）：字段名写成空格
+        assert!(mentions_field(
+            "gpt-6.3-astra does not support reasoning effort \"none\"; use low, medium, high, xhigh or max",
+            "reasoning_effort"
+        ));
+        assert!(mentions_field(
+            "invalid reasoning.effort",
+            "reasoning_effort"
+        ));
+        // 词序不对、只是别的词，都不算
+        assert!(!mentions_field("effort reasoning", "reasoning_effort"));
+        assert!(!mentions_field(
+            "Unsupported parameter: 'max_tokens'",
+            "reasoning_effort"
+        ));
+        assert!(!mentions_field(
+            "does not support reasoning effort \"none\"",
+            "thinking"
+        ));
+    }
+
+    /// 关 / 低档的强度值被拒（`does not support reasoning effort "none"`）：只记「关 /
+    /// 低不发强度」，中 / 高档的强度照旧；高档被拒才整个去掉——关档下不猜报错措辞，
+    /// 参数整个不认的留给高档那一次去发现
+    #[test]
+    fn effort_rejected_under_off_learns_cant_switch_off() {
+        let ollama = profile("ollama");
+        let mut req = sample_request();
+        req.thinking = ThinkingIntent::Off;
+        assert_eq!(
+            ollama.effort_for("gpt-6.3-astra", ThinkingIntent::Off),
+            Some("none")
+        );
+
+        // 真机报错原文（2026-12-17）：没有 param 字段，只有措辞
+        let rejected = ClassifiedError::http(ErrorKind::BadRequest, 400).with_message(
+            "gpt-6.3-astra does not support reasoning effort \"none\"; use low, medium, high, xhigh or max",
+        );
+        let default = RequestCompat::default();
+        let next = default
+            .next_after(&rejected, &req, "gpt-6.3-astra", ollama)
+            .unwrap();
+        assert!(next.effort_off_rejected && next.send_effort);
+        assert!(!next.sends_effort(ThinkingIntent::Off));
+        assert!(!next.sends_effort(ThinkingIntent::Low));
+        assert!(next.sends_effort(ThinkingIntent::High));
+        // 已学过、关档请求不再带强度：无从再去，按原错误收口（不会无限重发）
+        assert!(next
+            .next_after(&rejected, &req, "gpt-6.3-astra", ollama)
+            .is_none());
+
+        // 高档的值不认：整个去掉（原口径）
+        req.thinking = ThinkingIntent::High;
+        let next = default
+            .next_after(&rejected, &req, "gpt-6.3-astra", ollama)
+            .unwrap();
+        assert!(!next.send_effort && !next.effort_off_rejected);
+        // 参数整个不认（`Unsupported parameter`）：关档下不做文本猜测——同样记「关 / 低
+        // 不发强度」（对关档结果一样），留到高档那一次被拒再整个去掉
+        let unsupported = ClassifiedError::local(
+            ErrorKind::BadRequest,
+            "Unsupported parameter: 'reasoning_effort'",
+        );
+        req.thinking = ThinkingIntent::Off;
+        let next = default
+            .next_after(&unsupported, &req, "gpt-6.3-astra", ollama)
+            .unwrap();
+        assert!(next.effort_off_rejected && next.send_effort);
+        req.thinking = ThinkingIntent::High;
+        let next = default
+            .next_after(&unsupported, &req, "gpt-6.3-astra", ollama)
+            .unwrap();
+        assert!(!next.send_effort && !next.effort_off_rejected);
+
+        // 请求体：学到的形态下关档不带强度，高档照旧带
+        let learned = RequestCompat {
+            effort_off_rejected: true,
+            ..RequestCompat::default()
+        };
+        req.thinking = ThinkingIntent::Off;
+        let body = wire_body(&req, "gpt-6.3-astra", ollama, &learned);
+        assert!(!body.contains("reasoning_effort"), "{body}");
+        req.thinking = ThinkingIntent::High;
+        let body: serde_json::Value =
+            serde_json::from_str(&wire_body(&req, "gpt-6.3-astra", ollama, &learned)).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
     }
 
     /// 画像决定历史思考怎么发：Keep 原样、KeepPad 缺的补空格、Strip 不发；现场学的

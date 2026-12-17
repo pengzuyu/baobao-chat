@@ -245,12 +245,13 @@ impl AigwClient {
                 _ => return Err(rejected.into()),
             };
             eprintln!(
-                "[model] provider={} model={} profile={} 上游拒绝了请求体字段，去掉后重发（thinking={} effort={} reasoning={:?} stream_options={}）：{}",
+                "[model] provider={} model={} profile={} 上游拒绝了请求体字段，去掉后重发（thinking={} effort={} effort_off={} reasoning={:?} stream_options={}）：{}",
                 target.provider_name,
                 target.model,
                 target.profile.id,
                 next.send_thinking,
                 next.send_effort,
+                next.effort_off_rejected,
                 next.reasoning,
                 next.stream_options,
                 rejected
