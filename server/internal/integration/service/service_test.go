@@ -635,6 +635,32 @@ func TestRotateSecretNewWorksAndOldStillWithinWindow(t *testing.T) {
 	}
 }
 
+// 卡片掩码必须与弹层给出的明文一致（此前错取了 sha256 前 4 位，现场报修「前缀对不上」）
+func TestSecretMaskMatchesPlaintextPrefix(t *testing.T) {
+	h := newHarness(t)
+	if len(h.secret) < 4 {
+		t.Fatalf("secret 太短")
+	}
+	before, err := h.svc.ListSources(context.Background(), tenant)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("列源失败: %+v %v", before, err)
+	}
+	if before[0].SecretMask != h.secret[:4]+"****" {
+		t.Fatalf("建源后掩码应与明文前缀一致: mask=%q prefix=%q", before[0].SecretMask, h.secret[:4])
+	}
+	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", "gitlab")
+	if err != nil {
+		t.Fatalf("轮换失败: %v", err)
+	}
+	if rotated.Source.SecretMask != rotated.Secret[:4]+"****" {
+		t.Fatalf("轮换响应掩码应与新明文一致: mask=%q", rotated.Source.SecretMask)
+	}
+	after, _ := h.svc.ListSources(context.Background(), tenant)
+	if after[0].SecretMask != rotated.Secret[:4]+"****" {
+		t.Fatalf("轮换后列表掩码应与新明文一致: mask=%q new=%q", after[0].SecretMask, rotated.Secret[:4])
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)

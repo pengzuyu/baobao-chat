@@ -80,12 +80,15 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 		t.Fatalf("upsert 未更新: %+v", list[0])
 	}
 
-	if err := r.RotateSecret(ctx, tenantID, sysGitlab, "hash-v2", "", now.Add(time.Minute)); err != nil {
+	if err := r.RotateSecret(ctx, tenantID, sysGitlab, "hash-v2", "ab12", "", now.Add(time.Minute)); err != nil {
 		t.Fatalf("轮换: %v", err)
 	}
 	got, _ = r.GetSource(ctx, tenantID, sysGitlab)
 	if got.SecretHash != "hash-v2" || got.PrevSecretHash != "hash-v1" || got.RotatedAt == nil {
 		t.Fatalf("轮换后应保留旧哈希双窗口: %+v", got)
+	}
+	if got.SecretPrefix != "ab12" {
+		t.Fatalf("轮换应写入明文前缀（卡片掩码要与弹层一致）: %+v", got)
 	}
 
 	if err := r.SetSourceEnabled(ctx, tenantID, sysGitlab, false); err != nil {

@@ -20,12 +20,12 @@ var _ Repo = (*Postgres)(nil)
 // NewPostgres 构造
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 
-const srcCols = `id, tenant_id, system, instance, verify, secret_hash, secret_enc,
+const srcCols = `id, tenant_id, system, instance, verify, secret_hash, secret_enc, secret_prefix,
 	prev_secret_hash, prev_secret_enc, rotated_at, enabled, rate_limit, cursor, created_at, updated_at`
 
 func scanSource(row pgx.Row) (*Source, error) {
 	var s Source
-	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.Verify, &s.SecretHash, &s.SecretEnc,
+	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
 		&s.PrevSecretHash, &s.PrevSecretEnc, &s.RotatedAt, &s.Enabled, &s.RateLimit, &s.Cursor,
 		&s.CreatedAt, &s.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -73,25 +73,26 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 	now := time.Now().UTC()
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO public.integration_sources
-			(tenant_id, system, instance, verify, secret_hash, secret_enc, enabled, rate_limit, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
+			(tenant_id, system, instance, verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
 		ON CONFLICT (tenant_id, system) DO UPDATE SET
 			instance=EXCLUDED.instance, verify=EXCLUDED.verify,
 			secret_hash=CASE WHEN EXCLUDED.secret_hash='' THEN public.integration_sources.secret_hash ELSE EXCLUDED.secret_hash END,
 			secret_enc=CASE WHEN EXCLUDED.secret_enc='' THEN public.integration_sources.secret_enc ELSE EXCLUDED.secret_enc END,
+			secret_prefix=CASE WHEN EXCLUDED.secret_prefix='' THEN public.integration_sources.secret_prefix ELSE EXCLUDED.secret_prefix END,
 			enabled=EXCLUDED.enabled, rate_limit=EXCLUDED.rate_limit, updated_at=EXCLUDED.updated_at
-		RETURNING id, created_at, secret_hash, secret_enc`,
-		s.TenantID, s.System, s.Instance, s.Verify, s.SecretHash, s.SecretEnc, s.Enabled, s.RateLimit, now)
-	return row.Scan(&s.ID, &s.CreatedAt, &s.SecretHash, &s.SecretEnc)
+		RETURNING id, created_at, secret_hash, secret_enc, secret_prefix`,
+		s.TenantID, s.System, s.Instance, s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
+	return row.Scan(&s.ID, &s.CreatedAt, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix)
 }
 
 // RotateSecret 轮换（旧值保留供 24h 双活）
-func (p *Postgres) RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretEnc string, at time.Time) error {
+func (p *Postgres) RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE public.integration_sources
 		   SET prev_secret_hash=secret_hash, prev_secret_enc=secret_enc,
-		       secret_hash=$3, secret_enc=$4, rotated_at=$5, updated_at=$5
-		 WHERE tenant_id=$1 AND system=$2`, tenantID, system, secretHash, secretEnc, at)
+		       secret_hash=$3, secret_prefix=$4, secret_enc=$5, rotated_at=$6, updated_at=$6
+		 WHERE tenant_id=$1 AND system=$2`, tenantID, system, secretHash, secretPrefix, secretEnc, at)
 	if err != nil {
 		return err
 	}

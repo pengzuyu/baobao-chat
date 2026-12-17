@@ -31,6 +31,7 @@ type Source struct {
 	Instance       string
 	Verify         string
 	SecretHash     string // token 模式：sha256 hex
+	SecretPrefix   string // 明文 secret 前 4 位（仅用于卡片掩码展示，非凭据）
 	SecretEnc      string // hmac 模式：AES-GCM 密文（base64）
 	PrevSecretHash string
 	PrevSecretEnc  string
@@ -102,7 +103,7 @@ type Repo interface {
 	ListSources(ctx context.Context, tenantID int64) ([]Source, error)
 	// UpsertSource 按 (tenant_id, system) 覆盖创建/更新，回填 ID/CreatedAt
 	UpsertSource(ctx context.Context, s *Source) error
-	RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretEnc string, at time.Time) error
+	RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error
 	SetSourceEnabled(ctx context.Context, tenantID int64, system string, enabled bool) error
 
 	// ── 身份映射 ──

@@ -492,7 +492,7 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	}
 	src := &integrationrepo.Source{
 		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
-		Verify: verify, SecretHash: hashSecret(secret), Enabled: true, RateLimit: rateLimit,
+		Verify: verify, SecretHash: hashSecret(secret), SecretPrefix: prefixOf(secret), Enabled: true, RateLimit: rateLimit,
 	}
 	if err := s.repo.UpsertSource(ctx, src); err != nil {
 		return nil, err
@@ -512,10 +512,10 @@ func (s *Service) RotateSecret(ctx context.Context, tenantID int64, operatorID, 
 		return nil, err
 	}
 	now := s.opts.Now()
-	if err := s.repo.RotateSecret(ctx, tenantID, system, hashSecret(secret), "", now); err != nil {
+	if err := s.repo.RotateSecret(ctx, tenantID, system, hashSecret(secret), prefixOf(secret), "", now); err != nil {
 		return nil, s.wrapSourceErr(err, system)
 	}
-	src.SecretHash, src.SecretEnc, src.PrevSecretHash, src.RotatedAt = hashSecret(secret), "", "", &now
+	src.SecretHash, src.SecretPrefix, src.SecretEnc, src.PrevSecretHash, src.RotatedAt = hashSecret(secret), prefixOf(secret), "", "", &now
 	s.audit(ctx, tenantID, operatorID, "integration.source.rotate", system, nil)
 	return &integrationapi.SourceSecretResp{Source: toSourceDTO(src), Secret: secret}, nil
 }
@@ -651,7 +651,7 @@ func (s *Service) UnbindIdentity(ctx context.Context, tenantID int64, userID, sy
 func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 	dto := integrationapi.SourceDTO{
 		System: s.System, Instance: s.Instance, Verify: s.Verify, Enabled: s.Enabled,
-		RateLimit: s.RateLimit, SecretMask: mask(s.SecretHash),
+		RateLimit: s.RateLimit, SecretMask: secretMask(s.SecretPrefix),
 	}
 	if s.RotatedAt != nil {
 		dto.RotatedAt = s.RotatedAt.Format(time.RFC3339)
@@ -659,15 +659,20 @@ func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 	return dto
 }
 
-// mask secret 掩码：只留前 4 位（secret 本体不回显）
-func mask(secret string) string {
-	if secret == "" {
-		return ""
+// prefixOf 明文 secret 前 4 位（卡片掩码用；4 个十六进制字符=16 bit，业界通行做法）
+func prefixOf(secret string) string {
+	if len(secret) < 4 {
+		return secret
 	}
-	if len(secret) <= 4 {
-		return "****"
+	return secret[:4]
+}
+
+// secretMask 卡片上的掩码：前缀 + ****（与弹层里给出的明文前缀一致，便于核对贴对了没）
+func secretMask(prefix string) string {
+	if prefix == "" {
+		return "****（旧数据，轮换后显示前缀）"
 	}
-	return secret[:4] + "****"
+	return prefix + "****"
 }
 
 func (s *Service) wrapSourceErr(err error, system string) error {

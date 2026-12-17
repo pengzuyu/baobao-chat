@@ -115,7 +115,7 @@ func (m *Memory) UpsertSource(_ context.Context, s *Source) error {
 }
 
 // RotateSecret 轮换（旧值保留供 24h 双活）
-func (m *Memory) RotateSecret(_ context.Context, tenantID int64, system, secretHash, secretEnc string, at time.Time) error {
+func (m *Memory) RotateSecret(_ context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sources[tenantID][system]
@@ -123,7 +123,7 @@ func (m *Memory) RotateSecret(_ context.Context, tenantID int64, system, secretH
 		return ErrNotFound
 	}
 	s.PrevSecretHash, s.PrevSecretEnc = s.SecretHash, s.SecretEnc
-	s.SecretHash, s.SecretEnc = secretHash, secretEnc
+	s.SecretHash, s.SecretEnc, s.SecretPrefix = secretHash, secretEnc, secretPrefix
 	s.RotatedAt = &at
 	s.UpdatedAt = at
 	return nil
