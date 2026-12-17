@@ -64,6 +64,8 @@ type Options struct {
 	Audit func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error
 	// IsAdmin 是否管理员（D54 分享模型：管理员看全部连接、跨创建者管；nil=全部当非管理员）
 	IsAdmin func(ctx context.Context, tenantID int64, userID string) bool
+	// OrgLabel 邀请卡展示用：uid → 姓名、dept id → 部门名（nil=不展示）
+	OrgLabel func(ctx context.Context, tenantID int64, uid string, deptID int64) (userName, deptName string)
 	// MyDeptChain 用户所属部门 ∪ 祖先链（解析受众 dept: token——父部门受众要能覆盖子部门成员，也要能从子部门反查父部门；nil=部门受众不展开）
 	MyDeptChain func(ctx context.Context, tenantID int64, userID string) ([]int64, error)
 }
@@ -998,6 +1000,13 @@ func (s *Service) inviteDTO(ctx context.Context, tenantID int64, g *integrationr
 	}
 	if dto.Label == "" {
 		dto.Label = "连接 #" + strconv.FormatInt(g.SourceID, 10)
+	}
+	if s.opts.OrgLabel != nil {
+		deptID := int64(0)
+		if g.Kind == integrationrepo.RefKindDept {
+			deptID, _ = strconv.ParseInt(g.Ref, 10, 64)
+		}
+		dto.InvitedByName, dto.DeptName = s.opts.OrgLabel(ctx, tenantID, g.InvitedBy, deptID)
 	}
 	return dto
 }

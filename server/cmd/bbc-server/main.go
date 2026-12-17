@@ -1457,6 +1457,16 @@ func main() {
 		IsAdmin: func(ctx context.Context, tenantID int64, userID string) bool {
 			return adminSvc.HasPerm(ctx, tenantID, userID, "admin:integration:manage")
 		},
+		// OrgLabel 通知中心「待处理的邀请」卡展示：邀请人姓名 + 被邀请部门名
+		OrgLabel: func(ctx context.Context, tenantID int64, uid string, deptID int64) (string, string) {
+			name := ""
+			if uid != "" {
+				if u, err := orgMod.DirectoryAPI().DirectoryUserByUID(ctx, tenantID, uid); err == nil {
+					name = u.Name
+				}
+			}
+			return name, orgMod.DirectoryAPI().DeptNameOf(ctx, tenantID, deptID)
+		},
 		// MyDeptChain 受众 dept:<id> 解析：直接部门 ∪ 祖先链——父部门的受众要能覆盖子部门成员
 		MyDeptChain: func(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
 			ids, err := orgMod.DeptScopeAPI().UserDeptChainOf(ctx, tenantID, userID)

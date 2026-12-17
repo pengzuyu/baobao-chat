@@ -30,7 +30,7 @@ import { qk } from '../shared/api/keys';
 import { PRESENCE_LABEL, PresenceBadge, PresenceDot, toPresenceStatus, usePresenceColors, type PresenceStatus } from '../shared/ui/PresenceDot';
 import { APP_NAME } from '../shared/brand';
 import { useImWsEvents } from '../features/im/store/wsEvents';
-import { useUnreadNotificationCount } from '../features/im/api/hooks';
+import { useNotificationBadgeCount } from '../features/im/api/hooks';
 import { useConnectionStore } from '../shared/store/connection';
 import { useThemeStore, type ThemeMode } from '../shared/store/theme';
 import { SCHEMES, SCHEME_ORDER, useSurface } from '../shared/ui/themeConstants';
@@ -120,8 +120,8 @@ export function MainLayout() {
     if (!isTauri) return;
     void invoke('win_set_badge', { count: totalUnread }).catch(() => undefined);
   }, [isTauri, totalUnread]);
-  // 通知中心未读红点（全局中心自身的数据源；IM 内铃铛同源）
-  const notifUnread = useUnreadNotificationCount();
+  // 通知中心红点 = 未读通知 + 待处理的连接邀请（全局中心自身的数据源；IM 内铃铛同源）
+  const notifBadge = useNotificationBadgeCount();
   const isAdmin = useMemo(() => (user?.perms ?? []).some((p) => p.startsWith('admin')), [user]);
 
   // ⌘,/Ctrl+, 打开设置（D01 §9 键位；输入框聚焦时忽略）
@@ -287,7 +287,7 @@ export function MainLayout() {
   /** 项 → 竖排 label（图标在上文字在下；未读 Badge 叠图标右上，count=0 不渲染）。
    *  图标槽收 ReactNode：固定项给 Lucide 图标，插件视图给 ViewIcon（svg 着色 / png / 通用图标） */
   const railLabel = (item: { icon: ReactNode; label: string; to: string; iconSize?: number }): React.ReactNode => {
-    const unread = item.to === '/im' ? totalUnread : item.to === '/notifications' ? (notifUnread.data ?? 0) : 0;
+    const unread = item.to === '/im' ? totalUnread : item.to === '/notifications' ? notifBadge : 0;
     return (
       <Flex vertical align="center" gap={2} style={{ width: '100%', lineHeight: 1 }}>
         {/* offset 把数字收进 item 内容盒：antd inline 菜单的 .ant-menu-item/.ant-menu-title-content

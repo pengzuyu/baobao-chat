@@ -7,6 +7,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { qk } from '../../../shared/api/keys';
 import type { NotificationKind } from '../model/types';
 import { fetchConvs, fetchFavorites, fetchMessages, fetchNotifications, fetchUnreadNotificationCount } from './im';
+import { fetchIntegrationInvites } from '../../settings/api/integrations';
 
 export function useConversations(filter: string = 'all') {
   return useQuery({
@@ -52,4 +53,24 @@ export function useUnreadNotificationCount(enabled: boolean = true) {
     queryFn: fetchUnreadNotificationCount,
     enabled,
   });
+}
+
+/**
+ * 待处理的连接邀请（D54 §10.2：发往我部门、还没接受/拒绝的；管理员看全租户）。
+ * 住在通知中心置顶区；没有 WS 事件，靠 60s 轮询保鲜（低频、单条 GET）。
+ */
+export function usePendingIntegrationInvites(enabled: boolean = true) {
+  return useQuery({
+    queryKey: ['integration-invites'],
+    queryFn: fetchIntegrationInvites,
+    enabled,
+    refetchInterval: 60_000,
+  });
+}
+
+/** 铃铛红点 = 通知未读 + 待处理邀请（邀请要人处理，处理前一直提醒；99+ 封顶在组件层） */
+export function useNotificationBadgeCount(enabled: boolean = true): number {
+  const unread = useUnreadNotificationCount(enabled);
+  const invites = usePendingIntegrationInvites(enabled);
+  return (unread.data ?? 0) + (invites.data?.length ?? 0);
 }

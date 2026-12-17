@@ -19,7 +19,7 @@ import { SplitHandle, SplitCollapseTab, useSplitWidth, useCollapsibleSplit } fro
 import { useConnectionStore } from '../../../shared/store/connection';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
 import { dayKey, formatDayDivider } from '../../../shared/utils/time';
-import { useConversationMessages, useConversations, useUnreadNotificationCount } from '../api/hooks';
+import { useConversationMessages, useConversations, useNotificationBadgeCount } from '../api/hooks';
 import {
   convCreate,
   convDissolve,
@@ -148,9 +148,8 @@ export function ChatPage() {
   // 左栏拖拽调宽（L/XL 生效；M 档媒体查询收窄 56px、S 档全宽均不参与——
   // 设 CSS 变量而非 width，M 档 width 覆盖规则不受影响）
   const listSplit = useSplitWidth('im-list', 264, 200, 420);
-  // 通知未读数（PIM-09 铃铛红点：99+ 封顶；WS notification.new 触发失效重拉）
-  const notifUnreadQuery = useUnreadNotificationCount();
-  const notifUnread = notifUnreadQuery.data ?? 0;
+  // 通知红点（PIM-09 铃铛：未读通知 + 待处理邀请，99+ 封顶；WS notification.new 触发失效重拉）
+  const notifUnread = useNotificationBadgeCount();
 
   // ---- 端内投影（feature store）----
   const convs = useImStore((s) => s.convs);

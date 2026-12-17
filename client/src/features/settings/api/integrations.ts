@@ -257,6 +257,9 @@ export interface IntegrationInvite {
   label: string;
   state: string;
   invited_by?: string;
+  /** 邀请人姓名 / 被邀请部门名（服务端经 org 域解析；缺省不展示） */
+  invited_by_name?: string;
+  dept_name?: string;
   created_at?: string;
 }
 

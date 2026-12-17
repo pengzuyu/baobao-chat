@@ -8,7 +8,7 @@
  * - 试推：服务端按连接造一条示例事件走同一管道，回显投递人数 / 幂等命中 / 类型门禁
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
  * - 订阅（0017）：创建者开「开放订阅」→ 全公司可发现、自己订自己收；受众里被点名的部门
- *   要先在「待处理邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
+ *   要先在通知中心置顶的「待处理的邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
  * 六态：loading 文本 / error 重试 / empty「还没有配置任何外部系统」
  */
 
@@ -33,8 +33,6 @@ import {
 } from 'antd';
 import {
   ArrowLeft,
-  BellRing,
-  Check,
   ClipboardList,
   Copy,
   GitMerge,
@@ -51,14 +49,11 @@ import { fetchAllDirectoryUsers, fetchOrgTree } from '../../contacts/api/contact
 import type { DeptNode } from '../../admin/api/admin';
 import {
   createIntegrationSource,
-  fetchIntegrationInvites,
   fetchIntegrationSourceStats,
-  respondIntegrationInvite,
   setIntegrationAudience,
   setIntegrationSubscribable,
   subscribeIntegrationSource,
   unsubscribeIntegrationSource,
-  type IntegrationInvite,
   fetchIntegrationSources,
   fetchIntegrationSystems,
   fetchIntegrationUnbound,
@@ -117,12 +112,7 @@ export function IntegrationSourcesPage() {
   const [shareFor, setShareFor] = useState<IntegrationSource | null>(null);
   const [busy, setBusy] = useState('');
 
-  const invites = useQuery({ queryKey: ['integration-invites'], queryFn: fetchIntegrationInvites });
-
-  const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: ['integration-sources'] });
-    void qc.invalidateQueries({ queryKey: ['integration-invites'] });
-  };
+  const invalidate = () => qc.invalidateQueries({ queryKey: ['integration-sources'] });
 
   const stats = useQuery({
     queryKey: ['integration-stats', statsFor?.id],
@@ -178,19 +168,6 @@ export function IntegrationSourcesPage() {
       .finally(() => setBusy(''));
   };
 
-  const inviteRows = invites.data ?? [];
-
-  const doRespond = (inv: IntegrationInvite, accept: boolean) => {
-    setBusy(`invite:${inv.id}`);
-    void respondIntegrationInvite(inv.id, accept)
-      .then(() => {
-        message.success(accept ? `已接受：${inv.label} 的通知会投给本部门成员` : '已拒绝：这条连接对你不生效');
-        return invalidate();
-      })
-      .catch((e) => message.error(errText(e, '处理失败')))
-      .finally(() => setBusy(''));
-  };
-
   const doTest = (src: IntegrationSource) => {
     setBusy(`test:${src.id}`);
     void testIntegrationSource(src.id)
@@ -232,53 +209,6 @@ export function IntegrationSourcesPage() {
           新建连接
         </Button>
       </Flex>
-
-      {inviteRows.length ? (
-        <Card
-          size="small"
-          style={{ marginBottom: 12 }}
-          data-testid="integration-invites"
-          title={
-            <Space size={6}>
-              <BellRing size={15} aria-hidden />
-              待处理的邀请（{inviteRows.length}）
-            </Space>
-          }
-        >
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            有人把下面这些连接分享给了你所在的部门。接受之后，这条连接才会出现在列表里、通知才会投到本部门成员；
-            不接受就当作没这回事。
-          </Typography.Text>
-          <Space direction="vertical" size={8} style={{ marginTop: 10, width: '100%' }}>
-            {inviteRows.map((inv) => (
-              <Flex key={inv.id} align="center" justify="space-between" gap={8} wrap>
-                <Typography.Text style={{ fontSize: 13 }}>
-                  {inv.label}
-                  <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-                    {inv.invited_by ? `${inv.invited_by} 邀请` : ''}
-                    {inv.created_at ? ` · ${new Date(inv.created_at).toLocaleDateString()}` : ''}
-                  </Typography.Text>
-                </Typography.Text>
-                <Space size={6}>
-                  <Button
-                    size="small"
-                    variant="primary"
-                    loading={busy === `invite:${inv.id}`}
-                    onClick={() => doRespond(inv, true)}
-                    data-testid="integration-invite-accept"
-                  >
-                    <Check size={14} />
-                    接受
-                  </Button>
-                  <Button size="small" variant="text" onClick={() => doRespond(inv, false)}>
-                    拒绝
-                  </Button>
-                </Space>
-              </Flex>
-            ))}
-          </Space>
-        </Card>
-      ) : null}
 
       {list.isPending ? (
         <Typography.Text type="secondary">加载中…</Typography.Text>

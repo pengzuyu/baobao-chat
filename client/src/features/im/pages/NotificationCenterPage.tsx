@@ -6,6 +6,8 @@
  * - 点击路由（D03 §3.9 点击路由表）：mention/reply → 会话定位 seq 闪烁（复用 pendingLocate）；
  *   apply → 会话（审批卡在会话内，PIM-06）；announcement → 全文弹层（简版 Modal）
  * - 「全部已读」+ 分页加载更多（cursor）
+ * - 置顶「待处理的邀请」（D54 §10.2）：有人把外部系统连接分享给我部门、还没接受——
+ *   全部/系统通知分组下置顶显示，原地接受/拒绝，处理前计入铃铛红点
  * - 六态：loading 骨架 / empty「暂无通知」/ error 重试 / offline 显示本地已缓存项（新事件停聚）/
  *   forbidden、degraded 不适用（通知列表无 7xxx/降级语义，登记）。
  * D26-O5：公告全文弹层→antd Modal（列表区结构内联化）。
@@ -15,9 +17,23 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Flex, Modal, Segmented, Space, Typography, theme } from 'antd';
+import { Flex, Modal, Segmented, Space, Typography, message, theme } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
-import { ArrowLeft, AtSign, BadgeCheck, Bell, Bot, CheckCheck, Megaphone, Reply, Webhook, X } from 'lucide-react';
+import { errText } from '../../../shared/api/http';
+import {
+  ArrowLeft,
+  AtSign,
+  BadgeCheck,
+  Bell,
+  BellRing,
+  Bot,
+  Check,
+  CheckCheck,
+  Megaphone,
+  Reply,
+  Webhook,
+  X,
+} from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { formatListTime } from '../../../shared/utils/time';
 import { Button } from '../../../shared/ui/Button';
@@ -26,8 +42,9 @@ import { StateView, type ViewState } from '../../../shared/ui/StateView';
 import { useConnectionStore } from '../../../shared/store/connection';
 import type { NotificationItem, NotificationKind } from '../model/types';
 import { fetchConvDetail, markNotificationsRead } from '../api/im';
-import { useNotifications, useUnreadNotificationCount } from '../api/hooks';
+import { useNotifications, usePendingIntegrationInvites, useUnreadNotificationCount } from '../api/hooks';
 import { useImStore } from '../store/im';
+import { respondIntegrationInvite, type IntegrationInvite } from '../../settings/api/integrations';
 
 /** 分组 tab（D03 §3.9 五分组；Agent 完成预留禁用） */
 const KIND_TABS: Array<{ value: NotificationKind | 'all'; label: string; disabled?: boolean }> = [
@@ -88,14 +105,19 @@ export function NotificationCenterPage() {
 
   const listQuery = useNotifications(kind, false);
   const unreadQuery = useUnreadNotificationCount();
+  const invitesQuery = usePendingIntegrationInvites();
   const items = useMemo(() => listQuery.data?.pages.flatMap((p) => p.items) ?? [], [listQuery.data]);
+  /** 邀请只在「全部」「系统通知」两组置顶（@我/审批等分组里不掺） */
+  const invites = kind === 'all' || kind === 'integration' ? (invitesQuery.data ?? []) : [];
 
   const state: ViewState | 'ok' = listQuery.isPending
     ? 'loading'
     : listQuery.isError
       ? 'error'
       : items.length === 0
-        ? 'empty'
+        ? invites.length > 0
+          ? 'ok' // 有待处理邀请就没到空态：置顶区先显示，列表部分留空
+          : 'empty'
         : connStatus === 'offline'
           ? 'offline'
           : 'ok';
@@ -209,7 +231,14 @@ export function NotificationCenterPage() {
       </Flex>
 
       <div style={{ flex: 1, overflowY: 'auto', minHeight: 0, padding: 16, maxWidth: 720, width: '100%', margin: '0 auto' }}>
-        {state === 'ok' ? (
+        {invites.length > 0 ? (
+          <div style={{ marginBottom: 12 }} data-testid="notif-invites">
+            {invites.map((inv) => (
+              <InviteRow key={inv.id} inv={inv} />
+            ))}
+          </div>
+        ) : null}
+        {state === 'ok' && items.length === 0 ? null : state === 'ok' ? (
           <>
             <div style={{ display: 'flex', flexDirection: 'column' }} data-testid="notif-list">
               {items.map((item) => {
@@ -364,6 +393,79 @@ export function NotificationCenterPage() {
           <div data-testid="ann-modal-text">{annLoading ? '加载全文…' : annModal.text || '（空公告）'}</div>
         </Modal>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * 待处理的邀请行（D54 §10.2）：有人把连接分享给我部门，接受后连接才对我部门生效。
+ * 行样式对齐通知项（kind 标签 + 系统徽标 + 标题 + 摘要 + 时间），右侧是处理按钮。
+ */
+function InviteRow({ inv }: { inv: IntegrationInvite }) {
+  const { token } = theme.useToken();
+  const queryClient = useQueryClient();
+  const [busy, setBusy] = useState<'accept' | 'reject' | null>(null);
+
+  const respond = (accept: boolean) => {
+    setBusy(accept ? 'accept' : 'reject');
+    void respondIntegrationInvite(inv.id, accept)
+      .then(() => {
+        message.success(
+          accept ? `已接受：「${inv.label}」的通知会投给 ${inv.dept_name ?? '本部门'} 成员` : `已拒绝：「${inv.label}」对你不生效`,
+        );
+        void queryClient.invalidateQueries({ queryKey: ['integration-invites'] });
+        void queryClient.invalidateQueries({ queryKey: ['integration-sources'] });
+      })
+      .catch((e) => message.error(errText(e, '处理失败')))
+      .finally(() => setBusy(null));
+  };
+
+  return (
+    <div
+      data-testid="notif-invite-item"
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 10,
+        padding: '10px 12px',
+        marginBottom: 8,
+        background: token.colorFillTertiary,
+        border: `1px solid ${token.colorBorderSecondary}`,
+        borderRadius: token.borderRadiusLG,
+      }}
+    >
+      <BellRing size={16} aria-hidden color={token.colorWarning} style={{ flexShrink: 0 }} />
+      <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            邀请
+          </Typography.Text>
+          <Typography.Text
+            type="secondary"
+            style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
+          >
+            {inv.system}
+          </Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
+            {inv.created_at ? formatListTime(new Date(inv.created_at).getTime()) : ''}
+          </Typography.Text>
+        </span>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          「{inv.label}」邀请 {inv.dept_name ?? '你的部门'} 加入
+        </span>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
+          {inv.invited_by_name ? `${inv.invited_by_name} 发起` : '同事发起'} · 接受后这条连接的通知才会投给部门成员
+        </Typography.Text>
+      </span>
+      <Space size={4} style={{ flexShrink: 0 }}>
+        <Button size="small" loading={busy === 'accept'} onClick={() => respond(true)} data-testid="notif-invite-accept">
+          <Check size={14} />
+          接受
+        </Button>
+        <Button size="small" variant="text" loading={busy === 'reject'} onClick={() => respond(false)} data-testid="notif-invite-reject">
+          拒绝
+        </Button>
+      </Space>
     </div>
   );
 }

@@ -120,6 +120,18 @@ func (s *Service) UserDeptIDsOf(ctx context.Context, tenantID int64, userID stri
 	return ids, primary, nil
 }
 
+// DeptNameOf 部门名查询（通知卡等展示用）：不存在/跨租户/读失败回空串，不报错
+func (s *Service) DeptNameOf(ctx context.Context, tenantID, deptID int64) string {
+	if deptID == 0 {
+		return ""
+	}
+	tree, err := s.repo.ListTree(ctx, tenantID)
+	if err != nil {
+		return ""
+	}
+	return flattenDepts(tree)[deptID].name
+}
+
 // UserDeptChainOf 用户可见部门集 = 直接部门 ∪ 各部门祖先链（深度无关：
 // 沿 parent 向上取并集；visited 防环兜底脏数据；未挂部门=空集）
 func (s *Service) UserDeptChainOf(ctx context.Context, tenantID int64, userID string) (map[int64]bool, error) {
