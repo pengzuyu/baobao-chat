@@ -1270,12 +1270,12 @@ func TestDeptAudienceNeedsAccept(t *testing.T) {
 		V: 1, ID: "j1", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !1",
 		Actors: []integrationapi.Actor{{System: "jenkins", ExternalID: "3333", Role: "reviewer"}},
 	}), hdr)
-	if err != nil || res.Delivered != 0 {
-		t.Fatalf("pending 期间不该投递: %+v %v", res, err)
+	if err != nil || res.Delivered != 0 || res.DroppedMuted != 1 {
+		t.Fatalf("pending 期间不该投递（且计入订阅过滤）: %+v %v", res, err)
 	}
 
-	// 管理员在「待我接受」里看到这条邀请，接受后生效
-	invites, err := h.svc.ListInvites(context.Background(), tenant, "admin")
+	// 赵六自己（部门 9 成员）在「待处理的邀请」里看到这条邀请，接受后生效
+	invites, err := h.svc.ListInvites(context.Background(), tenant, uZhaoliu)
 	if err != nil {
 		t.Fatalf("列邀请: %v", err)
 	}
@@ -1288,8 +1288,12 @@ func TestDeptAudienceNeedsAccept(t *testing.T) {
 	if hit == nil || hit.Kind != integrationrepo.RefKindDept || hit.Ref != "9" || hit.State != integrationrepo.GrantPending {
 		t.Fatalf("待处理邀请不符: %+v", invites)
 	}
-	if _, err := h.svc.RespondInvite(context.Background(), tenant, "admin", hit.ID, true); err != nil {
-		t.Fatalf("接受邀请: %v", err)
+	if _, err := h.svc.RespondInvite(context.Background(), tenant, uZhaoliu, hit.ID, true); err != nil {
+		t.Fatalf("被邀请部门成员应能接受: %v", err)
+	}
+	// 处理过的邀请不能重复处理（9059）
+	if _, err := h.svc.RespondInvite(context.Background(), tenant, uZhaoliu, hit.ID, true); codeOf(err) != int(errx.CodeIntegrationInviteHandled) {
+		t.Fatalf("重复处理应 9059: %v", err)
 	}
 	res, err = h.svc.Ingest(context.Background(), tenant, mustJSON(t, integrationapi.Envelope{
 		V: 1, ID: "j2", Type: integrationapi.TypeReviewRequested, Subject: "请你检视 !2",

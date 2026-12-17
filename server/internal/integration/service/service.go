@@ -366,6 +366,7 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 		var dropped int
 		uids, dropped = s.restrictRecipients(ctx, tenantID, src, uids)
 		if dropped > 0 {
+			out.DroppedMuted += dropped // 同意缺口计入「订阅过滤」，统计与试推回执同一口径
 			out.Note = strconv.Itoa(dropped) + " 位收件人未订阅该连接（订阅或受众接受后才投）"
 		}
 	}
