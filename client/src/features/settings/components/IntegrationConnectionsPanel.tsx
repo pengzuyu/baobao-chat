@@ -11,10 +11,12 @@
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
  * - 订阅（0017）：创建者开「开放订阅」→ 全公司可发现、自己订自己收；受众里被点名的部门
  *   要先在通知中心置顶的「待处理的邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
+ * - 列表按关系分三组（2026-12-17 用户要求「一进去就知道自己订阅了哪些、创建了哪些」）：
+ *   我订阅的 / 我创建的 / 分享给我·可订阅，组头带数，空组显式写「暂无」；我建的又订了的归「我创建的」（卡上带「已订阅」标）
  * 六态：loading 文本 / error 重试 / empty「还没有配置任何外部系统」
  */
 
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -128,6 +130,24 @@ export function IntegrationConnectionsPanel() {
   });
 
   const sources = list.data ?? [];
+  // 按关系分组：我建的又订了的归「我创建的」（卡上带「已订阅」标），不重复出现在两组
+  const mine = sources.filter((s) => s.mine);
+  const subscribed = sources.filter((s) => !s.mine && s.subscribed);
+  const others = sources.filter((s) => !s.mine && !s.subscribed);
+  const renderCard = (s: IntegrationSource) => (
+    <SourceCard
+      key={s.id}
+      src={s}
+      busy={busy}
+      onRotate={() => doRotate(s)}
+      onToggle={(v) => doToggle(s, v)}
+      onTest={() => doTest(s)}
+      onStats={() => setStatsFor(s)}
+      onShare={() => setShareFor(s)}
+      onSubscribe={(on) => doSubscribe(s, on)}
+      onSubscribable={(open) => doSubscribable(s, open)}
+    />
+  );
 
   const doRotate = (src: IntegrationSource) => {
     setBusy(`rotate:${src.id}`);
@@ -187,7 +207,7 @@ export function IntegrationConnectionsPanel() {
           message.success(`试推成功：投递 ${r.delivered} 人，未绑定丢弃 ${r.dropped_unbound} 人`);
         } else {
           message.warning(
-            `管道通了但没有收件人：${r.dropped_unbound} 个收件人未绑定平台账号（让对方在 设置·通知 → 外部系统账号 绑定）`,
+            `管道通了但没有收件人：${r.dropped_unbound} 个收件人未绑定平台账号（让对方在 通知中心 → 系统 → 偏好 绑定）`,
           );
         }
         return invalidate();
@@ -239,21 +259,18 @@ export function IntegrationConnectionsPanel() {
           </Typography.Text>
         </Card>
       ) : (
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          {sources.map((s) => (
-            <SourceCard
-              key={s.id}
-              src={s}
-              busy={busy}
-              onRotate={() => doRotate(s)}
-              onToggle={(v) => doToggle(s, v)}
-              onTest={() => doTest(s)}
-              onStats={() => setStatsFor(s)}
-              onShare={() => setShareFor(s)}
-              onSubscribe={(on) => doSubscribe(s, on)}
-              onSubscribable={(open) => doSubscribable(s, open)}
-            />
-          ))}
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <SourceGroup testid="subscribed" title="我订阅的" hint="我订了的连接：事件会投到我的通知中心" count={subscribed.length}>
+            {subscribed.map(renderCard)}
+          </SourceGroup>
+          <SourceGroup testid="mine" title="我创建的" hint="我建的连接：能改受众、轮换、启停、试推" count={mine.length}>
+            {mine.map(renderCard)}
+          </SourceGroup>
+          {others.length > 0 ? (
+            <SourceGroup testid="others" title="分享给我 / 可订阅" hint="受众里有我或开放了订阅——订阅后才会收到" count={others.length}>
+              {others.map(renderCard)}
+            </SourceGroup>
+          ) : null}
         </Space>
       )}
 
@@ -334,6 +351,42 @@ export function IntegrationConnectionsPanel() {
           </>
         ) : null}
       </Modal>
+    </div>
+  );
+}
+
+/**
+ * 连接分组头：标题 + 数量标 + 一句说明。空组显式写「暂无」——一进来就知道自己订阅了哪些、创建了哪些，
+ * 不用翻卡片找「已订阅」小标。
+ */
+function SourceGroup(props: {
+  testid: string;
+  title: string;
+  hint: string;
+  count: number;
+  children?: ReactNode;
+}) {
+  const color = props.testid === 'subscribed' ? 'green' : props.testid === 'mine' ? 'blue' : 'default';
+  return (
+    <div data-testid={`integration-group-${props.testid}`}>
+      <Flex align="center" gap={8} wrap style={{ padding: '2px 0 8px' }}>
+        <Typography.Text strong>{props.title}</Typography.Text>
+        <Tag color={color} style={{ marginInlineEnd: 0 }}>
+          {props.count}
+        </Tag>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {props.hint}
+        </Typography.Text>
+      </Flex>
+      {props.children != null && props.count > 0 ? (
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          {props.children}
+        </Space>
+      ) : (
+        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', padding: '2px 0 8px' }}>
+          暂无
+        </Typography.Text>
+      )}
     </div>
   );
 }
@@ -680,7 +733,7 @@ function UnboundSection({ sourceID }: { sourceID: number }) {
             </Tag>
           ))}
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            让对方在 设置·通知 → 外部系统账号 填这些 ID 绑定，绑好自动从清单消失
+            让对方在 通知中心 → 系统 → 偏好 填这些 ID 绑定，绑好自动从清单消失
           </Typography.Text>
         </Space>
       )}
@@ -723,7 +776,7 @@ function CreateSourceFlow(props: {
   onClose: () => void;
   onCreated: (r: SourceSecretResp) => void;
 }) {
-  const systemsQuery = useQuery({ queryKey: ['admin', 'integration-systems'], queryFn: fetchIntegrationSystems });
+  const systemsQuery = useQuery({ queryKey: ['integration-systems'], queryFn: fetchIntegrationSystems });
   const [preset, setPreset] = useState<IntegrationSystemCaps | null>(null);
   const [system, setSystem] = useState('');
   const [instance, setInstance] = useState('');
