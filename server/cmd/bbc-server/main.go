@@ -1453,13 +1453,30 @@ func main() {
 			})
 		},
 		// LookupExternal 留空（D54 §7.2）：P0 由用户填上游数字 ID；配上游只读账号后再接解析
+		// IsAdmin 管理员看全部连接（分享模型：非管理员只看自己建的 + 分享给自己的）
+		IsAdmin: func(ctx context.Context, tenantID int64, userID string) bool {
+			return adminSvc.HasPerm(ctx, tenantID, userID, "admin:integration:manage")
+		},
+		// MyDeptIDs 受众 dept:<id> 解析（用户直接所属部门）
+		MyDeptIDs: func(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
+			ids, _, err := orgMod.DeptScopeAPI().UserDeptIDsOf(ctx, tenantID, userID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]int64, 0, len(ids))
+			for id := range ids {
+				out = append(out, id)
+			}
+			return out, nil
+		},
 		// Audit 建源/轮换 secret/启停都落审计（谁配的、谁换的凭据事后查得到）
 		Audit: func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error {
 			return adminSvc.RecordAudit(ctx, tenantID, operatorID, action, target, detail)
 		},
 	}, integrationRepoInst)
 	integrationapi.RegisterRoutes(mux, authed, integrationMod.API())
-	integrationapi.RegisterAdminRoutes(mux, requirePerm("admin:integration:manage"), integrationMod.API())
+	// 连接管理已并入用户端（分享模型：所有人都能建连接），不再挂 admin:integration:manage 门禁；
+	// 管理员看全量/跨创建者管理由 Options.IsAdmin 在 service 层判定。
 
 	// 客户端发布管理（D39）：管理后台上传→发布→/update/* 动态清单（pgPool nil=内存模式不可用）
 	if pgPool != nil {

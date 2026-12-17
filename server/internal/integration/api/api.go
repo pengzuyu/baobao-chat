@@ -140,6 +140,9 @@ type SystemCaps struct {
 	ScopeKinds    []ScopeKind `json:"scope_kinds"`
 	NeedsInstance bool        `json:"needs_instance"`
 	Notes         []string    `json:"notes,omitempty"`
+	// 连接的上游组织范围填法（D54 分享模型：一个组一条连接）：Label 为空=不区分
+	UpstreamLabel       string `json:"upstream_label,omitempty"`
+	UpstreamPlaceholder string `json:"upstream_placeholder,omitempty"`
 }
 
 // Actor 收件人（外部账号；external_id 与 username 至少给一个）
@@ -191,23 +194,41 @@ type IngestResult struct {
 	Note           string `json:"note,omitempty"`
 }
 
-// SourceDTO 源视图（secret 只给掩码）
+// SourceDTO 连接视图（secret 只给掩码；受众/创建者随分享模型）
 type SourceDTO struct {
-	System     string `json:"system"`
-	Instance   string `json:"instance"`
-	Verify     string `json:"verify"`
-	Enabled    bool   `json:"enabled"`
-	RateLimit  int    `json:"rate_limit"`
-	SecretMask string `json:"secret_mask"`
-	RotatedAt  string `json:"rotated_at,omitempty"`
+	ID            int64    `json:"id"`
+	System        string   `json:"system"`
+	Instance      string   `json:"instance"`
+	UpstreamScope string   `json:"upstream_scope"`
+	Verify        string   `json:"verify"`
+	Enabled       bool     `json:"enabled"`
+	RateLimit     int      `json:"rate_limit"`
+	SecretMask    string   `json:"secret_mask"`
+	RotatedAt     string   `json:"rotated_at,omitempty"`
+	CreatorUID    string   `json:"creator_uid,omitempty"`
+	AudienceMode  string   `json:"audience_mode"`
+	AudienceRefs  []string `json:"audience_refs"`
+	// Mine 我创建的；CanManage 我能改（创建者或管理员）
+	Mine      bool `json:"mine"`
+	CanManage bool `json:"can_manage"`
 }
 
-// CreateSourceReq 新建源
+// CreateSourceReq 新建连接（任何人可建；创建者自动成为受众维护人）
 type CreateSourceReq struct {
-	System    string `json:"system"`
-	Instance  string `json:"instance"`
-	Verify    string `json:"verify"` // token | hmac-sha256（缺省 hmac-sha256）
-	RateLimit int    `json:"rate_limit"`
+	System        string `json:"system"`
+	Instance      string `json:"instance"`
+	UpstreamScope string `json:"upstream_scope"` // 上游组织范围（GitLab 组路径 / TAPD 空间）；''=整个实例
+	Verify        string `json:"verify"`         // token | hmac-sha256（缺省 hmac-sha256）
+	RateLimit     int    `json:"rate_limit"`
+	// AudienceMode all 全租户可见（缺省）/ refs 仅受众可见；AudienceRefs 形如 uid:<uuid>、dept:<id>
+	AudienceMode string   `json:"audience_mode"`
+	AudienceRefs []string `json:"audience_refs"`
+}
+
+// SetAudienceReq 创建者维护受众（整体替换）
+type SetAudienceReq struct {
+	Mode string   `json:"mode"`
+	Refs []string `json:"refs"`
 }
 
 // SourceSecretResp 建源/轮换响应（**明文 secret 仅此一次**）
@@ -283,13 +304,14 @@ type Service interface {
 	// IngestGitlab GitLab 原始 payload 入口（内置连接器：验签 + 归一化 + 投递）
 	IngestGitlab(ctx context.Context, tenantID int64, body []byte, hdr http.Header) (*IngestResult, error)
 
-	// ── 管理端 ──
-	ListSources(ctx context.Context, tenantID int64) ([]SourceDTO, error)
+	// ── 连接管理（分享模型：列=可见的，改=创建者或管理员）──
+	ListSources(ctx context.Context, tenantID int64, userID string) ([]SourceDTO, error)
 	CreateSource(ctx context.Context, tenantID int64, operatorID string, req CreateSourceReq) (*SourceSecretResp, error)
-	RotateSecret(ctx context.Context, tenantID int64, operatorID, system string) (*SourceSecretResp, error)
-	SetSourceEnabled(ctx context.Context, tenantID int64, operatorID, system string, enabled bool) error
-	TestEvent(ctx context.Context, tenantID int64, operatorID, system string) (*IngestResult, error)
-	SourceStats(ctx context.Context, tenantID int64, system string) (*SourceStats, error)
+	UpdateAudience(ctx context.Context, tenantID int64, operatorID string, id int64, req SetAudienceReq) (*SourceDTO, error)
+	RotateSecret(ctx context.Context, tenantID int64, operatorID string, id int64) (*SourceSecretResp, error)
+	SetSourceEnabled(ctx context.Context, tenantID int64, operatorID string, id int64, enabled bool) error
+	TestEvent(ctx context.Context, tenantID int64, operatorID string, id int64) (*IngestResult, error)
+	SourceStats(ctx context.Context, tenantID int64, userID string, id int64) (*SourceStats, error)
 
 	// ── 用户端（自助绑定） ──
 	ListIdentities(ctx context.Context, tenantID int64, userID string) ([]IdentityDTO, error)
@@ -299,8 +321,8 @@ type Service interface {
 	// ── 订阅偏好（用户自助）──
 	ListPrefs(ctx context.Context, tenantID int64, userID string) ([]PrefDTO, error)
 	SetPref(ctx context.Context, tenantID int64, userID, system string, req SetPrefReq) (*PrefDTO, error)
-	// ── 未绑定明细（管理端）──
-	ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]UnboundDTO, error)
+	// ── 未绑定明细（连接管理侧排障）──
+	ListUnbound(ctx context.Context, tenantID int64, userID string, id int64, limit int) ([]UnboundDTO, error)
 	// ── 系统能力描述（客户端渲染的唯一依据）──
 	SystemCaps(ctx context.Context, tenantID int64) ([]SystemCaps, error)
 }

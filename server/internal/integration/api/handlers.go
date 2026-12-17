@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	errx "github.com/baobaochat/server/internal/platform/errors"
@@ -27,17 +28,16 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("GET /api/v1/integrations/systems", authed(handleSystemCaps(svc)))
 	mux.Handle("GET /api/v1/integrations/prefs", authed(handleListPrefs(svc)))
 	mux.Handle("PUT /api/v1/integrations/prefs/{system}", authed(handleSetPref(svc)))
-}
 
-// RegisterAdminRoutes 注册管理端路由（guard 由 main 注入 requirePerm）
-func RegisterAdminRoutes(mux *http.ServeMux, guard func(http.HandlerFunc) http.Handler, svc Service) {
-	mux.Handle("GET /api/v1/admin/integrations/sources", guard(handleListSources(svc)))
-	mux.Handle("POST /api/v1/admin/integrations/sources", guard(handleCreateSource(svc)))
-	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/rotate-secret", guard(handleRotateSecret(svc)))
-	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/enabled", guard(handleSetEnabled(svc)))
-	mux.Handle("POST /api/v1/admin/integrations/sources/{system}/test", guard(handleTestEvent(svc)))
-	mux.Handle("GET /api/v1/admin/integrations/sources/{system}/stats", guard(handleSourceStats(svc)))
-	mux.Handle("GET /api/v1/admin/integrations/sources/{system}/unbound", guard(handleListUnbound(svc)))
+	// 连接管理（D54 分享模型）：所有人可建；列表按受众过滤，改/轮换/试推限创建者或管理员
+	mux.Handle("GET /api/v1/integrations/sources", authed(handleListSources(svc)))
+	mux.Handle("POST /api/v1/integrations/sources", authed(handleCreateSource(svc)))
+	mux.Handle("PUT /api/v1/integrations/sources/{id}/audience", authed(handleSetAudience(svc)))
+	mux.Handle("POST /api/v1/integrations/sources/{id}/rotate-secret", authed(handleRotateSecret(svc)))
+	mux.Handle("POST /api/v1/integrations/sources/{id}/enabled", authed(handleSetEnabled(svc)))
+	mux.Handle("POST /api/v1/integrations/sources/{id}/test", authed(handleTestEvent(svc)))
+	mux.Handle("GET /api/v1/integrations/sources/{id}/stats", authed(handleSourceStats(svc)))
+	mux.Handle("GET /api/v1/integrations/sources/{id}/unbound", authed(handleListUnbound(svc)))
 }
 
 // ── 入站 ────────────────────────────────────────────────────────────────────
@@ -179,7 +179,7 @@ func handleSetPref(svc Service) http.HandlerFunc {
 
 func handleListSources(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := svc.ListSources(r.Context(), tenantOf(r))
+		items, err := svc.ListSources(r.Context(), tenantOf(r), actorOf(r))
 		respond(w, r, items, err)
 	}
 }
@@ -196,9 +196,21 @@ func handleCreateSource(svc Service) http.HandlerFunc {
 	}
 }
 
+func handleSetAudience(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req SetAudienceReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		out, err := svc.UpdateAudience(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req)
+		respond(w, r, out, err)
+	}
+}
+
 func handleRotateSecret(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		out, err := svc.RotateSecret(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")))
+		out, err := svc.RotateSecret(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
 		respond(w, r, out, err)
 	}
 }
@@ -212,28 +224,28 @@ func handleSetEnabled(svc Service) http.HandlerFunc {
 			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
 			return
 		}
-		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")), req.Enabled)
+		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Enabled)
 		respond(w, r, map[string]any{"ok": true}, err)
 	}
 }
 
 func handleTestEvent(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		res, err := svc.TestEvent(r.Context(), tenantOf(r), actorOf(r), strings.TrimSpace(r.PathValue("system")))
+		res, err := svc.TestEvent(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
 		respond(w, r, res, err)
 	}
 }
 
 func handleListUnbound(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		items, err := svc.ListUnbound(r.Context(), tenantOf(r), strings.TrimSpace(r.PathValue("system")), 50)
+		items, err := svc.ListUnbound(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), 50)
 		respond(w, r, items, err)
 	}
 }
 
 func handleSourceStats(svc Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		out, err := svc.SourceStats(r.Context(), tenantOf(r), strings.TrimSpace(r.PathValue("system")))
+		out, err := svc.SourceStats(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
 		respond(w, r, out, err)
 	}
 }
@@ -250,6 +262,12 @@ func respond(w http.ResponseWriter, r *http.Request, data any, err error) {
 
 // actorOf 当前登录用户（uid 是 uuid 串）
 func actorOf(r *http.Request) string { return httpx.Claims(r.Context()).Subject }
+
+// sourceIDOf 路径里的连接 id（非数字/缺失 → 0，service 层落 9050「连接不存在」）
+func sourceIDOf(r *http.Request) int64 {
+	id, _ := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	return id
+}
 
 // tenantOf 租户（阶段一单租户恒 1；与 mail 域同口径）
 func tenantOf(r *http.Request) int64 {

@@ -59,7 +59,7 @@ export async function saveIntegrationPref(
   return http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
 }
 
-/** 系统能力描述（与 admin/api/integrations.ts 同形；偏好卡只读它渲染类型与 scope 文案） */
+/** 系统能力描述：偏好卡与连接页只读它渲染类型与 scope 文案 */
 export interface IntegrationTypeCap {
   type: string;
   label: string;
@@ -86,9 +86,139 @@ export interface IntegrationSystemCaps {
   scope_kinds: IntegrationScopeKind[];
   needs_instance: boolean;
   notes?: string[];
+  /** 连接的上游组织范围填法（一个组一条连接）；缺省=不区分 */
+  upstream_label?: string;
+  upstream_placeholder?: string;
 }
 
 export async function fetchIntegrationSystems(): Promise<IntegrationSystemCaps[]> {
   const data = await http.get<IntegrationSystemCaps[] | null>(`/integrations/systems`);
+  return data ?? [];
+}
+
+// ── 外部系统连接（D54 分享模型，2026-12-27）────────────────────────────────
+// 连接不再是管理端专属：所有人都能建，能看见谁由创建者定的受众决定（audience_mode/refs）；
+// 改受众/轮换/启停/试推/统计只限创建者或管理员（can_manage）。投递仍由事件 actors 决定。
+
+/** 一连接一行：同一系统可多条（一个 GitLab 组一条），按 id 定位 */
+export interface IntegrationSource {
+  id: number;
+  system: string;
+  instance: string;
+  /** 上游组织范围：GitLab 组路径 / TAPD 空间；''=整个实例 */
+  upstream_scope: string;
+  /** token | hmac-sha256 */
+  verify: string;
+  enabled: boolean;
+  rate_limit: number;
+  secret_mask: string;
+  rotated_at?: string;
+  /** 创建者 uid；空=平台级（管理端建/历史存量，全租户可见） */
+  creator_uid?: string;
+  /** all 全租户可见 | refs 仅 audience_refs 里的人可见 */
+  audience_mode: string;
+  /** 受众 token：uid:<uuid> / dept:<id> */
+  audience_refs: string[];
+  /** 我创建的 */
+  mine: boolean;
+  /** 我能改（创建者或管理员） */
+  can_manage: boolean;
+}
+
+/** 建连接/轮换响应：明文 secret 只此一次（弹层展示 + 一键复制后即弃） */
+export interface SourceSecretResp {
+  source: IntegrationSource;
+  secret: string;
+}
+
+export interface IntegrationEventRow {
+  event_id: string;
+  type: string;
+  received_at: string;
+  delivered: number;
+  dropped_unbound: number;
+  dropped_muted: number;
+}
+
+export interface IntegrationSourceStats {
+  events: number;
+  delivered: number;
+  dropped_unbound: number;
+  dropped_muted: number;
+  recent: IntegrationEventRow[];
+}
+
+/** 入站返回（试推回显：投递几人、是否幂等命中、类型是否在目录内） */
+export interface IngestResult {
+  accepted: boolean;
+  delivered: number;
+  dropped_unbound: number;
+  duplicate: boolean;
+  type_unknown: boolean;
+}
+
+/** 未绑定账号（投递时登记；绑定成功后自动消失） */
+export interface IntegrationUnboundRow {
+  external_id: string;
+  username?: string;
+  hits: number;
+  last_seen_at: string;
+}
+
+/** 入口基址（与 http.ts 同源口径）：拼给用户看的 webhook 地址 */
+export const INTEGRATION_API_BASE: string = import.meta.env.VITE_API_BASE ?? 'http://localhost:8080/api/v1';
+
+/** 某系统的入站地址：GitLab 走内置连接器路由，其余走通用信封路由（带 X-Bbc-Source 头） */
+export function ingressUrl(system: string): string {
+  return system === 'gitlab'
+    ? `${INTEGRATION_API_BASE}/integrations/events/gitlab`
+    : `${INTEGRATION_API_BASE}/integrations/events`;
+}
+
+/** 我能看见的连接（我建的 + 分享给我的 + 全租户的；管理员看全量） */
+export async function fetchIntegrationSources(): Promise<IntegrationSource[]> {
+  const data = await http.get<IntegrationSource[] | null>(`/integrations/sources`);
+  return data ?? [];
+}
+
+export async function createIntegrationSource(p: {
+  system: string;
+  instance?: string;
+  upstream_scope?: string;
+  verify: string;
+  rate_limit?: number;
+  audience_mode?: string;
+  audience_refs?: string[];
+}): Promise<SourceSecretResp> {
+  return http.post<SourceSecretResp>(`/integrations/sources`, p);
+}
+
+/** 改受众（可见性）：mode=all 全租户，refs 仅列出的人 */
+export async function setIntegrationAudience(
+  id: number,
+  p: { mode: string; refs: string[] },
+): Promise<IntegrationSource> {
+  return http.put<IntegrationSource>(`/integrations/sources/${id}/audience`, p);
+}
+
+export async function rotateIntegrationSecret(id: number): Promise<SourceSecretResp> {
+  return http.post<SourceSecretResp>(`/integrations/sources/${id}/rotate-secret`);
+}
+
+export async function setIntegrationSourceEnabled(id: number, enabled: boolean): Promise<void> {
+  await http.post(`/integrations/sources/${id}/enabled`, { enabled });
+}
+
+/** 试推一条（服务端按连接生成示例事件，走同一管道，投给绑定该源账号的人） */
+export async function testIntegrationSource(id: number): Promise<IngestResult> {
+  return http.post<IngestResult>(`/integrations/sources/${id}/test`);
+}
+
+export async function fetchIntegrationSourceStats(id: number): Promise<IntegrationSourceStats> {
+  return http.get<IntegrationSourceStats>(`/integrations/sources/${id}/stats`);
+}
+
+export async function fetchIntegrationUnbound(id: number): Promise<IntegrationUnboundRow[]> {
+  const data = await http.get<IntegrationUnboundRow[] | null>(`/integrations/sources/${id}/unbound`);
   return data ?? [];
 }

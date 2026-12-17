@@ -52,50 +52,95 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	r := NewPostgres(pool)
 	now := time.Now().UTC().Truncate(time.Second)
 
-	// ── 源：upsert / 读取 / 轮换 / 启停 ──
-	src := &Source{TenantID: tenantID, System: sysGitlab, Instance: "http://gitlab.corp",
-		Verify: VerifyToken, SecretHash: "hash-v1", Enabled: true, RateLimit: 600,
-		CreatedAt: now, UpdatedAt: now}
-	if err := r.UpsertSource(ctx, src); err != nil {
-		t.Fatalf("建源: %v", err)
+	// ── 源：同系统多条连接 / 各自 secret / 受众（0016 分享模型）──
+	lisiUID := ids.NewUserID()
+	newSrc := func(scope, hash string, mode string, refs []string) *Source {
+		s := &Source{TenantID: tenantID, System: sysGitlab, Instance: "http://gitlab.corp",
+			UpstreamScope: scope, CreatorUID: lisiUID, AudienceMode: mode, AudienceRefs: refs,
+			Verify: VerifyToken, SecretHash: hash, Enabled: true, RateLimit: 600,
+			CreatedAt: now, UpdatedAt: now}
+		if err := r.UpsertSource(ctx, s); err != nil {
+			t.Fatalf("建源(%s): %v", scope, err)
+		}
+		return s
 	}
-	got, err := r.GetSource(ctx, tenantID, sysGitlab)
+	grpA := newSrc("team-a", "hash-v1", AudienceRefs, []string{"uid:" + ids.NewUserID(), "dept:7"})
+	grpB := newSrc("team-b", "hash-v2", AudienceAll, nil)
+	if grpA.ID == 0 || grpB.ID == 0 || grpA.ID == grpB.ID {
+		t.Fatalf("同系统两条连接应各自成行: %d %d", grpA.ID, grpB.ID)
+	}
+
+	got, err := r.GetSourceByID(ctx, tenantID, grpA.ID)
 	if err != nil {
-		t.Fatalf("读源: %v", err)
+		t.Fatalf("按 id 读源: %v", err)
 	}
 	if got.SecretHash != "hash-v1" || !got.Enabled || got.RateLimit != 600 || got.Instance != "http://gitlab.corp" {
 		t.Fatalf("源字段不符: %+v", got)
 	}
+	if got.UpstreamScope != "team-a" || got.CreatorUID != lisiUID || got.AudienceMode != AudienceRefs || len(got.AudienceRefs) != 2 {
+		t.Fatalf("受众/创建者未回读: %+v", got)
+	}
 
-	// upsert 幂等：同 (tenant,system) 再写应更新而非新建
-	src.SecretHash, src.RateLimit = "hash-v1", 900
-	if err := r.UpsertSource(ctx, src); err != nil {
+	// upsert 幂等：同 (system, scope, creator) 再写应更新而非新建
+	again := newSrc("team-a", "hash-v1", AudienceAll, nil)
+	if again.ID != grpA.ID {
+		t.Fatalf("同键 upsert 应命中同一行: %d != %d", again.ID, grpA.ID)
+	}
+	again.RateLimit = 900
+	if err := r.UpsertSource(ctx, again); err != nil {
 		t.Fatalf("重写源: %v", err)
 	}
-	list, err := r.ListSources(ctx, tenantID)
-	if err != nil || len(list) != 1 {
-		t.Fatalf("源应仍 1 条: %d %v", len(list), err)
-	}
-	if list[0].RateLimit != 900 {
-		t.Fatalf("upsert 未更新: %+v", list[0])
+	if got, _ = r.GetSourceByID(ctx, tenantID, grpA.ID); got.RateLimit != 900 {
+		t.Fatalf("upsert 未更新: %+v", got)
 	}
 
-	if err := r.RotateSecret(ctx, tenantID, sysGitlab, "hash-v2", "ab12", "", now.Add(time.Minute)); err != nil {
+	// 平台级连接（creator 为空）也允许，且不与上面两条撞键
+	plat := &Source{TenantID: tenantID, System: sysGitlab, Verify: VerifyToken,
+		SecretHash: "hash-v0", Enabled: true, RateLimit: 20, AudienceMode: AudienceAll,
+		CreatedAt: now, UpdatedAt: now}
+	if err := r.UpsertSource(ctx, plat); err != nil {
+		t.Fatalf("建平台级源: %v", err)
+	}
+	bySys, err := r.ListSourcesBySystem(ctx, tenantID, sysGitlab)
+	if err != nil || len(bySys) != 3 {
+		t.Fatalf("同系统应 3 条连接: %d %v", len(bySys), err)
+	}
+	if list, err := r.ListSources(ctx, tenantID); err != nil || len(list) != 3 {
+		t.Fatalf("列源应 3 条: %d %v", len(list), err)
+	}
+
+	// 受众维护（整体替换）+ 轮换（按 id，旧哈希双窗口）+ 启停（按 id）
+	if err := r.UpdateSourceAudience(ctx, tenantID, grpB.ID, AudienceRefs,
+		[]string{"dept:8"}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("改受众: %v", err)
+	}
+	if got, _ = r.GetSourceByID(ctx, tenantID, grpB.ID); got.AudienceMode != AudienceRefs ||
+		len(got.AudienceRefs) != 1 || got.AudienceRefs[0] != "dept:8" {
+		t.Fatalf("受众未落库: %+v", got)
+	}
+	if err := r.UpdateSourceAudience(ctx, tenantID, 0, AudienceAll, nil, now); err != ErrNotFound {
+		t.Fatalf("不存在的 id 应 ErrNotFound: %v", err)
+	}
+
+	if err := r.RotateSecret(ctx, tenantID, grpA.ID, "hash-v1b", "ab12", "", now.Add(time.Minute)); err != nil {
 		t.Fatalf("轮换: %v", err)
 	}
-	got, _ = r.GetSource(ctx, tenantID, sysGitlab)
-	if got.SecretHash != "hash-v2" || got.PrevSecretHash != "hash-v1" || got.RotatedAt == nil {
+	got, _ = r.GetSourceByID(ctx, tenantID, grpA.ID)
+	if got.SecretHash != "hash-v1b" || got.PrevSecretHash != "hash-v1" || got.RotatedAt == nil {
 		t.Fatalf("轮换后应保留旧哈希双窗口: %+v", got)
 	}
 	if got.SecretPrefix != "ab12" {
 		t.Fatalf("轮换应写入明文前缀（卡片掩码要与弹层一致）: %+v", got)
 	}
 
-	if err := r.SetSourceEnabled(ctx, tenantID, sysGitlab, false); err != nil {
+	if err := r.SetSourceEnabled(ctx, tenantID, grpA.ID, false); err != nil {
 		t.Fatalf("停用: %v", err)
 	}
-	if got, _ = r.GetSource(ctx, tenantID, sysGitlab); got.Enabled {
+	if got, _ = r.GetSourceByID(ctx, tenantID, grpA.ID); got.Enabled {
 		t.Fatalf("应已停用: %+v", got)
+	}
+	if got, _ = r.GetSourceByID(ctx, tenantID, grpB.ID); !got.Enabled {
+		t.Fatalf("停一条不该连带另一条: %+v", got)
 	}
 
 	// ── 身份映射：uuid 列 + 反向名查找 + 唯一约束 ──

@@ -12,7 +12,7 @@ import (
 type Memory struct {
 	mu           sync.RWMutex
 	srcSeq       int64
-	sources      map[int64]map[string]*Source    // tenant → system → 源
+	sources      map[int64]map[int64]*Source     // tenant → 源 id → 源（同系统可多条）
 	idents       map[string]map[string]*Identity // "tenant|system" → externalID → 映射
 	identsByUser map[string]map[string]*Identity // "tenant|userID" → system → 映射
 	events       map[string]*Event               // "tenant|system|eventID" → 行
@@ -25,7 +25,7 @@ var _ Repo = (*Memory)(nil)
 // NewMemory 构造
 func NewMemory() *Memory {
 	return &Memory{
-		sources:      map[int64]map[string]*Source{},
+		sources:      map[int64]map[int64]*Source{},
 		idents:       map[string]map[string]*Identity{},
 		identsByUser: map[string]map[string]*Identity{},
 		events:       map[string]*Event{},
@@ -70,22 +70,46 @@ func clonePref(p *Pref) *Pref {
 	return &c
 }
 
-func cloneSource(s *Source) *Source       { c := *s; return &c }
+func cloneSource(s *Source) *Source {
+	c := *s
+	c.AudienceRefs = append([]string(nil), s.AudienceRefs...)
+	return &c
+}
 func cloneIdentity(i *Identity) *Identity { c := *i; return &c }
 
 // ── 源 ──
 
-// GetSource 取源
-func (m *Memory) GetSource(_ context.Context, tenantID int64, system string) (*Source, error) {
+// ListSourcesBySystem 同系统下的全部连接（入站按 secret 逐条比）
+func (m *Memory) ListSourcesBySystem(_ context.Context, tenantID int64, system string) ([]Source, error) {
+	system = strings.ToLower(strings.TrimSpace(system))
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if s, ok := m.sources[tenantID][system]; ok {
+	out := []Source{}
+	for _, s := range m.sources[tenantID] {
+		if s.System == system {
+			out = append(out, *cloneSource(s))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UpstreamScope != out[j].UpstreamScope {
+			return out[i].UpstreamScope < out[j].UpstreamScope
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// GetSourceByID 按 id 取连接
+func (m *Memory) GetSourceByID(_ context.Context, tenantID int64, id int64) (*Source, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if s, ok := m.sources[tenantID][id]; ok {
 		return cloneSource(s), nil
 	}
 	return nil, ErrNotFound
 }
 
-// ListSources 列源（按 system 升序）
+// ListSources 列源（按 system、上游范围、id 升序）
 func (m *Memory) ListSources(_ context.Context, tenantID int64) ([]Source, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -93,38 +117,65 @@ func (m *Memory) ListSources(_ context.Context, tenantID int64) ([]Source, error
 	for _, s := range m.sources[tenantID] {
 		out = append(out, *cloneSource(s))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].System < out[j].System })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].System != out[j].System {
+			return out[i].System < out[j].System
+		}
+		if out[i].UpstreamScope != out[j].UpstreamScope {
+			return out[i].UpstreamScope < out[j].UpstreamScope
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
-// UpsertSource 覆盖创建/更新
+// UpsertSource 覆盖创建/更新（键 = system + 上游范围 + 创建者）
 func (m *Memory) UpsertSource(_ context.Context, s *Source) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	bySys := m.sources[s.TenantID]
-	if bySys == nil {
-		bySys = map[string]*Source{}
-		m.sources[s.TenantID] = bySys
+	byID := m.sources[s.TenantID]
+	if byID == nil {
+		byID = map[int64]*Source{}
+		m.sources[s.TenantID] = byID
 	}
 	now := time.Now().UTC()
-	if old, ok := bySys[s.System]; ok {
-		s.ID = old.ID
-		s.CreatedAt = old.CreatedAt
-	} else {
+	for _, old := range byID {
+		if old.System == s.System && old.UpstreamScope == s.UpstreamScope && old.CreatorUID == s.CreatorUID {
+			s.ID, s.CreatedAt = old.ID, old.CreatedAt
+			break
+		}
+	}
+	if s.ID == 0 {
 		m.srcSeq++
 		s.ID = m.srcSeq
 		s.CreatedAt = now
 	}
+	if s.AudienceMode == "" {
+		s.AudienceMode = AudienceAll
+	}
 	s.UpdatedAt = now
-	bySys[s.System] = cloneSource(s)
+	byID[s.ID] = cloneSource(s)
+	return nil
+}
+
+// UpdateSourceAudience 创建者维护受众
+func (m *Memory) UpdateSourceAudience(_ context.Context, tenantID int64, id int64, mode string, refs []string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sources[tenantID][id]
+	if !ok {
+		return ErrNotFound
+	}
+	s.AudienceMode, s.AudienceRefs = mode, append([]string(nil), refs...)
+	s.UpdatedAt = at
 	return nil
 }
 
 // RotateSecret 轮换（旧值保留供 24h 双活）
-func (m *Memory) RotateSecret(_ context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error {
+func (m *Memory) RotateSecret(_ context.Context, tenantID int64, id int64, secretHash, secretPrefix, secretEnc string, at time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s, ok := m.sources[tenantID][system]
+	s, ok := m.sources[tenantID][id]
 	if !ok {
 		return ErrNotFound
 	}
@@ -136,10 +187,10 @@ func (m *Memory) RotateSecret(_ context.Context, tenantID int64, system, secretH
 }
 
 // SetSourceEnabled 启停
-func (m *Memory) SetSourceEnabled(_ context.Context, tenantID int64, system string, enabled bool) error {
+func (m *Memory) SetSourceEnabled(_ context.Context, tenantID int64, id int64, enabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s, ok := m.sources[tenantID][system]
+	s, ok := m.sources[tenantID][id]
 	if !ok {
 		return ErrNotFound
 	}

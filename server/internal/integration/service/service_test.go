@@ -39,12 +39,13 @@ func (c *fakeClock) advance(d time.Duration) {
 }
 
 type harness struct {
-	svc    *Service
-	repo   *integrationrepo.Memory
-	clock  *fakeClock
-	mu     sync.Mutex
-	got    []Notice
-	secret string
+	svc      *Service
+	repo     *integrationrepo.Memory
+	clock    *fakeClock
+	mu       sync.Mutex
+	got      []Notice
+	secret   string
+	sourceID int64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -55,6 +56,8 @@ func newHarness(t *testing.T) *harness {
 	}
 	h.svc = New(Options{
 		Now: h.clock.Now,
+		// admin 是管理员（看全量/跨创建者管），其他人只能管自己建的
+		IsAdmin: func(_ context.Context, _ int64, userID string) bool { return userID == "admin" },
 		Notify: func(_ context.Context, n Notice) error {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -63,13 +66,15 @@ func newHarness(t *testing.T) *harness {
 		},
 	}, h.repo)
 
-	resp, err := h.svc.CreateSource(context.Background(), tenant, "admin", integrationapi.CreateSourceReq{
+	// 连接由 lisi 创建（share 模型：任何人可建；用例里 lisi 能自己试推自己的连接）
+	resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
 		System: "gitlab", Verify: integrationrepo.VerifyToken, RateLimit: 1000,
 	})
 	if err != nil {
 		t.Fatalf("建源失败: %v", err)
 	}
 	h.secret = resp.Secret
+	h.sourceID = resp.Source.ID
 
 	// 绑定两个开发者（外部数字 id）
 	for _, kv := range []struct{ uid, ext string }{{uLisi, "5678"}, {uWangwu, "2222"}} {
@@ -410,14 +415,14 @@ func TestGitlabDigestNoEmptyParens(t *testing.T) {
 // 同时幂等键必须有值（试推不走入口归一，曾出现 event_id 空串 + 二次试推被误判重复）
 func TestTestEventDeliversToOperatorIdentity(t *testing.T) {
 	h := newHarness(t)
-	res, err := h.svc.TestEvent(context.Background(), tenant, uLisi, "gitlab")
+	res, err := h.svc.TestEvent(context.Background(), tenant, uLisi, h.sourceID)
 	if err != nil {
 		t.Fatalf("试推失败: %v", err)
 	}
 	if !res.Accepted || res.Delivered != 1 || res.DroppedUnbound != 0 {
 		t.Fatalf("应投给操作者绑定: %+v", res)
 	}
-	stats, err := h.svc.SourceStats(context.Background(), tenant, "gitlab")
+	stats, err := h.svc.SourceStats(context.Background(), tenant, "admin", h.sourceID)
 	if err != nil {
 		t.Fatalf("统计失败: %v", err)
 	}
@@ -425,7 +430,7 @@ func TestTestEventDeliversToOperatorIdentity(t *testing.T) {
 		t.Fatalf("事件幂等键不应为空: %+v", stats.Recent)
 	}
 	// 二次试推是新事件（ID 含纳秒），不该被判重复
-	res2, err := h.svc.TestEvent(context.Background(), tenant, uLisi, "gitlab")
+	res2, err := h.svc.TestEvent(context.Background(), tenant, uLisi, h.sourceID)
 	if err != nil || res2.Duplicate {
 		t.Fatalf("两次试推应是两条独立事件: %+v %v", res2, err)
 	}
@@ -524,7 +529,7 @@ func TestUnboundRegisterAndClearOnBind(t *testing.T) {
 	if res, _ := h.svc.Ingest(context.Background(), tenant, body, h.hdr()); res.DroppedUnbound != 1 {
 		t.Fatalf("应记 1 个未绑定: %+v", res)
 	}
-	rows, err := h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10)
+	rows, err := h.svc.ListUnbound(context.Background(), tenant, "admin", h.sourceID, 10)
 	if err != nil || len(rows) != 1 || rows[0].ExternalID != "9999" || rows[0].Username != "wangwu" {
 		t.Fatalf("未绑定明细不符: %+v %v", rows, err)
 	}
@@ -534,7 +539,7 @@ func TestUnboundRegisterAndClearOnBind(t *testing.T) {
 		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "9999"}},
 	})
 	_, _ = h.svc.Ingest(context.Background(), tenant, body2, h.hdr())
-	rows, _ = h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10)
+	rows, _ = h.svc.ListUnbound(context.Background(), tenant, "admin", h.sourceID, 10)
 	if len(rows) != 1 || rows[0].Hits != 2 {
 		t.Fatalf("同一外部账号应累加 hits: %+v", rows)
 	}
@@ -544,7 +549,7 @@ func TestUnboundRegisterAndClearOnBind(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("绑定失败: %v", err)
 	}
-	if rows, _ = h.svc.ListUnbound(context.Background(), tenant, "gitlab", 10); len(rows) != 0 {
+	if rows, _ = h.svc.ListUnbound(context.Background(), tenant, "admin", h.sourceID, 10); len(rows) != 0 {
 		t.Fatalf("绑定后应清空登记: %+v", rows)
 	}
 }
@@ -624,7 +629,7 @@ func TestRotateSecretNewWorksAndOldStillWithinWindow(t *testing.T) {
 		t.Fatalf("旧 secret 首推失败: %v", err)
 	}
 
-	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", "gitlab")
+	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", h.sourceID)
 	if err != nil {
 		t.Fatalf("轮换失败: %v", err)
 	}
@@ -656,21 +661,21 @@ func TestSecretMaskMatchesPlaintextPrefix(t *testing.T) {
 	if len(h.secret) < 4 {
 		t.Fatalf("secret 太短")
 	}
-	before, err := h.svc.ListSources(context.Background(), tenant)
+	before, err := h.svc.ListSources(context.Background(), tenant, "admin")
 	if err != nil || len(before) != 1 {
 		t.Fatalf("列源失败: %+v %v", before, err)
 	}
 	if before[0].SecretMask != h.secret[:4]+"****" {
 		t.Fatalf("建源后掩码应与明文前缀一致: mask=%q prefix=%q", before[0].SecretMask, h.secret[:4])
 	}
-	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", "gitlab")
+	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", h.sourceID)
 	if err != nil {
 		t.Fatalf("轮换失败: %v", err)
 	}
 	if rotated.Source.SecretMask != rotated.Secret[:4]+"****" {
 		t.Fatalf("轮换响应掩码应与新明文一致: mask=%q", rotated.Source.SecretMask)
 	}
-	after, _ := h.svc.ListSources(context.Background(), tenant)
+	after, _ := h.svc.ListSources(context.Background(), tenant, "admin")
 	if after[0].SecretMask != rotated.Secret[:4]+"****" {
 		t.Fatalf("轮换后列表掩码应与新明文一致: mask=%q new=%q", after[0].SecretMask, rotated.Secret[:4])
 	}
@@ -1014,5 +1019,154 @@ func TestGitlabMergeApproved(t *testing.T) {
 	}
 	if !got["2222"] || !got["5678"] || got["1234"] {
 		t.Fatalf("应给作者+检视人: %+v", envs[0].Actors)
+	}
+}
+
+// ── 分享模型（0016）────────────────────────────────────────────────────────
+
+// 受众只管「这个连接在列表里能被谁看到」：创建者 + 受众里的人在，别人不在；
+// 管理员看全量。投递仍由 payload 的 actors 决定（本用例不动投递）。
+func TestSourceVisibilityFollowsAudience(t *testing.T) {
+	h := newHarness(t)
+	// lisi 建一条只分享给 wangwu 的连接（同系统第二条）
+	resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-a",
+		AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{"uid:" + uWangwu},
+	})
+	if err != nil {
+		t.Fatalf("建连接: %v", err)
+	}
+
+	seen := func(user string) map[int64]integrationapi.SourceDTO {
+		rows, err := h.svc.ListSources(context.Background(), tenant, user)
+		if err != nil {
+			t.Fatalf("列连接(%s): %v", user, err)
+		}
+		out := map[int64]integrationapi.SourceDTO{}
+		for _, r := range rows {
+			out[r.ID] = r
+		}
+		return out
+	}
+
+	mine := seen(uLisi)
+	if _, ok := mine[resp.Source.ID]; !ok || !mine[resp.Source.ID].Mine || !mine[resp.Source.ID].CanManage {
+		t.Fatalf("创建者应看到自己的连接并能管: %+v", mine[resp.Source.ID])
+	}
+	shared := seen(uWangwu)
+	if dto, ok := shared[resp.Source.ID]; !ok || dto.Mine || dto.CanManage {
+		t.Fatalf("被分享者应看到但不可管: ok=%v %+v", ok, dto)
+	}
+	if _, ok := seen(uZhaoliu)[resp.Source.ID]; ok {
+		t.Fatalf("受众外的人不该看到这条连接")
+	}
+	if dto, ok := seen("admin")[resp.Source.ID]; !ok || !dto.CanManage {
+		t.Fatalf("管理员应看到并能管全部连接: ok=%v %+v", ok, dto)
+	}
+
+	// 换受众：改成「全租户可见」后 zhaoliu 也能看到
+	if _, err := h.svc.UpdateAudience(context.Background(), tenant, uLisi, resp.Source.ID,
+		integrationapi.SetAudienceReq{Mode: integrationrepo.AudienceAll}); err != nil {
+		t.Fatalf("改受众: %v", err)
+	}
+	if _, ok := seen(uZhaoliu)[resp.Source.ID]; !ok {
+		t.Fatalf("改成 all 后应全租户可见")
+	}
+
+	// 受众外的人不能改；创建者与管理员能改
+	if _, err := h.svc.UpdateAudience(context.Background(), tenant, uZhaoliu, resp.Source.ID,
+		integrationapi.SetAudienceReq{Mode: integrationrepo.AudienceAll}); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("受众外的人不该能改受众: %v", err)
+	}
+	if _, err := h.svc.RotateSecret(context.Background(), tenant, uZhaoliu, resp.Source.ID); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("受众外的人不该能轮换: %v", err)
+	}
+	if _, err := h.svc.RotateSecret(context.Background(), tenant, uWangwu, resp.Source.ID); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("被分享者只能看不能管: %v", err)
+	}
+}
+
+// dept:<id> 受众命中看部门归属（MyDeptIDs 注入）
+func TestSourceVisibilityDeptAudience(t *testing.T) {
+	h := newHarness(t)
+	h.svc.opts.MyDeptIDs = func(_ context.Context, _ int64, userID string) ([]int64, error) {
+		if userID == uWangwu {
+			return []int64{7}, nil
+		}
+		return nil, nil
+	}
+	resp, err := h.svc.CreateSource(context.Background(), tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-b",
+		AudienceMode: integrationrepo.AudienceRefs, AudienceRefs: []string{"dept:7"},
+	})
+	if err != nil {
+		t.Fatalf("建连接: %v", err)
+	}
+	has := func(user string) bool {
+		rows, _ := h.svc.ListSources(context.Background(), tenant, user)
+		for _, r := range rows {
+			if r.ID == resp.Source.ID {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(uWangwu) {
+		t.Fatalf("dept:7 成员应看到")
+	}
+	if has(uZhaoliu) {
+		t.Fatalf("dept:7 之外的人不该看到")
+	}
+}
+
+// 同系统多条连接：入站按 secret 定位到具体行（各自限流额度、各自启停）
+func TestIngestRoutesBySecretAmongSameSystem(t *testing.T) {
+	h := newHarness(t)
+	// 第二条连接（另一上游组织，rateLimit=1 便于验行级路由）
+	other, err := h.svc.CreateSource(context.Background(), tenant, uWangwu, integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "team-b", RateLimit: 1,
+	})
+	if err != nil {
+		t.Fatalf("建第二条连接: %v", err)
+	}
+	first := h.secret
+	second := other.Secret
+	body := func(id string) []byte {
+		return mustJSON(t, integrationapi.Envelope{
+			V: 1, ID: id, Type: integrationapi.TypeReviewRequested, Subject: "s",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		})
+	}
+	withToken := func(tok string) http.Header {
+		return http.Header{"X-Bbc-Source": []string{"gitlab"}, "X-Bbc-Token": []string{tok}}
+	}
+
+	// 未知 secret 不匹配任何一行
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("x0"), withToken("nope")); codeOf(err) != int(errx.CodeIntegrationSignatureInvalid) {
+		t.Fatalf("未知 secret 应签名错: %v", err)
+	}
+	// 第一条连接额度 1000：连推两次都过
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("x1"), withToken(first)); err != nil {
+		t.Fatalf("第一条首推: %v", err)
+	}
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("x2"), withToken(first)); err != nil {
+		t.Fatalf("第一条二推: %v", err)
+	}
+	// 第二条连接额度 1：第二次同秒应被限流——证明命中的是另一行（不是第一条的额度）
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("y1"), withToken(second)); err != nil {
+		t.Fatalf("第二条首推: %v", err)
+	}
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("y2"), withToken(second)); codeOf(err) != int(errx.CodeIntegrationRateLimited) {
+		t.Fatalf("第二条应被自己的额度限流: %v", err)
+	}
+	// 停用第二条：它自己的 secret 立刻 9050，第一条不受影响
+	if err := h.svc.SetSourceEnabled(context.Background(), tenant, uWangwu, other.Source.ID, false); err != nil {
+		t.Fatalf("停用第二条: %v", err)
+	}
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("y3"), withToken(second)); codeOf(err) != int(errx.CodeIntegrationSourceUnknown) {
+		t.Fatalf("停用后应 9050: %v", err)
+	}
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("x3"), withToken(first)); err != nil {
+		t.Fatalf("停一条不该影响另一条: %v", err)
 	}
 }

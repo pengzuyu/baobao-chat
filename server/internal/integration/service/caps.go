@@ -28,7 +28,9 @@ var builtinCaps = map[string]integrationapi.SystemCaps{
 			// 订阅类：payload 里没有「该通知谁」，需要订阅项目（P3 上线，界面先灰置）
 			integrationapi.TypePushed, integrationapi.TypeTagged, integrationapi.TypeReleased, integrationapi.TypeDeployed,
 		),
-		ScopeKinds: []integrationapi.ScopeKind{{Key: "project", Label: "项目", Placeholder: "team-a/backend", Match: "prefix"}},
+		UpstreamLabel:       "GitLab 组/项目路径",
+		UpstreamPlaceholder: "team-a（留空=整个实例）",
+		ScopeKinds:          []integrationapi.ScopeKind{{Key: "project", Label: "项目", Placeholder: "team-a/backend", Match: "prefix"}},
 		Notes: []string{
 			"GitLab 侧：Group → Settings → Webhooks 填本源的 Webhook 地址与 Secret token，勾选 Merge request events / Comments / Pipeline events / Issues events",
 			"要收「被加入项目/组」需在 GitLab 侧勾选 Member events（组级 hook）",
@@ -93,9 +95,11 @@ func genericCaps(system string) integrationapi.SystemCaps {
 	}
 	return integrationapi.SystemCaps{
 		System: system, Name: name, Icon: "", Kind: "envelope",
-		Verify:     []string{integrationrepo.VerifyToken, integrationrepo.VerifyHMAC},
-		Types:      append([]integrationapi.TypeCap(nil), integrationapi.TypeCatalog...),
-		ScopeKinds: []integrationapi.ScopeKind{{Key: "scope", Label: "范围", Placeholder: "任意维度值（前缀匹配）", Match: "prefix"}},
+		Verify:              []string{integrationrepo.VerifyToken, integrationrepo.VerifyHMAC},
+		Types:               append([]integrationapi.TypeCap(nil), integrationapi.TypeCatalog...),
+		UpstreamLabel:       "上游组织范围",
+		UpstreamPlaceholder: "按你们系统的组织维度填（留空=不分）",
+		ScopeKinds:          []integrationapi.ScopeKind{{Key: "scope", Label: "范围", Placeholder: "任意维度值（前缀匹配）", Match: "prefix"}},
 		Notes: []string{
 			"推送格式：POST 统一信封 JSON，带来源头 X-BBC-Source 与凭据头（token 模式 X-BBC-Token / hmac 模式 X-BBC-Signature）",
 			"信封里 actors 决定谁收、type 用语义类型目录（见本页类型清单）、dedup_group 决定聚合成 ×N",

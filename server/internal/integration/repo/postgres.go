@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,12 +21,17 @@ var _ Repo = (*Postgres)(nil)
 // NewPostgres 构造
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 
-const srcCols = `id, tenant_id, system, instance, verify, secret_hash, secret_enc, secret_prefix,
+const srcCols = `id, tenant_id, system, instance, upstream_scope, COALESCE(creator_uid::text,''),
+	audience_mode, audience_refs, verify, secret_hash, secret_enc, secret_prefix,
 	prev_secret_hash, prev_secret_enc, rotated_at, enabled, rate_limit, cursor, created_at, updated_at`
 
 func scanSource(row pgx.Row) (*Source, error) {
-	var s Source
-	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
+	var (
+		s    Source
+		refs []byte
+	)
+	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.UpstreamScope, &s.CreatorUID,
+		&s.AudienceMode, &refs, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
 		&s.PrevSecretHash, &s.PrevSecretEnc, &s.RotatedAt, &s.Enabled, &s.RateLimit, &s.Cursor,
 		&s.CreatedAt, &s.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -33,14 +39,37 @@ func scanSource(row pgx.Row) (*Source, error) {
 		}
 		return nil, err
 	}
+	_ = json.Unmarshal(refs, &s.AudienceRefs)
+	if s.AudienceMode == "" {
+		s.AudienceMode = AudienceAll
+	}
 	return &s, nil
 }
 
-// GetSource 取源
-func (p *Postgres) GetSource(ctx context.Context, tenantID int64, system string) (*Source, error) {
+// ListSourcesBySystem 同系统下的全部连接（入站按 secret 逐条比对；顺序固定便于复现）
+func (p *Postgres) ListSourcesBySystem(ctx context.Context, tenantID int64, system string) ([]Source, error) {
+	system = strings.ToLower(strings.TrimSpace(system))
+	rows, err := p.pool.Query(ctx, `SELECT `+srcCols+` FROM public.integration_sources
+		WHERE tenant_id=$1 AND system=$2 ORDER BY upstream_scope, id`, tenantID, system)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Source{}
+	for rows.Next() {
+		s, err := scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *s)
+	}
+	return out, rows.Err()
+}
+
+// GetSourceByID 按 id 取连接
+func (p *Postgres) GetSourceByID(ctx context.Context, tenantID int64, id int64) (*Source, error) {
 	return scanSource(p.pool.QueryRow(ctx,
-		`SELECT `+srcCols+` FROM public.integration_sources WHERE tenant_id=$1 AND system=$2`,
-		tenantID, system))
+		`SELECT `+srcCols+` FROM public.integration_sources WHERE tenant_id=$1 AND id=$2`, tenantID, id))
 }
 
 // ListSources 列源
@@ -70,29 +99,64 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 	if s.Verify == "" {
 		s.Verify = VerifyHMAC
 	}
+	if s.AudienceMode == "" {
+		s.AudienceMode = AudienceAll
+	}
+	refs := s.AudienceRefs
+	if refs == nil {
+		refs = []string{}
+	}
 	now := time.Now().UTC()
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO public.integration_sources
-			(tenant_id, system, instance, verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
-		ON CONFLICT (tenant_id, system) DO UPDATE SET
-			instance=EXCLUDED.instance, verify=EXCLUDED.verify,
+			(tenant_id, system, instance, upstream_scope, creator_uid, audience_mode, audience_refs,
+			 verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$14)
+		ON CONFLICT (tenant_id, system, upstream_scope,
+		             COALESCE(creator_uid, '00000000-0000-0000-0000-000000000000'::uuid)) DO UPDATE SET
+			instance=EXCLUDED.instance,
+			audience_mode=EXCLUDED.audience_mode, audience_refs=EXCLUDED.audience_refs,
+			verify=EXCLUDED.verify,
 			secret_hash=CASE WHEN EXCLUDED.secret_hash='' THEN public.integration_sources.secret_hash ELSE EXCLUDED.secret_hash END,
 			secret_enc=CASE WHEN EXCLUDED.secret_enc='' THEN public.integration_sources.secret_enc ELSE EXCLUDED.secret_enc END,
 			secret_prefix=CASE WHEN EXCLUDED.secret_prefix='' THEN public.integration_sources.secret_prefix ELSE EXCLUDED.secret_prefix END,
 			enabled=EXCLUDED.enabled, rate_limit=EXCLUDED.rate_limit, updated_at=EXCLUDED.updated_at
 		RETURNING id, created_at, secret_hash, secret_enc, secret_prefix`,
-		s.TenantID, s.System, s.Instance, s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
+		s.TenantID, s.System, s.Instance, s.UpstreamScope, s.CreatorUID, s.AudienceMode,
+		jsonOf(refs), s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
 	return row.Scan(&s.ID, &s.CreatedAt, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix)
 }
 
+// jsonOf 字符串组 → jsonb 文本（受众参考；nil 幂等于空组）
+func jsonOf(items []string) string {
+	if items == nil {
+		items = []string{}
+	}
+	b, _ := json.Marshal(items)
+	return string(b)
+}
+
+// UpdateSourceAudience 创建者维护受众
+func (p *Postgres) UpdateSourceAudience(ctx context.Context, tenantID int64, id int64, mode string, refs []string, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE public.integration_sources SET audience_mode=$3, audience_refs=$4::jsonb, updated_at=$5
+		 WHERE tenant_id=$1 AND id=$2`, tenantID, id, mode, jsonOf(refs), at)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // RotateSecret 轮换（旧值保留供 24h 双活）
-func (p *Postgres) RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error {
+func (p *Postgres) RotateSecret(ctx context.Context, tenantID int64, id int64, secretHash, secretPrefix, secretEnc string, at time.Time) error {
 	tag, err := p.pool.Exec(ctx, `
 		UPDATE public.integration_sources
 		   SET prev_secret_hash=secret_hash, prev_secret_enc=secret_enc,
 		       secret_hash=$3, secret_prefix=$4, secret_enc=$5, rotated_at=$6, updated_at=$6
-		 WHERE tenant_id=$1 AND system=$2`, tenantID, system, secretHash, secretPrefix, secretEnc, at)
+		 WHERE tenant_id=$1 AND id=$2`, tenantID, id, secretHash, secretPrefix, secretEnc, at)
 	if err != nil {
 		return err
 	}
@@ -103,10 +167,10 @@ func (p *Postgres) RotateSecret(ctx context.Context, tenantID int64, system, sec
 }
 
 // SetSourceEnabled 启停
-func (p *Postgres) SetSourceEnabled(ctx context.Context, tenantID int64, system string, enabled bool) error {
+func (p *Postgres) SetSourceEnabled(ctx context.Context, tenantID int64, id int64, enabled bool) error {
 	tag, err := p.pool.Exec(ctx,
-		`UPDATE public.integration_sources SET enabled=$3, updated_at=now() WHERE tenant_id=$1 AND system=$2`,
-		tenantID, system, enabled)
+		`UPDATE public.integration_sources SET enabled=$3, updated_at=now() WHERE tenant_id=$1 AND id=$2`,
+		tenantID, id, enabled)
 	if err != nil {
 		return err
 	}

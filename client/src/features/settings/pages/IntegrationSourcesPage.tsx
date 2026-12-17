@@ -1,13 +1,16 @@
 /**
- * 系统通知源（/admin/integrations，D54）：外部系统 → 平台按人投递的接入配置。
- * - 每源一卡：系统 / 实例 / 验签方式 / 限流 / secret 掩码 / 启停开关
- * - 建源与轮换 secret 后弹「只显示一次」的明文 + 该源的 webhook 地址（GitLab 用内置连接器路由）
- * - 试推：服务端按源造一条示例事件走同一管道，回显投递人数 / 幂等命中 / 类型门禁——用来确认管子通了
+ * 系统通知源（/settings/integrations，D54）：外部系统 → 平台按人投递的接入配置。
+ * 2026-12-27 分享模型：连接人人可建，**能看见谁由创建者定的受众决定**（audience_mode=all|refs），
+ * 改受众/轮换/启停/试推/统计只限创建者或管理员（can_manage）。受众只是可见性，投递收件人
+ * 仍由事件 actors 经身份映射得出（红线 1 不变）。
+ * - 每连接一卡：系统/上游组织 / 验签方式 / 限流 / secret 掩码 / 启停开关 / 创建者 / 受众
+ * - 建连接与轮换 secret 后弹「只显示一次」的明文 + 该连接的 webhook 地址（GitLab 用内置连接器路由）
+ * - 试推：服务端按连接造一条示例事件走同一管道，回显投递人数 / 幂等命中 / 类型门禁
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
  * 六态：loading 文本 / error 重试 / empty「还没有配置任何外部系统」
  */
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -17,6 +20,7 @@ import {
   Input,
   InputNumber,
   Modal,
+  Radio,
   Select,
   Space,
   Switch,
@@ -25,12 +29,26 @@ import {
   Typography,
   message,
 } from 'antd';
-import { ArrowLeft, ClipboardList, Copy, GitMerge, Plus, RefreshCw, Send, Webhook, Wrench } from 'lucide-react';
+import {
+  ArrowLeft,
+  ClipboardList,
+  Copy,
+  GitMerge,
+  Plus,
+  RefreshCw,
+  Send,
+  Share2,
+  Webhook,
+  Wrench,
+} from 'lucide-react';
 import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
+import { fetchAllDirectoryUsers, fetchOrgTree } from '../../contacts/api/contacts';
+import type { DeptNode } from '../../admin/api/admin';
 import {
   createIntegrationSource,
   fetchIntegrationSourceStats,
+  setIntegrationAudience,
   fetchIntegrationSources,
   fetchIntegrationSystems,
   fetchIntegrationUnbound,
@@ -68,27 +86,40 @@ function copyText(text: string, tip = '已复制') {
     .catch(() => message.warning('复制失败，请手动选中复制'));
 }
 
+/** 连接的展示名：系统 + 上游组织（同系统多条时区分） */
+function labelOf(src: IntegrationSource): string {
+  return src.upstream_scope ? `${src.system} · ${src.upstream_scope}` : src.system;
+}
+
+/** 受众文案：谁能在这个页面看到这条连接（不是谁能收到通知——那由 payload 的 actors 决定） */
+function audienceText(src: IntegrationSource): string {
+  if (src.audience_mode !== 'refs') return '全公司可见';
+  if (!src.audience_refs.length) return '仅自己可见';
+  return `仅指定 ${src.audience_refs.length} 个受众可见`;
+}
+
 export function IntegrationSourcesPage() {
   const qc = useQueryClient();
-  const list = useQuery({ queryKey: ['admin', 'integration-sources'], queryFn: fetchIntegrationSources });
+  const list = useQuery({ queryKey: ['integration-sources'], queryFn: fetchIntegrationSources });
   const [creating, setCreating] = useState(false);
   const [secretResp, setSecretResp] = useState<SourceSecretResp | null>(null);
-  const [statsFor, setStatsFor] = useState('');
+  const [statsFor, setStatsFor] = useState<IntegrationSource | null>(null);
+  const [shareFor, setShareFor] = useState<IntegrationSource | null>(null);
   const [busy, setBusy] = useState('');
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: ['admin', 'integration-sources'] });
+  const invalidate = () => qc.invalidateQueries({ queryKey: ['integration-sources'] });
 
   const stats = useQuery({
-    queryKey: ['admin', 'integration-stats', statsFor],
-    queryFn: () => fetchIntegrationSourceStats(statsFor),
+    queryKey: ['integration-stats', statsFor?.id],
+    queryFn: () => fetchIntegrationSourceStats(statsFor!.id),
     enabled: !!statsFor,
   });
 
   const sources = list.data ?? [];
 
-  const doRotate = (system: string) => {
-    setBusy(`rotate:${system}`);
-    void rotateIntegrationSecret(system)
+  const doRotate = (src: IntegrationSource) => {
+    setBusy(`rotate:${src.id}`);
+    void rotateIntegrationSecret(src.id)
       .then((r) => {
         setSecretResp(r);
         return invalidate();
@@ -97,9 +128,9 @@ export function IntegrationSourcesPage() {
       .finally(() => setBusy(''));
   };
 
-  const doToggle = (system: string, enabled: boolean) => {
-    setBusy(`toggle:${system}`);
-    void setIntegrationSourceEnabled(system, enabled)
+  const doToggle = (src: IntegrationSource, enabled: boolean) => {
+    setBusy(`toggle:${src.id}`);
+    void setIntegrationSourceEnabled(src.id, enabled)
       .then(() => {
         message.success(enabled ? '已启用，外部系统可推送了' : '已停用，推送会被 9050 拒掉');
         return invalidate();
@@ -108,9 +139,9 @@ export function IntegrationSourcesPage() {
       .finally(() => setBusy(''));
   };
 
-  const doTest = (system: string) => {
-    setBusy(`test:${system}`);
-    void testIntegrationSource(system)
+  const doTest = (src: IntegrationSource) => {
+    setBusy(`test:${src.id}`);
+    void testIntegrationSource(src.id)
       .then((r) => {
         if (r.duplicate) {
           message.info('示例事件命中了幂等窗口（同一秒内重复试推），没有重复投递');
@@ -130,23 +161,23 @@ export function IntegrationSourcesPage() {
   };
 
   return (
-    <div data-testid="admin-integrations">
+    <div data-testid="integration-sources">
       <Flex align="center" justify="space-between" style={{ marginBottom: 12 }}>
         <div>
           <Typography.Title level={5} style={{ margin: 0 }}>
             <Space size={6}>
               <Webhook size={16} aria-hidden />
-              系统通知源
+              外部系统连接
             </Space>
           </Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             外部系统（GitLab / Jenkins / 自研）把事件推到这里，平台按 actors 算出该谁收，投到各自的通知中心。
-            一个人配置一次，全公司按人收——不需要给任何人项目 Maintainer 权限。
+            谁都能建连接；「分享给谁」只决定这条连接在别人的列表里看不看得见——收不收得到，仍由事件里点到的人决定。
           </Typography.Text>
         </div>
         <Button onClick={() => setCreating(true)} data-testid="integration-create-btn">
           <Plus size={15} />
-          新建源
+          新建连接
         </Button>
       </Flex>
 
@@ -166,20 +197,21 @@ export function IntegrationSourcesPage() {
       ) : sources.length === 0 ? (
         <Card size="small">
           <Typography.Text type="secondary">
-            还没有配置任何外部系统。点「新建源」生成一条接入凭据，再把它填进 GitLab 的 Webhook 设置。
+            还没有配置任何外部系统。点「新建连接」生成一条接入凭据，再把它填进 GitLab 的 Webhook 设置。
           </Typography.Text>
         </Card>
       ) : (
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {sources.map((s) => (
             <SourceCard
-              key={s.system}
+              key={s.id}
               src={s}
               busy={busy}
-              onRotate={() => doRotate(s.system)}
-              onToggle={(v) => doToggle(s.system, v)}
-              onTest={() => doTest(s.system)}
-              onStats={() => setStatsFor(s.system)}
+              onRotate={() => doRotate(s)}
+              onToggle={(v) => doToggle(s, v)}
+              onTest={() => doTest(s)}
+              onStats={() => setStatsFor(s)}
+              onShare={() => setShareFor(s)}
             />
           ))}
         </Space>
@@ -187,7 +219,6 @@ export function IntegrationSourcesPage() {
 
       <CreateSourceFlow
         open={creating}
-        existing={sources.map((x) => x.system)}
         onClose={() => setCreating(false)}
         onCreated={(r) => {
           setCreating(false);
@@ -196,13 +227,20 @@ export function IntegrationSourcesPage() {
         }}
       />
 
+      <AudienceModal
+        src={shareFor}
+        onClose={() => setShareFor(null)}
+        onSaved={() => {
+          setShareFor(null);
+          void invalidate();
+        }}
+      />
+
       <Modal
         open={!!secretResp}
-        title={`${secretResp?.source.system ?? ''} 的接入凭据`}
+        title={`${secretResp ? labelOf(secretResp.source) : ''} 的接入凭据`}
         onCancel={() => setSecretResp(null)}
-        footer={
-          <Button onClick={() => setSecretResp(null)}>我已保存</Button>
-        }
+        footer={<Button onClick={() => setSecretResp(null)}>我已保存</Button>}
         data-testid="integration-secret-modal"
       >
         {secretResp ? <SecretBody resp={secretResp} /> : null}
@@ -210,9 +248,9 @@ export function IntegrationSourcesPage() {
 
       <Modal
         open={!!statsFor}
-        title={`${statsFor} · 近 7 天投递`}
-        onCancel={() => setStatsFor('')}
-        footer={<Button onClick={() => setStatsFor('')}>关闭</Button>}
+        title={`${statsFor ? labelOf(statsFor) : ''} · 近 7 天投递`}
+        onCancel={() => setStatsFor(null)}
+        footer={<Button onClick={() => setStatsFor(null)}>关闭</Button>}
         width={720}
         data-testid="integration-stats-modal"
       >
@@ -228,7 +266,7 @@ export function IntegrationSourcesPage() {
               <Stat label="未绑定丢弃" value={stats.data.dropped_unbound} />
               <Stat label="订阅过滤" value={stats.data.dropped_muted} />
             </Space>
-            <UnboundSection system={statsFor} />
+            <UnboundSection sourceID={statsFor?.id ?? 0} />
             <Table
               size="small"
               rowKey="event_id"
@@ -260,7 +298,7 @@ export function IntegrationSourcesPage() {
   );
 }
 
-/** 单源卡片 */
+/** 单连接卡片 */
 function SourceCard(props: {
   src: IntegrationSource;
   busy: string;
@@ -268,6 +306,7 @@ function SourceCard(props: {
   onToggle: (enabled: boolean) => void;
   onTest: () => void;
   onStats: () => void;
+  onShare: () => void;
 }) {
   const { src, busy } = props;
   const url = ingressUrl(src.system);
@@ -276,42 +315,64 @@ function SourceCard(props: {
       size="small"
       data-testid="integration-source-card"
       title={
-        <Space size={8}>
-          <span>{src.system}</span>
+        <Space size={8} wrap>
+          <span>{labelOf(src)}</span>
           <Tag color={src.enabled ? 'green' : 'default'}>{src.enabled ? '启用中' : '已停用'}</Tag>
           <Tag>{VERIFY_LABEL[src.verify] ?? src.verify}</Tag>
+          {src.mine ? (
+            <Tag color="blue">我创建的</Tag>
+          ) : src.creator_uid ? (
+            <Tag>他人分享</Tag>
+          ) : (
+            <Tag color="purple">平台级</Tag>
+          )}
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {src.instance || '未填实例地址'}
           </Typography.Text>
         </Space>
       }
       extra={
-        <Space size={6}>
-          <Switch
-            size="small"
-            checked={src.enabled}
-            loading={busy === `toggle:${src.system}`}
-            onChange={props.onToggle}
-            data-testid="integration-source-switch"
-          />
-          <Button size="small" variant="text" loading={busy === `test:${src.system}`} onClick={props.onTest}>
-            <Send size={14} />
-            试推
-          </Button>
-          <Button size="small" variant="text" onClick={props.onStats}>
-            统计
-          </Button>
-          <Button
-            size="small"
-            variant="text"
-            loading={busy === `rotate:${src.system}`}
-            onClick={props.onRotate}
-            data-testid="integration-rotate-btn"
-          >
-            <RefreshCw size={14} />
-            轮换 Secret
-          </Button>
-        </Space>
+        src.can_manage ? (
+          <Space size={6}>
+            <Switch
+              size="small"
+              checked={src.enabled}
+              loading={busy === `toggle:${src.id}`}
+              onChange={props.onToggle}
+              data-testid="integration-source-switch"
+            />
+            <Button size="small" variant="text" loading={busy === `test:${src.id}`} onClick={props.onTest}>
+              <Send size={14} />
+              试推
+            </Button>
+            <Button size="small" variant="text" onClick={props.onStats}>
+              统计
+            </Button>
+            <Button size="small" variant="text" onClick={props.onShare} data-testid="integration-share-btn">
+              <Share2 size={14} />
+              分享
+            </Button>
+            <Button
+              size="small"
+              variant="text"
+              loading={busy === `rotate:${src.id}`}
+              onClick={props.onRotate}
+              data-testid="integration-rotate-btn"
+            >
+              <RefreshCw size={14} />
+              轮换 Secret
+            </Button>
+          </Space>
+        ) : (
+          <Space size={6}>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              创建者或管理员才能操作
+            </Typography.Text>
+            <Button size="small" variant="text" onClick={props.onStats}>
+              统计
+            </Button>
+          </Space>
+        )
       }
     >
       <Descriptions size="small" column={2} styles={{ label: { width: 96 } }}>
@@ -328,12 +389,131 @@ function SourceCard(props: {
         <Descriptions.Item label="Secret">
           <Typography.Text style={{ fontSize: 12 }}>{src.secret_mask}</Typography.Text>
         </Descriptions.Item>
+        <Descriptions.Item label="可见范围">
+          <Space size={6} wrap>
+            <Tag color={src.audience_mode === 'refs' ? 'orange' : 'default'}>{audienceText(src)}</Tag>
+            {src.audience_mode === 'refs' && src.audience_refs.length
+              ? src.audience_refs.slice(0, 4).map((ref) => (
+                  <Tag key={ref}>{ref.startsWith('dept:') ? `部门 ${ref.slice(5)}` : '指定成员'}</Tag>
+                ))
+              : null}
+          </Space>
+        </Descriptions.Item>
         <Descriptions.Item label="限流">{src.rate_limit ? `${src.rate_limit} 次/分` : '默认 600 次/分'}</Descriptions.Item>
         <Descriptions.Item label="最近轮换">
           {src.rotated_at ? new Date(src.rotated_at).toLocaleString() : '从未轮换'}
         </Descriptions.Item>
       </Descriptions>
     </Card>
+  );
+}
+
+/**
+ * 受众编辑（分享）：决定「这条连接在谁的列表里出现」。
+ * 受众不是收件人——事件投给谁由 payload 的 actors 决定（红线 1），这里只控制可见性。
+ * 选人 → uid:<uuid>，选部门 → dept:<id>（部门命中按成员归属判定，服务端注入 MyDeptIDs）。
+ */
+function AudienceModal(props: {
+  src: IntegrationSource | null;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { src } = props;
+  const users = useQuery({
+    queryKey: ['org', 'users', 'all'],
+    queryFn: fetchAllDirectoryUsers,
+    enabled: !!src,
+  });
+  const tree = useQuery({ queryKey: ['org', 'tree'], queryFn: fetchOrgTree, enabled: !!src });
+  const [mode, setMode] = useState('all');
+  const [refs, setRefs] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [loadedFor, setLoadedFor] = useState<number | null>(null);
+
+  // 打开时用该连接的现态回填（同一弹层复用，切连接要重填）
+  if (src && loadedFor !== src.id) {
+    setLoadedFor(src.id);
+    setMode(src.audience_mode || 'all');
+    setRefs(src.audience_refs ?? []);
+    setError('');
+  }
+
+  const options = useMemo(() => {
+    const depts: { label: string; options: { label: string; value: string }[] }[] = [];
+    const flat: { label: string; value: string }[] = [];
+    const walk = (nodes: DeptNode[], depth: number) => {
+      nodes.forEach((n) => {
+        flat.push({ label: `${'　'.repeat(depth)}${n.name}`, value: `dept:${n.id}` });
+        if (n.children?.length) walk(n.children, depth + 1);
+      });
+    };
+    walk(tree.data ?? [], 0);
+    if (flat.length) depts.push({ label: '部门（整个部门可见）', options: flat });
+    const people = (users.data ?? []).map((u) => ({
+      label: `${u.display_name}（${u.org_path || u.employee_no}）`,
+      value: `uid:${u.uid}`,
+    }));
+    return [...depts, ...(people.length ? [{ label: '成员', options: people }] : [])];
+  }, [tree.data, users.data]);
+
+  const save = () => {
+    if (!src) return;
+    setBusy(true);
+    setError('');
+    void setIntegrationAudience(src.id, { mode, refs: mode === 'refs' ? refs : [] })
+      .then(() => {
+        message.success('已更新可见范围');
+        props.onSaved();
+      })
+      .catch((e) => setError(errText(e, '保存失败')))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <Modal
+      open={!!src}
+      title={`${src ? labelOf(src) : ''} · 分享给谁可见`}
+      onCancel={props.onClose}
+      onOk={save}
+      okText="保存"
+      confirmLoading={busy}
+      width={620}
+      data-testid="integration-audience-modal"
+    >
+      <Space direction="vertical" size={12} style={{ width: '100%' }}>
+        {error ? <Alert type="error" showIcon message={error} /> : null}
+        <Alert
+          type="info"
+          showIcon
+          message="这里只管「谁能在列表里看到这条连接」"
+          description="事件投给谁由事件里点到的人决定（谁被 @、谁被加为检视人），和这里的可见范围无关。"
+        />
+        <Radio.Group value={mode} onChange={(e) => setMode(e.target.value)} data-testid="integration-audience-mode">
+          <Radio value="all">全公司可见（谁都能看到这条连接）</Radio>
+          <Radio value="refs">仅指定部门/成员可见</Radio>
+        </Radio.Group>
+        {mode === 'refs' ? (
+          <>
+            <Select
+              mode="multiple"
+              style={{ width: '100%' }}
+              placeholder="选部门或成员"
+              value={refs}
+              onChange={setRefs}
+              options={options}
+              loading={users.isPending || tree.isPending}
+              showSearch
+              optionFilterProp="label"
+              data-testid="integration-audience-picker"
+            />
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              已选 {refs.length} 项{refs.length > 200 ? '（超过 200 会被服务端拒掉）' : ''}；创建者与管理员始终能看到。
+            </Typography.Text>
+          </>
+        ) : null}
+      </Space>
+    </Modal>
   );
 }
 
@@ -381,11 +561,11 @@ function SecretBody({ resp }: { resp: SourceSecretResp }) {
 }
 
 /** 未绑定账号（管理端唯一抓手：少了的那条是谁的） */
-function UnboundSection({ system }: { system: string }) {
+function UnboundSection({ sourceID }: { sourceID: number }) {
   const q = useQuery({
-    queryKey: ['admin', 'integration-unbound', system],
-    queryFn: () => fetchIntegrationUnbound(system),
-    enabled: !!system,
+    queryKey: ['integration-unbound', sourceID],
+    queryFn: () => fetchIntegrationUnbound(sourceID),
+    enabled: sourceID > 0,
   });
   const rows = q.data ?? [];
   return (
@@ -450,7 +630,6 @@ const ENVELOPE_SAMPLE = `{
  */
 function CreateSourceFlow(props: {
   open: boolean;
-  existing: string[];
   onClose: () => void;
   onCreated: (r: SourceSecretResp) => void;
 }) {
@@ -458,6 +637,7 @@ function CreateSourceFlow(props: {
   const [preset, setPreset] = useState<IntegrationSystemCaps | null>(null);
   const [system, setSystem] = useState('');
   const [instance, setInstance] = useState('');
+  const [scope, setScope] = useState('');
   const [verify, setVerify] = useState('hmac-sha256');
   const [rateLimit, setRateLimit] = useState<number | null>(600);
   const [busy, setBusy] = useState(false);
@@ -474,6 +654,7 @@ function CreateSourceFlow(props: {
     setSystem(p.system);
     setVerify(p.verify[0] ?? 'hmac-sha256');
     setInstance('');
+    setScope('');
     setRateLimit(600);
     setError('');
   };
@@ -486,7 +667,13 @@ function CreateSourceFlow(props: {
     }
     setBusy(true);
     setError('');
-    void createIntegrationSource({ system: name, instance: instance.trim(), verify, rate_limit: rateLimit ?? 600 })
+    void createIntegrationSource({
+      system: name,
+      instance: instance.trim(),
+      upstream_scope: scope.trim(),
+      verify,
+      rate_limit: rateLimit ?? 600,
+    })
       .then((r) => {
         message.success('事件源已创建，记得保存下面的 Secret');
         setPreset(null);
@@ -501,7 +688,7 @@ function CreateSourceFlow(props: {
   // ── 第一步：选系统 ──
   if (!preset) {
     return (
-      <Modal open={props.open} title="新建事件源" onCancel={close} footer={null} width={760} data-testid="integration-create-modal">
+      <Modal open={props.open} title="新建连接" onCancel={close} footer={null} width={760} data-testid="integration-create-modal">
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           选一个系统——能用内置连接器的，payload 原样推过来就行；其余系统按统一信封推送。
         </Typography.Text>
@@ -523,17 +710,14 @@ function CreateSourceFlow(props: {
             {systems.map((p) => {
               const meta = SYSTEM_ICONS[p.icon ?? ''] ?? { icon: Webhook, tint: '' };
               const Icon = meta.icon;
-              const taken = !!p.system && props.existing.includes(p.system);
               return (
                 <Card
                   key={p.system || '_custom'}
                   size="small"
-                  hoverable={!taken}
+                  hoverable
                   data-testid={`source-preset-${p.system || 'custom'}`}
-                  onClick={() => {
-                    if (!taken) pick(p);
-                  }}
-                  style={{ cursor: taken ? 'not-allowed' : 'pointer', opacity: taken ? 0.55 : 1 }}
+                  onClick={() => pick(p)}
+                  style={{ cursor: 'pointer' }}
                 >
                   <Space direction="vertical" size={6} style={{ width: '100%' }}>
                     <span
@@ -553,7 +737,6 @@ function CreateSourceFlow(props: {
                     <Space size={6}>
                       <Typography.Text strong>{p.name}</Typography.Text>
                       {p.kind === 'builtin' ? <Tag color="processing">内置连接器</Tag> : null}
-                      {taken ? <Tag>已配置</Tag> : null}
                     </Space>
                     <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                       {p.kind === 'builtin'
@@ -627,6 +810,20 @@ function CreateSourceFlow(props: {
             </Descriptions.Item>
           </Descriptions>
         )}
+
+        {preset.upstream_label ? (
+          <div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {preset.upstream_label}（一个上游组织一条连接，各自持自己的 Secret；事件按 Secret 定位到这条连接）
+            </Typography.Text>
+            <Input
+              value={scope}
+              onChange={(e) => setScope(e.target.value)}
+              placeholder={preset.upstream_placeholder || '留空=不分'}
+              data-testid="integration-create-scope"
+            />
+          </div>
+        ) : null}
 
         <div>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>

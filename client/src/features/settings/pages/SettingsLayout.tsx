@@ -9,7 +9,7 @@ import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { Menu } from 'antd';
 import type { MenuProps } from 'antd';
 import { t, useI18nStore } from '../../../shared/i18n';
-import { ArrowDownUp, Bell, Info, Keyboard, Settings, ShieldCheck, UserRound } from 'lucide-react';
+import { ArrowDownUp, Bell, Info, Keyboard, Settings, ShieldCheck, UserRound, Webhook } from 'lucide-react';
 import { ErrorBoundary } from '../../../shared/ui/ErrorBoundary';
 import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
 import { useBreakpoint } from '../../../shared/utils/useBreakpoint';
@@ -20,6 +20,7 @@ function useTabs() {
     { to: '/settings/profile', icon: UserRound, label: t('settings.tab.profile') },
     { to: '/settings/general', icon: Settings, label: t('settings.tab.general') },
     { to: '/settings/notification', icon: Bell, label: t('settings.tab.notification') },
+    { to: '/settings/integrations', icon: Webhook, label: t('settings.tab.integrations') },
     { to: '/settings/transfer', icon: ArrowDownUp, label: t('settings.tab.transfer') },
     { to: '/settings/shortcuts', icon: Keyboard, label: t('settings.tab.shortcuts') },
     { to: '/settings/authorized', icon: ShieldCheck, label: t('settings.tab.authorized') },

@@ -55,7 +55,7 @@ import { KbGovernancePage } from '../features/admin/pages/KbGovernancePage';
 import { PoliciesPage } from '../features/admin/pages/PoliciesPage';
 import { StickersPage } from '../features/admin/pages/StickersPage';
 import { AuditPage } from '../features/admin/pages/AuditPage';
-import { IntegrationSourcesPage } from '../features/admin/pages/IntegrationSourcesPage';
+import { IntegrationSourcesPage } from '../features/settings/pages/IntegrationSourcesPage';
 import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
 import { MainLayout } from './MainLayout';
@@ -479,7 +479,6 @@ export function App() {
           <Route path="oidc-clients" element={<OidcClientsPage />} />
           <Route path="client-releases" element={<ClientReleasePage />} />
           <Route path="skills" element={<SkillsPage />} />
-          <Route path="integrations" element={<IntegrationSourcesPage />} />
           <Route path="audit" element={<AuditPage />} />
         </Route>
         {/* 设置页族（D01 §4.2）：通用/通知/传输/关于；通用页主题切换真实生效。
@@ -489,6 +488,9 @@ export function App() {
           <Route path="profile" element={<ProfileSettingsPage />} />
           <Route path="general" element={<GeneralSettingsPage />} />
           <Route path="notification" element={<NotificationSettingsPage />} />
+          {/* 2026-12-27 D54 分享模型：外部系统连接人人可建，能看见谁由创建者定的受众决定，
+              门禁从管理端下移到 service 层——入口随之从 /admin 迁到设置页 */}
+          <Route path="integrations" element={<IntegrationSourcesPage />} />
           <Route path="transfer" element={<TransferSettingsPage />} />
           <Route path="shortcuts" element={<ShortcutSettingsPage />} />
           <Route path="authorized" element={<AuthorizedAppsPage />} />

@@ -33,6 +33,7 @@ const (
 	maxSummaryRunes = 500
 	maxLinks        = 8
 	maxActors       = 200
+	maxAudience     = 200 // 受众上限（uid/dept token 条数）
 	purgeEveryN     = 500
 )
 
@@ -61,6 +62,10 @@ type Options struct {
 	LookupExternal func(ctx context.Context, system, instance, username string) (string, error)
 	// Audit 管理端写操作审计（nil=跳过）
 	Audit func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error
+	// IsAdmin 是否管理员（D54 分享模型：管理员看全部连接、跨创建者管；nil=全部当非管理员）
+	IsAdmin func(ctx context.Context, tenantID int64, userID string) bool
+	// MyDeptIDs 用户所属部门 id 集合（解析受众 dept: token；nil=部门受众不展开）
+	MyDeptIDs func(ctx context.Context, tenantID int64, userID string) ([]int64, error)
 }
 
 func (o *Options) fillDefaults() {
@@ -75,7 +80,7 @@ type Service struct {
 	opts Options
 
 	rlMu  sync.Mutex
-	rlHit map[string][]time.Time // "tenant|system" → 最近 1s 时间戳
+	rlHit map[string][]time.Time // "tenant|sourceID" → 最近 1s 时间戳
 	purge int
 }
 
@@ -98,11 +103,8 @@ func (s *Service) Ingest(ctx context.Context, tenantID int64, body []byte, hdr h
 	if system == "" {
 		return nil, errx.New(errx.CodeIntegrationEnvelopeInvalid, "缺少 X-BBC-Source 头")
 	}
-	src, err := s.activeSource(ctx, tenantID, system)
+	src, err := s.activeSource(ctx, tenantID, system, body, hdr, "X-BBC-Token", "X-BBC-Signature")
 	if err != nil {
-		return nil, err
-	}
-	if err := s.verify(src, body, hdr, "X-BBC-Token", "X-BBC-Signature"); err != nil {
 		return nil, err
 	}
 	var env integrationapi.Envelope
@@ -120,12 +122,8 @@ func (s *Service) IngestGitlab(ctx context.Context, tenantID int64, body []byte,
 	if len(body) > maxBodyLimit {
 		return nil, errx.New(errx.CodeIntegrationBodyTooLarge, "事件体超过 1MB")
 	}
-	src, err := s.activeSource(ctx, tenantID, "gitlab")
+	src, err := s.activeSource(ctx, tenantID, "gitlab", body, hdr, "X-Gitlab-Token", "X-BBC-Signature")
 	if err != nil {
-		return nil, err
-	}
-	// GitLab 自带 X-Gitlab-Token（裸令牌）；XB-BBC-Token 兼容自建发送方
-	if err := s.verify(src, body, hdr, "X-Gitlab-Token", "X-BBC-Signature"); err != nil {
 		return nil, err
 	}
 	envs, err := NormalizeGitlab(body, src.Instance, s.opts.Now)
@@ -150,22 +148,47 @@ func (s *Service) IngestGitlab(ctx context.Context, tenantID int64, body []byte,
 	return out, nil
 }
 
-// activeSource 取启用的源（未配置/停用 → 9050）
-func (s *Service) activeSource(ctx context.Context, tenantID int64, system string) (*integrationrepo.Source, error) {
-	src, err := s.repo.GetSource(ctx, tenantID, system)
+// activeSource 定位要接收这条事件的那个连接（D54 分享模型：同一系统可多条）。
+//
+// 定位靠 secret：逐条比签名/令牌，谁对得上就是谁——上游 url 不用改，一个 GitLab 组一条
+// 连接各自持不同 token 就行了。全部对不上返回签名不匹配（不泄露「这条连接存不存在」）。
+func (s *Service) activeSource(ctx context.Context, tenantID int64, system string, body []byte, hdr http.Header, tokenHeader, sigHeader string) (*integrationrepo.Source, error) {
+	cands, err := s.repo.ListSourcesBySystem(ctx, tenantID, system)
 	if err != nil {
-		if errors.Is(err, integrationrepo.ErrNotFound) {
-			return nil, errx.New(errx.CodeIntegrationSourceUnknown, "事件源未配置："+system)
-		}
 		return nil, err
 	}
-	if !src.Enabled {
-		return nil, errx.New(errx.CodeIntegrationSourceUnknown, "事件源已停用："+system)
+	if len(cands) == 0 {
+		return nil, errx.New(errx.CodeIntegrationSourceUnknown, "事件源未配置："+system)
 	}
-	if !s.allow(src) {
-		return nil, errx.New(errx.CodeIntegrationRateLimited, "事件源触发限流："+system)
+	var firstErr error
+	for i := range cands {
+		if !cands[i].Enabled {
+			continue
+		}
+		if err := s.verify(&cands[i], body, hdr, tokenHeader, sigHeader); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !s.allow(&cands[i]) {
+			return nil, errx.New(errx.CodeIntegrationRateLimited, "连接触发限流："+cands[i].Label())
+		}
+		return &cands[i], nil
 	}
-	return src, nil
+	// 令牌/签名对上了但那条连接被停用：明确告知（持 secret 者才知道，不算信息泄露）
+	for i := range cands {
+		if cands[i].Enabled {
+			continue
+		}
+		if err := s.verify(&cands[i], body, hdr, tokenHeader, sigHeader); err == nil {
+			return nil, errx.New(errx.CodeIntegrationSourceUnknown, "连接已停用："+cands[i].Label())
+		}
+	}
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return nil, errx.New(errx.CodeIntegrationSignatureInvalid, "没有匹配的连接："+system)
 }
 
 // allow 简单滑动窗口限流（每源 QPS）
@@ -174,7 +197,8 @@ func (s *Service) allow(src *integrationrepo.Source) bool {
 	if limit <= 0 {
 		limit = 20
 	}
-	key := strconv.FormatInt(src.TenantID, 10) + "|" + src.System
+	// 限流按连接算（同一系统下多条连接互不占额度）
+	key := strconv.FormatInt(src.TenantID, 10) + "|" + strconv.FormatInt(src.ID, 10)
 	now := s.opts.Now()
 	cut := now.Add(-time.Second)
 
@@ -472,20 +496,36 @@ func (s *Service) maybePurge(ctx context.Context, now time.Time) {
 
 // ── 管理端 ──────────────────────────────────────────────────────────────────
 
-// ListSources 源列表
-func (s *Service) ListSources(ctx context.Context, tenantID int64) ([]integrationapi.SourceDTO, error) {
+// ── 连接（源）管理：D54 分享模型 ────────────────────────────────────────────
+//
+// 模型（用户拍板）：连接所有人都能建，但「这个连接能通知谁」由创建者决定——创建者维护
+// 受众，被选中的人能在列表里看到这个连接（像分享）。受众只管**可见性**：投递收件人
+// 仍由事件 payload 的 actors 决定（红线 1 不变），受众不额外筛人。
+
+// ListSources 我能看到的连接：管理员看全量，「我创建的」∪「分享给我的」
+func (s *Service) ListSources(ctx context.Context, tenantID int64, userID string) ([]integrationapi.SourceDTO, error) {
 	rows, err := s.repo.ListSources(ctx, tenantID)
 	if err != nil {
 		return nil, err
 	}
+	admin := s.isAdmin(ctx, tenantID, userID)
+	depts, _ := s.myDepts(ctx, tenantID, userID)
 	out := make([]integrationapi.SourceDTO, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, toSourceDTO(&r))
+	for i := range rows {
+		src := &rows[i]
+		mine := src.CreatorUID != "" && src.CreatorUID == userID
+		if !admin && !mine && !visibleTo(src, userID, depts) {
+			continue
+		}
+		dto := toSourceDTO(src)
+		dto.Mine = mine
+		dto.CanManage = admin || mine
+		out = append(out, dto)
 	}
 	return out, nil
 }
 
-// CreateSource 建源（返回明文 secret，仅此一次）
+// CreateSource 建连接（返回明文 secret，仅此一次）；创建者自动成为受众维护人
 func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID string, req integrationapi.CreateSourceReq) (*integrationapi.SourceSecretResp, error) {
 	system := strings.ToLower(strings.TrimSpace(req.System))
 	if !validSystem(system) {
@@ -498,6 +538,10 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	if verify != integrationrepo.VerifyHMAC && verify != integrationrepo.VerifyToken {
 		return nil, errx.New(errx.CodeBadRequest, "verify 只能是 token 或 hmac-sha256")
 	}
+	mode, refs, err := normalizeAudience(req.AudienceMode, req.AudienceRefs)
+	if err != nil {
+		return nil, err
+	}
 	secret, err := randomSecret()
 	if err != nil {
 		return nil, err
@@ -508,49 +552,87 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	}
 	src := &integrationrepo.Source{
 		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
+		UpstreamScope: normalizeScope(req.UpstreamScope),
+		CreatorUID:    operatorID, AudienceMode: mode, AudienceRefs: refs,
 		Verify: verify, SecretHash: hashSecret(secret), SecretPrefix: prefixOf(secret), Enabled: true, RateLimit: rateLimit,
 	}
 	if err := s.repo.UpsertSource(ctx, src); err != nil {
 		return nil, err
 	}
-	s.audit(ctx, tenantID, operatorID, "integration.source.create", system, map[string]any{"verify": verify})
-	return &integrationapi.SourceSecretResp{Source: toSourceDTO(src), Secret: secret}, nil
+	dto := toSourceDTO(src)
+	dto.Mine, dto.CanManage = true, true
+	s.audit(ctx, tenantID, operatorID, "integration.source.create", sourceTarget(src), map[string]any{
+		"verify": verify, "upstream_scope": src.UpstreamScope, "audience_mode": mode, "audience": len(refs),
+	})
+	return &integrationapi.SourceSecretResp{Source: dto, Secret: secret}, nil
+}
+
+// UpdateAudience 创建者维护受众（全量替换；mode=all 时 refs 清空）
+func (s *Service) UpdateAudience(ctx context.Context, tenantID int64, operatorID string, id int64, req integrationapi.SetAudienceReq) (*integrationapi.SourceDTO, error) {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
+	if err != nil {
+		return nil, err
+	}
+	mode, refs, err := normalizeAudience(req.Mode, req.Refs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.UpdateSourceAudience(ctx, tenantID, id, mode, refs, s.opts.Now()); err != nil {
+		return nil, s.wrapSourceErr(err, id, "")
+	}
+	src.AudienceMode, src.AudienceRefs = mode, refs
+	dto := toSourceDTO(src)
+	dto.CanManage = true
+	if src.CreatorUID == operatorID {
+		dto.Mine = true
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.audience", sourceTarget(src), map[string]any{
+		"audience_mode": mode, "audience": len(refs),
+	})
+	return &dto, nil
 }
 
 // RotateSecret 轮换 secret（旧值 24h 双活）
-func (s *Service) RotateSecret(ctx context.Context, tenantID int64, operatorID, system string) (*integrationapi.SourceSecretResp, error) {
-	src, err := s.repo.GetSource(ctx, tenantID, system)
+func (s *Service) RotateSecret(ctx context.Context, tenantID int64, operatorID string, id int64) (*integrationapi.SourceSecretResp, error) {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
 	if err != nil {
-		return nil, s.wrapSourceErr(err, system)
+		return nil, err
 	}
 	secret, err := randomSecret()
 	if err != nil {
 		return nil, err
 	}
 	now := s.opts.Now()
-	if err := s.repo.RotateSecret(ctx, tenantID, system, hashSecret(secret), prefixOf(secret), "", now); err != nil {
-		return nil, s.wrapSourceErr(err, system)
+	if err := s.repo.RotateSecret(ctx, tenantID, id, hashSecret(secret), prefixOf(secret), "", now); err != nil {
+		return nil, s.wrapSourceErr(err, id, "")
 	}
 	src.SecretHash, src.SecretPrefix, src.SecretEnc, src.PrevSecretHash, src.RotatedAt = hashSecret(secret), prefixOf(secret), "", "", &now
-	s.audit(ctx, tenantID, operatorID, "integration.source.rotate", system, nil)
-	return &integrationapi.SourceSecretResp{Source: toSourceDTO(src), Secret: secret}, nil
+	dto := toSourceDTO(src)
+	dto.CanManage = true
+	s.audit(ctx, tenantID, operatorID, "integration.source.rotate", sourceTarget(src), nil)
+	return &integrationapi.SourceSecretResp{Source: dto, Secret: secret}, nil
 }
 
 // SetSourceEnabled 启停
-func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operatorID, system string, enabled bool) error {
-	if err := s.repo.SetSourceEnabled(ctx, tenantID, system, enabled); err != nil {
-		return s.wrapSourceErr(err, system)
+func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operatorID string, id int64, enabled bool) error {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
+	if err != nil {
+		return err
 	}
-	s.audit(ctx, tenantID, operatorID, "integration.source.enabled", system, map[string]any{"enabled": enabled})
+	if err := s.repo.SetSourceEnabled(ctx, tenantID, id, enabled); err != nil {
+		return s.wrapSourceErr(err, id, "")
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.enabled", sourceTarget(src), map[string]any{"enabled": enabled})
 	return nil
 }
 
 // TestEvent 发一条 system.test 走完整管道（不依赖外部系统推）
-func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID, system string) (*integrationapi.IngestResult, error) {
-	src, err := s.repo.GetSource(ctx, tenantID, system)
+func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID string, id int64) (*integrationapi.IngestResult, error) {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
 	if err != nil {
-		return nil, s.wrapSourceErr(err, system)
+		return nil, err
 	}
+	system := src.System
 	// 收件人优先取操作者在该系统的绑定（试推才有意义）；没绑就走未绑定丢弃，
 	// 回执里 dropped_unbound=1 提醒管理员「管道通了但没人收」。
 	externalID, username := operatorID, ""
@@ -570,14 +652,19 @@ func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID, sys
 		Source:  integrationapi.SourceRef{System: src.System, Instance: src.Instance},
 		Type:    integrationapi.TypeSystemTest,
 		Subject: "【连通性测试】" + src.System + " 事件通道",
-		Summary: "管理端触发的测试事件，确认源配置与投递链路可用",
+		Summary: "从客户端触发的测试事件，确认源配置与投递链路可用",
 		Actors:  []integrationapi.Actor{{System: src.System, ExternalID: externalID, Username: username}},
 	}
 	return s.deliver(ctx, tenantID, src, env)
 }
 
-// SourceStats 投递统计（近 7 天 + 最近事件）
-func (s *Service) SourceStats(ctx context.Context, tenantID int64, system string) (*integrationapi.SourceStats, error) {
+// SourceStats 投递统计（近 7 天 + 最近事件；统计口径=该系统全部连接合计）
+func (s *Service) SourceStats(ctx context.Context, tenantID int64, userID string, id int64) (*integrationapi.SourceStats, error) {
+	src, err := s.mustManage(ctx, tenantID, userID, id)
+	if err != nil {
+		return nil, err
+	}
+	system := src.System
 	st, err := s.repo.Stats(ctx, tenantID, system)
 	if err != nil {
 		return nil, err
@@ -630,9 +717,9 @@ func (s *Service) BindIdentity(ctx context.Context, tenantID int64, userID strin
 			return nil, errx.New(errx.CodeIntegrationIdentityNotFound,
 				"当前未配置上游查询，请填写 "+system+" 的用户数字 ID（个人资料页可见）")
 		}
-		src, err := s.repo.GetSource(ctx, tenantID, system)
+		src, err := s.firstSource(ctx, tenantID, system)
 		if err != nil {
-			return nil, s.wrapSourceErr(err, system)
+			return nil, s.wrapSourceErr(err, 0, system)
 		}
 		resolved, err := s.opts.LookupExternal(ctx, system, src.Instance, name)
 		if err != nil {
@@ -666,13 +753,151 @@ func (s *Service) UnbindIdentity(ctx context.Context, tenantID int64, userID, sy
 
 func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 	dto := integrationapi.SourceDTO{
-		System: s.System, Instance: s.Instance, Verify: s.Verify, Enabled: s.Enabled,
-		RateLimit: s.RateLimit, SecretMask: secretMask(s.SecretPrefix),
+		ID: s.ID, System: s.System, Instance: s.Instance, UpstreamScope: s.UpstreamScope,
+		Verify: s.Verify, Enabled: s.Enabled, RateLimit: s.RateLimit, SecretMask: secretMask(s.SecretPrefix),
+		CreatorUID: s.CreatorUID, AudienceMode: s.AudienceMode,
 	}
+	dto.AudienceRefs = append([]string{}, s.AudienceRefs...)
 	if s.RotatedAt != nil {
 		dto.RotatedAt = s.RotatedAt.Format(time.RFC3339)
 	}
 	return dto
+}
+
+// ── 受众（分享模型）─────────────────────────────────────────────────────
+
+// visibleTo 受众可见性：mode=refs 时只有列名的人（user 或所属部门）看得到。
+// 只管「这个连接能不能被看到」，不管事件发给谁。
+func visibleTo(src *integrationrepo.Source, userID string, deptIDs []int64) bool {
+	if src.AudienceMode != integrationrepo.AudienceRefs {
+		return true
+	}
+	for _, ref := range src.AudienceRefs {
+		switch {
+		case strings.HasPrefix(ref, integrationrepo.RefPrefixUser):
+			if strings.TrimPrefix(ref, integrationrepo.RefPrefixUser) == userID {
+				return true
+			}
+		case strings.HasPrefix(ref, integrationrepo.RefPrefixDept):
+			id, err := strconv.ParseInt(strings.TrimPrefix(ref, integrationrepo.RefPrefixDept), 10, 64)
+			if err != nil {
+				continue
+			}
+			for _, d := range deptIDs {
+				if d == id {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// normalizeAudience 校验/归一受众（mode 缺省 all；refs 去重保序，只收 uid:/dept: 两种 token）
+func normalizeAudience(mode string, refs []string) (string, []string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		if len(refs) > 0 {
+			mode = integrationrepo.AudienceRefs
+		} else {
+			mode = integrationrepo.AudienceAll
+		}
+	}
+	if mode == integrationrepo.AudienceAll {
+		return mode, []string{}, nil
+	}
+	if mode != integrationrepo.AudienceRefs {
+		return "", nil, errx.New(errx.CodeBadRequest, "audience_mode 只能是 all 或 refs")
+	}
+	out := make([]string, 0, len(refs))
+	seen := map[string]bool{}
+	for _, raw := range refs {
+		ref := strings.TrimSpace(raw)
+		if ref == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(ref, integrationrepo.RefPrefixUser):
+			if strings.TrimSpace(strings.TrimPrefix(ref, integrationrepo.RefPrefixUser)) == "" {
+				return "", nil, errx.New(errx.CodeBadRequest, "受众 token 不合法："+raw)
+			}
+		case strings.HasPrefix(ref, integrationrepo.RefPrefixDept):
+			id, err := strconv.ParseInt(strings.TrimPrefix(ref, integrationrepo.RefPrefixDept), 10, 64)
+			if err != nil || id <= 0 {
+				return "", nil, errx.New(errx.CodeBadRequest, "受众 token 不合法："+raw)
+			}
+		default:
+			return "", nil, errx.New(errx.CodeBadRequest, "受众 token 必须是 uid:<uuid> 或 dept:<id>："+raw)
+		}
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		out = append(out, ref)
+	}
+	if len(out) > maxAudience {
+		return "", nil, errx.New(errx.CodeBadRequest, "受众过多（上限 200）")
+	}
+	return mode, out, nil
+}
+
+// normalizeScope 上游组织范围（去首尾斜杠与空白）
+func normalizeScope(scope string) string {
+	return strings.Trim(strings.TrimSpace(scope), "/")
+}
+
+// sourceTarget 审计目标：「system#scope」或者「system#id」
+func sourceTarget(s *integrationrepo.Source) string {
+	if s.UpstreamScope != "" {
+		return s.System + "#" + s.UpstreamScope
+	}
+	return s.System + "#" + strconv.FormatInt(s.ID, 10)
+}
+
+func (s *Service) isAdmin(ctx context.Context, tenantID int64, userID string) bool {
+	if s.opts.IsAdmin == nil || userID == "" {
+		return false
+	}
+	return s.opts.IsAdmin(ctx, tenantID, userID)
+}
+
+func (s *Service) myDepts(ctx context.Context, tenantID int64, userID string) ([]int64, error) {
+	if s.opts.MyDeptIDs == nil || userID == "" {
+		return nil, nil
+	}
+	return s.opts.MyDeptIDs(ctx, tenantID, userID)
+}
+
+// canManage 连接的管理权：创建者或管理员（平台级存量连接 creator 为空 → 只管理员）
+func (s *Service) canManage(ctx context.Context, tenantID int64, userID string, src *integrationrepo.Source) bool {
+	if src.CreatorUID != "" && src.CreatorUID == userID {
+		return true
+	}
+	return s.isAdmin(ctx, tenantID, userID)
+}
+
+// mustManage 取连接并断言管理权
+func (s *Service) mustManage(ctx context.Context, tenantID int64, userID string, id int64) (*integrationrepo.Source, error) {
+	src, err := s.repo.GetSourceByID(ctx, tenantID, id)
+	if err != nil {
+		return nil, s.wrapSourceErr(err, id, "")
+	}
+	if !s.canManage(ctx, tenantID, userID, src) {
+		return nil, errx.New(errx.CodePermPointDenied, "只有连接创建者或管理员可以操作："+src.System)
+	}
+	return src, nil
+}
+
+// firstSource 取该系统任意一条连接（仅用于绑定需读 instance 等单值配置的旧路径）
+func (s *Service) firstSource(ctx context.Context, tenantID int64, system string) (*integrationrepo.Source, error) {
+	rows, err := s.repo.ListSourcesBySystem(ctx, tenantID, system)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, integrationrepo.ErrNotFound
+	}
+	return &rows[0], nil
 }
 
 // prefixOf 明文 secret 前 4 位（卡片掩码用；4 个十六进制字符=16 bit，业界通行做法）
@@ -691,9 +916,12 @@ func secretMask(prefix string) string {
 	return prefix + "****"
 }
 
-func (s *Service) wrapSourceErr(err error, system string) error {
+func (s *Service) wrapSourceErr(err error, id int64, system string) error {
 	if errors.Is(err, integrationrepo.ErrNotFound) {
-		return errx.New(errx.CodeIntegrationSourceUnknown, "事件源不存在："+system)
+		if system != "" {
+			return errx.New(errx.CodeIntegrationSourceUnknown, "事件源不存在："+system)
+		}
+		return errx.New(errx.CodeIntegrationSourceUnknown, "连接不存在：#"+strconv.FormatInt(id, 10))
 	}
 	return err
 }
@@ -809,8 +1037,12 @@ func nonNilStates(m map[string]bool) map[string]bool {
 }
 
 // ListUnbound 管理端：该源下「还没绑账号的人」（按最近命中倒序）
-func (s *Service) ListUnbound(ctx context.Context, tenantID int64, system string, limit int) ([]integrationapi.UnboundDTO, error) {
-	rows, err := s.repo.ListUnbound(ctx, tenantID, strings.ToLower(strings.TrimSpace(system)), limit)
+func (s *Service) ListUnbound(ctx context.Context, tenantID int64, userID string, id int64, limit int) ([]integrationapi.UnboundDTO, error) {
+	src, err := s.mustManage(ctx, tenantID, userID, id)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.repo.ListUnbound(ctx, tenantID, src.System, limit)
 	if err != nil {
 		return nil, err
 	}

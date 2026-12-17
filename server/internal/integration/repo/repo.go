@@ -23,12 +23,28 @@ const (
 	VerifyHMAC  = "hmac-sha256" // Standard Webhooks 签名头，密钥须可解密
 )
 
-// Source 外部系统源（一系统一条）
+// 受众模式（D54 分享模型）
+const (
+	AudienceAll  = "all"  // 全租户可见
+	AudienceRefs = "refs" // 仅 audience_refs 里的人可见
+)
+
+// 受众 token 前缀
+const (
+	RefPrefixUser = "uid:"
+	RefPrefixDept = "dept:"
+)
+
+// Source 外部系统的一个连接（同一系统可多条：不同上游组织/不同创建者）
 type Source struct {
 	ID             int64
 	TenantID       int64
 	System         string
 	Instance       string
+	UpstreamScope  string   // 上游组织范围（GitLab 组路径 / TAPD 空间 id）；''=整个实例
+	CreatorUID     string   // 创建者 uid；''=平台级（管理端建/历史存量,全租户可见）
+	AudienceMode   string   // all 全租户可见 / refs 仅受众可见
+	AudienceRefs   []string // 受众 token：uid:<uuid> / dept:<id>
 	Verify         string
 	SecretHash     string // token 模式：sha256 hex
 	SecretPrefix   string // 明文 secret 前 4 位（仅用于卡片掩码展示，非凭据）
@@ -41,6 +57,14 @@ type Source struct {
 	Cursor         []byte // jsonb（拉取式连接器，P1）
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
+}
+
+// Label 给人看的连接标识（system，或 system/上游组织）
+func (s *Source) Label() string {
+	if s.UpstreamScope == "" {
+		return s.System
+	}
+	return s.System + "/" + s.UpstreamScope
 }
 
 // Identity 外部账号 → 平台用户
@@ -100,12 +124,16 @@ type Stats struct {
 // Repo 仓储接口
 type Repo interface {
 	// ── 源 ──
-	GetSource(ctx context.Context, tenantID int64, system string) (*Source, error)
+	// ListSourcesBySystem 同系统下全部连接（入站时按 secret 逐条比，定位到具体行）
+	ListSourcesBySystem(ctx context.Context, tenantID int64, system string) ([]Source, error)
 	ListSources(ctx context.Context, tenantID int64) ([]Source, error)
-	// UpsertSource 按 (tenant_id, system) 覆盖创建/更新，回填 ID/CreatedAt
+	GetSourceByID(ctx context.Context, tenantID int64, id int64) (*Source, error)
+	// UpsertSource 按 (tenant_id, system, upstream_scope, creator_uid) 覆盖创建/更新，回填 ID/CreatedAt
 	UpsertSource(ctx context.Context, s *Source) error
-	RotateSecret(ctx context.Context, tenantID int64, system, secretHash, secretPrefix, secretEnc string, at time.Time) error
-	SetSourceEnabled(ctx context.Context, tenantID int64, system string, enabled bool) error
+	// UpdateSourceAudience 创建者维护受众（mode/refs 整体替换）
+	UpdateSourceAudience(ctx context.Context, tenantID int64, id int64, mode string, refs []string, at time.Time) error
+	RotateSecret(ctx context.Context, tenantID int64, id int64, secretHash, secretPrefix, secretEnc string, at time.Time) error
+	SetSourceEnabled(ctx context.Context, tenantID int64, id int64, enabled bool) error
 
 	// ── 身份映射 ──
 	GetIdentityByExternal(ctx context.Context, tenantID int64, system, externalID string) (*Identity, error)
