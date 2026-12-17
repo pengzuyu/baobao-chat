@@ -55,6 +55,7 @@ import { KbGovernancePage } from '../features/admin/pages/KbGovernancePage';
 import { PoliciesPage } from '../features/admin/pages/PoliciesPage';
 import { StickersPage } from '../features/admin/pages/StickersPage';
 import { AuditPage } from '../features/admin/pages/AuditPage';
+import { IntegrationSourcesPage } from '../features/admin/pages/IntegrationSourcesPage';
 import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
 import { MainLayout } from './MainLayout';
@@ -478,6 +479,7 @@ export function App() {
           <Route path="oidc-clients" element={<OidcClientsPage />} />
           <Route path="client-releases" element={<ClientReleasePage />} />
           <Route path="skills" element={<SkillsPage />} />
+          <Route path="integrations" element={<IntegrationSourcesPage />} />
           <Route path="audit" element={<AuditPage />} />
         </Route>
         {/* 设置页族（D01 §4.2）：通用/通知/传输/关于；通用页主题切换真实生效。

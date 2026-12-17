@@ -78,13 +78,13 @@ type Envelope struct {
 
 // IngestResult 入站结果（HTTP 语义见 D54 §5.3）
 type IngestResult struct {
-	Accepted       bool
-	Duplicate      bool
-	Delivered      int
-	DroppedUnbound int
-	DroppedMuted   int
-	TypeUnknown    bool
-	Note           string
+	Accepted       bool   `json:"accepted"`
+	Duplicate      bool   `json:"duplicate"`
+	Delivered      int    `json:"delivered"`
+	DroppedUnbound int    `json:"dropped_unbound"`
+	DroppedMuted   int    `json:"dropped_muted"`
+	TypeUnknown    bool   `json:"type_unknown"`
+	Note           string `json:"note,omitempty"`
 }
 
 // SourceDTO 源视图（secret 只给掩码）

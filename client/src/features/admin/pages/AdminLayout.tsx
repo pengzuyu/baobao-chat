@@ -25,6 +25,7 @@ import {
   SmilePlus,
   Sparkles,
   UserCog,
+  Webhook,
 } from 'lucide-react';
 import { ErrorBoundary } from '../../../shared/ui/ErrorBoundary';
 import { SplitHandle, useSplitWidth } from '../../../shared/ui/Splitter';
@@ -45,6 +46,7 @@ const TABS = [
   { to: '/admin/oidc-clients', icon: KeyRound, label: '登录接入' },
   { to: '/admin/skills', icon: Sparkles, label: '技能包' },
   { to: '/admin/plugins', icon: Puzzle, label: '插件' },
+  { to: '/admin/integrations', icon: Webhook, label: '系统通知源' },
   { to: '/admin/audit', icon: ScrollText, label: '审计' },
 ] as const;
 

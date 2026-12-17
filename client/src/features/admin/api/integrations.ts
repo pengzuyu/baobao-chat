@@ -1,0 +1,93 @@
+/**
+ * 跨系统通知平台 · 管理端（D54）：外部系统源（建源/轮换 secret/启停/统计/试推）。
+ * 路由挂 admin:integration:manage；DTO 由服务端下发，键为 snake（api.SourceDTO 无 camel 标签）。
+ */
+
+import { http } from '../../../shared/api/http';
+
+/** 入口基址（与 http.ts 同源口径）：拼给管理员看的 webhook 地址 */
+export const INTEGRATION_API_BASE: string =
+  import.meta.env.VITE_API_BASE ?? 'http://localhost:8080/api/v1';
+
+/** 某系统的入站地址：GitLab 走内置连接器路由，其余走通用信封路由（带 X-Bbc-Source 头） */
+export function ingressUrl(system: string): string {
+  return system === 'gitlab'
+    ? `${INTEGRATION_API_BASE}/integrations/events/gitlab`
+    : `${INTEGRATION_API_BASE}/integrations/events`;
+}
+
+/** 源（一系统一条）；secret 永不明文回传，只有 secret_mask */
+export interface IntegrationSource {
+  system: string;
+  instance: string;
+  /** token | hmac-sha256 */
+  verify: string;
+  enabled: boolean;
+  rate_limit: number;
+  secret_mask: string;
+  rotated_at?: string;
+}
+
+/** 建源/轮换响应：明文 secret 只此一次（弹层展示 + 一键复制后即弃） */
+export interface SourceSecretResp {
+  source: IntegrationSource;
+  secret: string;
+}
+
+/** 近 7 天投递统计 */
+export interface IntegrationEventRow {
+  event_id: string;
+  type: string;
+  received_at: string;
+  delivered: number;
+  dropped_unbound: number;
+  dropped_muted: number;
+}
+
+export interface IntegrationSourceStats {
+  events: number;
+  delivered: number;
+  dropped_unbound: number;
+  dropped_muted: number;
+  recent: IntegrationEventRow[];
+}
+
+/** 入站返回（试推回显：投递几人、是否幂等命中、类型是否在目录内） */
+export interface IngestResult {
+  accepted: boolean;
+  delivered: number;
+  dropped_unbound: number;
+  duplicate: boolean;
+  type_unknown: boolean;
+}
+
+export async function fetchIntegrationSources(): Promise<IntegrationSource[]> {
+  const data = await http.get<IntegrationSource[] | null>(`/admin/integrations/sources`);
+  return data ?? [];
+}
+
+export async function createIntegrationSource(p: {
+  system: string;
+  instance?: string;
+  verify: string;
+  rate_limit?: number;
+}): Promise<SourceSecretResp> {
+  return http.post<SourceSecretResp>(`/admin/integrations/sources`, p);
+}
+
+export async function rotateIntegrationSecret(system: string): Promise<SourceSecretResp> {
+  return http.post<SourceSecretResp>(`/admin/integrations/sources/${encodeURIComponent(system)}/rotate-secret`);
+}
+
+export async function setIntegrationSourceEnabled(system: string, enabled: boolean): Promise<void> {
+  await http.post(`/admin/integrations/sources/${encodeURIComponent(system)}/enabled`, { enabled });
+}
+
+/** 试推一条（服务端按源生成示例事件，走同一管道，投给绑定该源账号的人） */
+export async function testIntegrationSource(system: string): Promise<IngestResult> {
+  return http.post<IngestResult>(`/admin/integrations/sources/${encodeURIComponent(system)}/test`);
+}
+
+export async function fetchIntegrationSourceStats(system: string): Promise<IntegrationSourceStats> {
+  return http.get<IntegrationSourceStats>(`/admin/integrations/sources/${encodeURIComponent(system)}/stats`);
+}

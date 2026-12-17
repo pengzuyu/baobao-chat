@@ -294,6 +294,10 @@ func validate(env *integrationapi.Envelope, system string) []string {
 func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationrepo.Source, env *integrationapi.Envelope) (*integrationapi.IngestResult, error) {
 	out := &integrationapi.IngestResult{Accepted: true}
 	now := s.opts.Now()
+	// 幂等键兜底：入口会归一（dedup_key 缺省取 id），但试推/内部直调不走入口
+	if env.DedupKey == "" {
+		env.DedupKey = env.ID
+	}
 	scopeJSON, _ := json.Marshal(env.Scope)
 
 	fresh, err := s.repo.ClaimEvent(ctx, &integrationrepo.Event{
@@ -469,13 +473,27 @@ func (s *Service) TestEvent(ctx context.Context, tenantID int64, operatorID, sys
 	if err != nil {
 		return nil, s.wrapSourceErr(err, system)
 	}
+	// 收件人优先取操作者在该系统的绑定（试推才有意义）；没绑就走未绑定丢弃，
+	// 回执里 dropped_unbound=1 提醒管理员「管道通了但没人收」。
+	externalID, username := operatorID, ""
+	if mine, err := s.repo.ListIdentities(ctx, tenantID, operatorID); err == nil {
+		for _, id := range mine {
+			if id.System == src.System {
+				externalID, username = id.ExternalID, id.ExternalName
+				break
+			}
+		}
+	}
+	// 事件 ID 带随机尾巴：只靠时钟会在同一纳秒/冻结时钟（测试）下撞键，被判幂等重复
+	rnd := make([]byte, 4)
+	_, _ = rand.Read(rnd)
 	env := &integrationapi.Envelope{
-		V: 1, ID: "test-" + system + "-" + strconv.FormatInt(s.opts.Now().UnixNano(), 10),
+		V: 1, ID: "test-" + system + "-" + strconv.FormatInt(s.opts.Now().UnixNano(), 10) + "-" + hex.EncodeToString(rnd),
 		Source:  integrationapi.SourceRef{System: src.System, Instance: src.Instance},
 		Type:    integrationapi.TypeSystemTest,
 		Subject: "【连通性测试】" + src.System + " 事件通道",
 		Summary: "管理端触发的测试事件，确认源配置与投递链路可用",
-		Actors:  []integrationapi.Actor{{System: src.System, ExternalID: operatorID, Username: operatorID}},
+		Actors:  []integrationapi.Actor{{System: src.System, ExternalID: externalID, Username: username}},
 	}
 	return s.deliver(ctx, tenantID, src, env)
 }

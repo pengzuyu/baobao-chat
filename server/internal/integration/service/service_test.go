@@ -398,6 +398,44 @@ func TestGitlabDigestNoEmptyParens(t *testing.T) {
 	}
 }
 
+// 试推要投给操作者在该系统的绑定（否则永远 0 投递，管理员看不出管子通没通）；
+// 同时幂等键必须有值（试推不走入口归一，曾出现 event_id 空串 + 二次试推被误判重复）
+func TestTestEventDeliversToOperatorIdentity(t *testing.T) {
+	h := newHarness(t)
+	res, err := h.svc.TestEvent(context.Background(), tenant, uLisi, "gitlab")
+	if err != nil {
+		t.Fatalf("试推失败: %v", err)
+	}
+	if !res.Accepted || res.Delivered != 1 || res.DroppedUnbound != 0 {
+		t.Fatalf("应投给操作者绑定: %+v", res)
+	}
+	stats, err := h.svc.SourceStats(context.Background(), tenant, "gitlab")
+	if err != nil {
+		t.Fatalf("统计失败: %v", err)
+	}
+	if len(stats.Recent) != 1 || stats.Recent[0].EventID == "" {
+		t.Fatalf("事件幂等键不应为空: %+v", stats.Recent)
+	}
+	// 二次试推是新事件（ID 含纳秒），不该被判重复
+	res2, err := h.svc.TestEvent(context.Background(), tenant, uLisi, "gitlab")
+	if err != nil || res2.Duplicate {
+		t.Fatalf("两次试推应是两条独立事件: %+v %v", res2, err)
+	}
+}
+
+// 入站回执与前端（admin 试推 / 通用入口）共用 snake 键
+func TestIngestResultJSONKeys(t *testing.T) {
+	b, err := json.Marshal(integrationapi.IngestResult{Accepted: true, DroppedUnbound: 2, TypeUnknown: true})
+	if err != nil {
+		t.Fatalf("序列化失败: %v", err)
+	}
+	for _, k := range []string{`"accepted"`, `"dropped_unbound"`, `"type_unknown"`, `"delivered"`} {
+		if !strings.Contains(string(b), k) {
+			t.Fatalf("回执缺键 %s: %s", k, string(b))
+		}
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
