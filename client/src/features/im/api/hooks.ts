@@ -36,11 +36,15 @@ export function useFavorites(type: string = 'all') {
  * 通知列表（PIM-09 D03 §3.9：分组 kind tab + cursor 无限翻页；
  * WS notification.new 失效 ['im','notifications'] 前缀后整链重拉）。
  */
-export function useNotifications(kind: NotificationKind | 'all' = 'all', unreadOnly: boolean = false) {
+/**
+ * 通知列表按分组取：group 进 queryKey（all/mention/reply/pending/system/announcement），
+ * kinds 是该分组对应的 kind 集合（空=全部）——「待处理」「系统」是多个 kind 的并集。
+ */
+export function useNotifications(group: string, kinds: NotificationKind[], unreadOnly: boolean = false) {
   return useInfiniteQuery({
-    queryKey: qk.im.notificationList(kind, unreadOnly),
+    queryKey: qk.im.notificationList(group, unreadOnly),
     queryFn: ({ pageParam }) =>
-      fetchNotifications({ kind, unreadOnly, cursor: pageParam === '' ? undefined : pageParam, limit: 20 }),
+      fetchNotifications({ kinds, unreadOnly, cursor: pageParam === '' ? undefined : pageParam, limit: 20 }),
     initialPageParam: '',
     getNextPageParam: (lastPage) => (lastPage.hasMore ? (lastPage.nextCursor ?? undefined) : undefined),
   });
@@ -72,5 +76,5 @@ export function usePendingIntegrationInvites(enabled: boolean = true) {
 export function useNotificationBadgeCount(enabled: boolean = true): number {
   const unread = useUnreadNotificationCount(enabled);
   const invites = usePendingIntegrationInvites(enabled);
-  return (unread.data ?? 0) + (invites.data?.length ?? 0);
+  return (unread.data?.count ?? 0) + (invites.data?.length ?? 0);
 }

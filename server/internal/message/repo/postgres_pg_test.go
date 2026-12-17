@@ -341,11 +341,19 @@ func TestPGSmoke(t *testing.T) {
 	if err != nil || len(onlyMention) != 1 || onlyMention[0].ID != n1.ID {
 		t.Fatalf("ListNotifications(kind 过滤): %v %+v", err, onlyMention)
 	}
-	if cnt, err := mr.CountUnreadNotifications(ctx, u1.ID); err != nil || cnt != 2 {
-		t.Fatalf("CountUnreadNotifications: %v %d", err, cnt)
+	// 多值（通知中心「待处理」「系统」分组=多个 kind）：mention+agent_done 两条，不含 reply
+	multi, err := mr.ListNotifications(ctx, NotificationFilter{
+		UserID: u1.ID, Kind: messageapi.NotifyKindMention + "," + messageapi.NotifyKindAgentDone,
+	})
+	if err != nil || len(multi) != 2 || multi[0].ID != n3.ID || multi[1].ID != n1.ID {
+		t.Fatalf("ListNotifications(kind 多值): %v %+v", err, multi)
 	}
-	if cnt, err := mr.CountUnreadNotifications(ctx, u2.ID); err != nil || cnt != 0 { // 越权：他人恒 0
-		t.Fatalf("CountUnreadNotifications(他人): %v %d", err, cnt)
+	byKind, err := mr.CountUnreadNotificationsByKind(ctx, u1.ID)
+	if err != nil || byKind[messageapi.NotifyKindMention] != 1 || byKind[messageapi.NotifyKindAgentDone] != 1 || len(byKind) != 2 {
+		t.Fatalf("CountUnreadNotificationsByKind: %v %v", err, byKind)
+	}
+	if cnt, err := mr.CountUnreadNotificationsByKind(ctx, u2.ID); err != nil || len(cnt) != 0 { // 越权：他人恒空
+		t.Fatalf("CountUnreadNotificationsByKind(他人): %v %v", err, cnt)
 	}
 	if n, err := mr.MarkNotificationsRead(ctx, u1.ID, []int64{n1.ID}, false, base.Add(time.Second)); err != nil || n != 1 {
 		t.Fatalf("MarkNotificationsRead(ids): %v %d", err, n)
@@ -360,8 +368,8 @@ func TestPGSmoke(t *testing.T) {
 	if n, err := mr.MarkNotificationsRead(ctx, u1.ID, nil, true, base.Add(2*time.Second)); err != nil || n != 1 {
 		t.Fatalf("MarkNotificationsRead(all): %v %d", err, n)
 	}
-	if cnt, _ := mr.CountUnreadNotifications(ctx, u1.ID); cnt != 0 {
-		t.Fatalf("全部已读后应清零: %d", cnt)
+	if cnt, _ := mr.CountUnreadNotificationsByKind(ctx, u1.ID); len(cnt) != 0 {
+		t.Fatalf("全部已读后应清零: %v", cnt)
 	}
 	// 已读行不参与合并：窗口内再次触发 → 新行
 	n4, merged, err := mr.InsertMergedNotification(ctx, Notification{

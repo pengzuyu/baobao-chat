@@ -334,8 +334,18 @@ func TestNotifyMarkReadAndCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cnt.Count != 2 {
-		t.Fatalf("未读应 2, got %d", cnt.Count)
+	if cnt.Count != 2 || cnt.ByKind["mention"] != 1 || cnt.ByKind["reply"] != 1 {
+		t.Fatalf("未读应 2（mention 1 + reply 1）, got %+v", cnt)
+	}
+	// 分组=多 kind：mention+reply 两条；非法 kind（哪怕在列表里）整体拒
+	if got := listFor(t, svc, "10002", "mention,reply", false); len(got) != 2 {
+		t.Fatalf("多值 kind 应 2 条, got %d", len(got))
+	}
+	if got := listFor(t, svc, "10002", "mention,integration", false); len(got) != 1 {
+		t.Fatalf("多值 kind 含无数据项应 1 条, got %d", len(got))
+	}
+	if _, err := svc.ListNotifications(ctx, "10002", "mention,bogus", false, 0, 50); err == nil {
+		t.Fatal("多值 kind 含非法值应 9001")
 	}
 	mentionID := listFor(t, svc, "10002", "mention", false)[0].ID
 	if err := svc.MarkNotificationsRead(ctx, "10002", messageapi.NotificationReadPayload{IDs: []string{mentionID}}); err != nil {

@@ -1,27 +1,28 @@
 /**
- * 全局通知中心（OQ-B07 上移：路由 /notifications——doc/kb/agent 审批复用同一中心；
- * kind 分组随各域通知源接入扩展，PIM-09 D03 §3.9 原始设计）：
- * - 分组 tab：全部 / @我 / 回复我 / 审批 / 公告 / Agent 完成（事件源已接：/notify/agent-tasks）
+ * 全局通知中心（一级导航 /notifications，D03 §3.9；OQ-B07 从 IM 子页上移后返回箭头随之退役）。
+ * 2026-12-27 重排（D54 §10.2）：分组按「要你干什么」而不是按来源——
+ * - 全部 / @我 / 回复我 / 公告：原口径不变（kind 一对一）
+ * - 待处理：审批（apply，点进会话处理）+ 置顶的「连接邀请」（原地接受/拒绝，处理完即消失）
+ * - 系统：系统通知（integration）+ Agent 完成（agent_done），页头下再分「通知 | 连接」两页签——
+ *   「连接」= 外部系统连接面板（建连接/订阅/分享/轮换/统计），通知中心是外部系统通知的总入口
+ * - 分组带数：未读数按 kind 分组下发（by_kind），待处理/系统是各 kind 之和（待处理再加邀请）
+ * - 右侧「通知设置」直达偏好（静音某系统/类型不用再绕设置）
+ * - 分组与页签记在 URL（?kind=&tab=），深链/刷新不丢
  * - 列表项：kind 图标 + 标题 + digest + ×N 合并计数（同会话 10s 窗口聚合）+ 时间 + 未读点
- * - 点击路由（D03 §3.9 点击路由表）：mention/reply → 会话定位 seq 闪烁（复用 pendingLocate）；
- *   apply → 会话（审批卡在会话内，PIM-06）；announcement → 全文弹层（简版 Modal）
+ * - 点击路由（D03 §3.9 点击路由表）：mention/reply → 会话定位 seq 闪烁；apply → 会话；
+ *   announcement → 全文弹层；agent_done → 工作台；integration → 单链接直开、多链接详情弹层
  * - 「全部已读」+ 分页加载更多（cursor）
- * - 置顶「待处理的邀请」（D54 §10.2）：有人把外部系统连接分享给我部门、还没接受——
- *   全部/系统通知分组下置顶显示，原地接受/拒绝，处理前计入铃铛红点
- * - 六态：loading 骨架 / empty「暂无通知」/ error 重试 / offline 显示本地已缓存项（新事件停聚）/
+ * - 六态：loading 骨架 / empty 按分组文案 / error 重试 / offline 显示本地已缓存项 /
  *   forbidden、degraded 不适用（通知列表无 7xxx/降级语义，登记）。
- * D26-O5：公告全文弹层→antd Modal（列表区结构内联化）。
- * D26 收尾：页头→Flex+Title、分组 tab→Segmented（notif-page/notif-tab 自研类退役）。
  */
 
 import { useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Flex, Modal, Segmented, Space, Typography, message, theme } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
 import { errText } from '../../../shared/api/http';
 import {
-  ArrowLeft,
   AtSign,
   BadgeCheck,
   Bell,
@@ -31,6 +32,7 @@ import {
   CheckCheck,
   Megaphone,
   Reply,
+  Settings,
   Webhook,
   X,
 } from 'lucide-react';
@@ -45,17 +47,31 @@ import { fetchConvDetail, markNotificationsRead } from '../api/im';
 import { useNotifications, usePendingIntegrationInvites, useUnreadNotificationCount } from '../api/hooks';
 import { useImStore } from '../store/im';
 import { respondIntegrationInvite, type IntegrationInvite } from '../../settings/api/integrations';
+import {
+  IntegrationConnectionsPanel,
+  useIntegrationSources,
+} from '../../settings/components/IntegrationConnectionsPanel';
 
-/** 分组 tab（D03 §3.9 五分组；Agent 完成预留禁用） */
-const KIND_TABS: Array<{ value: NotificationKind | 'all'; label: string; disabled?: boolean }> = [
-  { value: 'all', label: '全部' },
-  { value: 'mention', label: '@我' },
-  { value: 'reply', label: '回复我' },
-  { value: 'apply', label: '审批' },
-  { value: 'announcement', label: '公告' },
-  { value: 'agent_done', label: 'Agent 完成' }, // 事件源已接：宿主上报 /notify/agent-tasks（14 篇 §3.3 OQ-C32）
-  { value: 'integration', label: '系统通知' }, // D54 跨系统通知平台：GitLab/Jenkins 等外部系统按人投递
+/** 分组（按「要你干什么」）；kinds 空=全部。「待处理」「系统」是多个 kind 的并集 */
+type Group = 'all' | 'mention' | 'reply' | 'pending' | 'system' | 'announcement';
+
+const GROUPS: Array<{ value: Group; label: string; kinds: NotificationKind[] }> = [
+  { value: 'all', label: '全部', kinds: [] },
+  { value: 'mention', label: '@我', kinds: ['mention'] },
+  { value: 'reply', label: '回复我', kinds: ['reply'] },
+  { value: 'pending', label: '待处理', kinds: ['apply'] },
+  { value: 'system', label: '系统', kinds: ['integration', 'agent_done'] },
+  { value: 'announcement', label: '公告', kinds: ['announcement'] },
 ];
+
+const GROUP_EMPTY: Record<Group, string> = {
+  all: '暂无通知',
+  mention: '没有人 @ 你',
+  reply: '没有回复你的消息',
+  pending: '没有需要你处理的',
+  system: '暂无系统通知',
+  announcement: '暂无公告',
+};
 
 const KIND_ICON: Record<NotificationKind, typeof AtSign> = {
   mention: AtSign,
@@ -90,7 +106,14 @@ export function NotificationCenterPage() {
   const surface = useSurface();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [kind, setKind] = useState<NotificationKind | 'all'>('all');
+  // 分组与页签记 URL：深链（?kind=system&tab=connections）/刷新/返回都保持
+  const [params, setParams] = useSearchParams();
+  const group = (GROUPS.some((g) => g.value === params.get('kind')) ? params.get('kind') : 'all') as Group;
+  const systemTab = params.get('tab') === 'connections' ? 'connections' : 'notices';
+  const setGroup = (g: Group) => setParams(g === 'all' ? {} : { kind: g }, { replace: true });
+  const setSystemTab = (t: 'notices' | 'connections') =>
+    setParams(t === 'connections' ? { kind: 'system', tab: t } : { kind: 'system' }, { replace: true });
+
   const [markingAll, setMarkingAll] = useState(false);
   /** 公告全文弹层（简版 Modal：标题 + 全文 + 关闭） */
   const [annModal, setAnnModal] = useState<{ title: string; text: string } | null>(null);
@@ -103,31 +126,53 @@ export function NotificationCenterPage() {
   const degradedText = useConnectionStore((s) => s.degradedText);
   const setPendingLocate = useImStore((s) => s.setPendingLocate);
 
-  const listQuery = useNotifications(kind, false);
+  const kinds = GROUPS.find((g) => g.value === group)!.kinds;
+  const showConnections = group === 'system' && systemTab === 'connections';
+  const listQuery = useNotifications(group, kinds, false);
   const unreadQuery = useUnreadNotificationCount();
-  const invitesQuery = usePendingIntegrationInvites();
-  const items = useMemo(() => listQuery.data?.pages.flatMap((p) => p.items) ?? [], [listQuery.data]);
-  /** 邀请只在「全部」「系统通知」两组置顶（@我/审批等分组里不掺） */
-  const invites = kind === 'all' || kind === 'integration' ? (invitesQuery.data ?? []) : [];
+  // 待处理邀请只在「全部」「待处理」两组置顶（@我/系统等分组里不掺）
+  const invitesQuery = usePendingIntegrationInvites(group === 'all' || group === 'pending');
+  const invites = invitesQuery.data ?? [];
+  // 「连接」页签带数：只在系统分组取（与连接面板共用一份缓存）
+  const sourcesQuery = useIntegrationSources(group === 'system');
 
-  const state: ViewState | 'ok' = listQuery.isPending
-    ? 'loading'
-    : listQuery.isError
-      ? 'error'
-      : items.length === 0
-        ? invites.length > 0
-          ? 'ok' // 有待处理邀请就没到空态：置顶区先显示，列表部分留空
-          : 'empty'
-        : connStatus === 'offline'
-          ? 'offline'
-          : 'ok';
+  const items = useMemo(() => listQuery.data?.pages.flatMap((p) => p.items) ?? [], [listQuery.data]);
+  const byKind = unreadQuery.data?.byKind ?? {};
+  const unreadTotal = unreadQuery.data?.count ?? 0;
+  /** 分组角标数：未读（待处理再加邀请；系统=系统通知+Agent 完成；全部=未读总数+邀请） */
+  const groupCount = (g: Group): number => {
+    switch (g) {
+      case 'all':
+        return unreadTotal + (invitesQuery.data?.length ?? 0);
+      case 'pending':
+        return (byKind.apply ?? 0) + (invitesQuery.data?.length ?? 0);
+      case 'system':
+        return (byKind.integration ?? 0) + (byKind.agent_done ?? 0);
+      default:
+        return byKind[g] ?? 0;
+    }
+  };
+
+  const state: ViewState | 'ok' | null = showConnections
+    ? null
+    : listQuery.isPending
+      ? 'loading'
+      : listQuery.isError
+        ? 'error'
+        : items.length === 0
+          ? invites.length > 0
+            ? 'ok' // 有待处理邀请就没到空态：置顶区先显示，列表部分留空
+            : 'empty'
+          : connStatus === 'offline'
+            ? 'offline'
+            : 'ok';
 
   /** 前缀失效通知域全部缓存（列表各分组 + 红点） */
   const invalidateNotifications = () => {
     void queryClient.invalidateQueries({ queryKey: ['im', 'notifications'] });
   };
 
-  /** 全部已读：POST all → 失效重拉（红点清零） */
+  /** 全部已读：POST all → 失效重拉（红点清零）；邀请不在此列（处理才消失） */
   const doMarkAll = () => {
     setMarkingAll(true);
     void markNotificationsRead({ all: true })
@@ -200,146 +245,206 @@ export function NotificationCenterPage() {
         wrap="wrap"
         style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: surface.chrome }}
       >
-        <Button variant="text" size="small" icon={<ArrowLeft size={16} />} onClick={() => navigate(-1)} aria-label="返回" />
         <Typography.Title level={5} style={{ margin: 0, flexShrink: 0 }}>
           <Space size={6}>
             <Bell size={16} aria-hidden />
-            通知中心
+            通知
           </Space>
         </Typography.Title>
-        {/* 分组 tab（D03 §3.9 五分组；Agent 完成事件源已接） */}
+        {/* 分组：按「要你干什么」，带未读数（待处理含邀请） */}
         <Segmented
-          value={kind}
-          onChange={(v) => setKind(v as NotificationKind | 'all')}
+          value={group}
+          onChange={(v) => setGroup(v as Group)}
           aria-label="通知分组"
-          options={KIND_TABS.map((tab) => ({
-            value: tab.value,
-            disabled: tab.disabled,
-            label: <span data-testid={`notif-tab-${tab.value}`}>{tab.label}</span>,
-          }))}
+          options={GROUPS.map((g) => {
+            const n = groupCount(g.value);
+            return {
+              value: g.value,
+              label: (
+                <span data-testid={`notif-tab-${g.value}`}>
+                  {g.label}
+                  {n > 0 ? (
+                    <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
+                      {n}
+                    </Typography.Text>
+                  ) : null}
+                </span>
+              ),
+            };
+          })}
         />
         <span style={{ flex: 1 }} />
-        <Button
-          variant="text"
-          data-testid="notif-read-all-btn"
-          disabled={markingAll || !(unreadQuery.data ?? 0)}
-          onClick={doMarkAll}
-        >
-          <CheckCheck size={15} />
-          {markingAll ? '处理中…' : '全部已读'}
+        {showConnections ? null : (
+          <Button
+            variant="text"
+            data-testid="notif-read-all-btn"
+            disabled={markingAll || unreadTotal === 0}
+            onClick={doMarkAll}
+          >
+            <CheckCheck size={15} />
+            {markingAll ? '处理中…' : '全部已读'}
+          </Button>
+        )}
+        <Button variant="text" data-testid="notif-settings-btn" onClick={() => navigate('/settings/notification')}>
+          <Settings size={15} />
+          通知设置
         </Button>
       </Flex>
 
-      <div style={{ flex: 1, overflowY: 'auto', minHeight: 0, padding: 16, maxWidth: 720, width: '100%', margin: '0 auto' }}>
-        {invites.length > 0 ? (
-          <div style={{ marginBottom: 12 }} data-testid="notif-invites">
-            {invites.map((inv) => (
-              <InviteRow key={inv.id} inv={inv} />
-            ))}
-          </div>
+      <div
+        style={{
+          flex: 1,
+          overflowY: 'auto',
+          minHeight: 0,
+          padding: 16,
+          // 连接面板卡片信息多，比通知列表宽一档
+          maxWidth: showConnections ? 860 : 720,
+          width: '100%',
+          margin: '0 auto',
+        }}
+      >
+        {group === 'system' ? (
+          <Segmented
+            size="small"
+            value={systemTab}
+            onChange={(v) => setSystemTab(v as 'notices' | 'connections')}
+            aria-label="系统分组页签"
+            style={{ marginBottom: 12 }}
+            options={[
+              { value: 'notices', label: <span data-testid="notif-system-tab-notices">通知</span> },
+              {
+                value: 'connections',
+                label: (
+                  <span data-testid="notif-system-tab-connections">
+                    连接
+                    {sourcesQuery.data?.length ? ` ${sourcesQuery.data.length}` : ''}
+                  </span>
+                ),
+              },
+            ]}
+          />
         ) : null}
-        {state === 'ok' && items.length === 0 ? null : state === 'ok' ? (
+
+        {showConnections ? (
+          <IntegrationConnectionsPanel />
+        ) : (
           <>
-            <div style={{ display: 'flex', flexDirection: 'column' }} data-testid="notif-list">
-              {items.map((item) => {
-                const Icon = KIND_ICON[item.kind] ?? Bell;
-                const unread = !item.readAt;
-                return (
-                  <button
-                    type="button"
-                    key={item.id}
-                    data-testid="notif-item"
-                    data-kind={item.kind}
-                    onClick={() => onItemClick(item)}
-                    title="点击查看"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      width: '100%',
-                      padding: '10px 12px',
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                      background: 'transparent',
-                      border: 'none',
-                      borderTop: `1px solid ${token.colorSplit}`,
-                    }}
-                  >
-                    <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
-                    <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          {KIND_LABEL[item.kind] ?? item.kind}
-                        </Typography.Text>
-                        {item.meta?.system ? (
-                          <Typography.Text
-                            type="secondary"
-                            data-testid="notif-system"
-                            style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
-                          >
-                            {item.meta.system}
-                          </Typography.Text>
-                        ) : null}
-                        {item.count > 1 ? (
-                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                            ×{item.count}
-                          </Typography.Text>
-                        ) : null}
-                        <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
-                          {formatListTime(item.createdAt)}
-                        </Typography.Text>
-                      </span>
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        {item.meta?.severity === 'high' || item.meta?.severity === 'critical' ? (
+            {invites.length > 0 ? (
+              <div style={{ marginBottom: 12 }} data-testid="notif-invites">
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  待处理 · {invites.length} 条邀请（接受后连接才对你部门生效）
+                </Typography.Text>
+                <div style={{ marginTop: 6 }}>
+                  {invites.map((inv) => (
+                    <InviteRow key={inv.id} inv={inv} />
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {state === 'ok' ? (
+              <>
+                <div style={{ display: 'flex', flexDirection: 'column' }} data-testid="notif-list">
+                  {items.map((item) => {
+                    const Icon = KIND_ICON[item.kind] ?? Bell;
+                    const unread = !item.readAt;
+                    return (
+                      <button
+                        type="button"
+                        key={item.id}
+                        data-testid="notif-item"
+                        data-kind={item.kind}
+                        onClick={() => onItemClick(item)}
+                        title="点击查看"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          width: '100%',
+                          padding: '10px 12px',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          background: 'transparent',
+                          border: 'none',
+                          borderTop: `1px solid ${token.colorSplit}`,
+                        }}
+                      >
+                        <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
+                        <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              {KIND_LABEL[item.kind] ?? item.kind}
+                            </Typography.Text>
+                            {item.meta?.system ? (
+                              <Typography.Text
+                                type="secondary"
+                                data-testid="notif-system"
+                                style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
+                              >
+                                {item.meta.system}
+                              </Typography.Text>
+                            ) : null}
+                            {item.count > 1 ? (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                ×{item.count}
+                              </Typography.Text>
+                            ) : null}
+                            <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
+                              {formatListTime(item.createdAt)}
+                            </Typography.Text>
+                          </span>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            {item.meta?.severity === 'high' || item.meta?.severity === 'critical' ? (
+                              <span
+                                data-testid="notif-severity"
+                                title={item.meta.severity === 'critical' ? '紧急' : '重要'}
+                                style={{ width: 6, height: 6, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                              />
+                            ) : null}
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                          </span>
+                          {item.digest ? (
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
+                              {item.digest}
+                            </Typography.Text>
+                          ) : null}
+                        </span>
+                        {unread ? (
                           <span
-                            data-testid="notif-severity"
-                            title={item.meta.severity === 'critical' ? '紧急' : '重要'}
-                            style={{ width: 6, height: 6, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                            aria-label="未读"
+                            style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
                           />
                         ) : null}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                      </span>
-                      {item.digest ? (
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
-                          {item.digest}
-                        </Typography.Text>
-                      ) : null}
-                    </span>
-                    {unread ? (
-                      <span
-                        aria-label="未读"
-                        style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
-                      />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-            {listQuery.hasNextPage ? (
-              <Flex justify="center" style={{ padding: '12px 0' }}>
-                <Button
-                  variant="secondary"
-                  data-testid="notif-load-more"
-                  disabled={listQuery.isFetchingNextPage}
-                  onClick={() => void listQuery.fetchNextPage()}
-                >
-                  {listQuery.isFetchingNextPage ? '加载中…' : '加载更多'}
-                </Button>
-              </Flex>
+                      </button>
+                    );
+                  })}
+                </div>
+                {listQuery.hasNextPage ? (
+                  <Flex justify="center" style={{ padding: '12px 0' }}>
+                    <Button
+                      variant="secondary"
+                      data-testid="notif-load-more"
+                      disabled={listQuery.isFetchingNextPage}
+                      onClick={() => void listQuery.fetchNextPage()}
+                    >
+                      {listQuery.isFetchingNextPage ? '加载中…' : '加载更多'}
+                    </Button>
+                  </Flex>
+                ) : null}
+              </>
+            ) : state !== null ? (
+              <StateView
+                state={state}
+                skeleton={<SkeletonList count={6} />}
+                error={listQuery.error}
+                onRetry={() => void listQuery.refetch()}
+                emptyText={GROUP_EMPTY[group]}
+                offlineText="离线中，展示本地已缓存的通知（新事件暂停聚合）"
+                degradedText={degradedText ?? undefined}
+              >
+                <div />
+              </StateView>
             ) : null}
           </>
-        ) : (
-          <StateView
-            state={state}
-            skeleton={<SkeletonList count={6} />}
-            error={listQuery.error}
-            onRetry={() => void listQuery.refetch()}
-            emptyText="暂无通知"
-            offlineText="离线中，展示本地已缓存的通知（新事件暂停聚合）"
-            degradedText={degradedText ?? undefined}
-          >
-            <div />
-          </StateView>
         )}
       </div>
 
@@ -375,8 +480,7 @@ export function NotificationCenterPage() {
 
       {/* 公告全文弹层（antd Modal，D03 §3.9 系统公告点击路由） */}
       {annModal ? (
-  
-      <Modal
+        <Modal
           open
           width={520}
           onCancel={() => setAnnModal(null)}

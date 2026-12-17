@@ -514,7 +514,8 @@ export async function searchMessages(f: SearchFilters): Promise<Paged<SearchHit>
 
 /** 通知列表参数（kind=分组 tab；unreadOnly=仅未读；cursor 翻页） */
 export interface NotificationListParams {
-  kind?: NotificationKind | 'all';
+  /** kind 列表（分组=多 kind，逗号拼接传服务端）；空=全部 */
+  kinds?: NotificationKind[];
   unreadOnly?: boolean;
   cursor?: string;
   limit?: number;
@@ -527,7 +528,7 @@ export async function fetchNotifications(params: NotificationListParams = {}): P
     return { items: [], hasMore: false };
   }
   const qs = new URLSearchParams();
-  if (params.kind && params.kind !== 'all') qs.set('kind', params.kind);
+  if (params.kinds?.length) qs.set('kind', params.kinds.join(','));
   if (params.unreadOnly) qs.set('unread_only', '1');
   if (params.cursor) qs.set('cursor', params.cursor);
   if (params.limit) qs.set('limit', String(params.limit));
@@ -545,10 +546,16 @@ export async function markNotificationsRead(p: { ids?: string[]; all?: boolean }
 }
 
 /** 未读数（GET /notifications/unread_count：铃铛红点数据源，端内 99+ 封顶） */
-export async function fetchUnreadNotificationCount(): Promise<number> {
-  if (USE_MOCK) return 0;
-  const data = await http.get<{ count: number }>(`/notifications/unread_count`);
-  return data.count;
+/** 未读数：总数 + 各 kind 分组数（通知中心分组 tab 带数） */
+export interface UnreadNotificationCount {
+  count: number;
+  byKind: Record<string, number>;
+}
+
+export async function fetchUnreadNotificationCount(): Promise<UnreadNotificationCount> {
+  if (USE_MOCK) return { count: 0, byKind: {} };
+  const data = await http.get<{ count: number; by_kind?: Record<string, number> }>(`/notifications/unread_count`);
+  return { count: data.count, byKind: data.by_kind ?? {} };
 }
 
 // ---- mock 桩：ack 分配 + 幂等（同 client_msg_id 返回原 seq）----

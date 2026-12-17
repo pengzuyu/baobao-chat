@@ -1228,8 +1228,8 @@ func (p *Postgres) ListNotifications(ctx context.Context, f NotificationFilter) 
 	q := `SELECT ` + notifCols + ` FROM user_notification WHERE user_id = $1`
 	args := []any{f.UserID}
 	if f.Kind != "" {
-		args = append(args, f.Kind)
-		q += ` AND kind = $` + strconv.Itoa(len(args))
+		args = append(args, f.Kind) // 单值或逗号分隔多值（分组=多 kind）
+		q += ` AND kind = ANY(string_to_array($` + strconv.Itoa(len(args)) + `, ','))`
 	}
 	if f.UnreadOnly {
 		q += ` AND read_at IS NULL`
@@ -1279,13 +1279,24 @@ func (p *Postgres) MarkNotificationsRead(ctx context.Context, userID string, ids
 	return tag.RowsAffected(), nil
 }
 
-// CountUnreadNotifications 未读计数（红点数据源；99+ 封顶在端内）
-func (p *Postgres) CountUnreadNotifications(ctx context.Context, userID string) (int64, error) {
-	var n int64
-	err := p.pool.QueryRow(ctx,
-		`SELECT count(*) FROM user_notification WHERE user_id=$1 AND read_at IS NULL`, userID).
-		Scan(&n)
-	return n, err
+// CountUnreadNotificationsByKind 未读计数按 kind 分组（红点总数=各 kind 之和；分组 tab 带数）
+func (p *Postgres) CountUnreadNotificationsByKind(ctx context.Context, userID string) (map[string]int64, error) {
+	rows, err := p.pool.Query(ctx,
+		`SELECT kind, count(*) FROM user_notification WHERE user_id=$1 AND read_at IS NULL GROUP BY kind`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var k string
+		var n int64
+		if err := rows.Scan(&k, &n); err != nil {
+			return nil, err
+		}
+		out[k] = n
+	}
+	return out, rows.Err()
 }
 
 // ── 管理端统计（D10 仪表盘跨域闭包；可选接口见 repo.go StatsReader）──

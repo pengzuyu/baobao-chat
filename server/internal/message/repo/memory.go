@@ -891,7 +891,7 @@ func (m *Memory) ListNotifications(_ context.Context, f NotificationFilter) ([]N
 	out := []Notification{}
 	for i := len(m.notif[f.UserID]) - 1; i >= 0; i-- { // id 倒序（追加序反转）
 		n := m.notif[f.UserID][i]
-		if f.Kind != "" && n.Kind != f.Kind {
+		if !kindMatch(f.Kind, n.Kind) {
 			continue
 		}
 		if f.UnreadOnly && !n.ReadAt.IsZero() {
@@ -932,17 +932,30 @@ func (m *Memory) MarkNotificationsRead(_ context.Context, userID string, ids []i
 	return n, nil
 }
 
-// CountUnreadNotifications 未读计数（红点数据源；99+ 封顶在端内）
-func (m *Memory) CountUnreadNotifications(_ context.Context, userID string) (int64, error) {
+// CountUnreadNotificationsByKind 未读计数按 kind 分组
+func (m *Memory) CountUnreadNotificationsByKind(_ context.Context, userID string) (map[string]int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var n int64
+	out := map[string]int64{}
 	for _, r := range m.notif[userID] {
 		if r.ReadAt.IsZero() {
-			n++
+			out[r.Kind]++
 		}
 	}
-	return n, nil
+	return out, nil
+}
+
+// kindMatch 过滤值为空=全部；单值或多值（逗号分隔，分组=多 kind）
+func kindMatch(filter, kind string) bool {
+	if filter == "" {
+		return true
+	}
+	for _, k := range strings.Split(filter, ",") {
+		if strings.TrimSpace(k) == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // ── 管理端统计（D10 仪表盘跨域闭包；可选接口见 repo.go StatsReader）──

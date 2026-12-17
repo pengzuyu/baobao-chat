@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"log"
 	"strconv"
+	"strings"
 
 	messageapi "github.com/baobaochat/server/internal/message/api"
 	messagerepo "github.com/baobaochat/server/internal/message/repo"
@@ -235,10 +236,16 @@ func (s *Service) convNameOf(ctx context.Context, convID int64) string {
 
 // ListNotifications 通知列表：kind 分组 + unread_only + cursor（id 倒序）
 func (s *Service) ListNotifications(ctx context.Context, userID string, kind string, unreadOnly bool, cursor int64, limit int) (*messageapi.NotificationListResult, error) {
-	if kind != "" && kind != messageapi.NotifyKindMention && kind != messageapi.NotifyKindReply &&
-		kind != messageapi.NotifyKindApply && kind != messageapi.NotifyKindAgentDone &&
-		kind != messageapi.NotifyKindAnnouncement && kind != messageapi.NotifyKindIntegration {
-		return nil, errx.New(errx.CodeBadRequest, "kind 应为 mention/reply/apply/agent_done/announcement/integration")
+	// kind 空=全部；单值或逗号分隔多值（通知中心「待处理」「系统」这类分组=多个 kind）
+	if kind != "" {
+		for _, k := range strings.Split(kind, ",") {
+			switch strings.TrimSpace(k) {
+			case messageapi.NotifyKindMention, messageapi.NotifyKindReply, messageapi.NotifyKindApply,
+				messageapi.NotifyKindAgentDone, messageapi.NotifyKindAnnouncement, messageapi.NotifyKindIntegration:
+			default:
+				return nil, errx.New(errx.CodeBadRequest, "kind 应为 mention/reply/apply/agent_done/announcement/integration")
+			}
+		}
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 20
@@ -304,13 +311,17 @@ func (s *Service) MarkNotificationsRead(ctx context.Context, userID string, p me
 	return nil
 }
 
-// UnreadNotificationCount 未读计数（红点数据源）
+// UnreadNotificationCount 未读计数（红点数据源；总数=各 kind 之和，分组 tab 用 by_kind 带数）
 func (s *Service) UnreadNotificationCount(ctx context.Context, userID string) (*messageapi.UnreadCountResult, error) {
-	n, err := s.repo.CountUnreadNotifications(ctx, userID)
+	byKind, err := s.repo.CountUnreadNotificationsByKind(ctx, userID)
 	if err != nil {
 		return nil, errx.From(err)
 	}
-	return &messageapi.UnreadCountResult{Count: n}, nil
+	var total int64
+	for _, n := range byKind {
+		total += n
+	}
+	return &messageapi.UnreadCountResult{Count: total, ByKind: byKind}, nil
 }
 
 // BroadcastNotice 平台公告广播（PAD-15 公告发布；admin 域经闭包注入）：

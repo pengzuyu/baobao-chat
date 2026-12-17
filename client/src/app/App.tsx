@@ -54,7 +54,6 @@ import { KbGovernancePage } from '../features/admin/pages/KbGovernancePage';
 import { PoliciesPage } from '../features/admin/pages/PoliciesPage';
 import { StickersPage } from '../features/admin/pages/StickersPage';
 import { AuditPage } from '../features/admin/pages/AuditPage';
-import { IntegrationSourcesPage } from '../features/settings/pages/IntegrationSourcesPage';
 import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
 import { MainLayout } from './MainLayout';
@@ -485,9 +484,9 @@ export function App() {
           <Route path="profile" element={<ProfileSettingsPage />} />
           <Route path="general" element={<GeneralSettingsPage />} />
           <Route path="notification" element={<NotificationSettingsPage />} />
-          {/* 2026-12-27 D54 分享模型：外部系统连接人人可建，能看见谁由创建者定的受众决定，
-              门禁从管理端下移到 service 层——入口随之从 /admin 迁到设置页 */}
-          <Route path="integrations" element={<IntegrationSourcesPage />} />
+          {/* 外部系统连接已搬进通知中心（/notifications?kind=system&tab=connections，2026-12-27）；
+              旧地址重定向，深链不失效 */}
+          <Route path="integrations" element={<Navigate to="/notifications?kind=system&tab=connections" replace />} />
           <Route path="transfer" element={<TransferSettingsPage />} />
           <Route path="shortcuts" element={<ShortcutSettingsPage />} />
           <Route path="authorized" element={<AuthorizedAppsPage />} />

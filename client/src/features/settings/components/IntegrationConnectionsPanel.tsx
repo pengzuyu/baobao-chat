@@ -1,6 +1,8 @@
 /**
- * 系统通知源（/settings/integrations，D54）：外部系统 → 平台按人投递的接入配置。
- * 2026-12-27 分享模型：连接人人可建，**能看见谁由创建者定的受众决定**（audience_mode=all|refs），
+ * 外部系统连接面板（D54）：外部系统 → 平台按人投递的接入配置。
+ * 2026-12-27 住进通知中心（/notifications?kind=system&tab=connections）：通知中心是外部系统通知的
+ * 总入口——「通知」页签收卡，「连接」页签建连接/订阅/分享/轮换/统计；原 /settings/integrations 重定向过来。
+ * 分享模型：连接人人可建，**能看见谁由创建者定的受众决定**（audience_mode=all|refs），
  * 改受众/轮换/启停/试推/统计只限创建者或管理员（can_manage）。受众只是可见性，投递收件人
  * 仍由事件 actors 经身份映射得出（红线 1 不变）。
  * - 每连接一卡：系统/上游组织 / 验签方式 / 限流 / secret 掩码 / 启停开关 / 创建者 / 受众
@@ -103,9 +105,14 @@ function audienceText(src: IntegrationSource): string {
   return `仅指定 ${src.audience_refs.length} 个受众可见`;
 }
 
-export function IntegrationSourcesPage() {
+/** 我能看见的连接（通知中心「连接」页签带数与本面板共用一份缓存） */
+export function useIntegrationSources(enabled = true) {
+  return useQuery({ queryKey: ['integration-sources'], queryFn: fetchIntegrationSources, enabled });
+}
+
+export function IntegrationConnectionsPanel() {
   const qc = useQueryClient();
-  const list = useQuery({ queryKey: ['integration-sources'], queryFn: fetchIntegrationSources });
+  const list = useIntegrationSources();
   const [creating, setCreating] = useState(false);
   const [secretResp, setSecretResp] = useState<SourceSecretResp | null>(null);
   const [statsFor, setStatsFor] = useState<IntegrationSource | null>(null);
@@ -191,8 +198,8 @@ export function IntegrationSourcesPage() {
 
   return (
     <div data-testid="integration-sources">
-      <Flex align="center" justify="space-between" style={{ marginBottom: 12 }}>
-        <div>
+      <Flex align="flex-start" justify="space-between" gap={16} style={{ marginBottom: 12 }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
           <Typography.Title level={5} style={{ margin: 0 }}>
             <Space size={6}>
               <Webhook size={16} aria-hidden />
@@ -200,11 +207,12 @@ export function IntegrationSourcesPage() {
             </Space>
           </Typography.Title>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            外部系统（GitLab / Jenkins / 自研）把事件推到这里，平台按 actors 算出该谁收，投到各自的通知中心。
-            谁都能建连接；「分享给谁」只决定这条连接在别人的列表里看不看得见——收不收得到，仍由事件里点到的人决定。
+            外部系统（GitLab / Jenkins / 自研）把事件推到这里，平台算出该谁收，投到各自的「通知」页签。
+            谁都能建连接；「分享给谁」只决定这条连接在别人的列表里看不看得见——收不收得到，由事件里点到的人
+            和他自己的订阅/接受决定。
           </Typography.Text>
         </div>
-        <Button onClick={() => setCreating(true)} data-testid="integration-create-btn">
+        <Button onClick={() => setCreating(true)} data-testid="integration-create-btn" style={{ flexShrink: 0 }}>
           <Plus size={15} />
           新建连接
         </Button>
@@ -226,7 +234,8 @@ export function IntegrationSourcesPage() {
       ) : sources.length === 0 ? (
         <Card size="small">
           <Typography.Text type="secondary">
-            还没有配置任何外部系统。点「新建连接」生成一条接入凭据，再把它填进 GitLab 的 Webhook 设置。
+            还没有连接。点「新建连接」生成一条接入凭据，再把它填进 GitLab / Jenkins 的 Webhook 设置；
+            同事开放了订阅的连接也会出现在这里，自己订阅即可。
           </Typography.Text>
         </Card>
       ) : (
@@ -444,16 +453,17 @@ function SourceCard(props: {
         )
       }
     >
-      <Descriptions size="small" column={2} styles={{ label: { width: 96 } }}>
+      <Descriptions size="small" column={{ xs: 1, md: 2 }} styles={{ label: { width: 120 } }}>
         <Descriptions.Item label="Webhook 地址">
-          <Space size={6}>
-            <Typography.Text style={{ fontSize: 12 }} ellipsis>
+          {/* Flex + minWidth:0 让长 URL 在复制钮之前省略（Space 行内盒不收缩，会把按钮顶出去） */}
+          <Flex align="center" gap={6} style={{ minWidth: 0 }}>
+            <Typography.Text style={{ fontSize: 12, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: url }}>
               {url}
             </Typography.Text>
-            <Button size="small" variant="text" onClick={() => copyText(url, '地址已复制')} aria-label="复制地址">
+            <Button size="small" variant="text" onClick={() => copyText(url, '地址已复制')} aria-label="复制地址" style={{ flexShrink: 0 }}>
               <Copy size={13} />
             </Button>
-          </Space>
+          </Flex>
         </Descriptions.Item>
         <Descriptions.Item label="Secret">
           <Typography.Text style={{ fontSize: 12 }}>{src.secret_mask}</Typography.Text>

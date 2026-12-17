@@ -811,6 +811,8 @@ type NotificationReadPayload struct {
 // UnreadCountResult GET /notifications/unread_count 响应（红点数据源；99+ 封顶在端内）
 type UnreadCountResult struct {
 	Count int64 `json:"count"`
+	// ByKind 各分组未读数（通知中心分组 tab 带数；无未读的 kind 不出现）
+	ByKind map[string]int64 `json:"by_kind"`
 }
 
 // NotificationPushPayload notification.new 推送（snake，14 篇 §3.2；

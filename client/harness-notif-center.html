@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>走查：通知中心重排</title>
+    <script>
+      window.__errs = [];
+      window.addEventListener('error', (e) => {
+        window.__errs.push(String(e.message || e.error));
+        document.title = 'ERR:' + String(e.message || e.error).slice(0, 80);
+      });
+      window.addEventListener('unhandledrejection', (e) => {
+        window.__errs.push('rej: ' + String(e.reason));
+      });
+    </script>
+    <link rel="stylesheet" href="harness-notif-center.css" />
+    <style>
+      html, body, #root { height: 100%; }
+      body { font-family: system-ui, sans-serif; margin: 0; display: flex; flex-direction: column; }
+      #root { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+      #log { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; background: #111; color: #0f0; padding: 8px 12px; height: 150px; overflow: auto; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <pre id="log"></pre>
+    <script type="module" src="harness-notif-center.js"></script>
+  </body>
+</html>

@@ -213,8 +213,8 @@ type NotificationStore interface {
 	ListNotifications(ctx context.Context, f NotificationFilter) ([]Notification, error)
 	// MarkNotificationsRead 已读：all=true 全部，否则按 ids（均限本人行；幂等：已读行跳过）
 	MarkNotificationsRead(ctx context.Context, userID string, ids []int64, all bool, readAt time.Time) (int64, error)
-	// CountUnreadNotifications 未读计数（红点数据源）
-	CountUnreadNotifications(ctx context.Context, userID string) (int64, error)
+	// CountUnreadNotificationsByKind 未读计数按 kind 分组（红点总数=各 kind 之和；分组 tab 带数）
+	CountUnreadNotificationsByKind(ctx context.Context, userID string) (map[string]int64, error)
 }
 
 // SearchFilter 服务端态搜索过滤器（D03 API-IM-12：AND 组合；零值=不限）
