@@ -27,6 +27,25 @@ export const MODEL_CONTEXT_PRESETS: ReadonlyArray<readonly [model: string, token
   ['o1', 200 * K],
   ['o3', 200 * K],
   ['o4-mini', 200 * K],
+  // GPT-5 系：400K 为总量（272K 输入 + 128K 输出）；5.4 起主档 1,050,000（厂商标称原数，非 1024 进位），
+  // 小窗变体（mini/nano/chat/image/cyber）精确单列，压过同号前缀
+  ['gpt-5', 400 * K],
+  ['gpt-5.1', 400 * K],
+  ['gpt-5.2', 400 * K],
+  ['gpt-5.2-chat', 128 * K],
+  ['gpt-5.3', 400 * K],
+  ['gpt-5.4', 1_050_000],
+  ['gpt-5.4-mini', 400 * K],
+  ['gpt-5.4-nano', 400 * K],
+  ['gpt-5.4-image-2', 272 * K],
+  ['gpt-5.5', 1_050_000],
+  ['gpt-5.6', 1_050_000],
+  ['gpt-5.6-cyber', 400 * K],
+  // GPT-6 系（luna/sol/astra/terra 及 -pro、6.1~6.3）全系 1,050,000
+  ['gpt-6', 1_050_000],
+  ['gpt-6.1', 1_050_000],
+  ['gpt-6.2', 1_050_000],
+  ['gpt-6.3', 1_050_000],
   // Anthropic
   ['claude', 200 * K],
   // DeepSeek（deepseek-v4.1 系列 1M；其余按 128K）

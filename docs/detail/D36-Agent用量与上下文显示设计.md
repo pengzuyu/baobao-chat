@@ -19,7 +19,7 @@
 ## 2. 机制
 
 ### 2.1 桌面端上下文注册表
-- `MODEL_CONTEXT_PRESETS`：常见模型（OpenAI gpt-4.x/gpt-4o/o 系、Anthropic claude、DeepSeek、智谱 glm-4.x、通义 qwen、Kimi/Moonshot、Gemini、Llama、Mistral、Grok）+ 后缀单位识别；匹配时去 `provider/` 前缀、小写、最长前缀优先（覆盖 `gpt-4o-2024-08-06` 这类快照名）。
+- `MODEL_CONTEXT_PRESETS`：常见模型（OpenAI gpt-4.x/gpt-4o/o 系、gpt-5/gpt-6 系（6 系全系 1,050,000；5 系主档 400K、5.4 起 1,050,000，小窗变体精确单列）、Anthropic claude、DeepSeek、智谱 glm-4.x、通义 qwen、Kimi/Moonshot、Gemini、Llama、Mistral、Grok）+ 后缀单位识别；匹配时去 `provider/` 前缀、小写、最长前缀优先（覆盖 `gpt-4o-2024-08-06` 这类快照名）。
 - 本机覆盖：设置 · Agent →「模型上下文上限（本地）」卡片（模型 ID + 上限行；输入模型 ID 时按预设自动填充；空值=回退预设）；存 localStorage `bbc:agent:model-context`，**不上传服务端**。
 - 解析工具：`presetContextWindow` / `resolveContextWindow(modelId, overrides)` / `parseTokenSize` / `formatTokenSize` / `formatTokensUsed`。
 
