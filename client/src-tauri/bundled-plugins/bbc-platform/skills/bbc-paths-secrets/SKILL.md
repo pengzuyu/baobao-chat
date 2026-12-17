@@ -13,7 +13,6 @@ description: 查数据根/目录约定/secrets.env 凭据位置/插件 data 生�
 - eco/plugins/<id>/<版本号>/：插件版本目录；<id>/plugin-state.json 安装状态（enabled/activeVersion/bundled）；<id>/data/ 插件运行数据（占位符 PLUGIN_DATA 指向）
 - eco/experts/：专家库落点
 - eco/secrets.env：用户级凭据与配置同池（KEY=value，权限 0600）
-- eco/event-sources.json：事件中心配置（监听地址/源/规则）
 - schedules/：tasks.json 任务定义 + runs.jsonl 运行历史
 - workspace/：用户任务文件区（默认工作空间）
 - asset_grants.json：附件授权清单

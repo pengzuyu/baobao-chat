@@ -493,7 +493,7 @@ fn confirm_reason(category: ActionCategory, call: &ToolCall, ctx: &GateCtx) -> S
         if let Some(hit) = ctx.rules.scan(command_arg(call.args)) {
             return hit.rule.reason.clone();
         }
-        // 凭据工具（D47/D48）：键名明示、值一律掩码（不回显凭据值）
+        // 凭据工具（D47）：键名明示、值一律掩码（不回显凭据值）
         if call.tool == "secret_set" {
             let key = call
                 .args

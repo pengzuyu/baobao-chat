@@ -2274,7 +2274,7 @@ impl SessionRunner {
                     cancel: Some(Arc::clone(&self.interrupted)),
                 };
                 let (masked, _) = bbrt_sec::masking::mask_and_digest(&call.args_json);
-                // D47/D48：凭据工具的 value 不上卡——通用 mask 打不中任意 token
+                // D47：凭据工具的 value 不上卡——通用 mask 打不中任意 token
                 // 形态（glpat-xxx 等），这里显式掩码；执行仍走 args_json 原文
                 let masked = if call.name.starts_with("secret_") {
                     let mut v: serde_json::Value =

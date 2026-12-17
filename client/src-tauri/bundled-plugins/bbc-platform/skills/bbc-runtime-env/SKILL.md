@@ -23,7 +23,7 @@ description: 查询 BBC_* 环境变量语义/缺省值/可见进程时加载（�
 
 | 变量 | 语义 | 缺省 |
 |---|---|---|
-| BBC_RT_GATEWAY | 服务端网关地址（公司域 MCP 拼接、事件中心选路、票受众） | env > 编译期缺省 > http://127.0.0.1:8080 |
+| BBC_RT_GATEWAY | 服务端网关地址（公司域 MCP 拼接、票受众） | env > 编译期缺省 > http://127.0.0.1:8080 |
 | BBC_RT_TOKEN | 静态接入令牌（dev 联调兜底；正式凭据走登录换票） | 无 |
 | BBC_RT_BIN | 指定 bbrt 二进制路径（排障/测试） | exe 同目录 sidecar |
 | BBC_RT_SHELL_SNAPSHOT | =0 禁用登录 shell PATH 快照注入（排障） | 未设=启用 |

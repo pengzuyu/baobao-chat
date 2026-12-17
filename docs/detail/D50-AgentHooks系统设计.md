@@ -51,7 +51,7 @@
 | 子 agent | `run_probe`（`subagent.rs:257`）步循环 `'probe` `:359`，结束 WAL `subagent.event` `:627` | 无审批等待，靠 kind 过滤工具面 |
 
 - **插件侧只做了预留**：清单 `hooks` 字段指向 `hooks/hooks.json`，服务端「可解析即通过、不执行」（D22 §1.2 / §2 表 / §3.3-6），
-  开放问题 OQ-4「hooks 执行与事件总线 · 阶段二」。注意 hooks ≠ D48 事件总线：事件中心是**外部事件唤醒会话**（入站），
+  开放问题 OQ-4「hooks 执行与事件总线 · 阶段二」。注意 hooks ≠ D48 事件总线（事件中心已于 2026-12-17 下线）：事件中心是**外部事件唤醒会话**（入站），
   hooks 是**回合内部生命周期点的出站调用**，两者正交，OQ-4 里「随事件总线立项」的关联不成立，本篇独立收口。
 - **参照物 eb-tracker 需要宿主给什么**（`codelog-core/codelog.py`，逐字）：`session` 子命令读 `cwd` / `session_id` / `source` /
   `transcript_path`（只用来找旧 session_id 继承锚定）/ `ts` / `author`；`posttool` 读 `cwd` / `session_id` / `tool_name`（或 `tool`）/
@@ -113,7 +113,7 @@ Claude Code 文档给 hook 作者的最佳实践，一半其实是宿主义务�
 {
   "version": 1,
   "disableAllHooks": false,
-  "disabled": ["plugin:gitlab-events@1.3.0#PreToolUse[0].hooks[0]"],
+  "disabled": ["plugin:hello-eco@1.0.0#PreToolUse[0].hooks[0]"],
   "hooks": {
     "PostToolUse": [
       { "matcher": "Edit|Write|Bash",
@@ -232,7 +232,6 @@ run(event, input) -> HookOutcome:
   + hook 级 `scope: "subagent"` 开关。
 - **停止 / 中断**：在途同步 hook 被杀、结果不采信；async hook 不受停止影响（已脱离回合）。
 - **steer（D49）**：P0 补充指令不触发 UserPromptSubmit；P1 在 `drain_steers` `:1256` 触发（`bbc_steer: true`，阻断 = 丢弃该条 + 系统行，走 D49 决策 5 的可见丢弃口径）。
-- **事件中心（D48）**：正交——事件规则唤醒会话后，该回合照常跑 hooks。
 - **harness note / 语音提醒 / 审批卡**：Stop 续跑复用 harness note；`Notification` hook 与 D46 语音提醒并行不互斥。
 
 ### 3.6 协议与错误码（全部 additive）
@@ -311,7 +310,7 @@ SessionStart / End 触发与 `source` matcher、插件 hook 随卸载消失、�
 - 项目级 hooks 先不做（2026-12-14 拍板「先不做项目级」；决策 8-②，方案与信任表设计留 §3.1，团队真有「仓库自己的规则」需求时再启用）。
 - 不做 hook 沙箱与网络白名单、不向 hook 注入 `secrets.env`（决策 8-①；显式 `env: {KEY: "${SECRET:k}"}` 映射列 P2 评估）。
 - 不做默认 fail-closed、不做 Stop 无限续跑、不做阻断压缩。
-- 不建 usage 汇总表（`bbc_usage` 只透传，持久仍在 `assistant.done` 行）、不替代 D48 事件中心与 harness note。
+- 不建 usage 汇总表（`bbc_usage` 只透传，持久仍在 `assistant.done` 行）、不替代 harness note。
 - 不翻译嵌套参数结构（如 `ask_user` 的 `questions` 形态）——别名只到顶层。
 
 ## 10. 待拍板与开放问题

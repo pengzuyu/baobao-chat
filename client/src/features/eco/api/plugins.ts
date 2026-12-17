@@ -638,17 +638,6 @@ function toB64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-/** 插件清单 bbc.ext.events 自动注册的事件源（secret 仅新建这一次返回） */
-export interface EventSourceImport {
-  sourceId: string;
-  /** 完整 webhook 地址（壳按意图口径拼：回环=127.0.0.1，共享=发往服务端出口网卡） */
-  webhookUrl?: string;
-  secret?: string | null;
-  envKey: string;
-  rulesAdded: number;
-  reenabled: boolean;
-}
-
 /**
  * 安装/更新到本地（D22 §5.2）：
  * 下载 → 解压 → 清单复跑校验（存在+可解析+name/version 对账）→ 壳分批写入。
@@ -659,7 +648,7 @@ export async function installLocal(
   version: string,
   downloadUrl: string,
   opts: InstallLocalOptions = {},
-): Promise<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }> {
+): Promise<{ activated?: boolean; configMissing?: string[] }> {
   if (!isTauriAvailable()) {
     throw new Error('插件安装需要桌面端（当前为 Web 预览环境）');
   }
@@ -754,7 +743,7 @@ export async function installLocal(
   const BATCH_ENTRIES = 256;
   const BATCH_BYTES = 8 << 20;
   const write = (list: { path: string; contentB64: string }[], finalize: boolean) =>
-    invoke<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }>('plugin_write_files', {
+    invoke<{ activated?: boolean; configMissing?: string[] }>('plugin_write_files', {
       pluginId, version, files: list, finalize, withUi: hasViews,
     });
   let batch: { path: string; contentB64: string }[] = [];
@@ -771,7 +760,7 @@ export async function installLocal(
     batchBytes += item.contentB64.length;
     if (isLast) return await write(batch, true);
   }
-  return { eventSources: [], activated: true };
+  return { activated: true };
 }
 
 /** 一键安装（服务端记态 + 本地落盘）；opts 透传 installLocal（摘要校验 + 落盘前审查） */
@@ -779,7 +768,7 @@ export async function installPlugin(
   pluginId: string,
   version?: string,
   opts: Pick<InstallLocalOptions, 'beforeWrite'> = {},
-): Promise<{ eventSources?: EventSourceImport[]; activated?: boolean; configMissing?: string[] }> {
+): Promise<{ activated?: boolean; configMissing?: string[] }> {
   const resp = await installOnServer(pluginId, version);
   return await installLocal(resp.plugin_id, resp.version, resp.download_url, {
     expectedSha256: resp.package_sha256,

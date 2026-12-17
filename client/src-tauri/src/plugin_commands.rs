@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{Manager, State};
+use tauri::State;
 
 use crate::plugin_ui::ChangeEmitter;
 
@@ -269,36 +269,18 @@ pub fn plugin_write_files(
             );
         }
         sync_plugin_experts(&root, &plugin_id);
-        // D48 §4 P1：清单 bbc.ext.events 适配器声明 → 事件源+默认规则自动注册，
-        // secret 缺失时生成（明文随结果返回一次，前端弹卡让用户抄到平台侧）
-        let mut event_sources: Vec<Value> = Vec::new();
-        if let Some(decl) = read_plugin_json(&ver_dir).map(|m| m["bbc"]["ext"]["events"].clone()) {
-            if decl.is_object() {
-                match host.user_data_dir() {
-                    Ok(ud) => {
-                        let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-                        match center.import_plugin_events(&ud, &plugin_id, &decl) {
-                            Ok(v) => event_sources.push(v),
-                            Err(e) => crate::hlog!("[bbc-plugin] 事件源注册失败（{plugin_id}）: {e}"),
-                        }
-                    }
-                    Err(_) => crate::hlog!("[bbc-plugin] 事件源注册跳过（未登录）"),
-                }
-            }
-        }
         if let Err(e) = host.push_mcp_assembly() {
             crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
         }
         // 视图注册表据此重取（D45 §5.1）
         let _ = app.emit_changed(&plugin_id, "install");
         return Ok(json!({
-            "eventSources": event_sources,
             // D53：装完是否即启用（缺必填=false，前端据此直接弹配置框）
             "activated": state.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             "configMissing": missing,
         }));
     }
-    Ok(json!({ "eventSources": [], "activated": true }))
+    Ok(json!({ "activated": true }))
 }
 
 /// keep_config=true 的卸载目录操作：删全部版本目录与 state 骨架，保留
@@ -351,14 +333,6 @@ pub fn plugin_remove_local(
         fs::remove_dir_all(&root).map_err(|e| format!("目录删除失败: {e}"))?;
     }
     remove_plugin_experts(&host, &plugin_id);
-    // 其注册的事件源停用（规则保留；重装自动恢复）
-    if let Ok(ud) = host.user_data_dir() {
-        let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-        let n = center.mark_plugin_sources_gone(&ud, &plugin_id);
-        if n > 0 {
-            crate::hlog!("[bbc-plugin] {plugin_id} 卸载，已停用 {n} 个事件源（规则保留）");
-        }
-    }
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");
     }
@@ -406,7 +380,7 @@ pub fn plugin_set_enabled(
     apply_enabled(&host, &app, &plugin_id, enabled)
 }
 
-/// 启用/禁用落地（门禁之后）：写标志 → 专家翻译/事件源翻译 → 装配重推 → 失效通知
+/// 启用/禁用落地（门禁之后）：写标志 → 专家翻译 → 装配重推 → 失效通知
 fn apply_enabled(
     host: &Host,
     app: &tauri::AppHandle,
@@ -425,29 +399,8 @@ fn apply_enabled(
     write_state(&root, &state)?;
     if enabled {
         sync_plugin_experts(&root, plugin_id);
-        // 启用 → 其事件源恢复（源被卸载标记停用过的重新启用）
-        if let (Some(active), Ok(ud)) = (
-            state["activeVersion"].as_str().filter(|s| !s.is_empty()),
-            host.user_data_dir(),
-        ) {
-            let ver_dir = root.join(active);
-            if let Some(decl) =
-                read_plugin_json(&ver_dir).map(|m| m["bbc"]["ext"]["events"].clone())
-            {
-                if decl.is_object() {
-                    let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-                    if let Err(e) = center.import_plugin_events(&ud, plugin_id, &decl) {
-                        crate::hlog!("[bbc-plugin] 事件源恢复失败（{plugin_id}）: {e}");
-                    }
-                }
-            }
-        }
     } else {
         remove_plugin_experts(host, plugin_id);
-        if let Ok(ud) = host.user_data_dir() {
-            let center = app.state::<Arc<crate::event_ingress::EventCenter>>();
-            center.mark_plugin_sources_gone(&ud, plugin_id);
-        }
     }
     if let Err(e) = host.push_mcp_assembly() {
         crate::hlog!("[bbc-plugin] 装配推送失败（降级，重启会话后生效）: {e}");

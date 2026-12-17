@@ -10,14 +10,13 @@
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Badge, Menu, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bell, Bot, CalendarClock, Plug, Puzzle, SlidersHorizontal } from 'lucide-react';
+import { Bot, CalendarClock, Plug, Puzzle, SlidersHorizontal } from 'lucide-react';
 import { usePluginUpdateCount } from '../../eco/ui/viewRegistry';
 
 const TABS = [
   { to: '/agent', icon: Bot, label: '工作台' },
   { to: '/agent/schedules', icon: CalendarClock, label: '定时任务' },
   { to: '/agent/plugins', icon: Puzzle, label: '插件' },
-  { to: '/agent/events', icon: Bell, label: '事件' },
   { to: '/agent/settings', icon: SlidersHorizontal, label: 'Agent 设置' },
   { to: '/agent/mcp', icon: Plug, label: 'MCP 服务' },
 ] as const;

@@ -33,8 +33,6 @@ zip -qr my-plugin.zip my-plugin -x "*.DS_Store"
 客户端：安装后到 设置→通知→语音提醒 里选用；缺某个事件的音回落内置默认提示音。
 > 声明格式与事件口径详见 [D46-插件语音包设计](../../docs/detail/D46-插件语音包设计.md)。
 
-**事件适配器**：拷 `examples/plugins/gitlab-events`——在清单里声明 `bbc.ext.events` 块（`source` + `types[].match/action`）。装机时壳侧自动把事件源与默认规则导入事件中心并生成 Secret（明文只弹一次），卸载插件源自动停用、规则保留。服务端不解析这个块（bbc.ext 透传同款）；阈值判定/归一化精细映射（`fields`）随 P1 后续。
-
 ## 包结构
 
 ```

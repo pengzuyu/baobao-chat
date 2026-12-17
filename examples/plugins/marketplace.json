@@ -20,13 +20,6 @@
       "version": "0.1.0",
       "description": "清脆铃声语音包：四种事件音（示例——语音包 = 带 bbc.ext.voice 声明的普通插件）",
       "displayName": "铃声语音包"
-    },
-    {
-      "name": "gitlab-events",
-      "source": "./gitlab-events",
-      "version": "0.1.0",
-      "description": "GitLab 事件适配器（示例——安装即注册 gitlab 事件源与默认规则，bbc.ext.events）",
-      "displayName": "GitLab 事件适配器"
     }
   ]
 }
