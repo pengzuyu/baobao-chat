@@ -254,10 +254,10 @@ type InviteDTO struct {
 	Ref           string `json:"ref"`  // 部门 id / uid
 	Label         string `json:"label"`
 	State         string `json:"state"`
-	InvitedBy       string `json:"invited_by,omitempty"`
-	InvitedByName   string `json:"invited_by_name,omitempty"`
-	DeptName        string `json:"dept_name,omitempty"`
-	CreatedAt       string `json:"created_at,omitempty"`
+	InvitedBy     string `json:"invited_by,omitempty"`
+	InvitedByName string `json:"invited_by_name,omitempty"`
+	DeptName      string `json:"dept_name,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
 }
 
 // SourceSecretResp 建源/轮换响应（**明文 secret 仅此一次**）

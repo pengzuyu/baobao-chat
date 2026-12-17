@@ -610,7 +610,7 @@ func (s *Service) ListSources(ctx context.Context, tenantID int64, userID string
 			subs[id] = true
 		}
 	}
-	pending := map[int64]bool{}  // 该连接有待处理邀请（管理员提示去处理）
+	pending := map[int64]bool{}     // 该连接有待处理邀请（管理员提示去处理）
 	accepted := map[int64][]int64{} // 连接 → 已接受 dept（可见性判定）
 	grants, _ := s.repo.ListAudienceGrantsOfTenant(ctx, tenantID)
 	for _, g := range grants {
