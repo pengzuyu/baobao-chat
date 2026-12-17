@@ -594,6 +594,47 @@ func TestCreateSourceDefaultRateLimit(t *testing.T) {
 	}
 }
 
+// 轮换 Secret 后：新 secret 立即可用，旧 secret 在 24h 双窗口内仍放行（避免换凭据期间断流）。
+// 现场报修「轮换后用的还是旧 secret」先按此用例判定是设计语义还是真 bug。
+func TestRotateSecretNewWorksAndOldStillWithinWindow(t *testing.T) {
+	h := newHarness(t)
+	body := func(id string) []byte {
+		return mustJSON(t, integrationapi.Envelope{
+			V: 1, ID: id, Type: integrationapi.TypeReviewRequested, Subject: "s",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+		})
+	}
+	oldSecret := h.secret
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("r1"), h.hdr()); err != nil {
+		t.Fatalf("旧 secret 首推失败: %v", err)
+	}
+
+	rotated, err := h.svc.RotateSecret(context.Background(), tenant, "admin", "gitlab")
+	if err != nil {
+		t.Fatalf("轮换失败: %v", err)
+	}
+	if rotated.Secret == "" || rotated.Secret == oldSecret {
+		t.Fatalf("轮换应给出不同的新 secret")
+	}
+
+	withToken := func(tok string) http.Header {
+		return http.Header{"X-Bbc-Source": []string{"gitlab"}, "X-Bbc-Token": []string{tok}}
+	}
+	// ① 新 secret 立即可用
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("r2"), withToken(rotated.Secret)); err != nil {
+		t.Fatalf("新 secret 应立即可用: %v", err)
+	}
+	// ② 旧 secret 在窗口内仍放行（双窗口语义）
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("r3"), withToken(oldSecret)); err != nil {
+		t.Fatalf("旧 secret 双窗口内应放行: %v", err)
+	}
+	// ③ 窗口过期后旧 secret 失效
+	h.clock.advance(25 * time.Hour)
+	if _, err := h.svc.Ingest(context.Background(), tenant, body("r4"), withToken(oldSecret)); codeOf(err) != int(errx.CodeIntegrationSignatureInvalid) {
+		t.Fatalf("24h 后旧 secret 应失效: %v", err)
+	}
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
