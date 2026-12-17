@@ -383,7 +383,7 @@ export const TurnBlock = memo(
     /** 本回合「发送到聊天」已发态（2026-11-20）：成功后翻文案禁用（memo 内组件态，
      *  props 引用稳定时保留；切会话重挂即复位=可再发一条） */
     const [shared, setShared] = useState(false);
-    /** 最终回答悬停复制（2026-12-03 消息复制）：悬停最终正文显示右上角浮动复制钮，
+    /** 最终回答悬停复制（2026-12-03 消息复制）：悬停最终正文显示左下角浮动复制钮，
      *  拷最终正文 markdown 原文（MdCode 代码块同款 1.5s 已复制反馈态） */
     const [answerHover, setAnswerHover] = useState(false);
     const [answerCopied, setAnswerCopied] = useState(false);
@@ -451,7 +451,7 @@ export const TurnBlock = memo(
             {renderStreamItems(processItems, onRespond, undefined, onRetry, active && lastAnswer ? lastAnswer.key : undefined, sessionId)}
           </div>
         ) : null}
-        {/* 最终正文：常开 + 流式光标；悬停右上角浮动复制钮（2026-12-03，流式未完不显示）。
+        {/* 最终正文：常开 + 流式光标；悬停左下角浮动复制钮（2026-12-03，流式未完不显示）。
             仅收口后渲染——运行中当前正文已就地按序渲染（AnswerInPlace），不再重复拎底 */}
         {!active && lastAnswer ? (
           <div
@@ -471,7 +471,7 @@ export const TurnBlock = memo(
                   onClick={copyAnswer}
                   style={{
                     position: 'absolute',
-                    right: 0,
+                    left: 0,
                     top: '100%',
                     display: 'flex',
                     alignItems: 'center',
