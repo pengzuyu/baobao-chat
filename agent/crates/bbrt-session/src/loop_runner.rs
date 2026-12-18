@@ -175,7 +175,7 @@ pub struct RunStart {
     pub parent_run_id: String,
     /// 触发本次 run 的工具调用 id（terminal=run_command 的 call_id）
     pub parent_call_id: String,
-    /// probe | expert | terminal
+    /// explorer | general_purpose | expert | terminal（2026-12-27 前子 agent 恒写 probe）
     pub kind: &'static str,
     /// builtin.probe / {expertId}@{version} / shell
     pub def_ref: String,

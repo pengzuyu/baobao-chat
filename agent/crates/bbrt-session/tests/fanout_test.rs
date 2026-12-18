@@ -1056,3 +1056,55 @@ fn join_digest_and_run_summary_carry_long_reports_in_full() {
         ends.iter().map(|s| s.chars().count()).collect::<Vec<_>>()
     );
 }
+
+/// run 行 kind 落派发的真实类型（2026-12-18）：general_purpose 派发不再写旧值
+/// probe——此前登记处硬编码 kind:"probe"，审计行与前端标签都显示成「探查」
+#[test]
+fn run_start_kind_carries_dispatched_kind() {
+    #[derive(Clone)]
+    struct RunStartLog {
+        inner: SharedLog,
+        kinds: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl EventLog for RunStartLog {
+        fn append(&self, session_id: &str, type_: &str, payload: &str) {
+            self.inner.append(session_id, type_, payload);
+        }
+        fn run_start(&self, run: &bbrt_session::loop_runner::RunStart) {
+            self.kinds.lock().unwrap().push(run.kind);
+        }
+    }
+
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = RunStartLog {
+        inner: SharedLog::default(),
+        kinds: Arc::new(Mutex::new(vec![])),
+    };
+    let tools = fresh_tools();
+    let model = Arc::new(ProbeModel {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(vec![]),
+        tools_seen: Mutex::new(vec![]),
+        main_seen: Mutex::new(vec![]),
+    });
+    let deps = LoopDeps {
+        model,
+        tools,
+        memory: None,
+        wal: Arc::new(log.clone()),
+        sink,
+        skills: Arc::new(Mutex::new(SkillIndex::default())),
+        budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
+    };
+    let mut runner = new_runner("s-general-kind");
+    // 「登录页」按 ProbeModel 剧本派 general_purpose（spawn_general_round）
+    runner.run_turn("把登录页实现一下", &deps, None);
+
+    let kinds = log.kinds.lock().unwrap().clone();
+    assert!(!kinds.is_empty(), "应有 run 起始行");
+    assert!(
+        kinds.iter().all(|k| *k == "general_purpose"),
+        "run 行 kind 应=派发类型: {kinds:?}"
+    );
+}

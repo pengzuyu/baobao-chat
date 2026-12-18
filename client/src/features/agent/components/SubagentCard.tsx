@@ -18,12 +18,14 @@ import { Spin, Typography, theme } from 'antd';
 import { Radar } from 'lucide-react';
 import { useAgentStore } from '../store/agent';
 import type { StreamItem } from '../store/agent';
+import type { RunInfo } from '../bridge/types';
 import { classifyTool, toolHeadParam } from './stream/toolFamilies';
 
 type SubagentItem = Extract<StreamItem, { kind: 'subagent' }>;
 
 /** 空流常量（selector 稳定返回：无条目时不随渲染新建引用） */
 const EMPTY_SIDE: StreamItem[] = [];
+const EMPTY_RUNS: RunInfo[] = [];
 
 /** 运行中实时进度（2026-12-12）：完成步数 + 最近一次工具「词 动词 参数」单行。
  *  探查/通用子任务的过程明细本来就在 sideStreams（右坞数据源）——行内只取
@@ -51,6 +53,12 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: Subagen
   const cancelRun = useAgentStore((st) => st.cancelRun);
   const openRunTab = useAgentStore((st) => st.openRunTab);
   const progress = useProgress(item.runId);
+  // 运行态文案按 run 真实类型（runsBySession 在 spawn 事件即刷新——run 行先于事件落库，
+  // 派发类型 explorer/general_purpose 自 2026-12-18 起落 agent_run.kind；查不到短暂回退探查中）
+  const runKind = useAgentStore(
+    (st) => (st.runsBySession[item.sessionId] ?? EMPTY_RUNS).find((r) => r.id === item.runId)?.kind,
+  );
+  const runningText = runKind === 'general_purpose' ? '执行中' : '探查中';
 
   const running = item.status === 'running';
 
@@ -59,7 +67,7 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: Subagen
       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
         <Spin size="small" aria-hidden />
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          探查中
+          {runningText}
         </Typography.Text>
         {progress ? (
           <Typography.Text

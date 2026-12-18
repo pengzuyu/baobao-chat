@@ -11,8 +11,8 @@
 //! loop_runner::MAX_STEPS，超步软化不标 fail）、回填主 agent 的报告
 //! ≤SUBAGENT_REPORT_CHARS 字（超限不丢弃：全文落盘用户工作空间 subagents/，
 //! 回填「头部预览 + 落盘路径 + read_file 分页指引」存根，2026-12-25）、
-//! 并发 ≤PROBE_MAX_CONCURRENCY。执行体落 agent_run（kind=probe，def_ref=builtin.probe，
-//! D16 §3.1——审计值不随工具参数名走）。
+//! 并发 ≤PROBE_MAX_CONCURRENCY。执行体落 agent_run（kind=派发的真实类型
+//! explorer/general_purpose，def_ref 恒 builtin.probe 作 ETA 桶，D16 §3.1）。
 //!
 //! 派发入口（2026-11-26）：`spawn_subagents` 通用工具——要不要派子 Agent、
 //! 每个任务用哪种类型，全由主 Agent 自己判断；「想不想派」的策略层在主
@@ -256,7 +256,7 @@ fn probe_system(ctx: &ProbeCtx, spec: &ProbeSpec) -> String {
 
 /// 跑一个子任务：run 起始 → spawn 事件 → mini-loop（≤SUBAGENT_MAX_STEPS 步，
 /// **全量工具**经完整管线执行——写操作走同一审批/沙箱）→ done/fail 事件 +
-/// run 终态。run 行落 agent_run（kind=probe，D16 §3.1）。
+/// run 终态。run 行落 agent_run（kind=派发类型，D16 §3.1）。
 /// 插件源 hook 的 ${BBC_PLUGIN_ROOT} 解析（eco/plugins/<id>/<version>）；
 /// 用户级 hook 返回 None
 fn hook_plugin_root(hooks: &crate::hooks::HookSys, def: &crate::hooks::HookDef) -> Option<String> {
@@ -297,7 +297,9 @@ pub fn run_probe(
         );
     }
     drop(input_tx);
-    // ETA（P1-6）：滚动统计优先，无样本回落静态表
+    // ETA（P1-6）：滚动统计优先，无样本回落静态表。def_ref 恒 builtin.probe——两类
+    // 子 agent 共用一个 ETA 滚动桶（历史样本不迁移）；kind 落派发的真实类型
+    // （explorer/general_purpose），供审计与前端标签区分（2026-12-18 前恒写 probe）
     let def_ref = "builtin.probe";
     let eta_hint = wal
         .eta_hint(def_ref)
@@ -308,7 +310,7 @@ pub fn run_probe(
         root_session_id: session_id.to_string(),
         parent_run_id: String::new(),
         parent_call_id: String::new(),
-        kind: "probe",
+        kind: spec.kind,
         def_ref: def_ref.to_string(),
         eta_hint_ms: eta_hint,
         actor: String::new(),

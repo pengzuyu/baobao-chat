@@ -290,7 +290,7 @@ export interface RunInfo {
   rootSessionId: string;
   parentRunId: string;
   parentCallId: string;
-  kind: 'probe' | 'expert' | 'terminal';
+  kind: 'probe' | 'explorer' | 'general_purpose' | 'expert' | 'terminal';
   defRef: string;
   status: 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted';
   etaHintMs: number;
@@ -672,7 +672,14 @@ export const AGENT_MODE_OPTIONS: Array<{ value: PermissionMode; label: string; d
 export const RISK_LABELS: Record<RiskLevel, string> = { low: '低危', mid: '中危', high: '高危' };
 
 /** run 类型中文（右栏内容坞 tab/历史子任务下拉共用） */
-export const RUN_KIND_LABELS: Record<RunInfo['kind'], string> = { probe: '探查', expert: '专家', terminal: '终端' };
+/** run 类型标签（probe=旧值遗留行；explorer/general_purpose 自 2026-12-18 起按派发类型落库） */
+export const RUN_KIND_LABELS: Record<RunInfo['kind'], string> = {
+  probe: '探查',
+  explorer: '探查',
+  general_purpose: '通用',
+  expert: '专家',
+  terminal: '终端',
+};
 
 /** run 状态中文（同上） */
 export const RUN_STATUS_LABELS: Record<RunInfo['status'], string> = {
