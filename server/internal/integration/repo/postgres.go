@@ -21,7 +21,7 @@ var _ Repo = (*Postgres)(nil)
 // NewPostgres 构造
 func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 
-const srcCols = `id, tenant_id, system, instance, upstream_scope, COALESCE(creator_uid::text,''),
+const srcCols = `id, tenant_id, system, name, instance, upstream_scope, COALESCE(creator_uid::text,''),
 	audience_mode, audience_refs, subscribable, verify, secret_hash, secret_enc, secret_prefix,
 	prev_secret_hash, prev_secret_enc, rotated_at, enabled, rate_limit, cursor, created_at, updated_at`
 
@@ -30,7 +30,7 @@ func scanSource(row pgx.Row) (*Source, error) {
 		s    Source
 		refs []byte
 	)
-	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Instance, &s.UpstreamScope, &s.CreatorUID,
+	if err := row.Scan(&s.ID, &s.TenantID, &s.System, &s.Name, &s.Instance, &s.UpstreamScope, &s.CreatorUID,
 		&s.AudienceMode, &refs, &s.Subscribable, &s.Verify, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix,
 		&s.PrevSecretHash, &s.PrevSecretEnc, &s.RotatedAt, &s.Enabled, &s.RateLimit, &s.Cursor,
 		&s.CreatedAt, &s.UpdatedAt); err != nil {
@@ -107,14 +107,18 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 		refs = []string{}
 	}
 	now := time.Now().UTC()
+	if s.Name == "" {
+		// 0019 起名字是唯一键维度：没给就回落 system · scope，保持与存量回填同一口径
+		s.Name = s.Label()
+	}
 	row := p.pool.QueryRow(ctx, `
 		INSERT INTO public.integration_sources
-			(tenant_id, system, instance, upstream_scope, creator_uid, audience_mode, audience_refs,
+			(tenant_id, system, name, instance, upstream_scope, creator_uid, audience_mode, audience_refs,
 			 subscribable, verify, secret_hash, secret_enc, secret_prefix, enabled, rate_limit, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,NULLIF($5,'')::uuid,$6,$7::jsonb,$8,$9,$10,$11,$12,$13,$14,$15,$15)
-		ON CONFLICT (tenant_id, system, upstream_scope,
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,'')::uuid,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,$16,$16)
+		ON CONFLICT (tenant_id, system, name,
 		             COALESCE(creator_uid, '00000000-0000-0000-0000-000000000000'::uuid)) DO UPDATE SET
-			instance=EXCLUDED.instance,
+			instance=EXCLUDED.instance, upstream_scope=EXCLUDED.upstream_scope,
 			audience_mode=EXCLUDED.audience_mode, audience_refs=EXCLUDED.audience_refs,
 			subscribable=EXCLUDED.subscribable,
 			verify=EXCLUDED.verify,
@@ -123,7 +127,7 @@ func (p *Postgres) UpsertSource(ctx context.Context, s *Source) error {
 			secret_prefix=CASE WHEN EXCLUDED.secret_prefix='' THEN public.integration_sources.secret_prefix ELSE EXCLUDED.secret_prefix END,
 			enabled=EXCLUDED.enabled, rate_limit=EXCLUDED.rate_limit, updated_at=EXCLUDED.updated_at
 		RETURNING id, created_at, secret_hash, secret_enc, secret_prefix`,
-		s.TenantID, s.System, s.Instance, s.UpstreamScope, s.CreatorUID, s.AudienceMode,
+		s.TenantID, s.System, s.Name, s.Instance, s.UpstreamScope, s.CreatorUID, s.AudienceMode,
 		jsonOf(refs), s.Subscribable, s.Verify, s.SecretHash, s.SecretEnc, s.SecretPrefix, s.Enabled, s.RateLimit, now)
 	return row.Scan(&s.ID, &s.CreatedAt, &s.SecretHash, &s.SecretEnc, &s.SecretPrefix)
 }
@@ -135,6 +139,24 @@ func jsonOf(items []string) string {
 	}
 	b, _ := json.Marshal(items)
 	return string(b)
+}
+
+// RenameSource 改显示名：撞唯一键（同系统同创建者已有同名）→ ErrConflict；行不存在 → ErrNotFound
+func (p *Postgres) RenameSource(ctx context.Context, tenantID int64, id int64, name string, at time.Time) error {
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE public.integration_sources SET name=$3, updated_at=$4 WHERE tenant_id=$1 AND id=$2`,
+		tenantID, id, name, at)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return ErrConflict
+		}
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // UpdateSourceAudience 创建者维护受众

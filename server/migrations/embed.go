@@ -72,6 +72,9 @@ var integrationSubscriptionSQL string
 //go:embed 0018_integration_pref_source.sql
 var integrationPrefSourceSQL string
 
+//go:embed 0019_integration_source_name.sql
+var integrationSourceNameSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -83,13 +86,14 @@ var List = []Migration{
 	{Version: 7, Name: "0007_drop_eco_apps", Probe: "", SQL: dropEcoAppsSQL},
 	{Version: 8, Name: "0008_user_id_uuid", Probe: "", SQL: userIDUUIDSQL},
 	{Version: 9, Name: "0009_plugin_nav_policy", Probe: "", SQL: pluginNavPolicySQL},
-	{Version: 10, Name: "0010_user_delete", Probe: "", SQL: userDeleteSQL},                   // 全幂等（IF NOT EXISTS/DROP IF EXISTS），外部直灌后重放亦安全
-	{Version: 11, Name: "0011_integration", Probe: "", SQL: integrationSQL},                  // D54 跨系统通知平台三表（全幂等）
-	{Version: 12, Name: "0012_notify_integration", Probe: "", SQL: notifyIntegrationSQL},     // D54 通知表补 dedup_group/meta
-	{Version: 13, Name: "0013_integration_delivery", Probe: "", SQL: integrationDeliverySQL}, // D54 订阅偏好 + 未绑定登记
+	{Version: 10, Name: "0010_user_delete", Probe: "", SQL: userDeleteSQL},                            // 全幂等（IF NOT EXISTS/DROP IF EXISTS），外部直灌后重放亦安全
+	{Version: 11, Name: "0011_integration", Probe: "", SQL: integrationSQL},                           // D54 跨系统通知平台三表（全幂等）
+	{Version: 12, Name: "0012_notify_integration", Probe: "", SQL: notifyIntegrationSQL},              // D54 通知表补 dedup_group/meta
+	{Version: 13, Name: "0013_integration_delivery", Probe: "", SQL: integrationDeliverySQL},          // D54 订阅偏好 + 未绑定登记
 	{Version: 14, Name: "0014_integration_secret_prefix", Probe: "", SQL: integrationSecretPrefixSQL}, // D54 secret 明文前缀（卡片掩码与弹层一致）
 	{Version: 15, Name: "0015_integration_pref_types", Probe: "", SQL: integrationPrefTypesSQL},       // D54 P1 类型三态开关（type_states）
-	{Version: 16, Name: "0016_integration_source_share", Probe: "", SQL: integrationSourceShareSQL},     // D54 分享模型：连接归创建者 + 受众可见性
-	{Version: 17, Name: "0017_integration_subscription", Probe: "", SQL: integrationSubscriptionSQL},     // D54 订阅 + 邀请-接受（幂等键加连接维度）
+	{Version: 16, Name: "0016_integration_source_share", Probe: "", SQL: integrationSourceShareSQL},   // D54 分享模型：连接归创建者 + 受众可见性
+	{Version: 17, Name: "0017_integration_subscription", Probe: "", SQL: integrationSubscriptionSQL},  // D54 订阅 + 邀请-接受（幂等键加连接维度）
 	{Version: 18, Name: "0018_integration_pref_source", Probe: "", SQL: integrationPrefSourceSQL},
+	{Version: 19, Name: "0019_integration_source_name", Probe: "", SQL: integrationSourceNameSQL}, // 连接显示名 + 唯一键换 name
 }

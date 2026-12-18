@@ -214,4 +214,5 @@ const (
 	CodeIntegrationIdentityConflict Code = 9057 // 外部账号已被他人绑定
 	CodeIntegrationIdentityNotFound Code = 9058 // 上游账号查询失败/不存在
 	CodeIntegrationInviteHandled    Code = 9059 // 邀请已处理（接受/拒绝过，不能重复处理）
+	CodeIntegrationSourceRename     Code = 9060 // 连接显示名冲突（同系统同创建者下已有同名）
 )

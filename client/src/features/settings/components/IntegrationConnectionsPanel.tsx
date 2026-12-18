@@ -20,7 +20,7 @@
  * 六态：loading 文本 / error 重试 / empty「还没有连接」
  */
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -50,6 +50,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Pencil,
   Share2,
   Trash2,
   Users,
@@ -63,6 +64,7 @@ import type { DeptNode } from '../../admin/api/admin';
 import {
   createIntegrationSource,
   deleteIntegrationSource,
+  renameIntegrationSource,
   fetchIntegrationSourceStats,
   setIntegrationAudience,
   setIntegrationSubscribable,
@@ -107,8 +109,9 @@ function copyText(text: string, tip = '已复制') {
     .catch(() => message.warning('复制失败，请手动选中复制'));
 }
 
-/** 连接的展示名：系统 + 上游组织（同系统多条时区分） */
+/** 连接的展示名：服务端 name（0019；存量行已回填成 system · scope），兜底再拼一次防旧服务端 */
 function labelOf(src: IntegrationSource): string {
+  if (src.name) return src.name;
   return src.upstream_scope ? `${src.system} · ${src.upstream_scope}` : src.system;
 }
 
@@ -127,6 +130,8 @@ export function IntegrationConnectionsPanel() {
   const [detailFor, setDetailFor] = useState<IntegrationSource | null>(null);
   /** 删除确认中的连接 id（只对 can_manage 的连接出按钮） */
   const [deleteFor, setDeleteFor] = useState<IntegrationSource | null>(null);
+  /** 改名弹层对应的连接（can_manage） */
+  const [renameFor, setRenameFor] = useState<IntegrationSource | null>(null);
   const [accountsOpen, setAccountsOpen] = useState(false);
   const [busy, setBusy] = useState('');
 
@@ -196,6 +201,18 @@ export function IntegrationConnectionsPanel() {
         return invalidate();
       })
       .catch((e) => message.error(errText(e, '操作失败')))
+      .finally(() => setBusy(''));
+  };
+
+  const doRename = (src: IntegrationSource, name: string) => {
+    setBusy(`rename:${src.id}`);
+    void renameIntegrationSource(src.id, name)
+      .then(() => {
+        message.success(`已改名为「${name.trim()}」`);
+        setRenameFor(null);
+        return invalidate();
+      })
+      .catch((e) => message.error(errText(e, '改名失败')))
       .finally(() => setBusy(''));
   };
 
@@ -303,7 +320,15 @@ export function IntegrationConnectionsPanel() {
         onSubscribable={(open) => detailFor && doSubscribable(detailFor, open)}
         onShowAccounts={() => setAccountsOpen(true)}
         onDelete={() => detailFor && setDeleteFor(detailFor)}
+        onRename={() => detailFor && setRenameFor(detailFor)}
       />
+      <RenameSourceModal
+        src={renameFor}
+        busy={busy}
+        onCancel={() => setRenameFor(null)}
+        onSubmit={(name) => renameFor && doRename(renameFor, name)}
+      />
+
       <Modal
         open={!!deleteFor}
         title="删除这条连接？"
@@ -581,6 +606,51 @@ function AccessRow(props: { entry: IntegrationAccessEntry; kind: 'member' | 'pen
   );
 }
 
+/** 改名弹层：回车提交；空名=回落 system · scope（服务端口径），>60 字前端就拦 */
+function RenameSourceModal(props: { src: IntegrationSource | null; busy: string; onCancel: () => void; onSubmit: (name: string) => void }) {
+  const { src, busy } = props;
+  const [name, setName] = useState('');
+  // 打开时按当前连接回填（src 切换即重置）
+  useEffect(() => {
+    if (src) setName(src.name || '');
+  }, [src]);
+  const trimmed = name.trim();
+  const tooLong = [...trimmed].length > 60;
+  return (
+    <Modal
+      open={!!src}
+      title="改连接名称"
+      onCancel={props.onCancel}
+      okText="保存"
+      okButtonProps={{
+        disabled: tooLong,
+        loading: busy === `rename:${src?.id}`,
+      }}
+      onOk={() => trimmed !== '' && props.onSubmit(trimmed)}
+      data-testid="integration-rename-modal"
+    >
+      <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginBottom: 8 }}>
+        名字是你区分连接用的（比如「xx 项目 GitLab」），同一系统下不能重名；留空保存则回落为「系统 · 上游范围」。
+      </Typography.Text>
+      <Input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onPressEnter={() => !tooLong && trimmed !== '' && props.onSubmit(trimmed)}
+        maxLength={80}
+        placeholder={src ? `${src.system} · ${src.upstream_scope || '范围'}` : ''}
+        status={tooLong ? 'error' : undefined}
+        data-testid="integration-rename-input"
+        autoFocus
+      />
+      {tooLong ? (
+        <Typography.Text type="danger" style={{ fontSize: 12 }}>
+          最多 60 个字符
+        </Typography.Text>
+      ) : null}
+    </Modal>
+  );
+}
+
 /**
  * 连接详情抽屉：这条连接的全部配置都在这里（用户拍板「点开卡片去配置和呈现」）。
  * 顺序按「我 → 我们 → 接入」：① 我收哪些事件（个人，按连接隔离）② 谁能访问（创建者/管理员）
@@ -599,6 +669,7 @@ function SourceDetailDrawer(props: {
   onSubscribable: (open: boolean) => void;
   onShowAccounts: () => void;
   onDelete: () => void;
+  onRename: () => void;
 }) {
   const { src, busy } = props;
   const url = src ? ingressUrl(src.system) : '';
@@ -611,6 +682,19 @@ function SourceDetailDrawer(props: {
         src ? (
           <Space size={8} wrap>
             <span>{labelOf(src)}</span>
+            {src.can_manage ? (
+              <Button
+                size="small"
+                variant="text"
+                onClick={props.onRename}
+                aria-label="改连接名称"
+                title="改连接名称"
+                data-testid="integration-rename-btn"
+                style={{ padding: 0, width: 22, height: 22 }}
+              >
+                <Pencil size={13} />
+              </Button>
+            ) : null}
             <Tag color={src.enabled ? 'green' : 'default'}>{src.enabled ? '启用中' : '已停用'}</Tag>
             {src.mine ? <Tag color="blue">我创建的</Tag> : null}
             {src.subscribed ? <Tag color="green">已订阅</Tag> : null}
@@ -1076,6 +1160,7 @@ function CreateSourceFlow(props: {
   const systemsQuery = useQuery({ queryKey: ['integration-systems'], queryFn: fetchIntegrationSystems });
   const [preset, setPreset] = useState<IntegrationSystemCaps | null>(null);
   const [system, setSystem] = useState('');
+  const [name, setName] = useState('');
   const [instance, setInstance] = useState('');
   const [scope, setScope] = useState('');
   const [verify, setVerify] = useState('hmac-sha256');
@@ -1093,6 +1178,7 @@ function CreateSourceFlow(props: {
   const pick = (p: IntegrationSystemCaps) => {
     setPreset(p);
     setSystem(p.system);
+    setName('');
     setVerify(p.verify[0] ?? 'hmac-sha256');
     setInstance('');
     setScope('');
@@ -1102,15 +1188,20 @@ function CreateSourceFlow(props: {
   };
 
   const submit = () => {
-    const name = (preset?.system || system).trim().toLowerCase();
-    if (!name) {
+    const name_ = (preset?.system || system).trim().toLowerCase();
+    if (!name_) {
       setError('请填系统标识（如 jira / sonarqube）');
+      return;
+    }
+    if ([...name.trim()].length > 60) {
+      setError('连接名称最多 60 个字符');
       return;
     }
     setBusy(true);
     setError('');
     void createIntegrationSource({
-      system: name,
+      system: name_,
+      name: name.trim(),
       instance: instance.trim(),
       upstream_scope: scope.trim(),
       verify,
@@ -1254,10 +1345,23 @@ function CreateSourceFlow(props: {
           </Descriptions>
         )}
 
+        <div>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            连接名称（给你和同事区分用，比如「xx 项目 GitLab」；同系统下不能重名。留空=系统标识 · 上游范围）
+          </Typography.Text>
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={preset ? `${(preset.name || preset.system)} 连接` : 'xx 项目 GitLab'}
+            maxLength={80}
+            data-testid="integration-create-name"
+          />
+        </div>
+
         {preset.upstream_label ? (
           <div>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {preset.upstream_label}（一个上游组织一条连接，各自持自己的 Secret；事件按 Secret 定位到这条连接）
+              {preset.upstream_label}（纯备注：标这条连接对应哪个上游组织；事件按 Secret 定位到这条连接，不按它过滤）
             </Typography.Text>
             <Input
               value={scope}

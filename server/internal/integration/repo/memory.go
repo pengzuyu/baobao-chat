@@ -153,7 +153,7 @@ func (m *Memory) UpsertSource(_ context.Context, s *Source) error {
 	}
 	now := time.Now().UTC()
 	for _, old := range byID {
-		if old.System == s.System && old.UpstreamScope == s.UpstreamScope && old.CreatorUID == s.CreatorUID {
+		if old.System == s.System && old.Name == s.Name && old.CreatorUID == s.CreatorUID {
 			s.ID, s.CreatedAt = old.ID, old.CreatedAt
 			break
 		}
@@ -200,6 +200,25 @@ func (m *Memory) RotateSecret(_ context.Context, tenantID int64, id int64, secre
 }
 
 // SetSourceEnabled 启停
+// RenameSource 改显示名：同系统同创建者下已有同名 → ErrConflict；行不存在 → ErrNotFound
+func (m *Memory) RenameSource(_ context.Context, tenantID int64, id int64, name string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.sources[tenantID][id]
+	if !ok {
+		return ErrNotFound
+	}
+	for _, o := range m.sources[tenantID] {
+		if o.ID != id && o.System == cur.System && o.CreatorUID == cur.CreatorUID && o.Name == name {
+			return ErrConflict
+		}
+	}
+	c := cloneSource(cur)
+	c.Name, c.UpdatedAt = name, at
+	m.sources[tenantID][id] = c
+	return nil
+}
+
 func (m *Memory) SetSourceEnabled(_ context.Context, tenantID int64, id int64, enabled bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

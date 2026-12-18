@@ -734,8 +734,12 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	if rateLimit <= 0 {
 		rateLimit = 600 // 与卡片提示、限流默认一致
 	}
+	name, err := normalizeSourceName(req.Name, system, req.UpstreamScope)
+	if err != nil {
+		return nil, err
+	}
 	src := &integrationrepo.Source{
-		TenantID: tenantID, System: system, Instance: strings.TrimSpace(req.Instance),
+		TenantID: tenantID, System: system, Name: name, Instance: strings.TrimSpace(req.Instance),
 		UpstreamScope: normalizeScope(req.UpstreamScope),
 		CreatorUID:    operatorID, AudienceMode: mode, AudienceRefs: refs,
 		Subscribable: req.Subscribable,
@@ -750,7 +754,7 @@ func (s *Service) CreateSource(ctx context.Context, tenantID int64, operatorID s
 	dto := toSourceDTO(src)
 	dto.Mine, dto.CanManage = true, true
 	s.audit(ctx, tenantID, operatorID, "integration.source.create", sourceTarget(src), map[string]any{
-		"verify": verify, "upstream_scope": src.UpstreamScope, "audience_mode": mode, "audience": len(refs),
+		"verify": verify, "name": src.Name, "upstream_scope": src.UpstreamScope, "audience_mode": mode, "audience": len(refs),
 		"subscribable": src.Subscribable,
 	})
 	return &integrationapi.SourceSecretResp{Source: dto, Secret: secret}, nil
@@ -816,6 +820,47 @@ func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operator
 	}
 	s.audit(ctx, tenantID, operatorID, "integration.source.enabled", sourceTarget(src), map[string]any{"enabled": enabled})
 	return nil
+}
+
+// RenameSource 改显示名（创建者或管理员）。只改 name，不动唯一键其它维度；重名 → 冲突错误
+func (s *Service) RenameSource(ctx context.Context, tenantID int64, operatorID string, id int64, raw string) (*integrationapi.SourceDTO, error) {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
+	if err != nil {
+		return nil, err
+	}
+	name, err := normalizeSourceName(raw, src.System, src.UpstreamScope)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.RenameSource(ctx, tenantID, id, name, s.opts.Now()); err != nil {
+		if errors.Is(err, integrationrepo.ErrConflict) {
+			return nil, errx.New(errx.CodeIntegrationSourceRename, "同一系统下已有同名连接，换一个名字")
+		}
+		return nil, s.wrapSourceErr(err, id, "")
+	}
+	src.Name = name
+	s.audit(ctx, tenantID, operatorID, "integration.source.rename", sourceTarget(src), map[string]any{"name": name})
+	dto := toSourceDTO(src)
+	dto.CanManage = true
+	if src.CreatorUID == operatorID {
+		dto.Mine = true
+	}
+	return &dto, nil
+}
+
+// normalizeSourceName 显示名规整：trim、≤60 rune；空则回落 system · scope（与 0019 存量回填同口径）
+func normalizeSourceName(raw, system, scope string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		name = system
+		if scope = strings.Trim(strings.TrimSpace(scope), "/"); scope != "" {
+			name = system + " · " + scope
+		}
+	}
+	if r := []rune(name); len(r) > 60 {
+		return "", errx.New(errx.CodeBadRequest, "连接名称最多 60 个字符")
+	}
+	return name, nil
 }
 
 // DeleteSource 删除连接：主行 + 订阅 + 受众邀请（含待接受）+ 连接级偏好 + 幂等/统计事件行。
@@ -1158,7 +1203,7 @@ func (s *Service) UnbindIdentity(ctx context.Context, tenantID int64, userID, sy
 
 func toSourceDTO(s *integrationrepo.Source) integrationapi.SourceDTO {
 	dto := integrationapi.SourceDTO{
-		ID: s.ID, System: s.System, Instance: s.Instance, UpstreamScope: s.UpstreamScope,
+		ID: s.ID, System: s.System, Name: s.Name, Instance: s.Instance, UpstreamScope: s.UpstreamScope,
 		Verify: s.Verify, Enabled: s.Enabled, RateLimit: s.RateLimit, SecretMask: secretMask(s.SecretPrefix),
 		CreatorUID: s.CreatorUID, AudienceMode: s.AudienceMode,
 		Subscribable: s.Subscribable,
@@ -1268,8 +1313,8 @@ func normalizeScope(scope string) string {
 
 // sourceTarget 审计目标：「system#scope」或者「system#id」
 func sourceTarget(s *integrationrepo.Source) string {
-	if s.UpstreamScope != "" {
-		return s.System + "#" + s.UpstreamScope
+	if s.Name != "" {
+		return s.System + "#" + s.Name
 	}
 	return s.System + "#" + strconv.FormatInt(s.ID, 10)
 }

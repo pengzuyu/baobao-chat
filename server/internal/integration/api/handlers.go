@@ -35,6 +35,7 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("PUT /api/v1/integrations/sources/{id}/audience", authed(handleSetAudience(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/rotate-secret", authed(handleRotateSecret(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/enabled", authed(handleSetEnabled(svc)))
+	mux.Handle("PATCH /api/v1/integrations/sources/{id}", authed(handleRenameSource(svc)))
 	mux.Handle("DELETE /api/v1/integrations/sources/{id}", authed(handleDeleteSource(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/test", authed(handleTestEvent(svc)))
 	mux.Handle("GET /api/v1/integrations/sources/{id}/stats", authed(handleSourceStats(svc)))
@@ -234,6 +235,18 @@ func handleSetEnabled(svc Service) http.HandlerFunc {
 		}
 		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Enabled)
 		respond(w, r, map[string]any{"ok": true}, err)
+	}
+}
+
+func handleRenameSource(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req RenameSourceReq
+		if err := json.NewDecoder(io.LimitReader(r.Body, bodyLimit)).Decode(&req); err != nil {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请求体不是合法 JSON"))
+			return
+		}
+		out, err := svc.RenameSource(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Name)
+		respond(w, r, out, err)
 	}
 }
 

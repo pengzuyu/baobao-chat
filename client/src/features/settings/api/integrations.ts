@@ -132,6 +132,8 @@ export interface IntegrationSourceAccess {
 export interface IntegrationSource {
   id: number;
   system: string;
+  /** 显示名（0019）：人区分连接的维度，同系统同创建者下唯一；存量=system · scope */
+  name: string;
   instance: string;
   /** 上游组织范围：GitLab 组路径 / TAPD 空间；''=整个实例 */
   upstream_scope: string;
@@ -219,6 +221,8 @@ export async function fetchIntegrationSources(): Promise<IntegrationSource[]> {
 
 export async function createIntegrationSource(p: {
   system: string;
+  /** 显示名（≤60 字符；空则服务端回落 system · scope） */
+  name?: string;
   instance?: string;
   upstream_scope?: string;
   verify: string;
@@ -228,6 +232,11 @@ export async function createIntegrationSource(p: {
   subscribable?: boolean;
 }): Promise<SourceSecretResp> {
   return http.post<SourceSecretResp>(`/integrations/sources`, p);
+}
+
+/** 改显示名（创建者或管理员；同系统同创建者下重名 → 9060） */
+export async function renameIntegrationSource(id: number, name: string): Promise<IntegrationSource> {
+  return http.patch<IntegrationSource>(`/integrations/sources/${id}`, { name });
 }
 
 /** 改受众（可见性）：mode=all 全租户，refs 仅列出的人 */

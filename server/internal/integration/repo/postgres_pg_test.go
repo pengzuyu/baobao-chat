@@ -534,3 +534,68 @@ func TestPGIntegrationDeleteSourceCascade(t *testing.T) {
 		t.Fatalf("跨租户应 ErrNotFound: %v", err)
 	}
 }
+
+// 0019 连接显示名的真库路径：改名落库回读、同系统同创建者重名 → ErrConflict、
+// 不同创建者同名可共存、改名后同 scope 还能再建（唯一键已不看 scope）
+func TestPGIntegrationSourceRename(t *testing.T) {
+	dsn := os.Getenv("BBC_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("BBC_PG_TEST_DSN 未设置，跳过 PG 集成测试")
+	}
+	ctx := context.Background()
+	pool, err := bbcpg.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("建池: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := bbcpg.Migrate(ctx, pool); err != nil {
+		t.Fatalf("迁移（应幂等）: %v", err)
+	}
+	tenantID := 9_400_000_000 + time.Now().UnixNano()%1_000_000_000
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM public.integration_sources WHERE tenant_id=$1`, tenantID)
+	})
+	r := NewPostgres(pool)
+	now := time.Now().UTC().Truncate(time.Second)
+	a, b := ids.NewUserID(), ids.NewUserID()
+	mk := func(name, scope, creator string) *Source {
+		s := &Source{TenantID: tenantID, System: "gitlab", Name: name, UpstreamScope: scope, CreatorUID: creator,
+			Verify: VerifyToken, SecretHash: "h-" + name + scope, Enabled: true, RateLimit: 600, CreatedAt: now, UpdatedAt: now}
+		if err := r.UpsertSource(ctx, s); err != nil {
+			t.Fatalf("建源 %q: %v", name, err)
+		}
+		return s
+	}
+	// 不给 name 的存量形态：UpsertSource 内回落 system · scope
+	legacy := mk("", "team-a", a)
+	if legacy.Name != "gitlab · team-a" {
+		t.Fatalf("无 name 应回落 gitlab · team-a: %q", legacy.Name)
+	}
+	named := mk("订单中心 GitLab", "team-a", a) // 同 scope 不同名可共存
+	_ = named
+
+	// 改名回读
+	if err := r.RenameSource(ctx, tenantID, legacy.ID, "结算平台 GitLab", now); err != nil {
+		t.Fatalf("改名: %v", err)
+	}
+	if got, _ := r.GetSourceByID(ctx, tenantID, legacy.ID); got == nil || got.Name != "结算平台 GitLab" || got.Label() != "结算平台 GitLab" {
+		t.Fatalf("改名应回读: %+v", got)
+	}
+	// 同系统同创建者重名 → ErrConflict
+	if err := r.RenameSource(ctx, tenantID, legacy.ID, "订单中心 GitLab", now); err != ErrConflict {
+		t.Fatalf("重名应 ErrConflict: %v", err)
+	}
+	// 不同创建者同名可共存
+	if err := r.UpsertSource(ctx, &Source{TenantID: tenantID, System: "gitlab", Name: "订单中心 GitLab", CreatorUID: b,
+		Verify: VerifyToken, SecretHash: "h-b", Enabled: true, RateLimit: 600, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("不同创建者同名应可建: %v", err)
+	}
+	// 不存在 → ErrNotFound
+	if err := r.RenameSource(ctx, tenantID, legacy.ID+999999, "x", now); err != ErrNotFound {
+		t.Fatalf("不存在应 ErrNotFound: %v", err)
+	}
+	// 跨租户改名碰不到
+	if err := r.RenameSource(ctx, tenantID+1, legacy.ID, "x", now); err != ErrNotFound {
+		t.Fatalf("跨租户应 ErrNotFound: %v", err)
+	}
+}

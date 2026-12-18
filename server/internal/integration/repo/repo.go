@@ -40,8 +40,9 @@ type Source struct {
 	ID             int64
 	TenantID       int64
 	System         string
+	Name           string // 显示名（0019）：人区分连接的维度，同系统同创建者下唯一；存量=system · scope
 	Instance       string
-	UpstreamScope  string   // 上游组织范围（GitLab 组路径 / TAPD 空间 id）；''=整个实例
+	UpstreamScope  string   // 上游组织范围（GitLab 组路径 / TAPD 空间 id）；''=整个实例；纯备注，服务端无基于它的行为
 	CreatorUID     string   // 创建者 uid；''=平台级（管理端建/历史存量,全租户可见）
 	AudienceMode   string   // all 全租户可见 / refs 仅受众可见
 	AudienceRefs   []string // 受众 token：uid:<uuid> / dept:<id>
@@ -60,12 +61,15 @@ type Source struct {
 	UpdatedAt      time.Time
 }
 
-// Label 给人看的连接标识（system，或 system/上游组织）
+// Label 给人看的连接标识（0019 起优先显示名；没名字的存量回落 system · scope）
 func (s *Source) Label() string {
+	if s.Name != "" {
+		return s.Name
+	}
 	if s.UpstreamScope == "" {
 		return s.System
 	}
-	return s.System + "/" + s.UpstreamScope
+	return s.System + " · " + s.UpstreamScope // 与 0019 回填、normalizeSourceName 同一分隔符
 }
 
 // Identity 外部账号 → 平台用户
@@ -161,6 +165,8 @@ type Repo interface {
 	GetSourceByID(ctx context.Context, tenantID int64, id int64) (*Source, error)
 	// UpsertSource 按 (tenant_id, system, upstream_scope, creator_uid) 覆盖创建/更新，回填 ID/CreatedAt
 	UpsertSource(ctx context.Context, s *Source) error
+	// RenameSource 改显示名（创建者或管理员；唯一键冲突返回 ErrConflict）
+	RenameSource(ctx context.Context, tenantID int64, id int64, name string, at time.Time) error
 	// UpdateSourceAudience 创建者维护受众（mode/refs 整体替换）
 	UpdateSourceAudience(ctx context.Context, tenantID int64, id int64, mode string, refs []string, at time.Time) error
 	RotateSecret(ctx context.Context, tenantID int64, id int64, secretHash, secretPrefix, secretEnc string, at time.Time) error

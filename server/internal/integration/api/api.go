@@ -199,6 +199,7 @@ type IngestResult struct {
 type SourceDTO struct {
 	ID            int64    `json:"id"`
 	System        string   `json:"system"`
+	Name          string   `json:"name"`
 	Instance      string   `json:"instance"`
 	UpstreamScope string   `json:"upstream_scope"`
 	Verify        string   `json:"verify"`
@@ -245,8 +246,9 @@ type AccessEntryDTO struct {
 // CreateSourceReq 新建连接（任何人可建；创建者自动成为受众维护人）
 type CreateSourceReq struct {
 	System        string `json:"system"`
+	Name          string `json:"name"` // 显示名（0019）：≤60 字符，同系统同创建者下唯一；空则回落 system · scope
 	Instance      string `json:"instance"`
-	UpstreamScope string `json:"upstream_scope"` // 上游组织范围（GitLab 组路径 / TAPD 空间）；''=整个实例
+	UpstreamScope string `json:"upstream_scope"` // 上游组织范围（GitLab 组路径 / TAPD 空间）；''=整个实例；纯备注
 	Verify        string `json:"verify"`         // token | hmac-sha256（缺省 hmac-sha256）
 	RateLimit     int    `json:"rate_limit"`
 	// AudienceMode all 全租户可见（缺省）/ refs 仅受众可见；AudienceRefs 形如 uid:<uuid>、dept:<id>
@@ -281,6 +283,11 @@ type InviteDTO struct {
 	InvitedByName string `json:"invited_by_name,omitempty"`
 	DeptName      string `json:"dept_name,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
+}
+
+// RenameSourceReq 改显示名（创建者或管理员）
+type RenameSourceReq struct {
+	Name string `json:"name"`
 }
 
 // SourceSecretResp 建源/轮换响应（**明文 secret 仅此一次**）
@@ -364,6 +371,8 @@ type Service interface {
 	UpdateAudience(ctx context.Context, tenantID int64, operatorID string, id int64, req SetAudienceReq) (*SourceDTO, error)
 	RotateSecret(ctx context.Context, tenantID int64, operatorID string, id int64) (*SourceSecretResp, error)
 	SetSourceEnabled(ctx context.Context, tenantID int64, operatorID string, id int64, enabled bool) error
+	// RenameSource 改显示名（创建者或管理员；同系统同创建者下重名 → 冲突）
+	RenameSource(ctx context.Context, tenantID int64, operatorID string, id int64, name string) (*SourceDTO, error)
 	// DeleteSource 删除连接（创建者或管理员）：级联清订阅/邀请/偏好/事件，保留身份绑定与历史通知
 	DeleteSource(ctx context.Context, tenantID int64, operatorID string, id int64) error
 	// SetSubscribable 开放/关闭订阅（创建者或管理员）

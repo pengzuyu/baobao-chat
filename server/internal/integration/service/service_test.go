@@ -1628,3 +1628,116 @@ func TestDeleteSourceAdminAllowedOthersDenied(t *testing.T) {
 		t.Fatalf("受众邀请应随连接清掉: %+v", grants)
 	}
 }
+
+// ── 连接显示名（0019） ──
+
+// 建连接给 name 就用 name；不给回落 system · scope；同系统同创建者靠 name 区分多条（scope 可相同）
+func TestSourceNameCreateAndDefault(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	// harness 那条没给 name、scope 为空 → 回落 system
+	rows, _ := h.svc.ListSources(ctx, tenant, uLisi)
+	if len(rows) != 1 || rows[0].Name != "gitlab" {
+		t.Fatalf("没给 name 应回落 system: %+v", rows)
+	}
+	// 显式名字：同 scope（都为空）再建一条，靶的是 name 维度唯一
+	named, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Name: "xx项目 GitLab", Verify: integrationrepo.VerifyToken,
+	})
+	if err != nil {
+		t.Fatalf("建命名连接: %v", err)
+	}
+	if named.Source.Name != "xx项目 GitLab" {
+		t.Fatalf("DTO 应回显 name: %+v", named.Source)
+	}
+	src, _ := h.repo.GetSourceByID(ctx, tenant, named.Source.ID)
+	if src == nil || src.Label() != "xx项目 GitLab" {
+		t.Fatalf("repo Label 应优先 name: %+v", src)
+	}
+	// 不给 name 但给 scope → system · scope
+	sc, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", UpstreamScope: "/team-a/", Verify: integrationrepo.VerifyToken,
+	})
+	if err != nil {
+		t.Fatalf("建带 scope 连接: %v", err)
+	}
+	if sc.Source.Name != "gitlab · team-a" {
+		t.Fatalf("scope 回落名应为 gitlab · team-a: %q", sc.Source.Name)
+	}
+	// 同名再建 = 覆盖更新（UpsertSource 语义），不新增行
+	again, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Name: "xx项目 GitLab", Verify: integrationrepo.VerifyToken, Instance: "http://gitlab.corp",
+	})
+	if err != nil {
+		t.Fatalf("同名重建: %v", err)
+	}
+	if again.Source.ID != named.Source.ID {
+		t.Fatalf("同名重建应命中同一行: %d != %d", again.Source.ID, named.Source.ID)
+	}
+	rows, _ = h.svc.ListSources(ctx, tenant, uLisi)
+	if len(rows) != 3 {
+		t.Fatalf("应 3 条连接: %d", len(rows))
+	}
+	// 超长名字拒
+	if _, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Name: strings.Repeat("长", 61), Verify: integrationrepo.VerifyToken,
+	}); codeOf(err) != int(errx.CodeBadRequest) {
+		t.Fatalf("超长 name 应 400: %v", err)
+	}
+}
+
+// 改名：创建者能改、管理员能改、被分享者不能；重名 9060；空名回落
+func TestSourceRename(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	id := h.sourceID
+	// 受众里加王五，让他看得见但管不了
+	if _, err := h.svc.UpdateAudience(ctx, tenant, uLisi, id, integrationapi.SetAudienceReq{
+		Mode: integrationrepo.AudienceRefs, Refs: []string{"uid:" + uWangwu},
+	}); err != nil {
+		t.Fatalf("设受众: %v", err)
+	}
+	if _, err := h.svc.RenameSource(ctx, tenant, uWangwu, id, "x"); codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("被分享者不该能改名: %v", err)
+	}
+	// 另建一条占住名字
+	if _, err := h.svc.CreateSource(ctx, tenant, uLisi, integrationapi.CreateSourceReq{
+		System: "gitlab", Name: "订单中心 GitLab", Verify: integrationrepo.VerifyToken,
+	}); err != nil {
+		t.Fatalf("建占名连接: %v", err)
+	}
+	if _, err := h.svc.RenameSource(ctx, tenant, uLisi, id, "订单中心 GitLab"); codeOf(err) != int(errx.CodeIntegrationSourceRename) {
+		t.Fatalf("重名应 9060: %v", err)
+	}
+	// 创建者改成新名
+	dto, err := h.svc.RenameSource(ctx, tenant, uLisi, id, "  结算平台 GitLab  ")
+	if err != nil {
+		t.Fatalf("改名: %v", err)
+	}
+	if dto.Name != "结算平台 GitLab" || !dto.Mine || !dto.CanManage {
+		t.Fatalf("改名 DTO: %+v", dto)
+	}
+	// 列表回读到新名
+	rows, _ := h.svc.ListSources(ctx, tenant, uLisi)
+	var hit *integrationapi.SourceDTO
+	for i := range rows {
+		if rows[i].ID == id {
+			hit = &rows[i]
+		}
+	}
+	if hit == nil || hit.Name != "结算平台 GitLab" {
+		t.Fatalf("列表应回读新名: %+v", hit)
+	}
+	// 管理员跨创建者改；空名回落 system
+	dto, err = h.svc.RenameSource(ctx, tenant, "admin", id, "   ")
+	if err != nil {
+		t.Fatalf("管理员改名: %v", err)
+	}
+	if dto.Name != "gitlab" || !dto.CanManage || dto.Mine {
+		t.Fatalf("空名回落 system、admin 视角能管但不是自己的: %+v", dto)
+	}
+	// 不存在的连接
+	if _, err := h.svc.RenameSource(ctx, tenant, uLisi, id+9999, "x"); codeOf(err) != int(errx.CodeIntegrationSourceUnknown) {
+		t.Fatalf("不存在应 9050: %v", err)
+	}
+}

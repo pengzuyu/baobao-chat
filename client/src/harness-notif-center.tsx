@@ -72,9 +72,12 @@ const envelope = (data: unknown) =>
   new Response(JSON.stringify({ code: 0, data }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 let inviteAccepted = false;
 let deletedSource = 0;
+/** 连接名（0019）：改名后回读用 */
+const sourceNames: Record<number, string> = {};
 const invitePosts: string[] = [];
 const prefPuts: string[] = [];
 const deleteCalls: string[] = [];
+const renameCalls: string[] = [];
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const u = new URL(url, window.location.href);
@@ -119,6 +122,14 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     invitePosts.push(String(init.body));
     return envelope({ id: 77, state: inviteAccepted ? 'accepted' : 'rejected' });
   }
+  // 改名（S15）：PATCH 记一次，列表回读新名
+  if (/\/integrations\/sources\/\d+$/.test(p) && init?.method === 'PATCH') {
+    const id = Number(p.split('/').pop());
+    const body = JSON.parse(String(init.body ?? '{}'));
+    sourceNames[id] = String(body.name ?? '').trim();
+    renameCalls.push(`${init.method} ${p} ${JSON.stringify(body)}`);
+    return envelope({ id, system: 'jenkins', name: sourceNames[id], enabled: true, can_manage: true, mine: true });
+  }
   // 删除连接（S13）：记一次 DELETE，之后列表里不再有这条
   if (/\/integrations\/sources\/\d+$/.test(p) && init?.method === 'DELETE') {
     deleteCalls.push(`${init.method} ${p}`);
@@ -130,6 +141,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       {
         id: 3011,
         system: 'jenkins',
+        name: sourceNames[3011] ?? '订单中心 Jenkins',
         instance: 'http://jenkins.corp',
         upstream_scope: 'order-center',
         verify: 'hmac-sha256',
@@ -155,6 +167,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       {
         id: 3012,
         system: 'gitlab',
+        name: sourceNames[3012] ?? 'team-a GitLab',
         instance: 'http://gitlab.corp',
         upstream_scope: 'team-a',
         verify: 'token',
@@ -174,6 +187,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       {
         id: 3013,
         system: 'gitlab',
+        name: sourceNames[3013] ?? 'team-b GitLab',
         instance: 'http://gitlab.corp',
         upstream_scope: 'team-b',
         verify: 'token',
@@ -380,6 +394,56 @@ async function runAll() {
     !!nav && navBtns === 7 && !document.querySelector('.ant-segmented') &&
     pageW > 0 && contentW > pageW * 0.7 && (content?.getBoundingClientRect().left ?? 0) > 100;
   log(`S12 布局：左栏 nav 7 项 · 无顶部分段 · 内容区 ${Math.round(contentW)}/${Math.round(pageW)} 铺满 ${ok(s12)}`);
+
+  // S15 连接名（0019）：卡片标题=服务端 name；我建的抽屉标题旁铅笔 → 改名弹层 → PATCH → 卡片标题与抽屉标题都变
+  const titleOf = (id: number) => document.querySelector(`[data-source-id="${id}"] .ant-typography`)?.textContent ?? '';
+  const s15a = titleOf(3011).includes('订单中心 Jenkins') && titleOf(3012).includes('team-a GitLab');
+  log(`S15a 卡片标题=连接名：我建的「订单中心 Jenkins」· 我订的「team-a GitLab」 ${ok(s15a)}（${titleOf(3011)} | ${titleOf(3012)}）`);
+  openCard(3011);
+  await until(() => !!inDrawer('[data-testid="integration-rename-btn"]'));
+  await sleep(150);
+  const drawerTitleBefore = (document.querySelector('[data-testid="integration-source-drawer"] .ant-drawer-title')?.textContent ?? '');
+  document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-rename-btn"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await until(() => !!document.querySelector('[data-testid="integration-rename-modal"]'));
+  await sleep(150);
+  const inp = document.querySelector('[data-testid="integration-rename-input"]') as HTMLInputElement | null;
+  const prefilled = inp?.value ?? '';
+  // React 受控输入：用 native setter + input 事件
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  setter?.call(inp, '结算平台 Jenkins');
+  inp?.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(100);
+  document.querySelector('[data-testid="integration-rename-modal"] .ant-btn-primary')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await until(() => renameCalls.length === 1);
+  await until(() => titleOf(3011).includes('结算平台 Jenkins'), 5000);
+  // antd Modal 关闭后不卸载 DOM（.ant-modal-wrap 置 display:none），判「隐藏」不判「不存在」
+  // data-testid 落在 .ant-modal-root（常驻 display:block），关闭态体现在子节点 .ant-modal-wrap 的 display:none
+  const modalHidden = () => {
+    const m = document.querySelector('[data-testid="integration-rename-modal"]');
+    if (!m) return true;
+    const wrap = m.querySelector('.ant-modal-wrap') as HTMLElement | null;
+    return !wrap || getComputedStyle(wrap).display === 'none';
+  };
+  await until(modalHidden, 3000);
+  const drawerTitleAfter = (document.querySelector('[data-testid="integration-source-drawer"] .ant-drawer-title')?.textContent ?? '');
+  const s15b =
+    prefilled === '订单中心 Jenkins' &&
+    renameCalls[0] === 'PATCH /integrations/sources/3011 {"name":"结算平台 Jenkins"}' &&
+    titleOf(3011).includes('结算平台 Jenkins') &&
+    drawerTitleBefore.includes('订单中心 Jenkins') &&
+    drawerTitleAfter.includes('结算平台 Jenkins') &&
+    modalHidden();
+  log(`S15b 改名：弹层预填旧名 · PATCH 一次 · 卡片标题变 · 抽屉标题变 · 弹层关闭 ${ok(s15b)}（${renameCalls[0]} | ${drawerTitleAfter}）`);
+  closeDrawer();
+  await until(() => !document.querySelector('.ant-drawer-open'));
+  // 非创建者：无铅笔
+  openCard(3012);
+  await until(() => !!document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-pref-type-pushed"]'));
+  await sleep(100);
+  const s15c = !inDrawer('[data-testid="integration-rename-btn"]') && renameCalls.length === 1;
+  log(`S15c 非创建者的连接：无改名铅笔 ${ok(s15c)}`);
+  closeDrawer();
+  await until(() => !document.querySelector('.ant-drawer-open'));
 
   // S13 删除连接：我建的（can_manage）抽屉有「删除连接」→ 确认弹层 → DELETE /sources/3011 → 卡片消失、「我创建的」计数降 0
   openCard(3011);
