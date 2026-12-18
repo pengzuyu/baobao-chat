@@ -397,6 +397,8 @@ async function runAll() {
   await until(() => !document.querySelector('[data-source-id="3011"]'));
   await sleep(200);
   const mineCnt = (document.querySelector('[data-testid="integration-group-mine"] .ant-tag')?.textContent ?? '').trim();
+  // 抽屉关闭有动画：等到 .ant-drawer-open 真正消失（≤3s）再断言
+  await until(() => !document.querySelector('.ant-drawer-open'), 3000);
   const s13b =
     deleteCalls[0] === 'DELETE /integrations/sources/3011' &&
     !document.querySelector('[data-source-id="3011"]') &&
