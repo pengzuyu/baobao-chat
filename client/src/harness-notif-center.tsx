@@ -12,7 +12,7 @@
  *   S7b 连接按关系分组：我订阅的 1 · 我创建的 1 · 分享给我/可订阅 1，各组卡数对（我建的又订了的归「我创建的」）
  *   S8 点开我建的连接：右侧抽屉开，「我收哪些事件 / 谁能访问 / 接入信息 / 管理」四节在；谁能访问列出
  *      全公司可见（all 模式）+ 1 个待接受部门 + 1 个订阅者（含姓名）
- *   S9 抽屉里拨「有新提交」开关：PUT /integrations/prefs/gitlab 且 body 带 source_id=3011（按连接保存，不是按系统）
+ *   S9 抽屉里把「有新提交」拨成「仅通知」（D55 三态）：PUT /integrations/prefs/jenkins 且 body 带 source_id=3011、type_states 写字符串枚举（按连接保存，不是按系统）
  *   S10 点开「我订阅的」那条（非创建者）：有「我收哪些事件」与统计，**没有**「谁能访问」与管理开关
  *   S11 回「待处理」点接受：POST 一次，邀请区消失，「待处理」带数降为 1
  *   S12 旧深链 ?kind=system&tab=prefs 进入外部系统管理（不留死页签）
@@ -344,16 +344,19 @@ async function runAll() {
     inDrawer('[data-testid="integration-source-switch"]');
   log(`S8 点开卡片 → 抽屉：四节齐 · 事件开关可用 · 谁能访问=全公司可见 / 待接受 测试组 / 订阅者 赵六 ${ok(s8)}`);
 
-  // S9 抽屉里拨「有新提交」：PUT 偏好带 source_id（按连接保存）
+  // S9 抽屉里把「有新提交」拨成「仅通知」（D55 三态 Segmented）：PUT 偏好带 source_id（按连接保存），
+  //    type_states 写字符串枚举
   prefPuts.length = 0;
-  const sw = document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-pref-type-pushed"]') as HTMLButtonElement | null;
-  sw?.click();
+  const seg = document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-pref-type-pushed"]');
+  // rc-segmented 的选项是 input[type=radio] + label：点第 2 项「仅通知」
+  (seg?.querySelectorAll('.ant-segmented-item-input')[1] as HTMLElement | undefined)?.click();
   const put = await until(() => prefPuts.length === 1);
-  await sleep(100);
-  await until(() => sw?.disabled === false);
+  // 保存期间 busy 禁用三态，等它恢复可用再断言
+  await until(() => !!seg && !seg.classList.contains('ant-segmented-disabled'));
   const body = put ? JSON.parse(prefPuts[0]) : {};
-  const s9 = put && body.source_id === 3011 && body.type_states?.pushed === true && sw?.disabled === false;
-  log(`S9 拨「有新提交」：PUT /integrations/prefs/jenkins 带本连接 source_id=3011 · 开关可用 ${ok(s9)}（${prefPuts[0] ?? '无请求'}）`);
+  const segEnabled = !!seg && !seg.classList.contains('ant-segmented-disabled');
+  const s9 = put && body.source_id === 3011 && body.type_states?.pushed === 'notify' && segEnabled;
+  log(`S9 「有新提交」拨成仅通知：PUT /integrations/prefs/jenkins 带本连接 source_id=3011 · 三态可用 ${ok(s9)}（${prefPuts[0] ?? '无请求'}）`);
 
   // S10 点开「我订阅的」那条（非创建者）：有我的通知设置与统计，没有「谁能访问」和管理开关
   closeDrawer();

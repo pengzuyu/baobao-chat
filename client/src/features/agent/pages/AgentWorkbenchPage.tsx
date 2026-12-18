@@ -1049,28 +1049,35 @@ export function AgentWorkbenchPage() {
                       重启后子任务卡不在流里时，从那里点行开右坞过程 tab） */}
                   {/* 右栏内容坞收起态 → 展开入口（右上角）；运行中圆点提示。
                       展开态时收起按钮在内容坞 tab 条最右（AgentRightDock） */}
-                  {dockVisible && dockCollapsed ? (
+                  {/* 右栏收起态 → 展开入口（2026-12-27 用户报修「最右边点不开」）：此前
+                      只在 dockVisible（已有 tab）时出按钮，而收起是持久化的——装了带视图
+                      的插件、没开过 tab 时，收起后头部没有任何入口能把右坞叫回来。
+                      现在只要有可展开的内容（tab 或可开的插件视图）收起态就出按钮：
+                      有 tab 回 tab 条，没 tab 直接进「添加视图」清单 */}
+                  {activeSession && dockCollapsed && (dockTabs.length > 0 || dockViews.length > 0) ? (
                     <Badge dot={dockRunning} offset={[-2, 2]}>
                       <Button
                         variant="text"
                         size="small"
                         style={{ flexShrink: 0 }}
-                        onClick={() => setDockCollapsed(false)}
-                        title={dockRunning ? '展开右栏（有子任务运行中）' : '展开右栏'}
+                        onClick={() => {
+                          setDockCollapsed(false);
+                          if (dockTabs.length === 0) setDockPickerOpen(true);
+                        }}
+                        title={dockRunning ? '展开右栏（有子任务运行中）' : dockTabs.length > 0 ? '展开右栏' : '添加视图（插件界面）'}
                         icon={<PanelRightOpen size={16} aria-hidden />}
+                        data-testid="bbc-dock-expand"
                       />
                     </Badge>
                   ) : null}
-                  {/* 没有 tab 但有可开的插件视图：「添加视图」常驻（点开右坞空态清单） */}
-                  {activeSession && dockTabs.length === 0 && dockViews.length > 0 ? (
+                  {/* 展开态、没有 tab、清单被返回钮关掉（pickerOpen=false 右坞随之不渲染）：
+                      「添加视图」常驻，能再次打开清单 */}
+                  {activeSession && !dockCollapsed && dockTabs.length === 0 && !dockPickerOpen && dockViews.length > 0 ? (
                     <Button
                       variant="text"
                       size="small"
                       style={{ flexShrink: 0 }}
-                      onClick={() => {
-                        setDockCollapsed(false);
-                        setDockPickerOpen(true);
-                      }}
+                      onClick={() => setDockPickerOpen(true)}
                       title="添加视图（插件界面）"
                       icon={<PanelRightOpen size={16} aria-hidden />}
                       data-testid="bbc-dock-picker-open"

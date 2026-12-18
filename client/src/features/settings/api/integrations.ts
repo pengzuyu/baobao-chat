@@ -35,6 +35,26 @@ export async function unbindIntegrationIdentity(system: string): Promise<void> {
   await http.delete(`/integrations/identities/${encodeURIComponent(system)}`);
 }
 
+/** 事件类型三态（D55）：ignore=不通知 / notify=仅通知 / analyze=通知并自动分析 */
+export type IntegrationTypeState = 'ignore' | 'notify' | 'analyze';
+
+/** 读回归一：服务端未升级前存量行可能仍是布尔（true→notify、false→ignore）；未知值按缺省（undefined=目录默认） */
+export function normalizeTypeState(v: IntegrationTypeState | boolean | undefined): IntegrationTypeState | undefined {
+  if (v === true) return 'notify';
+  if (v === false) return 'ignore';
+  return v === 'ignore' || v === 'notify' || v === 'analyze' ? v : undefined;
+}
+
+/** 整表归一成字符串枚举（写回用）：存量布尔一并归一，未知值丢弃 */
+export function normalizeTypeStates(states: Record<string, IntegrationTypeState | boolean>): Record<string, IntegrationTypeState> {
+  const out: Record<string, IntegrationTypeState> = {};
+  for (const [k, v] of Object.entries(states)) {
+    const s = normalizeTypeState(v);
+    if (s) out[k] = s;
+  }
+  return out;
+}
+
 /** 订阅偏好（D54 §6.3）：缺行=全收；muted 列表整表替换 */
 export interface IntegrationPref {
   system: string;
@@ -44,8 +64,8 @@ export interface IntegrationPref {
   /** 旧口径（0015 前落库的类型静音表），仅为兼容存量行回读，界面写 type_states */
   muted_types: string[];
   muted_scopes: string[];
-  /** 类型开关三态：显式键=用户选择，缺键=按目录 default_push */
-  type_states: Record<string, boolean>;
+  /** 类型三态：显式键=用户选择，缺键=按目录 default_push。布尔值仅服务端未升级的存量行，读经 normalizeTypeState */
+  type_states: Record<string, IntegrationTypeState | boolean>;
   updated_at?: string;
 }
 
@@ -54,12 +74,17 @@ export async function fetchIntegrationPrefs(): Promise<IntegrationPref[]> {
   return data ?? [];
 }
 
+/** 整行覆盖保存（服务端 SetPrefReq：source_id 缺省/0=系统级偏好——非正数回 400，故 0 不带键） */
 export async function saveIntegrationPref(
   system: string,
-  p: { source_id: number; enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, boolean> },
+  p: { source_id?: number; enabled: boolean; muted_types: string[]; muted_scopes: string[]; type_states: Record<string, IntegrationTypeState | boolean> },
 ): Promise<IntegrationPref> {
-  const saved = await http.put<IntegrationPref>(`/integrations/prefs/${encodeURIComponent(system)}`, p);
-  if (saved?.source_id !== p.source_id) {
+  const { source_id, ...rest } = p;
+  const saved = await http.put<IntegrationPref>(
+    `/integrations/prefs/${encodeURIComponent(system)}`,
+    source_id ? { source_id, ...rest } : rest,
+  );
+  if ((saved?.source_id ?? 0) !== (source_id ?? 0)) {
     throw new Error('服务端返回的连接 ID 与当前连接不符，无法确认偏好已保存');
   }
   return saved;
@@ -73,6 +98,8 @@ export interface IntegrationTypeCap {
   default_push: boolean;
   /** 投递性质：actor=payload 点名（声明即可用）/ subscription=需订阅才有收件人 */
   delivery?: 'actor' | 'subscription';
+  /** 通知到达后允许补做自动分析的秒数（D55）：>0 离线积压在该窗口内重连后仍补做；0/缺省=只认实时推送 */
+  stale_secs?: number;
 }
 
 export interface IntegrationScopeKind {

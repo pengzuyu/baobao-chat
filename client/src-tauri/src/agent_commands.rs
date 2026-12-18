@@ -59,7 +59,9 @@ pub fn run_history(host: Host, run_id: String) -> Result<Value, String> {
 /// title 可选初始标题（IM embedded 会话来源名；缺省=「会话 n」占位，
 /// 前端首条用户消息后经 agent_rename 派生）。
 /// model=直达引用 p:<供应商ID>:<模型>；缺省=本地默认模型（2026-12-06 模型直连
-/// 后无公司默认档；2026-11-26 单档化：原档位参数退役，前端不再传档位键）
+/// 后无公司默认档；2026-11-26 单档化：原档位参数退役，前端不再传档位键）。
+/// unattended=无人值守（D55 通知自动分析；D35 定时任务同语义：工具面剔除 ask_user、
+/// 审批一律自动拒绝）；缺省 false，既有调用零变化
 #[tauri::command(async)]
 pub fn agent_start_session(
     host: Host,
@@ -70,13 +72,14 @@ pub fn agent_start_session(
     origin: Option<String>,
     conv_id: Option<String>,
     conv_type: Option<String>,
+    unattended: Option<bool>,
 ) -> Result<Value, String> {
     let sid = host.start_session(
         &workspace_id,
         &mode,
         model.as_deref(),
         title.as_deref(),
-        false,
+        unattended.unwrap_or(false),
         origin.as_deref(),
         conv_id.as_deref(),
         conv_type.as_deref(),

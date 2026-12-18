@@ -187,6 +187,9 @@ const BACKOFF_CAP_MS = 60_000; // 退避上限
 // 握手超时：插件 connect 在 Rust 侧无超时也不可取消——黑洞网络下 TCP SYN 重传可达
 // 75s（macOS keepinit），期间 UI 一直「连接中」进不了退避重试
 const HANDSHAKE_TIMEOUT_MS = 15_000;
+/** 握手被 401 拒的识别（插件 2.5.0 把 tungstenite 错误经 to_string 透传："HTTP error: 401 Unauthorized"）；
+ *  浏览器原生 WebSocket 拿不到握手状态码，dev 形态识别不了只能照旧退避重连 */
+const HANDSHAKE_UNAUTHORIZED = /^HTTP error: 401\b/;
 
 /** 计算第 attempt 次重连延迟：1s,2s,4s…上限 60s，叠加 ±30% 抖动 */
 function backoffDelay(attempt: number): number {
@@ -221,7 +224,7 @@ export class WsClient {
   onStateChange: ((status: WsStatus, attempt: number) => void) | null = null;
   /** 重连成功回调：立即执行增量同步 GET /sync（14 篇 §4.2） */
   onResync: (() => void) | null = null;
-  /** WS 认证失败（close code 4001）：交 auth 层登出 */
+  /** WS 认证失败（close code 4001 / 重连握手被 401 拒）：交 auth 层登出 */
   onAuthError: (() => void) | null = null;
   /** 未知事件 type 埋点（前向兼容，14 篇 §8） */
   onUnknownType: ((type: string) => void) | null = null;
@@ -286,12 +289,13 @@ export class WsClient {
     const onDisconnected = (code: number, reason: string) => {
       const failedPending = this.pending.size; // cleanup 清空前取数：并进断开详情条
       this.cleanup();
-      // 认证失败 4001：服务端关闭且不重连（14 篇 §2.1）
-      if (code === 4001) {
+      // 认证失败：4001=服务端显式关闭（14 篇 §2.1）；握手 401=重连被拒（账号已在其它设备登录后
+      // token 已吊销，D55 单设备在线）。两者都不重连——否则每次退避到点再撞一次 401，无限重连
+      if (code === 4001 || HANDSHAKE_UNAUTHORIZED.test(reason)) {
         pushLog({
           level: 'error',
           source: 'ws',
-          message: 'WS 认证失败被服务端关闭（code 4001），已触发登出',
+          message: code === 4001 ? 'WS 认证失败被服务端关闭（code 4001），已触发登出' : 'WS 握手被拒（HTTP 401），已触发登出',
           data: { code, reason, failed_pending: failedPending },
         });
         this.manualClosed = true;

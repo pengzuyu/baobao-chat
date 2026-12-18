@@ -26,14 +26,14 @@
  */
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { Alert, Button, Card, Checkbox, Flex, Form, Input, Typography } from 'antd';
+import { Alert, Button, Card, Checkbox, Flex, Form, Input, Typography, message } from 'antd';
 import type { InputRef } from 'antd';
 import { Navigate } from 'react-router-dom';
 import { errText, getErrorText } from '../../../shared/api/http';
 import { Logo } from '../../../shared/ui/Logo';
 import { ReadingPicker, hasMultiReading } from '../../../shared/ui/ReadingPicker';
 import { APP_NAME, COPYRIGHT, TAGLINE } from '../../../shared/brand';
-import { useAuthStore } from '../store/auth';
+import { takeLogoutNotice, useAuthStore } from '../store/auth';
 import { apiEmpnoPreview, apiRegister, apiSetupStatus, type RegisterResult, type UserCard } from '../api/auth';
 import { AccountPicker } from '../components/AccountPicker';
 import { authAccountsList, authAccountsRemove, authLoginPasswordGet, authLoginPasswordSet, type RememberedAccount } from '../bridge/accounts';
@@ -84,6 +84,12 @@ export function LoginPage() {
 
   const lockSecondsLeft = useLockCountdown(lockUntil);
   const locked = lockSecondsLeft > 0;
+
+  // 登出提示（D55 被踢下线）：logout 整页重载后在此弹一次（提示经 sessionStorage 带过来）
+  useEffect(() => {
+    const notice = takeLogoutNotice();
+    if (notice) message.warning(notice);
+  }, []);
 
   // 账号：受控文本 + 可选选中组织用户（手输工号/邮箱/手机号可直接登录，自动填充可感知）
   const [account, setAccount] = useState('');

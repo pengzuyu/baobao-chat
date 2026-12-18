@@ -11,12 +11,14 @@
  * - 列表项：kind 图标 + 标题 + digest + ×N 合并计数（同会话 10s 窗口聚合）+ 时间 + 未读点
  * - 点击路由（D03 §3.9 点击路由表）：mention/reply → 会话定位 seq 闪烁；apply → 会话；
  *   announcement → 全文弹层；agent_done → 工作台；integration → 单链接直开、多链接详情弹层
+ * - 系统通知卡（D55）：底部「让 Agent 分析 / 查看会话」+ 分析状态块，右上 ··· 改此类事件动作
+ *   （联动区见 components/IntegrationNotifActions；行内带交互控件，主区不是整行 button）
  * - 「全部已读」+ 分页加载更多（cursor）
  * - 六态：loading 骨架 / empty 按分组文案 / error 重试 / offline 显示本地已缓存项 /
  *   forbidden、degraded 不适用（通知列表无 7xxx/降级语义，登记）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Flex, Modal, Space, Typography, message, theme } from 'antd';
@@ -48,6 +50,7 @@ import { useNotifications, usePendingIntegrationInvites, useUnreadNotificationCo
 import { useImStore } from '../store/im';
 import { respondIntegrationInvite, type IntegrationInvite } from '../../settings/api/integrations';
 import { IntegrationConnectionsPanel } from '../../settings/components/IntegrationConnectionsPanel';
+import { IntegrationNotifActions, IntegrationNotifMore } from '../components/IntegrationNotifActions';
 
 /** 分组（按「要你干什么」）；kinds 空=全部。「待处理」「系统」是多个 kind 的并集 */
 type Group = 'all' | 'mention' | 'reply' | 'pending' | 'system' | 'announcement';
@@ -366,29 +369,10 @@ export function NotificationCenterPage() {
                     {items.map((item) => {
                       const Icon = KIND_ICON[item.kind] ?? Bell;
                       const unread = !item.readAt;
-                      return (
-                        <button
-                          type="button"
-                          key={item.id}
-                          data-testid="notif-item"
-                          data-kind={item.kind}
-                          onClick={() => onItemClick(item)}
-                          title="点击查看"
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 10,
-                            width: '100%',
-                            padding: '10px 14px',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                            background: unread ? token.colorPrimaryBg : 'transparent',
-                            border: 'none',
-                            borderTop: `1px solid ${token.colorSplit}`,
-                          }}
-                        >
-                          <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
-                          <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
+                      const rowBg = unread ? token.colorPrimaryBg : 'transparent';
+                      const rowBorderTop = `1px solid ${token.colorSplit}`;
+                      const content = (
+                        <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
                             <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                                 {KIND_LABEL[item.kind] ?? item.kind}
@@ -426,13 +410,65 @@ export function NotificationCenterPage() {
                                 {item.digest}
                               </Typography.Text>
                             ) : null}
-                          </span>
-                          {unread ? (
-                            <span
-                              aria-label="未读"
-                              style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
-                            />
-                          ) : null}
+                        </span>
+                      );
+                      const unreadDot = unread ? (
+                        <span
+                          aria-label="未读"
+                          style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                        />
+                      ) : null;
+                      const mainButtonStyle: CSSProperties = {
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        width: '100%',
+                        padding: '10px 14px',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                        background: 'transparent',
+                        border: 'none',
+                        color: 'inherit',
+                      };
+                      if (item.kind === 'integration') {
+                        // 系统通知（D54/D55）：行内还有「让 Agent 分析」与 ··· 等交互控件，主区不能是整行 button
+                        return (
+                          <div
+                            key={item.id}
+                            data-testid="notif-item"
+                            data-kind={item.kind}
+                            style={{ display: 'flex', alignItems: 'flex-start', background: rowBg, borderTop: rowBorderTop }}
+                          >
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <button type="button" onClick={() => onItemClick(item)} title="点击查看" style={mainButtonStyle}>
+                                <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
+                                {content}
+                              </button>
+                              {/* 联动区缩进对齐正文（14 内边距 + 16 图标 + 10 间距） */}
+                              <div style={{ padding: '0 14px 8px 40px' }}>
+                                <IntegrationNotifActions item={item} />
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 2, padding: '6px 10px 6px 0', flexShrink: 0 }}>
+                              {unreadDot}
+                              <IntegrationNotifMore item={item} />
+                            </div>
+                          </div>
+                        );
+                      }
+                      return (
+                        <button
+                          type="button"
+                          key={item.id}
+                          data-testid="notif-item"
+                          data-kind={item.kind}
+                          onClick={() => onItemClick(item)}
+                          title="点击查看"
+                          style={{ ...mainButtonStyle, background: rowBg, borderTop: rowBorderTop }}
+                        >
+                          <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
+                          {content}
+                          {unreadDot}
                         </button>
                       );
                     })}

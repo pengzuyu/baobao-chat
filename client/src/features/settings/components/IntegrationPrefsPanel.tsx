@@ -9,7 +9,7 @@
 
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Card, Input, List, Space, Switch, Typography } from 'antd';
+import { Alert, Card, Input, List, Segmented, Space, Switch, Typography } from 'antd';
 import { Webhook } from 'lucide-react';
 import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
@@ -18,11 +18,21 @@ import {
   fetchIntegrationIdentities,
   fetchIntegrationPrefs,
   fetchIntegrationSystems,
+  normalizeTypeState,
+  normalizeTypeStates,
   saveIntegrationPref,
   unbindIntegrationIdentity,
   type IntegrationPref,
   type IntegrationSource,
+  type IntegrationTypeState,
 } from '../api/integrations';
+
+/** 类型三态选项（D55）：「自动分析」项 title 点明代价 */
+const TYPE_STATE_OPTIONS: Array<{ value: IntegrationTypeState; label: string; title?: string }> = [
+  { value: 'ignore', label: '不通知' },
+  { value: 'notify', label: '仅通知' },
+  { value: 'analyze', label: '自动分析', title: '到达后在本机自动起一个 Agent 会话分析，会消耗模型额度' },
+];
 
 export function IntegrationPrefsPanel({ src }: { src: IntegrationSource }) {
   return (
@@ -191,7 +201,7 @@ function IntegrationPrefsCard({ src }: { src: IntegrationSource }) {
       enabled,
       muted_types: pref?.muted_types ?? [],
       muted_scopes: scopes,
-      type_states: states,
+      type_states: normalizeTypeStates(states),
       ...patch,
     })
       .then(() => qc.invalidateQueries({ queryKey: ['integration-prefs'] }))
@@ -243,9 +253,9 @@ function IntegrationPrefsCard({ src }: { src: IntegrationSource }) {
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px 16px' }}>
           {(caps?.types ?? []).map((t) => {
             // 订阅类（push/tag/…）payload 里没有「该通知谁」，订阅了开放订阅的连接才有收件人；
-            // 开关照常生效（wantsType 对所有事件都判）
+            // 三态照常生效（wantsType 对所有事件都判）
             const sub = t.delivery === 'subscription';
-            const on = states[t.type] ?? t.default_push;
+            const on = normalizeTypeState(states[t.type]) ?? (t.default_push ? 'notify' : 'ignore');
             const hint = [t.desc, sub ? '订阅类：订阅了开放订阅的连接后才会收到' : '']
               .filter(Boolean)
               .join('｜');
@@ -255,14 +265,16 @@ function IntegrationPrefsCard({ src }: { src: IntegrationSource }) {
                 title={hint || undefined}
                 style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
               >
-                <Switch
+                <Typography.Text style={{ fontSize: 12 }}>{t.label}</Typography.Text>
+                {/* 三态（D55）：总开关关闭时禁用并保留原值，重开即恢复 */}
+                <Segmented
                   size="small"
-                  checked={on}
-                    disabled={busy}
-                    onChange={(v) => save({ type_states: { ...states, [t.type]: v } })}
+                  value={on}
+                  disabled={busy || !enabled}
+                  onChange={(v) => save({ type_states: { ...states, [t.type]: v as IntegrationTypeState } })}
+                  options={TYPE_STATE_OPTIONS}
                   data-testid={`integration-pref-type-${t.type}`}
                 />
-                <Typography.Text style={{ fontSize: 12 }}>{t.label}</Typography.Text>
               </span>
             );
           })}

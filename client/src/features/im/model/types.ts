@@ -390,6 +390,12 @@ export interface NotificationMeta {
   scope?: Record<string, string>;
   links?: Array<{ label?: string; url: string }>;
   event_id?: string;
+  /** 到达后动作（D55）：analyze=通知并自动分析——仅类型配成「自动分析」的通知带，执行器据此起会话 */
+  action?: 'analyze';
+  /** 通知到达后允许补做自动分析的秒数：>0 离线积压在该窗口内重连后仍补做；0/缺省=只认实时推送 */
+  stale_secs?: number;
+  /** 来源连接 id（偏好按连接存；0/缺省=系统级） */
+  source_id?: number;
 }
 
 /** 通知中心列表项（API-IM-14 REST camel） */
@@ -411,7 +417,8 @@ export interface NotificationItem {
   meta?: NotificationMeta;
 }
 
-/** notification.new 推送（D03 §5.3 snake；合并命中时 count 为合并后值，真值经 REST 回读） */
+/** notification.new 推送（D03 §5.3 snake；合并命中时 count 为合并后值，真值经 REST 回读）。
+ *  meta 与列表项 NotificationItem.meta 同内容（D55 起随推送下发，客户端据此判动作/时效）；dedup_group=聚合维度 */
 export interface NotificationPushPayload {
   id: string;
   kind: NotificationKind;
@@ -420,4 +427,6 @@ export interface NotificationPushPayload {
   digest?: string;
   count: number;
   ts: number;
+  meta?: NotificationMeta;
+  dedup_group?: string;
 }

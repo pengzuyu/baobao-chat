@@ -12,11 +12,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Card, List, Select, Space, Switch, Typography } from 'antd';
-import { Volume2, Webhook } from 'lucide-react';
+import { Alert, Card, InputNumber, List, Select, Space, Switch, Typography } from 'antd';
+import { Bot, Volume2, Webhook } from 'lucide-react';
 import { ApiError, getErrorText, errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { fetchNotifyPref, patchNotifyPref, type NotifyPref } from '../api/notifyPref';
+import { useNotifAutomation, type AutomationSettings } from '../../agent/bridge/notificationAutomation';
 import { useVoicePref } from '../../../shared/voice/voicePref';
 import { useVoicePacksSync, playVoice } from '../../../shared/voice/playVoice';
 import { VOICE_EVENTS, VOICE_EVENT_LABELS, voiceDeclOf } from '../../../shared/voice/voicePack';
@@ -155,8 +156,104 @@ export function NotificationSettingsPage() {
 
       <VoiceCard />
 
+      <AutomationCard />
+
       <IntegrationPointerCard />
     </div>
+  );
+}
+
+/** 分析会话档位（无人值守下三档只剩「自动放行范围」的含义：要审批的一律自动拒绝） */
+const AUTOMATION_MODES: Array<{ value: AutomationSettings['mode']; label: string; desc: string }> = [
+  { value: 'ask', label: '只读分析（推荐）', desc: '只读取信息、给出结论，不改动任何东西（写入/命令类操作无人值守即拒绝）' },
+  { value: 'auto-edit', label: '自主', desc: '读写文件、执行命令自动放行；危险命令、触人操作需审批——无人值守下审批即拒绝' },
+  { value: 'full-auto', label: '完全控制', desc: '自主档基础上，项目与工作空间之外的读取也放行；危险命令与触人操作仍需审批——无人值守下审批即拒绝' },
+];
+
+/** 通知自动分析卡（D55，设备级 localStorage）：档位 / 同时分析上限 / 每日上限 */
+function AutomationCard() {
+  const { mode, maxConcurrent, dailyLimit, update } = useNotifAutomation();
+  const modeDesc = AUTOMATION_MODES.find((m) => m.value === mode)?.desc ?? '';
+  const rows: Array<{ key: string; name: string; desc: string; control: ReactNode }> = [
+    {
+      key: 'mode',
+      name: '分析会话模式',
+      desc: `${modeDesc}。档位随会话走：之后在该会话里人工续聊同样生效`,
+      control: (
+        <Select
+          size="small"
+          style={{ width: 200 }}
+          value={mode}
+          data-testid="notif-automation-mode"
+          onChange={(v) => update({ mode: v })}
+          options={AUTOMATION_MODES.map(({ value, label }) => ({ value, label }))}
+        />
+      ),
+    },
+    {
+      key: 'concurrency',
+      name: '同时分析上限',
+      desc: '超出的通知排队，等某个分析会话结束再开始',
+      control: (
+        <InputNumber
+          size="small"
+          min={1}
+          max={5}
+          value={maxConcurrent}
+          data-testid="notif-automation-concurrency"
+          onChange={(v) => update({ maxConcurrent: Number(v) })}
+        />
+      ),
+    },
+    {
+      key: 'daily',
+      name: '每日自动分析上限',
+      desc: '只计自动触发（起会话即计）；通知卡上手动「让 Agent 分析」不受限',
+      control: (
+        <InputNumber
+          size="small"
+          min={1}
+          max={500}
+          value={dailyLimit}
+          data-testid="notif-automation-daily"
+          onChange={(v) => update({ dailyLimit: Number(v) })}
+        />
+      ),
+    },
+  ];
+  return (
+    <Card
+      size="small"
+      style={{ marginTop: 16 }}
+      data-testid="notif-automation-card"
+      title={
+        <Space size={6}>
+          <Bot size={15} aria-hidden />
+          通知自动分析
+        </Space>
+      }
+    >
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        把某类系统通知配成「自动分析」后（外部系统管理 → 连接 → 我收哪些事件），通知到达即在本机起一个
+        Agent 会话分析，会消耗模型额度；未配置的类型不会有任何自动行为。
+      </Typography.Text>
+      <List
+        style={{ marginTop: 8 }}
+        size="small"
+        split
+        dataSource={rows}
+        renderItem={(row) => (
+          <List.Item key={row.key} actions={[row.control]}>
+            <div>
+              <div>{row.name}</div>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {row.desc}
+              </Typography.Text>
+            </div>
+          </List.Item>
+        )}
+      />
+    </Card>
   );
 }
 

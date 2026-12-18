@@ -328,8 +328,9 @@ interface AgentState {
    *  title 可选初始标题——IM embedded 来源名「与xxx的对话」/「xxx · 群聊」；
    *  origin 场景来源（2026-11-23）：embedded 专用，runtime 注入场景段；
    *  model 三态（2026-11-26 单档化）：缺省=跟随本地常用模型（含失效自愈）/
-   *  null=显式默认模型 / 字符串=直达引用 p:<id>:<model> */
-  createSession: (opts?: { workspace?: string; mode?: PermissionMode; model?: string | null; title?: string; origin?: import('../bridge/types').SessionOriginInfo }) => Promise<import('../bridge/types').AgentSessionMeta>;
+   *  null=显式默认模型 / 字符串=直达引用 p:<id>:<model>；
+   *  unattended 无人值守（D55 通知自动分析专用，缺省 false）：审批自动拒绝、不可提问 */
+  createSession: (opts?: { workspace?: string; mode?: PermissionMode; model?: string | null; title?: string; origin?: import('../bridge/types').SessionOriginInfo; unattended?: boolean }) => Promise<import('../bridge/types').AgentSessionMeta>;
   /** 手动重命名（2026-11-24 行内编辑提交；RT 落库回最终标题——显式名不受
    *  首条消息占位派生覆盖） */
   renameSessionTitle: (sessionId: string, title: string) => Promise<void>;
@@ -1300,7 +1301,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // origin 场景来源（2026-11-23）：embedded 会话带 IM 来源，runtime 注入场景段
     // mode 权限档：缺省=默认档自主（工作台与 IM embedded 日常对话均走缺省，
     // 2026-12-01 起 embedded 不再固定 ask）
-    const meta = await bridge.startSession(opts?.workspace ?? '', opts?.mode ?? DEFAULT_PERMISSION_MODE, model, opts?.title, opts?.origin);
+    const meta = await bridge.startSession(opts?.workspace ?? '', opts?.mode ?? DEFAULT_PERMISSION_MODE, model, opts?.title, opts?.origin, opts?.unattended);
     set((s) => ({
       createError: null,
       // 同 id 去重：session.ready 的 UNT 镜像若先于本命令返回到达，会按未知会话

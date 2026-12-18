@@ -43,6 +43,7 @@ import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
 import { recheckOnLogin } from '../features/settings/updater';
 import { UpdateAvailableModal } from '../features/settings/components/UpdateAvailableModal';
 import { useAgentStore } from '../features/agent/store/agent';
+import { bindOpenSession } from '../features/agent/bridge/notificationAutomation';
 import { PluginNavLayer } from '../features/eco/ui/PluginNavLayer';
 import { ViewIcon } from '../features/eco/ui/ViewIcon';
 import {
@@ -136,6 +137,11 @@ export function MainLayout() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, [navigate]);
+
+  // D55 通知自动分析执行器（纯模块拿不到 useNavigate）：注入「打开分析会话」=工作台会话路由
+  useEffect(() => {
+    bindOpenSession((sid) => navigate(`/agent/s/${sid}`));
   }, [navigate]);
 
   // 登录后更新补查（2026-11-29 拍板「登录后+启动双时机」）：兜住启动 3s 首查网络

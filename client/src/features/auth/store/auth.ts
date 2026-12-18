@@ -272,6 +272,33 @@ export function installHttpAuthBridge(): void {
   setUserScopedUidProvider(() => useAuthStore.getState().user?.uid ?? '');
 }
 
+/** 跨整页重载携带的登出提示（sessionStorage：随标签页，登录页取出即清） */
+const LOGOUT_NOTICE_KEY = 'bbc-logout-notice';
+
+/**
+ * 带提示的登出（D55 单设备在线被踢）：logout 以整页重载收尾，当场 toast 会被冲掉——
+ * 提示先落 sessionStorage，登录页挂载时 takeLogoutNotice 取出弹 message.warning。清理链不变
+ */
+export function logoutWithNotice(text: string): Promise<void> {
+  try {
+    sessionStorage.setItem(LOGOUT_NOTICE_KEY, text);
+  } catch {
+    /* 隐私模式/被禁：提示降级为无 */
+  }
+  return useAuthStore.getState().logout();
+}
+
+/** 登录页取回登出提示（一次性） */
+export function takeLogoutNotice(): string | null {
+  try {
+    const text = sessionStorage.getItem(LOGOUT_NOTICE_KEY);
+    if (text) sessionStorage.removeItem(LOGOUT_NOTICE_KEY);
+    return text;
+  } catch {
+    return null;
+  }
+}
+
 let restoreStarted = false;
 
 /**

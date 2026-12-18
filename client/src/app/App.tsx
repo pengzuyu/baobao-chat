@@ -56,6 +56,9 @@ import { StickersPage } from '../features/admin/pages/StickersPage';
 import { AuditPage } from '../features/admin/pages/AuditPage';
 import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
+import { logoutWithNotice } from '../features/auth/store/auth';
+import { onPush as onNotifAutomationPush, resync as resyncNotifAutomation } from '../features/agent/bridge/notificationAutomation';
+import type { NotificationPushPayload } from '../features/im/model/types';
 import { MainLayout } from './MainLayout';
 import { ComingSoon } from '../shared/ui/ComingSoon';
 import { SettingsLayout } from '../features/settings/pages/SettingsLayout';
@@ -174,7 +177,6 @@ function useGlobalToast(): void {
 function useWsLifecycle(): void {
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
-  const logout = useAuthStore((s) => s.logout);
   const refreshPerms = useAuthStore((s) => s.refreshPerms);
   const setMyUid = useImStore((s) => s.setMyUid);
   const queryClient = useQueryClient();
@@ -187,12 +189,29 @@ function useWsLifecycle(): void {
   useEffect(() => {
     bindWsToConnectionStore();
     // 重连成功 → 精准失效 IM 缓存并触发重拉（正式版走 GET /sync 增量落库）
-    wsClient.onResync = () => queryClient.invalidateQueries({ queryKey: ['im'] });
-    wsClient.onAuthError = () => logout(); // WS 4001：强制下线（14 篇 §2.1）
+    wsClient.onResync = () => {
+      void queryClient.invalidateQueries({ queryKey: ['im'] });
+      // D55：离线期间到达的系统通知按时效补做自动分析（登录首连同样经这里）
+      void resyncNotifAutomation();
+    };
+    // 被踢下线（D55 单设备在线）：WS 4001 / 重连握手被 401 拒 → 既有登出链 + 提示。
+    // logout 整页重载会冲掉当场 toast，故提示另经 logoutWithNotice 带到登录页再弹一次
+    const kicked = () => {
+      window.dispatchEvent(new CustomEvent('bbc:toast', { detail: '账号已在其它设备登录' }));
+      void logoutWithNotice('账号已在其它设备登录');
+    };
+    wsClient.onAuthError = kicked;
     // 通知中心（D03 §3.9 PIM-09）：notification.new → 通知域失效（列表各分组 + 铃铛红点）。
-    // 绑定在应用壳层：任何页面（含 /im/notifications 自身）收到推送都即时刷新
-    const offNotification = wsClient.on('notification.new', () => {
+    // 绑定在应用壳层：任何页面（含 /im/notifications 自身）收到推送都即时刷新。
+    // 先交 D55 执行器：带 action=analyze 的系统通知按实时路径起分析会话（推送本身=在线）
+    const offNotification = wsClient.on<NotificationPushPayload>('notification.new', (payload) => {
+      onNotifAutomationPush(payload);
       void queryClient.invalidateQueries({ queryKey: ['im', 'notifications'] });
+    });
+    // 服务端踢线推送（账号在其它设备登录）：先断 WS 止住重连，再走登出链
+    const offForceLogout = wsClient.on('force.logout', () => {
+      wsClient.disconnect();
+      kicked();
     });
     // Agent 任务终态跨端通知（14 篇 §3.3 OQ-C32）：其它端上报的 run 完成 →
     // 系统通知触达；本端刚上报过的 run 自滤（本地通知已负责，防双响）。
@@ -222,10 +241,11 @@ function useWsLifecycle(): void {
       wsClient.onResync = null;
       wsClient.onAuthError = null;
       offNotification();
+      offForceLogout();
       offAgentTask();
       offPermChanged();
     };
-  }, [logout, queryClient, refreshPerms]);
+  }, [queryClient, refreshPerms]);
 
   // 截图（2026-12-09）：全局快捷键 shot://hotkey → 抓屏开覆盖窗；覆盖窗完成 shot://done
   // → 广播给当前会话输入框插卡（无人消费=只在剪贴板，toast 提示）。绑定在壳层：
