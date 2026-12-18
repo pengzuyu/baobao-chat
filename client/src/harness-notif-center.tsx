@@ -71,8 +71,10 @@ const item = (id: string, kind: string, title: string, extra: Record<string, unk
 const envelope = (data: unknown) =>
   new Response(JSON.stringify({ code: 0, data }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 let inviteAccepted = false;
+let deletedSource = 0;
 const invitePosts: string[] = [];
 const prefPuts: string[] = [];
+const deleteCalls: string[] = [];
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const u = new URL(url, window.location.href);
@@ -116,6 +118,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     inviteAccepted = JSON.parse(String(init.body ?? '{}')).accept === true;
     invitePosts.push(String(init.body));
     return envelope({ id: 77, state: inviteAccepted ? 'accepted' : 'rejected' });
+  }
+  // 删除连接（S13）：记一次 DELETE，之后列表里不再有这条
+  if (/\/integrations\/sources\/\d+$/.test(p) && init?.method === 'DELETE') {
+    deleteCalls.push(`${init.method} ${p}`);
+    deletedSource = Number(p.split('/').pop());
+    return envelope({ ok: true });
   }
   if (p.endsWith('/integrations/sources')) {
     return envelope([
@@ -181,7 +189,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         subscribed: false,
         invite_pending: false,
       },
-    ]);
+    ].filter((s) => s.id !== deletedSource));
   }
   if (p.endsWith('/integrations/identities')) return envelope([{ system: 'gitlab', external_id: '1024', external_name: 'me' }]);
   if (p.endsWith('/integrations/prefs')) return envelope([]);
@@ -357,6 +365,53 @@ async function runAll() {
   const s11 = gone && invitePosts.length === 1 && invitePosts[0].includes('"accept":true') && tabLabel('pending').includes('1');
   log(`S11 点接受：POST 一次 · 邀请区消失 · 「待处理」带数降为 1 ${ok(s11)}（posts=${JSON.stringify(invitePosts)} pending=${tabLabel('pending')}）`);
 
+
+  // S12 新布局：分类导航在左栏（nav 内按钮）、顶部不再有分段控件；内容区铺满（宽度≈页宽-左栏）
+  clickSegment('integrations');
+  await until(() => !!document.querySelector('[data-testid="integration-sources"]'));
+  await sleep(150);
+  const nav = document.querySelector('nav[aria-label="通知分类"]') as HTMLElement | null;
+  const page = document.querySelector('[data-testid="notif-page"]') as HTMLElement | null;
+  const content = document.querySelector('[data-testid="integration-sources"]')?.parentElement as HTMLElement | null;
+  const navBtns = nav?.querySelectorAll('button[data-testid^="notif-tab-"]').length ?? 0;
+  const pageW = page?.getBoundingClientRect().width ?? 0;
+  const contentW = content?.getBoundingClientRect().width ?? 0;
+  const s12 =
+    !!nav && navBtns === 7 && !document.querySelector('.ant-segmented') &&
+    pageW > 0 && contentW > pageW * 0.7 && (content?.getBoundingClientRect().left ?? 0) > 100;
+  log(`S12 布局：左栏 nav 7 项 · 无顶部分段 · 内容区 ${Math.round(contentW)}/${Math.round(pageW)} 铺满 ${ok(s12)}`);
+
+  // S13 删除连接：我建的（can_manage）抽屉有「删除连接」→ 确认弹层 → DELETE /sources/3011 → 卡片消失、「我创建的」计数降 0
+  openCard(3011);
+  await until(() => !!document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-delete-btn"]'));
+  await sleep(100);
+  document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-delete-btn"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  await until(() => !!document.querySelector('[data-testid="integration-delete-modal"]'));
+  await sleep(150);
+  const modalText = document.querySelector('[data-testid="integration-delete-modal"]')?.textContent ?? '';
+  const okBtn = document.querySelector('[data-testid="integration-delete-modal"] .ant-btn-dangerous') as HTMLElement | null;
+  const s13a = modalText.includes('删除') && modalText.includes('不可恢复') && !!okBtn;
+  log(`S13a 点「删除连接」→ 确认弹层写明影响与不可恢复、危险色确认钮 ${ok(s13a)}`);
+  okBtn?.click();
+  await until(() => deleteCalls.length === 1);
+  await until(() => !document.querySelector('[data-source-id="3011"]'));
+  await sleep(200);
+  const mineCnt = (document.querySelector('[data-testid="integration-group-mine"] .ant-tag')?.textContent ?? '').trim();
+  const s13b =
+    deleteCalls[0] === 'DELETE /integrations/sources/3011' &&
+    !document.querySelector('[data-source-id="3011"]') &&
+    !document.querySelector('.ant-drawer-open') &&
+    mineCnt === '0' &&
+    !!document.querySelector('[data-source-id="3012"]') && !!document.querySelector('[data-source-id="3013"]');
+  log(`S13b 确认删除：DELETE 一次 · 卡片消失 · 抽屉关闭 · 「我创建的」降为 0 · 其余两张不受影响 ${ok(s13b)}（${deleteCalls[0]} mine=${mineCnt}）`);
+
+  // S14 非创建者（can_manage=false）抽屉无删除入口
+  openCard(3012);
+  await until(() => !!document.querySelector('[data-testid="integration-source-drawer"] [data-testid="integration-pref-type-pushed"]'));
+  await sleep(100);
+  const s14 = !inDrawer('[data-testid="integration-delete-btn"]') && deleteCalls.length === 1;
+  log(`S14 非创建者的连接：无「删除连接」入口 ${ok(s14)}`);
+  closeDrawer();
 
   log(window.__errs.length ? `页面错误：${JSON.stringify(window.__errs.slice(0, 3))}` : '页面无运行时错误');
   document.title = 'DONE';

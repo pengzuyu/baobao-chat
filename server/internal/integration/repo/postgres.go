@@ -181,6 +181,28 @@ func (p *Postgres) SetSourceEnabled(ctx context.Context, tenantID int64, id int6
 	return nil
 }
 
+// DeleteSource 删除连接及关联（单事务：先锁主行，再按 tenant+source 清关联，删主行）
+func (p *Postgres) DeleteSource(ctx context.Context, tenantID int64, id int64) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	tag, err := tx.Exec(ctx, `DELETE FROM public.integration_sources WHERE tenant_id=$1 AND id=$2`, tenantID, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	for _, table := range []string{"integration_subscriptions", "integration_audience_grants", "integration_prefs", "integration_events"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM public.`+table+` WHERE tenant_id=$1 AND source_id=$2`, tenantID, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 const identCols = `tenant_id, user_id::text, system, external_id, external_name, verified_at, created_at, updated_at`
 
 func scanIdentity(row pgx.Row) (*Identity, error) {

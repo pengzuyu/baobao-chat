@@ -364,6 +364,8 @@ type Service interface {
 	UpdateAudience(ctx context.Context, tenantID int64, operatorID string, id int64, req SetAudienceReq) (*SourceDTO, error)
 	RotateSecret(ctx context.Context, tenantID int64, operatorID string, id int64) (*SourceSecretResp, error)
 	SetSourceEnabled(ctx context.Context, tenantID int64, operatorID string, id int64, enabled bool) error
+	// DeleteSource 删除连接（创建者或管理员）：级联清订阅/邀请/偏好/事件，保留身份绑定与历史通知
+	DeleteSource(ctx context.Context, tenantID int64, operatorID string, id int64) error
 	// SetSubscribable 开放/关闭订阅（创建者或管理员）
 	SetSubscribable(ctx context.Context, tenantID int64, operatorID string, id int64, open bool) (*SourceDTO, error)
 	TestEvent(ctx context.Context, tenantID int64, operatorID string, id int64) (*IngestResult, error)

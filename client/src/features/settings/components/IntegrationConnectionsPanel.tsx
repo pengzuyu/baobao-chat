@@ -6,8 +6,8 @@
  * 改受众/轮换/启停/试推只限创建者或管理员（can_manage）。受众只是可见性，投递收件人
  * 仍由事件 actors 经身份映射得出（红线 1 不变）。
  * - 2026-12-17 用户拍板「直接是外部系统管理，每个连接按卡片呈现」：列表按关系分组
- *   （我订阅的 / 我创建的 / 分享给我·可订阅，组头带数；分组网格 minmax(300px,1fr)——外层 antd
- *   Space vertical 的 item 默认不拉伸，要显式 styles.item 撑满，否则卡片缩成内容宽度偏在左边），
+ *   （我订阅的 / 我创建的 / 分享给我·可订阅，组头带数）；2026-12-18 改横向一行卡片铺满内容区，
+ *   名称在左、状态标与订阅钮在右，扫读一行一条；
  *   卡片只做入口——点开右侧抽屉里
  *   配这条连接：我收哪些事件（个人通知设置，按连接隔离 0018）/ 谁能访问（受众名单、
  *   待接受的邀请、已订阅的人）/ 接入信息 / 管理操作（开放订阅、启停、试推、统计、分享、轮换）
@@ -16,6 +16,7 @@
  * - 统计：近 7 天事件数 / 投递 / 未绑定丢弃 + 最近事件
  * - 订阅（0017）：创建者开「开放订阅」→ 全公司可发现、自己订自己收；受众里被点名的部门
  *   要先在通知中心置顶的「待处理的邀请」里接受，接受前这条连接对部门成员不显也不投（uid 受众直接生效）
+ * - 删除（2026-12-18）：创建者或管理员可删连接（级联清订阅/邀请/偏好/事件，保留身份绑定与历史通知）
  * 六态：loading 文本 / error 重试 / empty「还没有连接」
  */
 
@@ -50,6 +51,7 @@ import {
   RefreshCw,
   Send,
   Share2,
+  Trash2,
   Users,
   Webhook,
   Wrench,
@@ -60,6 +62,7 @@ import { fetchAllDirectoryUsers, fetchOrgTree } from '../../contacts/api/contact
 import type { DeptNode } from '../../admin/api/admin';
 import {
   createIntegrationSource,
+  deleteIntegrationSource,
   fetchIntegrationSourceStats,
   setIntegrationAudience,
   setIntegrationSubscribable,
@@ -109,13 +112,6 @@ function labelOf(src: IntegrationSource): string {
   return src.upstream_scope ? `${src.system} · ${src.upstream_scope}` : src.system;
 }
 
-/** 受众文案：谁能在这个页面看到这条连接（不是谁能收到通知——那由 payload 的 actors 决定） */
-function audienceText(src: IntegrationSource): string {
-  if (src.audience_mode !== 'refs') return '全公司可见';
-  if (!src.audience_refs.length) return '仅自己可见';
-  return `仅指定 ${src.audience_refs.length} 个受众可见`;
-}
-
 /** 我能看见的连接（本面板与详情抽屉共用一份缓存） */
 export function useIntegrationSources(enabled = true) {
   return useQuery({ queryKey: ['integration-sources'], queryFn: fetchIntegrationSources, enabled });
@@ -129,6 +125,8 @@ export function IntegrationConnectionsPanel() {
   const [statsFor, setStatsFor] = useState<IntegrationSource | null>(null);
   const [shareFor, setShareFor] = useState<IntegrationSource | null>(null);
   const [detailFor, setDetailFor] = useState<IntegrationSource | null>(null);
+  /** 删除确认中的连接 id（只对 can_manage 的连接出按钮） */
+  const [deleteFor, setDeleteFor] = useState<IntegrationSource | null>(null);
   const [accountsOpen, setAccountsOpen] = useState(false);
   const [busy, setBusy] = useState('');
 
@@ -198,6 +196,19 @@ export function IntegrationConnectionsPanel() {
         return invalidate();
       })
       .catch((e) => message.error(errText(e, '操作失败')))
+      .finally(() => setBusy(''));
+  };
+
+  const doDelete = (src: IntegrationSource) => {
+    setBusy(`delete:${src.id}`);
+    void deleteIntegrationSource(src.id)
+      .then(() => {
+        message.success(`已删除连接「${labelOf(src)}」`);
+        setDeleteFor(null);
+        if (detailFor?.id === src.id) setDetailFor(null);
+        return invalidate();
+      })
+      .catch((e) => message.error(errText(e, '删除失败')))
       .finally(() => setBusy(''));
   };
 
@@ -291,7 +302,25 @@ export function IntegrationConnectionsPanel() {
         onSubscribe={(on) => detailFor && doSubscribe(detailFor, on)}
         onSubscribable={(open) => detailFor && doSubscribable(detailFor, open)}
         onShowAccounts={() => setAccountsOpen(true)}
+        onDelete={() => detailFor && setDeleteFor(detailFor)}
       />
+      <Modal
+        open={!!deleteFor}
+        title="删除这条连接？"
+        onCancel={() => setDeleteFor(null)}
+        okText="删除"
+        okButtonProps={{ danger: true, loading: busy === `delete:${deleteFor?.id}` }}
+        onOk={() => deleteFor && doDelete(deleteFor)}
+        data-testid="integration-delete-modal"
+      >
+        <Typography.Paragraph>
+          将删除「{deleteFor ? labelOf(deleteFor) : ''}」及其订阅、邀请和事件偏好设置。外部系统用旧 Secret 推送将被拒绝，且不可恢复。
+        </Typography.Paragraph>
+        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
+          账号绑定与历史通知保留。如只是暂停推送，用「管理」里的启用开关即可。
+        </Typography.Paragraph>
+      </Modal>
+
       {/* 账号绑定弹层：外部系统点名到我（被加检视人/@我）要靠它把上游账号对到平台账号 */}
       <Modal
         open={accountsOpen}
@@ -399,7 +428,7 @@ function SourceGroup(props: {
   const color = props.testid === 'subscribed' ? 'green' : props.testid === 'mine' ? 'blue' : 'default';
   return (
     <div data-testid={`integration-group-${props.testid}`}>
-      <Flex align="center" gap={8} wrap style={{ padding: '2px 0 8px' }}>
+      <Flex align="baseline" gap={8} style={{ padding: '10px 0 6px' }}>
         <Typography.Text strong>{props.title}</Typography.Text>
         <Tag color={color} style={{ marginInlineEnd: 0 }}>
           {props.count}
@@ -408,18 +437,10 @@ function SourceGroup(props: {
           {props.hint}
         </Typography.Text>
       </Flex>
-      {props.children != null && props.count > 0 ? (
-        <div
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))',
-            gap: 12,
-          }}
-        >
-          {props.children}
-        </div>
+      {props.count > 0 ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>{props.children}</div>
       ) : (
-        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', padding: '2px 0 8px' }}>
+        <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', padding: '2px 0 6px' }}>
           暂无
         </Typography.Text>
       )}
@@ -427,11 +448,12 @@ function SourceGroup(props: {
   );
 }
 
-/** 连接卡片（入口）：点开看详情与配置；订阅钮留在卡上——「分享给我/可订阅」组的人第一步就是订阅 */
+/** 连接卡片（入口，横向一行）：图标 + 名称/实例 | 状态标 | 可见范围 · 订阅钮；点开抽屉配置 */
 function SourceCard(props: { src: IntegrationSource; busy: string; onOpen: () => void; onSubscribe: (on: boolean) => void }) {
   const { src, busy } = props;
-  const Icon = (SYSTEM_ICONS[src.system] ?? SYSTEM_ICONS.gitlab).icon;
-  const tint = (SYSTEM_ICONS[src.system] ?? SYSTEM_ICONS.gitlab).tint;
+  const fallback = SYSTEM_ICONS.gitlab;
+  const Icon = (SYSTEM_ICONS[src.system] ?? fallback).icon;
+  const tint = (SYSTEM_ICONS[src.system] ?? fallback).tint;
   return (
     <Card
       size="small"
@@ -439,14 +461,14 @@ function SourceCard(props: { src: IntegrationSource; busy: string; onOpen: () =>
       onClick={props.onOpen}
       data-testid="integration-source-card"
       data-source-id={src.id}
-      styles={{ body: { padding: '12px 14px' } }}
+      styles={{ body: { padding: '10px 14px' } }}
     >
-      <Flex align="center" gap={10}>
+      <Flex align="center" gap={12}>
         <span
           aria-hidden
           style={{
-            width: 34,
-            height: 34,
+            width: 36,
+            height: 36,
             borderRadius: 8,
             flexShrink: 0,
             display: 'inline-flex',
@@ -463,45 +485,39 @@ function SourceCard(props: { src: IntegrationSource; busy: string; onOpen: () =>
             {labelOf(src)}
           </Typography.Text>
           <Typography.Text type="secondary" ellipsis style={{ display: 'block', fontSize: 12 }}>
-            {src.instance || '未填实例地址'}
+            {src.instance || '未填实例地址'} · {src.audience_mode === 'refs' ? `仅指定 ${src.audience_refs.length} 个受众可见` : '全公司可见'}
           </Typography.Text>
         </div>
-        <ChevronRight size={16} aria-hidden style={{ color: 'var(--bbc-text-tertiary)', flexShrink: 0 }} />
-      </Flex>
-      <Space size={[4, 6]} wrap style={{ marginTop: 10 }}>
-        <Tag color={src.enabled ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
-          {src.enabled ? '启用中' : '已停用'}
-        </Tag>
-        {src.mine ? (
-          <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-            我创建的
+        <Space size={4} wrap style={{ flexShrink: 0 }}>
+          <Tag color={src.enabled ? 'green' : 'default'} style={{ marginInlineEnd: 0 }}>
+            {src.enabled ? '启用中' : '已停用'}
           </Tag>
-        ) : src.creator_uid ? (
-          <Tag style={{ marginInlineEnd: 0 }}>他人分享</Tag>
-        ) : (
-          <Tag color="purple" style={{ marginInlineEnd: 0 }}>
-            平台级
-          </Tag>
-        )}
-        {src.subscribed ? (
-          <Tag color="green" style={{ marginInlineEnd: 0 }}>
-            已订阅
-          </Tag>
-        ) : src.subscribable ? (
-          <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
-            可订阅
-          </Tag>
-        ) : null}
-        {src.invite_pending ? (
-          <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-            待接受
-          </Tag>
-        ) : null}
-      </Space>
-      <Flex align="center" justify="space-between" gap={8} style={{ marginTop: 10 }}>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          {src.audience_mode === 'refs' ? audienceText(src) : '全公司可见'}
-        </Typography.Text>
+          {src.mine ? (
+            <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+              我创建的
+            </Tag>
+          ) : src.creator_uid ? (
+            <Tag style={{ marginInlineEnd: 0 }}>他人分享</Tag>
+          ) : (
+            <Tag color="purple" style={{ marginInlineEnd: 0 }}>
+              平台级
+            </Tag>
+          )}
+          {src.subscribed ? (
+            <Tag color="green" style={{ marginInlineEnd: 0 }}>
+              已订阅
+            </Tag>
+          ) : src.subscribable ? (
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>
+              可订阅
+            </Tag>
+          ) : null}
+          {src.invite_pending ? (
+            <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+              待接受
+            </Tag>
+          ) : null}
+        </Space>
         {src.subscribable || src.subscribed ? (
           <Button
             size="small"
@@ -513,10 +529,12 @@ function SourceCard(props: { src: IntegrationSource; busy: string; onOpen: () =>
               props.onSubscribe(!src.subscribed);
             }}
             data-testid="integration-subscribe-btn"
+            style={{ flexShrink: 0 }}
           >
             {src.subscribed ? '退订' : '订阅'}
           </Button>
         ) : null}
+        <ChevronRight size={16} aria-hidden style={{ color: 'var(--bbc-text-tertiary)', flexShrink: 0 }} />
       </Flex>
     </Card>
   );
@@ -580,6 +598,7 @@ function SourceDetailDrawer(props: {
   onSubscribe: (on: boolean) => void;
   onSubscribable: (open: boolean) => void;
   onShowAccounts: () => void;
+  onDelete: () => void;
 }) {
   const { src, busy } = props;
   const url = src ? ingressUrl(src.system) : '';
@@ -748,6 +767,10 @@ function SourceDetailDrawer(props: {
                       退订
                     </Button>
                   ) : null}
+                  <Button size="small" danger variant="text" onClick={props.onDelete} data-testid="integration-delete-btn">
+                    <Trash2 size={14} />
+                    删除连接
+                  </Button>
                 </Space>
               </Space>
             </DetailSection>

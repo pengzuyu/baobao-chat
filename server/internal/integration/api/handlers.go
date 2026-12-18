@@ -35,6 +35,7 @@ func RegisterRoutes(mux *http.ServeMux, authed func(http.HandlerFunc) http.Handl
 	mux.Handle("PUT /api/v1/integrations/sources/{id}/audience", authed(handleSetAudience(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/rotate-secret", authed(handleRotateSecret(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/enabled", authed(handleSetEnabled(svc)))
+	mux.Handle("DELETE /api/v1/integrations/sources/{id}", authed(handleDeleteSource(svc)))
 	mux.Handle("POST /api/v1/integrations/sources/{id}/test", authed(handleTestEvent(svc)))
 	mux.Handle("GET /api/v1/integrations/sources/{id}/stats", authed(handleSourceStats(svc)))
 	mux.Handle("GET /api/v1/integrations/sources/{id}/unbound", authed(handleListUnbound(svc)))
@@ -232,6 +233,13 @@ func handleSetEnabled(svc Service) http.HandlerFunc {
 			return
 		}
 		err := svc.SetSourceEnabled(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r), req.Enabled)
+		respond(w, r, map[string]any{"ok": true}, err)
+	}
+}
+
+func handleDeleteSource(svc Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		err := svc.DeleteSource(r.Context(), tenantOf(r), actorOf(r), sourceIDOf(r))
 		respond(w, r, map[string]any{"ok": true}, err)
 	}
 }

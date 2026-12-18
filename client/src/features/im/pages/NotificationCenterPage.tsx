@@ -19,7 +19,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Flex, Modal, Segmented, Space, Typography, message, theme } from 'antd';
+import { Flex, Modal, Space, Typography, message, theme } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
 import { errText } from '../../../shared/api/http';
 import {
@@ -233,14 +233,14 @@ export function NotificationCenterPage() {
       // minHeight:0（2026-11-26 高度溢出修复，与工作台根同批同因）：Content 纵向 flex 后
       // 本根是主轴 flex 项，缺省 min-height:auto 按通知列表内容撑页——列表一多整页顶出
       // 容器，文档层 overflow:hidden 不滚动，内层滚动条永不触发、底部条目够不着
+      // 2026-12-18 布局重排：分类导航移到左栏，内容区铺满右侧，不再限宽居中
       style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: token.colorBgLayout }}
     >
       <Flex
         component="header"
         align="center"
         gap={12}
-        wrap="wrap"
-        style={{ padding: '12px 16px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: surface.chrome }}
+        style={{ padding: '10px 16px', flexShrink: 0, borderBottom: `1px solid ${token.colorBorderSecondary}`, background: surface.chrome }}
       >
         <Typography.Title level={5} style={{ margin: 0, flexShrink: 0 }}>
           <Space size={6}>
@@ -248,34 +248,6 @@ export function NotificationCenterPage() {
             通知
           </Space>
         </Typography.Title>
-        {/* 分组：按「要你干什么」，带未读数（待处理含邀请） */}
-        <Segmented
-          value={showPanel ? 'integrations' : group}
-          onChange={(v) => setGroup(v as Group | 'integrations')}
-          aria-label="通知分组"
-          options={[
-            ...GROUPS.map((g) => {
-              const n = groupCount(g.value);
-              return {
-                value: g.value,
-                label: (
-                  <span data-testid={`notif-tab-${g.value}`}>
-                    {g.label}
-                    {n > 0 ? (
-                      <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 4 }}>
-                        {n}
-                      </Typography.Text>
-                    ) : null}
-                  </span>
-                ),
-              };
-            }),
-            {
-              value: 'integrations',
-              label: <span data-testid="notif-tab-integrations">外部系统管理</span>,
-            },
-          ]}
-        />
         <span style={{ flex: 1 }} />
         {showPanel ? null : (
           <Button
@@ -294,139 +266,206 @@ export function NotificationCenterPage() {
         </Button>
       </Flex>
 
-      <div
-        style={{
-          flex: 1,
-          overflowY: 'auto',
-          minHeight: 0,
-          padding: 16,
-          // 外部系统管理面板比通知列表宽一档
-          maxWidth: showPanel ? 860 : 720,
-          width: '100%',
-          margin: '0 auto',
-        }}
-      >
-        {showPanel ? (
-          <IntegrationConnectionsPanel />
-        ) : (
-          <>
-            {invites.length > 0 ? (
-              <div style={{ marginBottom: 12 }} data-testid="notif-invites">
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  待处理 · {invites.length} 条邀请（接受后连接才对你部门生效）
-                </Typography.Text>
-                <div style={{ marginTop: 6 }}>
-                  {invites.map((inv) => (
-                    <InviteRow key={inv.id} inv={inv} />
-                  ))}
-                </div>
-              </div>
-            ) : null}
-            {state === 'ok' ? (
-              <>
-                <div style={{ display: 'flex', flexDirection: 'column' }} data-testid="notif-list">
-                  {items.map((item) => {
-                    const Icon = KIND_ICON[item.kind] ?? Bell;
-                    const unread = !item.readAt;
-                    return (
-                      <button
-                        type="button"
-                        key={item.id}
-                        data-testid="notif-item"
-                        data-kind={item.kind}
-                        onClick={() => onItemClick(item)}
-                        title="点击查看"
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 10,
-                          width: '100%',
-                          padding: '10px 12px',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          background: 'transparent',
-                          border: 'none',
-                          borderTop: `1px solid ${token.colorSplit}`,
-                        }}
-                      >
-                        <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
-                        <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                              {KIND_LABEL[item.kind] ?? item.kind}
-                            </Typography.Text>
-                            {item.meta?.system ? (
-                              <Typography.Text
-                                type="secondary"
-                                data-testid="notif-system"
-                                style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
-                              >
-                                {item.meta.system}
-                              </Typography.Text>
-                            ) : null}
-                            {item.count > 1 ? (
-                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                                ×{item.count}
-                              </Typography.Text>
-                            ) : null}
-                            <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
-                              {formatListTime(item.createdAt)}
-                            </Typography.Text>
-                          </span>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                            {item.meta?.severity === 'high' || item.meta?.severity === 'critical' ? (
-                              <span
-                                data-testid="notif-severity"
-                                title={item.meta.severity === 'critical' ? '紧急' : '重要'}
-                                style={{ width: 6, height: 6, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
-                              />
-                            ) : null}
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
-                          </span>
-                          {item.digest ? (
-                            <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
-                              {item.digest}
-                            </Typography.Text>
-                          ) : null}
-                        </span>
-                        {unread ? (
-                          <span
-                            aria-label="未读"
-                            style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
-                          />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
-                {listQuery.hasNextPage ? (
-                  <Flex justify="center" style={{ padding: '12px 0' }}>
-                    <Button
-                      variant="secondary"
-                      data-testid="notif-load-more"
-                      disabled={listQuery.isFetchingNextPage}
-                      onClick={() => void listQuery.fetchNextPage()}
-                    >
-                      {listQuery.isFetchingNextPage ? '加载中…' : '加载更多'}
-                    </Button>
-                  </Flex>
-                ) : null}
-              </>
-            ) : state !== null ? (
-              <StateView
-                state={state}
-                skeleton={<SkeletonList count={6} />}
-                error={listQuery.error}
-                onRetry={() => void listQuery.refetch()}
-                emptyText={GROUP_EMPTY[group]}
-                offlineText="离线中，展示本地已缓存的通知（新事件暂停聚合）"
-                degradedText={degradedText ?? undefined}
+      <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+        {/* 左栏：分类导航（按「要你干什么」分组，带未读数；待处理含邀请） */}
+        <nav
+          aria-label="通知分类"
+          style={{
+            width: 172,
+            flexShrink: 0,
+            overflowY: 'auto',
+            padding: '12px 8px',
+            borderRight: `1px solid ${token.colorBorderSecondary}`,
+            background: surface.chrome,
+          }}
+        >
+          {[
+            ...GROUPS.map((g) => ({ value: g.value as Group | 'integrations', label: g.label, count: groupCount(g.value) })),
+            { value: 'integrations' as const, label: '外部系统管理', count: 0 },
+          ].map((item) => {
+            const active = showPanel ? item.value === 'integrations' : item.value === group;
+            return (
+              <button
+                type="button"
+                key={item.value}
+                data-testid={`notif-tab-${item.value}`}
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setGroup(item.value)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  width: '100%',
+                  height: 36,
+                  padding: '0 10px',
+                  marginBottom: 2,
+                  border: 'none',
+                  borderRadius: token.borderRadius,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  fontSize: 13,
+                  color: active ? token.colorPrimary : undefined,
+                  background: active ? token.colorPrimaryBg : 'transparent',
+                  fontWeight: active ? 600 : 400,
+                }}
               >
-                <div />
-              </StateView>
-            ) : null}
-          </>
-        )}
+                <span style={{ flex: 1 }}>{item.label}</span>
+                {item.count > 0 ? (
+                  <span
+                    style={{
+                      minWidth: 18,
+                      height: 18,
+                      padding: '0 5px',
+                      borderRadius: 9,
+                      fontSize: 11,
+                      lineHeight: '18px',
+                      textAlign: 'center',
+                      color: '#fff',
+                      background: token.colorError,
+                    }}
+                  >
+                    {item.count}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* 内容区：铺满剩余宽度，卡片式承载列表/面板 */}
+        <div style={{ flex: 1, minWidth: 0, overflowY: 'auto', padding: 16 }}>
+          {showPanel ? (
+            <IntegrationConnectionsPanel />
+          ) : (
+            <>
+              {invites.length > 0 ? (
+                <div style={{ marginBottom: 12 }} data-testid="notif-invites">
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    待处理 · {invites.length} 条邀请（接受后连接才对你部门生效）
+                  </Typography.Text>
+                  <div style={{ marginTop: 6 }}>
+                    {invites.map((inv) => (
+                      <InviteRow key={inv.id} inv={inv} />
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {state === 'ok' ? (
+                <>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      background: token.colorBgContainer,
+                      border: `1px solid ${token.colorBorderSecondary}`,
+                      borderRadius: token.borderRadiusLG,
+                      overflow: 'hidden',
+                    }}
+                    data-testid="notif-list"
+                  >
+                    {items.map((item) => {
+                      const Icon = KIND_ICON[item.kind] ?? Bell;
+                      const unread = !item.readAt;
+                      return (
+                        <button
+                          type="button"
+                          key={item.id}
+                          data-testid="notif-item"
+                          data-kind={item.kind}
+                          onClick={() => onItemClick(item)}
+                          title="点击查看"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 10,
+                            width: '100%',
+                            padding: '10px 14px',
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                            background: unread ? token.colorPrimaryBg : 'transparent',
+                            border: 'none',
+                            borderTop: `1px solid ${token.colorSplit}`,
+                          }}
+                        >
+                          <Icon size={16} aria-hidden color={token.colorPrimary} style={{ flexShrink: 0 }} />
+                          <span style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1, minWidth: 0 }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                {KIND_LABEL[item.kind] ?? item.kind}
+                              </Typography.Text>
+                              {item.meta?.system ? (
+                                <Typography.Text
+                                  type="secondary"
+                                  data-testid="notif-system"
+                                  style={{ fontSize: 12, padding: '0 4px', border: `1px solid ${token.colorSplit}`, borderRadius: 4 }}
+                                >
+                                  {item.meta.system}
+                                </Typography.Text>
+                              ) : null}
+                              {item.count > 1 ? (
+                                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                  ×{item.count}
+                                </Typography.Text>
+                              ) : null}
+                              <Typography.Text type="secondary" style={{ fontSize: 12, marginLeft: 'auto' }}>
+                                {formatListTime(item.createdAt)}
+                              </Typography.Text>
+                            </span>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                              {item.meta?.severity === 'high' || item.meta?.severity === 'critical' ? (
+                                <span
+                                  data-testid="notif-severity"
+                                  title={item.meta.severity === 'critical' ? '紧急' : '重要'}
+                                  style={{ width: 6, height: 6, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                                />
+                              ) : null}
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{item.title}</span>
+                            </span>
+                            {item.digest ? (
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }} ellipsis>
+                                {item.digest}
+                              </Typography.Text>
+                            ) : null}
+                          </span>
+                          {unread ? (
+                            <span
+                              aria-label="未读"
+                              style={{ width: 8, height: 8, borderRadius: '50%', background: token.colorError, flexShrink: 0 }}
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {listQuery.hasNextPage ? (
+                    <Flex justify="center" style={{ padding: '12px 0' }}>
+                      <Button
+                        variant="secondary"
+                        data-testid="notif-load-more"
+                        disabled={listQuery.isFetchingNextPage}
+                        onClick={() => void listQuery.fetchNextPage()}
+                      >
+                        {listQuery.isFetchingNextPage ? '加载中…' : '加载更多'}
+                      </Button>
+                    </Flex>
+                  ) : null}
+                </>
+              ) : state !== null ? (
+                <StateView
+                  state={state}
+                  skeleton={<SkeletonList count={6} />}
+                  error={listQuery.error}
+                  onRetry={() => void listQuery.refetch()}
+                  emptyText={GROUP_EMPTY[group]}
+                  offlineText="离线中，展示本地已缓存的通知（新事件暂停聚合）"
+                  degradedText={degradedText ?? undefined}
+                >
+                  <div />
+                </StateView>
+              ) : null}
+            </>
+          )}
+        </div>
       </div>
 
       {/* 系统通知多链接详情（D54）：逐条可点开外链 */}

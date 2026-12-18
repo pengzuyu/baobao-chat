@@ -818,6 +818,21 @@ func (s *Service) SetSourceEnabled(ctx context.Context, tenantID int64, operator
 	return nil
 }
 
+// DeleteSource 删除连接：主行 + 订阅 + 受众邀请（含待接受）+ 连接级偏好 + 幂等/统计事件行。
+// 身份绑定（按系统）与已投递的通知不删——它们不属于单条连接。旧 Secret 随主行失效，入站走 9050/9051。
+func (s *Service) DeleteSource(ctx context.Context, tenantID int64, operatorID string, id int64) error {
+	src, err := s.mustManage(ctx, tenantID, operatorID, id)
+	if err != nil {
+		return err
+	}
+	if err := s.repo.DeleteSource(ctx, tenantID, id); err != nil {
+		return s.wrapSourceErr(err, id, "")
+	}
+	s.audit(ctx, tenantID, operatorID, "integration.source.delete", sourceTarget(src),
+		map[string]any{"creator": src.CreatorUID, "enabled": src.Enabled, "subscribable": src.Subscribable})
+	return nil
+}
+
 // SetSubscribable 开放/关闭订阅（创建者或管理员）：开放后全租户可发现并自助订阅，
 // 这是跨组共同关注同一系统通知的通道，不需要任何人批；关掉不影响已订阅的人。
 func (s *Service) SetSubscribable(ctx context.Context, tenantID int64, operatorID string, id int64, open bool) (*integrationapi.SourceDTO, error) {

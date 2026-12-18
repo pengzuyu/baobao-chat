@@ -165,6 +165,9 @@ type Repo interface {
 	UpdateSourceAudience(ctx context.Context, tenantID int64, id int64, mode string, refs []string, at time.Time) error
 	RotateSecret(ctx context.Context, tenantID int64, id int64, secretHash, secretPrefix, secretEnc string, at time.Time) error
 	SetSourceEnabled(ctx context.Context, tenantID int64, id int64, enabled bool) error
+	// DeleteSource 删除连接及其关联（订阅 / 受众邀请 / 连接级偏好 / 幂等与统计事件行）；
+	// 身份绑定与已投递通知不在此列（属系统级，不属于单条连接）。PG 走单事务。
+	DeleteSource(ctx context.Context, tenantID int64, id int64) error
 
 	// ── 身份映射 ──
 	GetIdentityByExternal(ctx context.Context, tenantID int64, system, externalID string) (*Identity, error)

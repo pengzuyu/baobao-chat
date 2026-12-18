@@ -242,6 +242,11 @@ export async function rotateIntegrationSecret(id: number): Promise<SourceSecretR
   return http.post<SourceSecretResp>(`/integrations/sources/${id}/rotate-secret`);
 }
 
+/** 删除连接（创建者或管理员）：级联清订阅/邀请/偏好/事件；身份绑定与历史通知保留，不可恢复 */
+export async function deleteIntegrationSource(id: number): Promise<void> {
+  await http.delete(`/integrations/sources/${id}`);
+}
+
 export async function setIntegrationSourceEnabled(id: number, enabled: boolean): Promise<void> {
   await http.post(`/integrations/sources/${id}/enabled`, { enabled });
 }

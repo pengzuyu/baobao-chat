@@ -420,3 +420,117 @@ func TestPGIntegrationSubscriptionRepo(t *testing.T) {
 		t.Fatalf("不存在的邀请应 ErrNotFound: %v", err)
 	}
 }
+
+// 删除连接的真库路径：单事务级联清四张关联表；兄弟连接与系统级偏好不受影响；再删 ErrNotFound
+func TestPGIntegrationDeleteSourceCascade(t *testing.T) {
+	dsn := os.Getenv("BBC_PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("BBC_PG_TEST_DSN 未设置，跳过 PG 集成测试")
+	}
+	ctx := context.Background()
+	pool, err := bbcpg.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("建池: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	if err := bbcpg.Migrate(ctx, pool); err != nil {
+		t.Fatalf("迁移（应幂等）: %v", err)
+	}
+	tenantID := 9_300_000_000 + time.Now().UnixNano()%1_000_000_000
+	t.Cleanup(func() {
+		for _, q := range []string{
+			`DELETE FROM public.integration_audience_grants WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_subscriptions WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_events WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_prefs WHERE tenant_id=$1`,
+			`DELETE FROM public.integration_sources WHERE tenant_id=$1`,
+		} {
+			_, _ = pool.Exec(ctx, q, tenantID)
+		}
+	})
+
+	r := NewPostgres(pool)
+	now := time.Now().UTC().Truncate(time.Second)
+	creator, fan := ids.NewUserID(), ids.NewUserID()
+	mk := func(scope string) *Source {
+		s := &Source{TenantID: tenantID, System: "gitlab", UpstreamScope: scope, CreatorUID: creator,
+			Verify: VerifyToken, SecretHash: "h-" + scope, Enabled: true, RateLimit: 600, CreatedAt: now, UpdatedAt: now}
+		if err := r.UpsertSource(ctx, s); err != nil {
+			t.Fatalf("建源 %s: %v", scope, err)
+		}
+		return s
+	}
+	victim, sib := mk("victim"), mk("sibling")
+
+	// 受害者连接上挂满四类关联：订阅 / 邀请 / 连接级偏好 / 事件行；兄弟连接上各挂一份作对照
+	if err := r.Subscribe(ctx, tenantID, victim.ID, fan, now); err != nil {
+		t.Fatalf("订阅: %v", err)
+	}
+	if err := r.Subscribe(ctx, tenantID, sib.ID, fan, now); err != nil {
+		t.Fatalf("兄弟订阅: %v", err)
+	}
+	for _, sid := range []int64{victim.ID, sib.ID} {
+		if err := r.UpsertAudienceGrant(ctx, &AudienceGrant{TenantID: tenantID, SourceID: sid, Kind: "dept", Ref: "7", State: GrantPending, InvitedBy: creator}); err != nil {
+			t.Fatalf("受众邀请: %v", err)
+		}
+	}
+	for _, p := range []*Pref{
+		{TenantID: tenantID, UserID: fan, System: "gitlab", SourceID: victim.ID, Enabled: false, UpdatedAt: now},
+		{TenantID: tenantID, UserID: fan, System: "gitlab", SourceID: sib.ID, Enabled: false, UpdatedAt: now},
+		{TenantID: tenantID, UserID: fan, System: "gitlab", SourceID: 0, Enabled: true, UpdatedAt: now}, // 系统级
+	} {
+		if err := r.UpsertPref(ctx, p); err != nil {
+			t.Fatalf("偏好: %v", err)
+		}
+	}
+	for _, e := range []*Event{
+		{TenantID: tenantID, SourceID: victim.ID, SourceSystem: "gitlab", EventID: "evt-v", Type: "pushed"},
+		{TenantID: tenantID, SourceID: sib.ID, SourceSystem: "gitlab", EventID: "evt-s", Type: "pushed"},
+	} {
+		if ok, err := r.ClaimEvent(ctx, e); err != nil || !ok {
+			t.Fatalf("事件行: ok=%v %v", ok, err)
+		}
+	}
+
+	if err := r.DeleteSource(ctx, tenantID, victim.ID); err != nil {
+		t.Fatalf("删除: %v", err)
+	}
+	if _, err := r.GetSourceByID(ctx, tenantID, victim.ID); err != ErrNotFound {
+		t.Fatalf("主行应已删: %v", err)
+	}
+	if subs, err := r.ListSubscribers(ctx, tenantID, victim.ID); err != nil || len(subs) != 0 {
+		t.Fatalf("订阅应清空: %+v %v", subs, err)
+	}
+	if g, err := r.ListAudienceGrants(ctx, tenantID, victim.ID); err != nil || len(g) != 0 {
+		t.Fatalf("邀请应清空: %+v %v", g, err)
+	}
+	if st, err := r.Stats(ctx, tenantID, victim.ID); err != nil || st.Events != 0 {
+		t.Fatalf("事件行应清空: %+v %v", st, err)
+	}
+	prefs, err := r.ListPrefs(ctx, tenantID, fan)
+	if err != nil {
+		t.Fatalf("列偏好: %v", err)
+	}
+	for _, p := range prefs {
+		if p.SourceID == victim.ID {
+			t.Fatalf("连接级偏好应清空: %+v", p)
+		}
+	}
+	if len(prefs) != 2 { // 兄弟的 + 系统级
+		t.Fatalf("兄弟偏好与系统级偏好应保留，得 %d 条: %+v", len(prefs), prefs)
+	}
+	// 兄弟连接及其关联原样
+	if got, err := r.GetSourceByID(ctx, tenantID, sib.ID); err != nil || !got.Enabled {
+		t.Fatalf("兄弟连接应完好: %+v %v", got, err)
+	}
+	if subs, err := r.ListSubscribers(ctx, tenantID, sib.ID); err != nil || len(subs) != 1 {
+		t.Fatalf("兄弟订阅应保留: %+v %v", subs, err)
+	}
+	if err := r.DeleteSource(ctx, tenantID, victim.ID); err != ErrNotFound {
+		t.Fatalf("再删应 ErrNotFound: %v", err)
+	}
+	// 跨租户删不到
+	if err := r.DeleteSource(ctx, tenantID+1, sib.ID); err != ErrNotFound {
+		t.Fatalf("跨租户应 ErrNotFound: %v", err)
+	}
+}

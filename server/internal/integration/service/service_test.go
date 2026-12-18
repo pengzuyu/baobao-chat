@@ -1539,3 +1539,92 @@ func TestSourceAccessSnapshot(t *testing.T) {
 		t.Fatalf("管理员应拿到访问名单: %+v %v", admin, err)
 	}
 }
+
+// ── 删除连接 ──
+
+// 创建者能删；删后主行、订阅、连接级偏好、事件行全部清掉，同系统另一条连接不受影响
+func TestDeleteSourceCreatorCascadesAndKeepsSiblings(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	srcID := h.sourceID
+	if _, err := h.svc.SetPref(ctx, tenant, uWangwu, "gitlab", integrationapi.SetPrefReq{
+		SourceID: &srcID, Enabled: false, TypeStates: map[string]bool{},
+	}); err != nil {
+		t.Fatalf("写连接偏好: %v", err)
+	}
+	if _, err := h.svc.Ingest(ctx, tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "evt-del", Type: integrationapi.TypePushed, Subject: "有新提交",
+	}), h.hdr()); err != nil {
+		t.Fatalf("入站: %v", err)
+	}
+	// 同系统第二条连接（admin 建），删除不应波及
+	sib, err := h.svc.CreateSource(ctx, tenant, "admin", integrationapi.CreateSourceReq{
+		System: "gitlab", Verify: integrationrepo.VerifyToken, UpstreamScope: "group/b",
+	})
+	if err != nil {
+		t.Fatalf("建第二条: %v", err)
+	}
+
+	if err := h.svc.DeleteSource(ctx, tenant, uLisi, h.sourceID); err != nil {
+		t.Fatalf("创建者删除: %v", err)
+	}
+	if _, err := h.repo.GetSourceByID(ctx, tenant, h.sourceID); err == nil {
+		t.Fatal("主行应已删除")
+	}
+	if subs, _ := h.repo.ListSubscribers(ctx, tenant, h.sourceID); len(subs) != 0 {
+		t.Fatalf("订阅应清空: %v", subs)
+	}
+	if prefs, _ := h.repo.ListPrefs(ctx, tenant, uWangwu); len(prefs) != 0 {
+		t.Fatalf("连接级偏好应清空: %+v", prefs)
+	}
+	if evs, _ := h.repo.Stats(ctx, tenant, h.sourceID); evs.Events != 0 {
+		t.Fatalf("事件行应清空: %+v", evs)
+	}
+	// 身份绑定是系统级，不该随连接删除
+	if ids, _ := h.svc.ListIdentities(ctx, tenant, uWangwu); len(ids) != 1 {
+		t.Fatalf("身份绑定应保留: %+v", ids)
+	}
+	// 兄弟连接完好
+	if got, err := h.repo.GetSourceByID(ctx, tenant, sib.Source.ID); err != nil || !got.Enabled {
+		t.Fatalf("同系统另一条连接应完好: %+v %v", got, err)
+	}
+	// 旧 secret 入站：同系统还有兄弟连接时按兄弟的 token 比对 → 9051 不匹配；没有则 9050 未知源。
+	// 两种都是拒绝，关键是不再被接受
+	_, err = h.svc.Ingest(ctx, tenant, mustJSON(t, integrationapi.Envelope{V: 1, ID: "evt-after", Type: integrationapi.TypePushed}), h.hdr())
+	if code := codeOf(err); code != int(errx.CodeIntegrationSourceUnknown) && code != int(errx.CodeIntegrationSignatureInvalid) {
+		t.Fatalf("删除后旧 secret 入站应被拒（9050/9051），得 %v", err)
+	}
+	// 再删一次：不存在
+	if err := h.svc.DeleteSource(ctx, tenant, uLisi, h.sourceID); codeOf(err) != int(errx.CodeIntegrationSourceUnknown) {
+		t.Fatalf("重复删除应报不存在，得 %v", err)
+	}
+}
+
+// 管理员能跨创建者删；非创建者非管理员被拒；受众邀请随连接清掉
+func TestDeleteSourceAdminAllowedOthersDenied(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	// 把王五所在部门设为受众，产生一条待接受邀请
+	if _, err := h.svc.UpdateAudience(ctx, tenant, uLisi, h.sourceID, integrationapi.SetAudienceReq{
+		Mode: integrationrepo.AudienceRefs, Refs: []string{"dept:7"},
+	}); err != nil {
+		t.Fatalf("设受众: %v", err)
+	}
+	grants, err := h.repo.ListAudienceGrants(ctx, tenant, h.sourceID)
+	if err != nil || len(grants) == 0 {
+		t.Fatalf("受众邀请应存在: %+v %v", grants, err)
+	}
+
+	// 王五是订阅者不是创建者 → 无权
+	err = h.svc.DeleteSource(ctx, tenant, uWangwu, h.sourceID)
+	if codeOf(err) != int(errx.CodePermPointDenied) {
+		t.Fatalf("非创建者删除应被拒，得 %v", err)
+	}
+	// 管理员跨创建者删
+	if err := h.svc.DeleteSource(ctx, tenant, "admin", h.sourceID); err != nil {
+		t.Fatalf("管理员删除: %v", err)
+	}
+	if grants, _ := h.repo.ListAudienceGrants(ctx, tenant, h.sourceID); len(grants) != 0 {
+		t.Fatalf("受众邀请应随连接清掉: %+v", grants)
+	}
+}

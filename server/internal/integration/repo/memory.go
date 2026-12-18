@@ -212,6 +212,39 @@ func (m *Memory) SetSourceEnabled(_ context.Context, tenantID int64, id int64, e
 	return nil
 }
 
+// DeleteSource 删除连接及关联（同一写锁内清完，不留孤儿）
+func (m *Memory) DeleteSource(_ context.Context, tenantID int64, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sources[tenantID][id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.sources[tenantID], id)
+	for k := range m.events {
+		if strings.HasPrefix(k, itoa(tenantID)+"|"+itoa(id)+"|") {
+			delete(m.events, k)
+		}
+	}
+	for k := range m.prefs {
+		if k.tenantID == tenantID && k.sourceID == id {
+			delete(m.prefs, k)
+		}
+	}
+	for k := range m.subs {
+		if strings.HasPrefix(k, itoa(tenantID)+"|"+itoa(id)+"|") {
+			delete(m.subs, k)
+		}
+	}
+	prefix := itoa(tenantID) + "|" + itoa(id) + "|"
+	for k, g := range m.grantByRef {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.grants, g.ID)
+			delete(m.grantByRef, k)
+		}
+	}
+	return nil
+}
+
 // ── 身份映射 ──
 
 // GetIdentityByExternal 按外部账号查
