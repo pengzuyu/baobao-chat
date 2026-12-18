@@ -55,6 +55,11 @@ type Options struct {
 	// AgentSigner agent 票签发器（D38 批2：ES256 单票制——platform/agentjwt 装配注入，
 	// 与 OIDC 登录票同一把签名密钥；nil=未装配 → IssueOBO 报内部错误）
 	AgentSigner *agentjwt.Issuer
+	// KickOtherDevices 单设备在线（产品拍板：一个账号同一时间只有一台设备在线）：登录成功后
+	// 踢掉该用户其它设备的 WS 连接（main 注 hub.KickUserExcept，先推 force.logout 再关）；
+	// 返回被断开的连接数。best-effort——nil 或失败不阻断登录；refresh token 的吊销在
+	// tokens.RevokeOtherDevices 里先行完成，重连会被网关按 401 拒绝
+	KickOtherDevices func(userID, keepDID string) int
 }
 
 func (o *Options) fillDefaults() {
@@ -168,6 +173,15 @@ func (s *Service) Login(ctx context.Context, req authapi.LoginReq) (*authapi.Tok
 	})
 	if err != nil {
 		return nil, errx.From(err)
+	}
+	// 单设备在线：先吊销其它设备的 refresh（落库失败即登录失败——静默放行会让「单设备」
+	// 失效），再踢它们的 WS（best-effort）；顺序不能反——先踢后吊销，被踢端在吊销落库前
+	// 重连会通过网关的设备会话检查
+	if err := s.tokens.RevokeOtherDevices(ctx, u.ID, dev.ID); err != nil {
+		return nil, errx.From(err)
+	}
+	if s.opts.KickOtherDevices != nil {
+		s.opts.KickOtherDevices(u.ID, req.DID)
 	}
 	return s.issuePair(ctx, u, dev.ID, req.DID)
 }

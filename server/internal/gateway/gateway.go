@@ -26,6 +26,8 @@ type Gateway struct {
 	verify    TokenVerifier
 	dedup     *eventbus.Dedup
 	heartbeat time.Duration // 读超时=无心跳断开窗口
+	// deviceSession 单设备在线闸（nil=不检查；main 经 SetDeviceSessionCheck 装配）
+	deviceSession DeviceSessionCheck
 }
 
 // UserPusher hub 直推适配（信封构造在 gateway 内；mail.new 等瞬态推送用，
@@ -39,6 +41,12 @@ func (p UserPusher) PushUsers(userIDs []string, typ string, payload any) int {
 
 // TokenVerifier 与 httpx 一致的令牌校验函数
 type TokenVerifier func(ctx context.Context, token string) (*authjwt.Claims, error)
+
+// DeviceSessionCheck 单设备在线闸（产品拍板：一个账号同一时间只有一台设备在线）。
+// 验签通过后再问一次「该 (uid, did) 是否仍有活跃会话」——被踢设备的 access token 在 TTL 内
+// 仍验签通过，不拦它会立刻重连成功。ok=false 或 err 均拒绝（fail-closed，与 wsVerify 的
+// 用户态校验同口径）；未装配时跳过（最小装配/既有测试零变化）
+type DeviceSessionCheck func(ctx context.Context, userID, did string) (bool, error)
 
 // New 装配并订阅 msg.created → hub 扇出 msg.new（04 篇 §4.1 ⑦）
 func New(hub *Hub, bus eventbus.Bus, msgs messageapi.MessageService, verify TokenVerifier, heartbeat time.Duration) *Gateway {
@@ -219,6 +227,17 @@ func (g *Gateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	// sub 即用户 uuid 字符串（2026-11-30 改型：int64 ParseInt 退役，直通使用）
 	uid := claims.Subject
+	// 单设备在线：验签通过还要有活跃设备会话——被其它设备登录踢下线的设备，access token
+	// 在 TTL 内仍有效，这里不拦会立刻重连成功（refresh 已吊销，静默刷新失败才登出）
+	if g.deviceSession != nil {
+		if ok, err := g.deviceSession(r.Context(), uid, did); err != nil || !ok {
+			if err != nil {
+				log.Printf("[gateway] 设备会话校验失败 uid=%s did=%s: %v", uid, did, err)
+			}
+			httpx.Fail(w, r, errx.New(errx.CodeAuthTokenRevoked, "账号已在其它设备登录，请重新登录"))
+			return
+		}
+	}
 
 	conn, err := ws.Upgrade(w, r)
 	if err != nil {
@@ -250,9 +269,20 @@ func (g *Gateway) ServeWS(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			case <-client.Closed():
-				_ = conn.WriteClose(ws.CloseNormal, "bye")
-				_ = conn.Close()
-				return
+				// 关闭前排空已入队的帧：两个 case 同时就绪时 select 随机选，「先推再关」
+				//（KickUserExcept 的 force.logout）不排空会有一半概率丢推送
+				for {
+					select {
+					case b := <-client.Outbox():
+						if err := conn.WriteText(b); err != nil {
+							return // 对端已断，conn 由 ServeWS defer 关闭
+						}
+					default:
+						_ = conn.WriteClose(ws.CloseNormal, "bye")
+						_ = conn.Close()
+						return
+					}
+				}
 			}
 		}
 	}()
@@ -526,3 +556,6 @@ func (g *Gateway) broadcastPresence(uid string) {
 
 // PresenceTracker 暴露给 REST/sync 装配（snapshot 用）
 func (g *Gateway) PresenceTracker() *presence.Tracker { return g.presence }
+
+// SetDeviceSessionCheck 装配单设备在线闸（main 注入 auth 仓查询；nil=不检查）
+func (g *Gateway) SetDeviceSessionCheck(fn DeviceSessionCheck) { g.deviceSession = fn }

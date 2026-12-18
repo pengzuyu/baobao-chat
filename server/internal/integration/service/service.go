@@ -50,6 +50,11 @@ type Notice struct {
 	Links      []integrationapi.Link
 	DedupGroup string
 	EventID    string
+	// SourceID 来源连接 id / StaleSecs 目录补扫窗口 / Action 动作（仅 analyze 时非空）——
+	// 落卡与推送的 meta 通用键（D55）
+	SourceID  int64
+	StaleSecs int64
+	Action    string
 }
 
 // Options 服务配置（跨域能力全闭包，D02 §4：不 import 其它域的 service/repo）
@@ -382,9 +387,9 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 	prefs := s.prefsOf(ctx, tenantID, uids, src)
 	confirm := ""
 	for _, uid := range uids {
-		// 类型口径按人判：有显式开关用开关，没有就用目录默认（D54 P1 三态）。
-		// 订阅类事件的默认口径是「收」——订阅就是同意，订完还得再逐个开类型等于白订
-		if !wantsType(prefs[uid], env.Type) {
+		// 类型动作按人判：有显式选择用选择，没有就用目录默认（D55 三态）。
+		// 订阅类事件的默认口径是「通知」——订阅就是同意，订完还得再逐个开类型等于白订
+		if actionOf(prefs[uid], env.Type) == integrationapi.ActionIgnore {
 			out.DroppedMuted++
 			continue
 		}
@@ -399,6 +404,10 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 			TenantID: tenantID, UserID: uid, System: src.System, EventType: env.Type,
 			Severity: defaultSeverity(env.Severity, env.Type), Title: env.Subject, Digest: env.Summary,
 			Scope: env.Scope, Links: env.Links, DedupGroup: env.DedupGroup, EventID: env.DedupKey,
+			SourceID: src.ID, StaleSecs: integrationapi.TypeStaleSecs(env.Type),
+		}
+		if actionOf(prefs[uid], env.Type) == integrationapi.ActionAnalyze {
+			n.Action = integrationapi.ActionAnalyze
 		}
 		if err := s.opts.Notify(ctx, n); err != nil {
 			confirm = err.Error()
@@ -530,14 +539,18 @@ func (s *Service) prefsOf(ctx context.Context, tenantID int64, uids []string, sr
 	return out
 }
 
-// wantsType 类型开关（三态）：缺行/缺键 = 按目录 default_push；显式键值优先
-func wantsType(p *integrationrepo.Pref, typ string) bool {
+// actionOf 类型动作（D55 三态）：缺行/缺键 = 按目录 default_push（true→notify，false→ignore）；
+// 显式键值优先（空串视同缺键——jsonb 里的空值不参与）
+func actionOf(p *integrationrepo.Pref, typ string) string {
 	if p != nil {
-		if v, ok := p.TypeStates[typ]; ok {
+		if v, ok := p.TypeStates[typ]; ok && v != "" {
 			return v
 		}
 	}
-	return integrationapi.DefaultPushTypes[typ]
+	if integrationapi.DefaultPushTypes[typ] {
+		return integrationapi.ActionNotify
+	}
+	return integrationapi.ActionIgnore
 }
 
 // mutedByPref 订阅过滤（D54 §6.3）：系统整关 / 类型静音（旧口径）/ scope 静音（前缀匹配）
@@ -1511,12 +1524,13 @@ func (s *Service) SetPref(ctx context.Context, tenantID int64, userID, system st
 	}, nil
 }
 
-// normalizeStates 类型开关表：只收目录内类型（目录外键丢弃，避免脏键永驻）
-func normalizeStates(in map[string]bool) (map[string]bool, error) {
+// normalizeStates 类型动作表：键须在目录内（目录外键拒收，避免脏键永驻），值须在
+// ignore|notify|analyze 内
+func normalizeStates(in map[string]string) (map[string]string, error) {
 	if len(in) == 0 {
-		return map[string]bool{}, nil
+		return map[string]string{}, nil
 	}
-	out := make(map[string]bool, len(in))
+	out := make(map[string]string, len(in))
 	for k, v := range in {
 		k = strings.TrimSpace(k)
 		if k == "" {
@@ -1525,15 +1539,20 @@ func normalizeStates(in map[string]bool) (map[string]bool, error) {
 		if !integrationapi.KnownTypes[k] {
 			return nil, errx.New(errx.CodeBadRequest, "未知事件类型: "+k)
 		}
+		switch v {
+		case integrationapi.ActionIgnore, integrationapi.ActionNotify, integrationapi.ActionAnalyze:
+		default:
+			return nil, errx.New(errx.CodeBadRequest, "事件动作非法："+v)
+		}
 		out[k] = v
 	}
 	return out, nil
 }
 
 // nonNilStates 空表按 {} 下发（前端「未配置」与「全关」要能区分）
-func nonNilStates(m map[string]bool) map[string]bool {
+func nonNilStates(m map[string]string) map[string]string {
 	if m == nil {
-		return map[string]bool{}
+		return map[string]string{}
 	}
 	return m
 }

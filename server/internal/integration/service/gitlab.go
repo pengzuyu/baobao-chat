@@ -8,6 +8,7 @@ package integrationservice
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -49,6 +50,11 @@ type glMergeAttrs struct {
 	AuthorID     int64   `json:"author_id"`
 	AssigneeIDs  []int64 `json:"assignee_ids"`
 	ReviewerIDs  []int64 `json:"reviewer_ids"`
+	// 冲突态（conflicted 派生依据，D55）：has_conflicts 15.x+ 自带；detailed_merge_status（新）
+	// 与 merge_status（旧）任一取 conflict / cannot_be_merged 也算——两个版本字段都认
+	HasConflicts        bool   `json:"has_conflicts"`
+	DetailedMergeStatus string `json:"detailed_merge_status"`
+	MergeStatus         string `json:"merge_status"`
 }
 
 // glRef note/流水线事件里夹带的所属对象（merge_request / issue），用于推导参与人
@@ -203,6 +209,33 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 					"MR "+link.Label+" 有更新："+oa.Title,
 					fmt.Sprintf("%s 在 %s 更新了该 MR", actorName(head.User), proj),
 					parts, []integrationapi.Link{link}, scope, group))
+			}
+		}
+
+		// ⑤ 合并冲突 → conflicted（severity high；收件人=MR 作者 ∪ 受派人 − 操作者；与上面各条并存）
+		// GitLab 没有独立的冲突事件：从 merge_request hook 的冲突态字段派生——object_attributes.
+		// has_conflicts==true，或 detailed_merge_status / 旧字段 merge_status 取值 ∈ {conflict,
+		// cannot_be_merged}；且 action ∈ {open, reopen, update}（merge/close 之后不会再进入冲突态）。
+		// 幂等键不带时间：已知局限——7 天幂等窗内同一 MR 只报一次冲突，窗内解决后再次冲突不会
+		// 再报；要逐次报须换带时间戳的键，代价是 GitLab 重投同一 hook 会重复通知
+		if mrHasConflict(oa) && (oa.Action == "open" || oa.Action == "reopen" || oa.Action == "update") {
+			conflicted := participantActors(minusIDs(unionIDs([]int64{oa.AuthorID}, oa.AssigneeIDs), nil, head.User.ID))
+			if len(conflicted) > 0 {
+				cscope := maps.Clone(scope)
+				if oa.SourceBranch != "" {
+					cscope["source_branch"] = oa.SourceBranch
+				}
+				if oa.TargetBranch != "" {
+					cscope["target_branch"] = oa.TargetBranch
+				}
+				env := mk(
+					fmt.Sprintf("gitlab:mr:%d:%d:conflict", head.Project.ID, oa.IID),
+					integrationapi.TypeConflicted,
+					"MR "+link.Label+" 出现合并冲突："+oa.Title,
+					fmt.Sprintf("%s 在 %s 的变更使该 MR 无法合并%s", actorName(head.User), proj, branchSuffix),
+					conflicted, []integrationapi.Link{link}, cscope, group)
+				env.Severity = "high"
+				out = append(out, env)
 			}
 		}
 		return out, nil
@@ -422,6 +455,20 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			fmt.Sprintf("gitlab:member:%s:%s", head.ObjectKind, name))}, nil
 	}
 	return nil, nil
+}
+
+// mrHasConflict 冲突态判定：has_conflicts 或两种版本的合并状态字段任一命中
+func mrHasConflict(oa glMergeAttrs) bool {
+	if oa.HasConflicts {
+		return true
+	}
+	for _, st := range []string{oa.DetailedMergeStatus, oa.MergeStatus} {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "conflict", "cannot_be_merged":
+			return true
+		}
+	}
+	return false
 }
 
 // unionIDs 合并多组 id（去重、忽略 0、保序）

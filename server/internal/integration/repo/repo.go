@@ -105,9 +105,9 @@ type Pref struct {
 	UserID      string
 	System      string
 	Enabled     bool
-	MutedTypes  []string        // 旧口径（0015 前）：保留字段供存量行读取，UI 不再写
-	MutedScopes []string        // 项目/仓库前缀静音
-	TypeStates  map[string]bool // 类型 → 收/不收（缺键=按 TypeCatalog.DefaultPush）
+	MutedTypes  []string          // 旧口径（0015 前）：保留字段供存量行读取，UI 不再写
+	MutedScopes []string          // 项目/仓库前缀静音
+	TypeStates  map[string]string // 类型 → ignore|notify|analyze（缺键=按 TypeCatalog.DefaultPush：notify/ignore）
 	UpdatedAt   time.Time
 }
 

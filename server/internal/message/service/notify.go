@@ -178,6 +178,12 @@ func (s *Service) EmitIntegration(ctx context.Context, userID string, n messagea
 	if n.EventID != "" {
 		meta["event_id"] = n.EventID
 	}
+	// D55 通用键：来源连接 / 目录补扫窗口 / 动作（仅 analyze 写）
+	meta["source_id"] = n.SourceID
+	meta["stale_secs"] = n.StaleSecs
+	if n.Action != "" {
+		meta["action"] = n.Action
+	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return err
@@ -193,6 +199,15 @@ func (s *Service) EmitIntegration(ctx context.Context, userID string, n messagea
 	push := messageapi.NotificationPushPayload{
 		ID: strconv.FormatInt(row.ID, 10), Kind: row.Kind,
 		Title: row.Title, Digest: row.Digest, Count: row.Count, TS: row.CreatedAt.UnixMilli(),
+		DedupGroup: row.DedupGroup,
+	}
+	// 推送带 meta（与落库列同内容）：客户端判动作/类型/事件 id 不必再回读 REST；行 meta 解析
+	// 失败就不带（聚合命中时 row.Meta 是首条事件的，PG 不随合并覆盖）
+	if len(row.Meta) > 0 {
+		var m map[string]any
+		if json.Unmarshal(row.Meta, &m) == nil {
+			push.Meta = m
+		}
 	}
 	return s.bus.Publish(ctx, eventbus.TopicNotification, messageapi.NotificationEvent{UserID: userID, Push: push})
 }

@@ -31,6 +31,7 @@ const (
 	TypeDeployed        = "deployed"         // 已部署
 	TypeReacted         = "reacted"          // 有人对你的对象表态
 	TypeMemberAdded     = "member_added"     // 被加入项目/组
+	TypeConflicted      = "conflicted"       // 合并请求出现冲突（GitLab 无独立事件，连接器从 MR hook 派生）
 	TypeSystemTest      = "system.test"      // 连通性测试
 )
 
@@ -42,6 +43,14 @@ const (
 	DeliverySubscription = "subscription"
 )
 
+// 事件动作三态（Pref.TypeStates 的值域；D55）：通知到达后做什么。执行在客户端——服务端只
+// 决定「投不投」，并给落卡/推送带上动作标记
+const (
+	ActionIgnore  = "ignore"  // 屏蔽：不投（dropped_muted）
+	ActionNotify  = "notify"  // 通知：落卡，meta 无 action
+	ActionAnalyze = "analyze" // 通知并分析：落卡，meta.action="analyze"（客户端在线收到实时推送后起分析会话）
+)
+
 // TypeCap 语义类型目录条目：标签与默认口径由服务端持有，
 // 客户端只渲染不下定义——加类型/接新系统不需要改客户端（2026-12-17 用户拍板：
 // 差异化由连接器消化，用户只面对一套固定逻辑）。
@@ -51,12 +60,15 @@ type TypeCap struct {
 	Desc        string `json:"desc,omitempty"`
 	DefaultPush bool   `json:"default_push"`
 	Delivery    string `json:"delivery"` // actor | subscription
+	// StaleSecs 自动分析补扫窗口（秒）：>0 = 通知到达后该秒数内允许客户端补做自动分析（离线
+	// 重连/重启后补扫）；0 = 只认实时推送，离线不补
+	StaleSecs int64 `json:"stale_secs"`
 }
 
 // TypeCatalog 语义类型目录（D54 §6.1；跨系统共享，system 是独立维度）。
 // 单一事实源：KnownTypes / DefaultPushTypes / TypeDelivery 由它派生。
 //
-// 全声明口径（2026-12-27 用户拍板）：19 型一次声明完，用户按需开关；
+// 全声明口径（2026-12-27 用户拍板）：20 型一次声明完，用户按需开关；
 // 默认只开「需要我动手」的，其余默认关但可自行打开。
 var TypeCatalog = []TypeCap{
 	// 定向类（payload 点名了人）：声明 + 开关即可用
@@ -64,7 +76,7 @@ var TypeCatalog = []TypeCap{
 	{Type: TypeAssigned, Label: "指派给我", Desc: "被设为负责人/处理人", DefaultPush: true, Delivery: DeliveryActor},
 	{Type: TypeMention, Label: "@我", Desc: "评论或正文里点到我的名字", DefaultPush: true, Delivery: DeliveryActor},
 	{Type: TypeCommented, Label: "有新评论", Desc: "我参与的对象来了新评论", DefaultPush: true, Delivery: DeliveryActor},
-	{Type: TypeFailed, Label: "失败", Desc: "我相关的构建/任务失败", DefaultPush: true, Delivery: DeliveryActor},
+	{Type: TypeFailed, Label: "失败", Desc: "我相关的构建/任务失败", DefaultPush: true, Delivery: DeliveryActor, StaleSecs: 1800},
 	{Type: TypeDeadline, Label: "临近截止", Desc: "截止日期临近或已超期", DefaultPush: true, Delivery: DeliveryActor},
 	{Type: TypeMemberAdded, Label: "被加入项目/组", Desc: "我被加进某个项目或组", DefaultPush: true, Delivery: DeliveryActor},
 	{Type: TypeApproved, Label: "已通过", Desc: "我提的/我检视的对象被通过", DefaultPush: true, Delivery: DeliveryActor},
@@ -74,6 +86,7 @@ var TypeCatalog = []TypeCap{
 	{Type: TypeMerged, Label: "已合入", Desc: "变更已合并", DefaultPush: false, Delivery: DeliveryActor},
 	{Type: TypeClosed, Label: "已关闭", Desc: "对象被关闭/取消", DefaultPush: false, Delivery: DeliveryActor},
 	{Type: TypeReacted, Label: "被表态", Desc: "有人对我的对象点赞/表态", DefaultPush: false, Delivery: DeliveryActor},
+	{Type: TypeConflicted, Label: "合并请求出现冲突", Desc: "我的 MR 无法合并（冲突态字段派生）", DefaultPush: false, Delivery: DeliveryActor},
 	{Type: TypeSystemTest, Label: "连通性测试", Desc: "管理端试推", DefaultPush: true, Delivery: DeliveryActor},
 	// 订阅类（payload 只有操作人，没有「该通知谁」）：必须有人订阅项目才有收件人
 	// 订阅类：订阅了连接就默认收（订阅即同意，2026-12-27）；取消订阅即停，不必再逐个类型关
@@ -98,6 +111,16 @@ func TypeDelivery(t string) string {
 		return d
 	}
 	return DeliveryActor
+}
+
+// TypeStaleSecs 目录的自动分析补扫窗口（秒；未知类型按 0=只认实时推送）
+func TypeStaleSecs(t string) int64 {
+	for _, c := range TypeCatalog {
+		if c.Type == t {
+			return c.StaleSecs
+		}
+	}
+	return 0
 }
 
 // NeedsSubscription 该类型是否必须有订阅记录才有收件人
@@ -332,22 +355,22 @@ type IdentityDTO struct {
 
 // PrefDTO 用户订阅偏好视图（缺行=按目录默认口径；type_states 是显式覆盖表）
 type PrefDTO struct {
-	SourceID    int64           `json:"source_id,omitempty"`
-	System      string          `json:"system"`
-	Enabled     bool            `json:"enabled"`
-	MutedTypes  []string        `json:"muted_types"`
-	MutedScopes []string        `json:"muted_scopes"`
-	TypeStates  map[string]bool `json:"type_states"` // 类型 → 收/不收（缺键=按 DefaultPush）
-	UpdatedAt   string          `json:"updated_at,omitempty"`
+	SourceID    int64             `json:"source_id,omitempty"`
+	System      string            `json:"system"`
+	Enabled     bool              `json:"enabled"`
+	MutedTypes  []string          `json:"muted_types"`
+	MutedScopes []string          `json:"muted_scopes"`
+	TypeStates  map[string]string `json:"type_states"` // 类型 → ignore|notify|analyze（缺键=按 DefaultPush：notify/ignore）
+	UpdatedAt   string            `json:"updated_at,omitempty"`
 }
 
 // SetPrefReq 写偏好（muted 列表整表替换；type_states 整表替换，缺键=回默认口径）
 type SetPrefReq struct {
-	SourceID    *int64          `json:"source_id,omitempty"`
-	Enabled     bool            `json:"enabled"`
-	MutedTypes  []string        `json:"muted_types"`
-	MutedScopes []string        `json:"muted_scopes"`
-	TypeStates  map[string]bool `json:"type_states"`
+	SourceID    *int64            `json:"source_id,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	MutedTypes  []string          `json:"muted_types"`
+	MutedScopes []string          `json:"muted_scopes"`
+	TypeStates  map[string]string `json:"type_states"`
 }
 
 // UnboundDTO 未绑定账号（管理端排查「少的是谁」）

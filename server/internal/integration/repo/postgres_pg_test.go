@@ -18,6 +18,7 @@ import (
 
 	"github.com/baobaochat/server/internal/platform/ids"
 	bbcpg "github.com/baobaochat/server/internal/platform/pgxpool"
+	"github.com/baobaochat/server/migrations"
 )
 
 const sysGitlab = "gitlab"
@@ -219,7 +220,7 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	// ── 订阅偏好（jsonb 数组 + 覆盖式 upsert）──
 	pref := &Pref{TenantID: tenantID, UserID: lisi, System: sysGitlab, Enabled: false,
 		MutedTypes: []string{"merged", "closed"}, MutedScopes: []string{"team-a"},
-		TypeStates: map[string]bool{"merged": true, "mention": false}, UpdatedAt: now}
+		TypeStates: map[string]string{"merged": "notify", "mention": "ignore"}, UpdatedAt: now}
 	if err := r.UpsertPref(ctx, pref); err != nil {
 		t.Fatalf("写偏好: %v", err)
 	}
@@ -230,8 +231,8 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	if gotPref.Enabled || len(gotPref.MutedTypes) != 2 || gotPref.MutedScopes[0] != "team-a" {
 		t.Fatalf("偏好内容不符: %+v", gotPref)
 	}
-	// 类型三态开关走 jsonb（0015）：显式 true 与显式 false 都要原样回读
-	if !gotPref.TypeStates["merged"] || gotPref.TypeStates["mention"] {
+	// 类型动作三态走 jsonb（0015/0020）：notify 与 ignore 都要原样回读
+	if gotPref.TypeStates["merged"] != "notify" || gotPref.TypeStates["mention"] != "ignore" {
 		t.Fatalf("type_states 未往返: %+v", gotPref.TypeStates)
 	}
 	// 覆盖式：muted 列表整表替换
@@ -252,11 +253,11 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 	}
 	// 连接级偏好（0018）：主键带 source_id——同系统另一条连接各自成行；缺行继承系统偏好
 	srcPref := &Pref{TenantID: tenantID, UserID: lisi, System: sysGitlab, SourceID: grpA.ID, Enabled: true,
-		TypeStates: map[string]bool{"merged": false}, UpdatedAt: now}
+		TypeStates: map[string]string{"merged": "ignore"}, UpdatedAt: now}
 	if err := r.UpsertPref(ctx, srcPref); err != nil {
 		t.Fatalf("写连接偏好: %v", err)
 	}
-	if got, err := r.GetEffectivePref(ctx, tenantID, lisi, sysGitlab, grpA.ID); err != nil || !got.Enabled || got.SourceID != grpA.ID || got.TypeStates["merged"] {
+	if got, err := r.GetEffectivePref(ctx, tenantID, lisi, sysGitlab, grpA.ID); err != nil || !got.Enabled || got.SourceID != grpA.ID || got.TypeStates["merged"] != "ignore" {
 		t.Fatalf("连接偏好应优先且原样回读: %+v %v", got, err)
 	}
 	if got, err := r.GetEffectivePref(ctx, tenantID, lisi, sysGitlab, grpB.ID); err != nil || !got.Enabled || got.SourceID != 0 || len(got.TypeStates) != 2 {
@@ -266,12 +267,53 @@ func TestPGIntegrationRepoSmoke(t *testing.T) {
 		t.Fatalf("系统行 + 连接行应各一条: %+v %v", list, err)
 	}
 	// 覆盖式：同连接重写不新增行
-	srcPref.TypeStates = map[string]bool{"mention": true}
+	srcPref.TypeStates = map[string]string{"mention": "analyze"}
 	if err := r.UpsertPref(ctx, srcPref); err != nil {
 		t.Fatalf("重写连接偏好: %v", err)
 	}
-	if list, err := r.ListPrefs(ctx, tenantID, lisi); err != nil || len(list) != 2 {
+	list, err := r.ListPrefs(ctx, tenantID, lisi)
+	if err != nil || len(list) != 2 {
 		t.Fatalf("同连接重写不应新增行: %+v %v", list, err)
+	}
+	// 按 (source_id, system) 排序：[0]=系统行、[1]=连接行
+	if list[1].SourceID != grpA.ID || list[1].TypeStates["mention"] != "analyze" {
+		t.Fatalf("连接行 analyze 动作应原样回读: %+v", list[1].TypeStates)
+	}
+
+	// ── 0020 存量翻译：布尔值 true→notify / false→ignore，已是字符串的键不动，重放安全 ──
+	// 模拟升级前存量行：裸 SQL 写布尔 jsonb（新代码不再产出这种形态），再重放 0020 的 SQL
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.integration_prefs (tenant_id, user_id, system, enabled, muted_types, muted_scopes, type_states, updated_at, source_id)
+		VALUES ($1, $2::uuid, $3, true, '[]', '[]',
+			'{"merged": true, "closed": false, "failed": "analyze", "review_requested": true}'::jsonb, $4, $5)`,
+		tenantID, wangwu, sysGitlab, now, grpB.ID); err != nil {
+		t.Fatalf("种存量布尔偏好: %v", err)
+	}
+	var mig0020 string
+	for _, m := range migrations.List {
+		if m.Version == 20 {
+			mig0020 = m.SQL
+		}
+	}
+	if mig0020 == "" {
+		t.Fatal("embed 清单未登记 0020")
+	}
+	converted := func() map[string]string {
+		t.Helper()
+		got, err := r.GetEffectivePref(ctx, tenantID, wangwu, sysGitlab, grpB.ID)
+		if err != nil {
+			t.Fatalf("读存量偏好: %v", err)
+		}
+		return got.TypeStates
+	}
+	for run := 1; run <= 2; run++ { // 第二遍=重放，结果必须不变
+		if _, err := pool.Exec(ctx, mig0020); err != nil {
+			t.Fatalf("重放 0020（第 %d 遍）: %v", run, err)
+		}
+		st := converted()
+		if st["merged"] != "notify" || st["review_requested"] != "notify" || st["closed"] != "ignore" || st["failed"] != "analyze" || len(st) != 4 {
+			t.Fatalf("0020 第 %d 遍后翻译不符: %+v", run, st)
+		}
 	}
 
 	// ── 未绑定登记（累加 + 用户名补写 + 清除）──

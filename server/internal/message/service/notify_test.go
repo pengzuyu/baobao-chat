@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -435,6 +436,75 @@ func TestNotifyPublishesNotificationNew(t *testing.T) {
 	}
 	if pushes[1].Count != 2 || pushes[1].Digest != "第二条" {
 		t.Fatalf("合并推送应携带合并后 count/digest: %+v", pushes[1])
+	}
+}
+
+// ── D55：跨系统通知落卡 meta 带 source_id/stale_secs/action（仅 analyze）；推送带 meta 与 dedup_group ──
+func TestEmitIntegrationPushesMetaAndDedupGroup(t *testing.T) {
+	svc, _, bus, _ := seedNotifyFixture(t)
+	ctx := context.Background()
+	var pushes []messageapi.NotificationPushPayload
+	bus.Subscribe(eventbus.TopicNotification, func(_ context.Context, evt eventbus.Event) error {
+		if e, ok := evt.Payload.(messageapi.NotificationEvent); ok {
+			pushes = append(pushes, e.Push)
+		}
+		return nil
+	})
+	notice := messageapi.IntegrationNotice{
+		System: "gitlab", EventType: "failed", Severity: "high", Title: "流水线失败", Digest: "#1832 失败",
+		DedupGroup: "gitlab:pipeline:88:1832", EventID: "gitlab:pipeline:88:1832:failed",
+		SourceID: 7, StaleSecs: 1800, Action: "analyze",
+		Links: []map[string]string{{"label": "#1832", "url": "http://gitlab.corp/p/-/pipelines/1832"}},
+	}
+	if err := svc.EmitIntegration(ctx, "10002", notice); err != nil {
+		t.Fatal(err)
+	}
+	// 落卡 meta：原有键 + D55 通用键
+	items := listFor(t, svc, "10002", "integration", false)
+	if len(items) != 1 {
+		t.Fatalf("应落 1 张卡: %+v", items)
+	}
+	m := items[0].Meta
+	if m["source_id"] != float64(7) || m["stale_secs"] != float64(1800) || m["action"] != "analyze" ||
+		m["event_id"] != notice.EventID || m["system"] != "gitlab" || m["event_type"] != "failed" || m["severity"] != "high" {
+		t.Fatalf("落卡 meta 不符: %+v", m)
+	}
+	// 推送：带 meta（与落库同内容）与 dedup_group
+	if len(pushes) != 1 {
+		t.Fatalf("应推 1 条 notification.new: %+v", pushes)
+	}
+	p := pushes[0]
+	if p.Kind != "integration" || p.Count != 1 || p.DedupGroup != notice.DedupGroup {
+		t.Fatalf("推送不符: %+v", p)
+	}
+	if pm := p.Meta; pm["action"] != "analyze" || pm["source_id"] != float64(7) || pm["stale_secs"] != float64(1800) || pm["event_id"] != notice.EventID {
+		t.Fatalf("推送 meta 不符: %+v", pm)
+	}
+	// notify 动作：不写 action 键；同组窗口内第二条 → 聚合 count=2 照常推送，dedup_group 相同
+	pushes = nil
+	if err := svc.EmitIntegration(ctx, "10002", messageapi.IntegrationNotice{
+		System: "gitlab", EventType: "succeeded", Title: "流水线成功", Digest: "#1833 成功",
+		DedupGroup: notice.DedupGroup, EventID: "gitlab:pipeline:88:1833:succeeded", SourceID: 7,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pushes) != 1 || pushes[0].Count != 2 || pushes[0].DedupGroup != notice.DedupGroup || pushes[0].Meta == nil {
+		t.Fatalf("聚合命中应照常推送且带 meta/dedup_group: %+v", pushes)
+	}
+	if got := len(listFor(t, svc, "10002", "integration", false)); got != 1 {
+		t.Fatalf("同组应聚合为 1 行, got %d", got)
+	}
+	// 非 integration 推送（mention）不带 meta/dedup_group 字段
+	pushes = nil
+	if _, err := svc.Send(ctx, "10001", mentionPayload(1, "d-1", "@一下", messageapi.Mention{UID: "10002"})); err != nil {
+		t.Fatal(err)
+	}
+	if len(pushes) != 1 || pushes[0].Meta != nil || pushes[0].DedupGroup != "" {
+		t.Fatalf("普通通知推送不应带 meta/dedup_group: %+v", pushes)
+	}
+	raw, _ := json.Marshal(pushes[0])
+	if strings.Contains(string(raw), `"meta"`) || strings.Contains(string(raw), `"dedup_group"`) {
+		t.Fatalf("空 meta/dedup_group 应 omitempty: %s", raw)
 	}
 }
 

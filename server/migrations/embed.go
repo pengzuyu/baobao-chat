@@ -75,6 +75,9 @@ var integrationPrefSourceSQL string
 //go:embed 0019_integration_source_name.sql
 var integrationSourceNameSQL string
 
+//go:embed 0020_integration_pref_actions.sql
+var integrationPrefActionsSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -95,5 +98,6 @@ var List = []Migration{
 	{Version: 16, Name: "0016_integration_source_share", Probe: "", SQL: integrationSourceShareSQL},   // D54 分享模型：连接归创建者 + 受众可见性
 	{Version: 17, Name: "0017_integration_subscription", Probe: "", SQL: integrationSubscriptionSQL},  // D54 订阅 + 邀请-接受（幂等键加连接维度）
 	{Version: 18, Name: "0018_integration_pref_source", Probe: "", SQL: integrationPrefSourceSQL},
-	{Version: 19, Name: "0019_integration_source_name", Probe: "", SQL: integrationSourceNameSQL}, // 连接显示名 + 唯一键换 name
+	{Version: 19, Name: "0019_integration_source_name", Probe: "", SQL: integrationSourceNameSQL},   // 连接显示名 + 唯一键换 name
+	{Version: 20, Name: "0020_integration_pref_actions", Probe: "", SQL: integrationPrefActionsSQL}, // D55 type_states 布尔→ignore|notify|analyze（仅翻 boolean 值，重放安全）
 }

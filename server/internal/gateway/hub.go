@@ -182,3 +182,29 @@ func (h *Hub) KickUser(userID string) int {
 	}
 	return n
 }
+
+// KickUserExcept 单设备在线：断开该用户除 keepDID 之外的全部连接（保留同设备多连接/重连）。
+// 关闭前先推 env（force.logout，客户端据此清凭据回登录页）：Send 入队后 writeLoop 会把
+// 剩余帧写完再发 close 帧，所以「先推再关」能送达；队列满/已关的连接 Send 失败仍照常关闭。
+// 返回被断开的连接数（0=没有其它设备在线）。Unregister 同 KickUser，由 ServeWS defer 完成。
+func (h *Hub) KickUserExcept(userID, keepDID string, env *Envelope) int {
+	h.mu.RLock()
+	set := h.byUser[userID]
+	targets := make([]*Client, 0, len(set))
+	for c := range set {
+		if c.DeviceID != keepDID {
+			targets = append(targets, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	n := 0
+	for _, c := range targets {
+		if env != nil {
+			_ = c.Send(env)
+		}
+		c.Close()
+		n++
+	}
+	return n
+}

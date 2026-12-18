@@ -262,6 +262,57 @@ func TestRefreshWrongDevice(t *testing.T) {
 	}
 }
 
+// 单设备在线（产品拍板：一个账号同一时间只有一台设备在线）：B 设备登录后 A 设备的 refresh
+// 被吊销、WS 被踢（回调带保留设备）；同设备重复登录不动旧 token；吊销先于踢线
+func TestLoginSingleDevice(t *testing.T) {
+	type kick struct{ uid, keepDID string }
+	var kicks []kick
+	f := newFixture(t, func(o *Options) {
+		o.KickOtherDevices = func(userID, keepDID string) int {
+			kicks = append(kicks, kick{userID, keepDID})
+			return 1
+		}
+	})
+	ctx := context.Background()
+	a := loginReq() // did-1
+	b := loginReq()
+	b.DID = "did-2"
+	pa, err := f.svc.Login(ctx, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := f.svc.Login(ctx, b) // 其它设备登录 → did-1 下线
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := f.svc.Login(ctx, b) // 同设备重复登录 → did-2 两条 token 都保留
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kicks) != 3 || kicks[0] != (kick{f.aliceID, "did-1"}) || kicks[1] != (kick{f.aliceID, "did-2"}) || kicks[2] != (kick{f.aliceID, "did-2"}) {
+		t.Fatalf("每次登录都应踢「保留设备之外」的连接: %+v", kicks)
+	}
+	// A 设备：refresh 已吊销（1004）
+	if _, err := f.svc.Refresh(ctx, authapi.RefreshReq{RefreshToken: pa.RefreshToken, DID: "did-1"}); errx.From(err).Code != errx.CodeAuthTokenRevoked {
+		t.Fatalf("被踢设备的 refresh 应 1004: %v", err)
+	}
+	// B 设备：两条 token 都照常轮换
+	for i, p := range []*authapi.TokenPair{pb, pc} {
+		if _, err := f.svc.Refresh(ctx, authapi.RefreshReq{RefreshToken: p.RefreshToken, DID: "did-2"}); err != nil {
+			t.Fatalf("同设备 token %d 不应受影响: %v", i, err)
+		}
+	}
+	// 设备会话查询：did-2 有 active token、did-1 没有（网关 WS 闸的依据）
+	devA, _ := f.tokens.FindByDID(ctx, f.aliceID, "did-1")
+	devB, _ := f.tokens.FindByDID(ctx, f.aliceID, "did-2")
+	if ok, _ := f.tokens.HasActiveForDevice(ctx, f.aliceID, devA.ID); ok {
+		t.Fatal("did-1 不应再有活跃会话")
+	}
+	if ok, _ := f.tokens.HasActiveForDevice(ctx, f.aliceID, devB.ID); !ok {
+		t.Fatal("did-2 应仍有活跃会话")
+	}
+}
+
 func TestLogout(t *testing.T) {
 	f := newFixture(t, nil)
 	ctx := context.Background()

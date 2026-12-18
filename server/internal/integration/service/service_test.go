@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -306,6 +307,118 @@ func TestGitlabReviewRequested(t *testing.T) {
 	}
 }
 
+// MR 冲突 → conflicted：has_conflicts 与 detailed_merge_status / 旧字段 merge_status 两种形态
+// 都认；severity high；收件人=作者 ∪ 受派人 − 操作者；scope 带分支；幂等键固定；非冲突不产出
+func TestGitlabMergeRequestConflicted(t *testing.T) {
+	h := newHarness(t)
+	now := h.clock.Now
+	mkPayload := func(attrs string, user, assignee int64) []byte {
+		asn := strconv.FormatInt(assignee, 10)
+		return []byte(`{"object_kind":"merge_request","user":{"id":` + strconv.FormatInt(user, 10) + `,"username":"zhangsan","name":"张三"},
+		  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+		  "object_attributes":{"id":9001,"iid":42,"title":"修复登录超时","action":"update",
+		    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42","author_id":5678,"assignee_ids":[` + asn + `],
+		    "source_branch":"feat/login","target_branch":"main"` + attrs + `},
+		  "changes":{"assignees":{"previous":[{"id":` + asn + `}],"current":[{"id":` + asn + `}]}}}`)
+	}
+	// ① has_conflicts=true
+	envs, err := NormalizeGitlab(mkPayload(`,"has_conflicts":true`, 1234, 2222), "http://gitlab.corp", now)
+	if err != nil || len(envs) != 2 { // updated（参与人）+ conflicted 并存
+		t.Fatalf("应归一化出 updated + conflicted 两条: %d %v", len(envs), err)
+	}
+	var cf *integrationapi.Envelope
+	for i := range envs {
+		if envs[i].Type == integrationapi.TypeConflicted {
+			cf = &envs[i]
+		}
+	}
+	if cf == nil {
+		t.Fatalf("缺 conflicted 信封: %+v", envs)
+	}
+	if cf.Severity != "high" || cf.DedupKey != "gitlab:mr:88:42:conflict" || cf.DedupGroup != "gitlab:merge_request:88:42" {
+		t.Fatalf("严重度/幂等键/聚合键不符: %+v", cf)
+	}
+	if len(cf.Actors) != 2 || cf.Actors[0].ExternalID != "5678" || cf.Actors[1].ExternalID != "2222" {
+		t.Fatalf("收件人应为作者 ∪ 受派人: %+v", cf.Actors)
+	}
+	for _, a := range cf.Actors {
+		if a.ExternalID == "1234" {
+			t.Fatalf("操作者不应成为收件人: %+v", cf.Actors)
+		}
+	}
+	if cf.Scope["source_branch"] != "feat/login" || cf.Scope["target_branch"] != "main" || cf.Scope["iid"] != "42" || cf.Scope["project"] != "team-a/backend" {
+		t.Fatalf("scope 不符: %+v", cf.Scope)
+	}
+	if len(cf.Links) != 1 || !strings.Contains(cf.Links[0].URL, "/-/merge_requests/42") {
+		t.Fatalf("链接应指向 MR: %+v", cf.Links)
+	}
+	// ② detailed_merge_status（新字段）
+	for _, attrs := range []string{`,"detailed_merge_status":"conflict"`, `,"merge_status":"cannot_be_merged"`} {
+		envs, err = NormalizeGitlab(mkPayload(attrs, 1234, 2222), "http://gitlab.corp", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		has := false
+		for _, e := range envs {
+			if e.Type == integrationapi.TypeConflicted {
+				has = true
+			}
+		}
+		if !has {
+			t.Fatalf("%s 应产出 conflicted: %+v", attrs, envs)
+		}
+	}
+	// ③ 非冲突 / merge 动作 / 候选人全是操作者 → 不产出
+	for name, body := range map[string][]byte{
+		"非冲突": mkPayload(`,"detailed_merge_status":"mergeable"`, 1234, 2222),
+		"has_conflicts 但 merge 动作": []byte(`{"object_kind":"merge_request","user":{"id":1234},"project":{"id":88},
+		  "object_attributes":{"id":9002,"iid":43,"action":"merge","author_id":5678,"has_conflicts":true}}`),
+		"作者即操作者且无受派人": mkPayload(`,"has_conflicts":true`, 5678, 0),
+	} {
+		envs, err = NormalizeGitlab(body, "http://gitlab.corp", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range envs {
+			if e.Type == integrationapi.TypeConflicted {
+				t.Fatalf("%s 不应产出 conflicted: %+v", name, e)
+			}
+		}
+	}
+	// ④ 投递：默认不推（default_push=false），用户打开后收得到
+	if _, err := h.svc.IngestGitlab(context.Background(), tenant, mkPayload(`,"has_conflicts":true`, 1234, 2222),
+		http.Header{"X-Gitlab-Token": []string{h.secret}}); err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	for _, n := range h.notices() {
+		if n.EventType == integrationapi.TypeConflicted {
+			t.Fatalf("默认不该推 conflicted: %+v", n)
+		}
+	}
+	// 打开后（另一个 iid：conflicted 的幂等键按 MR 固定，同 iid 重推是幂等命中）→ 作者收到
+	if _, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]string{integrationapi.TypeConflicted: integrationapi.ActionNotify},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.got = nil
+	if _, err := h.svc.IngestGitlab(context.Background(), tenant, []byte(`{"object_kind":"merge_request","user":{"id":1234},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend"},
+	  "object_attributes":{"id":9003,"iid":44,"title":"t","action":"open","url":"http://gitlab.corp/-/merge_requests/44",
+	    "author_id":5678,"has_conflicts":true}}`), http.Header{"X-Gitlab-Token": []string{h.secret}}); err != nil {
+		t.Fatalf("入站失败: %v", err)
+	}
+	found := false
+	for _, n := range h.notices() {
+		if n.EventType == integrationapi.TypeConflicted && n.UserID == uLisi && n.Severity == "high" && n.SourceID == h.sourceID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("打开后应收到 conflicted: %+v", h.notices())
+	}
+}
+
 // 同一 payload 重推 → 幂等（GitLab 会重投）
 func TestGitlabReplayIdempotent(t *testing.T) {
 	h := newHarness(t)
@@ -563,7 +676,7 @@ func TestPrefRoundTrip(t *testing.T) {
 	h := newHarness(t)
 	out, err := h.svc.SetPref(context.Background(), tenant, uLisi, "GitLab", integrationapi.SetPrefReq{
 		Enabled: true, MutedTypes: []string{"merged, closed", "merged"}, MutedScopes: []string{" team-a , team-b "},
-		TypeStates: map[string]bool{integrationapi.TypeMerged: true, integrationapi.TypeClosed: false},
+		TypeStates: map[string]string{integrationapi.TypeMerged: integrationapi.ActionNotify, integrationapi.TypeClosed: integrationapi.ActionIgnore},
 	})
 	if err != nil {
 		t.Fatalf("写偏好失败: %v", err)
@@ -571,14 +684,14 @@ func TestPrefRoundTrip(t *testing.T) {
 	if out.System != "gitlab" || len(out.MutedTypes) != 2 || len(out.MutedScopes) != 2 || out.MutedScopes[1] != "team-b" {
 		t.Fatalf("归一化不符: %+v", out)
 	}
-	if !out.TypeStates[integrationapi.TypeMerged] || out.TypeStates[integrationapi.TypeClosed] {
-		t.Fatalf("类型开关未回读: %+v", out.TypeStates)
+	if out.TypeStates[integrationapi.TypeMerged] != integrationapi.ActionNotify || out.TypeStates[integrationapi.TypeClosed] != integrationapi.ActionIgnore {
+		t.Fatalf("类型动作未回读: %+v", out.TypeStates)
 	}
 	mine, err := h.svc.ListPrefs(context.Background(), tenant, uLisi)
 	if err != nil || len(mine) != 1 {
 		t.Fatalf("列本人偏好失败: %+v %v", mine, err)
 	}
-	if !mine[0].TypeStates[integrationapi.TypeMerged] {
+	if mine[0].TypeStates[integrationapi.TypeMerged] != integrationapi.ActionNotify {
 		t.Fatalf("列偏好应带 type_states: %+v", mine[0])
 	}
 	if other, _ := h.svc.ListPrefs(context.Background(), tenant, uWangwu); len(other) != 0 {
@@ -719,6 +832,27 @@ func TestSystemCapsCoverBuiltinAndGeneric(t *testing.T) {
 			}
 		}
 	}
+	// D55：stale_secs 随目录透出（gitlab 与通用系统同一份值）；conflicted 在 gitlab 能力里
+	staleOf := func(caps integrationapi.SystemCaps, typ string) (int64, bool) {
+		for _, tc := range caps.Types {
+			if tc.Type == typ {
+				return tc.StaleSecs, true
+			}
+		}
+		return 0, false
+	}
+	for _, c := range []integrationapi.SystemCaps{gl, bySystem[""]} {
+		if v, ok := staleOf(c, integrationapi.TypeFailed); !ok || v != 1800 {
+			t.Fatalf("%s 能力应透出 failed.stale_secs=1800: %d %v", c.System, v, ok)
+		}
+		if v, ok := staleOf(c, integrationapi.TypeMerged); !ok || v != 0 {
+			t.Fatalf("%s 能力 merged.stale_secs 应为 0: %d %v", c.System, v, ok)
+		}
+	}
+	if tc, ok := staleOf(gl, integrationapi.TypeConflicted); !ok {
+		_ = tc
+		t.Fatal("gitlab 能力应声明 conflicted")
+	}
 }
 
 // 连接器实际会发的类型，必须都在它的能力声明里——否则用户在偏好页根本静音不了
@@ -793,7 +927,7 @@ func mustJSON(t *testing.T, v any) []byte {
 	return b
 }
 
-// ── P1：类型三态开关（type_states 优先，缺键回落目录 default_push） ──
+// ── 类型三态动作（type_states 优先，缺键回落目录 default_push：notify / ignore） ──
 
 func TestPrefTypeStatesOverrideDefault(t *testing.T) {
 	h := newHarness(t)
@@ -814,27 +948,31 @@ func TestPrefTypeStatesOverrideDefault(t *testing.T) {
 
 	// ① 显式关掉默认开的类型 → 不投
 	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
-		Enabled: true, TypeStates: map[string]bool{integrationapi.TypeReviewRequested: false},
+		Enabled: true, TypeStates: map[string]string{integrationapi.TypeReviewRequested: integrationapi.ActionIgnore},
 	}); err != nil {
 		t.Fatalf("写偏好失败: %v", err)
 	}
 	if res, _ := h.svc.Ingest(ctx, tenant, review("s1"), h.hdr()); res.Delivered != 0 || res.DroppedMuted != 1 {
-		t.Fatalf("显式关掉应静音: %+v", res)
+		t.Fatalf("显式屏蔽应不投: %+v", res)
 	}
 
-	// ② 显式打开默认关的类型 → 投
+	// ② 显式打开默认关的类型 → 投（notify：落卡无 action）
 	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
-		Enabled: true, TypeStates: map[string]bool{integrationapi.TypeMerged: true},
+		Enabled: true, TypeStates: map[string]string{integrationapi.TypeMerged: integrationapi.ActionNotify},
 	}); err != nil {
 		t.Fatalf("写偏好失败: %v", err)
 	}
 	if res, _ := h.svc.Ingest(ctx, tenant, merged("s2"), h.hdr()); res.Delivered != 1 {
 		t.Fatalf("显式打开应投递: %+v", res)
 	}
+	if got := h.notices(); len(got) != 1 || got[0].Action != "" {
+		t.Fatalf("notify 动作不应带 action: %+v", got)
+	}
+	h.got = nil
 
 	// ③ 清空（恢复默认）→ merged 回默认不推、review 回默认推
 	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
-		Enabled: true, TypeStates: map[string]bool{},
+		Enabled: true, TypeStates: map[string]string{},
 	}); err != nil {
 		t.Fatalf("写偏好失败: %v", err)
 	}
@@ -846,14 +984,85 @@ func TestPrefTypeStatesOverrideDefault(t *testing.T) {
 	}
 }
 
-// 目录外类型不许写进 type_states（脏键会永驻）
+// 目录外类型不许写进 type_states（脏键会永驻）；动作值必须在 ignore|notify|analyze 内
 func TestSetPrefRejectsUnknownTypeState(t *testing.T) {
 	h := newHarness(t)
 	_, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
-		Enabled: true, TypeStates: map[string]bool{"gitlab.nonsense": true},
+		Enabled: true, TypeStates: map[string]string{"gitlab.nonsense": integrationapi.ActionNotify},
 	})
-	if err == nil || errx.From(err).Code != errx.CodeBadRequest {
+	if err == nil || errx.From(err).Code != errx.CodeBadRequest || !strings.Contains(err.Error(), "未知事件类型") {
 		t.Fatalf("应拒绝未知类型: %v", err)
+	}
+	// 旧布尔值序列化不成字符串，但客户端若传 "true"/"agent" 这类值一律 400 并点明动作
+	for _, bad := range []string{"true", "agent", "", "NOTIFY"} {
+		_, err := h.svc.SetPref(context.Background(), tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+			Enabled: true, TypeStates: map[string]string{integrationapi.TypeFailed: bad},
+		})
+		if err == nil || errx.From(err).Code != errx.CodeBadRequest || !strings.Contains(err.Error(), "事件动作非法："+bad) {
+			t.Fatalf("动作 %q 应 400「事件动作非法」: %v", bad, err)
+		}
+	}
+}
+
+// D55 三态投递：analyze 照常落卡且 Notice 带 action=analyze；meta 通用键 source_id / stale_secs
+// 透传（failed 目录值 1800、其余 0）；缺键按目录默认；连接级偏好同样生效
+func TestPrefAnalyzeDeliversWithActionAndMeta(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	failed := func(id string) []byte {
+		return mustJSON(t, integrationapi.Envelope{
+			V: 1, ID: id, Type: integrationapi.TypeFailed, Subject: "流水线失败",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}, {System: "gitlab", ExternalID: "2222"}},
+		})
+	}
+	// lisi 显式 analyze；王五缺行按目录默认（failed 默认开 → notify）
+	if _, err := h.svc.SetPref(ctx, tenant, uLisi, "gitlab", integrationapi.SetPrefReq{
+		Enabled: true, TypeStates: map[string]string{integrationapi.TypeFailed: integrationapi.ActionAnalyze},
+	}); err != nil {
+		t.Fatalf("写偏好失败: %v", err)
+	}
+	if res, _ := h.svc.Ingest(ctx, tenant, failed("a1"), h.hdr()); res.Delivered != 2 {
+		t.Fatalf("两人都应收到: %+v", res)
+	}
+	got := h.notices()
+	if len(got) != 2 {
+		t.Fatalf("应落两张卡: %+v", got)
+	}
+	byUser := map[string]Notice{}
+	for _, n := range got {
+		byUser[n.UserID] = n
+	}
+	if n := byUser[uLisi]; n.Action != integrationapi.ActionAnalyze || n.SourceID != h.sourceID || n.StaleSecs != 1800 || n.EventType != integrationapi.TypeFailed {
+		t.Fatalf("analyze 投递应带 action/source_id/stale_secs: %+v", n)
+	}
+	if n := byUser[uWangwu]; n.Action != "" || n.SourceID != h.sourceID || n.StaleSecs != 1800 {
+		t.Fatalf("缺键按默认 notify：落卡但不带 action: %+v", n)
+	}
+	// 目录外补扫窗口为 0 的类型（review_requested）：stale_secs 透传 0
+	h.got = nil
+	if res, _ := h.svc.Ingest(ctx, tenant, mustJSON(t, integrationapi.Envelope{
+		V: 1, ID: "a2", Type: integrationapi.TypeReviewRequested, Subject: "请你检视",
+		Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "5678"}},
+	}), h.hdr()); res.Delivered != 1 {
+		t.Fatalf("应投给 lisi: %+v", res)
+	}
+	if n := h.notices()[0]; n.StaleSecs != 0 || n.Action != "" {
+		t.Fatalf("非 failed 类型 stale_secs 应为 0: %+v", n)
+	}
+	// 连接级偏好：王五在这条连接上把 failed 屏蔽 → 不投，lisi 的系统级 analyze 不受影响
+	h.got = nil
+	srcID := h.sourceID
+	if _, err := h.svc.SetPref(ctx, tenant, uWangwu, "gitlab", integrationapi.SetPrefReq{
+		SourceID: &srcID, Enabled: true, TypeStates: map[string]string{integrationapi.TypeFailed: integrationapi.ActionIgnore},
+	}); err != nil {
+		t.Fatalf("写连接偏好失败: %v", err)
+	}
+	h.got = nil
+	if res, _ := h.svc.Ingest(ctx, tenant, failed("a4"), h.hdr()); res.Delivered != 1 || res.DroppedMuted != 1 {
+		t.Fatalf("连接级 ignore 应只投 lisi: %+v", res)
+	}
+	if got := h.notices(); len(got) != 1 || got[0].UserID != uLisi {
+		t.Fatalf("收件人应只剩 lisi: %+v", got)
 	}
 }
 
@@ -1548,7 +1757,7 @@ func TestDeleteSourceCreatorCascadesAndKeepsSiblings(t *testing.T) {
 	ctx := context.Background()
 	srcID := h.sourceID
 	if _, err := h.svc.SetPref(ctx, tenant, uWangwu, "gitlab", integrationapi.SetPrefReq{
-		SourceID: &srcID, Enabled: false, TypeStates: map[string]bool{},
+		SourceID: &srcID, Enabled: false, TypeStates: map[string]string{},
 	}); err != nil {
 		t.Fatalf("写连接偏好: %v", err)
 	}

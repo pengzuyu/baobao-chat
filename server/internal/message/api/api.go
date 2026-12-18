@@ -793,6 +793,11 @@ type IntegrationNotice struct {
 	EventID    string              `json:"event_id,omitempty"`
 	Title      string              `json:"title"`
 	Digest     string              `json:"digest,omitempty"`
+	// D55 meta 通用键：SourceID 来源连接 id、StaleSecs 目录补扫窗口（秒，0=只认实时推送）、
+	// Action 动作（仅 analyze 时非空）
+	SourceID  int64  `json:"source_id,omitempty"`
+	StaleSecs int64  `json:"stale_secs,omitempty"`
+	Action    string `json:"action,omitempty"`
 }
 
 // NotificationListResult GET /notifications 响应（cursor=通知 id）
@@ -816,15 +821,20 @@ type UnreadCountResult struct {
 }
 
 // NotificationPushPayload notification.new 推送（snake，14 篇 §3.2；
-// 合并命中时 count 为合并后计数——端内仅做列表/红点失效，真值经 REST 回读）
+// 合并命中时 count 为合并后计数——端内仅做列表/红点失效，真值经 REST 回读）。
+// Meta/DedupGroup 仅 kind=integration 带：与落库 meta 同内容（D55：客户端据 meta.action /
+// stale_secs 决定是否起自动分析，据 dedup_group 做同组单飞）；聚合命中时 meta 仍是首条事件的
+// （同 user 同 type 的动作恒一致，预期内）
 type NotificationPushPayload struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	ConvID string `json:"conv_id,omitempty"`
-	Title  string `json:"title"`
-	Digest string `json:"digest,omitempty"`
-	Count  int    `json:"count"`
-	TS     int64  `json:"ts"`
+	ID         string         `json:"id"`
+	Kind       string         `json:"kind"`
+	ConvID     string         `json:"conv_id,omitempty"`
+	Title      string         `json:"title"`
+	Digest     string         `json:"digest,omitempty"`
+	Count      int            `json:"count"`
+	TS         int64          `json:"ts"`
+	Meta       map[string]any `json:"meta,omitempty"`
+	DedupGroup string         `json:"dedup_group,omitempty"`
 }
 
 // NotificationEvent topic=notification.new 事件负载（通知生成器 → gateway 推给该 user）

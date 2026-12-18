@@ -90,6 +90,30 @@ func (m *Memory) RevokeForUser(_ context.Context, userID string, deviceID int64,
 	return nil
 }
 
+// RevokeOtherDevices 吊销其它设备的 active token（单设备在线；与 PG 同口径）
+func (m *Memory) RevokeOtherDevices(_ context.Context, userID string, keepDeviceID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tokens {
+		if t.UserID == userID && t.DeviceID != keepDeviceID && t.Status == RefreshActive {
+			t.Status = RefreshRevoked
+		}
+	}
+	return nil
+}
+
+// HasActiveForDevice 该设备是否仍有 active token
+func (m *Memory) HasActiveForDevice(_ context.Context, userID string, deviceID int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.tokens {
+		if t.UserID == userID && t.DeviceID == deviceID && t.Status == RefreshActive {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Upsert 设备注册/激活（UK(user_id, did)）
 func (m *Memory) Upsert(_ context.Context, d Device) (Device, error) {
 	m.mu.Lock()

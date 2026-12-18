@@ -42,6 +42,13 @@ type RefreshTokenRepo interface {
 	UpdateStatus(ctx context.Context, id int64, status int) error
 	// RevokeForUser 吊销：all=true 全设备；否则仅指定 deviceID
 	RevokeForUser(ctx context.Context, userID string, deviceID int64, all bool) error
+	// RevokeOtherDevices 单设备在线（产品拍板：一个账号同一时间只有一台设备在线）：登录签发新
+	// token 对前吊销该用户「其它设备」的全部 active token；keepDeviceID（本次登录设备）不动，
+	// rotated/revoked 已失效不改写
+	RevokeOtherDevices(ctx context.Context, userID string, keepDeviceID int64) error
+	// HasActiveForDevice 该设备是否仍有活跃会话（任一 status=active 的 token）；网关 WS 鉴权用——
+	// 被踢设备的 access token 在 TTL 内仍验签通过，靠这一问拦住重连
+	HasActiveForDevice(ctx context.Context, userID string, deviceID int64) (bool, error)
 }
 
 // DeviceRepo 设备仓储

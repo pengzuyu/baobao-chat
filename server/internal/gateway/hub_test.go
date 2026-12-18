@@ -109,6 +109,64 @@ func TestHubSlowConsumer(t *testing.T) {
 	}
 }
 
+// 单设备在线：KickUserExcept 先推 env 再关「其它设备」的连接，保留同 did 的连接与别的用户
+func TestHubKickUserExcept(t *testing.T) {
+	h := NewHub()
+	aliceKeep := NewClient("10001", "d1")
+	aliceKick := NewClient("10001", "d2")
+	bob := NewClient("10002", "d3")
+	for _, c := range []*Client{aliceKeep, aliceKick, bob} {
+		h.Register(c)
+	}
+	env := NewPush("force.logout", map[string]string{"reason_code": "other_device_login", "reason": "账号已在其它设备登录"})
+	if n := h.KickUserExcept("10001", "d1", env); n != 1 {
+		t.Fatalf("应只踢 d2 一条: %d", n)
+	}
+	select {
+	case <-aliceKick.Closed():
+	default:
+		t.Fatal("d2 应被关闭")
+	}
+	// 被踢端先收到 force.logout（入队在 Close 之前）
+	select {
+	case b := <-aliceKick.Outbox():
+		var e Envelope
+		if err := decodeJSON(b, &e); err != nil || e.Type != "force.logout" {
+			t.Fatalf("被踢端应先收到 force.logout: %s", b)
+		}
+		var p struct {
+			ReasonCode string `json:"reason_code"`
+			Reason     string `json:"reason"`
+		}
+		if err := decodeJSON(e.Payload, &p); err != nil || p.ReasonCode != "other_device_login" || p.Reason == "" {
+			t.Fatalf("payload 应带原因码与文案: %s", e.Payload)
+		}
+	default:
+		t.Fatal("被踢端未收到 force.logout")
+	}
+	// 保留端与别的用户不受影响
+	for i, c := range []*Client{aliceKeep, bob} {
+		select {
+		case <-c.Closed():
+			t.Fatalf("连接 %d 不应被关闭", i)
+		default:
+		}
+		select {
+		case b := <-c.Outbox():
+			t.Fatalf("连接 %d 不应收到 force.logout: %s", i, b)
+		default:
+		}
+	}
+	// 被踢连接由 ServeWS defer 摘除（同 KickUser）；摘除后再踢只剩保留设备 → 0；无人在线 → 0
+	h.Unregister(aliceKick)
+	if n := h.KickUserExcept("10001", "d1", env); n != 0 {
+		t.Fatalf("只剩保留设备应 0: %d", n)
+	}
+	if n := h.KickUserExcept("10003", "x", env); n != 0 {
+		t.Fatalf("无在线连接应 0: %d", n)
+	}
+}
+
 func decodeJSON(b []byte, v any) error {
 	return json.Unmarshal(b, v)
 }

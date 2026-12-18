@@ -197,6 +197,9 @@ func main() {
 	// 三件套（踢线+内部 refresh 吊销+OIDC 全吊销）+退全部群——msgMod/adminSvc 装配于
 	// 后段，var 前置+回填（auth 闭包捕获引用）
 	var selfCancelBreakLinks func(ctx context.Context, userID string)
+	// kickOtherDevices 单设备在线：登录后踢其它设备 WS（先推 force.logout 再关）——hub 在后段
+	// 装配，var 前置 + 回填（auth 闭包捕获引用）
+	var kickOtherDevices func(userID, keepDID string) int
 	authMod := auth.NewModule(orgMod.API(), signer, cfg, tokenRepo, deviceRepo, attemptRepo,
 		func(o *authservice.Options) {
 			o.ScopesOf = scopesOf
@@ -222,6 +225,13 @@ func main() {
 				if selfCancelBreakLinks != nil {
 					selfCancelBreakLinks(ctx, userID)
 				}
+			}
+			// 单设备在线：吊销其它设备 refresh 后踢它们的 WS（hub 就绪后回填）
+			o.KickOtherDevices = func(userID, keepDID string) int {
+				if kickOtherDevices == nil {
+					return 0
+				}
+				return kickOtherDevices(userID, keepDID)
 			}
 		})
 
@@ -402,6 +412,21 @@ func main() {
 		return c, nil
 	}
 	gw := gateway.New(hub, bus, msgMod.API(), wsVerify, cfg.WSHeartbeat)
+	// 单设备在线（产品拍板）：登录踢其它设备——先推 force.logout（客户端清凭据回登录页）再关连接；
+	// WS 鉴权追加设备会话检查：被踢设备的 access token 15 分钟内仍验签通过，没有活跃 refresh
+	// 会话就按 401 拒绝（与 wsVerify 用户态校验同款 fail-closed：查库失败宁可多拒）
+	kickOtherDevices = func(userID, keepDID string) int {
+		return hub.KickUserExcept(userID, keepDID, gateway.NewPush("force.logout", authapi.ForceLogoutPayload{
+			ReasonCode: authapi.ForceLogoutReasonOtherDevice, Reason: "账号已在其它设备登录",
+		}))
+	}
+	gw.SetDeviceSessionCheck(func(ctx context.Context, uid, did string) (bool, error) {
+		dev, err := deviceRepo.FindByDID(ctx, uid, did)
+		if err != nil || dev == nil {
+			return false, err
+		}
+		return tokenRepo.HasActiveForDevice(ctx, uid, dev.ID)
+	})
 
 	if cfg.SeedDemoData {
 		seedDemo(orgRepo, msgRepo)
@@ -1441,6 +1466,7 @@ func main() {
 	}
 	integrationMod := integration.NewModule(integrationservice.Options{
 		// 落通知卡：kind=integration（D54 决策 4），meta 列带 system/event_type/severity/scope/links
+		// + D55 通用键 source_id / stale_secs / action（仅 analyze 时写）
 		Notify: func(ctx context.Context, n integrationservice.Notice) error {
 			links := make([]map[string]string, 0, len(n.Links))
 			for _, l := range n.Links {
@@ -1450,6 +1476,7 @@ func main() {
 				System: n.System, EventType: n.EventType, Severity: n.Severity,
 				Scope: n.Scope, Links: links, DedupGroup: n.DedupGroup, EventID: n.EventID,
 				Title: n.Title, Digest: n.Digest,
+				SourceID: n.SourceID, StaleSecs: n.StaleSecs, Action: n.Action,
 			})
 		},
 		// LookupExternal 留空（D54 §7.2）：P0 由用户填上游数字 ID；配上游只读账号后再接解析

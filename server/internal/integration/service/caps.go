@@ -24,6 +24,7 @@ var builtinCaps = map[string]integrationapi.SystemCaps{
 			integrationapi.TypeReviewRequested, integrationapi.TypeAssigned, integrationapi.TypeMention,
 			integrationapi.TypeCommented, integrationapi.TypeFailed, integrationapi.TypeMemberAdded,
 			integrationapi.TypeApproved, integrationapi.TypeCreated, integrationapi.TypeUpdated,
+			integrationapi.TypeConflicted, // MR 冲突（连接器从 merge_request hook 的冲突态字段派生）
 			integrationapi.TypeSucceeded, integrationapi.TypeMerged, integrationapi.TypeClosed,
 			// 订阅类：payload 里没有「该通知谁」，收件人=订阅这条连接的人
 			integrationapi.TypePushed, integrationapi.TypeTagged, integrationapi.TypeReleased, integrationapi.TypeDeployed,

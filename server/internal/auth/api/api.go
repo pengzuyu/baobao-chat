@@ -98,3 +98,14 @@ type ChangePwdReq struct {
 type SelfCancelReq struct {
 	Password string `json:"password"`
 }
+
+// ForceLogoutReasonOtherDevice 单设备在线：账号在另一台设备登录，本机被踢下线
+const ForceLogoutReasonOtherDevice = "other_device_login"
+
+// ForceLogoutPayload force.logout 推送载荷（14 篇 §3：强制下线含原因码；03 篇）。
+// 服务端先推再关连接——客户端收到即清凭据回登录页；连接关闭后重连会被网关按 401 拒绝，
+// 不会再收到第二次。
+type ForceLogoutPayload struct {
+	ReasonCode string `json:"reason_code"`
+	Reason     string `json:"reason"`
+}

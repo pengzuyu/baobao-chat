@@ -98,6 +98,23 @@ func (t *PostgresTokens) RevokeForUser(ctx context.Context, userID string, devic
 	return err
 }
 
+// RevokeOtherDevices 吊销其它设备的 active token（单设备在线；一条 UPDATE，本设备不动）
+func (t *PostgresTokens) RevokeOtherDevices(ctx context.Context, userID string, keepDeviceID int64) error {
+	_, err := t.pool.Exec(ctx,
+		`UPDATE refresh_token SET status=$3 WHERE user_id=$1 AND device_id<>$2 AND status=$4`,
+		userID, keepDeviceID, RefreshRevoked, RefreshActive)
+	return err
+}
+
+// HasActiveForDevice 该设备是否仍有 active token
+func (t *PostgresTokens) HasActiveForDevice(ctx context.Context, userID string, deviceID int64) (bool, error) {
+	var exists bool
+	err := t.pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM refresh_token WHERE user_id=$1 AND device_id=$2 AND status=$3)`,
+		userID, deviceID, RefreshActive).Scan(&exists)
+	return exists, err
+}
+
 // ── 设备 ──
 
 // PostgresDevices device 表仓储

@@ -150,4 +150,50 @@ func TestPGAuthSmoke(t *testing.T) {
 	if got, _ := tr.FindByTokenHash(ctx, "pgsmoke-auth-hash-b-"+sfx); got == nil || got.Status != RefreshRevoked {
 		t.Fatalf("all=true 应吊销全部设备: %+v", got)
 	}
+
+	// ⑥ 单设备在线：HasActiveForDevice 看设备有无 active token；RevokeOtherDevices 只吊其它设备的
+	// active token（本设备不动、rotated/revoked 不改写）
+	newTok := func(devID int64, tag string) RefreshToken {
+		tk, err := tr.Create(ctx, RefreshToken{
+			UserID: uid, DeviceID: devID, TokenHash: "pgsmoke-auth-hash-" + tag + "-" + sfx,
+			ExpiresAt: time.Now().Add(time.Hour), Status: RefreshActive, CreatedAt: time.Now(),
+		})
+		if err != nil || tk.ID == 0 {
+			t.Fatalf("Token Create(%s): %v %+v", tag, err, tk)
+		}
+		return tk
+	}
+	newTok(dev.ID, "keep-a")
+	newTok(dev.ID, "keep-b")
+	other := newTok(devB.ID, "other")
+	rot := newTok(devB.ID, "rotated") // 同在「其它设备」上但已轮换：不应被改写
+	if err := tr.UpdateStatus(ctx, rot.ID, RefreshRotated); err != nil {
+		t.Fatalf("UpdateStatus(rotated#2): %v", err)
+	}
+	if ok, err := tr.HasActiveForDevice(ctx, uid, dev.ID); err != nil || !ok {
+		t.Fatalf("dev 应有活跃会话: %v %v", ok, err)
+	}
+	if ok, err := tr.HasActiveForDevice(ctx, uid, 1<<50); err != nil || ok {
+		t.Fatalf("无 token 的设备不应有活跃会话: %v %v", ok, err)
+	}
+	if err := tr.RevokeOtherDevices(ctx, uid, dev.ID); err != nil {
+		t.Fatalf("RevokeOtherDevices: %v", err)
+	}
+	for _, tag := range []string{"keep-a", "keep-b"} {
+		if got, _ := tr.FindByTokenHash(ctx, "pgsmoke-auth-hash-"+tag+"-"+sfx); got == nil || got.Status != RefreshActive {
+			t.Fatalf("本设备 token %s 不应被动: %+v", tag, got)
+		}
+	}
+	if got, _ := tr.FindByTokenHash(ctx, other.TokenHash); got == nil || got.Status != RefreshRevoked {
+		t.Fatalf("其它设备 active token 应被吊销: %+v", got)
+	}
+	if ok, _ := tr.HasActiveForDevice(ctx, uid, devB.ID); ok {
+		t.Fatal("被踢设备不应再有活跃会话")
+	}
+	if ok, _ := tr.HasActiveForDevice(ctx, uid, dev.ID); !ok {
+		t.Fatal("保留设备应仍有活跃会话")
+	}
+	if got, _ := tr.FindByTokenHash(ctx, rot.TokenHash); got == nil || got.Status != RefreshRotated {
+		t.Fatalf("rotated 行不应被改写: %+v", got)
+	}
 }
