@@ -8,6 +8,7 @@
  *      msg.new 处理器的 store 入口）
  *   S3 角标接线：fake IPC 收到 win_set_badge 序列 [0,3,4]（挂载 0 → 灌水 3 → 新消息 4）
  *   S4 99+ 封顶显示（antd overflowCount）+ 活跃会话不计数回归
+ *   S5 通知未读并入角标（2026-12-28 口径「消息与通知都算」）：消息 4 + 通知 2 → 角标 6
  */
 import './harness-fake-tauri';
 import { installFakeTauri, calls } from './harness-fake-tauri';
@@ -57,6 +58,8 @@ const conv = (id: string, name: string, unread: number, latestSeq: number) => ({
 });
 const SRV_CONV_A = conv('conv-a', '张三', 2, 10);
 const SRV_CONV_B = conv('conv-b', '李四', 1, 5);
+/** 服务端未读通知数（S5 改值后失效 query 验证角标并入） */
+let srvNotifCount = 0;
 window.fetch = (async (input: RequestInfo | URL) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
   const u = new URL(url, window.location.href);
@@ -65,7 +68,7 @@ window.fetch = (async (input: RequestInfo | URL) => {
     return envelope({ items: [SRV_CONV_A, SRV_CONV_B], has_more: false });
   }
   if (path.endsWith('/api/v1/presences')) return envelope({ items: [{ uid: 'u-me', status: 'online' }] });
-  if (path.endsWith('/api/v1/notifications/unread_count')) return envelope({ count: 0 });
+  if (path.endsWith('/api/v1/notifications/unread_count')) return envelope({ count: srvNotifCount });
   // 其余（updater 检查等）一律空壳成功
   return envelope(null);
 }) as typeof window.fetch;
@@ -113,6 +116,12 @@ async function runAll() {
   const seq3 = badgeCalls();
   log(`S3 角标接线：win_set_badge 调用序列 [${seq3.join(',')}] ${ok(seq3.join(',') === '0,3,4')} · 最后=4 ${ok(seq3[seq3.length - 1] === 4)}`);
 
+  // S5 通知未读并入角标（口径：消息未读 + 通知未读，含待处理邀请）
+  srvNotifCount = 2;
+  void queryClient.invalidateQueries({ queryKey: ['im', 'notifications', 'badge'] });
+  const s5 = await until(() => badgeCalls().at(-1) === 6);
+  log(`S5 通知计入角标：消息 4 + 通知 2 → ${badgeCalls().at(-1)} ${ok(s5)}`);
+
   // S4 活跃会话不计数（store 既有语义回归）+ antd 99+ 封顶显示
   useImStore.getState().setActiveConv('conv-a');
   incoming('conv-a');
@@ -129,6 +138,8 @@ async function runAll() {
   log(`E  运行期错误：${window.__errs.length === 0 ? '无 ✅' : window.__errs.join(' | ')}`);
 }
 
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
 function AutoRun() {
   const ran = useRef(false);
   useEffect(() => {
@@ -136,7 +147,6 @@ function AutoRun() {
     ran.current = true;
     void sleep(400).then(runAll);
   }, []);
-  const queryClient = useRef(new QueryClient({ defaultOptions: { queries: { retry: false } } })).current;
   return (
     <ConfigProvider theme={antdThemeFrom('light')}>
       <div style={{ height: '100%', ...(cssVarsFrom('light') as React.CSSProperties) }} data-theme="light">
