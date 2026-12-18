@@ -2630,6 +2630,70 @@ fn unattended_blocks_ask_user_call_without_clarify_event() {
     );
 }
 
+/// D55 无人值守审批自动拒绝（2026-12-18 拍板）：gate 返回 NeedConfirm 的工具在
+/// 无人值守会话里不得进 waiting_permission、不得发 PermissionRequest、不得执行——
+/// 直接以「用户拒绝」同变体（Rejected 8002）回模型，WAL 落 permission.auto_denied，
+/// 会话正常收口不挂起（此前无限轮询等宿主回执）
+#[test]
+fn unattended_auto_denies_need_confirm_without_waiting() {
+    struct CountingLog(Mutex<Vec<(String, String)>>);
+    impl EventLog for CountingLog {
+        fn append(&self, session_id: &str, t: &str, _p: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), t.to_string()));
+        }
+    }
+    let log = Arc::new(CountingLog(Mutex::new(vec![])));
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeModel {
+        calls: AtomicUsize::new(0),
+        tool_name: Some("run_command".into()),
+    });
+    let tools = Arc::new(FakeTools {
+        confirm: true,
+        executed: Mutex::new(vec![]),
+        fail: false,
+    });
+    let d = LoopDeps {
+        model,
+        tools: tools.clone(),
+        memory: None,
+        wal: log.clone(),
+        sink: sink.clone(),
+        skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+        budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
+    };
+    let mut runner = SessionRunner::new(
+        "s-autodeny".into(),
+        "/tmp/ws".into(),
+        PermissionMode::Ask,
+        None,
+    );
+    runner.unattended = true;
+    let rep = runner.run_turn("无人值守跑个命令", &d, None);
+    assert_eq!(rep.tool_calls, 1);
+    assert!(
+        tools.executed.lock().unwrap().is_empty(),
+        "自动拒绝后不得执行"
+    );
+    let evts = events_of(&sink);
+    assert!(
+        !evts
+            .iter()
+            .any(|e| matches!(e, SessionEvent::PermissionRequest { .. })),
+        "无人值守不应发 permission.request: {evts:?}"
+    );
+    assert_states_in_order(&evts, &["running", "idle"]);
+    let wal = log.0.lock().unwrap();
+    assert!(
+        wal.iter().any(|(_, t)| t == "permission.auto_denied"),
+        "WAL 须落 permission.auto_denied: {wal:?}"
+    );
+}
+
 /// 场景落库（2026-11-23）：embedded 场景 form=embedded + conv_id 落库；
 /// 任务/项目落 workbench（表 CHECK IN('embedded','workbench')）——复活路径
 /// 按库行还原场景，不依赖前端 IDB 映射

@@ -562,7 +562,8 @@ pub struct SessionRunner {
     clarify_rx: Receiver<ClarifyAnswer>,
     /// W2② 连续错误计数器（同工具同错 ≥2 次 → feedback 教训；跨 turn 保留）
     err_tracker: bbrt_memory::ErrorTracker,
-    /// D35 定时任务：无人值守——工具面剔除 ask_user + SYSTEM_PROMPT 追加约束
+    /// D35/D55 无人值守（定时任务 / 事件触发的自动分析）——工具面剔除 ask_user +
+    /// SYSTEM_PROMPT 追加约束 + 需审批的操作自动拒绝（2026-12-18 拍板）
     pub unattended: bool,
     /// D50 hooks：SessionStart 注入的会话级上下文（随 system prompt 每步重拼、
     /// 压缩不丢；空=无注入零成本）
@@ -3443,6 +3444,8 @@ impl SessionRunner {
                     .map(thinking_intent)
                     .unwrap_or(bbrt_aigw::ThinkingIntent::Medium),
                 hooks: Some(Arc::clone(&deps.hooks)),
+            // 无人值守随主会话继承：子 agent 同样自动拒绝需审批的操作
+            unattended: self.unattended,
         },
         );
         // 派发期间状态=subagent_fanout：无论何种收口，回模型前迁回 running
@@ -3753,6 +3756,41 @@ impl SessionRunner {
                 options,
                 ..
             } => {
+                // D35/D55 无人值守：审批一律自动拒绝（2026-12-18 产品拍板）。
+                // 此前无此分支——NeedConfirm 照旧进 waiting_permission 发卡然后无限
+                // 轮询等宿主回执，定时任务/事件触发的会话没人批就永久挂起。无人值守
+                // 下三档模式（ask/auto-edit/full-auto）只剩「自动放行范围」的含义：
+                // 放行的照跑，要审批的直接拒绝。结果与「用户拒绝」同一变体
+                //（Rejected 8002：流程控制结果非执行失败——不喂 W2② 错误教训、
+                // 不计 tool_failures）；不进 waiting_permission、不发
+                // PermissionRequest/StateChanged、不跑 Notification hook。中断旗已置位
+                //（用户「停止」恰在此刻）沿用 cancelled 口径
+                if self.unattended {
+                    let request_id = format!("pr-{}", call.call_id);
+                    deps.wal.append(
+                        &self.session_id,
+                        "permission.auto_denied",
+                        &serde_json::json!({
+                            "request_id": request_id,
+                            "tool": effective_call.name,
+                            "reason": &reason,
+                        })
+                        .to_string(),
+                    );
+                    if self.interrupted.load(Ordering::Relaxed) {
+                        return ToolOutcome::Rejected {
+                            code: 8002,
+                            summary: "用户拒绝或会话中断".into(),
+                        };
+                    }
+                    return ToolOutcome::Rejected {
+                        code: 8002,
+                        summary: format!(
+                            "无人值守会话不等待审批，已自动拒绝：{}（{}）。需要该操作请在交互模式下继续。",
+                            effective_call.name, reason
+                        ),
+                    };
+                }
                 // 状态机 → waiting_permission（D11 §3 #6）。迁移事件须在此上行
                 // （2026-12-10 用户报修「会话不显示需要审批」）：此前只改内部态不发
                 // StateChanged，壳侧会话缓存与前端列表停在 running（呼吸点），
@@ -4189,9 +4227,10 @@ pub(crate) fn system_prompt_base() -> String {
     p
 }
 
-/// D35 定时任务无人值守追加段（append 在 SYSTEM_PROMPT 后）：ask_user 已从
-/// 工具面移除，此处再明确行为约束——不提问、按合理默认继续、结论说明假设。
-pub(crate) const UNATTENDED_NOTE: &str = "\n\n[Unattended scheduled run] This run was triggered automatically by a scheduled task and the user is not present: do NOT ask the user anything (ask_user is unavailable); when information is uncertain, proceed with the most reasonable default and clearly state the assumptions made in your final conclusion.";
+/// D35/D55 无人值守追加段（append 在 SYSTEM_PROMPT 后）：ask_user 已从工具面移除、
+/// 需审批的操作由运行时自动拒绝（2026-12-18 拍板），此处把两条行为约束写给模型：
+/// 不提问、不指望审批、被拒后换只读路径并如实说明；事件触发时先查技能目录
+pub(crate) const UNATTENDED_NOTE: &str = "\n\n[Unattended run] This run was triggered automatically by a scheduled task or an external event notification and the user is not present: do NOT ask the user anything (ask_user is unavailable); when information is uncertain, proceed with the most reasonable default and clearly state the assumptions made in your final conclusion. If this run was triggered by an event, first check the skills catalog for a skill matching the event's system or type — if one exists, load it and follow its procedure. Operations that require approval are auto-denied in unattended runs (no one is there to approve): after a denial, switch to a read-only approach or conclude from the information you already have, and state in your conclusion which operations were not performed because they required approval.";
 
 /// 子 agent 派发策略段（2026-12-22 用户拍板：主 agent 要学会「不要自己做所有
 /// 事情」）：只写「为什么派 / 何时派 / 怎么分」的策略层，不含类型清单——

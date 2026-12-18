@@ -190,6 +190,9 @@ pub struct ProbeCtx {
     /// D50 hooks 总入口（scope=subagent/all 的 Pre/PostToolUse 与 SubagentStop；
     /// None=测试/未装配——装配链 run_spawn_subagents 从主 LoopDeps 带入）
     pub hooks: Option<std::sync::Arc<crate::hooks::HookSys>>,
+    /// 无人值守随主会话继承（2026-12-18 拍板）：需审批的操作在执行前按 check
+    /// 自动拒绝——子 agent 没有审批卡可弹，不拒就等于免审直跑
+    pub unattended: bool,
 }
 
 /// 只读调查（explorer）的任务约束段：工具面已剔除写工具（硬边界），这里补
@@ -657,7 +660,41 @@ pub fn run_probe(
             // 拦截码进 trace 供工具卡头行与红条展示——此前只回 ok+摘要，终端命令
             // 非零退出看不出、被拦只显「失败」。可中断等待（2026-12-14）：取消旗
             // 置位即不再等阻塞型工具（MCP/http_fetch），run_command 仍等它杀进程落定
-            let (ok, summary, exit_code, truncated, blocked_code) = if hook_denied {
+            // 无人值守（主会话继承，2026-12-18 拍板）：需审批的操作执行前自动拒绝
+            // ——子 agent 没有审批卡可弹，与主会话 run_tool 同口径（Rejected 8002
+            // + permission.auto_denied WAL 行）。只在无人值守时才过 check：有人
+            // 在场时子 agent 的工具执行口径不变（既有行为，本次不动）
+            let auto_denied = if ctx.unattended && !hook_denied {
+                match ctx.tools.check(ctx.mode, &call) {
+                    crate::executor::CheckOutcome::NeedConfirm { reason, .. } => Some(reason),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let outcome = if let Some(reason) = auto_denied {
+                wal.append_run(
+                    session_id,
+                    run_id,
+                    "permission.auto_denied",
+                    &serde_json::json!({
+                        "request_id": format!("pr-{}", call.call_id),
+                        "tool": call.name,
+                        "reason": reason,
+                    })
+                    .to_string(),
+                );
+                (
+                    false,
+                    format!(
+                        "[被拦] 无人值守会话不等待审批，已自动拒绝：{}（{reason}）。需要该操作请在交互模式下继续。",
+                        call.name
+                    ),
+                    None,
+                    false,
+                    Some(8002),
+                )
+            } else if hook_denied {
                 (
                     false,
                     format!(
@@ -686,6 +723,7 @@ pub fn run_probe(
                     }
                 }
             };
+            let (ok, summary, exit_code, truncated, blocked_code) = outcome;
             // D50 探针内 PostToolUse（scope=subagent|all）：反馈追加进 trace 摘要
             let mut hook_feedback: Option<String> = None;
             if let Some(hooks) = &ctx.hooks {
@@ -925,6 +963,7 @@ pub fn fanout_probes(
             hub: env.hub.clone(),
             thinking: env.thinking,
             hooks: env.hooks.as_ref().map(|h| std::sync::Arc::clone(h)),
+            unattended: env.unattended,
         };
         let tx = tx.clone();
         let sink = Arc::clone(&sink);
@@ -1029,6 +1068,8 @@ pub struct FanoutEnv<'a> {
     pub thinking: bbrt_aigw::ThinkingIntent,
     /// D50 hooks（scope=subagent/all 的探针内触发；测试 None=offline）
     pub hooks: Option<std::sync::Arc<crate::hooks::HookSys>>,
+    /// 主会话无人值守（子 agent 继承：需审批的操作自动拒绝）
+    pub unattended: bool,
 }
 
 /// join 收口：协议事件 + WAL + 摘要文本（主上下文回填用）
