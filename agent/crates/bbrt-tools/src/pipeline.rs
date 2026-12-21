@@ -1152,12 +1152,19 @@ fn build_preview(name: &str, args: &Value) -> ToolPreview {
             }
         }
         "edit_file" => {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let old = args.get("old").and_then(Value::as_str).unwrap_or("");
             let new = args.get("new").and_then(Value::as_str).unwrap_or("");
+            let targets = match args.get("files").and_then(Value::as_array) {
+                Some(files) => format!(
+                    "{} 个文件：{}",
+                    files.len(),
+                    files.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")
+                ),
+                None => args.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+            };
             ToolPreview {
                 kind: "diff".into(),
-                content: format!("编辑 {path}\n- {}\n+ {}", head(old, 200), head(new, 200)),
+                content: format!("编辑 {targets}\n- {}\n+ {}", head(old, 200), head(new, 200)),
             }
         }
         _ => ToolPreview {

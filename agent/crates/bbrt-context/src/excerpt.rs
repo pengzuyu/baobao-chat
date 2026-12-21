@@ -1,8 +1,8 @@
 //! read_file 摘录与敏感路径判定（D11 §5.3）。
 //!
 //! 摘录策略：默认起始 400 行或 32KB（先到为准）；每行带 `{n} ` 行号前缀；
-//! 未读完时尾部标注 `[truncated, offset=X]`（X 为本段起始行），模型可带
-//! offset/limit 分页续读。二进制/非 UTF-8 拒读属工具层（返回元信息），本模块
+//! 未读完时尾部标注 `[truncated, next offset=N, total=M]`（N=下一页起始行，M=文件总行数），
+//! 模型按 N 续读即可，不必自己算。二进制/非 UTF-8 拒读属工具层（返回元信息），本模块
 //! 只处理已确认为 UTF-8 的文本内容。敏感文件名单判定（默认拒 8026）在此处
 //! 纯逻辑化，供工具管线复用。
 
@@ -18,7 +18,7 @@ pub const DEFAULT_EXCERPT_MAX_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Excerpt {
-    /// 带行号的摘录正文（`{n} {line}` 每行；截断时末行附 `[truncated, offset=X]`）
+    /// 带行号的摘录正文（`{n} {line}` 每行；截断时末行附 `[truncated, next offset=N, total=M]`）
     pub body: String,
     /// 是否还有未读内容（字节上限早停 / 窗口未到文件尾 / 行内字节截断）
     pub truncated: bool,
@@ -70,7 +70,17 @@ pub fn excerpt(content: &str, offset_line: usize, limit_lines: usize) -> Excerpt
 
     let truncated = partial_line || served_until < total;
     if truncated {
-        body.push_str(&format!("\n[truncated, offset={}]", offset));
+        // 行内字节截断时本行未读完：下一页仍从本行起（续读会再次截断，该行需用 run_command 读）
+        let next = if partial_line {
+            served_until
+        } else {
+            served_until + 1
+        };
+        body.push_str(&format!(
+            "\n[truncated, next offset={}, total={}]",
+            next,
+            total
+        ));
     }
     Excerpt {
         body,
@@ -137,6 +147,57 @@ mod tests {
     }
 
     #[test]
+    fn 摘录_截断标注给下一页起始行与总行数() {
+        let content = lines_file(1000);
+        let ex = excerpt(&content, 1, 400);
+        assert!(ex.truncated);
+        // 下一页起始行 = 本页最后一行 + 1，总行数随标注下发（模型不必自己算）
+        assert!(ex.body.ends_with("[truncated, next offset=401, total=1000]"));
+        // 第二页从标注的 401 续读恰好接上、不跳行
+        let ex2 = excerpt(&content, 401, 400);
+        assert!(ex2.body.starts_with("401 l401"));
+        assert!(ex2.body.ends_with("[truncated, next offset=801, total=1000]"));
+        // 越界读（offset 超过 EOF）→ 空窗口，不标注
+        let ex3 = excerpt(&content, 1001, 400);
+        assert!(!ex3.truncated);
+        assert_eq!(ex3.body, "");
+    }
+
+    #[test]
+    fn 摘录_字节上限早停的标注同样指向下一页() {
+        // 400 行 × ~100 字节 ≈ 40KB > 32KB：字节上限先到、早停于第 327 行附近
+        let content: String = (1..=400)
+            .map(|i| format!("{:04} {}\n", i, "x".repeat(95)))
+            .collect();
+        let ex = excerpt(&content, 1, 400);
+        assert!(ex.truncated);
+        let label = ex
+            .body
+            .lines()
+            .find(|l| l.starts_with("[truncated"))
+            .expect("应有截断标注");
+        let next: usize = label
+            .split("next offset=")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.parse().ok())
+            .expect("标注应含 next offset");
+        // 本页最后一行的行号 + 1 == 标注的 next offset
+        let last = ex
+            .body
+            .lines()
+            .filter(|l| !l.starts_with("[truncated"))
+            .last()
+            .and_then(|l| l.split(' ').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .expect("应有带行号的正文行");
+        assert_eq!(next, last + 1);
+        // 按标注续读恰好接上、不跳行不重行
+        let ex2 = excerpt(&content, next, 400);
+        assert!(ex2.body.starts_with(&format!("{next} ")));
+    }
+
+    #[test]
     fn 摘录_默认400行先到并标注续读() {
         let content = lines_file(500);
         let ex = excerpt(&content, 1, 400); // 默认区间
@@ -146,7 +207,7 @@ mod tests {
         assert!(ex.body.contains("\n400 l400"));
         assert!(!ex.body.contains("401 l401"));
         assert_eq!(ex.body.lines().count(), 401); // 400 行 + 标注行
-        assert!(ex.body.ends_with("[truncated, offset=1]"));
+        assert!(ex.body.ends_with("[truncated, next offset=401, total=500]"));
     }
 
     #[test]
@@ -168,7 +229,24 @@ mod tests {
         let ex = excerpt(&content, 1, 400);
         assert_eq!(ex.total_lines, 100);
         assert!(ex.truncated);
-        assert!(ex.body.ends_with("[truncated, offset=1]"));
+        // 早停行不硬编码（行号前缀长度不一）：标注的 next = 本页最后一行行号 + 1
+        let label = ex.body.lines().last().unwrap();
+        let next: usize = label
+            .split("next offset=")
+            .nth(1)
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        let last = ex
+            .body
+            .lines()
+            .filter(|l| !l.starts_with("[truncated"))
+            .last()
+            .and_then(|l| l.split(' ').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap();
+        assert_eq!(next, last + 1);
+        assert!(label.ends_with("total=100]"));
         // 正文（含行号与标注）不超过 32KB + 标注行
         assert!(
             ex.body.len() < DEFAULT_EXCERPT_MAX_BYTES + 64,
@@ -188,12 +266,12 @@ mod tests {
         assert!(ex.body.starts_with("401 l401"));
         assert!(ex.body.ends_with("500 l500"));
         assert_eq!(ex.body.lines().count(), 100);
-        // 自 451 行读 25 行 → 窗口未到尾，标注本段 offset
+        // 自 451 行读 25 行 → 窗口未到尾，标注下一页起始行
         let ex = excerpt(&content, 451, 25);
         assert!(ex.truncated);
         assert!(ex.body.starts_with("451 l451"));
         assert!(ex.body.contains("475 l475"));
-        assert!(ex.body.ends_with("[truncated, offset=451]"));
+        assert!(ex.body.ends_with("[truncated, next offset=476, total=500]"));
     }
 
     #[test]
@@ -215,7 +293,8 @@ mod tests {
         assert_eq!(ex.total_lines, 1);
         assert!(ex.truncated);
         assert!(ex.body.len() < DEFAULT_EXCERPT_MAX_BYTES + 64);
-        assert!(ex.body.ends_with("[truncated, offset=1]"));
+        // 单行超 32KB：字节截断、标注下一页仍是第 1 行（本行未读完，无法按行续读）
+        assert!(ex.body.ends_with("[truncated, next offset=1, total=1]"));
     }
 
     #[test]

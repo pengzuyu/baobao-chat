@@ -15,7 +15,7 @@
 //!   注入；产物是独立的 [`Round::Compaction`]，进模型的形态见
 //!   [`compaction_message`]；
 //! - read_file 摘录 [`excerpt`]（§5.3：默认 400 行或 32KB 先到为准、行号前缀、
-//!   offset 分页与 `[truncated, offset=X]` 标注）与敏感路径判定
+//!   offset 分页与 `[truncated, next offset=N, total=M]` 标注）与敏感路径判定
 //!   [`is_sensitive_path`]（默认拒读名单）；
 //! - 关键文件 map [`FileMap`]（§5.4：path → 用途一句话 + 关键行号，LRU ≤64，
 //!   compaction 不清除）。
@@ -43,7 +43,7 @@ pub use compaction::{
     latest_user_anchor, prune_old_rounds, render_for_summary, summary_budget, summary_input_cap,
     summary_prompts, CompactionMode, CompactionOutcome, Summarizer, SummaryInput, ANCHOR_MAX_CHARS,
     ARGS_LEAF_KEEP, ARGS_SHRINK_THRESHOLD, COMPACTION_END, COMPACTION_PREFIX, DEDUPE_MIN_CHARS,
-    FALLBACK_MAX_CHARS, HARNESS_NOTE_PREFIX, PRUNE_ENOUGH_PERCENT, PRUNE_HEAD_CHARS,
+    EXTERNAL_EVENT_PREFIX, FALLBACK_MAX_CHARS, HARNESS_NOTE_PREFIX, PRUNE_ENOUGH_PERCENT, PRUNE_HEAD_CHARS,
     PRUNE_TAIL_CHARS, SUMMARY_HARD_CAP_DEN, SUMMARY_HARD_CAP_NUM, SUMMARY_INPUT_MIN_TOKENS,
     SUMMARY_INPUT_WINDOW_PERCENT, SUMMARY_MAX_TOKENS, SUMMARY_MIN_TOKENS, SUMMARY_RATIO_PERCENT,
     SUMMARY_WINDOW_PERCENT, TAIL_MIN_ROUNDS, TAIL_SHARE_PERCENT,

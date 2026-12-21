@@ -159,45 +159,50 @@ pub(crate) fn write_file(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
 /// edit_file 实现：精确文本替换，三种形态（可混在 `edits[]` 里一次调用、顺序应用）——
 /// ① `old`→`new`（逐字节；默认首处，`all=true` 全量）；② `start_anchor`/`end_anchor`
 /// 锚点区间→`new`（两锚之间的内容；`include_anchors=true` 连锚一起换）；③ `expect=N`
-/// 断言 `old`/`start_anchor` 命中数。任一项失败整次不写盘（8002），错误指明第几项并
-/// 提示最近似位置。参数别名 file_path/old_string/new_string/replace_all（Claude Code
-/// 词表，与 hooks 兼容层同口径）。old 不能含 read_file 回显里的打码值 `***`（磁盘原文不同）。
+/// 断言 `old`/`start_anchor` 命中数。单文件时任一项失败整次不写盘（8002），错误指明
+/// 第几项并提示最近似位置。`files[]` 多文件批改：同一组编辑应用到每个文件，按文件独立
+/// 判定——命中的写盘、未命中的跳过并在回执里说明（不整体回滚）。
+/// 参数别名 file_path/old_string/new_string/replace_all（Claude Code 词表，与 hooks 兼容层
+/// 同口径）。old 不能含 read_file 回显里的打码值 `***`（磁盘原文不同）。
 pub(crate) fn edit_file(env: &ExecEnv, args: &serde_json::Value) -> Result<ExecOutput, ToolBlock> {
-    let path = str_arg(args, "path")
-        .or_else(|| str_arg(args, "file_path"))
-        .ok_or_else(|| deny(CODE_TOOL_ARGS, missing_arg("edit_file", "path", args)))?;
+    let files = parse_target_files(args)?;
     let edits = parse_edits(args)?;
 
     let (result, ms) = timed(|| -> Result<ExecOutput, ToolBlock> {
-        let resolved = validate_write(env, &path)?;
-        let content = fs::read_to_string(&resolved)
-            .map_err(|e| deny(CODE_TOOL_ARGS, format!("读取失败 {path}: {e}")))?;
-        // 逐项在上一项结果上应用；任一项失败整次不写盘
-        let mut cur = content;
-        let mut total = 0usize;
-        let mut notes: Vec<String> = Vec::new();
-        for (i, item) in edits.iter().enumerate() {
-            let label = edit_label(i, edits.len());
-            let (updated, count, note) = apply_edit(&cur, item).map_err(|msg| {
-                deny(
-                    CODE_TOOL_ARGS,
-                    format!("{label}{msg}（{path}），未做任何修改"),
-                )
-            })?;
-            cur = updated;
-            total += count;
-            notes.extend(note);
+        if files.len() == 1 {
+            let (note, total) = edit_one(env, &files[0], &edits)?;
+            let mut summary = format!("已替换 {total} 处：{}", files[0]);
+            summary.push_str(&note);
+            return Ok(ExecOutput {
+                summary,
+                truncated: false,
+                exit_code: None,
+                duration_ms: 0,
+            });
         }
-        emit_file_changed(env, "edit_file", &resolved, cur.len());
-        fs::write(&resolved, &cur)
-            .map_err(|e| deny(CODE_SANDBOX_DENIED, format!("写回失败 {path}: {e}")))?;
-        let mut summary = format!("已替换 {total} 处：{}", resolved.display());
+        // 多文件：逐个应用、按文件独立判定；未命中/expect 不符的跳过并说明
+        let mut done = Vec::new();
+        let mut skipped = Vec::new();
+        let mut total = 0usize;
+        for path in &files {
+            match edit_one(env, path, &edits) {
+                Ok((_, n)) => {
+                    total += n;
+                    done.push(path.clone());
+                }
+                Err(b) => skipped.push(format!("{}：{}", path, b.message)),
+            }
+        }
+        let mut summary = format!(
+            "已替换 {total} 处（{} 个文件）：{}",
+            done.len(),
+            done.join("、")
+        );
         if edits.len() > 1 {
             summary.push_str(&format!("（{} 项编辑）", edits.len()));
         }
-        for n in &notes {
-            summary.push('；');
-            summary.push_str(n);
+        if !skipped.is_empty() {
+            summary.push_str(&format!("；跳过 {} 个：{}", skipped.len(), skipped.join("；")));
         }
         Ok(ExecOutput {
             summary,
@@ -211,6 +216,66 @@ pub(crate) fn edit_file(env: &ExecEnv, args: &serde_json::Value) -> Result<ExecO
         duration_ms: ms,
         ..out
     })
+}
+
+/// 目标文件列表：`files[]`（非空字符串数组）或 `path`/`file_path`；两者互斥
+fn parse_target_files(args: &serde_json::Value) -> Result<Vec<String>, ToolBlock> {
+    let files = args.get("files");
+    let path = str_arg(args, "path").or_else(|| str_arg(args, "file_path"));
+    match (files, path) {
+        (Some(_), Some(_)) => Err(deny(
+            CODE_TOOL_ARGS,
+            "edit_file 的 files 与 path 不能同时给",
+        )),
+        (Some(serde_json::Value::Array(a)), None) if a.is_empty() => Err(deny(
+            CODE_TOOL_ARGS,
+            "edit_file 的 files 不能为空数组",
+        )),
+        (Some(serde_json::Value::Array(a)), None) => a
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    deny(CODE_TOOL_ARGS, "edit_file 的 files 元素必须是字符串路径")
+                })
+            })
+            .collect(),
+        (Some(_), None) => Err(deny(CODE_TOOL_ARGS, "edit_file 的 files 须为数组")),
+        (None, Some(p)) => Ok(vec![p]),
+        (None, None) => Err(deny(
+            CODE_TOOL_ARGS,
+            missing_arg("edit_file", "path（或 files[]）", args),
+        )),
+    }
+}
+
+/// 在一个文件上应用整组编辑并写盘，返回 (附注, 替换处数)；任一项失败不写盘
+fn edit_one(env: &ExecEnv, path: &str, edits: &[EditItem]) -> Result<(String, usize), ToolBlock> {
+    let resolved = validate_write(env, path)?;
+    let content = fs::read_to_string(&resolved)
+        .map_err(|e| deny(CODE_TOOL_ARGS, format!("读取失败 {path}: {e}")))?;
+    let mut cur = content;
+    let mut total = 0usize;
+    let mut notes: Vec<String> = Vec::new();
+    for (i, item) in edits.iter().enumerate() {
+        let label = edit_label(i, edits.len());
+        let (updated, count, note) = apply_edit(&cur, item)
+            .map_err(|msg| deny(CODE_TOOL_ARGS, format!("{label}{msg}（{path}），未做任何修改")))?;
+        cur = updated;
+        total += count;
+        notes.extend(note);
+    }
+    emit_file_changed(env, "edit_file", &resolved, cur.len());
+    fs::write(&resolved, &cur)
+        .map_err(|e| deny(CODE_SANDBOX_DENIED, format!("写回失败 {path}: {e}")))?;
+    let mut out = String::new();
+    if edits.len() > 1 {
+        out.push_str(&format!("（{} 项编辑）", edits.len()));
+    }
+    for n in &notes {
+        out.push('；');
+        out.push_str(n);
+    }
+    Ok((out, total))
 }
 
 // ---------------------------------------------------------------------------
@@ -387,8 +452,9 @@ fn check_expect(expect: Option<usize>, count: usize, what: &str) -> Result<(), S
     }
 }
 
-/// 未命中线索：逐字节口径 + `***` 打码提示 + 最近似位置（仅空白不同的匹配给行号，
-/// 否则给 old 首行出现过的行号）
+/// 未命中线索：逐字节口径 + `***` 打码提示 + 最近似位置——**直接给出候选行原文**
+/// （模型下一轮复制即可做 old 或锚点，不必再 read_file 一遍）：仅空白不同
+/// 的匹配给行号；否则给 old 首行出现过的前 3 行（带逐字节原文，缩进保留）
 fn miss_hint(content: &str, needle: &str) -> String {
     let mut hints = vec!["old 须与文件内容逐字节一致（含缩进与空白）".to_string()];
     if needle.contains("***") {
@@ -401,9 +467,10 @@ fn miss_hint(content: &str, needle: &str) -> String {
         hints.push(format!(
             "发现仅空白不同的匹配：第 {line} 行附近（以 read_file 原文核对缩进）"
         ));
-    } else if let Some(lines) = first_line_hits(content, needle) {
+    } else if let Some(hits) = first_line_hits(content, needle) {
         hints.push(format!(
-            "old 首行出现在第 {lines} 行（该行与 old 不完全一致）"
+            "old 首行出现在以下行（逐字节原文，复制可直接用）：{}",
+            hits
         ));
     } else {
         hints.push("用 grep_files 定位目标行，再以 read_file 原文构造 old".into());
@@ -411,18 +478,48 @@ fn miss_hint(content: &str, needle: &str) -> String {
     hints.join("；")
 }
 
-/// 空白折叠后能匹配的位置（原文行号）：连续空白折叠为单空格再找，命中则回溯到原文偏移
+/// old 首行（去空白）在原文出现的行（最多 3 个）：`第 N 行「原文」`
+fn first_line_hits(content: &str, needle: &str) -> Option<String> {
+    let first = needle.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let hits: Vec<String> = content
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains(first))
+        .take(3)
+        .map(|(i, l)| format!("第 {} 行「{}」", i + 1, truncate_chars(l, 120)))
+        .collect();
+    (!hits.is_empty()).then(|| hits.join("；"))
+}
+
+/// 按字符截断（UTF-8 安全）
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+/// 空白折叠后能匹配的位置（原文行号）：连续空白折叠为单空格再找，命中则回溯到原文偏移。
+/// 按字符索引对齐（2026-12-21 修：此前用 str::find 的字节偏移当字符索引进 map，
+/// 含中文的文件必 8027 崩溃——old 未命中时模型拿不到线索只能转 python）
 fn whitespace_insensitive_line(content: &str, needle: &str) -> Option<usize> {
     let (c_norm, c_map) = collapse_ws(content);
     let (n_norm, _) = collapse_ws(needle);
     if n_norm.is_empty() {
         return None;
     }
-    let p = c_norm.find(&n_norm)?;
+    // 字符级子串查找
+    let n: Vec<char> = n_norm.chars().collect();
+    let c: Vec<char> = c_norm.chars().collect();
+    if n.len() > c.len() {
+        return None;
+    }
+    let p = (0..=c.len() - n.len()).find(|&i| c[i..i + n.len()] == *n)?;
     Some(content[..c_map[p]].matches('\n').count() + 1)
 }
 
-/// 连续空白折叠为单空格（首尾空白丢弃）；map[i] = 折叠后第 i 个字符在原文的字节偏移
+/// 连续空白折叠为单空格（首尾空白丢弃）；map[i] = 折叠后第 i 个**字符**在原文的字节偏移
 fn collapse_ws(s: &str) -> (String, Vec<usize>) {
     let mut out = String::new();
     let mut map = Vec::new();
@@ -441,24 +538,6 @@ fn collapse_ws(s: &str) -> (String, Vec<usize>) {
         map.push(i);
     }
     (out, map)
-}
-
-/// old 首行（去空白）在原文出现的行号（最多 3 个，`a/b/c`）
-fn first_line_hits(content: &str, needle: &str) -> Option<String> {
-    let first = needle.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let hits: Vec<usize> = content
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| l.contains(first))
-        .map(|(i, _)| i + 1)
-        .take(3)
-        .collect();
-    (!hits.is_empty()).then(|| {
-        hits.iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join("/")
-    })
 }
 
 /// 错误文案里的片段预览（换行显式标出、截 40 字符）
@@ -533,19 +612,19 @@ pub fn read_file_def() -> ToolDef {
     ToolDef {
         name: "read_file".into(),
         description: "Read a text file: returns a numbered excerpt (default 400 lines \
-                      or 32KB, whichever comes first); when truncated, continue paging with \
-                      offset/limit. Any local path works — reading needs no approval inside \
-                      the session workspace, the user workspace, the projects registered \
-                      in the workbench (list_projects) and your own memory directory; \
-                      anywhere else an approval card pops \
-                      up (files attached by the user are pre-approved; secret/credential-\
-                      looking files always ask first)"
+                      or 32KB, whichever comes first). When truncated the last line reads \
+                      `[truncated, next offset=N, total=M]` — call again with offset=N to \
+                      continue exactly where it stopped. Any local path works — reading needs no \
+                      approval inside the session workspace, the user workspace, the projects \
+                      registered in the workbench (list_projects) and your own memory directory; \
+                      anywhere else an approval card pops up (files attached by the user are \
+                      pre-approved; secret/credential-looking files always ask first)"
             .into(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path (absolute, ~/ or relative to the workspace); file_path also accepted"},
-                "offset": {"type": "integer", "description": "Starting line (1-based, default 1)"},
+                "offset": {"type": "integer", "description": "Starting line (1-based, default 1). To continue a truncated read, pass the N from its `[truncated, next offset=N]` marker"},
                 "limit": {"type": "integer", "description": "Number of lines to read (default 400)"}
             },
             "required": ["path"]

@@ -314,7 +314,7 @@ fn read_file_默认400行截断并可分页() {
     ));
     assert!(truncated);
     assert!(summary.contains("400 line400"));
-    assert!(summary.contains("[truncated, offset=1]"));
+    assert!(summary.contains("[truncated, next offset=401, total=500]"));
     // offset=401 续读恰好到 EOF：无标注
     let (summary2, truncated2, _, _) = ok_of(ex.execute(
         PermissionMode::Ask,
@@ -587,6 +587,19 @@ fn edit_file_未命中提示近似位置与打码() {
         ),
     ));
     assert!(msg.contains("第 1 行"), "{msg}");
+    // 首行在、后续不在：候选行原文直接喂回（模型下一轮复制即可用，不必再 read_file）
+    fs::write(f.ws.path().join("h3.rs"), "    fn target() {\n        x();\n    }\n").unwrap();
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "h3.rs", "old": "    fn target() {\n        y();", "new": "x"}),
+        ),
+    ));
+    assert!(
+        msg.contains("第 1 行「    fn target() {」") && msg.contains("逐字节原文"),
+        "{msg}"
+    );
     // 缺参文案列出收到的键（长 old/new 常把 path 挤掉）
     let (_, msg) = blocked_code(ex.execute(
         PermissionMode::Ask,
@@ -596,6 +609,87 @@ fn edit_file_未命中提示近似位置与打码() {
         msg.contains("缺少 path") && msg.contains("old") && msg.contains("new"),
         "{msg}"
     );
+}
+
+#[test]
+fn edit_file_中文old未命中不崩并给线索() {
+    // 2026-12-21 修：whitespace_insensitive_line 曾用字节偏移当字符索引进 map，
+    // 含中文文件必 8027——模型拿不到线索只能转 python
+    let f = Fixture::new();
+    let zh: String = (1..=80)
+        .map(|i| format!("// 第 {i} 行：这是一段足够长的中文注释，用来把字节长度撑过字符长度\n"))
+        .collect();
+    fs::write(
+        f.ws.path().join("zh.rs"),
+        format!("{zh}fn 目标函数() {{\n    调用();\n}}\n"),
+    )
+    .unwrap();
+    let ex = f.executor();
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "zh.rs", "old": "fn 目标函数() {\n    其它();", "new": "x"}),
+        ),
+    ));
+    assert!(!msg.contains("崩溃"), "不应 8027: {msg}");
+    assert!(msg.contains("old 首行出现在以下行") && msg.contains("fn 目标函数()"), "{msg}");
+    // 仅空白不同：给行号而非崩溃
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"path": "zh.rs", "old": "fn 目标函数() {\n调用();", "new": "x"}),
+        ),
+    ));
+    assert!(msg.contains("仅空白不同") && msg.contains("第 81 行"), "{msg}");
+}
+
+#[test]
+fn edit_file_files多文件批改_按文件独立判定() {
+    let f = Fixture::new();
+    fs::write(f.ws.path().join("a.rs"), "use old_mod;\n").unwrap();
+    fs::write(f.ws.path().join("b.rs"), "use other;\n").unwrap();
+    fs::write(f.ws.path().join("c.rs"), "use old_mod;\nuse old_mod;\n").unwrap();
+    let ex = f.executor();
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"files": ["a.rs", "b.rs", "c.rs"], "old": "old_mod", "new": "new_mod"}),
+        ),
+    ));
+    // a 命中 1 处、c 首处 1 处（默认首处）、b 未命中跳过
+    assert!(s.contains("已替换 2 处（2 个文件）：a.rs、c.rs"), "{s}");
+    assert!(s.contains("跳过 1 个：b.rs") && s.contains("old 未命中"), "{s}");
+    assert_eq!(fs::read_to_string(f.ws.path().join("a.rs")).unwrap(), "use new_mod;\n");
+    assert_eq!(fs::read_to_string(f.ws.path().join("b.rs")).unwrap(), "use other;\n");
+    assert_eq!(fs::read_to_string(f.ws.path().join("c.rs")).unwrap(), "use new_mod;\nuse old_mod;\n");
+    // all=true 全量
+    let (s, _, _, _) = ok_of(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"files": ["a.rs", "c.rs"], "old": "old_mod", "new": "new_mod", "all": true}),
+        ),
+    ));
+    assert!(s.contains("已替换 1 处（1 个文件）：c.rs") && s.contains("跳过 1 个：a.rs"), "{s}");
+    assert_eq!(fs::read_to_string(f.ws.path().join("c.rs")).unwrap(), "use new_mod;\nuse new_mod;\n");
+    // files 与 path 互斥
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call(
+            "edit_file",
+            serde_json::json!({"files": ["a.rs"], "path": "b.rs", "old": "x", "new": "y"}),
+        ),
+    ));
+    assert!(msg.contains("不能同时给"), "{msg}");
+    // 空数组
+    let (_, msg) = blocked_code(ex.execute(
+        PermissionMode::Ask,
+        &call("edit_file", serde_json::json!({"files": [], "old": "x", "new": "y"})),
+    ));
+    assert!(msg.contains("不能为空数组"), "{msg}");
 }
 
 #[test]
@@ -786,21 +880,18 @@ fn grep_files_context上下文行_区间合并且保留缩进() {
         ),
     ));
     assert!(!truncated, "{s}");
-    // authorize_read 返回 realpath（macOS temp 是 /var → /private/var 符号链接）
-    let p = fs::canonicalize(f.ws.path().join("c.rs"))
-        .unwrap()
-        .display()
-        .to_string();
+    // 输出路径相对工作区根（display_path）：模型可直接复制给 read_file/edit_file
+    assert!(!s.contains(f.ws.path().display().to_string().as_str()), "不应含绝对路径: {s}");
     let got: Vec<String> = s.lines().map(str::to_string).collect();
     assert_eq!(
         got,
         vec![
-            format!("{p}-1-l1"),
-            format!("{p}:2:    fn hit_a() {{}}"),
-            format!("{p}-3-l3"),
-            format!("{p}-4-l4"),
-            format!("{p}:5:    fn hit_b() {{}}"),
-            format!("{p}-6-l6"),
+            "c.rs-1-l1",
+            "c.rs:2:    fn hit_a() {}",
+            "c.rs-3-l3",
+            "c.rs-4-l4",
+            "c.rs:5:    fn hit_b() {}",
+            "c.rs-6-l6",
         ]
     );
     // 文件首行命中：不越界到第 0 行
@@ -815,10 +906,10 @@ fn grep_files_context上下文行_区间合并且保留缩进() {
     assert_eq!(
         got,
         vec![
-            format!("{p}:1:l1"),
-            format!("{p}-2-    fn hit_a() {{}}"),
-            format!("{p}-3-l3"),
-            format!("{p}-4-l4"),
+            "c.rs:1:l1",
+            "c.rs-2-    fn hit_a() {}",
+            "c.rs-3-l3",
+            "c.rs-4-l4",
         ]
     );
 }
@@ -835,15 +926,8 @@ fn grep_files_invert反选与count() {
             serde_json::json!({"pattern": "^[ab]$", "invert": true}),
         ),
     ));
-    let p = fs::canonicalize(f.ws.path().join("v.rs"))
-        .unwrap()
-        .display()
-        .to_string();
     let got: Vec<String> = s.lines().map(str::to_string).collect();
-    assert_eq!(
-        got,
-        vec![format!("{p}:2:keep me"), format!("{p}:4:keep too")]
-    );
+    assert_eq!(got, vec!["v.rs:2:keep me", "v.rs:4:keep too"]);
     let (sc, _, _, _) = ok_of(ex.execute(
         PermissionMode::Ask,
         &call(
@@ -851,7 +935,7 @@ fn grep_files_invert反选与count() {
             serde_json::json!({"pattern": "^[ab]$", "invert": true, "output_mode": "count"}),
         ),
     ));
-    assert!(sc.contains(&format!("{p}:2")), "{sc}");
+    assert!(sc.contains("v.rs:2"), "{sc}");
 }
 
 #[test]

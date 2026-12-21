@@ -34,6 +34,7 @@ pub(crate) fn is_write_tool(tool: &str) -> bool {
 
 /// 从工具参数提取写目标（绝对路径，未规范化）。
 /// - write_file/edit_file：`path`（`file_path` 别名）——缺省空（由工具自身报 8002）；
+///   edit_file 的 `files[]` 多文件批改展开为多个目标；
 /// - run_command：命令词法的写意图目标（与执行层预检同源，见 [`cmd::write_paths`]）。
 pub(crate) fn write_targets_of(
     env: &ExecEnv,
@@ -41,10 +42,25 @@ pub(crate) fn write_targets_of(
     args: &serde_json::Value,
 ) -> Vec<PathBuf> {
     match tool {
-        "write_file" | "edit_file" => str_arg(args, "path")
-            .or_else(|| str_arg(args, "file_path"))
-            .map(|p| vec![resolve_against(&env.workspace, &p)])
-            .unwrap_or_default(),
+        "write_file" | "edit_file" => {
+            let files: Vec<PathBuf> = args
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|p| resolve_against(&env.workspace, p))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !files.is_empty() {
+                return files;
+            }
+            str_arg(args, "path")
+                .or_else(|| str_arg(args, "file_path"))
+                .map(|p| vec![resolve_against(&env.workspace, &p)])
+                .unwrap_or_default()
+        }
         "run_command" => {
             let Some(cmd_text) = cmd::command_text(args) else {
                 return Vec::new();
@@ -324,6 +340,25 @@ mod tests {
             }
             other => panic!("期望 NeedsApproval，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn edit_file_files多文件_写目标全部展开() {
+        let (env, _inside, _other, _a, _b) = fixture();
+        let args = serde_json::json!({
+            "files": ["src/a.rs", "src/b.rs"],
+            "old": "x", "new": "y"
+        });
+        let targets = write_targets_of(&env, "edit_file", &args);
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(targets[0].starts_with(&env.workspace), "{targets:?}");
+        // 单文件 path 照旧
+        let single = write_targets_of(
+            &env,
+            "edit_file",
+            &serde_json::json!({"path": "x.rs", "old": "x", "new": "y"}),
+        );
+        assert_eq!(single.len(), 1);
     }
 
     #[test]

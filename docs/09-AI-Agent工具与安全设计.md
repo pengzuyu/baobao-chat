@@ -16,6 +16,8 @@
 
 > **⚠ 2026-12-25 敏感文件自主档放行修订（用户拍板；个人 agent 路线对齐 Claude Code——明文凭据落盘是正当诉求，硬拒/全档弹卡过严）**：敏感清单命中的文件读取在 **full-auto 放行**（与工作区外普通读同口径），ask/auto-edit 照旧红卡仅「本次」。动机=插件 skill 需要读用户本机 token 配置（`.env` 约定），此前三档皆卡等于该场景无出口。自动扩散风险（值进对话上下文后随 transcript/日志扩散）由用户选自主档时自担；将来要收紧只需回滚 read_access 两处分支，注入链（`${CONFIG:key}`/钥匙串）不动。不变项：`run_command` 通道照旧（`cat .env` 仍命中 danger_rules 高危双确认，三档不禁）；search 工具对敏感文件的静默跳过不变（搜索不泄露内容）。
 >
+> **⚠ 2026-12-21 内置文件工具审视修订（用户问「还是有很多 python 来操作文件，是我们的工具太弱了吗」）**：runtime.db 统计 12-16 以来 run_command 3299 次中 python 593 次（18%），其中 403 次是文本替换/写盘——比 edit_file（462 次）还多；edit_file 失败 36/482（7.5%）里 29 次是 old 未命中，且 **old 未命中时 miss_hint 的 whitespace_insensitive_line 用字节偏移当字符索引进 map，含中文文件必 8027 崩溃**（模型拿不到线索只能转 python）。四项修：①read_file 截断标注改 `[truncated, next offset=N, total=M]`；②grep_files/glob_files 输出路径相对工作区根 + 描述点明「grep 拿行号→read_file offset」链路；③edit_file 未命中错误直接给候选行逐字节原文；④edit_file 加 `files[]` 多文件批改。不动沙箱/gate/打码口径。
+
 > **⚠ 2026-12-08 增补（用户拍板：读自己的记忆不该审批）**：恒可信读根另含 **agent 自己的记忆目录**（`u-{uid}/agent/memory/` 整体——索引、用户级 `global/`、项目分区 `projects/`、归档 `archive/`；`BBC_MEMORY_ROOT` 覆盖后取实际位置）。12-04 把「记忆」归进「应用内部状态不放开」有误：记忆以文件为载体，系统提示词只注入索引、正文要按文件读；`memory_read` 仅在项目会话内按名读本项目分区的单条，日常/任务会话与跨项目读记忆（含项目进度台账）只能走 `read_file`——此前等于读自己的笔记要审批。实现=`MemoryEngine::memory_root()` 接进 `trusted_read_roots`。不变项：用户数据目录其余部分（运行库/插件与 MCP 配置）仍不放开；敏感清单仍生效；读根不进写白名单（`write_file` 写记忆目录照旧 8020，写记忆走 `memory_save`）。上一条中「其余部分不放开」对记忆目录不再适用。
 
 > **⚠ 2026-12-15 写审批化修订（用户拍板「别的项目也该能读能改，只是要审批而已」；推翻上面「读根不进写白名单 / 写一次一个」的硬拦口径）**：写白名单从「会话当前工作根单根硬拦」改为**两档**——①会话当前工作根（∪ 例外可写目录）内写：三档照旧自动；②**其余任何路径**（已登记项目、用户工作空间、系统目录、数据目录……）的写：ask/auto-edit 弹**写审批卡**（本次=精确目标 / 本会话=若干目录；风险级标 high）、**full-auto 放行**（与敏感读 12-25 拍板同口径）。**同日二修（用户明示「不再设置硬拒这种机制，所有的都是审批」）**：取消「完全界外一律 8020 硬拒」——审批粒度在命中用户工作空间/已登记项目时=那个根，其余路径回落**目标所在目录**（不把整个 `/` 一口气授出）。8020 保留但语义收窄为「**未经批准**的写被拒」=执行层深度防御（子代理/专家直调 `execute` 无审批链，天然被拦），不再是「不给审批机会」。实现=`bbrt-tools builtin/write_access.rs`（`decide` → `PipelineExecutor::check` 的 gate 放行后追加判定 / gate Confirm 改写文案；批准后 `record_grant` 把会话授权的可写根并入 `PathPolicy::writable_exceptions`，于是各 builtin 的 `validate(Write)` 自然放行；未授权的目标仍是 8020，子代理/专家直调 `execute` 无审批链天然被拦）。写目标解析与 `run_command` 预检**同源**（`cmd::write_paths`：重定向目标 + 写类命令操作数，cp/mv/install/rsync 取末操作数）。审批预览新增 `Preview::Write{path}`（preview_kind=write）。**同日三修（A+，用户拍板）——写域与目录基准解耦**：①**写域 = 会话首见快照**（`PipelineExecutor::born_roots`：首次见到该会话时的工作根；项目会话=项目目录，任务/日常=用户工作空间），**不随 `use_project` 漂移**——`use_project` 只改相对路径基准/`AGENTS.md` 白名单/记忆分区，**不带来任何写便利**（否则 agent 自己换根 = 给自己发写权限）；②**会话级授权收窄**：只有用户工作空间与已登记项目可授「本会话可写整棵」，其它路径（系统目录、数据目录等）只能授「本次」；③`run_command` 的 `cwd` 不再按写意图校验，改为「可进出域」=工作区根 ∪ 例外可写 ∪ 恒可信读根（进目录=读/执行，写目标另由 L2 预检逐条审批）。已知边界：写防线只剩词法预检（Seatbelt 已退役），**脚本内部落盘**（`python -c open(...)`、`make`、`npm install` 等）不经 `write_targets`、不会弹写卡——审批覆盖的是「词法可见的写」。变不变项：`eco/`（secrets.env）与用户数据目录其余部分同样可批（不再硬拒），但写凭据仍首选 `secret_set`（双确认）；敏感清单、危险规则库、`run_command` 危险命令双确认全部不变；写授权仍不跨会话（无永久级）。
@@ -64,12 +66,12 @@
 
 | 工具 | 能力 | 风险级 | 默认权限模式要求 | 需 OBO scope / 权限点 |
 |---|---|---|---|---|
-| read_file | 读工作区文件（行区间，08 篇 §4.3） | 低 | 全模式自动 | — |
+| read_file | 读工作区文件（行区间，08 篇 §4.3；默认 400 行/32KB 先到为准，截断时末行标注 `[truncated, next offset=N, total=M]`——模型按 N 续读不必自算，2026-12-21） | 低 | 全模式自动 | — |
 | list_dir | 目录列举（含忽略规则 .gitignore 感知） | 低 | 全模式自动 | — |
 | glob_files | 文件名/路径 glob 检索（** 跨段；2026-11-27 由 search_files 拆分） | 低 | 全模式自动 | — |
-| grep_files | 内容正则检索（行号/计数/三输出模式；2026-11-27 由 search_files 拆分）；`context=N` 上下文行（命中 `path:l:text`/上下文 `path-l-text`，重叠区间合并，总展示行 ≤400 封顶）+ `invert` 反选（2026-12-15，替代 grep -n → sed -n 两步） | 低 | 全模式自动 | — |
+| grep_files | 内容正则检索（行号/计数/三输出模式；2026-11-27 由 search_files 拆分）；`context=N` 上下文行（命中 `path:l:text`/上下文 `path-l-text`，重叠区间合并，总展示行 ≤400 封顶）+ `invert` 反选（2026-12-15，替代 grep -n → sed -n 两步）；输出路径相对工作区根（可直接复制给 read_file/edit_file，2026-12-21） | 低 | 全模式自动 | — |
 | write_file | 新建/整文件覆写 | 中 | ask 确认；auto-edit+ 自动 | — |
-| edit_file | 精确文本替换：逐字节 old→new（默认首处/all 全量）、start_anchor/end_anchor 锚点区间、`edits[]` 多项一次应用、`expect` 命中数断言；参数别名 file_path/old_string/new_string/replace_all（2026-12-15） | 中 | ask 确认；auto-edit+ 自动 | — |
+| edit_file | 精确文本替换：逐字节 old→new（默认首处/all 全量）、start_anchor/end_anchor 锚点区间、`edits[]` 多项一次应用、`expect` 命中数断言；参数别名 file_path/old_string/new_string/replace_all（2026-12-15）；`files[]` 多文件批改——同组编辑应用到每个文件、按文件独立判定（未命中跳过并回执，不整体回滚，2026-12-21，替代 python/sed 批量循环）；old 未命中的错误直接给候选行逐字节原文（模型复制即用） | 中 | ask 确认；auto-edit+ 自动 | — |
 | run_command | 执行脚本/命令（沙箱 §4.3）；**git 全部走此通道**（2026-11-27 git 专用工具整域退役：读子命令 shell_readonly 只读档自动、push 跟档、force 进危险规则库双确认） | 高 | 全模式确认（记忆可免，§4.2）；用户须具备 `agent:tool:run_command` | 权限点见左 |
 | http_fetch | HTTP GET，仅内网白名单（§3.2.4） | 中 | ask 确认；auto-edit+ 确认 | — |
 | kb_query | 知识库混合检索 | 低 | 全模式自动 | OBO `kb:query:use` |

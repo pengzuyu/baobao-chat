@@ -131,6 +131,12 @@ fn rel_path(path: &Path, root: &Path) -> String {
     }
 }
 
+/// 展示路径：相对工作区根（模型直接复制给 read_file/edit_file 的 path 参数，
+/// 与 resolve_against 同基准）；工作区外回落绝对路径
+fn display_path(path: &Path, workspace: &Path) -> String {
+    rel_path(path, workspace)
+}
+
 /// 按字符截断（UTF-8 安全；旧实现按字节找字符边界，语义同、写法更直）
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
@@ -195,6 +201,9 @@ fn seg_glob(pattern: &str, text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// glob_files 实现：读授权统一入口 → 遍历收集路径（≤200 条）
+///
+/// 输出路径相对工作区根（env.workspace，与 read_file/edit_file 的 path 参数同基准，
+/// 直接复制即可用；根外路径回落绝对路径）
 pub(crate) fn glob_files(env: &ExecEnv, args: &serde_json::Value) -> Result<ExecOutput, ToolBlock> {
     let pattern =
         str_arg(args, "pattern").ok_or_else(|| deny(8002, "glob_files 缺少 pattern 参数"))?;
@@ -222,7 +231,7 @@ pub(crate) fn glob_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                     hits_capped = true;
                     return false;
                 }
-                hits.push(path.display().to_string());
+                hits.push(display_path(path, &env.workspace));
             }
             true
         });
@@ -362,7 +371,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                             }
                             lines.push(format!(
                                 "{}:{}:{}",
-                                path.display(),
+                                display_path(path, &env.workspace),
                                 lineno,
                                 truncate_chars(line.trim(), 200)
                             ));
@@ -370,7 +379,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                         if file_match_count > MAX_LINES_PER_FILE && lines.len() < MAX_HITS {
                             lines.push(format!(
                                 "{}:（{} more matches in this file）",
-                                path.display(),
+                                display_path(path, &env.workspace),
                                 file_match_count - MAX_LINES_PER_FILE
                             ));
                         }
@@ -397,7 +406,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                                 let hit = shown.iter().any(|(n, _)| *n == l);
                                 lines.push(format!(
                                     "{}{}",
-                                    path.display(),
+                                    display_path(path, &env.workspace),
                                     context_line(l, all_lines[l - 1], hit)
                                 ));
                             }
@@ -405,7 +414,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                         if file_match_count > MAX_LINES_PER_FILE && !hits_capped {
                             lines.push(format!(
                                 "{}:（{} more matches in this file）",
-                                path.display(),
+                                display_path(path, &env.workspace),
                                 file_match_count - MAX_LINES_PER_FILE
                             ));
                         }
@@ -414,7 +423,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                 match mode {
                     OutMode::Files => {
                         if file_hits_total < MAX_HITS {
-                            lines.push(path.display().to_string());
+                            lines.push(display_path(path, &env.workspace));
                             file_hits_total += 1;
                         } else {
                             hits_capped = true;
@@ -422,7 +431,7 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                     }
                     OutMode::Count => {
                         if file_hits_total < MAX_HITS {
-                            lines.push(format!("{}:{}", path.display(), file_match_count));
+                            lines.push(format!("{}:{}", display_path(path, &env.workspace), file_match_count));
                             file_hits_total += 1;
                         } else {
                             hits_capped = true;
@@ -522,7 +531,8 @@ pub fn glob_files_def() -> ToolDef {
                       * matches within one segment, ? matches one character. A pattern containing \
                       / is matched against paths relative to the search root (e.g. **/*.rs, \
                       src/lib/*.ts); otherwise it matches file names at any depth (e.g. *.md). \
-                      Returns at most 200 matching file paths. Build/dependency directories \
+                      Returns at most 200 matching file paths, relative to the workspace \
+                      (copy them straight into read_file/edit_file). Build/dependency directories \
                       (target, node_modules, dist, vendor, ...) are skipped unless the search \
                       root itself points into one"
             .into(),
@@ -545,19 +555,23 @@ pub fn grep_files_def() -> ToolDef {
     ToolDef {
         name: "grep_files".into(),
         description: "Search file contents with a regular expression (Rust regex syntax — no \
-                      lookahead/backreferences; use alternation and character classes instead). \
-                      Returns matching lines as path:line:text with line numbers (at most 200 \
-                      lines, at most 20 per file with a +N-more marker). Parameters: glob \
-                      restricts which files are searched (path glob relative to the root, e.g. \
-                      **/*.go); ignore_case for case-insensitive matching; output_mode \"files\" \
-                      lists matching file paths only, \"count\" reports per-file match counts. \
-                      context=N also prints N lines before/after each match (merges overlapping \
-                      ranges; context lines appear as path-line-text, matches as path:line:text) \
-                      so no follow-up read is needed; invert=true selects lines that do NOT match \
-                      (grep -v). Binary and secret-looking files are skipped silently. Prefer \
-                      this over run_command grep — results are line-numbered and structured. \
-                      When results are empty or truncated on a large tree, narrow path to a \
-                      subdirectory and retry instead of concluding the content does not exist"
+                       lookahead/backreferences; use alternation and character classes instead). \
+                       Returns matching lines as path:line:text — paths are relative to the \
+                       workspace (copy them straight into read_file/edit_file), line numbers match \
+                       read_file's numbering (at most 200 lines, at most 20 per file with a \
+                       +N-more marker). Parameters: glob restricts which files are searched \
+                       (path glob relative to the root, e.g. **/*.go); ignore_case for \
+                       case-insensitive matching; output_mode \"files\" lists matching file paths \
+                       only, \"count\" reports per-file match counts. context=N also prints \
+                       N lines before/after each match (merges overlapping ranges; context \
+                       lines appear as path-line-text, matches as path:line:text) so no \
+                       follow-up read is needed; invert=true selects lines that do NOT match \
+                       (grep -v). Binary and secret-looking files are skipped silently. To read \
+                       around a hit, call read_file with offset=that line number (optionally \
+                       limit=N) — not run_command sed. Prefer this over run_command grep — \
+                       results are line-numbered and structured. When results are empty or \
+                       truncated on a large tree, narrow path to a subdirectory and retry \
+                       instead of concluding the content does not exist"
             .into(),
         input_schema: json!({
             "type": "object",
