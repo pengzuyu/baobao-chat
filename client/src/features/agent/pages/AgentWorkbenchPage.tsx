@@ -37,6 +37,7 @@ import { AgentSubNav } from '../components/AgentSubNav';
 import { AgentSessionList } from '../components/AgentSessionList';
 import { AgentComposeView } from '../components/AgentComposeView';
 import { AgentRightDock, DockPickerPanel } from '../components/AgentRightDock';
+import { AddProjectModal } from '../components/AddProjectModal';
 import { SessionLiveChips, type LiveSection } from '../components/SessionLiveChips';
 import { planSection } from '../components/LivePlanSection';
 import { runsSection } from '../components/LiveRunsSection';
@@ -540,8 +541,12 @@ export function AgentWorkbenchPage() {
     navigate('/agent/new');
   }, [navigate]);
 
-  /** D19 打开项目目录：系统目录选择 → workspace.register → 项目会话 */
-  const handleOpenProject = useCallback(() => {
+  /** 项目区「+」：弹添加项目弹窗（本地目录走系统目录选择器；Git 仓库壳侧克隆） */
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const handleOpenProject = useCallback(() => setAddProjectOpen(true), []);
+
+  /** 「本地目录」卡片：系统目录选择框；取消选择时弹窗保持打开，选完关弹窗再登记 */
+  const handlePickLocalProject = useCallback(() => {
     void (async () => {
       let dir: string | null = null;
       try {
@@ -555,9 +560,16 @@ export function AgentWorkbenchPage() {
         }
         return;
       }
+      setAddProjectOpen(false);
       await openProjectSessionRef.current(dir);
     })();
   }, [bridgeKind]);
+
+  /** 「Git 仓库」克隆成功：关弹窗，按本地目录同一条链路登记 + 进项目新会话 */
+  const handleClonedProject = useCallback((path: string) => {
+    setAddProjectOpen(false);
+    void openProjectSessionRef.current(path);
+  }, []);
 
   /** 登记项目 + 进项目新建会话页（打开项目/项目行 + 共用；经 ref 解循环依赖）。
    *  2026-11-23 懒创建：登记即时进左栏项目区，会话待首条消息发送时才建 */
@@ -1140,6 +1152,13 @@ export function AgentWorkbenchPage() {
           </aside>
         ) : null}
       </div>
+      <AddProjectModal
+        open={addProjectOpen}
+        onClose={() => setAddProjectOpen(false)}
+        onPickLocal={handlePickLocalProject}
+        onCloned={handleClonedProject}
+        onOpenExisting={handleClonedProject}
+      />
     </div>
   );
 }

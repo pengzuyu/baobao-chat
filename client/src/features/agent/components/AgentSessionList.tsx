@@ -8,7 +8,7 @@
  * - 任务区：任务会话（workspace='' 非 IM 来源——含任务区「+」新建与历史数据）平铺
  *   （2026-11-19：**run 记录整块移出左栏**——子 agent 过程归右栏内容坞，按主会话
  *   归属/隔离；左栏只留会话本身）
- * - 顶部双入口：[+ 新建任务会话（任务区头）] [打开项目目录（项目区头，plugin-dialog 目录选择）]
+ * - 顶部双入口：[+ 新建任务会话（任务区头）] [+ 添加项目（项目区头，弹窗二选一：本地目录 / Git 仓库克隆）]
  * - 会话项：状态点 + 跑马灯标题（超宽悬停滚动）+ 状态 chip + 行末相对时间
  * - 六态由父层推导后传入（loading/empty/error/offline 走 StateView）
  * D26-O4：列表体→antd Menu（分组标签=分区头、SubMenu=项目分组、选中态=活跃会话），
@@ -608,7 +608,7 @@ interface AgentSessionListProps {
   onRenameSession: (id: string, title: string) => void;
   /** 会话删除（2026-11-24；危险确认弹窗在页面层） */
   onDeleteSession: (id: string) => void;
-  /** 打开项目目录（项目区 + 按钮；页面层弹系统目录选择框，选完登记+建会话） */
+  /** 添加项目（项目区 + 按钮；页面层弹「本地目录 / Git 仓库」弹窗，选完登记+建会话） */
   onOpenProject?: () => void;
   /** 在既有项目里新建会话 */
   onNewProjectSession: (path: string) => void;
@@ -1019,10 +1019,10 @@ export const AgentSessionList = memo(function AgentSessionList({
     {
       key: 'grp:projects',
       type: 'group',
-      label: sectionHead(<FolderOpen size={12} aria-hidden />, '项目', headAct('打开项目目录（选择工作目录做代码开发）', onOpenProject)),
+      label: sectionHead(<FolderOpen size={12} aria-hidden />, '项目', headAct('添加项目（本地目录或 Git 仓库）', onOpenProject)),
       children:
         projectGroups.length === 0
-          ? [hintItem('hint:no-proj', '还没有项目——点「打开项目」选一个代码目录')]
+          ? [hintItem('hint:no-proj', '还没有项目——点「+」添加（本地目录或 Git 仓库）')]
           : projectGroups.map((g, idx) => {
               return {
                 key: projKey(g.path),

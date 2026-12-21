@@ -79,6 +79,7 @@
 
 - **Tauri 壳**：`session_list` 数据源换 `session.list` REQ（RT 持久行 camel→snake 归一）+ 宿主缓存叠加（活跃状态/本地模型切换最新；RT 不可用回落纯缓存）；新命令 `workspace_register/workspace_list/workspace_forget`；`memory_list/memory_delete` 透传 scope。
 - **工作台左栏两分区**：header 双入口「+ 日常对话」「打开项目」（plugin-dialog 目录选择，参照 TransferSettingsPage 模式）；项目区=登记表 ∪ 会话路径兜底（项目行=名称+短路径+会话数+hover 新会话/移除，可折叠内嵌会话）；日常区=workspace='' 平铺。header 副标题=项目名·路径 or「日常对话 · 无工作目录」。
+  - 2026-12-28 修订：项目区「+」改为「添加项目」弹窗，两张来源卡片——**本地目录**（原目录选择流程不变）/**Git 仓库**（填地址 + 保存位置 + 目录名 → 壳侧 `git_clone_start` 克隆，`git://clone-progress|log|done|failed` 事件上行，可取消、失败保留表单重试，目标已是仓库时提供「直接打开已有项目」）。克隆只是导入方式不是项目类型：完成后走同一条 `workspace.register` 链路；认证复用本机 Git 环境（`GIT_TERMINAL_PROMPT=0` 禁终端询问），协议白名单 `GIT_ALLOW_PROTOCOL` + 地址形态校验拒 `ext::`，stderr 里的 userinfo 回传前打码；保存位置记在本机 localStorage 下次沿用。
 - **记忆页**：作用域页签「用户记忆/项目记忆」+ 项目下拉；条目 scope 徽标（项目名）；删除带作用域。
 - **IM 内嵌卡**：workspace 取最近项目会话（§2）。
 

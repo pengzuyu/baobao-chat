@@ -16,6 +16,7 @@ pub mod brand;
 pub mod bundled_plugins;
 pub mod downloads;
 pub mod ext_agent;
+pub mod git_clone;
 pub mod host_log;
 pub mod mcp_commands;
 pub mod plugin_commands;
@@ -386,6 +387,9 @@ pub fn run() {
             downloads::sys_file_copies_get,
             downloads::sys_file_copy_put,
             downloads::sys_file_copy_forget,
+            // 添加项目·Git 仓库（2026-12-28）：壳侧 git clone，进度经 git://clone-* 事件
+            git_clone::git_clone_start,
+            git_clone::git_clone_cancel,
             agent_commands::memory_list,
             agent_commands::memory_delete,
             agent_commands::memory_forget,
