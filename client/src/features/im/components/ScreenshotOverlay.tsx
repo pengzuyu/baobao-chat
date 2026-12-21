@@ -10,8 +10,10 @@
  * - 拖拽选区（十字光标 + 尺寸角标）；选完后：拖选区内部=移动整块，拖 8 个把手=缩放，
  *   拖外面=重新选区；Esc：有标注先撤最后一步，否则退回重选，再按退出截图
  * - 工具条（选区下方/上方贴边）：矩形/椭圆/箭头/画笔/文字 + 7 色 + 粗细 + 撤销/保存
- * - 双击选区内部 = 完成：canvas 合成（选区 + 标注，物理像素）→ shot_finish 写系统
- *   剪贴板并关窗；主窗监听 shot://done 把成品插进输入框
+ * - 双击选区内部 = 完成：只把**标注层**（透明 canvas，只画矢量标注、不画底图——底图经
+ *   asset 协议跨源，画进 canvas 即污染、toDataURL 必抛）分块 shot_chunk 送回 + shot_finish
+ *   带选区；壳侧裁切原截图、叠标注层、写系统剪贴板并关窗；主窗监听 shot://done 把成品
+ *   插进输入框
  */
 
 import { useCallback, useEffect, useRef, useState, type PointerEvent as RPointerEvent } from 'react';
@@ -283,7 +285,8 @@ export function ScreenshotOverlay() {
   }, [paint]);
 
   // 进入：取本轮截图信息（主窗侧 shot_start 已抓屏并开了本窗——本窗不再调 shot_start，
-  // 那会先关掉自己）；图片经 asset 协议读（大图不走 IPC base64）
+  // 那会先关掉自己）；图片经 asset 协议读（大图不走 IPC base64；只用于显示与放大镜，
+  // 不进导出画布）
   useEffect(() => {
     let disposed = false;
     (async () => {
@@ -322,7 +325,27 @@ export function ScreenshotOverlay() {
     };
   }, []);
 
-  // 画布尺寸 = 窗口（CSS 像素 × dpr）
+  /** 底图画到 bg 画布（全屏图按逻辑尺寸铺满；只用于显示，**不能**画进任何要导出的 canvas） */
+  const drawBg = useCallback(() => {
+    const c = bgRef.current;
+    const im = fullImgRef.current;
+    if (!c || !im) return;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    ctx.drawImage(im, 0, 0, window.innerWidth, window.innerHeight);
+  }, []);
+
+  // 底图：图片就绪（img 状态变化）时画一次
+  useEffect(() => {
+    drawBg();
+  }, [img, drawBg]);
+
+  // 画布尺寸 = 窗口（CSS 像素 × dpr）。重设 width/height 等于清空画布：fit 里必须连底图
+  // 一起重画——此前只重画顶层，图片加载后来一次 resize（WebView2 控件就位/窗口尺寸微调）
+  // 底图就被清掉再也不回来（真机「进入截图画面消失」成因之一）
   useEffect(() => {
     const fit = () => {
       for (const c of [bgRef.current, topRef.current]) {
@@ -331,24 +354,13 @@ export function ScreenshotOverlay() {
         c.width = Math.round(window.innerWidth * dpr);
         c.height = Math.round(window.innerHeight * dpr);
       }
+      drawBg();
       paint();
     };
     fit();
     window.addEventListener('resize', fit);
     return () => window.removeEventListener('resize', fit);
-  }, [paint]);
-
-  // 底图：每次 img/scale/dpr 变化重画（全屏图按逻辑尺寸铺满）
-  useEffect(() => {
-    const c = bgRef.current;
-    if (!c || !img) return;
-    const ctx = c.getContext('2d');
-    if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-    ctx.drawImage(img, 0, 0, window.innerWidth, window.innerHeight);
-  }, [img]);
+  }, [paint, drawBg]);
 
   /** 完成中标记：双击 pointerup 与按钮 click/pointerup 可能都触发，只走一次 */
   const finishingRef = useRef(false);
@@ -360,50 +372,48 @@ export function ScreenshotOverlay() {
     }
     finishingRef.current = true;
     setLoadStatus(`完成 ${Math.round(sel.w)}×${Math.round(sel.h)}`);
-    // 整段合成+发送都包在 try 里：此前 drawImage/toDataURL 在 try 之外，任何一步抛异常
-    // 都是未捕获 rejection——覆盖窗停着不动、没有任何错误显示（真机「点完成没反应、
-    // 无错误日志」的根因之一）
+    // 整段导出+发送都包在 try 里：此前任何一步抛异常都是未捕获 rejection——覆盖窗停着不动、
+    // 没有任何错误显示（真机「点完成没反应、无错误日志」的根因之一）
     try {
-      // 合成：物理像素画布 = 选区尺寸 × scale；标注按 scale 放大重画
-      const out = document.createElement('canvas');
-      out.width = Math.max(1, Math.round(sel.w * scale));
-      out.height = Math.max(1, Math.round(sel.h * scale));
-      const ctx = out.getContext('2d');
-      if (!ctx) throw new Error(`无法创建画布（${out.width}×${out.height}）——选区太大，换个小一点的选区`);
-      const full = fullImgRef.current;
-      if (!full) throw new Error('全屏截图尚未就绪，无法完成（按 Esc 退出重试）');
-      // 源矩形 clamp 到图片边界：WebKit 对越界源矩形抛 IndexSizeError（Chrome 只是静默
-      // 裁剪），scale 取整/窗口与显示器逻辑尺寸差 1px 都可能让右下边缘越界
-      const sx = Math.max(0, Math.min(full.naturalWidth - 1, sel.x * scale));
-      const sy = Math.max(0, Math.min(full.naturalHeight - 1, sel.y * scale));
-      const sw = Math.max(1, Math.min(full.naturalWidth - sx, sel.w * scale));
-      const sh = Math.max(1, Math.min(full.naturalHeight - sy, sel.h * scale));
-      ctx.drawImage(full, sx, sy, sw, sh, 0, 0, out.width, out.height);
       // 正在输入的文字一并带上（点「完成」时不先 blur 提交——那样会丢这条）
       const t = textEditing?.value.trim();
       const all = t
         ? [...shapes, { kind: 'text', color, width, x1: textEditing!.x, y1: textEditing!.y, x2: textEditing!.x, y2: textEditing!.y, text: t, fontSize: FONT_PX } as Shape]
         : shapes;
-      ctx.save();
-      ctx.scale(scale, scale);
-      ctx.translate(-sel.x, -sel.y);
-      for (const s of all) drawShape(ctx, s);
-      ctx.restore();
-      const dataUrl = out.toDataURL('image/png');
-      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      if (!b64 || b64.length < 100) {
-        // WKWebView 对超大画布 toDataURL 会返回 "data:,"（Safari 系已知）——明说而不是
-        // 送个空串让壳侧报「数据为空」
-        throw new Error(`截图导出失败（画布 ${out.width}×${out.height}，toDataURL 返回空）——换个小一点的选区试试`);
+      if (!fullImgRef.current) throw new Error('全屏截图尚未就绪，无法完成（按 Esc 退出重试）');
+      // 标注层：物理像素画布 = 选区尺寸 × scale，标注按 scale 放大重画；**不画底图**——底图
+      // 经 asset 协议加载（Windows http://asset.localhost / macOS asset://localhost）与页面
+      // 不同源，画进 canvas 即被污染，toDataURL/toBlob 必抛（Chromium「Tainted canvases may
+      // not be exported」/ WebKit「The operation is insecure」，2026-12-28 两端真机同报）。
+      // 成品由壳侧裁切原截图 + 叠本层合成（shot_finish 带选区）
+      if (all.length > 0) {
+        const out = document.createElement('canvas');
+        out.width = Math.max(1, Math.round(sel.w * scale));
+        out.height = Math.max(1, Math.round(sel.h * scale));
+        const ctx = out.getContext('2d');
+        if (!ctx) throw new Error(`无法创建画布（${out.width}×${out.height}）——选区太大，换个小一点的选区`);
+        ctx.save();
+        ctx.scale(scale, scale);
+        ctx.translate(-sel.x, -sel.y);
+        for (const s of all) drawShape(ctx, s);
+        ctx.restore();
+        const dataUrl = out.toDataURL('image/png');
+        const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        if (!b64 || b64.length < 100) {
+          // WKWebView 对超大画布 toDataURL 会返回 "data:,"（Safari 系已知）——明说而不是
+          // 送个空串让壳侧报「数据为空」
+          throw new Error(`标注层导出失败（画布 ${out.width}×${out.height}，toDataURL 返回空）——换个小一点的选区试试`);
+        }
+        // 分块送：全屏画笔标注层可达数 MB，一次 invoke 走 WKWebView postMessage 大字符串会被
+        // 静默丢弃（「点完成没反应」）。512KB/块按序 await，壳侧累积后 shot_finish 收尾
+        const CH = 512 * 1024;
+        for (let i = 0; i < b64.length; i += CH) {
+          setLoadStatus(`发送 ${Math.round((i + CH) / b64.length * 100)}%`);
+          await invoke('shot_chunk', { dataBase64: b64.slice(i, i + CH) });
+        }
       }
-      // 分块送：Retina 4K 成品 base64 30-60MB，一次 invoke 走 WKWebView postMessage 会被
-      // 静默丢弃（「点完成没反应」）。512KB/块按序 await，壳侧累积后 shot_finish 收尾
-      const CH = 512 * 1024;
-      for (let i = 0; i < b64.length; i += CH) {
-        setLoadStatus(`发送 ${Math.round((i + CH) / b64.length * 100)}%`);
-        await invoke('shot_chunk', { dataBase64: b64.slice(i, i + CH) });
-      }
-      await invoke('shot_finish');
+      // 选区按 CSS 像素交壳侧（scale 在壳侧会话里）：壳裁切内存里的原截图 + 叠标注层
+      await invoke('shot_finish', { x: sel.x, y: sel.y, w: sel.w, h: sel.h });
       finishingRef.current = false;
       // 壳侧 shot_finish 已 close 覆盖窗；这里兜底再关一次（Windows 上 WebviewWindow::close
       // 偶发不生效时用户面前只剩一块冻结画面，表现为「点了没反应」）

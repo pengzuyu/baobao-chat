@@ -82,16 +82,15 @@ export async function readPathFiles(paths: string[]): Promise<Array<{ file: File
   const out: Array<{ file: File; path: string }> = [];
   for (const p of paths) {
     const name = p.split(/[\\/]/).pop() || p;
-    // 图片走 <img> 加载再 canvas 取 blob：WKWebView 对 asset:// 的 fetch 抛
-    // 「The operation is insecure.」（自定义协议不是安全来源），<img> 加载自定义 scheme 不受限。
-    // 截图成品插卡（2026-12-11 真机报修「点完成报 this operation is insecure」）正是
-    // 卡在这一行 fetch 上；非图片仍走 fetch（文档/压缩包等没有 <img> 路径）
-    if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(name)) {
-      const blob = await loadImageBlob(convertFileSrc(p));
-      if (blob) {
-        out.push({ file: new File([blob], name, { type: blob.type || 'image/png' }), path: p });
-        continue;
-      }
+    // 图片走壳侧分块读字节（sys_read_file_chunk），不经 asset 协议：asset 图与页面跨源，
+    // <img>→canvas→toBlob 在两端都同步抛「污染」错误且 Promise 永不 resolve（Windows
+    // 「Tainted canvases may not be exported」/ macOS「The operation is insecure」，2026-12-28），
+    // fetch(asset://) 在 WKWebView 同样抛 SecurityError。顺带保留原格式（原 canvas 路径把
+    // jpg/gif 一律转成 png）；非图片仍走 fetch（文档/压缩包等，不经 canvas 无污染问题）
+    const type = imageMimeOf(name);
+    if (type) {
+      out.push({ file: new File([await readBytesViaChunks(p)], name, { type }), path: p });
+      continue;
     }
     const res = await fetch(convertFileSrc(p));
     if (!res.ok) throw new Error(`读取拖入文件失败：HTTP ${res.status}（${name}）`);
@@ -100,22 +99,41 @@ export async function readPathFiles(paths: string[]): Promise<Array<{ file: File
   return out;
 }
 
-/** <img src=asset://…> 加载 → canvas → Blob（加载失败返回 null，调用方回落 fetch） */
-function loadImageBlob(url: string): Promise<Blob | null> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      const c = document.createElement('canvas');
-      c.width = img.naturalWidth;
-      c.height = img.naturalHeight;
-      const ctx = c.getContext('2d');
-      if (!ctx) return resolve(null);
-      ctx.drawImage(img, 0, 0);
-      c.toBlob((b) => resolve(b), 'image/png');
-    };
-    img.onerror = () => resolve(null);
-    img.src = url;
-  });
+const IMAGE_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+};
+
+function imageMimeOf(name: string): string | null {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  return IMAGE_MIME[ext] ?? null;
+}
+
+/** 壳侧按块读文件字节（1MB/块，base64 经 IPC 回传）：整文件一次 invoke 回不来（postMessage 字符串上限） */
+async function readBytesViaChunks(path: string): Promise<Uint8Array<ArrayBuffer>> {
+  const CH = 1 << 20;
+  const parts: Uint8Array[] = [];
+  let offset = 0;
+  for (;;) {
+    const r = await invoke<{ data: string; total: number }>('sys_read_file_chunk', { path, offset, len: CH });
+    const bin = atob(r.data);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    parts.push(bytes);
+    offset += bytes.length;
+    if (bytes.length < CH || offset >= r.total) break;
+  }
+  const all = new Uint8Array(offset);
+  let o = 0;
+  for (const b of parts) {
+    all.set(b, o);
+    o += b.length;
+  }
+  return all;
 }
 
 /** 在文件管理器中定位 */

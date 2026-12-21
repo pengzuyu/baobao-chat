@@ -89,7 +89,8 @@ keyring = { version = "3", features = ["apple-native"] }
 core-graphics = "0.25"
 # dock 图标未读角标（badge.rs，2026-12-03）：版本对齐依赖树既有（tauri→objc2 链）
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile"] }
+# NSWindow（2026-12-28 截图）：主窗从屏幕采集中排除（setSharingType，抓屏不含自己、不隐藏窗口）
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSDockTile", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSString"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

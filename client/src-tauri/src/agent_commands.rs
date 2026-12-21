@@ -405,6 +405,49 @@ pub fn sys_grant_asset_paths(app: tauri::AppHandle, paths: Vec<String>) -> Resul
     Ok(paths.len())
 }
 
+/// 按块读本机文件字节（base64，单块 ≤1MB，前端循环拼装）：给 webview 一条不经 asset 协议、
+/// 不经 canvas 的取字节通道。原 <img src=asset://>→canvas→toBlob 在两端都因跨源污染同步抛错
+/// 且 Promise 永不 resolve（Windows「Tainted canvases may not be exported」/ macOS「The
+/// operation is insecure」，2026-12-28），fetch(asset://) 在 WKWebView 同样抛 SecurityError。
+/// 只服务已进 asset scope 的路径（与显示授权同一份名单，不新开读权限）
+#[tauri::command(async)]
+pub fn sys_read_file_chunk(
+    app: tauri::AppHandle,
+    path: String,
+    offset: u64,
+    len: u32,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    use base64::Engine;
+    use std::io::{Read, Seek, SeekFrom};
+    let main = app.get_webview_window("main").ok_or("主窗口不存在")?;
+    if !main.asset_protocol_scope().is_allowed(&path) {
+        return Err("文件未授权读取（先经 sys_grant_asset_paths 授权）".into());
+    }
+    let mut f = std::fs::File::open(&path).map_err(|e| format!("打开文件失败：{e}"))?;
+    let total = f
+        .metadata()
+        .map_err(|e| format!("读取文件元数据失败：{e}"))?
+        .len();
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("定位文件失败：{e}"))?;
+    let mut buf = vec![0u8; (len as usize).min(1 << 20)];
+    // read 可能短读，循环到填满或 EOF
+    let mut n = 0usize;
+    while n < buf.len() {
+        let k = f.read(&mut buf[n..]).map_err(|e| format!("读取文件失败：{e}"))?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    buf.truncate(n);
+    Ok(json!({
+        "data": base64::engine::general_purpose::STANDARD.encode(buf),
+        "total": total,
+    }))
+}
+
 /// 会话删除时的附件显示授权清理（agent_delete_session 内联调用；命令供测试/兜底）
 #[tauri::command(async)]
 pub fn agent_asset_revoke_session(

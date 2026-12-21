@@ -5,13 +5,20 @@
 //! - **全局快捷键**（tauri-plugin-global-shortcut）：应用在后台也要能唤醒。键位存
 //!   `{appData}/shortcut.json`，默认 `Ctrl+Alt+A`（用户拍板；避开微信 ⌥⌘A、QQ ⌃⌘A）。
 //!   同一组合全系统只能一个进程注册成功——注册失败不阻断启动，只告警；设置页可改键。
-//! - **`shot_start`**：主窗先隐（否则自己会出现在截图里）→ 抓鼠标所在显示器全屏像素 →
-//!   临时目录存 PNG → 建覆盖窗（透明、置顶、全屏、无装饰、铺该屏）→ 信息存进会话；
+//! - **`shot_start`**：主窗从屏幕采集中**排除但不隐藏**（Windows
+//!   SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) / macOS NSWindowSharingNone；失败回落
+//!   hide→抓屏→show）→ 抓鼠标所在显示器全屏像素 → 临时目录存 PNG（覆盖窗显示用；像素本体
+//!   留内存供合成）→ 建覆盖窗（透明、置顶、全屏、无装饰、铺该屏）→ 信息存进会话；
 //!   覆盖窗挂载后 `shot_info` 取图路径与屏参开始交互。
-//! - **`shot_finish`**：前端把成品（选区+标注合成图，canvas 导出 PNG base64）交回 → 写
-//!   系统剪贴板（arboard；WKWebView 的 navigator.clipboard.write 对 image/png 不稳且要求
-//!   页面在前台——截图确认时覆盖窗随即销毁）→ 关覆盖窗 + 主窗回来 → emit `shot://done`
-//!   给主窗（输入框插卡用，不自动发送；成品字节随事件带上）。
+//! - **`shot_finish`**：前端只交回选区（CSS 像素）与**标注层**（透明 PNG，只含矢量标注、
+//!   不含底图），成品由壳侧合成：内存里的原截图按 scale 裁切 → 叠标注层 → 写系统剪贴板
+//!   （arboard；WKWebView 的 navigator.clipboard.write 对 image/png 不稳且要求页面在前台
+//!   ——截图确认时覆盖窗随即销毁，走 Rust 侧更可靠）→ 落 inbox/ → 关覆盖窗 + 主窗回来 →
+//!   emit `shot://done` 给主窗（输入框插卡用，不自动发送）。
+//!   **底图不能进 webview canvas**：底图经 asset 协议加载（Windows `http://asset.localhost`、
+//!   macOS `asset://localhost`）与页面不同源，画进 canvas 即被污染，toDataURL/toBlob 必抛
+//!   （Chromium「Tainted canvases may not be exported」/ WebKit「The operation is insecure」
+//!   ——2026-12-28 两端真机同报）。标注层 canvas 不画底图，不会被污染。
 //! - **`shot_cancel`**：Esc 退出，关覆盖窗不写剪贴板，主窗回来。
 //! - **`shot_set_hotkey`**：改键（校验能解析 + 能注册；注册失败回滚到旧键）。
 //!   `shot_reset_hotkey`：重置回默认键位（同一条链路）。
@@ -19,15 +26,18 @@
 //! macOS 屏幕录制权限：首次抓屏系统弹授权框（TCC），拒绝时抓屏得黑屏/空图——返回
 //! 明确错误文案让前端提示「系统设置 → 隐私与安全性 → 屏幕录制」。
 //!
-//! 坐标口径：覆盖窗与显示器同尺寸（物理像素铺满），前端按 CSS 像素交互；成品由前端
-//! canvas 合成（物理像素），壳只做剪贴板写入，不再二次裁切。多屏只抓鼠标所在屏（覆盖窗
-//! 也只铺那一屏），跨屏选区不做（与微信/QQ 行为一致）。
+//! 坐标口径：覆盖窗与显示器同尺寸（物理像素铺满），前端按 CSS 像素交互；shot_finish
+//! 收 CSS 像素选区，壳按 scale 换算物理像素裁切（源矩形 clamp 到图边界，差 ≤1px 时
+//! 缩放到选区尺寸——与前端原 drawImage 口径一致）。多屏只抓鼠标所在屏（覆盖窗也只铺
+//! 那一屏），跨屏选区不做（与微信/QQ 行为一致）。
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use arboard::{Clipboard, ImageData};
 use base64::Engine;
+use image::imageops::{FilterType, crop_imm, overlay, resize};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
@@ -105,9 +115,12 @@ fn emit_main(app: &AppHandle, payload: serde_json::Value) {
 
 /// 本轮截图会话（覆盖窗前端经 shot_info 取；start 覆盖、finish/cancel 清空）
 static SESSION: Mutex<Option<serde_json::Value>> = Mutex::new(None);
-/// 成品字节累积（shot_chunk 按序追加；shot_finish 取走清空）。成品 PNG 在 Retina 4K 下
-/// 30-60MB base64，一次 invoke 走 WKWebView postMessage 这么大的字符串会被静默丢弃
-/// （表现为「点完成没反应」），分块 512KB 送
+/// 原截图像素（shot_start 抓屏后存入，shot_finish 裁切合成用；与 SESSION 同生命周期）。
+/// 成品合成在壳侧：底图进不了 webview canvas（跨源污染），前端只交选区+标注层
+static FULL_IMG: Mutex<Option<RgbaImage>> = Mutex::new(None);
+/// 标注层 PNG 字节累积（shot_chunk 按序追加；shot_finish 取走清空；无标注=空）。仍分块
+/// 512KB 送：全屏画笔标注层可达数 MB，一次 invoke 走 WKWebView postMessage 大字符串有
+/// 被静默丢弃的先例（表现为「点完成没反应」）
 static CHUNKS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn with_session<R>(f: impl FnOnce(&mut Option<serde_json::Value>) -> R) -> R {
@@ -129,16 +142,26 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
             let _ = std::fs::remove_file(f);
         }
     }
-    // 主窗先隐（微信/QQ 同款：否则自己会出现在截图里）。只隐到抓屏结束——抓完立即
-    // show 回来（覆盖窗 always_on_top 盖在它上面）：若一直隐着，本应用因无可见窗口被
-    // 系统切到后台，覆盖窗拿不到键盘焦点（Esc 失效），用户看到的就是「整个桌面被一块
-    // 色块盖住、退不出去」
+    FULL_IMG.lock().unwrap_or_else(|p| p.into_inner()).take();
+    // 主窗从屏幕采集中排除（不隐藏）：抓到的画面没有它，窗口本身全程可见、位置焦点不动。
+    // 上一版 hide→抓屏→show：show 回来在真机不是立即可见（「应用在截图开始就隐藏、左键
+    // 拖动后才显示回来」2026-12-28 两端报修）。排除失败（Win10 2004 以下不支持
+    // WDA_EXCLUDEFROMCAPTURE）才回落 hide，抓完 show 回来（覆盖窗 always_on_top 盖在它上面；
+    // 一直隐着本应用会被系统切到后台，覆盖窗拿不到键盘焦点）
     let main_win = app.get_webview_window("main");
-    if let Some(main) = &main_win {
-        let _ = main.hide();
-        // 给合成器时间把窗口撤下（macOS/Windows 都实测需要；少了会拍到半透明残影）
-        std::thread::sleep(std::time::Duration::from_millis(180));
-    }
+    let excluded = match &main_win {
+        Some(main) => match set_excluded_from_capture(main, true) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::hlog!("[bbc-shot] 主窗排除采集失败（{e}），回落隐藏窗口");
+                let _ = main.hide();
+                false
+            }
+        },
+        None => false,
+    };
+    // 给合成器时间应用排除标记/撤下窗口（macOS/Windows 都实测需要；少了会拍到残影）
+    std::thread::sleep(std::time::Duration::from_millis(if excluded { 120 } else { 180 }));
     // 抓鼠标所在屏（多屏各屏独立）。两平台 xcap 口径不同：
     // - macOS：x/y/width/height 是 CGDisplayBounds 的**逻辑点**，capture_image 出**物理**像素
     //   （Retina 2×）——显示器矩形原样就是逻辑坐标，只有图像尺寸要除 scale；
@@ -178,9 +201,17 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
     }
     // 抓屏（主窗此刻是隐着的）
     let captured = capture_screen(picked);
-    // 抓完立即把主窗放回来：保持本应用在前台，覆盖窗才能拿到键盘焦点（Esc/双击）
+    // 抓完立即恢复主窗：保持本应用在前台，覆盖窗才能拿到键盘焦点（Esc/双击）
     if let Some(main) = &main_win {
-        let _ = main.show();
+        if excluded {
+            if let Err(e) = set_excluded_from_capture(main, false) {
+                crate::hlog!(
+                    "[bbc-shot] 主窗恢复采集失败（{e}）：本窗口在其它录屏/截图软件里将持续不可见，重启应用可恢复"
+                );
+            }
+        } else {
+            let _ = main.show();
+        }
     }
     match captured {
         Ok(info) => {
@@ -194,6 +225,8 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
 /// 本轮截图信息（抓屏产物 + 屏参；open_overlay 存进会话）
 struct Captured {
     full: PathBuf,
+    /// 原截图像素（成品合成的裁切源；临时 PNG 只是覆盖窗的显示副本）
+    img: RgbaImage,
     logical_w: f64,
     logical_h: f64,
     scale: f64,
@@ -256,9 +289,10 @@ fn capture_screen(picked: Option<(xcap::Monitor, f64, f64, f64, f64)>) -> Result
             );
         }
     }
-    // 覆盖窗逻辑尺寸 = 显示器逻辑尺寸；scale = 物理/逻辑（前端成品合成用）
+    // 覆盖窗逻辑尺寸 = 显示器逻辑尺寸；scale = 物理/逻辑（shot_finish 裁切换算用）
     Ok(Captured {
         full,
+        img,
         logical_w,
         logical_h,
         scale: px_w as f64 / logical_w,
@@ -291,6 +325,8 @@ fn open_overlay(app: &AppHandle, c: Captured) -> Result<serde_json::Value, Strin
             return Err(format!("截图窗口创建失败：{e}"));
         }
     };
+    let cap_img = c.img;
+    *FULL_IMG.lock().unwrap_or_else(|p| p.into_inner()) = Some(cap_img);
     // 覆盖窗自身读全屏图：asset scope 授权（只放这一张临时图）。
     // 路径先 canonicalize：macOS 的 temp_dir 是 /var/folders/…（符号链接到 /private/var/…），
     // asset 协议校验 scope 时会解析真实路径——授权用未解析路径就对不上，图片 403 加载失败
@@ -328,6 +364,7 @@ pub fn shot_info(window: tauri::WebviewWindow) -> Result<serde_json::Value, Stri
 /// 关覆盖窗 + 清临时图 + 主窗回来（finish/cancel 共用尾段）
 fn close_overlay(app: &AppHandle, window: &tauri::WebviewWindow) {
     CHUNKS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    FULL_IMG.lock().unwrap_or_else(|p| p.into_inner()).take();
     // 临时全屏图随会话清掉（4K 屏一张 30MB+，不清会越积越多）
     let full = with_session(|s| s.take())
         .and_then(|v| v.get("full").and_then(|f| f.as_str()).map(String::from));
@@ -348,7 +385,7 @@ pub fn shot_cancel(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), S
     Ok(())
 }
 
-/// 成品分块（前端按序 await 调用，天然有序；512KB/块）
+/// 成品分块（前端按序 await 调用，天然有序；512KB/块）/// 标注层分块（前端按序 await 调用，天然有序；512KB/块）
 #[tauri::command(async)]
 pub fn shot_chunk(data_base64: String) -> Result<usize, String> {
     let bytes = base64::engine::general_purpose::STANDARD
@@ -359,20 +396,58 @@ pub fn shot_chunk(data_base64: String) -> Result<usize, String> {
     Ok(buf.len())
 }
 
-/// 完成截图：累积的成品 PNG 写系统剪贴板 → 落用户工作空间 inbox/ → 关覆盖窗 → 广播
-/// `shot://done` 给主窗（只带路径+尺寸——成品字节不再走 IPC，主窗经 readPathFiles 读文件
+/// 完成截图：按前端选区（CSS 像素）裁切内存里的原截图 → 叠标注层（shot_chunk 累积的
+/// 透明 PNG；无标注=空）→ 写系统剪贴板 → 落用户工作空间 inbox/ → 关覆盖窗 → 广播
+/// `shot://done` 给主窗（只带路径+尺寸——成品字节不走 IPC，主窗经 readPathFiles 读文件
 /// 插卡，与拖入本机文件同链路）
 #[tauri::command(async)]
-pub fn shot_finish(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
-    let bytes = std::mem::take(&mut *CHUNKS.lock().unwrap_or_else(|p| p.into_inner()));
-    if bytes.is_empty() {
-        return Err("截图数据为空".into());
-    }
-    let img = decode_png_rgba(&bytes)?;
-    let (w, h) = (img.width, img.height);
+pub fn shot_finish(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Result<(), String> {
+    let layer_bytes = std::mem::take(&mut *CHUNKS.lock().unwrap_or_else(|p| p.into_inner()));
+    // 标注层先解码（可能失败）：失败时会话原样保留，用户改选区后还能再完成
+    let layer = if layer_bytes.is_empty() {
+        None
+    } else {
+        Some(decode_png(&layer_bytes)?)
+    };
+    let (scale, px_w, px_h) = with_session(|s| {
+        let v = s
+            .as_ref()
+            .ok_or("截图会话不存在（覆盖窗已失效）——按 Esc 退出重试")?;
+        let f = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_f64())
+                .ok_or_else(|| format!("截图会话缺字段 {k}"))
+        };
+        Ok::<_, String>((f("scale")?, f("pxWidth")?, f("pxHeight")?))
+    })?;
+    let full = FULL_IMG
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .ok_or("全屏截图像素不存在（会话已失效）——按 Esc 退出重试")?;
+    let out = compose(
+        &full,
+        (x, y, w, h),
+        scale,
+        (px_w as u32, px_h as u32),
+        layer.as_ref(),
+    )?;
+    let (w, h) = out.dimensions();
     let mut cb = Clipboard::new().map_err(|e| format!("打开系统剪贴板失败：{e}"))?;
-    cb.set_image(img)
-        .map_err(|e| format!("写入系统剪贴板失败：{e}"))?;
+    cb.set_image(ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: std::borrow::Cow::Owned(out.as_raw().clone()),
+    })
+    .map_err(|e| format!("写入系统剪贴板失败：{e}"))?;
+    let bytes = encode_png(&out)?;
     // 落盘到用户工作空间 inbox/（与粘贴图同目录；主窗据此读文件插卡，机器人模式也走同
     // 一路径）。落盘失败**不阻断**：剪贴板已写成功，主窗只是没法自动插卡（用户自己粘即可）
     let path = app
@@ -396,17 +471,122 @@ pub fn shot_finish(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), S
     Ok(())
 }
 
-/// PNG 字节 → arboard ImageData（'static：像素所有权移交，不借 buffer）
-fn decode_png_rgba(bytes: &[u8]) -> Result<ImageData<'static>, String> {
-    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .map_err(|e| format!("截图 PNG 解码失败：{e}"))?
-        .into_rgba8();
-    let (w, h) = img.dimensions();
-    Ok(ImageData {
-        width: w as usize,
-        height: h as usize,
-        bytes: std::borrow::Cow::Owned(img.into_raw()),
-    })
+/// 成品合成（纯函数，单测覆盖）：`sel`=选区 CSS 像素 (x,y,w,h)，按 scale 换算物理像素；
+/// 源矩形 clamp 到原截图边界（与前端原 drawImage 口径一致），差 ≤1px 时缩放到选区尺寸；
+/// 标注层（透明 PNG，缺省无）尺寸不一致时同样缩放后叠在最上面（alpha 混合）
+fn compose(
+    full: &RgbaImage,
+    sel: (f64, f64, f64, f64),
+    scale: f64,
+    px: (u32, u32),
+    layer: Option<&RgbaImage>,
+) -> Result<RgbaImage, String> {
+    let (px_w, px_h) = px;
+    let (x, y, w, h) = sel;
+    if px_w == 0
+        || px_h == 0
+        || !scale.is_finite()
+        || scale <= 0.0
+        || ![x, y, w, h].iter().all(|v| v.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return Err(format!(
+            "选区参数非法：scale={scale} 选区 {w}×{h}@({x},{y})"
+        ));
+    }
+    let out_w = ((w * scale).round() as u32).max(1);
+    let out_h = ((h * scale).round() as u32).max(1);
+    let sx = ((x * scale).round().max(0.0) as u32).min(px_w - 1);
+    let sy = ((y * scale).round().max(0.0) as u32).min(px_h - 1);
+    let sw = ((w * scale).round() as u32).max(1).min(px_w - sx);
+    let sh = ((h * scale).round() as u32).max(1).min(px_h - sy);
+    let mut out = crop_imm(full, sx, sy, sw, sh).to_image();
+    if out.dimensions() != (out_w, out_h) {
+        out = resize(&out, out_w, out_h, FilterType::Triangle);
+    }
+    if let Some(l) = layer {
+        let scaled;
+        let l = if l.dimensions() == (out_w, out_h) {
+            l
+        } else {
+            scaled = resize(l, out_w, out_h, FilterType::Triangle);
+            &scaled
+        };
+        overlay(&mut out, l, 0, 0);
+    }
+    Ok(out)
+}
+
+/// PNG 字节 → RGBA（标注层）
+fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map(|d| d.into_rgba8())
+        .map_err(|e| format!("截图标注层 PNG 解码失败：{e}"))
+}
+
+/// RGBA → PNG 字节（成品落盘；剪贴板走原始像素不经此）
+fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut std::io::Cursor::new(&mut buf))
+        .write_image(img.as_raw(), img.width(), img.height(), ExtendedColorType::Rgba8)
+        .map_err(|e| format!("截图成品 PNG 编码失败：{e}"))?;
+    Ok(buf)
+}
+
+/// 主窗从屏幕采集中排除/恢复（**窗口不隐藏**，位置焦点都不动；抓到的画面只是没有它）。
+/// 原生句柄操作必须在主线程：经 run_on_main_thread 调度并同步等结果。失败原样上抛，
+/// 调用方回落 hide/show
+fn set_excluded_from_capture(win: &tauri::WebviewWindow, exclude: bool) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w = win.clone();
+    win.app_handle()
+        .run_on_main_thread(move || {
+            let _ = tx.send(set_excluded_impl(&w, exclude));
+        })
+        .map_err(|e| format!("调度到主线程失败：{e}"))?;
+    rx.recv()
+        .map_err(|_| "主线程未返回采集排除结果".to_string())?
+}
+
+/// Win10 2004+：WDA_EXCLUDEFROMCAPTURE——窗口正常显示，DXGI 桌面复制（xcap 抓屏路径）
+/// 不含它；老系统 SetWindowDisplayAffinity 回 ERROR_INVALID_PARAMETER → 回落 hide/show
+#[cfg(target_os = "windows")]
+fn set_excluded_impl(win: &tauri::WebviewWindow, exclude: bool) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let hwnd = win.hwnd().map_err(|e| e.to_string())?;
+    unsafe {
+        SetWindowDisplayAffinity(
+            hwnd,
+            if exclude {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            },
+        )
+    }
+    .map_err(|e| format!("SetWindowDisplayAffinity：{e}"))
+}
+
+/// NSWindowSharingNone：CGWindowListCreateImage（xcap 抓屏路径）不含该窗口；默认值
+/// ReadOnly，抓完恢复
+#[cfg(target_os = "macos")]
+fn set_excluded_impl(win: &tauri::WebviewWindow, exclude: bool) -> Result<(), String> {
+    use objc2_app_kit::{NSWindow, NSWindowSharingType};
+    let ptr = win.ns_window().map_err(|e| e.to_string())?;
+    if ptr.is_null() {
+        return Err("ns_window 为空".into());
+    }
+    // 安全性：主线程上取的是 tao 持有的 NSWindow 强引用，调用期间不会释放
+    let ns = unsafe { &*(ptr as *const NSWindow) };
+    ns.setSharingType(if exclude {
+        NSWindowSharingType::None
+    } else {
+        NSWindowSharingType::ReadOnly
+    });
+    Ok(())
 }
 
 /// 读当前键位（设置页展示）
@@ -519,5 +699,68 @@ mod tests {
         std::fs::write(&p, "{not json").unwrap();
         assert_eq!(load_hotkey_from(&p), DEFAULT_HOTKEY);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 成品合成：按 scale 裁切取到正确物理区域；标注层按 alpha 混合；越界选区 clamp 后缩放；
+    /// 标注层尺寸差 1px 时缩放再叠；非法参数拒
+    #[test]
+    fn 成品合成_裁切叠层与边界() {
+        use image::Rgba;
+        // 100×80 原图：像素颜色=(x, y, 0)，便于核对取到的物理坐标
+        let full = RgbaImage::from_fn(100, 80, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        // scale=2，选区 CSS (10,20,30,20) → 物理 (20,40) 起 60×40
+        let out = compose(&full, (10.0, 20.0, 30.0, 20.0), 2.0, (100, 80), None).unwrap();
+        assert_eq!(out.dimensions(), (60, 40));
+        assert_eq!(out.get_pixel(0, 0).0, [20, 40, 0, 255]);
+        assert_eq!(out.get_pixel(59, 39).0, [79, 79, 0, 255]);
+        // 标注层：60×40 全红 alpha=128 → 混合 = 0.5×标注色 + 0.5×原值（底不透明）
+        let layer = RgbaImage::from_pixel(60, 40, Rgba([255, 0, 0, 128]));
+        let out = compose(
+            &full,
+            (10.0, 20.0, 30.0, 20.0),
+            2.0,
+            (100, 80),
+            Some(&layer),
+        )
+        .unwrap();
+        let p = out.get_pixel(0, 0).0;
+        let expect = |fg: u8, orig: u8| (0.5 * fg as f32 + 0.5 * orig as f32) as i32;
+        assert!(
+            (p[0] as i32 - expect(255, 20)).abs() <= 1
+                && (p[1] as i32 - expect(0, 40)).abs() <= 1
+                && p[3] >= 254,
+            "{p:?}"
+        );
+        // 越界选区：CSS (45,35,10,10) → 物理 (90,70) 起 20×20，但图只到 100×80 → 源 10×10
+        // 缩放到 20×20
+        let out = compose(&full, (45.0, 35.0, 10.0, 10.0), 2.0, (100, 80), None).unwrap();
+        assert_eq!(out.dimensions(), (20, 20));
+        assert_eq!(out.get_pixel(0, 0).0, [90, 70, 0, 255]);
+        // 标注层尺寸不匹配（前端 round 与壳 clamp 差 1px 的边界）：缩放后叠
+        let small = RgbaImage::from_pixel(59, 39, Rgba([255, 0, 0, 255]));
+        let out = compose(
+            &full,
+            (10.0, 20.0, 30.0, 20.0),
+            2.0,
+            (100, 80),
+            Some(&small),
+        )
+        .unwrap();
+        assert_eq!(out.dimensions(), (60, 40));
+        assert_eq!(out.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        // 非法参数
+        assert!(compose(&full, (0.0, 0.0, 0.0, 10.0), 2.0, (100, 80), None).is_err());
+        assert!(
+            compose(&full, (0.0, 0.0, 10.0, 10.0), f64::NAN, (100, 80), None).is_err()
+        );
+    }
+
+    /// 标注层 PNG 往返：编码→解码像素一致（shot_chunk 累积的字节走同一解码）
+    #[test]
+    fn 标注层png编解码往返() {
+        let layer =
+            RgbaImage::from_fn(7, 5, |x, y| image::Rgba([x as u8 * 3, y as u8 * 5, 9, 128]));
+        let bytes = encode_png(&layer).unwrap();
+        assert_eq!(decode_png(&bytes).unwrap(), layer);
     }
 }

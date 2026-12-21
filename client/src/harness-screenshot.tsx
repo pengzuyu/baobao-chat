@@ -5,7 +5,9 @@
  * ③ 拖选区内部=整体平移（标注随动）；拖右下把手=缩放；
  * ④ 画矩形/箭头标注（canvas 合成像素要真的变）；文字工具点选区出输入框；
  * ⑤ Esc 三段：撤标注 → 退回重选 → 退出（shot_cancel）；
- * ⑥ 双击选区 → shot_finish 带成品 PNG base64（尺寸=选区×scale，内容含标注色）。
+ * ⑥ 双击选区 → shot_chunk 分块送**标注层**透明 PNG（尺寸=选区×scale，只含标注色、不含底图——
+ *    底图跨源进 canvas 必污染，成品由壳侧裁切合成）+ shot_finish 带 CSS 像素选区；
+ *    无标注时零块直走 shot_finish。
  * 假 IPC 走 harness-fake-tauri（必须第一个 import）；innerWidth/innerHeight 重定义为 800×500。
  */
 import './harness-fake-tauri';
@@ -49,6 +51,7 @@ function makeFullImage(): string {
 
 let finishPng = '';
 let finishChunks = 0;
+let finishSel: Record<string, unknown> = {};
 const chunks: string[] = [];
 
 setFakeInvoke((cmd, args) => {
@@ -62,6 +65,7 @@ setFakeInvoke((cmd, args) => {
   if (cmd === 'shot_finish') {
     finishPng = chunks.join('');
     finishChunks = chunks.length;
+    finishSel = { ...args } as Record<string, unknown>;
     chunks.length = 0;
     return null;
   }
@@ -197,7 +201,8 @@ async function run() {
   const c8 = callsOf('shot_cancel').length === 1;
   log(`6 Esc 撤标注后仍在选区 ${ok(stillSel)} 撤到空仍在选区 ${ok(allCleared)} 再 Esc 退回重选 ${ok(selGone)} 再 Esc 退出 ${ok(c8)}`);
 
-  // ⑥ 重新选区 → 双击完成 → shot_finish 带 PNG（尺寸=选区×2，含红色标注像素）
+  // ⑥ 重新选区 → 双击完成 → shot_chunk 送标注层 PNG（尺寸=选区×2，含红色标注像素、无底图灰）
+  //    + shot_finish 带选区 CSS 像素 (100,100,200,150)
   drag(host(), 100, 100, 300, 250);
   await sleep(30);
   // 选区重选后工具条重挂，重新取
@@ -225,11 +230,13 @@ async function run() {
   tap(250, 220);
   tap(250, 220);
   await sleep(120);
-  const c9 = callsOf('shot_finish').length === 1 && finishChunks >= 1;
-  // 解码成品：尺寸 + 左上角应有红色标注像素（步骤 6 已撤空标注，此处重画一条）
+  const selOk = finishSel.x === 100 && finishSel.y === 100 && finishSel.w === 200 && finishSel.h === 150;
+  const c9 = callsOf('shot_finish').length === 1 && finishChunks >= 1 && selOk;
+  // 解码标注层：尺寸 + 红色标注像素 + 选区左上角（选区外的灰底图不该在层里 → 透明）
   let imgW = 0;
   let imgH = 0;
   let hasRed = false;
+  let cornerAlpha = -1;
   const decodePng = async (b64: string) => {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
@@ -248,11 +255,14 @@ async function run() {
         break;
       }
     }
-    return { w: bmp.width, h: bmp.height, red };
+    // (0,0) 在选区左上角：标注矩形从 (20,20) 起，层里该点应透明（底图没被画进来）
+    const corner = ctx.getImageData(0, 0, 1, 1).data;
+    return { w: bmp.width, h: bmp.height, red, cornerAlpha: corner[3] };
   };
-  if (finishPng) ({ w: imgW, h: imgH, red: hasRed } = await decodePng(finishPng));
+  if (finishPng) ({ w: imgW, h: imgH, red: hasRed, cornerAlpha } = await decodePng(finishPng));
+  const noBg = cornerAlpha === 0;
   const c10 = imgW === 400 && imgH === 300;
-  log(`7 双击完成 shot_finish(手动双击检测, ${finishChunks} 块分送) ${ok(c9)} 成品 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}）含红色标注像素 ${ok(hasRed)}`);
+  log(`7 双击完成 shot_chunk(${finishChunks} 块标注层)+shot_finish 选区 ${ok(selOk)}（${JSON.stringify(finishSel)}） 标注层 400×300 物理 ${ok(c10)}（实得 ${imgW}×${imgH}） 含红色标注像素 ${ok(hasRed)} 不含底图 ${ok(noBg)}`);
 
   // ⑧ 「完成」按钮路径（用户报「点完成没反应」——此前夹具只测了双击）：重选区后点工具条完成钮
   resetCalls();
@@ -268,10 +278,10 @@ async function run() {
     clickOk = callsOf('shot_finish').length === 1;
   }
   const hasBtn = !!finishBtn;
-  log(`8 「完成」按钮存在 ${ok(hasBtn)} pointerup 触发 shot_finish ${ok(clickOk)}（chunk=${callsOf('shot_chunk').length}）`);
+  log(`8 「完成」按钮存在 ${ok(hasBtn)} pointerup 触发 shot_finish ${ok(clickOk)}（残留标注=chunk ${callsOf('shot_chunk').length} 块）`);
 
   const errs = (window as unknown as { __errs: string[] }).__errs;
-  log(`\n结果：${errs.length === 0 && c1 && c1b && c2 && layoutOk && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed && clickOk ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
+  log(`\n结果：${errs.length === 0 && c1 && c1b && c2 && layoutOk && c3 && c4 && c5 && c6 && c7 && stillSel && allCleared && selGone && c8 && c9 && c10 && hasRed && noBg && clickOk ? 'ALL PASS' : 'FAIL'}（errs=${errs.length}）`);
 }
 
 function App() {
