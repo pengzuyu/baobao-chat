@@ -1199,6 +1199,21 @@ body.bbc-col-resizing {
   padding: 6px 8px 0;
   flex-shrink: 0;
 }
+/* tab 可收缩（2026-12-21 用户报修「关闭钮要等 title 显示全才能点到」）：antd card tab
+   不收缩——标题 nowrap 的 min-content 把每个 tab 钉在内容宽（label 上限 220 + 内边距 +
+   关闭钮 ≈ 254px），坞放不下时 rc-tabs 按溢出处理：多出的 tab 被 nav-wrap 裁掉右半截
+   （关闭钮在 tab 右端，首当其冲），激活 tab 滚入可视后关闭钮又压在「…」钮下面。
+   这里放开 nav-list → tab → tab-btn 的自动最小宽（=内容 min-content），让 tab 按可用
+   宽度等比分摊、标题省略号，关闭钮始终在 tab 内；80px 是地板（类型徽标 + 圆点 +
+   关闭钮的最小可读宽），再多仍交回 rc-tabs 的溢出下拉。tab-btn 设为 flex 容器，
+   里面的标题 span（各 TabLabel 组件，inline-flex）被块化成可收缩的 flex 项——否则它
+   在缩窄的 tab-btn 里按 min-content 溢出、盖住关闭钮 */
+.agent-dock-tabs .ant-tabs-nav-list { min-width: 0; }
+.agent-dock-tabs .ant-tabs-tab { min-width: 80px; }
+.agent-dock-tabs .ant-tabs-tab-btn { display: flex; align-items: center; min-width: 0; }
+.agent-dock-tabs .ant-tabs-tab-btn > span { min-width: 0; }
+/* 关闭钮命中区：图标只有 12px，四周外扩 4px（负外边距抵消，视觉位置不变） */
+.agent-dock-tabs .ant-tabs-tab-remove { padding: 4px; margin: -4px -6px -4px 4px; }
 .agent-dock-tabs > .ant-tabs-content-holder {
   flex: 1;
   min-height: 0;

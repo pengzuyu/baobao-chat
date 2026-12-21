@@ -315,9 +315,7 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
   const closeDockTab = useAgentStore((s) => s.closeDockTab);
   const setDockActive = useAgentStore((s) => s.setDockActive);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
-  const pickerOpen = useAgentStore((s) => s.dockPickerOpen);
-  const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
-  const { dock: dockViews, all: viewById } = usePluginViews();
+  const { all: viewById } = usePluginViews();
 
   // 会话归属/隔离：本会话的子任务 tab + 全部插件 tab（工作台级，每个会话的 tab 条里都在）
   const tabs = useMemo(() => allTabs.filter((t) => dockTabInSession(t, session.id)), [allTabs, session.id]);
@@ -372,11 +370,6 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
     });
   }, [pluginSig, pluginKeys, activeKey, activeIsPlugin, panels, viewById]);
 
-  // 可开的视图都没了：空态面板不悬空
-  useEffect(() => {
-    if (pickerOpen && dockViews.length === 0) setDockPickerOpen(false);
-  }, [pickerOpen, dockViews.length, setDockPickerOpen]);
-
   const viewOf = (tab: PluginTab) => viewById.get(viewKey(tab.pluginId, tab.viewId));
 
   const items = tabs.map((tab) => {
@@ -412,11 +405,6 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
   // 「+」整面板模式（2026-12-24 用户口径：不再弹小下拉）：点开右坞整面板视图清单，
   // 选中开 tab 或点返回钮即回页签
   const [pickerOverlay, setPickerOverlay] = useState(false);
-  // 可开的视图都没了（卸载/停用）：整面板不悬空
-  useEffect(() => {
-    if (pickerOverlay && dockViews.length === 0) setPickerOverlay(false);
-  }, [pickerOverlay, dockViews.length]);
-
   if (pickerOverlay) return <DockPickerOverlay onClose={() => setPickerOverlay(false)} />;
 
   return (
@@ -432,17 +420,17 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       }}
       tabBarExtraContent={
         <>
-          {dockViews.length ? (
-            <Button
-              variant="text"
-              size="small"
-              icon={<Plus size={15} aria-hidden />}
-              onClick={() => setPickerOverlay(true)}
-              title="添加视图"
-              aria-label="添加视图"
-              data-testid="bbc-dock-add"
-            />
-          ) : null}
+          {/* 入口常驻（2026-12-21 用户报修「右边没办法展开」）：此前只在装了带视图的插件时
+              才出「+」，没装的用户找不到任何入口；现在清单的空态自己解释「装带界面的插件后出现」 */}
+          <Button
+            variant="text"
+            size="small"
+            icon={<Plus size={15} aria-hidden />}
+            onClick={() => setPickerOverlay(true)}
+            title="添加视图"
+            aria-label="添加视图"
+            data-testid="bbc-dock-add"
+          />
           <Button
             variant="text"
             size="small"

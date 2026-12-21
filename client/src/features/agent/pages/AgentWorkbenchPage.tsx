@@ -54,7 +54,6 @@ import { Composer } from '../components/Composer';
 import { displayPath } from '../utils/displayPath';
 import { fetchPluginCommands, type PluginCommand } from '../../eco/api/plugins';
 import { dockTabInSession } from '../store/agent';
-import { usePluginViews } from '../../eco/ui/viewRegistry';
 import { isDevEnabled, pushLog } from '../../../shared/log/devlog';
 
 /** 回合进行中的会话状态集（回合气泡 active 判定） */
@@ -141,7 +140,6 @@ export function AgentWorkbenchPage() {
   // 「添加视图」空态（D45 §5.3）：没有 tab 但有可开的插件视图时，从头部按钮展开
   const dockPickerOpen = useAgentStore((s) => s.dockPickerOpen);
   const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
-  const { dock: dockViews } = usePluginViews();
   const workspaces = useAgentStore((s) => s.workspaces);
   const registerProject = useAgentStore((s) => s.registerProject);
   const sendText = useAgentStore((s) => s.sendText);
@@ -659,8 +657,10 @@ export function AgentWorkbenchPage() {
   const modelChoice = (activeSessionId && modelBySession[activeSessionId]) || activeSession?.modelOverride || DEFAULT_MODEL_KEY;
 
   // ---- 右栏内容坞（D33 2026-11-19）：只按当前会话归属/隔离；无 tab 不渲染 ----
-  // 没有 tab 但有可开的插件视图时，「添加视图」空态可以展开（D45 §5.3）
-  const pickerMode = !!activeSession && dockTabs.length === 0 && dockPickerOpen && dockViews.length > 0;
+  // 没有 tab 时「添加视图」空态可以展开（D45 §5.3）。入口常驻（2026-12-21 用户报修
+  // 「右边的菜单栏没办法展开」）：此前没装带视图的插件时整个入口（头部展开钮 / 页签条
+  // 「+」）都不渲染，用户找不到右坞；现在清单的空态自己解释「装带界面的插件后出现」
+  const pickerMode = !!activeSession && dockTabs.length === 0 && dockPickerOpen;
   const dockVisible = !!activeSession && (dockTabs.length > 0 || pickerMode);
   const showDock = dockVisible && !dockCollapsed;
   const dockRunning = dockTabs.some((t) => t.type === 'subagent' && runs.some((r) => r.id === t.runId && r.status === 'running'));
@@ -1052,9 +1052,9 @@ export function AgentWorkbenchPage() {
                   {/* 右栏收起态 → 展开入口（2026-12-27 用户报修「最右边点不开」）：此前
                       只在 dockVisible（已有 tab）时出按钮，而收起是持久化的——装了带视图
                       的插件、没开过 tab 时，收起后头部没有任何入口能把右坞叫回来。
-                      现在只要有可展开的内容（tab 或可开的插件视图）收起态就出按钮：
-                      有 tab 回 tab 条，没 tab 直接进「添加视图」清单 */}
-                  {activeSession && dockCollapsed && (dockTabs.length > 0 || dockViews.length > 0) ? (
+                      2026-12-21 起有会话就出：有 tab 回 tab 条，没 tab 直接进「添加视图」
+                      清单（没装带视图的插件时清单是空态说明） */}
+                  {activeSession && dockCollapsed ? (
                     <Badge dot={dockRunning} offset={[-2, 2]}>
                       <Button
                         variant="text"
@@ -1072,7 +1072,7 @@ export function AgentWorkbenchPage() {
                   ) : null}
                   {/* 展开态、没有 tab、清单被返回钮关掉（pickerOpen=false 右坞随之不渲染）：
                       「添加视图」常驻，能再次打开清单 */}
-                  {activeSession && !dockCollapsed && dockTabs.length === 0 && !dockPickerOpen && dockViews.length > 0 ? (
+                  {activeSession && !dockCollapsed && dockTabs.length === 0 && !dockPickerOpen ? (
                     <Button
                       variant="text"
                       size="small"
