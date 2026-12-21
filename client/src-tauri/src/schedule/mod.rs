@@ -7,7 +7,7 @@
 //!   运行历史（每任务保留最近 50 条）——用户级（D40 按用户分区）：登录时 Store 重绑到
 //!   该用户目录，未登录不调度；错过的按既有补跑规则处理（一次性 24h 内补跑、周期记 missed）
 //!
-//! 到点用现有 `session.start`（unattended=true）+ `user.message` 驱动本地 Runtime；
+//! 到点用现有 `session.start` + `user.message`（source=external，D56 回合级无人值守）驱动本地 Runtime；
 //! 权限审批仍走会话内门控弹窗（不超时，2026-11-25 拍板：审批不会发生过期；
 //! 原 `approvalTimeoutSecs` 任务窗口已退役，旧 tasks.json 多余字段读时忽略）。
 
@@ -865,12 +865,12 @@ impl Runtime {
             return Err("用户已切换，本次触发取消".into());
         }
         let title = format!("[定时] {}", task.name);
+        // 值守按回合（D56）：首条 user.message 带 source=external 即无人值守，创建时不设
         let sid = match host.start_session(
             &task.workspace,
             &task.mode,
             task.model.as_deref(),
             Some(&title),
-            true,
             // 定时任务无 IM 来源；workspace 判定场景（空=任务段，非空=项目段）
             None,
             None,
@@ -921,9 +921,12 @@ impl Runtime {
         self.emit("run_started", json!({ "run": run }));
 
         let text = format!("【定时任务·无人值守】{}\n\n{}", task.name, task.prompt);
+        // D56：值守按回合——source=external 让本回合无人值守（需审批即拒、ask_user 不可用）；
+        // session.start 的 unattended 已退役（RT 忽略）
         let rep = match host.request(
             "user.message",
-            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
+            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null,
+                    "source": "external" }),
         ) {
             Ok(rep) => rep,
             Err(e) => {

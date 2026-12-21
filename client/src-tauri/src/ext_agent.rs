@@ -619,7 +619,6 @@ fn handle_send(app: &AppHandle, hub: &ExtHub, params: Value) -> Result<Value, (i
                 // 2026-11-26 单档化：原 auto 名义档）
                 None,
                 Some(&format!("{EXTERNAL_TITLE_PREFIX}·{}", truncate(&text, 24))),
-                false,
                 // A2A 外部会话（D30）：无 IM 来源，缺省场景（空 workspace=任务段）
                 None,
                 None,

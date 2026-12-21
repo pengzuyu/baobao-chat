@@ -396,6 +396,8 @@ export interface NotificationMeta {
   stale_secs?: number;
   /** 来源连接 id（偏好按连接存；0/缺省=系统级） */
   source_id?: number;
+  /** 讨论对象标识（D56，落卡 meta 透传；自动分析以推送的 event 块为准） */
+  thread_key?: string;
 }
 
 /** 通知中心列表项（API-IM-14 REST camel） */
@@ -429,4 +431,19 @@ export interface NotificationPushPayload {
   ts: number;
   meta?: NotificationMeta;
   dedup_group?: string;
+  /** 本次实际到达的事件（D56，仅 kind=integration 带服务端下发的块）。聚合命中时
+   *  id/meta/ts 仍是首条事件的（卡只 count+1），自动分析只认这块：event_id 去重、
+   *  thread_key 归会话、occurred_at/stale_secs 判时效 */
+  event?: NotificationEventRef;
+}
+
+/** 推送逐事件块（D56；服务端 NotificationEventRef 同构） */
+export interface NotificationEventRef {
+  event_id: string;
+  source_id: number;
+  type: string;
+  action?: 'analyze';
+  thread_key?: string;
+  occurred_at: number;
+  stale_secs: number;
 }

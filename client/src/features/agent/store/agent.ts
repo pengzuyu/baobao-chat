@@ -329,8 +329,9 @@ interface AgentState {
    *  origin 场景来源（2026-11-23）：embedded 专用，runtime 注入场景段；
    *  model 三态（2026-11-26 单档化）：缺省=跟随本地常用模型（含失效自愈）/
    *  null=显式默认模型 / 字符串=直达引用 p:<id>:<model>；
-   *  unattended 无人值守（D55 通知自动分析专用，缺省 false）：审批自动拒绝、不可提问 */
-  createSession: (opts?: { workspace?: string; mode?: PermissionMode; model?: string | null; title?: string; origin?: import('../bridge/types').SessionOriginInfo; unattended?: boolean }) => Promise<import('../bridge/types').AgentSessionMeta>;
+   *  （值守不再在这里设：D56 起按回合——外部事件/定时任务的消息带 source=external，RT 侧
+   *  那一回合一律无人值守；用户在同一会话里发言则是有人值守） */
+  createSession: (opts?: { workspace?: string; mode?: PermissionMode; model?: string | null; title?: string; origin?: import('../bridge/types').SessionOriginInfo }) => Promise<import('../bridge/types').AgentSessionMeta>;
   /** 手动重命名（2026-11-24 行内编辑提交；RT 落库回最终标题——显式名不受
    *  首条消息占位派生覆盖） */
   renameSessionTitle: (sessionId: string, title: string) => Promise<void>;
@@ -344,6 +345,12 @@ interface AgentState {
   sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[], localQId?: string) => Promise<'turn' | 'steer' | undefined>;
   /** 工作台发送；返回受理形态同 sendTextTo（D49） */
   sendText: (text: string, attachments?: AttachmentPayload[]) => Promise<'turn' | 'steer' | undefined>;
+  /** 外部系统事件投递（D56 通知自动分析）：source=external——RT 侧回合无人值守、运行中
+   *  以外部事件前缀注入。**不乐观上屏用户气泡**（外部事件不是用户发言，由 RT 的
+   *  user.steer/回合投影渲染）。返回完整受理结果（steer 带 seq，通知卡按它追踪状态） */
+  sendExternalEvent: (sessionId: string, text: string) => Promise<SendResult>;
+  /** 最近一次 steer 注入/丢弃事件（D56）：通知自动分析按 seq 回填卡状态用；订阅方按引用判新 */
+  lastSteerEvent?: { sessionId: string; state: 'injected' | 'dropped'; seqs: number[]; at: number };
   respondPermission: (requestId: string, decision: 'allow' | 'deny', scope?: GrantScope, editedArgs?: Record<string, unknown>) => void;
   /** D20 澄清回答（全流按 questionId 扫描置终态 + bridge 下发） */
   respondClarify: (questionId: string, answers: string[], freeText?: string) => void;
@@ -1301,7 +1308,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // origin 场景来源（2026-11-23）：embedded 会话带 IM 来源，runtime 注入场景段
     // mode 权限档：缺省=默认档自主（工作台与 IM embedded 日常对话均走缺省，
     // 2026-12-01 起 embedded 不再固定 ask）
-    const meta = await bridge.startSession(opts?.workspace ?? '', opts?.mode ?? DEFAULT_PERMISSION_MODE, model, opts?.title, opts?.origin, opts?.unattended);
+    const meta = await bridge.startSession(opts?.workspace ?? '', opts?.mode ?? DEFAULT_PERMISSION_MODE, model, opts?.title, opts?.origin);
     set((s) => ({
       createError: null,
       // 同 id 去重：session.ready 的 UNT 镜像若先于本命令返回到达，会按未知会话
@@ -1395,6 +1402,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     // 引用块剥离（2026-12-01）：标题取用户问题本身，不带 [引用消息…] 标记前缀
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
     return res.mode;
+  },
+
+  sendExternalEvent: async (sid, text) => {
+    if (!sid || !text.trim()) return { ok: true, mode: 'turn' };
+    const wasFirst = !(get().streams[sid] ?? []).some((it) => it.kind === 'user');
+    // 外部事件不上屏用户气泡；但首条仍要派生标题（会话由归属表建好后标题是对象名，
+    // 这里是兜底）。新回合才登记 localTurns（steer 不算回合）
+    const res = await bridge.sendMessage(sid, text, get().thinkLevel, undefined, 'external');
+    if (res.mode === 'turn') {
+      localTurns.add(sid);
+      if (wasFirst) void get().deriveTitleIfPlaceholder(sid, text.slice(0, 60));
+      set((s) => ({ sessions: touchSession(s.sessions, sid, {}) }));
+    }
+    return res;
   },
 
   sendText: async (text, attachments) => {
@@ -2013,9 +2034,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         // （回执前到达/外部端发送）按顺序标最早的待定补充行。丢弃另落流尾系统行
         // （与回放 steerDropped 同文案单源）——可见丢弃优于不可见排队
         case 'steerEvent': {
-          const list = s.streams[event.sessionId];
-          if (!list) return s;
           const state = event.state;
+          // D56：外部事件没有乐观行，卡状态（notificationAutomation）靠这个字段按 seq 追踪——
+          // 不依赖下面是否命中行；每次事件都换引用（订阅方按 !== 判新）
+          const steerSeen = { ...s, lastSteerEvent: { sessionId: event.sessionId, state, seqs: event.seqs, at: Date.now() } };
+          const list = s.streams[event.sessionId];
+          if (!list) return steerSeen;
           const next = [...list];
           const pendingIdx = (seq?: number) =>
             next.findIndex((it) => it.kind === 'user' && !!it.steer && it.steer.state === undefined && (seq === undefined || it.steer.seq === seq));
@@ -2029,9 +2053,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             next[idx] = { ...it, steer: { seq: it.steer.seq, state } };
             marked += 1;
           }
-          if (marked === 0) return s;
+          if (marked === 0) return steerSeen;
           if (state === 'dropped') next.push({ kind: 'system', key: nextKey('sys'), text: steerDroppedHint(marked) });
-          return { streams: { ...s.streams, [event.sessionId]: next } };
+          return { ...steerSeen, streams: { ...s.streams, [event.sessionId]: next } };
         }
         // D50 hook 触发（hook.event）：finished 落过程区「hooks」系统行；
         // notice=systemMessage 顶部一次性提示（静态 message）；skipped 同过程区行

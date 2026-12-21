@@ -18,7 +18,7 @@ import { errText } from '../../../shared/api/http';
 import { Button } from '../../../shared/ui/Button';
 import { useAgentStore } from '../../agent/store/agent';
 import { isBlockedStatus, isRunningStatus, type SessionStatus } from '../../agent/bridge/types';
-import { openSession, trigger, useAnalyzeMap } from '../../agent/bridge/notificationAutomation';
+import { clearMapping, openSession, trigger, useAnalyzeMap } from '../../agent/bridge/notificationAutomation';
 import {
   fetchIntegrationPrefs,
   normalizeTypeStates,
@@ -63,13 +63,26 @@ async function patchPrefFor(item: NotificationItem, patch: { typeState?: Integra
 
 export function IntegrationNotifActions({ item }: { item: NotificationItem }) {
   const { token } = theme.useToken();
-  const mapping = useAnalyzeMap((s) => s.map[item.id]);
+  // 映射按事件 id 查（服务端 meta.event_id；推送聚合时与通知 id 不同——卡状态仍能对上）
+  const mapId = item.meta?.event_id ?? item.id;
+  const mapping = useAnalyzeMap((s) => s.map[mapId]);
   const status = useAgentStore((s) => (mapping ? s.sessions.find((x) => x.id === mapping.sid)?.status : undefined));
   const [busy, setBusy] = useState(false);
-  const st = mapping ? analysisStatus(status) : null;
+  // D56 steer 路径：外部事件按补充注入，dropped（用户中断/队列满）=没分析——卡标「未分析」给重试，
+  // 不跟着会话后来的状态显示「完成」
+  const dropped = mapping?.steerState === 'dropped';
+  const st = mapping ? (dropped ? { text: '未分析（回合被中断）', kind: 'failed' as const } : analysisStatus(status)) : null;
 
   const analyze = () => {
     setBusy(true);
+    void trigger(item, { manual: true })
+      .catch((e) => message.error(errText(e, '分析未能启动')))
+      .finally(() => setBusy(false));
+  };
+  const retry = () => {
+    setBusy(true);
+    // 重试=清掉本事件的映射后按手动路径再发（归属会话仍在则追加）
+    clearMapping(mapId);
     void trigger(item, { manual: true })
       .catch((e) => message.error(errText(e, '分析未能启动')))
       .finally(() => setBusy(false));
@@ -110,7 +123,11 @@ export function IntegrationNotifActions({ item }: { item: NotificationItem }) {
         </button>
       ) : null}
       <Space size={4} style={{ marginTop: 6 }}>
-        {mapping ? (
+        {dropped ? (
+          <Button size="small" variant="text" loading={busy} onClick={retry} icon={<Bot size={14} aria-hidden />} data-testid="notif-analysis-retry">
+            重新分析
+          </Button>
+        ) : mapping ? (
           <Button size="small" variant="text" onClick={() => openSession(mapping.sid)} data-testid="notif-analysis-open">
             查看会话
           </Button>

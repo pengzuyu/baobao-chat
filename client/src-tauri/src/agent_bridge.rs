@@ -1378,7 +1378,6 @@ impl AgentHost {
         mode: &str,
         model: Option<&str>,
         title: Option<&str>,
-        unattended: bool,
         origin: Option<&str>,
         conv_id: Option<&str>,
         conv_type: Option<&str>,
@@ -1433,8 +1432,6 @@ impl AgentHost {
             // 模型直连后无公司默认档；2026-11-26 单档化：档位载荷退役）
             "model": model, "skills": [],
             "title": title,
-            // D35 定时任务：无人值守（审批等待已改全链不超时，2026-11-25 拍板）
-            "unattended": unattended,
             // 场景来源（2026-11-23）：embedded=IM 唤起（conv_id/conv_type 常驻
             // 场景段）；任务/项目缺省（workspace 判定）
             "origin": origin,
@@ -3787,7 +3784,7 @@ mod tests {
 
             let mark = r.mark();
             let sid = host
-                .start_session("", "ask", None, None, false, None, None, None)
+                .start_session("", "ask", None, None, None, None, None)
                 .unwrap();
             // 首条消息：惰性拉起 RT → ready 首推清单 → 这条消息直接打上游
             host.request(

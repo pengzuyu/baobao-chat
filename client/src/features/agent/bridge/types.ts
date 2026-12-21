@@ -549,8 +549,8 @@ export interface AgentBridge {
    *  缺省=本地默认模型。2026-11-26 单档化：档位参数 modelPolicy 退役）；
    *  title 可选初始标题（IM embedded 来源名「与xxx的对话」），缺省占位由首条消息 rename 派生；
    *  origin 场景来源（2026-11-23，embedded 专用），任务/项目不传；
-   *  unattended 无人值守（D55 通知自动分析，缺省 false）：工具面剔除 ask_user、审批一律自动拒绝 */
-  startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: SessionOriginInfo, unattended?: boolean): Promise<AgentSessionMeta>;
+   *  （值守按回合：D56 起外部事件的消息带 source=external，创建时不设） */
+  startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: SessionOriginInfo): Promise<AgentSessionMeta>;
   /** 发送用户消息（agent_input；UI 乐观上屏，回复经 streamDelta 事件回流）；
    *  thinking 思考三档（2026-11-11 轮级生效）缺省=medium；
    *  attachments 附件（2026-11-26：本机路径引用，壳校验后透传 RT——图片走视觉
@@ -563,6 +563,7 @@ export interface AgentBridge {
     text: string,
     thinking?: 'low' | 'medium' | 'high',
     attachments?: AttachmentPayload[],
+    source?: 'external',
   ): Promise<SendResult>;
   /** 会话内切换模型（agent_switch_model：model 非空=直达引用 p:<id>:<model>；
    *  缺省=清引用回默认模型。回执 modelSwitched 事件。2026-11-26 单档化：档位参数退役） */

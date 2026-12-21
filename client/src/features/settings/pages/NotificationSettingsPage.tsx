@@ -163,16 +163,19 @@ export function NotificationSettingsPage() {
   );
 }
 
-/** 分析会话档位（无人值守下三档只剩「自动放行范围」的含义：要审批的一律自动拒绝） */
+/** 分析会话档位（无人值守下三档只剩「自动放行范围」的含义：要审批的一律自动拒绝——
+ *  事件回合从不弹卡给人）。缺省自主（2026-12-21 拍板）：对内放开（读代码/改文件/跑命令/
+ *  联网拉详情）、对外收紧（危险命令与触人操作拒）；只读档连 git diff/测试都跑不了 */
 const AUTOMATION_MODES: Array<{ value: AutomationSettings['mode']; label: string; desc: string }> = [
-  { value: 'ask', label: '只读分析（推荐）', desc: '只读取信息、给出结论，不改动任何东西（写入/命令类操作无人值守即拒绝）' },
-  { value: 'auto-edit', label: '自主', desc: '读写文件、执行命令自动放行；危险命令、触人操作需审批——无人值守下审批即拒绝' },
+  { value: 'auto-edit', label: '自主（推荐）', desc: '读写文件、执行命令、联网拉取自动放行；危险命令、触人操作需审批——无人值守下审批即拒绝' },
+  { value: 'ask', label: '只读分析', desc: '只读取信息、给出结论，不改动任何东西（写入/命令类操作无人值守即拒绝）' },
   { value: 'full-auto', label: '完全控制', desc: '自主档基础上，项目与工作空间之外的读取也放行；危险命令与触人操作仍需审批——无人值守下审批即拒绝' },
 ];
 
-/** 通知自动分析卡（D55，设备级 localStorage）：档位 / 同时分析上限 / 每日上限 */
+/** 通知自动分析卡（D55，设备级 localStorage）：档位 / 同时分析上限（D56 起不设每日上限——
+ *  成本由并发上限、时效窗口与同对象事件合并约束） */
 function AutomationCard() {
-  const { mode, maxConcurrent, dailyLimit, update } = useNotifAutomation();
+  const { mode, maxConcurrent, update } = useNotifAutomation();
   const modeDesc = AUTOMATION_MODES.find((m) => m.value === mode)?.desc ?? '';
   const rows: Array<{ key: string; name: string; desc: string; control: ReactNode }> = [
     {
@@ -193,7 +196,7 @@ function AutomationCard() {
     {
       key: 'concurrency',
       name: '同时分析上限',
-      desc: '超出的通知排队，等某个分析会话结束再开始',
+      desc: '超出的通知排队，等某个分析会话结束再开始；同一对象（如同一 MR）的后续事件并入已有会话，不占名额',
       control: (
         <InputNumber
           size="small"
@@ -202,21 +205,6 @@ function AutomationCard() {
           value={maxConcurrent}
           data-testid="notif-automation-concurrency"
           onChange={(v) => update({ maxConcurrent: Number(v) })}
-        />
-      ),
-    },
-    {
-      key: 'daily',
-      name: '每日自动分析上限',
-      desc: '只计自动触发（起会话即计）；通知卡上手动「让 Agent 分析」不受限',
-      control: (
-        <InputNumber
-          size="small"
-          min={1}
-          max={500}
-          value={dailyLimit}
-          data-testid="notif-automation-daily"
-          onChange={(v) => update({ dailyLimit: Number(v) })}
         />
       ),
     },

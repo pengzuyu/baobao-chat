@@ -60,8 +60,8 @@ pub fn run_history(host: Host, run_id: String) -> Result<Value, String> {
 /// 前端首条用户消息后经 agent_rename 派生）。
 /// model=直达引用 p:<供应商ID>:<模型>；缺省=本地默认模型（2026-12-06 模型直连
 /// 后无公司默认档；2026-11-26 单档化：原档位参数退役，前端不再传档位键）。
-/// unattended=无人值守（D55 通知自动分析；D35 定时任务同语义：工具面剔除 ask_user、
-/// 审批一律自动拒绝）；缺省 false，既有调用零变化
+/// 值守按回合（D56）：定时任务/通知自动分析的首条消息带 source=external，那一回合在 RT
+/// 侧无人值守（工具面剔除 ask_user、审批一律自动拒绝）；创建会话时不再设
 #[tauri::command(async)]
 pub fn agent_start_session(
     host: Host,
@@ -72,14 +72,12 @@ pub fn agent_start_session(
     origin: Option<String>,
     conv_id: Option<String>,
     conv_type: Option<String>,
-    unattended: Option<bool>,
 ) -> Result<Value, String> {
     let sid = host.start_session(
         &workspace_id,
         &mode,
         model.as_deref(),
         title.as_deref(),
-        unattended.unwrap_or(false),
         origin.as_deref(),
         conv_id.as_deref(),
         conv_type.as_deref(),
@@ -124,7 +122,15 @@ pub fn agent_input(
     text: String,
     thinking: Option<String>,
     attachments: Option<Value>,
+    // 消息来源（D56）：external=外部系统事件（通知自动分析投递）——RT 侧回合无人值守、
+    // 运行中以外部事件前缀注入；None/user=用户输入。按调用入口由前端定，不接受 payload 自报
+    source: Option<String>,
 ) -> Result<Value, String> {
+    let source = match source.as_deref() {
+        None | Some("") | Some("user") => Value::Null,
+        Some("external") => json!("external"),
+        Some(other) => return Err(format!("source 非法（须为 user/external）: {other}")),
+    };
     // 附件校验：路径存在且是普通文件；每条消息 ≤20 个。单文件大小不设限
     // （2026-12-23 用户拍板：附件只是本机路径引用交给 RT，不读字节不上传，
     // 358MB 的包此前被 100MB 旧限拦死且前端无感知）。校验失败外抛（前端可还原输入）
@@ -151,7 +157,7 @@ pub fn agent_input(
     }
     let rep = host.request(
         "user.message",
-        json!({ "sessionId": session_id, "text": text, "attachments": list, "thinking": thinking }),
+        json!({ "sessionId": session_id, "text": text, "attachments": list, "thinking": thinking, "source": source }),
     )?;
     let ack = input_reply(&rep)?;
     // 发送成功后登记显示授权（失败不影响消息链路）

@@ -8,7 +8,7 @@
  * | 前端调用 | Tauri 命令 | 参数 → 返回（D08 §5.1） |
  * |---|---|---|
  * | listSessions() | `session_list` | `{ cursor?: string }` → `{ items: SessionRow[], next_cursor }`（agent_session 表读，updated_at 倒序） |
- * | startSession() | `agent_start_session` | `{ workspace_id?: string, form: 'workbench', mode: PermissionMode, model?: string, title?, origin?, convId?, convType?, unattended? }` → `{ session_id }` |
+ * | startSession() | `agent_start_session` | `{ workspace_id?: string, form: 'workbench', mode: PermissionMode, model?: string, title?, origin?, convId?, convType? }` → `{ session_id }` |
  * | sendMessage() | `agent_input` | `{ session_id, text, attachments?: [] }` → `{ ok: true, mode: 'turn'\|'steer', seq? }`（mode=steer：回合活跃期按补充指令受理，D49） |
  * | interrupt() | `agent_interrupt` | `{ session_id }` → `{ ok }`（2026-11-11 取代旧 pause/resume：中断当前轮，收口 idle） |
  * | resume() | `agent_resume` | `{ session_id }` → `{ ok }`（2026-12-02 回合续跑：上一回合中断后原样重发；已正常结束回 8002） |
@@ -193,7 +193,7 @@ export class TauriAgentBridge implements AgentBridge {
     return data.items.map(mapSession).sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  async startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: import('./types').SessionOriginInfo, unattended?: boolean): Promise<AgentSessionMeta> {
+  async startSession(workspace: string, mode: PermissionMode, model?: string, title?: string, origin?: import('./types').SessionOriginInfo): Promise<AgentSessionMeta> {
     const ack = await invoke<{ session_id: string }>('agent_start_session', {
       workspaceId: workspace,
       form: 'workbench',
@@ -207,7 +207,6 @@ export class TauriAgentBridge implements AgentBridge {
       convId: origin?.convId ?? null,
       convType: origin?.convType ?? null,
       // 无人值守（D55 通知自动分析）：壳侧缺省 false，仅在 true 时下发
-      unattended: unattended ?? null,
     });
     // 起始元信息由 session.state 事件补全；先给最小可用投影。
     // status 直接 idle：agent_start_session 同步等完 session.start→session.ready
@@ -232,6 +231,7 @@ export class TauriAgentBridge implements AgentBridge {
     text: string,
     thinking?: 'low' | 'medium' | 'high',
     attachments?: AttachmentPayload[],
+    source?: 'external',
   ): Promise<SendResult> {
     // 壳侧 agent_input 已把 RT 回执分流（D49）：steer.accepted → {ok, mode:'steer', seq}；
     // 新回合回执 → {ok, mode:'turn'}；error（8001/8014）invoke 抛错
@@ -240,6 +240,7 @@ export class TauriAgentBridge implements AgentBridge {
       text,
       thinking: thinking ?? null,
       attachments: attachments ?? null,
+      source: source ?? null,
     });
     return rep.mode === 'steer' ? { ok: true, mode: 'steer', seq: rep.seq ?? -1 } : { ok: true, mode: 'turn' };
   }
