@@ -16,6 +16,7 @@ pub mod brand;
 pub mod bundled_plugins;
 pub mod downloads;
 pub mod ext_agent;
+pub mod file_open;
 pub mod git_clone;
 pub mod host_log;
 pub mod mcp_commands;
@@ -379,6 +380,10 @@ pub fn run() {
             agent_commands::agent_asset_revoke_session,
             agent_commands::sys_reveal_path,
             agent_commands::sys_paths_exist,
+            agent_commands::sys_open_path,
+            agent_commands::sys_file_preview,
+            agent_commands::sys_editors_installed,
+            agent_commands::sys_open_with,
             agent_commands::sys_grant_asset_paths,
             agent_commands::sys_read_file_chunk,
             // 聊天文件下载落盘 + 本机副本登记（2026-12-03）

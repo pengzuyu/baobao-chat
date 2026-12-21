@@ -53,6 +53,8 @@ export function RowContextMenu({
     if (!anchor) return;
     const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current?.contains(e.target as Node)) return;
+      // antd 子菜单弹层渲染在 body 的独立 portal（不在 menuRef 内）：点它不是点空白
+      if (e.target instanceof Element && e.target.closest('.ant-menu-submenu-popup')) return;
       onClose();
     };
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();

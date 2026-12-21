@@ -13,6 +13,8 @@
  *   视图清单（与「没有 tab 时的空态」同内容同面积），选中开 tab、返回钮/选中后回页签。
  *   切 tab 不销毁只隐藏，隐藏实例上限 3 个，超出的按最近可见淘汰
  *   （淘汰前让视图存状态）。没有 tab 时可从工作台头部按钮展开同一空态
+ * - **文件预览 tab（2026-12-28）**：点文件芯片进来的工作台级 tab，目标在 filePreview store
+ *   （不进 dockTabs），有目标即出现、关 tab=清目标；同 ZCode 预览面板（代码定位/图片/markdown）
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -26,6 +28,12 @@ import { PluginDockPanel } from '../../eco/ui/PluginDockPanel';
 import { ViewIcon } from '../../eco/ui/ViewIcon';
 import { viewKey } from '../../eco/ui/types';
 import { usePluginViews } from '../../eco/ui/viewRegistry';
+import { useFilePreview } from '../../../shared/components/filePreview';
+import { FileIcon, fileNameOf } from '../../../shared/components/fileIcon';
+import { FilePreviewPanel } from './FilePreviewPanel';
+
+/** 文件预览 tab 的 key（不进 dockTabs 存储：目标在 filePreview store，关 tab=清目标） */
+const PREVIEW_KEY = 'preview';
 
 type PluginTab = Extract<DockTab, { type: 'plugin' }>;
 
@@ -239,6 +247,17 @@ function PluginTabLabel({ tab, pluginName, iconDataUrl }: { tab: PluginTab; plug
   );
 }
 
+/** 文件预览 tab 的文案：类型图标 + 文件名（+行号）；tooltip=完整路径 */
+function PreviewTabLabel({ path, line }: { path: string; line?: { start: number; end?: number } }) {
+  return (
+    <span data-testid="bbc-dock-preview-tab" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, maxWidth: 220, verticalAlign: 'middle' }} title={path}>
+      <FileIcon path={path} size={14} />
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>{fileNameOf(path)}</span>
+      {line ? <span style={{ fontSize: 11, opacity: 0.65, flexShrink: 0 }}>:{line.start}</span> : null}
+    </span>
+  );
+}
+
 /** 可添加的视图清单（tab 条「+」整面板与无 tab 空态共用；2026-12-24 卡片行加大版） */
 function DockViewList({ onPick }: { onPick: (pluginId: string, viewId: string, title: string) => void }) {
   const { token } = theme.useToken();
@@ -316,12 +335,19 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
   const setDockActive = useAgentStore((s) => s.setDockActive);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
   const { all: viewById } = usePluginViews();
+  // 文件预览（2026-12-28）：点文件芯片进来的工作台级 tab，不在 dockTabs 里，有目标即出现
+  const previewTarget = useFilePreview((s) => s.target);
 
   // 会话归属/隔离：本会话的子任务 tab + 全部插件 tab（工作台级，每个会话的 tab 条里都在）
   const tabs = useMemo(() => allTabs.filter((t) => dockTabInSession(t, session.id)), [allTabs, session.id]);
-  // 激活项兜底：记录的 key 不在本会话 tab 集 → 取最后一个（关 tab 后的过渡态）
+  // 激活项兜底：记录的 key 不在本会话 tab 集 → 有预览取预览（最新动作），否则取最后一个（关 tab 后的过渡态）
   const requested = activeBySession[session.id] ?? null;
-  const activeKey = requested && tabs.some((t) => t.key === requested) ? requested : (tabs[tabs.length - 1]?.key ?? undefined);
+  const requestedValid = !!requested && (tabs.some((t) => t.key === requested) || (requested === PREVIEW_KEY && !!previewTarget));
+  const activeKey = requestedValid
+    ? (requested as string)
+    : previewTarget
+      ? PREVIEW_KEY
+      : (tabs[tabs.length - 1]?.key ?? undefined);
 
   // ---- 插件面板的挂载 / 销毁队列 ----
   const pluginKeys = useMemo(() => tabs.filter((t): t is PluginTab => t.type === 'plugin').map((t) => t.key), [tabs]);
@@ -401,10 +427,19 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       children: <RunProcessPanel runId={tab.runId} run={run} sessionId={session.id} />,
     };
   });
+  if (previewTarget) {
+    items.unshift({
+      key: PREVIEW_KEY,
+      closable: true,
+      label: <PreviewTabLabel path={previewTarget.path} line={previewTarget.line} />,
+      children: <FilePreviewPanel target={previewTarget} />,
+    });
+  }
 
   // 「+」整面板模式（2026-12-24 用户口径：不再弹小下拉）：点开右坞整面板视图清单，
   // 选中开 tab 或点返回钮即回页签
   const [pickerOverlay, setPickerOverlay] = useState(false);
+
   if (pickerOverlay) return <DockPickerOverlay onClose={() => setPickerOverlay(false)} />;
 
   return (
@@ -416,7 +451,9 @@ export function AgentRightDock({ session, runs }: AgentRightDockProps) {
       activeKey={activeKey}
       onChange={(key) => setDockActive(session.id, key)}
       onEdit={(key, action) => {
-        if (action === 'remove') closeDockTab(String(key));
+        if (action !== 'remove') return;
+        if (String(key) === PREVIEW_KEY) useFilePreview.getState().close();
+        else closeDockTab(String(key));
       }}
       tabBarExtraContent={
         <>

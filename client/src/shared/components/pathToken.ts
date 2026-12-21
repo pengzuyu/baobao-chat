@@ -13,9 +13,9 @@
  */
 
 export type ParsedPath =
-  | { kind: 'absolute'; path: string }
-  | { kind: 'home'; path: string }
-  | { kind: 'relative'; path: string };
+  | { kind: 'absolute'; path: string; line?: LineRange }
+  | { kind: 'home'; path: string; line?: LineRange }
+  | { kind: 'relative'; path: string; line?: LineRange };
 
 /** 文件扩展名：点后 ≥1 个字母/数字且以字母开头（排除 `v1.2.3` 的 `.3`、句末缩写） */
 const EXT_RE = /\.[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*$/;
@@ -25,9 +25,37 @@ const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WIN_DRIVE_RE = /^[A-Za-z]:[\\/]/;
 /** 一段路径里的非法字符：空白、控制字符、glob、占位符 */
 const BAD_CHAR_RE = /[\s\x00-\x1f*?[\]{}<>|"']/;
-/** 行号后缀 `:12` / `:12:5`（模型引用代码的 file:line 形态，链接 href 与行内码都带）：
- *  定位只到文件，行号留在显示文本里 */
-const LINE_SUFFIX_RE = /:\d+(?::\d+)?$/;
+/** 行号引用（模型引用代码的 file:line 形态，链接 href 与行内码都带）：`:12` / `:12:5` /
+ *  `:12-20` / `#L12` / `#L12-L20`。行号不进定位路径，随路径携带——预览面板定位高亮、
+ *  外部编辑器 VS Code 系 `-g path:line`（ZCode 同样只解析不显示在标签里） */
+export interface LineRange {
+  start: number;
+  end?: number;
+  col?: number;
+}
+
+const HASH_LINE_RE = /#L(\d+)(?:-L?(\d+))?$/i;
+const LINE_COL_RE = /:(\d+):(\d+)$/;
+const LINE_RANGE_RE = /:(\d+)(?:-(\d+))?$/;
+
+/** 剥掉行号后缀，返回剩余路径与行段（无行号→line 缺省） */
+export function splitLineSuffix(s: string): { path: string; line?: LineRange } {
+  const m = HASH_LINE_RE.exec(s);
+  if (m) {
+    const line: LineRange = { start: Number(m[1]) };
+    if (m[2]) line.end = Number(m[2]);
+    return { path: s.slice(0, m.index), line };
+  }
+  const lc = LINE_COL_RE.exec(s);
+  if (lc) return { path: s.slice(0, lc.index), line: { start: Number(lc[1]), col: Number(lc[2]) } };
+  const lr = LINE_RANGE_RE.exec(s);
+  if (lr) {
+    const line: LineRange = { start: Number(lr[1]) };
+    if (lr[2]) line.end = Number(lr[2]);
+    return { path: s.slice(0, lr.index), line };
+  }
+  return { path: s };
+}
 
 /** `file://` 本机文件头归一（模型偶尔把本机文件写成 `[名](file:///abs/path)`）：
  *  剥协议头与 `localhost` 主机段、盘符前多余斜杠，其余原样返回 */
@@ -52,16 +80,17 @@ export function isPathLike(raw: string): boolean {
 
 /** 反引号内容 → 可定位路径；不像路径或无扩展名/分隔符依据时为 null */
 export function parsePathToken(raw: string): ParsedPath | null {
-  // 先剥尾部标点与行号后缀再判「像路径」：`a.rs:12` 去掉行号才有扩展名依据
-  const s = fileUrlToPath(raw.trim()).replace(/[.,;:!?，。；：！？）)]+$/, '').replace(LINE_SUFFIX_RE, '');
-  if (!s || !isPathLike(s)) return null;
-  if (WIN_DRIVE_RE.test(s) || s.startsWith('/') || s.startsWith('\\')) {
-    return { kind: 'absolute', path: s };
+  // 先剥尾部标点再剥行号后缀：`a.rs:12` 去掉行号才有扩展名依据
+  const s = fileUrlToPath(raw.trim()).replace(/[.,;:!?，。；：！？）)]+$/, '');
+  const { path, line } = splitLineSuffix(s);
+  if (!path || !isPathLike(path)) return null;
+  if (WIN_DRIVE_RE.test(path) || path.startsWith('/') || path.startsWith('\\')) {
+    return { kind: 'absolute', path, line };
   }
-  if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) {
-    return { kind: 'home', path: s };
+  if (path === '~' || path.startsWith('~/') || path.startsWith('~\\')) {
+    return { kind: 'home', path, line };
   }
-  return { kind: 'relative', path: s };
+  return { kind: 'relative', path, line };
 }
 
 /** 解析结果 → 交给壳的绝对路径（relative 且无工作目录=无法解析，null） */
@@ -76,6 +105,16 @@ export function resolveForReveal(p: ParsedPath, workspace: string | undefined): 
 function joinPath(base: string, rel: string): string {
   const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
   return `${base.replace(/[\\/]+$/, '')}${sep}${rel.replace(/^(\.\/|\.\\)/, '')}`;
+}
+
+/** 绝对路径相对工作区的写法（右键「复制相对路径」；不在工作区内或无工作目录→null） */
+export function relativeToWorkspace(abs: string, workspace: string | undefined): string | null {
+  if (!workspace) return null;
+  const norm = (s: string) => s.replace(/\\/g, '/').replace(/\/$/, '');
+  const a = norm(abs);
+  const w = norm(workspace);
+  if (a === w) return '.';
+  return a.startsWith(`${w}/`) ? a.slice(w.length + 1) : null;
 }
 
 /** 「在 Finder 中显示」的平台措辞（Windows=资源管理器；Linux=文件管理器） */

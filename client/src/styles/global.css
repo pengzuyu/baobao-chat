@@ -1094,22 +1094,25 @@ body.bbc-col-resizing {
 }
 
 /* 输出定位（2026-12-10，用户走查「与普通行内码没区分」后改芯片）：像路径且文件
-   存在的行内码/工具卡参数 → 文件芯片：常显文件夹图标（点图标定位）+ 主色文字 +
-   主色描边（::before 取 --bbc-primary 压 35% 透明——accent 运行时注入也跟随，
-   不用 color-mix/静态色值）+ 全圆角。文件不存在/不像路径的保持普通行内码。
+   存在的行内码/工具卡参数 → 文件芯片：文件类型图标（2026-12-28 换 Material Icon 着色 SVG，
+   不随主题重染；目录=folder）+ 主色文字 + 主色描边（::before 取 --bbc-primary 压 35%
+   透明——accent 运行时注入也跟随，不用 color-mix/静态色值）+ 全圆角。文件不存在/不像
+   路径的保持普通行内码。整块芯片可点（进右坞预览面板/目录进目录），hover 描边实、底色深一档。
    容器 inline-flex 不改行内排版；code 在芯片内去底色/内边距与芯片合为一体 */
 .agent-md__chip {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   max-width: 100%;
   min-width: 0;
-  padding: 0 7px 0 3px;
+  padding: 0 7px 0 4px;
   border-radius: 999px;
   background: var(--bbc-primary-light);
   vertical-align: baseline;
   line-height: 1.5;
+  cursor: pointer;
+  transition: background 0.15s ease;
 }
 
 .agent-md__chip::before {
@@ -1120,6 +1123,21 @@ body.bbc-col-resizing {
   border-radius: inherit;
   opacity: 0.35;
   pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+/* hover 底色深一档：无 light-hover 变量（accent 运行时注入），用中性色内阴影叠一层，深浅主题都成立 */
+.agent-md__chip:hover {
+  box-shadow: inset 0 0 0 999px rgba(128, 128, 128, 0.12);
+}
+
+.agent-md__chip:hover::before,
+.agent-md__chip:focus-visible::before {
+  opacity: 0.8;
+}
+
+.agent-md__chip:focus-visible {
+  outline: none;
 }
 
 .agent-md__chip > code,
@@ -1133,28 +1151,52 @@ body.bbc-col-resizing {
   border: none;
 }
 
-.agent-md__chip-icon {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  color: var(--bbc-primary);
-  cursor: pointer;
-}
-
-.agent-md__chip-icon:hover {
-  background: var(--bbc-primary);
-  color: #fff;
-}
-
 /* 工具卡头行（PathRevealAttach）：子节点 Typography.Text code 的内联 flex 截断
    由容器承担，须能被父级按钮行收缩 */
 .agent-md__chip--attach {
   flex-shrink: 1;
+}
+
+/* 代码查看器（CodeViewer，2026-12-28 右坞文件预览）：行号栏 + 行；行段定位高亮走
+   主色淡底（accent 跟随），起始行左侧主色竖条；token 配色复用上面 .hljs-* 全局规则 */
+.bbc-cv__line {
+  display: flex;
+  align-items: flex-start;
+  min-height: 19px;
+}
+
+.bbc-cv__gutter {
+  position: sticky;
+  left: 0;
+  flex-shrink: 0;
+  padding: 0 10px 0 12px;
+  text-align: right;
+  color: var(--bbc-gray-6);
+  background: inherit;
+  user-select: none;
+}
+
+.bbc-cv__line code {
+  display: block;
+  flex: 1;
+  padding-right: 16px;
+  white-space: pre;
+  background: transparent;
+  color: inherit;
+  tab-size: 4;
+}
+
+.bbc-cv--wrap .bbc-cv__line code {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.bbc-cv__line--focus {
+  background: var(--bbc-primary-light);
+}
+
+.bbc-cv__line--focus-start {
+  box-shadow: inset 3px 0 0 var(--bbc-primary);
 }
 
 .agent-md__a {

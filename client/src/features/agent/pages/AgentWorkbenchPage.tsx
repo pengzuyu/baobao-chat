@@ -38,6 +38,7 @@ import { AgentSessionList } from '../components/AgentSessionList';
 import { AgentComposeView } from '../components/AgentComposeView';
 import { AgentRightDock, DockPickerPanel } from '../components/AgentRightDock';
 import { AddProjectModal } from '../components/AddProjectModal';
+import { useFilePreview } from '../../../shared/components/filePreview';
 import { SessionLiveChips, type LiveSection } from '../components/SessionLiveChips';
 import { planSection } from '../components/LivePlanSection';
 import { runsSection } from '../components/LiveRunsSection';
@@ -138,6 +139,11 @@ export function AgentWorkbenchPage() {
   const dockTabsAll = useAgentStore((s) => s.dockTabs);
   const dockCollapsed = useAgentStore((s) => s.dockCollapsed);
   const setDockCollapsed = useAgentStore((s) => s.setDockCollapsed);
+  // 文件预览（2026-12-28 对话文件展示）：右坞能承载预览 → 点文件芯片进面板；无右坞的页面回落系统打开
+  const previewTarget = useFilePreview((s) => s.target);
+  const attachPreview = useFilePreview((s) => s.attach);
+  const detachPreview = useFilePreview((s) => s.detach);
+  const setDockActive = useAgentStore((s) => s.setDockActive);
   // 「添加视图」空态（D45 §5.3）：没有 tab 但有可开的插件视图时，从头部按钮展开
   const dockPickerOpen = useAgentStore((s) => s.dockPickerOpen);
   const setDockPickerOpen = useAgentStore((s) => s.setDockPickerOpen);
@@ -206,6 +212,16 @@ export function AgentWorkbenchPage() {
     () => (activeSessionId ? dockTabsAll.filter((t) => dockTabInSession(t, activeSessionId)) : []),
     [dockTabsAll, activeSessionId],
   );
+  useEffect(() => {
+    attachPreview();
+    return detachPreview;
+  }, [attachPreview, detachPreview]);
+  // 点文件芯片（focusId 变化）= 显式意图：展开右坞并激活预览 tab
+  useEffect(() => {
+    if (!previewTarget || !activeSessionId) return;
+    if (dockCollapsed) setDockCollapsed(false);
+    setDockActive(activeSessionId, 'preview');
+  }, [previewTarget, activeSessionId, dockCollapsed, setDockCollapsed, setDockActive]);
   const runs = activeSessionId ? (runsBySession[activeSessionId] ?? EMPTY_RUNS) : EMPTY_RUNS;
 
   // run 记录（D16 §3.1）：会话切换时拉取；生命周期事件触发的刷新在 store 内
@@ -672,8 +688,8 @@ export function AgentWorkbenchPage() {
   // 没有 tab 时「添加视图」空态可以展开（D45 §5.3）。入口常驻（2026-12-21 用户报修
   // 「右边的菜单栏没办法展开」）：此前没装带视图的插件时整个入口（头部展开钮 / 页签条
   // 「+」）都不渲染，用户找不到右坞；现在清单的空态自己解释「装带界面的插件后出现」
-  const pickerMode = !!activeSession && dockTabs.length === 0 && dockPickerOpen;
-  const dockVisible = !!activeSession && (dockTabs.length > 0 || pickerMode);
+  const pickerMode = !!activeSession && dockTabs.length === 0 && !previewTarget && dockPickerOpen;
+  const dockVisible = !!activeSession && (dockTabs.length > 0 || pickerMode || !!previewTarget);
   const showDock = dockVisible && !dockCollapsed;
   const dockRunning = dockTabs.some((t) => t.type === 'subagent' && runs.some((r) => r.id === t.runId && r.status === 'running'));
   // ---- 会话动态入口（D43 2026-12-02）：当前会话的「现在状态」分区——计划（当前目标）
@@ -1074,9 +1090,9 @@ export function AgentWorkbenchPage() {
                         style={{ flexShrink: 0 }}
                         onClick={() => {
                           setDockCollapsed(false);
-                          if (dockTabs.length === 0) setDockPickerOpen(true);
+                          if (dockTabs.length === 0 && !previewTarget) setDockPickerOpen(true);
                         }}
-                        title={dockRunning ? '展开右栏（有子任务运行中）' : dockTabs.length > 0 ? '展开右栏' : '添加视图（插件界面）'}
+                        title={dockRunning ? '展开右栏（有子任务运行中）' : dockTabs.length > 0 || previewTarget ? '展开右栏' : '添加视图（插件界面）'}
                         icon={<PanelRightOpen size={16} aria-hidden />}
                         data-testid="bbc-dock-expand"
                       />
@@ -1084,7 +1100,7 @@ export function AgentWorkbenchPage() {
                   ) : null}
                   {/* 展开态、没有 tab、清单被返回钮关掉（pickerOpen=false 右坞随之不渲染）：
                       「添加视图」常驻，能再次打开清单 */}
-                  {activeSession && !dockCollapsed && dockTabs.length === 0 && !dockPickerOpen ? (
+                  {activeSession && !dockCollapsed && dockTabs.length === 0 && !previewTarget && !dockPickerOpen ? (
                     <Button
                       variant="text"
                       size="small"

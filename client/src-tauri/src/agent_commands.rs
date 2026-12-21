@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::agent_bridge::AgentHost;
+use crate::file_open;
 
 type Host<'a> = State<'a, Arc<AgentHost>>;
 
@@ -297,19 +298,89 @@ pub fn sys_reveal_path(path: String) -> Result<(), String> {
     tauri_plugin_opener::reveal_item_in_dir(&resolved).map_err(|e| format!("定位失败：{e}"))
 }
 
+/// 用系统默认应用打开文件/目录（2026-12-28 对话文件展示；目录=进目录）。可执行类后缀
+/// 一律拒绝：默认应用打开 .exe/.command 等于直接运行，模型输出里的路径不可信
+#[tauri::command(async)]
+pub fn sys_open_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    let resolved = expand_reveal_target(trimmed);
+    if !resolved.exists() {
+        return Err(format!("文件不存在或已被移动：{}", resolved.display()));
+    }
+    if file_open::is_executable_ext(&resolved) {
+        return Err(format!(
+            "为安全起见不直接打开可执行文件：{}",
+            resolved.display()
+        ));
+    }
+    tauri_plugin_opener::open_path(&resolved, None::<&str>).map_err(|e| format!("打开失败：{e}"))
+}
+
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct PathInfo {
+    pub exists: bool,
+    pub dir: bool,
+}
+
 /// 批量存在性查询（2026-12-10 输出定位）：正文里像路径的文本渲染时要区分
 /// 「真文件」与「示意/写错的路径」——真文件出定位芯片，不存在的保持普通行内码。
-/// 只查存在，不授权、不读内容、目录也算存在（list_dir 类产出）；`~/` 同定位展开。
-/// 逐条返回与入参同序的布尔
+/// 只查存在，不授权、不读内容；目录也算存在（2026-12-28 起回 dir 供图标/点击分流）。
+/// `~/` 同定位展开。逐条返回与入参同序
 #[tauri::command(async)]
-pub fn sys_paths_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
+pub fn sys_paths_exist(paths: Vec<String>) -> Result<Vec<PathInfo>, String> {
     Ok(paths
         .iter()
         .map(|p| {
             let t = p.trim();
-            !t.is_empty() && expand_reveal_target(t).exists()
+            if t.is_empty() {
+                return PathInfo { exists: false, dir: false };
+            }
+            match std::fs::metadata(expand_reveal_target(t)) {
+                Ok(m) => PathInfo { exists: true, dir: m.is_dir() },
+                Err(_) => PathInfo { exists: false, dir: false },
+            }
         })
         .collect())
+}
+
+/// 预览面板读取（2026-12-28）：文本读前 512KB + 二进制判定；图片不读字节，授权
+/// webview asset scope 并回规范化路径（convertFileSrc 必须用同一串请求——macOS 临时
+/// 目录是 /var→/private/var 符号链接，授权与请求不一致则图片 403，同截图线踩过的坑）
+#[tauri::command(async)]
+pub fn sys_file_preview(app: tauri::AppHandle, path: String) -> Result<Value, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".into());
+    }
+    let resolved = expand_reveal_target(trimmed);
+    let preview = file_open::read_preview(&resolved)?;
+    let mut value = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
+    if preview.kind == "image" {
+        let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let asset = canon.to_string_lossy().into_owned();
+        crate::asset_grants::allow_scope(&app, std::slice::from_ref(&asset));
+        value["assetPath"] = json!(asset);
+    }
+    Ok(value)
+}
+
+/// 已安装的外部编辑器（右键「打开方式」；白名单∩文件系统，无缓存）
+#[tauri::command(async)]
+pub fn sys_editors_installed() -> Vec<file_open::EditorInfo> {
+    file_open::detect_editors()
+}
+
+/// 用外部编辑器打开（带可选行号：VS Code 系 `-g path:line`、JetBrains `--line`）
+#[tauri::command(async)]
+pub fn sys_open_with(editor_id: String, path: String, line: Option<u32>) -> Result<(), String> {
+    let resolved = expand_reveal_target(path.trim());
+    if !resolved.exists() {
+        return Err(format!("文件不存在或已被移动：{}", resolved.display()));
+    }
+    file_open::open_in_editor(&editor_id, &resolved.to_string_lossy(), line)
 }
 
 /// 定位目标解析：`~`/`~/x` 按 HOME 展开，其余原样（相对路径按进程 cwd——前端已按
@@ -360,7 +431,8 @@ mod reveal_tests {
 
     #[test]
     fn paths_exist_keeps_order_and_allows_dirs() {
-        // 存在：本文件所在目录 / 本源文件；不存在：示意路径与空串——同序返回
+        use super::PathInfo;
+        // 存在：本文件所在目录（dir）/ 本源文件；不存在：示意路径与空串——同序返回
         let dir = env!("CARGO_MANIFEST_DIR");
         let src = format!("{dir}/src/agent_commands.rs");
         let got = super::sys_paths_exist(vec![
@@ -370,7 +442,15 @@ mod reveal_tests {
             "   ".into(),
         ])
         .unwrap();
-        assert_eq!(got, vec![false, true, true, false]);
+        assert_eq!(
+            got,
+            vec![
+                PathInfo { exists: false, dir: false },
+                PathInfo { exists: true, dir: true },
+                PathInfo { exists: true, dir: false },
+                PathInfo { exists: false, dir: false },
+            ]
+        );
     }
 
     /// agent_input 回执分流（D49 steer）：steer.accepted → mode=steer+seq；新回合回执
