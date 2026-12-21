@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { invoke } from '@tauri-apps/api/core';
 import { useAuthStore, isTauriHost } from '../features/auth/store/auth';
@@ -26,7 +26,8 @@ import { SearchPage } from '../features/kb/pages/SearchPage';
 import { SpaceBrowsePage } from '../features/kb/pages/SpaceBrowsePage';
 import { MailPage } from '../features/mail/pages/MailPage';
 import { ExpertLibraryPage } from '../features/expert/pages/ExpertLibraryPage';
-import { useImStore } from '../features/im/store/im';
+import { digestOf, useImStore } from '../features/im/store/im';
+import { mapMsgNew } from '../features/im/api/im';
 import { bindScreenshotEvents } from '../features/im/utils/screenshot';
 import { AgentWorkbenchPage } from '../features/agent/pages/AgentWorkbenchPage';
 import { SchedulesPage } from '../features/agent/pages/SchedulesPage';
@@ -37,6 +38,7 @@ import { PluginAppsPage } from '../features/eco/ui/PluginAppsPage';
 import { PluginNavRoute } from '../features/eco/ui/PluginNavLayer';
 import { ensureAgentEventSubscribed, useAgentStore } from '../features/agent/store/agent';
 import { isLocallyReported, notifyAgentDone, notifyScheduleApproval } from '../features/agent/bridge/notify';
+import { setNotificationActionHandler } from '../features/agent/bridge/notify';
 import { scheduleSyncCalendar } from '../features/agent/bridge/schedule';
 import { isTauriAvailable } from '../features/agent/bridge/tauri';
 import { AdminLayout } from '../features/admin/pages/AdminLayout';
@@ -58,7 +60,7 @@ import { resolveWsBase, wsClient } from '../shared/api/ws';
 import { bindWsToConnectionStore, useConnectionStore } from '../shared/store/connection';
 import { logoutWithNotice } from '../features/auth/store/auth';
 import { onPush as onNotifAutomationPush, resync as resyncNotifAutomation } from '../features/agent/bridge/notificationAutomation';
-import type { NotificationPushPayload } from '../features/im/model/types';
+import type { MsgNewPayload, NotificationPushPayload } from '../features/im/model/types';
 import { MainLayout } from './MainLayout';
 import { ComingSoon } from '../shared/ui/ComingSoon';
 import { SettingsLayout } from '../features/settings/pages/SettingsLayout';
@@ -69,7 +71,7 @@ import { NotificationSettingsPage } from '../features/settings/pages/Notificatio
 import { TransferSettingsPage } from '../features/settings/pages/TransferSettingsPage';
 import { AuthorizedAppsPage } from '../features/settings/pages/AuthorizedAppsPage';
 import { AboutPage } from '../features/settings/pages/AboutPage';
-import { sendSystemNotification } from '../features/agent/bridge/notify';
+import { sendEventNotification, sendSystemNotification } from '../features/agent/bridge/notify';
 import { startUpdaterAutoCheck } from '../features/settings/updater';
 import { Flex, Spin, Typography, message as antdMessage, theme } from 'antd';
 import { DevPanel } from '../shared/ui/DevPanel';
@@ -174,6 +176,53 @@ function useGlobalToast(): void {
   (window as unknown as { __bbcToastHolder?: unknown }).__bbcToastHolder = contextHolder;
 }
 
+/**
+ * 通知中心推送 → 桌面系统通知（2026-12-28，D03 §3.9 补齐）：kind 语义见 im/model/types。
+ * 只在窗口不在前台时弹（sendEventNotification 内部判定）；mention/reply 另受「@我特别提醒」开关。
+ * 节流键：会话类共用 `conv:<id>`（与 msg.new 通知共键——同一条消息不会弹两次），
+ * 系统事件按来源、公告/Agent 完成按 kind。
+ */
+function pushToDesktopNotification(payload: NotificationPushPayload): void {
+  const bump = payload.count > 1 ? `（×${payload.count}）` : '';
+  const title = `${payload.title}${bump}`;
+  const convKey = payload.conv_id ? `conv:${payload.conv_id}` : `notif:${payload.kind}`;
+  const convPath = payload.conv_id ? `/im/c/${payload.conv_id}` : '/notifications';
+  switch (payload.kind) {
+    case 'mention':
+    case 'reply':
+      void sendEventNotification({
+        title,
+        body: payload.digest,
+        key: convKey,
+        mentionOnly: true,
+        target: { path: convPath },
+      });
+      return;
+    case 'apply':
+      void sendEventNotification({ title, body: payload.digest, key: convKey, target: { path: convPath } });
+      return;
+    case 'integration':
+      void sendEventNotification({
+        title,
+        body: payload.digest,
+        key: `notif:${payload.meta?.system ?? 'system'}`,
+        target: { path: '/notifications?kind=system' },
+      });
+      return;
+    case 'announcement':
+      void sendEventNotification({
+        title,
+        body: payload.digest,
+        key: 'notif:announcement',
+        target: { path: '/notifications?kind=announcement' },
+      });
+      return;
+    case 'agent_done':
+      void sendEventNotification({ title, body: payload.digest, key: 'notif:agent_done', target: { path: '/agent' } });
+      return;
+  }
+}
+
 function useWsLifecycle(): void {
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
@@ -207,6 +256,26 @@ function useWsLifecycle(): void {
     const offNotification = wsClient.on<NotificationPushPayload>('notification.new', (payload) => {
       onNotifAutomationPush(payload);
       void queryClient.invalidateQueries({ queryKey: ['im', 'notifications'] });
+      // 桌面系统通知（2026-12-28）：角标看不见的场景（窗口在后台/最小化）靠它触达
+      pushToDesktopNotification(payload);
+    });
+    // IM 新消息桌面通知（2026-12-28）：非当前会话、非自己发 → 系统通知（窗口在前台时由
+    // sendEventNotification 静默）；同会话共用 `conv:<id>` 节流键，与 @我/回复我 通知不双响
+    const offMsgNew = wsClient.on<MsgNewPayload>('msg.new', (payload) => {
+      const st = useImStore.getState();
+      if (payload.sender_id === st.myUid) return;
+      if (payload.conv_id === st.activeConvId) return;
+      // 被 @ 的消息留给 notification.new 的 mention 通知（带「@你」语义，受 @我 开关单独控制）
+      if (payload.mentions?.some((m) => m.all || m.uid === st.myUid)) return;
+      const msg = mapMsgNew(payload);
+      const conv = st.convs.find((c) => c.id === payload.conv_id);
+      const digest = digestOf(msg);
+      void sendEventNotification({
+        key: `conv:${payload.conv_id}`,
+        title: conv?.name || msg.senderName || '新消息',
+        body: conv?.type === 1 ? digest : `${msg.senderName}: ${digest}`,
+        target: { path: `/im/c/${payload.conv_id}` },
+      });
     });
     // 服务端踢线推送（账号在其它设备登录）：先断 WS 止住重连，再走登出链
     const offForceLogout = wsClient.on('force.logout', () => {
@@ -241,6 +310,7 @@ function useWsLifecycle(): void {
       wsClient.onResync = null;
       wsClient.onAuthError = null;
       offNotification();
+      offMsgNew();
       offForceLogout();
       offAgentTask();
       offPermChanged();
@@ -312,6 +382,22 @@ function useWsLifecycle(): void {
   useEffect(() => {
     if (USE_MOCK) setStatus('online');
   }, [USE_MOCK, setStatus]);
+}
+
+/**
+ * 系统通知点击 → 应用内直达（2026-12-28）：notify 侧只维护 id→目标映射，
+ * 路由与工作台会话切换在这里做（必须在 BrowserRouter 内注册）。
+ */
+function NotificationActionBridge() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    setNotificationActionHandler((t) => {
+      if (t.sessionId) useAgentStore.getState().selectSession(t.sessionId);
+      navigate(t.path);
+    });
+    return () => setNotificationActionHandler(null);
+  }, [navigate]);
+  return null;
 }
 
 export function App() {
@@ -418,6 +504,7 @@ export function App() {
   return (
     <BrowserRouter>
       {(window as unknown as { __bbcToastHolder?: React.ReactNode }).__bbcToastHolder}
+      <NotificationActionBridge />
       <Routes>
         <Route path="/auth" element={<LoginPage />} />
         {/* 初始化向导（16 篇 §2.2 Web 化）：空系统引导首个管理员；已初始化自动回 /auth */}

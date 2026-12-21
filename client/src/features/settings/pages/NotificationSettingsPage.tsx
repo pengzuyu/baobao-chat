@@ -1,7 +1,9 @@
 /**
  * 设置 · 通知（D01 §4.2 / D12）：服务端驱动存储（user_notify_pref 0030）。
- * 三项：会话消息通知/@我强提醒/免打扰时段；dnd 即刻生效于 agent 完成系统
- * 通知（notify.ts 静默），红点保留；IM 桌面通知触发点随通知中心深度接（登记）。
+ * 三项：桌面通知总开关（msg_notify）/ @我特别提醒 / 免打扰时段；三者即刻生效于全部
+ * 桌面系统通知（notify.ts）。2026-12-28 起系统通知覆盖 IM 新消息、通知中心各 kind
+ * （@我/回复我/待处理/公告/外部系统事件）与 Agent 回复——只在窗口不在前台时弹，
+ * 避免盯着屏幕也被弹窗打断；红点与角标始终保留。
  * 六态：loading / error 重试 / ok 服务端态即时保存（乐观更新+失败回滚）。
  * D26-O3：卡片壳→Card、行→List.Item、错误条→Alert（settings-* 退役）。
  * 2026-12-24 加「语音提醒」卡：设备级偏好（localStorage，shared/voice/voicePref），
@@ -82,8 +84,8 @@ export function NotificationSettingsPage() {
   const rows: Array<{ key: string; name: string; desc: string; control: ReactNode }> = [
     {
       key: 'msg',
-      name: '会话消息通知',
-      desc: '新消息桌面通知与红点提醒',
+      name: '桌面通知',
+      desc: '窗口不在前台时弹系统通知（新消息 / @我 / 系统事件 / Agent 回复）；红点与角标不受影响',
       control: (
         <Switch
           checked={local.msg_notify}
@@ -96,7 +98,7 @@ export function NotificationSettingsPage() {
     {
       key: 'mention',
       name: '@我特别提醒',
-      desc: '被提及（含 @所有人）时强提醒',
+      desc: '@我 / 回复我 也弹桌面通知（关掉则只有红点）',
       control: (
         <Switch
           checked={local.mention_notify}
@@ -109,7 +111,7 @@ export function NotificationSettingsPage() {
     {
       key: 'dnd',
       name: '免打扰时段',
-      desc: '时段内系统通知静默，红点保留（即刻生效于 Agent 完成通知）',
+      desc: '时段内桌面通知静默（Agent 审批/提问除外），红点保留',
       control: (
         <Select
           size="small"
@@ -296,7 +298,7 @@ function VoiceCard() {
           {
             key: 'voice-enabled',
             name: '语音提醒',
-            desc: '新消息 / 需要审批 / Agent 提问 / 会话完成时播放提示音',
+            desc: '新消息 / 需要审批 / Agent 提问 / 会话完成时播放提示音（与桌面通知同时开启会同时出声）',
             control: <Switch checked={enabled} size="small" onChange={setEnabled} data-testid="voice-enabled" />,
           },
           {

@@ -9,7 +9,7 @@
 import { create } from 'zustand';
 import { message } from 'antd';
 import { getAgentBridge } from '../bridge';
-import { notifyAgentDone, reportAgentTask, sendSystemNotification, workbenchVisible } from '../bridge/notify';
+import { reportAgentTask, sendEventNotification, workbenchVisible } from '../bridge/notify';
 import { playVoice } from '../../../shared/voice/playVoice';
 import type {
   AgentEvent,
@@ -1984,7 +1984,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 状态机投影：会话列表状态点/头部徽标/输入区禁用规则共用
           // （prev=事件前的状态，未读登记据此只认 running/子任务并行→idle 的真实收口——
           //  新建会话 ready 镜像的 idle、revive 发消息前镜像的 idle 都不算「回答完毕」）
-          const prev = s.sessions.find((x) => x.id === event.sessionId)?.status;
+          const prevSession = s.sessions.find((x) => x.id === event.sessionId);
+          const prev = prevSession?.status;
           const sessions = touchSession(s.sessions, event.sessionId, { status: event.state as SessionStatus });
           // 回合收口打点：仅终态 stateChanged（回合结束必有 idle/error/ended/paused 收口，
           // 含 interrupt）——streamDone 不打（多段回合每次 LLM 调用都触发会中途冻结）；
@@ -2001,6 +2002,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             persistUnread(unreadBySession);
             // 语音提醒：回合在没在看的会话里干净收口（「agent 停下等你看」同口径）
             playVoice('done');
+            // 桌面通知（2026-12-28）：窗口在后台时角标看不见，用系统通知触达；点击回该会话
+            void sendEventNotification({
+              title: `${prevSession?.title ?? 'Agent'} · 已回复`,
+              body: '回合已结束，点开查看结果',
+              key: `turn:${event.sessionId}`,
+              target: { path: '/agent', sessionId: event.sessionId },
+            });
           }
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原
@@ -2085,9 +2093,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           const list = s.streams[event.sessionId] ?? [];
           const item: StreamItem = { kind: 'permission', key: `p-${event.requestId}`, request: event, outcome: null };
           // 系统通知（2026-11-11 真机事故：审批弹框挂在活动卡/工作台页，用户不在场
-          // 表现为"很久没响应"）——跨页面可见。审批不超时（2026-11-25 拍板）：
-          // 无自动拒绝，等用户处理或中断
-          void sendSystemNotification('Agent 请求审批', `${event.tool}（等待人工审批，不超时）`);
+          // 表现为"很久没响应"）。2026-12-28 统一口径：action 类穿透开关与免打扰，
+          // 但用户正对着该会话那张卡时不弹；/im 等其它页面、窗口在后台仍弹
+          // （审批不超时，等用户处理或中断）
+          if (!(workbenchVisible() && s.viewingSessionId === event.sessionId)) {
+            void sendEventNotification({
+              title: 'Agent 请求审批',
+              body: `${event.tool}（等待人工审批，不超时）`,
+              key: `perm:${event.requestId}`,
+              priority: 'action',
+              target: { path: '/agent', sessionId: event.sessionId },
+            });
+          }
           playVoice('permission');
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
@@ -2110,7 +2127,13 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // D20：提问卡入流 + 系统通知（不超时——无 permTimers 同款倒计时）
           const list = s.streams[event.sessionId] ?? [];
           const item: StreamItem = { kind: 'clarify', key: `q-${event.questionId}`, request: event, answer: null };
-          void sendSystemNotification('Agent 有问题问你', event.question.slice(0, 80));
+          void sendEventNotification({
+            title: 'Agent 有问题问你',
+            body: event.question.slice(0, 80),
+            key: `clarify:${event.questionId}`,
+            priority: 'action',
+            target: { path: '/agent', sessionId: event.sessionId },
+          });
           playVoice('clarify');
           return { streams: { ...s.streams, [event.sessionId]: [...list, item] } };
         }
@@ -2382,12 +2405,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         summary: event.summary?.slice(0, 80),
       });
     }
-    // 本地完成通知（D16 本地环：工作台不可见时弹系统通知；跨端待服务端）
-    if (!workbenchVisible()) {
-      if (event.type === 'subagentJoin') {
-        const ok = event.results.filter((r) => r.ok).length;
-        void notifyAgentDone('并行子任务完成', `${ok}/${event.results.length} 项成功，结论已回填`);
-      }
+    // 子任务完成桌面通知（D16；2026-12-28 统一口径：窗口在前台时由 sendEventNotification 静默）
+    if (event.type === 'subagentJoin') {
+      const ok = event.results.filter((r) => r.ok).length;
+      void sendEventNotification({
+        title: '并行子任务完成',
+        body: `${ok}/${event.results.length} 项成功，结论已回填`,
+        key: `fanout:${event.sessionId}`,
+        target: { path: '/agent', sessionId: event.sessionId },
+      });
     }
     // run 生命周期事件 → 刷新该会话 run 面板（D16 §3.1；后台完成也可见）
     if (
