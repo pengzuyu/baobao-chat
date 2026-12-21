@@ -588,7 +588,11 @@ fn edit_file_未命中提示近似位置与打码() {
     ));
     assert!(msg.contains("第 1 行"), "{msg}");
     // 首行在、后续不在：候选行原文直接喂回（模型下一轮复制即可用，不必再 read_file）
-    fs::write(f.ws.path().join("h3.rs"), "    fn target() {\n        x();\n    }\n").unwrap();
+    fs::write(
+        f.ws.path().join("h3.rs"),
+        "    fn target() {\n        x();\n    }\n",
+    )
+    .unwrap();
     let (_, msg) = blocked_code(ex.execute(
         PermissionMode::Ask,
         &call(
@@ -633,7 +637,10 @@ fn edit_file_中文old未命中不崩并给线索() {
         ),
     ));
     assert!(!msg.contains("崩溃"), "不应 8027: {msg}");
-    assert!(msg.contains("old 首行出现在以下行") && msg.contains("fn 目标函数()"), "{msg}");
+    assert!(
+        msg.contains("old 首行出现在以下行") && msg.contains("fn 目标函数()"),
+        "{msg}"
+    );
     // 仅空白不同：给行号而非崩溃
     let (_, msg) = blocked_code(ex.execute(
         PermissionMode::Ask,
@@ -642,7 +649,10 @@ fn edit_file_中文old未命中不崩并给线索() {
             serde_json::json!({"path": "zh.rs", "old": "fn 目标函数() {\n调用();", "new": "x"}),
         ),
     ));
-    assert!(msg.contains("仅空白不同") && msg.contains("第 81 行"), "{msg}");
+    assert!(
+        msg.contains("仅空白不同") && msg.contains("第 81 行"),
+        "{msg}"
+    );
 }
 
 #[test]
@@ -661,10 +671,22 @@ fn edit_file_files多文件批改_按文件独立判定() {
     ));
     // a 命中 1 处、c 首处 1 处（默认首处）、b 未命中跳过
     assert!(s.contains("已替换 2 处（2 个文件）：a.rs、c.rs"), "{s}");
-    assert!(s.contains("跳过 1 个：b.rs") && s.contains("old 未命中"), "{s}");
-    assert_eq!(fs::read_to_string(f.ws.path().join("a.rs")).unwrap(), "use new_mod;\n");
-    assert_eq!(fs::read_to_string(f.ws.path().join("b.rs")).unwrap(), "use other;\n");
-    assert_eq!(fs::read_to_string(f.ws.path().join("c.rs")).unwrap(), "use new_mod;\nuse old_mod;\n");
+    assert!(
+        s.contains("跳过 1 个：b.rs") && s.contains("old 未命中"),
+        "{s}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("a.rs")).unwrap(),
+        "use new_mod;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("b.rs")).unwrap(),
+        "use other;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("c.rs")).unwrap(),
+        "use new_mod;\nuse old_mod;\n"
+    );
     // all=true 全量
     let (s, _, _, _) = ok_of(ex.execute(
         PermissionMode::Ask,
@@ -673,8 +695,14 @@ fn edit_file_files多文件批改_按文件独立判定() {
             serde_json::json!({"files": ["a.rs", "c.rs"], "old": "old_mod", "new": "new_mod", "all": true}),
         ),
     ));
-    assert!(s.contains("已替换 1 处（1 个文件）：c.rs") && s.contains("跳过 1 个：a.rs"), "{s}");
-    assert_eq!(fs::read_to_string(f.ws.path().join("c.rs")).unwrap(), "use new_mod;\nuse new_mod;\n");
+    assert!(
+        s.contains("已替换 1 处（1 个文件）：c.rs") && s.contains("跳过 1 个：a.rs"),
+        "{s}"
+    );
+    assert_eq!(
+        fs::read_to_string(f.ws.path().join("c.rs")).unwrap(),
+        "use new_mod;\nuse new_mod;\n"
+    );
     // files 与 path 互斥
     let (_, msg) = blocked_code(ex.execute(
         PermissionMode::Ask,
@@ -687,7 +715,10 @@ fn edit_file_files多文件批改_按文件独立判定() {
     // 空数组
     let (_, msg) = blocked_code(ex.execute(
         PermissionMode::Ask,
-        &call("edit_file", serde_json::json!({"files": [], "old": "x", "new": "y"})),
+        &call(
+            "edit_file",
+            serde_json::json!({"files": [], "old": "x", "new": "y"}),
+        ),
     ));
     assert!(msg.contains("不能为空数组"), "{msg}");
 }
@@ -881,7 +912,10 @@ fn grep_files_context上下文行_区间合并且保留缩进() {
     ));
     assert!(!truncated, "{s}");
     // 输出路径相对工作区根（display_path）：模型可直接复制给 read_file/edit_file
-    assert!(!s.contains(f.ws.path().display().to_string().as_str()), "不应含绝对路径: {s}");
+    assert!(
+        !s.contains(f.ws.path().display().to_string().as_str()),
+        "不应含绝对路径: {s}"
+    );
     let got: Vec<String> = s.lines().map(str::to_string).collect();
     assert_eq!(
         got,
@@ -2449,9 +2483,7 @@ fn use_project_采纳后相对路径落项目目录但写仍需审批() {
     );
     match ex.check(PermissionMode::AutoEdit, &w) {
         CheckOutcome::NeedConfirm {
-            preview,
-            options,
-            ..
+            preview, options, ..
         } => {
             assert_eq!(preview.kind, "write");
             assert!(

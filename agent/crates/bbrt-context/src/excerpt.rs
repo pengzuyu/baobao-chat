@@ -78,8 +78,7 @@ pub fn excerpt(content: &str, offset_line: usize, limit_lines: usize) -> Excerpt
         };
         body.push_str(&format!(
             "\n[truncated, next offset={}, total={}]",
-            next,
-            total
+            next, total
         ));
     }
     Excerpt {
@@ -152,11 +151,15 @@ mod tests {
         let ex = excerpt(&content, 1, 400);
         assert!(ex.truncated);
         // 下一页起始行 = 本页最后一行 + 1，总行数随标注下发（模型不必自己算）
-        assert!(ex.body.ends_with("[truncated, next offset=401, total=1000]"));
+        assert!(ex
+            .body
+            .ends_with("[truncated, next offset=401, total=1000]"));
         // 第二页从标注的 401 续读恰好接上、不跳行
         let ex2 = excerpt(&content, 401, 400);
         assert!(ex2.body.starts_with("401 l401"));
-        assert!(ex2.body.ends_with("[truncated, next offset=801, total=1000]"));
+        assert!(ex2
+            .body
+            .ends_with("[truncated, next offset=801, total=1000]"));
         // 越界读（offset 超过 EOF）→ 空窗口，不标注
         let ex3 = excerpt(&content, 1001, 400);
         assert!(!ex3.truncated);

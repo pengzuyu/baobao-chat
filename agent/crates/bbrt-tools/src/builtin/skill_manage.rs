@@ -145,8 +145,12 @@ pub(crate) fn run(
     plugins_dir: Option<&Path>,
     args: &serde_json::Value,
 ) -> Result<crate::builtin::ExecOutput, crate::builtin::ToolBlock> {
-    let op = super::str_arg(args, "op")
-        .ok_or_else(|| deny(CODE_TOOL_ARGS, "skill_manage 缺少 op 参数（create/update/delete）"))?;
+    let op = super::str_arg(args, "op").ok_or_else(|| {
+        deny(
+            CODE_TOOL_ARGS,
+            "skill_manage 缺少 op 参数（create/update/delete）",
+        )
+    })?;
     let name = super::str_arg(args, "name")
         .ok_or_else(|| deny(CODE_TOOL_ARGS, "skill_manage 缺少 name 参数"))?;
     if !valid_skill_name(&name) {
@@ -282,11 +286,20 @@ mod tests {
     #[test]
     fn create_writes_file_and_index_picks_it_up() {
         let (skills_dir, plugins_dir, idx) = fixture("create");
-        let out = call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"deploy-steps","content":CONTENT})).unwrap();
+        let out = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"deploy-steps","content":CONTENT}),
+        )
+        .unwrap();
         assert!(out.exit_code.is_none(), "{}", out.summary);
         let on_disk = std::fs::read_to_string(skills_dir.join("deploy-steps/SKILL.md")).unwrap();
         assert_eq!(on_disk, CONTENT);
-        assert!(idx.lock().unwrap().render_entry("deploy-steps").is_some(), "写后索引应即时可见");
+        assert!(
+            idx.lock().unwrap().render_entry("deploy-steps").is_some(),
+            "写后索引应即时可见"
+        );
         let gen = idx.lock().unwrap().generation;
         assert!(gen > 0, "目录区应有代际推进");
     }
@@ -299,7 +312,8 @@ mod tests {
         let err = call(&idx, &skills_dir, &plugins_dir, ok).unwrap_err();
         assert!(err.message.contains("已存在"), "{}", err.message);
         // content 的 frontmatter name 与参数一致，纯测「update 不存在」路径
-        let nope = json!({"op":"update","name":"nope","content":CONTENT.replace("deploy-steps", "nope")});
+        let nope =
+            json!({"op":"update","name":"nope","content":CONTENT.replace("deploy-steps", "nope")});
         let err2 = call(&idx, &skills_dir, &plugins_dir, nope).unwrap_err();
         assert!(err2.message.contains("不存在"), "{}", err2.message);
     }
@@ -307,20 +321,55 @@ mod tests {
     #[test]
     fn update_replaces_body_and_index_refreshes() {
         let (skills_dir, plugins_dir, idx) = fixture("update");
-        call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"deploy-steps","content":CONTENT})).unwrap();
+        call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"deploy-steps","content":CONTENT}),
+        )
+        .unwrap();
         let v2 = CONTENT.replace("1. 构建", "1. 构建（改）");
-        call(&idx, &skills_dir, &plugins_dir, json!({"op":"update","name":"deploy-steps","content":v2})).unwrap();
-        assert!(idx.lock().unwrap().render_entry("deploy-steps").unwrap().contains("（改）"));
+        call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"update","name":"deploy-steps","content":v2}),
+        )
+        .unwrap();
+        assert!(idx
+            .lock()
+            .unwrap()
+            .render_entry("deploy-steps")
+            .unwrap()
+            .contains("（改）"));
     }
 
     #[test]
     fn delete_removes_dir_and_index_entry() {
         let (skills_dir, plugins_dir, idx) = fixture("delete");
-        call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"deploy-steps","content":CONTENT})).unwrap();
-        call(&idx, &skills_dir, &plugins_dir, json!({"op":"delete","name":"deploy-steps"})).unwrap();
+        call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"deploy-steps","content":CONTENT}),
+        )
+        .unwrap();
+        call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"delete","name":"deploy-steps"}),
+        )
+        .unwrap();
         assert!(!skills_dir.join("deploy-steps").exists());
         assert!(idx.lock().unwrap().render_entry("deploy-steps").is_none());
-        let err = call(&idx, &skills_dir, &plugins_dir, json!({"op":"delete","name":"deploy-steps"})).unwrap_err();
+        let err = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"delete","name":"deploy-steps"}),
+        )
+        .unwrap_err();
         assert!(err.message.contains("不存在"));
     }
 
@@ -329,18 +378,42 @@ mod tests {
         let (skills_dir, plugins_dir, idx) = fixture("invalid");
         // name 词法（空串走「缺少参数」分支，同样拒绝——不在本断言内）
         for bad in ["Bad", "a/b", "..", "a b"] {
-            let err = call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":bad,"content":CONTENT})).unwrap_err();
+            let err = call(
+                &idx,
+                &skills_dir,
+                &plugins_dir,
+                json!({"op":"create","name":bad,"content":CONTENT}),
+            )
+            .unwrap_err();
             assert!(err.message.contains("name 非法"), "{bad}: {}", err.message);
         }
         // content 缺 description
         let no_desc = "---\nname: x\n---\nbody";
-        let err = call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"x","content":no_desc})).unwrap_err();
+        let err = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"x","content":no_desc}),
+        )
+        .unwrap_err();
         assert!(err.message.contains("description"), "{}", err.message);
         // frontmatter name 与参数不一致
-        let err = call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"alpha","content":CONTENT})).unwrap_err();
+        let err = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"alpha","content":CONTENT}),
+        )
+        .unwrap_err();
         assert!(err.message.contains("不一致"), "{}", err.message);
         // op 非法
-        let err = call(&idx, &skills_dir, &plugins_dir, json!({"op":"list","name":"x"})).unwrap_err();
+        let err = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"list","name":"x"}),
+        )
+        .unwrap_err();
         assert!(err.message.contains("op 非法"), "{}", err.message);
     }
 
@@ -360,11 +433,24 @@ mod tests {
         *idx.lock().unwrap() = SkillIndex::scan_roots(&skill_roots(&skills_dir, &plugins_dir));
         assert!(idx.lock().unwrap().render_entry("deploy-steps").is_some());
         // 用户级 create 同名 → 成功且带遮蔽提示
-        let out = call(&idx, &skills_dir, &plugins_dir, json!({"op":"create","name":"deploy-steps","content":CONTENT})).unwrap();
+        let out = call(
+            &idx,
+            &skills_dir,
+            &plugins_dir,
+            json!({"op":"create","name":"deploy-steps","content":CONTENT}),
+        )
+        .unwrap();
         assert!(out.summary.contains("同名插件/内置技能"), "{}", out.summary);
         let bound = idx.lock().unwrap();
-        let e = bound.entries.iter().find(|e| e.name == "deploy-steps").unwrap();
-        assert!(e.dir.starts_with(&skills_dir), "生态根优先，应切到用户版：{:?}", e.dir);
+        let e = bound
+            .entries
+            .iter()
+            .find(|e| e.name == "deploy-steps")
+            .unwrap();
+        assert!(
+            e.dir.starts_with(&skills_dir),
+            "生态根优先，应切到用户版：{:?}",
+            e.dir
+        );
     }
-
 }

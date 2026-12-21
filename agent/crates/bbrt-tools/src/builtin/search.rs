@@ -431,7 +431,11 @@ pub(crate) fn grep_files(env: &ExecEnv, args: &serde_json::Value) -> Result<Exec
                     }
                     OutMode::Count => {
                         if file_hits_total < MAX_HITS {
-                            lines.push(format!("{}:{}", display_path(path, &env.workspace), file_match_count));
+                            lines.push(format!(
+                                "{}:{}",
+                                display_path(path, &env.workspace),
+                                file_match_count
+                            ));
                             file_hits_total += 1;
                         } else {
                             hits_capped = true;

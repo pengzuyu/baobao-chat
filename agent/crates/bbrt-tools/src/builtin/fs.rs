@@ -202,7 +202,11 @@ pub(crate) fn edit_file(env: &ExecEnv, args: &serde_json::Value) -> Result<ExecO
             summary.push_str(&format!("（{} 项编辑）", edits.len()));
         }
         if !skipped.is_empty() {
-            summary.push_str(&format!("；跳过 {} 个：{}", skipped.len(), skipped.join("；")));
+            summary.push_str(&format!(
+                "；跳过 {} 个：{}",
+                skipped.len(),
+                skipped.join("；")
+            ));
         }
         Ok(ExecOutput {
             summary,
@@ -227,16 +231,15 @@ fn parse_target_files(args: &serde_json::Value) -> Result<Vec<String>, ToolBlock
             CODE_TOOL_ARGS,
             "edit_file 的 files 与 path 不能同时给",
         )),
-        (Some(serde_json::Value::Array(a)), None) if a.is_empty() => Err(deny(
-            CODE_TOOL_ARGS,
-            "edit_file 的 files 不能为空数组",
-        )),
+        (Some(serde_json::Value::Array(a)), None) if a.is_empty() => {
+            Err(deny(CODE_TOOL_ARGS, "edit_file 的 files 不能为空数组"))
+        }
         (Some(serde_json::Value::Array(a)), None) => a
             .iter()
             .map(|v| {
-                v.as_str().map(str::to_string).ok_or_else(|| {
-                    deny(CODE_TOOL_ARGS, "edit_file 的 files 元素必须是字符串路径")
-                })
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| deny(CODE_TOOL_ARGS, "edit_file 的 files 元素必须是字符串路径"))
             })
             .collect(),
         (Some(_), None) => Err(deny(CODE_TOOL_ARGS, "edit_file 的 files 须为数组")),
@@ -258,8 +261,12 @@ fn edit_one(env: &ExecEnv, path: &str, edits: &[EditItem]) -> Result<(String, us
     let mut notes: Vec<String> = Vec::new();
     for (i, item) in edits.iter().enumerate() {
         let label = edit_label(i, edits.len());
-        let (updated, count, note) = apply_edit(&cur, item)
-            .map_err(|msg| deny(CODE_TOOL_ARGS, format!("{label}{msg}（{path}），未做任何修改")))?;
+        let (updated, count, note) = apply_edit(&cur, item).map_err(|msg| {
+            deny(
+                CODE_TOOL_ARGS,
+                format!("{label}{msg}（{path}），未做任何修改"),
+            )
+        })?;
         cur = updated;
         total += count;
         notes.extend(note);

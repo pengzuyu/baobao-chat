@@ -292,7 +292,10 @@ mod tests {
     /// 留空才回落全量描述兜底
     #[test]
     fn 提示词_问题原样下发_空问题回落全量描述() {
-        assert_eq!(describe_prompt("引用弹窗里的报错原文"), "引用弹窗里的报错原文");
+        assert_eq!(
+            describe_prompt("引用弹窗里的报错原文"),
+            "引用弹窗里的报错原文"
+        );
         assert_eq!(
             describe_prompt("  transcribe every row  "),
             "transcribe every row"
