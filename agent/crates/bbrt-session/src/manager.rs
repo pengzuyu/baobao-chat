@@ -942,7 +942,12 @@ impl SessionManager {
     /// agent_session 行 + 审计 JSONL 文件（路径出自 agent_audit_meta，文件删除
     /// 失败忽略——行已删，残留文件无害）。会话不存在回 NotFound
     pub fn delete(&self, session_id: &str) -> Result<(), ManagerError> {
-        if let Some(entry) = self.sessions.lock().unwrap().get(session_id).cloned() {
+        // 先快照再收口：`if let Some(entry) = self.sessions.lock()…` 会把守卫保活到
+        // 整个 if-let 块尾（edition 2021 的 if-let 临时量生命周期），块内 end() 要再锁
+        // 同一把 std::sync::Mutex——同线程重锁 = 自锁，回合主线程永久挂死且永久占表，
+        // 之后所有 session.* 请求都不再回执（2026-12-21 报修：删会话整 app 卡死）
+        let loaded = self.sessions.lock().unwrap().get(session_id).cloned();
+        if let Some(entry) = loaded {
             if entry.runner.lock().unwrap().is_none() {
                 return Err(ManagerError::Busy(session_id.into()));
             }
@@ -951,6 +956,7 @@ impl SessionManager {
         let Some(store) = &self.store else {
             return Ok(()); // 无持久层（测试装配）：运行态已清即毕
         };
+        // 外层 Some=确实删掉了（None=会话行不存在）；内层=审计文件路径
         match store
             .lock()
             .unwrap()
@@ -958,7 +964,9 @@ impl SessionManager {
             .map_err(|e| ManagerError::Store(e.to_string()))?
         {
             Some(audit_file) => {
-                let _ = std::fs::remove_file(&audit_file);
+                if let Some(path) = audit_file {
+                    let _ = std::fs::remove_file(path);
+                }
                 Ok(())
             }
             None => Err(ManagerError::NotFound(session_id.into())),

@@ -289,9 +289,11 @@ impl Store {
     /// 会话整体删除（2026-11-24 session.delete）：单事务先清全部子表再删主表
     /// （外键 NO ACTION 无级联，顺序反了会被 FK 拒）；agent_tool_grant 只清
     /// scope=session 的行（permanent 是用户级资产，session_id 为 NULL 不受影响）。
-    /// 返回 agent_audit_meta 的审计 JSONL 路径供调用方删文件；
-    /// **None=会话不存在**（幂等判据，不报错）
-    pub fn delete_session(&self, session_id: &str) -> Result<Option<String>, StoreError> {
+    /// 返回 `None`=会话不存在（幂等判据，不报错）；`Some(audit_path)`=已删除，
+    /// 内层是 agent_audit_meta 的审计 JSONL 路径，供调用方删文件（无审计记录时
+    /// 为 None——2026-12-21 修正：旧实现对「删成功且无审计文件」也回 None，
+    /// 调用方把成功当成了会话不存在）
+    pub fn delete_session(&self, session_id: &str) -> Result<Option<Option<String>>, StoreError> {
         let audit_path: Option<String> = self
             .conn
             .query_row(
@@ -335,7 +337,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM agent_session WHERE id = ?1", params![session_id])?;
         tx.commit()?;
-        Ok(audit_path)
+        Ok(Some(audit_path))
     }
 
     /// 消息回退（2026-12-03 session.rollback）：物理删除 `seq >= before_seq` 的
@@ -416,11 +418,15 @@ mod tests {
         testutil::seed_session(&store, "sess-d2");
         store.append_event("sess-d2", 1, "turn.start", "{}").unwrap();
 
-        store.delete_session("sess-d1").unwrap();
+        assert_eq!(
+            store.delete_session("sess-d1").unwrap(),
+            Some(None),
+            "首删回 Some（已删）；本用例无审计文件，内层 None"
+        );
         assert!(store.get_session("sess-d1").unwrap().is_none());
         assert!(store.events_after("sess-d1", 0, 100).unwrap().is_empty());
         // 幂等：会话已不存在，再删返回 None 不报错
-        assert_eq!(store.delete_session("sess-d1").unwrap(), None);
+        assert!(store.delete_session("sess-d1").unwrap().is_none());
         // 邻居完好（行与事件俱在）
         assert!(store.get_session("sess-d2").unwrap().is_some());
         assert_eq!(store.events_after("sess-d2", 0, 100).unwrap().len(), 1);
