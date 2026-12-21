@@ -203,8 +203,12 @@ type Envelope struct {
 	Links      []Link            `json:"links,omitempty"`
 	DedupKey   string            `json:"dedup_key,omitempty"`
 	DedupGroup string            `json:"dedup_group,omitempty"`
-	OccurredAt int64             `json:"occurred_at,omitempty"`
-	Raw        json.RawMessage   `json:"raw,omitempty"`
+	// ThreadKey 事件线程标识（D56，可选）：连接器从 payload 确定性推导的「讨论对象」标识
+	// （如 mr:100:123）——同一对象的多条事件进同一个 Agent 分析会话。平台不解析语义，只限
+	// 长度与字符；缺省=每条事件独立成会话。与 DedupGroup（通知卡聚合展示）是两回事
+	ThreadKey  string          `json:"thread_key,omitempty"`
+	OccurredAt int64           `json:"occurred_at,omitempty"`
+	Raw        json.RawMessage `json:"raw,omitempty"`
 }
 
 // IngestResult 入站结果（HTTP 语义见 D54 §5.3）

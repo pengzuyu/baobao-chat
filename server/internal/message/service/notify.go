@@ -184,6 +184,9 @@ func (s *Service) EmitIntegration(ctx context.Context, userID string, n messagea
 	if n.Action != "" {
 		meta["action"] = n.Action
 	}
+	if n.ThreadKey != "" {
+		meta["thread_key"] = n.ThreadKey
+	}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return err
@@ -200,6 +203,11 @@ func (s *Service) EmitIntegration(ctx context.Context, userID string, n messagea
 		ID: strconv.FormatInt(row.ID, 10), Kind: row.Kind,
 		Title: row.Title, Digest: row.Digest, Count: row.Count, TS: row.CreatedAt.UnixMilli(),
 		DedupGroup: row.DedupGroup,
+		// 逐事件块（D56）：聚合命中时上面的 ID/Meta 是首条事件的，自动分析靠这块识别本次事件
+		Event: &messageapi.NotificationEventRef{
+			EventID: n.EventID, SourceID: n.SourceID, Type: n.EventType, Action: n.Action,
+			ThreadKey: n.ThreadKey, OccurredAt: n.OccurredAt, StaleSecs: n.StaleSecs,
+		},
 	}
 	// 推送带 meta（与落库列同内容）：客户端判动作/类型/事件 id 不必再回读 REST；行 meta 解析
 	// 失败就不带（聚合命中时 row.Meta 是首条事件的，PG 不随合并覆盖）

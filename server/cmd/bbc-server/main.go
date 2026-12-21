@@ -1477,6 +1477,7 @@ func main() {
 				Scope: n.Scope, Links: links, DedupGroup: n.DedupGroup, EventID: n.EventID,
 				Title: n.Title, Digest: n.Digest,
 				SourceID: n.SourceID, StaleSecs: n.StaleSecs, Action: n.Action,
+				ThreadKey: n.ThreadKey, OccurredAt: n.OccurredAt,
 			})
 		},
 		// LookupExternal 留空（D54 §7.2）：P0 由用户填上游数字 ID；配上游只读账号后再接解析

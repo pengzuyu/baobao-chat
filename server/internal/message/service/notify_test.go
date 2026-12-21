@@ -453,7 +453,7 @@ func TestEmitIntegrationPushesMetaAndDedupGroup(t *testing.T) {
 	notice := messageapi.IntegrationNotice{
 		System: "gitlab", EventType: "failed", Severity: "high", Title: "流水线失败", Digest: "#1832 失败",
 		DedupGroup: "gitlab:pipeline:88:1832", EventID: "gitlab:pipeline:88:1832:failed",
-		SourceID: 7, StaleSecs: 1800, Action: "analyze",
+		SourceID: 7, StaleSecs: 1800, Action: "analyze", ThreadKey: "mr:88:42", OccurredAt: 1700000000000,
 		Links: []map[string]string{{"label": "#1832", "url": "http://gitlab.corp/p/-/pipelines/1832"}},
 	}
 	if err := svc.EmitIntegration(ctx, "10002", notice); err != nil {
@@ -480,6 +480,13 @@ func TestEmitIntegrationPushesMetaAndDedupGroup(t *testing.T) {
 	if pm := p.Meta; pm["action"] != "analyze" || pm["source_id"] != float64(7) || pm["stale_secs"] != float64(1800) || pm["event_id"] != notice.EventID {
 		t.Fatalf("推送 meta 不符: %+v", pm)
 	}
+	// D56：逐事件块与落卡 meta 都带 thread_key
+	if ev := p.Event; ev == nil || ev.EventID != notice.EventID || ev.Action != "analyze" || ev.SourceID != 7 || ev.OccurredAt == 0 {
+		t.Fatalf("推送逐事件块不符: %+v", ev)
+	}
+	if m["thread_key"] != "mr:88:42" || p.Event.ThreadKey != "mr:88:42" {
+		t.Fatalf("thread_key 应进落卡 meta 与推送逐事件块: meta=%+v ev=%+v", m, p.Event)
+	}
 	// notify 动作：不写 action 键；同组窗口内第二条 → 聚合 count=2 照常推送，dedup_group 相同
 	pushes = nil
 	if err := svc.EmitIntegration(ctx, "10002", messageapi.IntegrationNotice{
@@ -491,8 +498,26 @@ func TestEmitIntegrationPushesMetaAndDedupGroup(t *testing.T) {
 	if len(pushes) != 1 || pushes[0].Count != 2 || pushes[0].DedupGroup != notice.DedupGroup || pushes[0].Meta == nil {
 		t.Fatalf("聚合命中应照常推送且带 meta/dedup_group: %+v", pushes)
 	}
+	// D56：聚合命中时推送 ID/Meta 仍是首条事件的，但逐事件块必须是本次事件（否则客户端按通知 id 去重会漏分析）
+	if ev := pushes[0].Event; ev == nil || ev.EventID != "gitlab:pipeline:88:1833:succeeded" || ev.SourceID != 7 || ev.Type != "succeeded" || ev.Action != "" {
+		t.Fatalf("聚合命中推送的逐事件块应是本次事件: %+v", ev)
+	}
 	if got := len(listFor(t, svc, "10002", "integration", false)); got != 1 {
 		t.Fatalf("同组应聚合为 1 行, got %d", got)
+	}
+	pushes = nil
+	if err := svc.EmitIntegration(ctx, "10002", messageapi.IntegrationNotice{
+		System: "gitlab", EventType: "failed", Title: "流水线失败", Digest: "#1834 失败",
+		DedupGroup: "gitlab:pipeline:88:1834", EventID: "gitlab:pipeline:88:1834:failed", SourceID: 7,
+		StaleSecs: 1800, Action: "analyze", ThreadKey: "mr:88:42", OccurredAt: 1700000000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ev := pushes[0].Event; ev == nil || ev.ThreadKey != "mr:88:42" || ev.Action != "analyze" || ev.OccurredAt != 1700000000000 || ev.StaleSecs != 1800 {
+		t.Fatalf("逐事件块应带 thread_key/action/occurred_at/stale_secs: %+v", ev)
+	}
+	if m := listFor(t, svc, "10002", "integration", false); len(m) != 2 {
+		t.Fatalf("不同 dedup_group 不聚合, got %d", len(m))
 	}
 	// 非 integration 推送（mention）不带 meta/dedup_group 字段
 	pushes = nil

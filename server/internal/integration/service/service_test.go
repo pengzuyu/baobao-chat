@@ -1178,6 +1178,123 @@ func TestGitlabNoteWithoutMentionGoesToParticipants(t *testing.T) {
 	}
 }
 
+// ── D56：thread_key 讨论对象标识（连接器确定性推导；取不到不生成=独立成会话）──
+func TestGitlabThreadKeyRules(t *testing.T) {
+	now := time.Now
+	norm := func(payload string) []integrationapi.Envelope {
+		t.Helper()
+		envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", now)
+		if err != nil {
+			t.Fatalf("归一化失败: %v", err)
+		}
+		return envs
+	}
+	proj := `"project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"}`
+
+	// ① MR 自身事件（含冲突派生）全部归 mr:88:42，scope 带 object_title
+	mr := norm(`{"object_kind":"merge_request","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":900,"iid":42,"title":"修复登录超时","action":"update","has_conflicts":true,
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42","author_id":2222,"assignee_ids":[5678],"reviewer_ids":[]},
+	  "changes":{"assignees":{"previous":[{"id":5678}],"current":[{"id":5678}]}}}`)
+	if len(mr) != 2 {
+		// updated（受派人没变）+ conflicted 两条
+		t.Fatalf("应出 updated + conflicted 两条: %d", len(mr))
+	}
+	for _, e := range mr {
+		if e.ThreadKey != "mr:88:42" {
+			t.Fatalf("MR 事件线程键应 mr:88:42: %q (%s)", e.ThreadKey, e.Type)
+		}
+		if e.Scope["object_title"] != "修复登录超时" {
+			t.Fatalf("scope 应带 object_title: %+v", e.Scope)
+		}
+	}
+
+	// ② MR 评论：线程键 mr:88:42，聚合键带对象类型
+	note := norm(`{"object_kind":"note","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":7100,"note":"收到，我看下","noteable_type":"MergeRequest","noteable_iid":42,
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/42#note_7100"},
+	  "merge_request":{"iid":42,"title":"修复登录超时","author_id":2222,"assignee_ids":[1234]}}`)
+	if len(note) != 1 || note[0].ThreadKey != "mr:88:42" {
+		t.Fatalf("MR 评论线程键应 mr:88:42: %+v", note)
+	}
+	if note[0].DedupGroup != "gitlab:note-thread:88:merge_request:42" {
+		t.Fatalf("聚合键应带对象类型: %q", note[0].DedupGroup)
+	}
+
+	// ③ Issue 评论：线程键 issue:88:9；同编号 MR 与 Issue 不撞聚合组
+	issueNote := norm(`{"object_kind":"note","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":7101,"note":"+1","noteable_type":"Issue","noteable_iid":9,
+	    "url":"http://gitlab.corp/team-a/backend/-/issues/9#note_7101"},
+	  "issue":{"iid":9,"title":"登录页报错","author_id":2222,"assignee_ids":[]}}`)
+	if len(issueNote) != 1 || issueNote[0].ThreadKey != "issue:88:9" {
+		t.Fatalf("Issue 评论线程键应 issue:88:9: %+v", issueNote)
+	}
+	if issueNote[0].DedupGroup == "gitlab:note-thread:88:9" {
+		t.Fatalf("聚合键不得缺对象类型（与同编号 MR 撞组）: %q", issueNote[0].DedupGroup)
+	}
+
+	// ④ 非_mr/issue 的评论（Commit）不归属任何线程
+	commitNote := norm(`{"object_kind":"note","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":7102,"note":"这个 commit 有问题","noteable_type":"Commit","noteable_iid":0,
+	    "url":"http://gitlab.corp/team-a/backend/-/commit/abc#note_7102"},
+	  "merge_request":{"iid":42,"title":"x","author_id":2222,"assignee_ids":[]}}`)
+	if len(commitNote) != 1 || commitNote[0].ThreadKey != "" {
+		t.Fatalf("Commit 评论不该有线程键: %+v", commitNote)
+	}
+
+	// ⑤ 流水线：payload 夹带 merge_request → 归 MR 线程（跨仓库按 target_project_id）；无 → 按流水线自身
+	pipeMR := norm(`{"object_kind":"pipeline","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":1832,"status":"failed","ref":"main","sha":"abcdef1234567890"},
+	  "merge_request":{"iid":42,"title":"修复登录超时","target_project_id":77,"assignee_ids":[5678]}}`)
+	if len(pipeMR) != 1 || pipeMR[0].ThreadKey != "mr:77:42" {
+		t.Fatalf("带 MR 块的流水线应归 mr:77:42（跨仓库按目标项目）: %+v", pipeMR)
+	}
+	if pipeMR[0].Scope["mr_iid"] != "42" || pipeMR[0].Scope["object_title"] != "修复登录超时" {
+		t.Fatalf("流水线 scope 应带 mr_iid/object_title: %+v", pipeMR[0].Scope)
+	}
+	pipeAlone := norm(`{"object_kind":"pipeline","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":1833,"status":"failed","ref":"main","sha":"abcdef1234567890"}}`)
+	if len(pipeAlone) != 1 || pipeAlone[0].ThreadKey != "pipeline:88:1833" {
+		t.Fatalf("无 MR 块的流水线应按自身成线程 pipeline:88:1833: %+v", pipeAlone)
+	}
+
+	// ⑥ Issue 自身事件归 issue:88:9
+	iss := norm(`{"object_kind":"issue","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":800,"iid":9,"title":"登录页报错","action":"close",
+	    "url":"http://gitlab.corp/team-a/backend/-/issues/9","author_id":2222,"assignee_ids":[5678]}}`)
+	if len(iss) != 1 || iss[0].ThreadKey != "issue:88:9" || iss[0].Scope["object_title"] != "登录页报错" {
+		t.Fatalf("Issue 事件线程键应 issue:88:9: %+v", iss)
+	}
+
+	// ⑦ 缺 MR 块中 iid → 不归 MR，回落流水线自身（不生成 mr:88:0）
+	pipeBadMR := norm(`{"object_kind":"pipeline","user":{"id":1234,"username":"zhangsan","name":"张三"},` + proj + `,
+	  "object_attributes":{"id":1834,"status":"failed","ref":"main","sha":"abcdef1234567890"},
+	  "merge_request":{"title":"x","assignee_ids":[5678]}}`)
+	if len(pipeBadMR) != 1 || pipeBadMR[0].ThreadKey != "pipeline:88:1834" {
+		t.Fatalf("MR 块缺 iid 应回落流水线线程: %+v", pipeBadMR)
+	}
+}
+
+// thread_key 入口校验：长度上限 + 可打印无空白
+func TestValidateThreadKey(t *testing.T) {
+	mk := func(tk string) *integrationapi.Envelope {
+		return &integrationapi.Envelope{V: 1, ID: "x", Type: integrationapi.TypeMention, Subject: "s",
+			Actors: []integrationapi.Actor{{System: "gitlab", ExternalID: "1"}}, ThreadKey: tk}
+	}
+	if bad := validate(mk("mr:88:42"), "gitlab"); len(bad) != 0 {
+		t.Fatalf("合法 thread_key 不该报错: %v", bad)
+	}
+	if bad := validate(mk(""), "gitlab"); len(bad) != 0 {
+		t.Fatalf("空 thread_key 不该报错: %v", bad)
+	}
+	if bad := validate(mk(strings.Repeat("a", 129)), "gitlab"); len(bad) != 1 || bad[0] != "thread_key" {
+		t.Fatalf("超长 thread_key 应报错: %v", bad)
+	}
+	if bad := validate(mk("mr 88"), "gitlab"); len(bad) != 1 || bad[0] != "thread_key" {
+		t.Fatalf("含空白的 thread_key 应报错: %v", bad)
+	}
+}
+
 // 流水线成功 → succeeded（只给触发者，不惊动受派人），severity 不升
 func TestGitlabPipelineSucceeded(t *testing.T) {
 	h := newHarness(t)

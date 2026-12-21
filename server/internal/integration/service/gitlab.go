@@ -20,6 +20,20 @@ import (
 // mentionRe 从评论正文解析 @username（GitLab Note Hook 不直接给被提及者）
 var mentionRe = regexp.MustCompile(`@([A-Za-z0-9_.\-]{1,64})`)
 
+// threadKey 讨论对象标识（D56）：任一 ID 缺失（≤0）返回空=不归属、独立成会话——
+// 宁独立不错并（错关联不可逆难察觉，漏关联下次事件自愈）
+func threadKey(kind string, ids ...int64) string {
+	parts := make([]string, 0, len(ids)+1)
+	parts = append(parts, kind)
+	for _, id := range ids {
+		if id <= 0 {
+			return ""
+		}
+		parts = append(parts, strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, ":")
+}
+
 type glUser struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`
@@ -65,6 +79,8 @@ type glRef struct {
 	AuthorID    int64   `json:"author_id"`
 	AssigneeIDs []int64 `json:"assignee_ids"`
 	ReviewerIDs []int64 `json:"reviewer_ids"`
+	// 跨仓库 MR 的归属项目（D56 线程键按 MR 所在项目算，不是流水线所在项目）
+	TargetProjectID int64 `json:"target_project_id"`
 }
 
 type glNoteAttrs struct {
@@ -129,7 +145,11 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			"project": proj, "repo_id": strconv.FormatInt(head.Project.ID, 10),
 			"object": "merge_request", "iid": strconv.FormatInt(oa.IID, 10),
 		}
+		if oa.Title != "" {
+			scope["object_title"] = oa.Title // 会话标题用（D56）：客户端按对象起名而非首条事件
+		}
 		group := fmt.Sprintf("gitlab:merge_request:%d:%d", head.Project.ID, oa.IID)
+		thread := threadKey("mr", head.Project.ID, oa.IID)
 		link := integrationapi.Link{Label: "!" + strconv.FormatInt(oa.IID, 10), URL: oa.URL}
 		// 分支后缀：两个字段都空时整段省略（否则摘要出现空括号「（）」——真 payload 见过）
 		branchSuffix := ""
@@ -238,6 +258,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 				out = append(out, env)
 			}
 		}
+		for i := range out {
+			out[i].ThreadKey = thread
+		}
 		return out, nil
 
 	case "note":
@@ -245,16 +268,40 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		if err := json.Unmarshal(head.ObjectAttrs, &oa); err != nil {
 			return nil, err
 		}
-		obj := "merge_request"
-		if strings.EqualFold(oa.NoteableType, "Issue") {
+		// 讨论对象只认 MergeRequest / Issue（D56）：Commit/Snippet 等评论不归属任何线程；
+		// 对象类型进聚合键——同项目同编号的 MR 与 Issue 不再撞组
+		// GitLab 的 noteable_type 取值：MergeRequest / Issue / Commit / Snippet（大小写不敏感）
+		var obj string
+		switch strings.ToLower(oa.NoteableType) {
+		case "mergerequest":
+			obj = "merge_request"
+		case "issue":
 			obj = "issue"
+		case "commit":
+			obj = "commit"
+		case "snippet":
+			obj = "snippet"
+		default:
+			obj = "unknown"
+		}
+		thread := ""
+		switch obj {
+		case "merge_request":
+			thread = threadKey("mr", head.Project.ID, oa.NoteableIID)
+		case "issue":
+			thread = threadKey("issue", head.Project.ID, oa.NoteableIID)
 		}
 		link := integrationapi.Link{Label: "评论", URL: oa.URL}
 		scope := map[string]string{
 			"project": proj, "object": obj,
 			"iid": strconv.FormatInt(oa.NoteableIID, 10),
 		}
-		group := fmt.Sprintf("gitlab:note-thread:%d:%d", head.Project.ID, oa.NoteableIID)
+		if ref := head.MergeRequest; ref != nil && ref.Title != "" {
+			scope["object_title"] = ref.Title
+		} else if ref := head.Issue; ref != nil && ref.Title != "" {
+			scope["object_title"] = ref.Title
+		}
+		group := fmt.Sprintf("gitlab:note-thread:%d:%s:%d", head.Project.ID, obj, oa.NoteableIID)
 
 		// ① 正文里 @ 了人 → mention（GitLab Note Hook 不直接给被提及者，从正文解析）
 		names := mentionNames(oa.Note)
@@ -270,12 +317,14 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			for _, n := range filtered {
 				acts = append(acts, integrationapi.Actor{System: "gitlab", Username: n, Role: "mention"})
 			}
-			return []integrationapi.Envelope{mk(
+			env := mk(
 				fmt.Sprintf("gitlab:note:%d", oa.ID),
 				integrationapi.TypeMention,
 				actorName(head.User)+" 在 "+proj+" 提到了你",
 				truncate(oa.Note, 120),
-				acts, []integrationapi.Link{link}, scope, group)}, nil
+				acts, []integrationapi.Link{link}, scope, group)
+			env.ThreadKey = thread
+			return []integrationapi.Envelope{env}, nil
 		}
 
 		// ② 没 @ 人 → commented：收件人取被评论对象的参与人（作者/受派/检视人）− 操作者
@@ -296,12 +345,14 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		if ref.IID > 0 {
 			title = fmt.Sprintf("%s %s!%d 有新评论", proj, map[string]string{"issue": "#", "merge_request": "!"}[obj], ref.IID)
 		}
-		return []integrationapi.Envelope{mk(
+		env := mk(
 			fmt.Sprintf("gitlab:note:%d:commented", oa.ID),
 			integrationapi.TypeCommented,
 			title,
 			actorName(head.User)+"："+truncate(oa.Note, 120),
-			acts, []integrationapi.Link{link}, scope, group)}, nil
+			acts, []integrationapi.Link{link}, scope, group)
+		env.ThreadKey = thread
+		return []integrationapi.Envelope{env}, nil
 
 	case "pipeline":
 		var oa glPipelineAttrs
@@ -339,6 +390,27 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		if oa.Ref != "" {
 			title += "（" + oa.Ref + "）"
 		}
+		// 线程归属（D56）：payload 明确夹带 merge_request 才归到 MR——跨仓库 MR 按 MR 所属目标项目
+		// 归，不是流水线所在项目；拿不到就按流水线自身成线程（同一流水线重试再失败进同一会话）。
+		// 不查 API、不按分支名/SHA 猜：宁独立不错并
+		pscope := map[string]string{"project": proj, "object": "pipeline", "pipeline_id": strconv.FormatInt(oa.ID, 10), "ref": oa.Ref}
+		thread := ""
+		if m := head.MergeRequest; m != nil {
+			mrProj := m.TargetProjectID
+			if mrProj <= 0 {
+				mrProj = head.Project.ID
+			}
+			thread = threadKey("mr", mrProj, m.IID)
+			if m.IID > 0 {
+				pscope["mr_iid"] = strconv.FormatInt(m.IID, 10)
+			}
+			if m.Title != "" {
+				pscope["object_title"] = m.Title
+			}
+		}
+		if thread == "" {
+			thread = threadKey("pipeline", head.Project.ID, oa.ID)
+		}
 		env := mk(
 			fmt.Sprintf("gitlab:pipeline:%d:%d:%s", head.Project.ID, oa.ID, status),
 			typ,
@@ -346,8 +418,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			fmt.Sprintf("提交 %s 触发的流水线%s", shortSHA(oa.SHA), verb),
 			acts,
 			[]integrationapi.Link{{Label: "#" + strconv.FormatInt(oa.ID, 10), URL: url}},
-			map[string]string{"project": proj, "object": "pipeline", "pipeline_id": strconv.FormatInt(oa.ID, 10), "ref": oa.Ref},
+			pscope,
 			fmt.Sprintf("gitlab:pipeline:%d:%d", head.Project.ID, oa.ID))
+		env.ThreadKey = thread
 		if status == "failed" {
 			env.Severity = "high"
 		}
@@ -364,7 +437,11 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			"project": proj, "repo_id": strconv.FormatInt(head.Project.ID, 10),
 			"object": "issue", "iid": strconv.FormatInt(oa.IID, 10),
 		}
+		if oa.Title != "" {
+			scope["object_title"] = oa.Title
+		}
 		group := fmt.Sprintf("gitlab:issue:%d:%d", head.Project.ID, oa.IID)
+		thread := threadKey("issue", head.Project.ID, oa.IID)
 		link := integrationapi.Link{Label: "#" + strconv.FormatInt(oa.IID, 10), URL: oa.URL}
 		parts := participantActors(minusIDs(
 			unionIDs([]int64{oa.AuthorID}, oa.AssigneeIDs), nil, head.User.ID))
@@ -411,6 +488,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 					fmt.Sprintf("%s 在 %s 更新了该 issue", actorName(head.User), proj),
 					parts, []integrationapi.Link{link}, scope, group))
 			}
+		}
+		for i := range out {
+			out[i].ThreadKey = thread
 		}
 		return out, nil
 

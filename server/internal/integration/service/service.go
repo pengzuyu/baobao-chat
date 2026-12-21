@@ -33,6 +33,7 @@ const (
 	maxSummaryRunes = 500
 	maxLinks        = 8
 	maxActors       = 200
+	maxThreadKeyLen = 128 // thread_key 字节上限（D56；连接器自定不透明标识）
 	maxAudience     = 200 // 受众上限（uid/dept token 条数）
 	purgeEveryN     = 500
 )
@@ -55,6 +56,10 @@ type Notice struct {
 	SourceID  int64
 	StaleSecs int64
 	Action    string
+	// ThreadKey 讨论对象标识（D56）：随 meta 落卡并进推送逐事件块
+	ThreadKey string
+	// OccurredAt 事件发生时间（ms，信封自带；0 则用入站时间）
+	OccurredAt int64
 }
 
 // Options 服务配置（跨域能力全闭包，D02 §4：不 import 其它域的 service/repo）
@@ -322,6 +327,18 @@ func validate(env *integrationapi.Envelope, system string) []string {
 	if env.DedupKey == "" {
 		env.DedupKey = env.ID
 	}
+	// thread_key（D56）：平台不解析语义，只限长度与字符（可打印、无空白）——它是连接器自定的
+	// 不透明标识，客户端原样拼进会话归属键
+	if len(env.ThreadKey) > maxThreadKeyLen {
+		bad = append(bad, "thread_key")
+	} else {
+		for _, r := range env.ThreadKey {
+			if r <= ' ' || r == 0x7f {
+				bad = append(bad, "thread_key")
+				break
+			}
+		}
+	}
 	return bad
 }
 
@@ -404,7 +421,8 @@ func (s *Service) deliver(ctx context.Context, tenantID int64, src *integrationr
 			TenantID: tenantID, UserID: uid, System: src.System, EventType: env.Type,
 			Severity: defaultSeverity(env.Severity, env.Type), Title: env.Subject, Digest: env.Summary,
 			Scope: env.Scope, Links: env.Links, DedupGroup: env.DedupGroup, EventID: env.DedupKey,
-			SourceID: src.ID, StaleSecs: integrationapi.TypeStaleSecs(env.Type),
+			SourceID: src.ID, StaleSecs: integrationapi.TypeStaleSecs(env.Type), ThreadKey: env.ThreadKey,
+			OccurredAt: env.OccurredAt,
 		}
 		if actionOf(prefs[uid], env.Type) == integrationapi.ActionAnalyze {
 			n.Action = integrationapi.ActionAnalyze

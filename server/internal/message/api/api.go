@@ -798,6 +798,10 @@ type IntegrationNotice struct {
 	SourceID  int64  `json:"source_id,omitempty"`
 	StaleSecs int64  `json:"stale_secs,omitempty"`
 	Action    string `json:"action,omitempty"`
+	// ThreadKey 讨论对象标识（D56）：同对象多事件复用同一分析会话；空=独立成会话
+	ThreadKey string `json:"thread_key,omitempty"`
+	// OccurredAt 事件发生时间（ms，入站时取）：推送逐事件块带，客户端判时效用——聚合卡的 ts 是首条
+	OccurredAt int64 `json:"-"`
 }
 
 // NotificationListResult GET /notifications 响应（cursor=通知 id）
@@ -835,6 +839,22 @@ type NotificationPushPayload struct {
 	TS         int64          `json:"ts"`
 	Meta       map[string]any `json:"meta,omitempty"`
 	DedupGroup string         `json:"dedup_group,omitempty"`
+	// Event 本次实际到达的事件（D56，仅 kind=integration 且本次是真实事件时带）。
+	// 聚合命中时 ID/Meta 仍是首条事件的（user_notification 只 count+1、meta 不动），客户端若按
+	// 通知 id 去重会漏掉后续事件——自动分析只认 Event，通知中心只认 ID/Meta
+	Event *NotificationEventRef `json:"event,omitempty"`
+}
+
+// NotificationEventRef 推送里的逐事件身份（D56）：event_id 去重、thread_key 归会话、
+// action/stale_secs/occurred_at 判是否起分析；全部取自本次入站信封，不受聚合影响
+type NotificationEventRef struct {
+	EventID    string `json:"event_id"`
+	SourceID   int64  `json:"source_id"`
+	Type       string `json:"type"`
+	Action     string `json:"action,omitempty"` // analyze 才有
+	ThreadKey  string `json:"thread_key,omitempty"`
+	OccurredAt int64  `json:"occurred_at"`
+	StaleSecs  int64  `json:"stale_secs"`
 }
 
 // NotificationEvent topic=notification.new 事件负载（通知生成器 → gateway 推给该 user）
