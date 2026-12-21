@@ -2666,7 +2666,60 @@ fn 读审批_ask档工作区外弹卡_批准once后放行且票据一次性() {
 }
 
 #[test]
-fn 读审批_敏感文件红卡仅once_风险标high_session票据无效() {
+fn 凭据读审批_本会话同文件只问一次_换命令形态也免_不同文件仍问() {
+    let (_f, ex, ws) = read_approval_fixture();
+    let cred = ws.path().join(".git-credentials");
+    fs::write(&cred, "https://u:p@github.com").unwrap();
+
+    // 1) 首次：凭据读取 → 弹卡，且给「本会话」
+    let c1 = call_in(
+        "run_command",
+        serde_json::json!({"command": format!("cat {}", cred.display())}),
+        "sess-a",
+    );
+    match ex.check(PermissionMode::AutoEdit, &c1) {
+        CheckOutcome::NeedConfirm { options, .. } => {
+            assert!(options.contains(&"session".to_string()), "{options:?}");
+            assert!(!options.contains(&"permanent".to_string()), "{options:?}");
+        }
+        other => panic!("首次应弹卡，实际 {other:?}"),
+    }
+
+    // 2) 批准「本会话」→ 记忆键=凭据文件本身
+    ex.record_grant(PermissionMode::AutoEdit, &c1, GrantScope::Session)
+        .unwrap();
+
+    // 3) 换命令形态读同一文件：不再弹卡
+    let c2 = call_in(
+        "run_command",
+        serde_json::json!({"command": format!("head -1 {}", cred.display())}),
+        "sess-a",
+    );
+    assert!(
+        matches!(
+            ex.check(PermissionMode::AutoEdit, &c2),
+            CheckOutcome::Allow { .. }
+        ),
+        "同一凭据文件的另一命令形态应命中会话记忆"
+    );
+
+    // 4) 同目录另一个凭据文件：仍要问（记忆按文件而非目录）
+    let other = ws.path().join(".env");
+    fs::write(&other, "TOKEN=x").unwrap();
+    let c3 = call_in(
+        "run_command",
+        serde_json::json!({"command": format!("cat {}", other.display())}),
+        "sess-a",
+    );
+    let got = ex.check(PermissionMode::AutoEdit, &c3);
+    assert!(
+        matches!(got, CheckOutcome::NeedConfirm { .. }),
+        "不同凭据文件不连带放行，实际 {got:?}"
+    );
+}
+
+#[test]
+fn 读审批_敏感文件红卡_风险标high_session只放本文件() {
     let (_f, ex, _ws) = read_approval_fixture();
     let outside = tempfile::tempdir().expect("outside");
     let secret = outside.path().join("id_rsa_test");
@@ -2682,11 +2735,12 @@ fn 读审批_敏感文件红卡仅once_风险标high_session票据无效() {
             preview, options, ..
         } => {
             assert_eq!(preview.kind, "read-sensitive");
-            assert_eq!(options, vec!["once".to_string()], "敏感仅本次");
+            // 2026-12-21：敏感读也给「本会话」，但只放**同一文件**（不绽开目录）
+            assert_eq!(options, vec!["once".to_string(), "session".to_string()]);
         }
         other => panic!("期望 NeedConfirm，实际 {other:?}"),
     }
-    // 敏感文件的「会话」授权被降级为精确票据（record_grant 内 sensitive→once）：
+    // 敏感文件的「会话」授权只记精确文件（record_grant 内 sensitive→sensitive_files）：
     // 同目录另一敏感文件不得连带放行
     let secret2 = outside.path().join(".env.local");
     fs::write(&secret2, "PASSWORD=x").unwrap();
@@ -2950,7 +3004,8 @@ fn 可信读区_任务会话读已登记项目免审批_敏感ask红卡_fullauto
             preview, options, ..
         } => {
             assert_eq!(preview.kind, "read-sensitive");
-            assert_eq!(options, vec!["once".to_string()]);
+            // 2026-12-21：本会话同一文件不再问（once + session）
+            assert_eq!(options, vec!["once".to_string(), "session".to_string()]);
         }
         other => panic!("Ask 期望 NeedConfirm，实际 {other:?}"),
     }

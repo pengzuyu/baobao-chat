@@ -219,6 +219,13 @@ fn pending_targets(env: &ExecEnv, targets: &[PathBuf]) -> Option<(Vec<PathBuf>, 
         if env.path_policy.validate(target, PathIntent::Write).is_ok() {
             continue;
         }
+        // 2026-12-21（用户拍板）：系统临时目录属可丢弃面——写它不改仓库、
+        // 不碰共享面，不再弹审批（此前 `cargo test > /tmp/x.log`、
+        // `git diff > /tmp/x.diff` 每次一张卡）。执行动作本身仍过 gate。
+        // 跨平台：Windows 无 /tmp，取 `std::env::temp_dir()`(%TEMP%) + 系统常量。
+        if env.temp_write_exempt && is_temp_path(target) {
+            continue;
+        }
         let resolved = read_realpath(target);
         let root = env
             .approval_write_roots
@@ -246,6 +253,62 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// 系统临时目录根（跨平台）。
+/// - 通用：`std::env::temp_dir()` —— macOS 取 `$TMPDIR`（`/var/folders/…/T/`）
+///   否则 `/tmp`；Linux `/tmp`；Windows `%TEMP%`
+/// - Unix 补：`/tmp` `/var/tmp` `/var/folders`（macOS `/tmp`→`/private/tmp`、
+///   `$TMPDIR`→`/private/var/folders/…`，比较前双方都走 realpath 对齐）
+/// - Windows 补：`%TMP%`、`%SystemRoot%\Temp`（无 `/tmp` 这个路径）
+fn temp_roots() -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    #[cfg(unix)]
+    {
+        roots.push(PathBuf::from("/tmp"));
+        roots.push(PathBuf::from("/var/tmp"));
+        roots.push(PathBuf::from("/var/folders"));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(p) = std::env::var("TMP") {
+            if !p.is_empty() {
+                roots.push(PathBuf::from(p));
+            }
+        }
+        if let Ok(w) = std::env::var("SystemRoot") {
+            if !w.is_empty() {
+                roots.push(PathBuf::from(w).join("Temp"));
+            }
+        }
+    }
+    roots
+}
+
+/// 是否落在系统临时目录内（写审批豁免）。
+/// 按**目录边界**比较：`/tmpfoo` 不算 `/tmp` 内；比较前按平台归一大小写与分隔符
+fn is_temp_path(p: &Path) -> bool {
+    let target = norm_path(&read_realpath(p));
+    temp_roots().iter().any(|root| {
+        let root = norm_path(&canonical(root));
+        // 根退化成 "/"（盘符根/系统根）时不拿它做前缀——否则等于全域放行
+        if root.len() <= 1 {
+            return false;
+        }
+        target == root || target.starts_with(&format!("{root}/"))
+    })
+}
+
+/// 路径比较归一：分隔符统一 `/`；Windows 小写（盘符/目录名大小写不敏感）；去末分隔符
+fn norm_path(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,20 +316,33 @@ mod tests {
     use bbrt_sec::sandbox::path::PathPolicy;
     use std::sync::Arc;
 
+    /// 夹具目录：**不能**落在系统临时目录（2026-12-21 起临时目录写免审批，
+    /// tempfile 造的夹具会让「界外/可审批根」断言全部失真）。落在仓库
+    /// `agent/target/`（已被 .gitignore 的 `agent/target/` 覆盖）。
+    fn fixture_root(tag: &str) -> std::path::PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("target/test-fixtures");
+        let p = base.join(format!("{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
     /// 夹具：会话根 A + 另一个「已登记项目」B（可审批）+ 完全界外 C
-    /// （TempDir 必须随返回值存活：drop 会删目录，可审批根就不存在了）
+    /// （目录必须随测试存活：可审批根不存在会退化到「目标所在目录」粒度）
     fn fixture() -> (
         ExecEnv,
         std::path::PathBuf,
         std::path::PathBuf,
-        tempfile::TempDir,
-        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
     ) {
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
+        let a = fixture_root("a");
+        let b = fixture_root("b");
         let env = ExecEnv {
-            workspace: a.path().to_path_buf(),
-            path_policy: PathPolicy::with_roots(vec![a.path().to_path_buf()], vec![]),
+            workspace: a.clone(),
+            path_policy: PathPolicy::with_roots(vec![a.clone()], vec![]),
             launcher: SandboxLauncher::new(),
             memory: None,
             journal_hook: None,
@@ -274,11 +350,42 @@ mod tests {
             read_access: None,
             full_auto: false,
             secrets_path: None,
-            approval_write_roots: vec![b.path().to_path_buf()],
+            approval_write_roots: vec![b.clone()],
+            temp_write_exempt: false,
         };
-        let inside = a.path().join("a.txt");
-        let other = b.path().join("b.txt");
+        let inside = a.join("a.txt");
+        let other = b.join("b.txt");
         (env, inside, other, a, b)
+    }
+
+    /// 2026-12-21（用户拍板）：系统临时目录的写免审批——`cargo test > /tmp/x.log`
+    /// 这类测试副产品不再弹卡。跨平台取 `std::env::temp_dir()`（Windows 无 /tmp）。
+    /// 开关（temp_write_exempt）由装配层开启，测试夹具默认关
+    #[test]
+    fn 临时目录写免审批_开关生效且不越界() {
+        let (mut env, inside, _other, _a, _b) = fixture();
+        let wa = WriteAccess::default();
+        let log = std::env::temp_dir().join("bbc-wa-temp-exempt.log");
+        // 开关关（测试夹具口径=生产装配前）：越界照样弹卡
+        assert!(matches!(
+            wa.decide(&env, std::slice::from_ref(&log)),
+            WriteDecision::NeedsApproval { .. }
+        ));
+        // 生产口径：临时目录直接放行
+        env.temp_write_exempt = true;
+        assert_eq!(
+            wa.decide(&env, std::slice::from_ref(&log)),
+            WriteDecision::Allowed
+        );
+        // 非临时目录不受影响（界内照旧自动、界外照旧弹卡）
+        assert_eq!(
+            wa.decide(&env, std::slice::from_ref(&inside)),
+            WriteDecision::Allowed
+        );
+        assert!(matches!(
+            wa.decide(&env, &[PathBuf::from("/etc/hosts")]),
+            WriteDecision::NeedsApproval { .. }
+        ));
     }
 
     #[test]

@@ -61,6 +61,12 @@ pub struct Rule {
     pub category: RuleCategory,
     /// 匹配模式（迷你语言，见模块注释）
     pub pattern: String,
+    /// 排除 token（glob，单 token 级）：命中这些形态的词不参与本规则匹配。
+    /// 2026-12-21 新增——凭据规则曾把 `.env.example`/`import.meta.env`/`*.pem`
+    /// 证书当成凭据（runtime.db 实测误报），靠 `excludes` 收窄而不放宽规则本体。
+    /// 租户下发规则可不填（serde default）。
+    #[serde(default)]
+    pub excludes: Vec<String>,
     /// 人读理由（确认卡"展开后果说明"直接展示，D13-A4）
     pub reason: String,
 }
@@ -461,6 +467,8 @@ fn rule_matches(rule: &Rule, command: &str) -> Option<String> {
     let tokens: Vec<String> = scan_tokens(command)
         .into_iter()
         .map(|t| t.to_ascii_lowercase())
+        // 排除 token 级误报（`.env.example` / `import.meta.env` / 公钥 `.pub`…）
+        .filter(|t| !rule.excludes.iter().any(|e| glob_match(e, t)))
         .collect();
     if matches_tokens(&pat, &tokens) {
         Some(tokens.first().cloned().unwrap_or_default())
@@ -475,10 +483,22 @@ fn rule_matches(rule: &Rule, command: &str) -> Option<String> {
 
 /// 便捷构造规则（模式串见 [`parse_pattern`]）
 fn rule(id: &str, category: RuleCategory, pattern: impl Into<String>, reason: &str) -> Rule {
+    rule_ex(id, category, pattern, &[], reason)
+}
+
+/// 带排除 token 的规则构造（`excludes` 见 [`Rule::excludes`]）
+fn rule_ex(
+    id: &str,
+    category: RuleCategory,
+    pattern: impl Into<String>,
+    excludes: &[&str],
+    reason: &str,
+) -> Rule {
     Rule {
         id: id.to_string(),
         category,
         pattern: pattern.into(),
+        excludes: excludes.iter().map(|e| e.to_string()).collect(),
         reason: reason.to_string(),
     }
 }
@@ -646,10 +666,29 @@ fn builtin_rules() -> Vec<Rule> {
             "(crontab*|schtasks*)",
             "计划任务持久化植入（crontab/schtasks）：双重确认",
         ),
-        rule(
+        // 2026-12-21 收窄误报（用户拍板「自主档弹卡太多」，runtime.db 实证）：
+        // - 去掉 `*.pem`：证书/公钥不是私有凭据（私钥走 id_rsa*/`*.key`），
+        //   `public_key.pem`/`cert.pem` 曾各弹数次；
+        // - excludes：文档类 `.env.example/.sample/.template`、公钥 `*.pub`、
+        //   证书 `*.crt`、前端代码里的 `import.meta.env`（`*.env` 候选误中）。
+        rule_ex(
             "credential-access",
             RuleCategory::CredentialAccess,
             "* (*id_rsa*|*id_dsa*|*id_ed25519*|*id_ecdsa*|*.pem|*.key|*credentials*|.env|.env.*|*.env|.npmrc|.netrc|.aws/*)",
+            &[
+                "*.example",
+                "*.sample",
+                "*.template",
+                "*.pub",
+                "*.crt",
+                "*.meta.env",
+                // 公钥/证书的常见命名（`*.pem` 本身保留：私钥也常是 .pem）
+                "public_key*.pem",
+                "cert*.pem",
+                "*_cert.pem",
+                "ca-bundle*.pem",
+                "fullchain*.pem",
+            ],
             "凭据文件访问（私钥/.env/credentials/.npmrc 等，与 09 §7.2 拒读清单同源）：双重确认",
         ),
         // ---- D47 §1（2026-12-25）：环境变量全量打印/单键打印（secrets.env 透传
@@ -756,6 +795,45 @@ impl DangerRuleSet {
             .collect();
         hits.dedup_by(|a, b| a.rule.id == b.rule.id);
         hits
+    }
+
+    /// 命令里命中的凭据对象（首个非排除的凭据样 token，**保留原大小写**）。
+    ///
+    /// 用途：审批卡「本会话记住这个文件」的记忆键——按**文件**而非整条命令，
+    /// 同一文件换命令形态（`cat .env` / `python open('.env')`）也能命中会话记忆。
+    /// 保留原文大小写：记忆匹配（[`crate::memory`] pattern_matches）是逐字节比较，
+    /// 小写化后的键在含大写路径（macOS `/var/folders/…/T/`、Windows `C:\Users\…`）上匹配不上。
+    pub fn credential_token(&self, command: &str) -> Option<String> {
+        let rule = self
+            .builtin_rules
+            .iter()
+            .chain(self.tenant_rules.iter())
+            .find(|r| r.id == "credential-access")?;
+        let mut cands: Vec<String> = Vec::new();
+        for tok in parse_pattern(&rule.pattern) {
+            if let PatTok::Alt(v) = tok {
+                cands.extend(v);
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        for raw in scan_tokens(command) {
+            let tok = raw.to_ascii_lowercase();
+            if rule.excludes.iter().any(|e| glob_match(e, &tok)) {
+                continue;
+            }
+            if cands
+                .iter()
+                .any(|c| glob_match(&c.replace(LITERAL_STAR as char, "*"), &tok))
+            {
+                let raw = strip_outer_quotes(&raw);
+                if !raw.is_empty() {
+                    return Some(raw.to_string());
+                }
+            }
+        }
+        None
     }
 
     /// 规则总数（热更校验/健康检查用）
@@ -1067,6 +1145,50 @@ mod tests {
         assert!(hit("cat .environment.rc").is_none());
     }
 
+    /// 2026-12-21（用户拍板「自主档弹卡太多」）：凭据规则的排除项——
+    /// 文档模板 / 公钥 / 证书 / 前端代码里的 `import.meta.env` 不算凭据
+    /// （runtime.db 实测误报），真凭据照旧命中
+    #[test]
+    fn credential_excludes_docs_public_keys_and_js_env_paths() {
+        for cmd in [
+            "cat .env.example",
+            "cat .env.sample",
+            "sed -n 1,5p .env.template",
+            "ls public_key.pem",
+            "cat cert1.pem",
+            "cat id_rsa.pub",
+            "grep -rn import.meta.env src/",
+        ] {
+            assert!(hit(cmd).is_none(), "不应命中: {cmd}");
+        }
+        for cmd in [
+            "cat .env",
+            "python3 -c \"print(open('/Users/x/.git-credentials').read())\"",
+            "openssl pkey -in server.key",
+            "cp server.pem /tmp/",
+        ] {
+            let h = hit(cmd).unwrap_or_else(|| panic!("应命中: {cmd}"));
+            assert_eq!(h.rule.category, RuleCategory::CredentialAccess, "{cmd}");
+        }
+    }
+
+    /// 记忆键取凭据文件本身（保留原大小写，供 GrantStore 逐字节匹配）
+    #[test]
+    fn credential_token_is_the_file_not_the_whole_command() {
+        let set = DangerRuleSet::builtin();
+        assert_eq!(
+            set.credential_token("cat '/Users/X/.git-credentials'")
+                .as_deref(),
+            Some("/Users/X/.git-credentials")
+        );
+        assert_eq!(
+            set.credential_token("cat \"$G/.env\"").as_deref(),
+            Some("$G/.env")
+        );
+        assert_eq!(set.credential_token("ls .env.example"), None);
+        assert_eq!(set.credential_token("cargo test"), None);
+    }
+
     /// D47 §1（2026-12-25）：secrets.env 透传进沙箱 env 后，全量/单键打印=读凭据库。
     /// 裸 env 靠 scan_tokens ⑤（裸透传包装器落 token）；`env VAR=x cmd` 包装语义不命中
     #[test]
@@ -1076,8 +1198,8 @@ mod tests {
             "printenv",
             "printenv GITHUB_TOKEN",
             "export -p",
-            "FOO=1 env",          // 段首赋值剔除后裸 env 仍命中
-            "cd /tmp && env",     // 分隔符后裸 env 命中
+            "FOO=1 env",      // 段首赋值剔除后裸 env 仍命中
+            "cd /tmp && env", // 分隔符后裸 env 命中
             "printenv | grep -i token",
         ] {
             let h = hit(cmd).unwrap_or_else(|| panic!("应命中: {cmd}"));
@@ -1090,7 +1212,7 @@ mod tests {
             "export FOO=1 && cargo test",
             "set -euo pipefail", // `set` 不进规则（见规则表注释）
             "set -e",
-            "echo env vars",     // env 非段首
+            "echo env vars", // env 非段首
         ] {
             assert!(hit(cmd).is_none(), "误命中: {cmd}");
         }
@@ -1121,6 +1243,7 @@ mod tests {
             id: "priv-escalation".into(),
             category: RuleCategory::PrivilegeEscalation,
             pattern: "(sudo|doas|runas|please-run-as-root)".into(),
+            excludes: Vec::new(),
             reason: "租户扩展".into(),
         };
         let set = DangerRuleSet::builtin().with_tenant(&[tenant]);

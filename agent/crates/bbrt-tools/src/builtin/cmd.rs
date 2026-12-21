@@ -604,6 +604,7 @@ mod tests {
             full_auto: false,
             secrets_path: Some(secrets.clone()),
             approval_write_roots: Vec::new(),
+            temp_write_exempt: false,
         };
         let spec = prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
         assert_eq!(
@@ -790,6 +791,7 @@ mod tests {
             full_auto: false,
             secrets_path: None,
             approval_write_roots: Vec::new(),
+            temp_write_exempt: false,
         }
     }
 

@@ -83,6 +83,9 @@ struct Grants {
     dirs: Vec<PathBuf>,
     /// 「本次」票据（realpath 精确；执行时消费）
     once: HashSet<PathBuf>,
+    /// 2026-12-21「本会话该文件」：敏感文件的会话级授权。
+    /// 精确路径而非目录树——批准读一个 `.env` 不等于批准读同目录的私钥。
+    sensitive_files: HashSet<PathBuf>,
 }
 
 impl Grants {
@@ -97,6 +100,10 @@ impl Grants {
             if consume {
                 self.once.remove(resolved);
             }
+            return true;
+        }
+        // 敏感文件：只对**同一文件**的会话级授权生效（不绽开目录）
+        if sensitive && self.sensitive_files.contains(resolved) {
             return true;
         }
         !sensitive && self.dirs.iter().any(|d| resolved.starts_with(d))
@@ -121,7 +128,8 @@ impl ReadAccess {
     }
 
     /// 审批通过落授权（loop_runner NeedConfirm→Allow 链的 record_grant 路由）：
-    /// scope=once 或敏感 → 精确路径票据；scope=session 且非敏感 → 父目录树。
+    /// scope=once 或敏感 → 精确路径票据；scope=session 且非敏感 → 父目录树，
+    /// 敏感文件则记「本会话该文件」（精确路径）。
     /// permanent 在读审批不存在（confirm options 不给；防御性报错）
     pub fn record_grant(
         &self,
@@ -140,7 +148,12 @@ impl ReadAccess {
             (GS::Permanent, _) => {
                 return Err("读取授权不支持永久记忆".into());
             }
-            // 敏感文件任何档都只给精确路径票据（目录树授权对密钥无效）
+            // 敏感文件：session=本会话同一文件不再问（2026-12-21：此前敏感读只给
+            // 「本次」，同一 `.git-credentials` 在单会话被读十几次就弹十几次）；
+            // once 仍走一次性票据，目录树授权对密钥无效的原则不变
+            (GS::Session, true) => {
+                grants.sensitive_files.insert(resolved.to_path_buf());
+            }
             (_, true) | (GS::Once, _) => {
                 grants.once.insert(resolved.to_path_buf());
             }
@@ -318,6 +331,7 @@ mod tests {
             full_auto: false,
             secrets_path: None,
             approval_write_roots: Vec::new(),
+            temp_write_exempt: false,
         };
         (env, Arc::new(ReadAccess::default()), ws)
     }

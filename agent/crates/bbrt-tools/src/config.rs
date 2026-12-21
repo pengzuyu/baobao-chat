@@ -78,6 +78,11 @@ pub struct ToolsConfig {
     /// 具体模型按会话登记表 set_session_model 路由）。None=未装配（单测/嵌入式）
     /// → vision_analyze 降级返回不可用提示
     pub model: Option<Arc<dyn bbrt_aigw::ChatClient>>,
+    /// 系统临时目录的写是否免审批（2026-12-21 用户拍板：`cargo test > /tmp/x.log`
+    /// 这类跑测试的副产品不再弹卡；临时目录是可丢弃面，执行动作本身仍过 gate）。
+    /// 默认关（保守，安全失败方向）——生产装配由 bin 显式置 true；
+    /// 测试夹具保持 false（tempfile 目录本身就在临时区，豁免会失真断言）
+    pub temp_write_exempt: bool,
 }
 
 impl ToolsConfig {
@@ -106,6 +111,7 @@ impl ToolsConfig {
             store: None,
             model: None,
             secrets_path: None,
+            temp_write_exempt: false,
         }
     }
 
@@ -150,6 +156,7 @@ impl Default for ToolsConfig {
             store: None,
             model: None,
             secrets_path: None,
+            temp_write_exempt: false,
         }
     }
 }

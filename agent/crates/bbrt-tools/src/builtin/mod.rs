@@ -81,6 +81,11 @@ pub(crate) struct ExecEnv {
     /// 其余任何路径同样可批，粒度回落目标所在目录（见 [`write_access`]）。批准的可写
     /// 目录由 pipeline 并入 `path_policy.writable_exceptions` 放行；未批准仍 8020
     pub approval_write_roots: Vec<PathBuf>,
+    /// 系统临时目录的写是否免审批（2026-12-21 用户拍板）。生产由 pipeline 置 true：
+    /// `cargo test > /tmp/x.log` 这类「跑测试的副产品」不再弹卡（临时目录是可丢弃面，
+    /// 执行动作本身仍过 gate）。**测试夹具置 false**：tempfile 造的目录本身就在临时区，
+    /// 豁免开着会让「界外写应弹卡」的断言全部失真
+    pub temp_write_exempt: bool,
 }
 
 impl ExecEnv {

@@ -114,6 +114,8 @@ impl PipelineExecutor {
             full_auto: false,
             secrets_path: config.secrets_path.clone(),
             approval_write_roots: Vec::new(),
+            // 系统临时目录写免审批（2026-12-21）：由装配层显式开启（ToolsConfig）
+            temp_write_exempt: config.temp_write_exempt,
         };
         // MCP 来源注入（连接期发现 → register_mcp_tools；D26 OQ-3 收口：构造
         // 与 reload_mcp 热重建共用同一注册函数）
@@ -185,11 +187,11 @@ impl PipelineExecutor {
         env.approval_write_roots = self.approval_write_roots();
         let approved = self.write_access.writable_extra(session_id);
         if !approved.is_empty() {
-            env.path_policy
-                .writable_exceptions
-                .extend(approved.into_iter().map(|p| {
-                    std::fs::canonicalize(&p).unwrap_or(p)
-                }));
+            env.path_policy.writable_exceptions.extend(
+                approved
+                    .into_iter()
+                    .map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+            );
         }
         // 读授权句柄（2026-11-26 读审批化）：绑定该会话——附件/审批票据按会话隔离
         env.read_access = Some(Arc::new(builtin::read_access::SessionReadAccess {
@@ -630,12 +632,12 @@ impl ToolExecutor for PipelineExecutor {
                             return CheckOutcome::NeedConfirm {
                                 reason: if sensitive {
                                     format!(
-                                        "Agent 想读取敏感文件（密钥/凭据类，路径 {}）。批准后仅本次可读",
+                                        "Agent 想读取敏感文件（密钥/凭据类，路径 {}）。选「本会话」后同一文件不再询问",
                                         path.display()
                                     )
                                 } else {
                                     format!(
-                                        "Agent 想读取工作区外的文件（{}）——不在当前工作区、用户工作空间和已登记项目内",
+                                        "Agent 想读取工作区外的文件（{}）——不在当前工作区、用户工作空间和已登记项目内。选「本会话」后该目录不再询问",
                                         path.display()
                                     )
                                 },
@@ -647,13 +649,11 @@ impl ToolExecutor for PipelineExecutor {
                                     },
                                     content: path.display().to_string(),
                                 },
-                                options: if sensitive {
-                                    vec!["once".into()]
-                                } else {
-                                    vec!["once".into(), "session".into()]
-                                },
+                                // 2026-12-21：敏感读也给「本会话」（同一文件不再问，
+                                // 不绽开目录）；界外读的 session=父目录树（既有口径）
+                                options: vec!["once".into(), "session".into()],
                                 double_confirm: false,
-                            }
+                            };
                         }
                     }
                 }
@@ -976,7 +976,16 @@ impl ToolExecutor for PipelineExecutor {
                     .record_grant(&env, &call.session_id, &roots, &targets, scope)?;
             }
         }
-        let pattern = grant_pattern(&call.name, &args);
+        // 2026-12-21：凭据读取的记忆键按**凭据文件**（`*<token>*`）而非整条命令——
+        // 同一文件换命令形态（`cat .env` / `python open('.env')`）也能命中
+        // 「本会话只问一次」。含通配符的 token 不拿来做键（会变成过宽模式）。
+        let pattern = match builtin::cmd::command_text(&args) {
+            Some(cmd) if call.name == "run_command" => match self.rules.credential_token(&cmd) {
+                Some(tok) if !tok.contains('*') => format!("*{tok}*"),
+                _ => grant_pattern(&call.name, &args),
+            },
+            _ => grant_pattern(&call.name, &args),
+        };
         // A5 补充：命令命中危险规则 → 拒绝永久（GrantStore 硬名单只覆盖永不全自动工具）
         if scope == GrantScope::Permanent {
             if let Some(cmd) = builtin::cmd::command_text(&args) {
@@ -1158,9 +1167,17 @@ fn build_preview(name: &str, args: &Value) -> ToolPreview {
                 Some(files) => format!(
                     "{} 个文件：{}",
                     files.len(),
-                    files.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")
+                    files
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("、")
                 ),
-                None => args.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+                None => args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             };
             ToolPreview {
                 kind: "diff".into(),

@@ -198,6 +198,9 @@ fn run() -> Result<(), String> {
         store: Some(store.clone()),
         // vision_analyze：与主对话同一客户端单例（模型按会话登记表路由）
         model: Some(model.clone()),
+        // 2026-12-21 用户拍板：系统临时目录的写免审批（测试副产品如
+        // `cargo test > /tmp/x.log` 不再逐次弹卡；执行动作本身仍过 gate）
+        temp_write_exempt: true,
         ..Default::default()
     }));
     // D23/M2：公共层压实器接线（USER.md 超 3000 字时仅软条目进本地默认模型凝缩，

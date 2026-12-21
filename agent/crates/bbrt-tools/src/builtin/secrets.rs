@@ -50,7 +50,9 @@ pub(crate) fn set(env: &ExecEnv, args: &Value) -> Result<ExecOutput, ToolBlock> 
     if value.chars().count() > VALUE_MAX_CHARS {
         return Err(deny(
             CODE_TOOL_ARGS,
-            format!("secret_set value 超长（>{VALUE_MAX_CHARS} 字符）：凭据不该这么长，疑似贴错内容"),
+            format!(
+                "secret_set value 超长（>{VALUE_MAX_CHARS} 字符）：凭据不该这么长，疑似贴错内容"
+            ),
         ));
     }
     let path = secrets_path_of(env)?;
@@ -186,6 +188,7 @@ mod tests {
             full_auto: false,
             secrets_path: path,
             approval_write_roots: Vec::new(),
+            temp_write_exempt: false,
         };
         (env, ws)
     }
