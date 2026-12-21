@@ -102,6 +102,8 @@ export type StreamItem =
       sessionId: string;
       runId: string;
       taskDigest: string;
+      /** 派发类型（来自 subagent.spawn 事件；旧事件缺省 → 卡片回落 runs.list 的类型） */
+      kindName?: string;
       status: 'running' | 'done' | 'failed';
       summary?: string;
     }
@@ -2223,6 +2225,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             sessionId: event.sessionId, // 归属主会话（右栏内容坞按此隔离）
             runId: event.runId,
             taskDigest: event.taskDigest,
+            kindName: event.kind,
             status: 'running',
           };
           // D33：侧栏过程流播种（user 条目=主 agent 发给子 agent 的完整任务提示词——

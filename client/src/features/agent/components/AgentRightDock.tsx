@@ -20,7 +20,7 @@ import { Button, Tabs, Tag, Typography, theme } from 'antd';
 import { ArrowLeft, PanelRightClose, Plus } from 'lucide-react';
 import { dockTabInSession, useAgentStore, type DockTab, type StreamItem } from '../store/agent';
 import type { AgentSessionMeta, RunInfo } from '../bridge/types';
-import { RUN_KIND_LABELS, RUN_STATUS_LABELS } from '../bridge/types';
+import { runKindLabel, RUN_STATUS_LABELS } from '../bridge/types';
 import { AgentStreamView } from './stream/AgentStreamView';
 import { PluginDockPanel } from '../../eco/ui/PluginDockPanel';
 import { ViewIcon } from '../../eco/ui/ViewIcon';
@@ -79,7 +79,16 @@ interface AgentRightDockProps {
 function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunInfo; sessionId: string }) {
   const { token } = theme.useToken();
   const items = useAgentStore((s) => s.sideStreams[runId]) ?? EMPTY_ITEMS;
-  const running = run?.status === 'running';
+  // 活跃态以直播为准（2026-12-18）：subagent.event 的终态才意味结束，run 行
+  // 只作重启后的补充。此前只看 run?.status==='running'——run 行因写库故障缺失时
+  // 恒 false，过程被当成已完成折叠（思考/工具/中间过程全部收起、不吸底）
+  const liveStatus = useAgentStore((s) => {
+    for (const it of s.streams[sessionId] ?? []) {
+      if (it.kind === 'subagent' && it.runId === runId) return it.status;
+    }
+    return undefined;
+  });
+  const running = liveStatus ? liveStatus === 'running' : run?.status === 'running';
   const taskText = items[0]?.kind === 'user' ? items[0].text : (run?.summary ?? '');
   // 终态结果说明：失败/取消/中断的原因只在 run 终态摘要里（过程流没有对应行）；
   // 完成态流里已有最终报告正文（trace text）不重复——没有正文的 run 类型（专家）
@@ -141,7 +150,7 @@ function RunProcessPanel({ runId, run, sessionId }: { runId: string; run?: RunIn
       <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
         {run ? (
           <Tag color={runKindColor(run.kind)} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
-            {RUN_KIND_LABELS[run.kind]}
+            {runKindLabel(run.kind)}
           </Tag>
         ) : null}
         <Typography.Text type="secondary" ellipsis style={{ fontSize: 12, flex: 1, minWidth: 0 }} title={taskText.slice(0, 200)}>
@@ -201,11 +210,11 @@ function TabLabel({ title, kind, running, sessionTitle }: { title: string; kind?
   return (
     <span
       style={{ display: 'inline-flex', alignItems: 'center', gap: 5, maxWidth: 220, verticalAlign: 'middle' }}
-      title={`${kind ? `${RUN_KIND_LABELS[kind]} · ` : ''}${title}\n所属会话：${sessionTitle}`}
+      title={`${kind ? `${runKindLabel(kind)} · ` : ''}${title}\n所属会话：${sessionTitle}`}
     >
       {kind ? (
         <Tag color={runKindColor(kind)} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}>
-          {RUN_KIND_LABELS[kind]}
+          {runKindLabel(kind)}
         </Tag>
       ) : null}
       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12 }}>{title || '子任务'}</span>

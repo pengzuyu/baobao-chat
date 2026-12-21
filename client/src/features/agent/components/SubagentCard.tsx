@@ -53,11 +53,13 @@ export const SubagentCard = memo(function SubagentCard({ item }: { item: Subagen
   const cancelRun = useAgentStore((st) => st.cancelRun);
   const openRunTab = useAgentStore((st) => st.openRunTab);
   const progress = useProgress(item.runId);
-  // 运行态文案按 run 真实类型（runsBySession 在 spawn 事件即刷新——run 行先于事件落库，
-  // 派发类型 explorer/general_purpose 自 2026-12-18 起落 agent_run.kind；查不到短暂回退探查中）
-  const runKind = useAgentStore(
+  // 运行态文案按 run 真实类型：优先直播 spawn 事件自带的 kind（2026-12-18 起随
+  // 事件下发，不依赖 agent_run 行——行缺失/滞后时也能出对的「执行中/探查中」），
+  // 旧事件缺省时回落 runs.list 的类型，再没有就回退探查中
+  const dbKind = useAgentStore(
     (st) => (st.runsBySession[item.sessionId] ?? EMPTY_RUNS).find((r) => r.id === item.runId)?.kind,
   );
+  const runKind = item.kindName ?? dbKind;
   const runningText = runKind === 'general_purpose' ? '执行中' : '探查中';
 
   const running = item.status === 'running';
