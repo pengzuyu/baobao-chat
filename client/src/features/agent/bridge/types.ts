@@ -499,7 +499,7 @@ export type AgentEvent =
    * （主 agent 发给子 agent 的原文，右栏过程流顶部用户条目用）；taskDigest=60 字
    * 单行摘要（主流子任务行用）。旧运行时缺 task → 回落 taskDigest
    */
-  | { type: 'subagentSpawn'; sessionId: string; runId: string; taskDigest: string; task: string; toolSubset: string[] }
+  | { type: 'subagentSpawn'; sessionId: string; runId: string; taskDigest: string; task: string; toolSubset: string[]; /** 派发类型（2026-12-18 起随 spawn 下发；旧运行时缺省 → 回落 runs.list 的类型） */ kind?: string }
   | { type: 'subagentEvent'; sessionId: string; runId: string; phase: 'spawn' | 'delta' | 'done' | 'fail'; summary?: string }
   | { type: 'subagentJoin'; sessionId: string; results: Array<{ runId: string; ok: boolean; summary: string }> }
   /**
@@ -682,6 +682,14 @@ export const RUN_KIND_LABELS: Record<RunInfo['kind'], string> = {
   expert: '专家',
   terminal: '终端',
 };
+
+/** run 类型中文（未知类型回落原值）——词表单源在 agent 侧
+ *  `loop_runner::RUN_KINDS`，前端加类型前先看那边；这里只负责不把未知值
+ *  渲染成空白（2026-12-18：kind 从 schema 枚举放开，词表可能先于前端更新） */
+export function runKindLabel(kind?: string): string {
+  if (!kind) return '';
+  return RUN_KIND_LABELS[kind as RunInfo['kind']] ?? kind;
+}
 
 /** run 状态中文（同上） */
 export const RUN_STATUS_LABELS: Record<RunInfo['status'], string> = {

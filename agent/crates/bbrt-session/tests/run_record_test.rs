@@ -136,3 +136,57 @@ fn recovery_marks_running_runs_interrupted() {
     let report2 = recover(&store2, "sess-2");
     assert_eq!(report2.interrupted_runs, 0);
 }
+
+/// 派发类型落库（2026-12-18 事故回归）：explorer / general_purpose 必须真的进
+/// agent_run——此前它们撞 006 的 CHECK(kind IN('probe','expert','terminal'))
+/// 而插入失败，run_start 的 `let _ =` 把错误吞了，run 行静默不落库，前端
+/// 「本会话子任务 N 条」面板与右坞过程活跃态一起消失。这里走真 Store 盯住：
+/// 词表内取值一律原样落库，词表外取值归一成 probe（不把脏值写进库）。
+#[test]
+fn run_start_records_dispatched_kinds_and_normalizes_unknown() {
+    let (_dir, store) = open_store();
+    seed_session(&store, "sess-kind");
+    {
+        let wal: &dyn EventLog = &Mutex::new(store);
+        for (i, kind) in ["explorer", "general_purpose", "expert", "terminal"]
+            .into_iter()
+            .enumerate()
+        {
+            wal.run_start(&RunStart {
+                run_id: format!("agent-k{i}"),
+                session_id: "sess-kind".into(),
+                root_session_id: "sess-kind".into(),
+                parent_run_id: String::new(),
+                parent_call_id: String::new(),
+                kind,
+                def_ref: "builtin.probe".into(),
+                eta_hint_ms: 0,
+                actor: String::new(),
+            });
+        }
+        // 词表外（已退役的 team）：归一成 probe + 落日志
+        wal.run_start(&RunStart {
+            run_id: "agent-bad".into(),
+            session_id: "sess-kind".into(),
+            root_session_id: "sess-kind".into(),
+            parent_run_id: String::new(),
+            parent_call_id: String::new(),
+            kind: "team",
+            def_ref: "team:legacy".into(),
+            eta_hint_ms: 0,
+            actor: String::new(),
+        });
+    }
+    let store2 = Store::open(&_dir.path().join("runtime.db")).unwrap();
+    for (id, want) in [
+        ("agent-k0", "explorer"),
+        ("agent-k1", "general_purpose"),
+        ("agent-k2", "expert"),
+        ("agent-k3", "terminal"),
+        ("agent-bad", "probe"),
+    ] {
+        let row = store2.run_by_id(id).unwrap().expect("run 行应已落库");
+        assert_eq!(row.kind, want, "run={id} 的 kind 应为 {want}");
+        assert_eq!(row.status, "running");
+    }
+}

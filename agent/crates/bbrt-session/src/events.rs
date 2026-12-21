@@ -147,6 +147,9 @@ pub enum SessionEvent {
         task_digest: String,
         task: String,
         tool_subset: Vec<String>,
+        /// 派发类型（explorer / general_purpose / expert；旧 WAL 行缺省空串）——
+        /// 前端子任务行的类型文案不再依赖 agent_run 行（2026-12-18）
+        kind: String,
     },
     /// subagent.event（探查生命周期；phase: spawn|delta|done|fail）
     SubagentProbeEvt {

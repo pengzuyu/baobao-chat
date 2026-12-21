@@ -281,6 +281,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             task_digest: "定位超时来源".into(),
             task: "仓库根：/repo。只调查、不改代码：定位超时来源，给出 file:line。".into(),
             tool_subset: vec!["read_file".into(), "grep_files".into()],
+            kind: "explorer".into(),
         },
         RuntimeToHost::SubagentEvent {
             session_id: "sess-1".into(),

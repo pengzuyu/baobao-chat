@@ -325,6 +325,7 @@ pub fn run_probe(
         task_digest: truncate_chars(&spec.task, 60),
         task: spec.task.clone(),
         tool_subset: tool_names,
+        kind: spec.kind.to_string(),
     });
     // spawn 行带完整任务原文（run.history 回放的 User 种子；serde 转义——此前
     // format! 直拼，任务里带引号/换行即整行坏 JSON、回放丢种子）
@@ -332,7 +333,13 @@ pub fn run_probe(
         session_id,
         run_id,
         "subagent.spawn",
-        &serde_json::json!({ "run_id": run_id, "eta_hint_ms": eta_hint, "task": spec.task }).to_string(),
+        &serde_json::json!({
+            "run_id": run_id,
+            "kind": spec.kind,
+            "eta_hint_ms": eta_hint,
+            "task": spec.task
+        })
+        .to_string(),
     );
 
     let system_full = probe_system(&ctx, spec);

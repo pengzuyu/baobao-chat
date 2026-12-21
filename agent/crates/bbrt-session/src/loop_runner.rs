@@ -226,6 +226,12 @@ pub enum BgHostMsg {
     },
 }
 
+/// agent_run.kind 的合法取值（**单源**：schema 侧 009 起已不再枚举约束，
+/// 词表只在这里维护）。新增派发类型：这里加一项 + 前端 RUN_KIND_LABELS 补一行，
+/// 不需要迁移。写库路径（EventLog::run_start）对表外值落日志并按 probe 归一，
+/// 避免脏值进库、也避免再出现「静默丢行」。
+pub const RUN_KINDS: [&str; 5] = ["probe", "explorer", "general_purpose", "expert", "terminal"];
+
 /// run 起始快照（D16 §3.1：agent_run 行的会话侧形态；统一后台任务审计）
 #[derive(Debug, Clone)]
 pub struct RunStart {
@@ -323,30 +329,57 @@ impl EventLog for std::sync::Mutex<Store> {
             .and_then(|s| s.eta_hint_ms(def_ref).ok().flatten())
     }
     fn run_start(&self, run: &RunStart) {
-        if let Ok(store) = self.lock() {
-            let now = unix_now_ms();
-            let _ = store.insert_run(&bbrt_store::RunRow {
-                id: run.run_id.clone(),
-                session_id: run.session_id.clone(),
-                root_session_id: run.root_session_id.clone(),
-                parent_run_id: run.parent_run_id.clone(),
-                parent_call_id: run.parent_call_id.clone(),
-                kind: run.kind.to_string(),
-                def_ref: run.def_ref.clone(),
-                status: "running".into(),
-                eta_hint_ms: run.eta_hint_ms,
-                eta_actual_ms: 0,
-                summary: String::new(),
-                actor: run.actor.clone(),
-                created_at: now,
-                started_at: now,
-                ended_at: None,
-            });
+        // 词表外的 kind 归一成 probe 再落库（2026-12-18）：schema 不再有枚举 CHECK，
+        // 留下脏值只会让前端标签回落成裸串；这里归一并留一行日志，异常可见
+        let kind = if RUN_KINDS.contains(&run.kind) {
+            run.kind
+        } else {
+            eprintln!(
+                "[bbrt] run_start: kind={:?} 不在词表 {:?}，按 probe 落库（run={}）",
+                run.kind, RUN_KINDS, run.run_id
+            );
+            "probe"
+        };
+        let Ok(store) = self.lock() else {
+            eprintln!("[bbrt] run_start 跳过：Store 锁中毒（run={}）", run.run_id);
+            return;
+        };
+        let now = unix_now_ms();
+        // 落库失败必须可见（2026-12-18 事故：此前 let _ = 吞错，CHECK 拒写后
+        // run 行静默不落库，前端子任务面板与过程活跃态一起消失）
+        if let Err(e) = store.insert_run(&bbrt_store::RunRow {
+            id: run.run_id.clone(),
+            session_id: run.session_id.clone(),
+            root_session_id: run.root_session_id.clone(),
+            parent_run_id: run.parent_run_id.clone(),
+            parent_call_id: run.parent_call_id.clone(),
+            kind: kind.to_string(),
+            def_ref: run.def_ref.clone(),
+            status: "running".into(),
+            eta_hint_ms: run.eta_hint_ms,
+            eta_actual_ms: 0,
+            summary: String::new(),
+            actor: run.actor.clone(),
+            created_at: now,
+            started_at: now,
+            ended_at: None,
+        }) {
+            eprintln!(
+                "[bbrt] run_start 落库失败（run={} session={} kind={}）: {e}",
+                run.run_id, run.session_id, kind
+            );
         }
     }
     fn run_end(&self, run_id: &str, end: &RunEnd<'_>) {
-        if let Ok(store) = self.lock() {
-            let _ = store.finish_run(run_id, end.status, end.eta_actual_ms, end.summary);
+        let Ok(store) = self.lock() else {
+            eprintln!("[bbrt] run_end 跳过：Store 锁中毒（run={run_id}）");
+            return;
+        };
+        if let Err(e) = store.finish_run(run_id, end.status, end.eta_actual_ms, end.summary) {
+            eprintln!(
+                "[bbrt] run_end 落库失败（run={run_id} status={}）: {e}",
+                end.status
+            );
         }
     }
     fn append_run(&self, session_id: &str, run_id: &str, type_: &str, payload: &str) {

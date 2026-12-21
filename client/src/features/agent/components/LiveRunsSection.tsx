@@ -14,7 +14,7 @@ import { Tag, Typography, theme } from 'antd';
 import { Radar } from 'lucide-react';
 import { Button } from '../../../shared/ui/Button';
 import { useAgentStore } from '../store/agent';
-import { RUN_KIND_LABELS, RUN_STATUS_LABELS, type RunInfo } from '../bridge/types';
+import { runKindLabel, RUN_STATUS_LABELS, type RunInfo } from '../bridge/types';
 import type { LiveSection } from './SessionLiveChips';
 
 /** 面板最多列出的行数（原「历史子任务」下拉同上限） */
@@ -65,7 +65,7 @@ function RunsPanel({ sessionId, runs, onOpen }: { sessionId: string; runs: RunIn
             >
               <span style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 0 }}>
                 <Tag color={runKindColor(r.kind)} style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}>
-                  {RUN_KIND_LABELS[r.kind]}
+                  {runKindLabel(r.kind)}
                 </Tag>
                 <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: token.colorTextSecondary }}>
                   {title}

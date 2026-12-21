@@ -1431,6 +1431,11 @@ pub enum RuntimeToHost {
         task: String,
         #[serde(default)]
         tool_subset: Vec<String>,
+        /// 派发类型（explorer / general_purpose / expert；2026-12-18 起随 spawn
+        /// 下发，此前前端只能回查 agent_run.kind）。旧 WAL 行缺省空串 → 宿主
+        /// 回落 runs.list 的类型
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
     },
 
     /// 子 Agent 事件（UNT；session_id 由 bin bridge 补挂——变体本身可选）

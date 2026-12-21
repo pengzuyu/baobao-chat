@@ -83,12 +83,14 @@ pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
             task_digest,
             task,
             tool_subset,
+            kind,
         } => RuntimeToHost::SubagentSpawn {
             session_id: session_id.clone(),
             sub_id: sub_id.clone(),
             task_digest: task_digest.clone(),
             task: task.clone(),
             tool_subset: tool_subset.clone(),
+            kind: kind.clone(),
         },
         SessionEvent::SubagentProbeEvt {
             session_id,

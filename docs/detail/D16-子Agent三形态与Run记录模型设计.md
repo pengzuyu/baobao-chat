@@ -41,6 +41,8 @@
 | 产物 | 报告回填主上下文（subagent.join；≤1 万字符，超限全文落盘+存根，见下 2026-12-25 修订） | 摘要/产物回填 | diff 审查卡＋checkpoint 回滚 |
 | 时长上限 | 无（max_steps/token 预算防循环失控，非限时） | 无（同左） | 无（仅用户 cancel） |
 
+> **2026-12-18 修订（run 行静默丢失事故）：`agent_run.kind` 从枚举改为开放文本。** 12-18 的 a4d33ff 让 `RunStart.kind` 落派发真实类型（explorer / general_purpose，此前恒 probe），而 006 留下的 `CHECK(kind IN('probe','expert','terminal'))` 直接拒写；`EventLog::run_start` 的实现是 `let _ = store.insert_run(..)`，错误被吞——run 行静默不落库，表现为「本会话子任务 N 条」面板整块消失、子任务行类型回落「探查中」、右坞过程因拿不到 `status=running` 而默认折叠（内容本身仍在 agent_event，`run.history` 直读 WAL）。修法分四层：①迁移 009 放开 kind 枚举（这个 CHECK 已被 003/004/005/006 重建四次，每加一种派发类型都要迁移，漏了就静默丢行），词表改 Rust 单源 `loop_runner::RUN_KINDS` + 表外值归一 probe 并落日志；②`run_start`/`run_end` 的吞错改 `eprintln!`（落 bbrt.log），同类事故不再静默；③`subagent.spawn` 事件补 `kind` 字段（协议 additive），前端子任务行类型不再依赖 agent_run 行，右坞活跃态改「直播优先」；④迁移 010 从 WAL 回填历史缺失行（kind 记 probe——历史行无法区分派发类型；status 由 `subagent.event` 终态推导，无终态记 interrupted）。护栏：`bbrt-store` 的 `run_kind_column_is_open_text` / `migration_010_backfills_orphan_runs_from_wal` 与 `bbrt-session` 的 `run_start_records_dispatched_kinds_and_normalizes_unknown`（后者走真 Store——此前 fanout 的假 log 断言不过库，正是它能假绿的原因）。
+
 > **2026-12-25 修订（用户拍板）：子 agent 报告回填不丢弃。** 此前口径=报告 clamp 到 4000 token，join 回填主上下文与 `agent_run.summary` 再各自硬切 400 字（无标注）——主 agent 只见开头、以为子 agent 没查完，`task.wait` 取回的同样是 400 字、无路可补（真机报修「两个子报告都返回了但被截断」）。现口径：回填主 agent 的报告上限 **1 万字符**（`subagent::SUBAGENT_REPORT_CHARS`；用户：现 agent 普遍 1M 窗口，4000 token 太少）；超限时**全文落盘** `<用户工作空间>/subagents/<run_id>.md`（恒可信读根——主/子 agent `read_file` 免审批，用户也能直接打开），回填的是存根：头部预览（存根总长仍 ≤上限）+ 落盘路径 + 「`read_file` offset/limit 分页读、先 `grep_files` 定位再读片段」指引；落盘失败退化为仅头部预览不阻断会话。join 摘要与 `agent_run.summary` 给全文（或存根）不再截 400。口径参考 change-my-life `ToolResultShrinkMiddleware`（单条超限 TOOL 消息存根+落盘）。子 agent 自身上下文内的过程文本/工具结果仍走 `clamp_summary` 4000 token（UI trace 同），是另一回事。
 
 **编排准则**（非硬编码）：只读任务可并行 fan-out，写任务串行并走审批；子 agent 的审批卡上行时标注来源 run，经同一 permission 通道路由。
@@ -56,7 +58,7 @@ CREATE TABLE agent_run (
     root_session_id  TEXT NOT NULL,      -- 调用链根会话（顶层 run＝父会话 id）
     parent_run_id    TEXT NOT NULL DEFAULT '', -- 父 run（嵌套子任务用；顶层恒空）
     parent_call_id   TEXT NOT NULL DEFAULT '', -- 触发本次 run 的工具调用 id（terminal=run_command call_id）
-    kind             TEXT NOT NULL,      -- probe | expert | terminal
+    kind             TEXT NOT NULL,      -- probe | explorer | general_purpose | expert | terminal（009 起 schema 不再枚举约束：词表单源 loop_runner::RUN_KINDS）
     def_ref          TEXT NOT NULL DEFAULT '', -- builtin.probe / {expertId}@{version} / shell
     status           TEXT NOT NULL,      -- running | done | failed | cancelled | interrupted
     eta_hint_ms      INTEGER NOT NULL DEFAULT 0,

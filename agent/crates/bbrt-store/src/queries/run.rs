@@ -316,7 +316,9 @@ mod tests {
     }
 
     /// 006 迁移：模拟 v5 老库（重建含 team 的 CHECK + 版本拨回 5）重 open——
-    /// 存量 probe/expert 无损、存量 team 行清洗、新库不再可插 team
+    /// 存量 probe/expert 无损、存量 team 行清洗
+    /// （「新库不再可插 team」一条随 009 放开 kind 词表而退役，见
+    /// `run_kind_column_is_open_text`：词表约束已移到 bbrt-session 的写库路径）
     #[test]
     fn migration_006_drops_team_rows_and_narrows_kind() {
         let (dir, store) = testutil::open_store();
@@ -371,13 +373,84 @@ mod tests {
             store2.run_by_id("agent-t").unwrap().is_none(),
             "team 行应清洗"
         );
-        // 收窄后的 CHECK：team 不可再插入
-        assert!(
-            store2
-                .insert_run(&start_row("agent-t2", "sess-1", "team"))
-                .is_err(),
-            "kind=team 应被约束拒绝"
-        );
+    }
+
+    /// 009：kind 列放开为开放文本（派发类型演进不再需要迁移）——词表全部取值
+    /// 与未来新类型都能落库且原样读回；词表校验的职责在
+    /// `bbrt_session::loop_runner::EventLog::run_start`（表外值归一 + 落日志）
+    #[test]
+    fn run_kind_column_is_open_text() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-1");
+        for kind in [
+            "probe",
+            "explorer",
+            "general_purpose",
+            "expert",
+            "terminal",
+            "future_kind",
+        ] {
+            let id = format!("agent-{kind}");
+            store
+                .insert_run(&start_row(&id, "sess-1", kind))
+                .unwrap_or_else(|e| panic!("kind={kind} 应可落库（009 已放开枚举）: {e}"));
+            assert_eq!(store.run_by_id(&id).unwrap().unwrap().kind, kind);
+        }
+    }
+
+    /// 010：从 WAL 回填缺失的 run 行（009 之前 explorer/general_purpose 派发
+    /// 因 CHECK 拒写而没行）——status 按 subagent.event 终态推导、无终态记
+    /// interrupted、重跑不重复插入
+    #[test]
+    fn migration_010_backfills_orphan_runs_from_wal() {
+        let (dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-1");
+        // 两个「有流水、没 run 行」的 run：一个正常收口，一个被中断（无终态）
+        store
+            .append_event_with_run("sess-1", 1, "subagent.spawn", "{}", "agent-ok")
+            .unwrap();
+        store
+            .append_event_with_run(
+                "sess-1",
+                2,
+                "subagent.event",
+                "{\"phase\":\"done\",\"summary\":\"完成\"}",
+                "agent-ok",
+            )
+            .unwrap();
+        store
+            .append_event_with_run("sess-1", 3, "subagent.spawn", "{}", "agent-cut")
+            .unwrap();
+        drop(store);
+
+        // 版本拨回 9（010 未应用）后重 open，模拟升级路径
+        let db = dir.path().join("agent").join("runtime.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.pragma_update(None, "user_version", 9).unwrap();
+        }
+        let store2 = crate::Store::open(&db).unwrap();
+        let ok = store2
+            .run_by_id("agent-ok")
+            .unwrap()
+            .expect("应收口为 done");
+        assert_eq!((ok.kind.as_str(), ok.status.as_str()), ("probe", "done"));
+        assert!(ok.ended_at.is_some(), "回填行应有 ended_at");
+        let cut = store2
+            .run_by_id("agent-cut")
+            .unwrap()
+            .expect("应补 interrupted");
+        assert_eq!(cut.status, "interrupted");
+        assert_eq!(store2.runs_of("sess-1").unwrap().len(), 2);
+
+        // 幂等：再拨回 9 重跑一次，不重复插行
+        drop(store2);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.pragma_update(None, "user_version", 9).unwrap();
+        }
+        let store3 = crate::Store::open(&db).unwrap();
+        assert_eq!(store3.runs_of("sess-1").unwrap().len(), 2);
     }
 
     /// 按 id 单查：run_by_id 命中/未命中
