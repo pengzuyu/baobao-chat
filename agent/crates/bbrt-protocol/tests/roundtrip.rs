@@ -9,11 +9,12 @@ use bbrt_protocol::{
     read_message, write_message, Attachment, AttachmentKind, Blocked, ClarifyOption,
     ClarifyResolution, CodecError, CompactionMode, CompactionPhase, ContextWindowSource, Decision,
     EndReason, Envelope, ErrorDetail, GrantScope, HistoryItem, HostToRuntime, McpServerWire,
-    McpTransportWire, MemoryListItem, MemoryScope, ModelProviderModelWire, ModelProviderWire,
-    ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProbeError, ProbeStatus,
-    ProtocolError, RenewReason, ResolvedDecision, RiskLevel, RuntimeToHost, SessionState,
-    SteerMark, SteerState, StreamChannel, SubagentPhase, SubagentResult, ThinkingLevel, ToolSource, ToolsReloadReason,
-    TurnEndInfo, Usage, UsageTotals, PROTOCOL_VERSION,
+    McpTransportWire, MemoryListItem, MemoryScope, MessageSource, ModelProviderModelWire,
+    ModelProviderWire, ModelSwitchReason, OboTokenEntry, PermissionMode, Preview, ProbeError,
+    ProbeStatus, ProtocolError, RenewReason, ResolvedDecision, RiskLevel, RuntimeToHost,
+    SessionState, SteerMark, SteerState, StreamChannel, SubagentPhase, SubagentResult,
+    ThinkingLevel, ToolSource, ToolsReloadReason, TurnEndInfo, Usage, UsageTotals,
+    PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -57,6 +58,7 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
             }],
             slash: Some("/strong".into()),
             thinking: Some(ThinkingLevel::High),
+            source: None,
         },
         HostToRuntime::PermissionResponse {
             request_id: "req-1".into(),
@@ -1409,7 +1411,10 @@ fn golden_steer_messages_and_history_mark() {
             turn_done_at: Some(8_000),
             attachments: vec![],
             llm_calls: None,
-            steer: Some(SteerMark { seq: 7, state: None }),
+            steer: Some(SteerMark {
+                seq: 7,
+                state: None,
+            }),
         },
         json!({"kind":"user","text":"别用 sed 了","ts":1000,"turnDoneAt":8000,"steer":{"seq":7}}),
     );
@@ -1420,7 +1425,10 @@ fn golden_steer_messages_and_history_mark() {
             turn_done_at: Some(8_000),
             attachments: vec![],
             llm_calls: None,
-            steer: Some(SteerMark { seq: 7, state: Some(SteerState::Injected) }),
+            steer: Some(SteerMark {
+                seq: 7,
+                state: Some(SteerState::Injected),
+            }),
         },
         json!({"kind":"user","text":"别用 sed 了","ts":1000,"turnDoneAt":8000,"steer":{"seq":7,"state":"injected"}}),
     );
@@ -1908,6 +1916,7 @@ fn golden_user_message_thinking_levels() {
             attachments: vec![],
             slash: None,
             thinking: Some(ThinkingLevel::High),
+            source: None,
         },
         json!({"type":"user.message","sessionId":"sess-1","text":"深挖这个问题",
                "attachments":[],"thinking":"high"}),
@@ -1919,6 +1928,7 @@ fn golden_user_message_thinking_levels() {
             attachments: vec![],
             slash: None,
             thinking: Some(ThinkingLevel::Low),
+            source: None,
         },
         json!({"type":"user.message","sessionId":"sess-1","text":"快速回答",
                "attachments":[],"thinking":"low"}),
@@ -1932,6 +1942,40 @@ fn golden_user_message_thinking_levels() {
         m,
         HostToRuntime::UserMessage { thinking: None, .. }
     ));
+}
+
+/// D56 消息来源契约：source=external 序列化为 snake_case；缺省不写字段（旧宿主零负担）；
+/// 旧消息（无 source）反序列化为 None=用户输入
+#[test]
+fn golden_user_message_source() {
+    golden(
+        &HostToRuntime::UserMessage {
+            session_id: "sess-1".into(),
+            text: "分析这条评论".into(),
+            attachments: vec![],
+            slash: None,
+            thinking: None,
+            source: Some(MessageSource::External),
+        },
+        json!({"type":"user.message","sessionId":"sess-1","text":"分析这条评论",
+               "attachments":[],"source":"external"}),
+    );
+    let m: HostToRuntime = serde_json::from_str(
+        r#"{"type":"user.message","sessionId":"s","text":"t","attachments":[],"source":"external"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        m,
+        HostToRuntime::UserMessage {
+            source: Some(MessageSource::External),
+            ..
+        }
+    ));
+    let m: HostToRuntime = serde_json::from_str(
+        r#"{"type":"user.message","sessionId":"s","text":"t","attachments":[]}"#,
+    )
+    .unwrap();
+    assert!(matches!(m, HostToRuntime::UserMessage { source: None, .. }));
 }
 
 /// 2026-11-26 附件契约：本机路径引用（不内联字节），camelCase，普通文件 mime 省略
@@ -1954,6 +1998,7 @@ fn golden_user_message_attachments() {
             attachments: vec![sample_attachment(AttachmentKind::Image)],
             slash: None,
             thinking: None,
+            source: None,
         },
         json!({"type":"user.message","sessionId":"sess-1","text":"帮我看这张图",
                "attachments":[{"path":"/Users/u/Desktop/截图.png","kind":"image","name":"截图.png",
@@ -1972,6 +2017,7 @@ fn golden_user_message_attachments() {
             attachments: vec![sample_attachment(AttachmentKind::File)],
             slash: None,
             thinking: None,
+            source: None,
         },
         json!({"type":"user.message","sessionId":"sess-1","text":"",
                "attachments":[{"path":"/Users/u/Desktop/截图.png","kind":"file","name":"截图.png",
@@ -2510,7 +2556,6 @@ fn golden_error_with_model_detail() {
     );
 }
 
-
 #[test]
 fn golden_hook_event_and_history_item() {
     // hook.event 直播通知（D50）
@@ -2572,7 +2617,11 @@ fn golden_hook_history_item() {
     let item: HistoryItem = serde_json::from_value(v.clone()).expect("Hook 反序列化");
     match &item {
         HistoryItem::Hook {
-            event, hook_id, decision, summary, ..
+            event,
+            hook_id,
+            decision,
+            summary,
+            ..
         } => {
             assert_eq!(event, "Stop");
             assert_eq!(hook_id, "plugin:codelog@1.0.0#Stop[0].hooks[0]");
@@ -2594,7 +2643,14 @@ fn tools_reload_reason_hook_variant() {
     let v = json!({"sessionId":"s","reason":"hook"});
     let m: HostToRuntime = serde_json::from_value(json!({
         "type": "tools.reload", "sessionId": "s", "reason": "hook"
-    })).expect("ToolsReloadReason::Hook 反序列化");
-    assert!(matches!(m, HostToRuntime::ToolsReload { reason: ToolsReloadReason::Hook, .. }));
+    }))
+    .expect("ToolsReloadReason::Hook 反序列化");
+    assert!(matches!(
+        m,
+        HostToRuntime::ToolsReload {
+            reason: ToolsReloadReason::Hook,
+            ..
+        }
+    ));
     let _ = v;
 }

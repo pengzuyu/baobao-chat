@@ -867,6 +867,16 @@ pub struct Attachment {
     pub mime: Option<String>,
 }
 
+/// user.message 的来源（D56）：决定回合值守与注入语义。由宿主按调用入口填——
+/// 定时任务/通知自动分析传 external，用户输入不填；payload 不能自报为 user
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSource {
+    #[default]
+    User,
+    External,
+}
+
 /// 宿主下发消息（15 个宿主→RT 类型 + D15 追加 3 类型 + 双向 ping/pong）
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive] // 前向兼容：新增变体不破坏下游匹配（D11 §2.1）
@@ -951,6 +961,11 @@ pub enum HostToRuntime {
         /// high=思考+大预算；缺省=medium（旧口径兼容）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking: Option<ThinkingLevel>,
+        /// 消息来源（D56）：`external`=外部系统事件（GitLab 评论/流水线等经通知自动
+        /// 分析投递）——回合无人值守（需审批即拒）、运行中以外部事件前缀注入、不进用户
+        /// 意图锚点。缺省/`user`=用户输入。来源由宿主按调用入口定，payload 不能自报
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<MessageSource>,
     },
 
     /// 权限确认回执（permission.request 的下行应答）

@@ -303,6 +303,7 @@ fn req_dispatched_to_handler_reply_carries_reply_to() {
                 attachments: vec![],
                 slash: None,
                 thinking: None,
+                source: None,
             },
         )
         .unwrap(),

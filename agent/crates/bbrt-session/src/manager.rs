@@ -103,7 +103,9 @@ pub struct StartParams {
     /// 崩溃恢复产物（session.start 带 historyRef 时由装配层先行 recover；
     /// None=全新会话）
     pub restored: Option<crate::recovery::ReplayReport>,
-    /// D35 定时任务：无人值守（禁 ask_user + 提示词约束）
+    /// 已退役（D56）：值守改按回合——定时任务/外部事件发起的回合经
+    /// [`Manager::run_turn_unattended`] 进入即无人值守，创建时不再设置。字段保留供旧调用方
+    /// 编译通过，值被忽略
     pub unattended: bool,
     /// 会话场景（2026-11-23 三区块场景提示词）：创建方判定（workspace 非空=
     /// Project / origin=embedded=Embedded{conv_id} / 其余=Task）。落库 form+
@@ -285,9 +287,7 @@ impl SessionManager {
         // raw runner（测试/嵌入式）保持 None=退化）
         runner.bg_hub = Some(self.hub.clone());
         runner.models = self.models.clone();
-        // D35 定时任务：无人值守（审批等待已改全链不超时，2026-11-25 拍板，
-        // approval_timeout_secs 窗口随之退役）
-        runner.unattended = p.unattended;
+        // D56：值守按回合赋值（run_turn_src 入口），创建时不再设置；runner 初值 false
         // 场景注入（2026-11-23）：SYSTEM_PROMPT 末尾场景段由 runner 消费
         runner.scene = p.scene.clone();
         self.permission_tx
@@ -353,8 +353,8 @@ impl SessionManager {
                 .as_ref()
                 .map(|rep| rep.interrupted_runs)
                 .unwrap_or(0);
-            let hook_outcomes = crate::hook_runner::run_event_hooks(
-                crate::hook_runner::HookEventRun {
+            let hook_outcomes =
+                crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
                     session_id: &session_id,
                     deps: &self.deps,
                     event: crate::hooks::HookEvent::SessionStart,
@@ -383,8 +383,7 @@ impl SessionManager {
                     }),
                     interrupt: None,
                     async_only: false,
-                },
-            );
+                });
             // additionalContext 合计 ≤8KB（系统提示区块预算；超出截断）
             let hook_context = crate::hook_runner::merge_context(&hook_outcomes)
                 .map(|c| c.chars().take(8192).collect::<String>())
@@ -549,6 +548,17 @@ impl SessionManager {
         self.run_turn_with(session_id, text, &[], thinking)
     }
 
+    /// 无人值守回合入口（D56）：外部事件 / 定时任务发起——需审批的操作自动拒绝、
+    /// ask_user 不可用；本回合内 steer 队列的外部事件也可注入
+    pub fn run_turn_unattended(
+        &self,
+        session_id: &str,
+        text: &str,
+        thinking: Option<bbrt_protocol::ThinkingLevel>,
+    ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
+        self.run_turn_mode(session_id, text, &[], thinking, false)
+    }
+
     /// 运行中补充指令受理（D49 §3.1；bin 在 `user.message` 分支、`slash` 为空时先调）。
     /// 判定与入队在同一把 runner 锁下：runner==None（回合进行中，含等待审批/提问、
     /// 子任务 fanout、归还前续跑）→ 入队；runner==Some → NotRunning（走新回合）；
@@ -561,12 +571,24 @@ impl SessionManager {
         text: &str,
         attachments: &[bbrt_context::AttachmentRef],
     ) -> Result<SteerOutcome, ManagerError> {
-        let entry = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .cloned();
+        self.steer_as(
+            session_id,
+            text,
+            attachments,
+            crate::loop_runner::SteerSource::User,
+        )
+    }
+
+    /// 带来源的补充受理（D56）：`external`=外部系统事件——注入时用外部事件前缀、不进
+    /// 用户意图锚点、用户发起的回合里不注入（留队等回合结束由 settle 起无人值守回合）
+    pub fn steer_as(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[bbrt_context::AttachmentRef],
+        source: crate::loop_runner::SteerSource,
+    ) -> Result<SteerOutcome, ManagerError> {
+        let entry = self.sessions.lock().unwrap().get(session_id).cloned();
         let Some(entry) = entry else {
             return Ok(SteerOutcome::NotFound);
         };
@@ -576,11 +598,15 @@ impl SessionManager {
         }
         let seq = entry
             .steer_q
-            .push(text.to_string(), attachments.to_vec())
+            .push_src(text.to_string(), attachments.to_vec(), source)
             .ok_or(ManagerError::SteerQueueFull)?;
         let mut payload = serde_json::json!({ "seq": seq, "text": text });
         if !attachments.is_empty() {
-            payload["attachments"] = serde_json::to_value(attachments).unwrap_or(serde_json::Value::Null);
+            payload["attachments"] =
+                serde_json::to_value(attachments).unwrap_or(serde_json::Value::Null);
+        }
+        if source == crate::loop_runner::SteerSource::External {
+            payload["source"] = serde_json::json!("external");
         }
         self.deps
             .wal
@@ -623,6 +649,19 @@ impl SessionManager {
         attachments: &[bbrt_context::AttachmentRef],
         thinking: Option<bbrt_protocol::ThinkingLevel>,
     ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
+        self.run_turn_mode(session_id, text, attachments, thinking, true)
+    }
+
+    /// 回合入口统一实现（D56）：`user_initiated` 决定值守与外部事件可注入性。
+    /// pub 供 bin 的复活路径调用（外部事件命中已结束会话时仍按无人值守复活）
+    pub fn run_turn_mode(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[bbrt_context::AttachmentRef],
+        thinking: Option<bbrt_protocol::ThinkingLevel>,
+        user_initiated: bool,
+    ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
         let entry = self
             .sessions
             .lock()
@@ -647,8 +686,9 @@ impl SessionManager {
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
-        let mut report = runner.run_turn_with(text, attachments, &self.deps, thinking);
-        report = self.settle_with_steer_continuation(&entry, runner, report);
+        let mut report =
+            runner.run_turn_src(text, attachments, &self.deps, thinking, user_initiated);
+        report = self.settle_with_steer_continuation(&entry, runner, report, user_initiated);
         if let Some(store) = &self.store {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
@@ -666,11 +706,23 @@ impl SessionManager {
         entry: &Arc<ManagedSession>,
         mut runner: SessionRunner,
         mut report: crate::loop_runner::TurnReport,
+        mut user_initiated: bool,
     ) -> crate::loop_runner::TurnReport {
         loop {
             // 归还前检查与受理同一把 runner 锁：steer() 判「进行中」与本判定互斥，
             // 没有「队列检查完、归还前又入队」的窗口
             let mut slot = entry.runner.lock().unwrap();
+            // 用户回合结束：队列里只剩外部事件（用户条目已被步界 drain 注入过）→
+            // 以无人值守续跑处理它们（D56：外部数据不进有人值守的回合——否则评论
+            // 会借用用户回合的审批权限）。值守切换发生在回合边界：续跑入口按 false
+            // 重设 unattended，模型看到的轮次以外部前缀开头。切换只降不升：无人值守
+            // 回合里来的用户补充不把回合升成有人值守（用户输入本身走新回合）
+            if user_initiated
+                && !runner.steer_q.is_empty()
+                && runner.steer_q.len() == runner.steer_q.external_count()
+            {
+                user_initiated = false;
+            }
             if runner.steer_q.is_empty() || SessionRunner::turn_abandoned(&report) {
                 // 先归还 runner 再打点（调用方的 touch）：run_turn_with 的最后一个
                 // 动作是对外发 idle 状态事件，宿主据此可立刻发 session.resume——收口
@@ -682,7 +734,7 @@ impl SessionManager {
                 return report;
             }
             drop(slot);
-            report = runner.run_turn_steer_continuation(&self.deps);
+            report = runner.run_turn_steer_continuation_src(&self.deps, user_initiated);
         }
     }
 
@@ -719,8 +771,12 @@ impl SessionManager {
             let _ = store.lock().unwrap().touch_session_updated(session_id);
         }
         // 同 run_turn_with：归还前检查（续跑回合同样可受理补充）+ 先归还 runner 再打点
+        // 值守沿用被打断那一回合的属性（runner 已记 turn_user_initiated；resume 不改）
+        let resumed_user_initiated = runner.turn_user_initiated;
         let report = match runner.resume_turn(&self.deps) {
-            Ok(report) => self.settle_with_steer_continuation(&entry, runner, report),
+            Ok(report) => {
+                self.settle_with_steer_continuation(&entry, runner, report, resumed_user_initiated)
+            }
             // 不可续（历史末轮不是 user/tool）：runner 原样归还
             Err(_) => {
                 *entry.state.lock().unwrap() = runner.state();

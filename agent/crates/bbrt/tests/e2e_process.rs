@@ -309,6 +309,7 @@ fn e2e_full_runtime_process() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
 
@@ -461,6 +462,7 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
 
@@ -679,6 +681,7 @@ fn e2e_resume_after_auth_rejection_with_fixed_key() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
 
@@ -946,6 +949,7 @@ fn e2e_revive_restores_assistant_context() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
     // 等待顺序对齐 e2e_full_runtime_process：先消费工具轮事件，再等最终收口
@@ -1046,6 +1050,7 @@ fn e2e_revive_restores_assistant_context() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
     // revive 路径证据：session.ready 带 restored=true 且重放行数 > 0
@@ -1418,6 +1423,7 @@ fn e2e_rollback_truncates_history_and_context() {
                 attachments: vec![],
                 slash: None,
                 thinking: None,
+                source: None,
             },
         );
         let done = until(&pump, "stream.done", &mut seen);
@@ -1491,6 +1497,7 @@ fn e2e_rollback_truncates_history_and_context() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
     let done = until(&pump, "stream.done", &mut seen);
@@ -1639,6 +1646,7 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
     let tc = until(&pump, "tool.call", &mut seen);
@@ -1897,6 +1905,7 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
 
@@ -1989,7 +1998,9 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
         "续跑成功后错误卡应消隐不再回放：{items:?}"
     );
     assert!(
-        items.iter().any(|it| it.get("kind").and_then(|k| k.as_str()) == Some("assistant")),
+        items
+            .iter()
+            .any(|it| it.get("kind").and_then(|k| k.as_str()) == Some("assistant")),
         "续跑成功的新回答应在历史里：{items:?}"
     );
 
@@ -2279,6 +2290,7 @@ fn e2e_stale_model_ref_heals_to_default() {
             attachments: vec![],
             slash: None,
             thinking: None,
+            source: None,
         },
     );
 

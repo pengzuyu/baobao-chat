@@ -155,7 +155,10 @@ fn run() -> Result<(), String> {
     // 技能索引（10 篇 §4.5 + D22/L3）：多根扫描=生态根 {dataDir}/eco/skills
     // + 各启用插件版本目录 skills；tools.reload 热重载同口径
     let skills_index = Arc::new(Mutex::new(bbrt_session::SkillIndex::scan_roots(
-        &bbrt_session::skills::skill_roots(&data_dir.join("eco/skills"), &data_dir.join("eco/plugins")),
+        &bbrt_session::skills::skill_roots(
+            &data_dir.join("eco/skills"),
+            &data_dir.join("eco/plugins"),
+        ),
     )));
     // D19 会话工作区表（manager 与 tools 管线共享：start/end 维护，
     // 工具执行按会话解析沙箱根）
@@ -504,7 +507,11 @@ fn dispatch(
             attachments,
             thinking,
             slash,
+            source,
         } => {
+            // 来源（D56）：external=外部系统事件——宿主按调用入口定（定时任务/通知自动
+            // 分析）；本条消息发起的回合无人值守
+            let external = source == Some(bbrt_protocol::MessageSource::External);
             // 协议 Attachment → 上下文 AttachmentRef（字段同构，纯搬运）
             let atts: Vec<bbrt_context::AttachmentRef> = attachments
                 .iter()
@@ -523,12 +530,14 @@ fn dispatch(
             // 指令（入队、不打断在跑工具，步界注入）——判定与入队在同一把 runner
             // 锁下；斜杠命令是控制动作不是任务补充，照旧走新回合（运行中 Busy 8001）
             if slash.as_deref().unwrap_or("").is_empty() {
-                match mgr.steer(&session_id, &text, &atts) {
+                let src = if external {
+                    bbrt_session::loop_runner::SteerSource::External
+                } else {
+                    bbrt_session::loop_runner::SteerSource::User
+                };
+                match mgr.steer_as(&session_id, &text, &atts, src) {
                     Ok(SteerOutcome::Accepted(seq)) => {
-                        return Some(RuntimeToHost::SteerAccepted {
-                            session_id,
-                            seq,
-                        });
+                        return Some(RuntimeToHost::SteerAccepted { session_id, seq });
                     }
                     Err(bbrt_session::ManagerError::SteerQueueFull) => {
                         return Some(RuntimeToHost::Error {
@@ -552,14 +561,24 @@ fn dispatch(
             let sid = session_id.clone();
             // turn 独立线程：流式事件经共享 stdout 即时外发
             std::thread::spawn(move || {
-                let report = match mgr2.run_turn_with(&sid, &text, &atts, thinking) {
+                let run = if external {
+                    mgr2.run_turn_mode(&sid, &text, &atts, thinking, false)
+                } else {
+                    mgr2.run_turn_with(&sid, &text, &atts, thinking)
+                };
+                let report = match run {
                     Ok(r) => r,
                     // 会话复活（2026-11-11 用户裁决：会话=上下文，无不可逆终态）：
                     // ended/error/重启清扫后的会话 input 即复活——从库行还原参数、
                     // 重放事件镜像续上下文后再投本轮
                     Err(bbrt_session::ManagerError::NotFound(_)) => {
                         match revive_session(&store2, &mgr2, &sid) {
-                            Ok(true) => match mgr2.run_turn_with(&sid, &text, &atts, thinking) {
+                            // 复活后仍按来源定值守（D56）：外部事件命中已结束会话 → 无人值守
+                            Ok(true) => match if external {
+                                mgr2.run_turn_mode(&sid, &text, &atts, thinking, false)
+                            } else {
+                                mgr2.run_turn_with(&sid, &text, &atts, thinking)
+                            } {
                                 Ok(r) => r,
                                 Err(e) => {
                                     emit_turn_error(&sid, &e.to_string());
@@ -1204,12 +1223,11 @@ fn dispatch(
             std::thread::Builder::new()
                 .name("tools-reload-index".into())
                 .spawn(move || {
-                    let scanned = bbrt_session::SkillIndex::scan_roots(
-                        &bbrt_session::skills::skill_roots(
+                    let scanned =
+                        bbrt_session::SkillIndex::scan_roots(&bbrt_session::skills::skill_roots(
                             &data_bg.join("eco/skills"),
                             &data_bg.join("eco/plugins"),
-                        ),
-                    );
+                        ));
                     if let Ok(mut idx) = skills_bg.lock() {
                         // 代际口径（replaced_by）：目录文本真变才 +1
                         *idx = idx.replaced_by(scanned);
@@ -1689,7 +1707,8 @@ mod tests {
             &off.join("plugin-state.json"),
             r#"{"activeVersion":"1.0.0","enabled":false}"#,
         );
-        let roots = bbrt_session::skills::skill_roots(&data.join("eco/skills"), &data.join("eco/plugins"));
+        let roots =
+            bbrt_session::skills::skill_roots(&data.join("eco/skills"), &data.join("eco/plugins"));
         assert!(
             roots.contains(&base.join("1.0.0/my-skills")),
             "声明目录入根: {roots:?}"
