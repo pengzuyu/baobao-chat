@@ -2666,55 +2666,51 @@ fn 读审批_ask档工作区外弹卡_批准once后放行且票据一次性() {
 }
 
 #[test]
-fn 凭据读审批_本会话同文件只问一次_换命令形态也免_不同文件仍问() {
+fn 凭据命令不再进命令层_破坏性仍双确认() {
     let (_f, ex, ws) = read_approval_fixture();
     let cred = ws.path().join(".git-credentials");
     fs::write(&cred, "https://u:p@github.com").unwrap();
 
-    // 1) 首次：凭据读取 → 弹卡，且给「本会话」
-    let c1 = call_in(
-        "run_command",
-        serde_json::json!({"command": format!("cat {}", cred.display())}),
-        "sess-a",
-    );
-    match ex.check(PermissionMode::AutoEdit, &c1) {
-        CheckOutcome::NeedConfirm { options, .. } => {
-            assert!(options.contains(&"session".to_string()), "{options:?}");
-            assert!(!options.contains(&"permanent".to_string()), "{options:?}");
-        }
-        other => panic!("首次应弹卡，实际 {other:?}"),
+    // 2026-12-21 按 ZCode 收窄：命令层只判不可逆破坏——`cat <凭据>` 直接放行
+    for mode in [PermissionMode::Ask, PermissionMode::AutoEdit] {
+        let c = call_in(
+            "run_command",
+            serde_json::json!({"command": format!("cat {}", cred.display())}),
+            "sess-a",
+        );
+        assert!(
+            matches!(ex.check(mode, &c), CheckOutcome::Allow { .. }),
+            "{mode:?} 命令层不再判凭据"
+        );
+        assert_eq!(ex.risk_of_call(&c), "low", "{mode:?} 只读命令标 low");
     }
 
-    // 2) 批准「本会话」→ 记忆键=凭据文件本身
-    ex.record_grant(PermissionMode::AutoEdit, &c1, GrantScope::Session)
-        .unwrap();
-
-    // 3) 换命令形态读同一文件：不再弹卡
-    let c2 = call_in(
+    // 破坏性命令仍双确认（防「收窄=全放行」的假绿）
+    let d = call_in(
         "run_command",
-        serde_json::json!({"command": format!("head -1 {}", cred.display())}),
+        serde_json::json!({"command": "rm -rf ~"}),
         "sess-a",
     );
     assert!(
         matches!(
-            ex.check(PermissionMode::AutoEdit, &c2),
-            CheckOutcome::Allow { .. }
+            ex.check(PermissionMode::AutoEdit, &d),
+            CheckOutcome::NeedConfirm { .. }
         ),
-        "同一凭据文件的另一命令形态应命中会话记忆"
+        "破坏性命令不受收窄影响"
     );
 
-    // 4) 同目录另一个凭据文件：仍要问（记忆按文件而非目录）
-    let other = ws.path().join(".env");
-    fs::write(&other, "TOKEN=x").unwrap();
-    let c3 = call_in(
-        "run_command",
-        serde_json::json!({"command": format!("cat {}", other.display())}),
+    // 文件工具通道仍按敏感清单弹红卡（read_access 未动）
+    let r = call_in(
+        "read_file",
+        serde_json::json!({"path": cred.to_string_lossy()}),
         "sess-a",
     );
-    let got = ex.check(PermissionMode::AutoEdit, &c3);
     assert!(
-        matches!(got, CheckOutcome::NeedConfirm { .. }),
-        "不同凭据文件不连带放行，实际 {got:?}"
+        matches!(
+            ex.check(PermissionMode::Ask, &r),
+            CheckOutcome::NeedConfirm { .. }
+        ),
+        "敏感文件读仍弹卡"
     );
 }
 

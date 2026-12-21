@@ -47,13 +47,6 @@ pub enum ActionCategory {
     ArbitraryCommand,
     /// 高危命令（规则库命中）
     DangerousCommand,
-    /// 凭据读取（规则库命中且全部属 `CredentialAccess` 类；2026-12-21）
-    ///
-    /// 与破坏性高危分开的原因：同一凭据文件在两个会话里被读 112 次（runtime.db
-    /// 实测），每次双确认且禁记忆——泄漏面根本没变（用户 652/655 次点允许），
-    /// 只多出重复摩擦。本类仍三档弹卡，但允许 **本会话内同一对象只问一次**；
-    /// 破坏性动作（删除/强推/磁盘）继续逐次双确认、禁一切记忆。
-    CredentialRead,
     /// 网络出站（http_fetch 等）
     NetworkEgress,
     /// 公司域写（doc_write / im_send / app 写）
@@ -74,9 +67,7 @@ impl ActionCategory {
         match self {
             Self::ReadOnly | Self::Subagent | Self::WhitelistCommand => "low",
             Self::FileEdit | Self::ArbitraryCommand | Self::NetworkEgress => "medium",
-            Self::DangerousCommand | Self::CorpWrite | Self::GitPush | Self::CredentialRead => {
-                "high"
-            }
+            Self::DangerousCommand | Self::CorpWrite | Self::GitPush => "high",
         }
     }
 }
@@ -269,17 +260,10 @@ pub fn classify_action(call: &ToolCall, ctx: &GateCtx) -> ActionCategory {
     }
     if call.tool == "run_command" {
         let cmd = command_arg(call.args);
-        // 2026-12-21：命中分流——只有非凭据类命中才落高危；全是 CredentialAccess
-        // 则落 CredentialRead（可会话记忆，见 [`ActionCategory::CredentialRead`]）
-        let hits = ctx.rules.scan_all(cmd);
-        if hits
-            .iter()
-            .any(|h| h.rule.category != crate::danger_rules::RuleCategory::CredentialAccess)
-        {
+        // 2026-12-21 按 ZCode 口径收窄后，命令层只剩「不可逆破坏」——命中即高危
+        // （凭据读取已不在命令层，见 danger_rules 内置表注释）
+        if ctx.rules.scan(cmd).is_some() {
             return ActionCategory::DangerousCommand;
-        }
-        if !hits.is_empty() {
-            return ActionCategory::CredentialRead;
         }
         // 2026-11-24 拍板（zcode 对齐）：纯只读命令（引号感知切段+程序白名单+
         // 反面形态否决，见 shell_readonly）→ 只读档全档自动——ask/auto-edit 不再
@@ -390,10 +374,7 @@ fn matrix(category: ActionCategory, mode: PermissionMode) -> bool {
         ActionCategory::GitPush => mode != PermissionMode::Ask,
         // 高危命令：三档 🔶 双重提示（不可永久记忆）
         // CorpWrite（公司域写）：三档 🔶 **唯一保留硬闸**——效果落他人/共享面不可撤回
-        // 凭据读取：三档 🔶，但允许会话级记忆（见 confirm_scopes）
-        ActionCategory::DangerousCommand
-        | ActionCategory::CredentialRead
-        | ActionCategory::CorpWrite => false,
+        ActionCategory::DangerousCommand | ActionCategory::CorpWrite => false,
     }
 }
 
@@ -405,10 +386,6 @@ fn confirm_scopes(category: ActionCategory, mode: PermissionMode) -> Vec<GrantSc
     let _ = mode; // D32 起无按模式分支的特例（原 full-auto 任意命令首确认记忆已随矩阵放行消亡）
     match category {
         ActionCategory::DangerousCommand => vec![GrantScope::Once],
-        // 2026-12-21：凭据读取给「本会话同一对象只问一次」——记忆键按凭据文件
-        // （`grant_pattern`）而非整条命令，换命令形态也能命中；永久级不可（
-        // record_grant 对命中危险规则的 Permanent 直接报错）
-        ActionCategory::CredentialRead => vec![GrantScope::Once, GrantScope::Session],
         ActionCategory::NetworkEgress => {
             vec![GrantScope::Once, GrantScope::Session, GrantScope::Permanent]
         }
@@ -464,7 +441,7 @@ pub fn permission_gate(mode: PermissionMode, call: &ToolCall, ctx: &GateCtx) -> 
     // ③ untrusted：变更类强制 confirm（先于 ③④ 的放行短路，见模块注释顺序说明）
     if ctx.untrusted && category != ActionCategory::ReadOnly {
         return Decision::Confirm {
-            double_prompt: is_double_prompt(category),
+            double_prompt: category == ActionCategory::DangerousCommand,
             reason: "参数含不可信来源内容，按 §7.3 强制人工确认（full-auto 与记忆不豁免）"
                 .to_string(),
             scopes: vec![GrantScope::Once],
@@ -483,13 +460,9 @@ pub fn permission_gate(mode: PermissionMode, call: &ToolCall, ctx: &GateCtx) -> 
     if memory_allowed(category) {
         if let Some(memory) = ctx.memory {
             if let Some(m) = memory.match_call(call.tool, command_arg(call.args)) {
-                // 记忆是"当时授权过"，不是免死金牌：当前命令若还命中**非凭据类**
-                // 危险规则（删除/强推/磁盘…），降级为双重确认。2026-12-21：凭据类
-                // 命中本身不再阻止记忆命中（否则同文件每次都要再点）。
-                let has_hard_hit = ctx.rules.scan_all(command_arg(call.args)).iter().any(|h| {
-                    h.rule.category != crate::danger_rules::RuleCategory::CredentialAccess
-                });
-                if has_hard_hit {
+                if category == ActionCategory::ArbitraryCommand
+                    && ctx.rules.scan(command_arg(call.args)).is_some()
+                {
                     return Decision::Confirm {
                         double_prompt: true,
                         reason:
@@ -510,19 +483,10 @@ pub fn permission_gate(mode: PermissionMode, call: &ToolCall, ctx: &GateCtx) -> 
 
     // ⑥ confirm：高危=双重提示
     Decision::Confirm {
-        double_prompt: is_double_prompt(category),
+        double_prompt: category == ActionCategory::DangerousCommand,
         reason: confirm_reason(category, call, ctx),
         scopes: confirm_scopes(category, effective_mode),
     }
-}
-
-/// 确认卡是否走双重提示（红卡+长按）：不可逆破坏与凭据读取同档——
-/// 2026-12-21 凭据读取虽允许会话记忆（少弹），单次强度不降
-fn is_double_prompt(category: ActionCategory) -> bool {
-    matches!(
-        category,
-        ActionCategory::DangerousCommand | ActionCategory::CredentialRead
-    )
 }
 
 /// 组装确认卡 reason（矩阵行语义 + 规则理由）
@@ -557,9 +521,6 @@ fn confirm_reason(category: ActionCategory, call: &ToolCall, ctx: &GateCtx) -> S
         ActionCategory::GitPush => "git push / 凭据使用：永不全自动（D13-A2 行 8）".into(),
         ActionCategory::DangerousCommand => {
             "高危命令：双重提示且禁止永久记忆（D13-A2 行 5）".into()
-        }
-        ActionCategory::CredentialRead => {
-            "凭据文件访问：确认一次后本会话内同一文件不再询问（2026-12-21）".into()
         }
         ActionCategory::ReadOnly | ActionCategory::Subagent => "只读类别不应进入确认".into(),
     }
@@ -913,89 +874,17 @@ mod tests {
         }
     }
 
-    /// 2026-12-21（用户拍板）：凭据读取独立成档——仍双重提示，但给「本会话」，
-    /// 记忆键=凭据文件；同命令夹带破坏性动作时记忆不生效（降级双确认）
-    #[test]
-    fn credential_read_asks_once_per_file_but_still_double_prompts() {
-        let f = Fixture::new();
-        let cat_args = json!({"command": "cat /Users/x/.git-credentials"});
-        let c = call("run_command", &cat_args);
-        assert_eq!(
-            classify_action(&c, &f.ctx()),
-            ActionCategory::CredentialRead
-        );
-        for mode in MODES {
-            match permission_gate(mode, &c, &f.ctx()) {
-                Decision::Confirm {
-                    double_prompt,
-                    scopes,
-                    ..
-                } => {
-                    assert!(double_prompt, "{mode:?} 凭据读取仍双重提示");
-                    assert!(
-                        scopes.contains(&crate::memory::GrantScope::Session),
-                        "{mode:?} 应给本会话: {scopes:?}"
-                    );
-                    assert!(
-                        !scopes.contains(&crate::memory::GrantScope::Permanent),
-                        "凭据读取不给永久记忆"
-                    );
-                }
-                other => panic!("{mode:?} 应确认，实际 {other:?}"),
-            }
-        }
-        // 会话记忆命中（键=凭据文件）→ 换命令形态也放行
-        f.memory
-            .insert(crate::memory::Grant {
-                tool: "run_command".into(),
-                pattern: "*/Users/x/.git-credentials*".into(),
-                scope: crate::memory::GrantScope::Session,
-                granted_at_ms: 0,
-            })
-            .unwrap();
-        let py_args = json!({"command": "python3 -c \"open('/Users/x/.git-credentials')\""});
-        let other_form = call("run_command", &py_args);
-        assert!(
-            matches!(
-                permission_gate(PermissionMode::AutoEdit, &other_form, &f.ctx()),
-                Decision::Allow { .. }
-            ),
-            "同文件的另一命令形态应命中会话记忆"
-        );
-        // 同一命令夹带破坏性动作 → 归高危档，记忆不生效
-        let dirty_args = json!({"command": "git reset --hard && cat /Users/x/.git-credentials"});
-        let dirty = call("run_command", &dirty_args);
-        assert_eq!(
-            classify_action(&dirty, &f.ctx()),
-            ActionCategory::DangerousCommand,
-            "夹带破坏性动作不落凭据档"
-        );
-        match permission_gate(PermissionMode::AutoEdit, &dirty, &f.ctx()) {
-            Decision::Confirm {
-                double_prompt,
-                scopes,
-                ..
-            } => {
-                assert!(double_prompt);
-                assert_eq!(
-                    scopes,
-                    vec![crate::memory::GrantScope::Once],
-                    "破坏性动作禁记忆"
-                );
-            }
-            other => panic!("应确认，实际 {other:?}"),
-        }
-    }
-
     #[test]
     fn readonly_classifier_does_not_weaken_danger_and_write_forms() {
         let f = Fixture::new();
-        // 危险规则优先于只读判定：cat 在只读清单，但凭据文件仍高危双确认
-        let args = json!({"command": "cat .env"});
+        // 危险规则优先于只读判定：`rm -rf ~` 不是只读形态，命中删除规则仍双确认
+        // （2026-12-21 ZCode 收窄后命令层只剩破坏类；`cat .env` 不再在命令层判，
+        //  由文件工具层 read_access 与 full-auto 拍板覆盖）
+        let args = json!({"command": "rm -rf ~"});
         for mode in MODES {
             match permission_gate(mode, &call("run_command", &args), &f.ctx()) {
                 Decision::Confirm { double_prompt, .. } => assert!(double_prompt, "{mode:?}"),
-                other => panic!("cat .env @ {mode:?} 应高危双确认，实际 {other:?}"),
+                other => panic!("rm -rf ~ @ {mode:?} 应高危双确认，实际 {other:?}"),
             }
         }
         // 重定向写/删除/建目录形态不属只读：ask 档确认（任意命令档）。

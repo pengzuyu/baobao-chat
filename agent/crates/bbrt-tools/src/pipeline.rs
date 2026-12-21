@@ -976,16 +976,7 @@ impl ToolExecutor for PipelineExecutor {
                     .record_grant(&env, &call.session_id, &roots, &targets, scope)?;
             }
         }
-        // 2026-12-21：凭据读取的记忆键按**凭据文件**（`*<token>*`）而非整条命令——
-        // 同一文件换命令形态（`cat .env` / `python open('.env')`）也能命中
-        // 「本会话只问一次」。含通配符的 token 不拿来做键（会变成过宽模式）。
-        let pattern = match builtin::cmd::command_text(&args) {
-            Some(cmd) if call.name == "run_command" => match self.rules.credential_token(&cmd) {
-                Some(tok) if !tok.contains('*') => format!("*{tok}*"),
-                _ => grant_pattern(&call.name, &args),
-            },
-            _ => grant_pattern(&call.name, &args),
-        };
+        let pattern = grant_pattern(&call.name, &args);
         // A5 补充：命令命中危险规则 → 拒绝永久（GrantStore 硬名单只覆盖永不全自动工具）
         if scope == GrantScope::Permanent {
             if let Some(cmd) = builtin::cmd::command_text(&args) {
