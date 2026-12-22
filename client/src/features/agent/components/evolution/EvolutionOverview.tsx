@@ -4,13 +4,13 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Alert, DatePicker, Input, Space, Spin, Tag, Typography } from 'antd';
+import { Alert, DatePicker, Input, Space, Spin, Tag, Typography, theme } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { Send, Zap } from 'lucide-react';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
 import { useEvolutionStore } from '../../store/evolution';
-import type { EvolutionDetail, RoundRecord } from '../../bridge/evolution';
+import type { EvolutionDetail, RoundRecord, TraceItem } from '../../bridge/evolution';
 import {
   OPPORTUNITY_META,
   OPPORTUNITY_TERMINAL,
@@ -30,10 +30,80 @@ function activeRoundOf(d: EvolutionDetail): RoundRecord | undefined {
   return d.rounds.find((r) => !r.finished) ?? (d.project.activeRoundId ? d.rounds.find((r) => r.id === d.project.activeRoundId) : undefined);
 }
 
-export function EvolutionOverview({ detail, onOpenDecisions, onOpenProposal }: {
+export type OverviewTab = 'proposals' | 'decisions';
+
+/** 点阵最多画几个对象（多于则末位以 +N 示意） */
+const FUNNEL_DOTS = 10;
+
+/** v2.2 §5.2 提案全景漏斗：四列数字 + 状态点阵；数据从 detail 算（不用 list 行的 funnel 粗算） */
+function Funnel({ detail, onOpenTab }: { detail: EvolutionDetail; onOpenTab: (t: OverviewTab) => void }) {
+  const { token } = theme.useToken();
+  const cols = useMemo(() => {
+    const active = detail.state.opportunities.filter((o) => !OPPORTUNITY_TERMINAL.has(o.status));
+    const props = detail.state.proposals;
+    const inFlight = props.filter((x) => x.status === 'draft' || x.status === 'shaping' || x.status === 'reviewing');
+    const pendingDec = detail.decisions.filter((d) => d.status === 'pending');
+    const decided = props.filter((x) => x.status === 'accepted' || x.status === 'rejected');
+    // 点阵颜色：对象状态色（default 灰的颜色表项退回边框灰）
+    const c = (meta: { color: string }, fallback: string) => (meta.color === 'default' ? fallback : token.colorPrimary);
+    return [
+      { key: 'opportunities', label: '机会', items: active.map((o) => c(OPPORTUNITY_META[o.status], token.colorInfoBorder)), tab: 'proposals' as const },
+      { key: 'proposals', label: '提案', items: inFlight.map((x) => c(PROPOSAL_META[x.status], token.colorInfoBorder)), tab: 'proposals' as const },
+      { key: 'decisions', label: '决策', items: pendingDec.map(() => token.colorWarning), tab: 'decisions' as const },
+      { key: 'decided', label: '已定', items: decided.map((x) => (x.status === 'accepted' ? token.colorSuccess : token.colorTextQuaternary)), tab: 'decisions' as const },
+    ];
+  }, [detail, token]);
+  return (
+    <div data-testid="evolution-funnel" style={{ display: 'flex', alignItems: 'flex-start', gap: 4 }}>
+      {cols.map((col, i) => (
+        <div key={col.key} style={{ display: 'flex', alignItems: 'flex-start', gap: 4, flex: 1, minWidth: 0 }}>
+          <div
+            role="button"
+            data-testid={`evolution-funnel-${col.key}`}
+            title={`打开「${col.tab === 'proposals' ? '提案' : '决策'}」页签`}
+            onClick={() => onOpenTab(col.tab)}
+            style={{ flex: 1, minWidth: 0, cursor: 'pointer', borderRadius: 8, padding: '4px 8px', transition: 'background 0.15s' }}
+            onMouseEnter={(e) => (e.currentTarget.style.background = token.colorFillTertiary)}
+            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+          >
+            <Space size={6}>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>{col.label}</Typography.Text>
+              <Typography.Text strong data-testid={`evolution-funnel-${col.key}-count`}>{col.items.length}</Typography.Text>
+            </Space>
+            <div data-testid={`evolution-funnel-${col.key}-dots`} style={{ marginTop: 4, height: 10, display: 'flex', gap: 3, flexWrap: 'wrap' }}>
+              {col.items.slice(0, FUNNEL_DOTS).map((color, j) => (
+                <span key={j} style={{ width: 7, height: 7, borderRadius: '50%', background: color, display: 'inline-block' }} />
+              ))}
+              {col.items.length > FUNNEL_DOTS ? (
+                <Typography.Text type="secondary" style={{ fontSize: 10, lineHeight: '10px' }}>+{col.items.length - FUNNEL_DOTS}</Typography.Text>
+              ) : null}
+              {col.items.length === 0 ? <Typography.Text type="secondary" style={{ fontSize: 10, lineHeight: '10px' }}>—</Typography.Text> : null}
+            </div>
+          </div>
+          {i < cols.length - 1 ? <Typography.Text type="secondary" style={{ marginTop: 2 }}>→</Typography.Text> : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** v2.2 §5.3 运行中子 agent 进度行：「{role} · 第 N 步 · {最近工具}」（从 trace 按 sub_id 聚合） */
+function agentProgressOf(trace: TraceItem[], runId: string): { steps: number; tool: string | null } {
+  let steps = 0;
+  let tool: string | null = null;
+  for (const t of trace) {
+    if (t.runId !== runId || t.kind !== 'tool_call') continue;
+    steps += 1;
+    if (t.tool) tool = t.tool;
+  }
+  return { steps, tool };
+}
+
+export function EvolutionOverview({ detail, onOpenDecisions, onOpenProposal, onOpenTab }: {
   detail: EvolutionDetail;
   onOpenDecisions: () => void;
   onOpenProposal: (id: string) => void;
+  onOpenTab: (t: OverviewTab) => void;
 }) {
   const navigate = useNavigate();
   const chat = useEvolutionStore((s) => s.chat);
@@ -42,6 +112,7 @@ export function EvolutionOverview({ detail, onOpenDecisions, onOpenProposal }: {
   const resume = useEvolutionStore((s) => s.resume);
   const setWakeup = useEvolutionStore((s) => s.setWakeup);
   const cancelRound = useEvolutionStore((s) => s.cancelRound);
+  const trace = useEvolutionStore((s) => s.trace);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +178,10 @@ export function EvolutionOverview({ detail, onOpenDecisions, onOpenProposal }: {
     <div data-testid="evolution-tab-overview" style={{ maxWidth: 860 }}>
       {error ? <Alert type="error" showIcon message={error} closable onClose={() => setError(null)} style={{ marginBottom: 12 }} /> : null}
 
+      <Card title="提案全景" testId="evolution-funnel-card">
+        <Funnel detail={detail} onOpenTab={onOpenTab} />
+      </Card>
+
       <Card
         title="当前目标"
         extra={
@@ -171,9 +246,16 @@ export function EvolutionOverview({ detail, onOpenDecisions, onOpenProposal }: {
               </Typography.Text>
             </Space>
             {activeRound?.agents?.length ? (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                子 agent：{activeRound.agents.map((a) => a.role || a.kind).join('、')}
-              </Typography.Text>
+              <Space direction="vertical" size={2} style={{ width: '100%' }} data-testid="evolution-running-agents">
+                {activeRound.agents.map((a) => {
+                  const prog = agentProgressOf(trace, a.runId);
+                  return (
+                    <Typography.Text key={a.runId} type="secondary" style={{ fontSize: 12 }} data-testid={`evolution-running-agent-${a.runId}`}>
+                      {a.role || a.kind} · {prog.steps ? `第 ${prog.steps} 步${prog.tool ? ` · ${prog.tool}` : ''}` : '刚派出'}
+                    </Typography.Text>
+                  );
+                })}
+              </Space>
             ) : null}
           </Space>
         ) : null}

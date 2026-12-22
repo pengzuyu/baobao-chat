@@ -38,6 +38,7 @@ export const OUTCOME_META: Record<RoundOutcome, { color: string; text: string }>
   waiting_decision: { color: 'orange', text: '等待决策' },
   blocked: { color: 'volcano', text: '被中断' },
   failed: { color: 'red', text: '失败' },
+  skipped: { color: 'default', text: '跳过' },
 };
 
 export const PROPOSAL_META: Record<ProposalStatus, { color: string; text: string }> = {
@@ -107,6 +108,7 @@ export const TRIGGER_TEXT: Record<RoundTrigger, string> = {
   goal: '目标变更',
   chat: '对话',
   init: '初始化',
+  precheck: '预检',
 };
 
 export const DECISION_STATUS_META: Record<Decision['status'], { color: string; text: string }> = {
@@ -260,4 +262,12 @@ export function clip(text: string | null | undefined, max = 120): string {
   if (!text) return '';
   const t = text.trim();
   return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+/** token 数展示：12345 → 1.2 万；0 → 0 */
+export function fmtTokens(n: number | null | undefined): string {
+  if (!n) return '0';
+  if (n < 10_000) return String(n);
+  const w = n / 10_000;
+  return `${w >= 100 ? Math.round(w) : w.toFixed(1)} 万`;
 }

@@ -35,6 +35,7 @@ import {
   type ProposalMeta,
   type RoundRecord,
   type TraceItem,
+  onEvolutionEvent,
 } from '../bridge/evolution';
 
 const TRACE_LIMIT = 500;
@@ -48,6 +49,8 @@ export interface EvolutionState {
   currentId?: string;
   /** 当前项目 trace（环形 500；切项目清空） */
   trace: TraceItem[];
+  /** v2.2 二级导航角标：Σ pendingDecisions + Σ finalProposals（全部项目；事件驱动刷新列表时重算） */
+  pendingAttention: number;
   loading: boolean;
   loadList: () => Promise<void>;
   /** 选中项目并拉详情；传 undefined/null 取消选中 */
@@ -82,6 +85,11 @@ export interface EvolutionState {
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** 二级导航角标：全部项目的待决策 + 待定夺提案 */
+function attentionOf(projects: EvolutionProjectView[]): number {
+  return projects.reduce((sum, p) => sum + (p.attention?.pendingDecisions ?? 0) + (p.attention?.finalProposals ?? 0), 0);
 }
 
 /** 列表项就地替换（按 workspaceId；不存在则前插） */
@@ -226,13 +234,15 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
     current: undefined,
     currentId: undefined,
     trace: [],
+    pendingAttention: 0,
     loading: false,
 
     // 列表刷新静默失败（二级导航角标也会在每页挂载时调用它，toast 会刷屏）；
-    // 页面级读详情/写操作的失败才出 toast
+    // 页面级读详情/写操作的失败才出 toast。角标与列表同源重算（不再单独维护）
     loadList: async () => {
       try {
-        set({ projects: await evolutionList() });
+        const projects = await evolutionList();
+        set({ projects, pendingAttention: attentionOf(projects) });
       } catch {
         /* 静默：保留上一次列表 */
       }
@@ -371,11 +381,14 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
         return;
       }
       if (ev.kind === 'project_changed' && ev.project) {
-        set((s) => ({ projects: upsertProject(s.projects, ev.project!) }));
+        set((s) => {
+          const projects = upsertProject(s.projects, ev.project!);
+          return { projects, pendingAttention: attentionOf(projects) };
+        });
         if (ev.projectId === currentId) refreshThrottled();
         return;
       }
-      if (ev.kind === 'round_started' || ev.kind === 'round_finished' || ev.kind === 'decision_changed') {
+      if (ev.kind === 'round_started' || ev.kind === 'round_finished' || ev.kind === 'decision_changed' || ev.kind === 'proposal_changed') {
         void get().loadList();
         if (ev.projectId === currentId) refreshThrottled();
         return;
@@ -387,9 +400,28 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
   };
 });
 
-/** 全部项目待决策总数（二级导航角标） */
-export function usePendingDecisionTotal(): number {
-  return useEvolutionStore((s) =>
-    s.projects.reduce((sum, p) => sum + (p.attention?.pendingDecisions ?? 0), 0),
-  );
+/** 二级导航角标：Σ 待决策 + Σ 待定夺提案（v2.2 含提案数；随事件实时刷新） */
+export function usePendingAttention(): number {
+  return useEvolutionStore((s) => s.pendingAttention);
+}
+
+/**
+ * evolution://event 常驻订阅（v2.2）：只订阅能影响角标的种类——project_changed / round_* /
+ * decision_changed / proposal_changed → 刷新列表重算 pendingAttention；trace 仍只在进化页内消费
+ * （环形 500 条，不该在用户没开进化页时常驻）。
+ * 幂等：模块级单订阅；非 Tauri 环境 noop。
+ */
+let eventSubscription: (() => void) | null = null;
+export function ensureEvolutionEventSubscription(): void {
+  if (eventSubscription) return;
+  eventSubscription = onEvolutionEvent((ev) => {
+    const store = useEvolutionStore.getState();
+    // 页内订阅（EvolutionPage）负责 current/trace；这里只保证列表与角标不依赖进过页面
+    if (ev.kind === 'trace' || ev.kind === 'agent_spawned' || ev.kind === 'agent_joined') return;
+    if (ev.kind === 'project_changed') {
+      store.handleEvent(ev);
+      return;
+    }
+    void store.loadList();
+  });
 }

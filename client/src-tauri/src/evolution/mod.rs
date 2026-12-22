@@ -1192,7 +1192,7 @@ impl Runtime {
                 }
             }
             "subagent.spawn" | "subagent.join" | "subagent.trace" | "tool.call" | "tool.result"
-            | "stream.delta" => {
+            | "stream.delta" | "stream.done" => {
                 let sid = payload["session_id"].as_str().unwrap_or("");
                 let ws = {
                     let m = self.sessions.lock().unwrap();
@@ -1202,6 +1202,17 @@ impl Runtime {
                     }
                 };
                 let active_round = self.store.get(&ws).and_then(|p| p.active_round_id);
+                // v2 §3.10：模型用量累加到本轮（子 agent 的 stream.done 走 subagent.trace 不进来）
+                if ty == "stream.done" {
+                    if let Some(rid) = active_round.as_ref() {
+                        if let Some(mut r) = self.store.round_by_id(&ws, rid) {
+                            r.tokens_in += payload["usage_in"].as_u64().unwrap_or(0);
+                            r.tokens_out += payload["usage_out"].as_u64().unwrap_or(0);
+                            let _ = self.store.upsert_round(r);
+                        }
+                    }
+                    return;
+                }
                 match ty {
                     "subagent.spawn" => {
                         if let Some(rid) = active_round.as_ref() {
@@ -1444,6 +1455,17 @@ impl Runtime {
                     .filter(|s| s["workspace"].as_str() == Some(p.workspace_path.as_str()))
                     .count();
                 let mut v = serde_json::to_value(p).unwrap_or(Value::Null);
+                // v2 §3.10 成本：近 7 天轮次 / token（所有已收口轮，含 skipped 不计 token）
+                let since7 = now_ms() - 7 * 86_400_000;
+                let stats = self.store.rounds_of(&p.workspace_id).into_iter().fold(
+                    (0u32, 0u64, 0u64, 0u64),
+                    |acc, r| {
+                        if r.started_at < since7 {
+                            return acc;
+                        }
+                        (acc.0 + 1, acc.1 + r.tokens_in, acc.2 + r.tokens_out, acc.3 + r.queued_ms as u64)
+                    },
+                );
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("sessionCount".into(), json!(session_count));
                     obj.insert(
@@ -1453,6 +1475,27 @@ impl Runtime {
                     obj.insert(
                         "isRepo".into(),
                         json!(ws.and_then(|w| w["isRepo"].as_bool()).unwrap_or(false)),
+                    );
+                    obj.insert(
+                        "cost7d".into(),
+                        json!({
+                            "rounds": stats.0,
+                            "tokensIn": stats.1,
+                            "tokensOut": stats.2,
+                            "queuedMs": stats.3,
+                        }),
+                    );
+                    // v2 §5.2 提案全景漏斗（供左栏/全览汇总；全览页另从 state 算）
+                    let st = self.store.read_state(&p.workspace_id);
+                    obj.insert(
+                        "funnel".into(),
+                        json!({
+                            "opportunities": st.opportunities.iter().filter(|o| !matches!(o.status.as_str(), "rejected" | "archived" | "superseded")).count(),
+                            "confirmed": st.opportunities.iter().filter(|o| o.confirmed_rounds > 0 && !matches!(o.status.as_str(), "rejected" | "archived" | "superseded")).count(),
+                            "proposals": st.proposals.iter().filter(|x| matches!(x.status.as_str(), "draft" | "shaping" | "reviewing")).count(),
+                            "final": st.proposals.iter().filter(|x| x.status == "final").count(),
+                            "decided": self.store.list_decisions(&p.workspace_id).iter().filter(|d| matches!(d.status.as_str(), "resolved" | "deferred")).count(),
+                        }),
                     );
                 }
                 v
@@ -2480,10 +2523,18 @@ mod tests {
         rt.dispatch(&json!({"type": "subagent.trace", "session_id": "sess_s", "sub_id": "agent-1",
             "item": {"kind": "tool_call", "call_id": "c1", "tool": "read_file", "args_masked": "{}", "risk": "low"}}));
         rt.dispatch(&json!({"type": "tool.call", "session_id": "sess_s", "call_id": "c2", "tool": "evolution_context", "args": "{}", "risk": "low"}));
+        // v2 §3.10：stream.done 累加 token 到本轮；非本项目会话不计
+        rt.dispatch(&json!({"type": "stream.done", "session_id": "sess_other", "usage_in": 999, "usage_out": 999}));
+        rt.dispatch(&json!({"type": "stream.done", "session_id": "sess_s", "finish": "tool_calls", "usage_in": 1200, "usage_out": 300, "cached_tokens": 100}));
+        rt.dispatch(&json!({"type": "stream.done", "session_id": "sess_s", "finish": "stop", "usage_in": 800, "usage_out": 200}));
+        let r = rt.store.round_by_id("ws-s", "er-s").unwrap();
+        assert_eq!(r.tokens_in, 2000);
+        assert_eq!(r.tokens_out, 500);
         let kinds = emitted.lock().unwrap().clone();
         assert_eq!(
             kinds,
-            vec!["agent_spawned", "agent_joined", "trace", "trace"]
+            vec!["agent_spawned", "agent_joined", "trace", "trace"],
+            "stream.done 不转发"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

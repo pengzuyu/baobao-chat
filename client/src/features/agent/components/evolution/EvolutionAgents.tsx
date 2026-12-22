@@ -3,7 +3,7 @@
  * trace 来自 store（仅当前项目，环形 500）；text/reasoning 段用 MarkdownText，tool 行列摘要。
  */
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Empty, Space, Tag, Typography } from 'antd';
 import { Bot, Terminal } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
@@ -12,35 +12,80 @@ import type { EvolutionDetail, RoundAgent, RoundRecord, TraceItem } from '../../
 import { EvoCard, StatusTag, clip, fmtDuration, fmtTime } from './shared';
 
 /** 子 agent 状态：所在轮未收口=执行中；收口后按 ok（壳 spawn 时先记 true，join 回填真实结果） */
-function AgentCard({ a, roundFinished }: { a: RoundAgent; roundFinished: boolean }) {
+function AgentCard({ a, roundFinished, evidence }: { a: RoundAgent; roundFinished: boolean; evidence: string[] }) {
   const state = !roundFinished ? 'running' : a.ok ? 'ok' : 'failed';
+  const [open, setOpen] = useState(false);
   return (
     <div
       data-testid={`evolution-agent-${a.runId}`}
       style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px', minWidth: 0 }}
     >
-      <Space size={6} wrap>
-        <Bot size={13} />
-        <Typography.Text strong style={{ fontSize: 13 }}>{a.role || a.kind}</Typography.Text>
-        <Tag>{a.kind}</Tag>
-        {state === 'running' ? (
-          <Tag color="processing">执行中</Tag>
-        ) : state === 'ok' ? (
-          <Tag color="green">完成</Tag>
-        ) : (
-          <Tag color="red">失败</Tag>
-        )}
-        {roundFinished && a.durationMs ? (
-          <Typography.Text type="secondary" style={{ fontSize: 11 }}>{fmtDuration(a.durationMs)}</Typography.Text>
+      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <Space size={6} wrap>
+            <Bot size={13} />
+            <Typography.Text strong style={{ fontSize: 13 }}>{a.role || a.kind}</Typography.Text>
+            <Tag>{a.kind}</Tag>
+            {state === 'running' ? (
+              <Tag color="processing">执行中</Tag>
+            ) : state === 'ok' ? (
+              <Tag color="green">完成</Tag>
+            ) : (
+              <Tag color="red">失败</Tag>
+            )}
+            {roundFinished && a.durationMs ? (
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>{fmtDuration(a.durationMs)}</Typography.Text>
+            ) : null}
+            {evidence.length ? (
+              <Typography.Link style={{ fontSize: 11 }} onClick={() => setOpen((v) => !v)} data-testid={`evolution-agent-${a.runId}-toggle`}>
+                {open ? '收起证据' : `证据 ${evidence.length}`}
+              </Typography.Link>
+            ) : null}
+          </Space>
+          {a.summary ? (
+            <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 6, marginBottom: 0 }}>
+              {clip(a.summary, 300)}
+            </Typography.Paragraph>
+          ) : null}
+        </div>
+        {open && evidence.length ? (
+          <div data-testid={`evolution-agent-${a.runId}-evidence`} style={{ width: 280, flexShrink: 0, borderLeft: '1px solid rgba(127,127,127,0.2)', paddingLeft: 12 }}>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11, marginBottom: 4 }}>看过的文件（{evidence.length}）</Typography.Text>
+            {evidence.map((p) => (
+              <Typography.Text key={p} code style={{ display: 'block', fontSize: 11, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginBottom: 2 }} title={p}>
+                {p}
+              </Typography.Text>
+            ))}
+          </div>
         ) : null}
-      </Space>
-      {a.summary ? (
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginTop: 6, marginBottom: 0 }}>
-          {clip(a.summary, 300)}
-        </Typography.Paragraph>
-      ) : null}
+      </div>
     </div>
   );
+}
+
+/** v2.2 §5.4 证据列：子 agent 的 read_file/grep_files/glob_files tool_call 参数里的 path/pattern（去重 ≤20） */
+const EVIDENCE_TOOLS = new Set(['read_file', 'grep_files', 'glob_files']);
+const EVIDENCE_MAX = 20;
+export function evidenceOf(trace: TraceItem[], runId: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const t of trace) {
+    if (t.runId !== runId || t.kind !== 'tool_call' || !t.tool || !EVIDENCE_TOOLS.has(t.tool)) continue;
+    // args_masked 是打码后的 JSON 字符串；解析失败/缺字段跳过
+    let args: Record<string, unknown> = {};
+    try {
+      args = JSON.parse(t.argsMasked ?? '') as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const raw = typeof args.path === 'string' ? args.path : typeof args.pattern === 'string' ? args.pattern : '';
+    const v = raw.trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+    if (out.length >= EVIDENCE_MAX) break;
+  }
+  return out;
 }
 
 /** 当前轮 = 最新未完成轮次；无则最近一轮（收口后仍可看上一轮团队） */
@@ -153,7 +198,7 @@ export function EvolutionAgents({ detail }: { detail: EvolutionDetail }) {
         ) : (
           <Space direction="vertical" size={8} style={{ width: '100%' }}>
             {agents.map((a) => (
-              <AgentCard key={a.runId} a={a} roundFinished={round?.finished ?? true} />
+              <AgentCard key={a.runId} a={a} roundFinished={round?.finished ?? true} evidence={evidenceOf(trace, a.runId)} />
             ))}
           </Space>
         )}

@@ -273,6 +273,8 @@ pub struct StateOpportunity {
     pub updated_at: i64,
     /// v2：创建所在轮 id（RT 写；settle 统计本轮新建机会数）
     pub origin_round: Option<String>,
+    /// v2：两轮确认计数（列表漏斗用）
+    pub confirmed_rounds: u32,
 }
 
 /// RT `finish_round` 落的 roundEnd（at/outcome/summary/reason/nextWakeup）

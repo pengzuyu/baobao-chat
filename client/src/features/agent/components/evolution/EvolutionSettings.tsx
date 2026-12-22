@@ -1,25 +1,64 @@
 /**
- * 设置 Tab（D57）：倾向 / 档位 / 模型 / 范围（update_settings）+ 预算只读 + 暂停/恢复/立即唤醒/关闭进化。
+ * 设置 Tab（D57）：倾向 / 档位 / 模型 / 范围（update_settings）+ 预算（只读保护参数 + v2.2 每轮新机会上限可覆盖）
+ * + v2.2 成本卡（近 7 天轮次 / token / 平均耗时 / 排队占比）+ 暂停/恢复/立即唤醒/关闭进化。
  */
 
 import { useEffect, useState } from 'react';
-import { Alert, Input, Popconfirm, Select, Slider, Space, Switch, Typography } from 'antd';
+import { Alert, Checkbox, Input, InputNumber, Popconfirm, Select, Slider, Space, Switch, Typography } from 'antd';
 import { Power } from 'lucide-react';
 import { Button } from '../../../../shared/ui/Button';
 import { useEvolutionStore } from '../../store/evolution';
-import type { EvolutionMode, EvolutionProjectView } from '../../bridge/evolution';
-import { EvoCard, MODE_LABELS, TENDENCY_LABELS, StatusTag } from './shared';
+import type { EvolutionDetail, EvolutionMode } from '../../bridge/evolution';
+import { EvoCard, MODE_LABELS, TENDENCY_LABELS, StatusTag, fmtDuration, fmtTokens } from './shared';
 
 const MARKS = Object.fromEntries(
   Object.entries(TENDENCY_LABELS).map(([k, v]) => [Number(k), { label: v, style: { fontSize: 10 } }]),
 );
 
-export function EvolutionSettings({ project, onChanged }: { project: EvolutionProjectView; onChanged: () => void }) {
+/** v2.2 §5.5 成本：从近 7 天 rounds 累加（只算已收口的轮；skipped 不计耗时） */
+export function costOf(rounds: EvolutionDetail['rounds'], now = Date.now()) {
+  const since = now - 7 * 86_400_000;
+  const recent = rounds.filter((r) => r.startedAt >= since && r.finished && r.finishedAt);
+  const tokensIn = recent.reduce((s, r) => s + (r.tokensIn ?? 0), 0);
+  const tokensOut = recent.reduce((s, r) => s + (r.tokensOut ?? 0), 0);
+  const queuedMs = recent.reduce((s, r) => s + (r.queuedMs ?? 0), 0);
+  const ran = recent.filter((r) => r.outcome !== 'skipped');
+  const runMs = ran.reduce((s, r) => s + Math.max(0, (r.finishedAt ?? r.startedAt) - r.startedAt), 0);
+  return {
+    rounds: recent.length,
+    tokensIn,
+    tokensOut,
+    queuedMs,
+    runMs,
+    avgMs: ran.length ? runMs / ran.length : 0,
+    queuedRatio: runMs + queuedMs > 0 ? queuedMs / (runMs + queuedMs) : 0,
+  };
+}
+
+export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDetail; onChanged: () => void }) {
+  const project = detail.project;
   const updateSettings = useEvolutionStore((s) => s.updateSettings);
   const pause = useEvolutionStore((s) => s.pause);
   const resume = useEvolutionStore((s) => s.resume);
   const wakeNow = useEvolutionStore((s) => s.wakeNow);
   const disable = useEvolutionStore((s) => s.disable);
+
+  const budget = detail.budget;
+  const [customOpps, setCustomOpps] = useState<boolean>(budget?.customized ?? false);
+  const [maxOpps, setMaxOpps] = useState<number>(budget?.maxNewOpportunitiesPerRound ?? 0);
+  // 壳刷新（事件）回写 budget 时同步（用户未改动时才回填）
+  const [oppBaseline, setOppBaseline] = useState({ customized: budget?.customized ?? false, max: budget?.maxNewOpportunitiesPerRound ?? 0 });
+  useEffect(() => {
+    const next = { customized: budget?.customized ?? false, max: budget?.maxNewOpportunitiesPerRound ?? 0 };
+    if (customOpps === oppBaseline.customized && maxOpps === oppBaseline.max) {
+      setCustomOpps(next.customized);
+      setMaxOpps(next.max);
+    }
+    setOppBaseline(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [budget?.customized, budget?.maxNewOpportunitiesPerRound]);
+  const oppsDirty = customOpps !== oppBaseline.customized || (customOpps && maxOpps !== oppBaseline.max);
+  const cost = costOf(detail.rounds);
 
   const [tendency, setTendency] = useState<number>(project.tendency ?? 3);
   const [mode, setMode] = useState<EvolutionMode>(project.mode ?? 'auto-edit');
@@ -84,6 +123,7 @@ export function EvolutionSettings({ project, onChanged }: { project: EvolutionPr
         model: model.trim() ? model.trim() : null,
         externalResearch,
         sessionHistory,
+        ...(oppsDirty ? { maxNewOpportunitiesPerRound: customOpps ? maxOpps : null } : {}),
       });
       setSavedAt(Date.now());
       onChanged();
@@ -106,7 +146,7 @@ export function EvolutionSettings({ project, onChanged }: { project: EvolutionPr
           <Space size={6}>
             <StatusTag status={project.status} />
             {savedAt && !dirty ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>已保存</Typography.Text> : null}
-            <Button variant="primary" size="small" loading={busy} disabled={!dirty} onClick={() => void save()}>
+            <Button variant="primary" size="small" loading={busy} disabled={!dirty && !oppsDirty} onClick={() => void save()}>
               保存
             </Button>
           </Space>
@@ -147,13 +187,59 @@ export function EvolutionSettings({ project, onChanged }: { project: EvolutionPr
             </Space>
           </div>
           <div>
-            <Typography.Text strong>预算（保护参数，只读）</Typography.Text>
+            <Typography.Text strong>预算（保护参数）</Typography.Text>
             <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 2 }}>
               单轮最长 {project.budget?.maxMinutesPerRound ?? 60} 分钟 ·
               待决策达 {project.budget?.maxPendingDecisions ?? 6} 条时负责人不再新建决策
             </Typography.Text>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12 }} data-testid="evolution-budget-view">
+              每轮新机会 ≤ {budget?.maxNewOpportunitiesPerRound ?? '—'} · 每轮子 agent ≤ {budget?.maxSubagentsPerRound ?? '—'} · 好奇心配额 {budget?.curiosityQuota ?? '—'}
+            </Typography.Text>
+            {budget ? (
+              <Space size={8} style={{ marginTop: 4 }} data-testid="evolution-budget-override">
+                <Checkbox checked={customOpps} onChange={(e) => setCustomOpps(e.target.checked)} disabled={busy}>
+                  <Typography.Text style={{ fontSize: 13 }}>自定义每轮新机会上限</Typography.Text>
+                </Checkbox>
+                <InputNumber
+                  min={0}
+                  max={10}
+                  size="small"
+                  value={maxOpps}
+                  disabled={busy || !customOpps}
+                  onChange={(v) => setMaxOpps(typeof v === 'number' ? v : 0)}
+                />
+              </Space>
+            ) : null}
           </div>
         </Space>
+      </EvoCard>
+
+      <EvoCard title="成本（近 7 天）" testId="evolution-cost-card">
+        <Space size={24} wrap>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11 }}>轮次</Typography.Text>
+            <Typography.Text strong data-testid="evolution-cost-rounds">{cost.rounds}</Typography.Text>
+          </div>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11 }}>Token 入 / 出</Typography.Text>
+            <Typography.Text strong data-testid="evolution-cost-tokens">
+              {fmtTokens(cost.tokensIn)} / {fmtTokens(cost.tokensOut)}
+            </Typography.Text>
+          </div>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11 }}>平均每轮耗时</Typography.Text>
+            <Typography.Text strong data-testid="evolution-cost-avg">{cost.avgMs ? fmtDuration(cost.avgMs) : '—'}</Typography.Text>
+          </div>
+          <div>
+            <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11 }}>排队占比</Typography.Text>
+            <Typography.Text strong data-testid="evolution-cost-queued">
+              {cost.queuedMs > 0 ? `${Math.round(cost.queuedRatio * 100)}%` : '—'}
+            </Typography.Text>
+          </div>
+        </Space>
+        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 11, marginTop: 6 }}>
+          排队=因全局并发上限（同时最多 2 个项目运行）等待的时间，占总时长比例
+        </Typography.Text>
       </EvoCard>
 
       <EvoCard title="运行控制" testId="evolution-controls-card">

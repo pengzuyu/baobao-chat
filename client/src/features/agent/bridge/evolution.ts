@@ -52,8 +52,9 @@ export type RoundOutcome =
   | 'rejected'
   | 'waiting_decision'
   | 'blocked'
-  | 'failed';
-export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init';
+  | 'failed'
+  | 'skipped';
+export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck';
 
 export interface NextWakeup {
   /** after=相对间隔落成的绝对时间 / at=指定时刻 / on_decision=等决策 */
@@ -94,6 +95,10 @@ export interface EvolutionProjectView {
   activeRoundId: string | null;
   activeSessionId: string | null;
   attention: { pendingDecisions: number; finalProposals: number };
+  /** v2.2 近 7 天成本（壳侧从 rounds.jsonl 累加；列表行粗算，可缺） */
+  cost7d?: { rounds: number; tokensIn: number; tokensOut: number; queuedMs: number };
+  /** v2.2 提案全景漏斗（列表行粗算，可缺；全览页用 detail 重算） */
+  funnel?: { opportunities: number; confirmed: number; proposals: number; final: number; decided: number };
   /** 保护参数（壳 project.json 透传；可缺） */
   budget?: { maxMinutesPerRound: number; maxPendingDecisions: number };
   /** 以下三项来自 workspace.list（列表用，可缺） */
@@ -128,6 +133,14 @@ export interface RoundRecord {
   finished: boolean;
   nextWakeup: NextWakeup | null;
   agents: RoundAgent[];
+  /** v2：本轮是否有可见成果（壳 settle 时算，不信任模型自报） */
+  visibleOutcome?: boolean;
+  /** v2：本轮新建机会数（预算用） */
+  newOpportunities?: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  /** v2：因全局并发上限排队等待的时长 */
+  queuedMs?: number;
 }
 
 export interface Opportunity {
@@ -243,12 +256,24 @@ export interface EvolutionDocs {
   roadmap: string;
 }
 
+export interface EvolutionBudget {
+  maxMinutesPerRound: number;
+  maxPendingDecisions: number;
+  maxNewOpportunitiesPerRound: number;
+  /** v2.2：true=用户已覆盖 maxNewOpportunitiesPerRound */
+  customized: boolean;
+  maxSubagentsPerRound: number;
+  curiosityQuota: number;
+}
+
 export interface EvolutionDetail {
   project: EvolutionProjectView;
   state: EvolutionState;
   decisions: Decision[];
   rounds: RoundRecord[];
   docs: EvolutionDocs;
+  /** v2.2 预算视图（倾向推导值 + 用户覆盖标记；旧壳可缺） */
+  budget?: EvolutionBudget;
 }
 
 export type EvolutionEventKind =
@@ -256,6 +281,7 @@ export type EvolutionEventKind =
   | 'round_started'
   | 'round_finished'
   | 'decision_changed'
+  | 'proposal_changed'
   | 'agent_spawned'
   | 'agent_joined'
   | 'trace';
@@ -347,6 +373,8 @@ export interface EvolutionSettingsInput {
   model?: string | null;
   externalResearch?: boolean;
   sessionHistory?: boolean;
+  /** v2.2：数字=覆盖每轮新建机会上限 / null=恢复按倾向推导 / 不传=不动 */
+  maxNewOpportunitiesPerRound?: number | null;
 }
 
 // 壳侧 evolution_update_settings 收 input:{workspaceId,…}；model 传 null=恢复默认模型

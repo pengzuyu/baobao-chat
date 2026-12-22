@@ -169,7 +169,6 @@ export function EvolutionPage() {
       return <Alert type="warning" showIcon message="项目不存在或已被移除" style={{ margin: 24 }} />;
     }
     const current = currentOfUrl;
-    const p = current.project;
 
     const items = [
       {
@@ -179,6 +178,7 @@ export function EvolutionPage() {
           <EvolutionOverview
             detail={current}
             onOpenDecisions={() => setTab('decisions')}
+            onOpenTab={(t) => setTab(t)}
             onOpenProposal={(id) => {
               const next = new URLSearchParams(searchParams);
               next.set('tab', 'proposals');
@@ -209,7 +209,7 @@ export function EvolutionPage() {
       { key: 'agents', label: 'Agent 团队', children: <EvolutionAgents detail={current} /> },
       { key: 'rounds', label: '进化记录', children: <EvolutionRounds detail={current} /> },
       { key: 'knowledge', label: '项目知识', children: <EvolutionKnowledge detail={current} /> },
-      { key: 'settings', label: '设置', children: <EvolutionSettings project={p} onChanged={() => void reload()} /> },
+      { key: 'settings', label: '设置', children: <EvolutionSettings detail={current} onChanged={() => void reload()} /> },
     ];
     return (
       <Tabs

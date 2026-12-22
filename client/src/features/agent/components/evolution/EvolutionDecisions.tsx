@@ -61,6 +61,7 @@ function DecisionCard({ workspaceId, d }: { workspaceId: string; d: Decision }) 
               role="button"
               tabIndex={0}
               data-testid={`evolution-decision-option-${i}`}
+              data-picked={picked ? '1' : undefined}
               onClick={() => setChoice(i)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') setChoice(i);

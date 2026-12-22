@@ -6,7 +6,10 @@
  * 2026-11-25：Agent 设置/MCP 服务两页自设置域迁入（/agent/settings、/agent/mcp）。
  * 2026-12-22：「插件」项带可更新数红点（usePluginUpdateCount，与插件页卡片同一判定）。
  * D57（2026-12-21）：「项目进化」项插在工作台与定时任务之间，label 带「实验」Tag，
- * 全部项目待决策数 >0 时包 Badge 角标（usePendingDecisionTotal）。
+ * 待决策数 >0 时包 Badge 角标（usePendingDecisionTotal）。
+ * v2.2（2026-12-28）：角标改为 Σ 待决策 + Σ 待定夺提案（usePendingAttention），且
+ * evolution://event 订阅提到 store 模块级（ensureEvolutionEventSubscription，本栏挂载时调）——
+ * 不再依赖用户进过进化页。
  */
 
 import { useEffect } from 'react';
@@ -16,7 +19,7 @@ import { Badge, Menu, Tag, theme } from 'antd';
 import type { MenuProps } from 'antd';
 import { Bot, CalendarClock, Orbit, Plug, Puzzle, SlidersHorizontal } from 'lucide-react';
 import { usePluginUpdateCount } from '../../eco/ui/viewRegistry';
-import { useEvolutionStore, usePendingDecisionTotal } from '../store/evolution';
+import { ensureEvolutionEventSubscription, useEvolutionStore, usePendingAttention } from '../store/evolution';
 
 const TABS = [
   { to: '/agent', icon: Bot, label: '工作台' },
@@ -33,12 +36,13 @@ export function AgentSubNav() {
   const { token } = theme.useToken();
   // 「插件」可更新数红点（2026-12-22）：与插件页卡片同一判定，0 / 取不到不渲染
   const pluginUpdates = usePluginUpdateCount();
-  // D57「项目进化」：全部项目待决策数（0 不包 Badge）
-  const pendingTotal = usePendingDecisionTotal();
-  // 角标数据源：进任何 Agent 页都拉一次列表（否则没进过进化页时角标恒 0）；
-  // 后续增量靠 evolution://event——订阅在进化页内，角标只在列表已有数据时准确
+  // D57「项目进化」：Σ 待决策 + Σ 待定夺提案（0 不包 Badge）
+  const pendingTotal = usePendingAttention();
+  // 角标数据源：进任何 Agent 页都拉一次列表，并把事件订阅装到 store 模块级（幂等）——
+  // 此后增量靠 evolution://event 实时刷新，与是否进过进化页无关
   const loadEvolutionList = useEvolutionStore((s) => s.loadList);
   useEffect(() => {
+    ensureEvolutionEventSubscription();
     void loadEvolutionList();
   }, [loadEvolutionList]);
 
