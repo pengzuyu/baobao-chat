@@ -128,9 +128,13 @@ export function ContactsPage() {
     return memo;
   }, [deptIndex, grouped]);
 
-  // 树首载：默认全展开（部门量小；「看一看都有谁」是本页主诉求）
+  // 树首载：默认全展开（部门量小；「看一看都有谁」是本页主诉求）。
+  // 根节点 dept-root 必须显式在受控集合里：rc-tree 的 defaultExpandParent 只在首渲染替
+  // 我们补父链，一旦 expandedKeys 引用变化（任意重渲，例如拖分界条）就重新 sync 成传入
+  // 集合——缺根就是整棵树塌成「全公司」一行（2026-12-22 报修「调宽度后重新加载并折叠」）。
   useEffect(() => {
-    if (tree.data) setExpanded(new Set([...deptIndex.byId.keys()].map(deptDomId).concat(deptDomId('ungrouped'))));
+    if (tree.data)
+      setExpanded(new Set(['root', ...deptIndex.byId.keys()].map(deptDomId).concat(deptDomId('ungrouped'))));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree.data]);
 

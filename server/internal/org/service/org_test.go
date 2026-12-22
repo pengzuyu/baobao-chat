@@ -4,6 +4,7 @@ package orgservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -182,6 +183,50 @@ func TestDirectoryUsers(t *testing.T) {
 		t.Fatalf("未分组+首字母 ww 应王五: %+v", ungQ)
 	}
 	_ = ww
+}
+
+// TestDirectoryUsersAllUsersBeyondRepoPageLimit 通讯录全量拉齐：repo.ListUsers 的
+// LimitOrDefault 把超界值（>100）归一成 20，service 必须自己按 id cursor 翻页取完——
+// 否则全公司只有 20 个用户进候选、next_cursor 也随之恒空（2026-12-22 报修「通讯录
+// 只显示 20 人」）。
+func TestDirectoryUsersAllUsersBeyondRepoPageLimit(t *testing.T) {
+	r := orgrepo.NewMemory()
+	ctx := context.Background()
+	const total = 25
+	for i := 0; i < total; i++ {
+		emp := fmt.Sprintf("emp%02d", i)
+		if _, err := r.CreateUser(ctx, orgapi.User{TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: emp, DisplayName: emp, Status: 1}); err != nil {
+			t.Fatalf("建用户失败: %v", err)
+		}
+	}
+	svc := New(r)
+
+	// 一页足够（limit=50）：25 人全回且无下一页
+	all, next, err := svc.DirectoryUsers(ctx, 1, DirectoryFilter{Limit: 50})
+	if err != nil {
+		t.Fatalf("列表失败: %v", err)
+	}
+	if len(all) != total || next != "" {
+		t.Fatalf("应一次回全部 %d 人且无下一页: got=%d next=%q", total, len(all), next)
+	}
+
+	// 首页 20 条：按工号升序 cursor 翻页能拿齐（升序首行 emp00、末行 emp24）
+	seen := 0
+	cursor := ""
+	for i := 0; i < 10; i++ {
+		page, nx, perr := svc.DirectoryUsers(ctx, 1, DirectoryFilter{Limit: 20, Cursor: cursor})
+		if perr != nil {
+			t.Fatalf("翻页失败: %v", perr)
+		}
+		seen += len(page)
+		if nx == "" {
+			break
+		}
+		cursor = nx
+	}
+	if seen != total {
+		t.Fatalf("翻页应拿齐 %d 人: got=%d", total, seen)
+	}
 }
 
 // TestDirectoryUserByUID me/user_get 工具底座：按 uid 取通讯录行（org_path 按主

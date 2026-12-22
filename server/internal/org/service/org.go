@@ -207,6 +207,9 @@ type DirectoryFilter struct {
 	Limit     int
 }
 
+// userPageSize 全量拉用户时每页条数（orgapi.UserListFilter.LimitOrDefault 的归一上限）
+const userPageSize = 100
+
 // deptMeta 部门 id→名字/父链（org_path 计算用；flattenDepts 的展平产物）
 type deptMeta struct {
 	name   string
@@ -317,9 +320,23 @@ func (s *Service) directory(ctx context.Context, tenantID int64, f DirectoryFilt
 	q := strings.ToLower(strings.TrimSpace(f.Q))
 	cursor := strings.TrimSpace(f.Cursor)
 
-	users, _, err := s.repo.ListUsers(ctx, orgapi.UserListFilter{TenantID: tenantID, Status: orgapi.UserStatusActive, Limit: 5000})
-	if err != nil {
-		return nil, "", err
+	// 用户全量拉齐：UserListFilter.LimitOrDefault 的超界归一是 20（>100/<=0 → 20），
+	// 早先这里一次传 Limit: 5000 被归一成 20——全公司只有 20 个用户进候选，翻页
+	// next_cursor 也随之恒空（2026-12-22 报修「通讯录只显示 20 人」）。按仓的 id
+	// cursor 翻页取完，每页取归一上限 100。
+	users := make([]orgapi.User, 0, 256)
+	for idCursor := ""; ; {
+		rows, more, err := s.repo.ListUsers(ctx, orgapi.UserListFilter{
+			TenantID: tenantID, Status: orgapi.UserStatusActive, Cursor: idCursor, Limit: userPageSize,
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		users = append(users, rows...)
+		if !more || len(rows) == 0 {
+			break
+		}
+		idCursor = rows[len(rows)-1].ID
 	}
 
 	// 部门 id→名字/父链（ListTree 嵌套树展平，一次深度遍历）
