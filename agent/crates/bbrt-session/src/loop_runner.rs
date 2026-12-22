@@ -4525,6 +4525,8 @@ fn to_chat_messages(
             image_rank.insert(i, image_rounds);
         }
     }
+    // 已声明的调用 id（assistant 轮 tool_calls 里出现过的）：工具结果必须有归属
+    let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut msgs = vec![ChatMessage {
         role: "system".into(),
         // [技能] 段（10 篇 §4.5 命中注入；此前 Assembled.skills 组装后被丢弃——补消费）
@@ -4557,21 +4559,24 @@ fn to_chat_messages(
                 content,
                 tool_calls,
                 thinking,
-            } => msgs.push(ChatMessage {
-                role: "assistant".into(),
-                content: content.as_str().into(),
-                tool_calls: tool_calls
-                    .iter()
-                    .map(|t| ToolCallMsg {
-                        id: t.id.clone(),
-                        name: t.name.clone(),
-                        arguments: replay_arguments(&t.arguments),
-                    })
-                    .collect(),
-                tool_call_id: None,
-                // 思考原样回传（2026-12-05）：上游给过什么就回什么，逐字节不改
-                reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
-            }),
+            } => {
+                declared.extend(tool_calls.iter().map(|t| t.id.clone()));
+                msgs.push(ChatMessage {
+                    role: "assistant".into(),
+                    content: content.as_str().into(),
+                    tool_calls: tool_calls
+                        .iter()
+                        .map(|t| ToolCallMsg {
+                            id: t.id.clone(),
+                            name: t.name.clone(),
+                            arguments: replay_arguments(&t.arguments),
+                        })
+                        .collect(),
+                    tool_call_id: None,
+                    // 思考原样回传（2026-12-05）：上游给过什么就回什么，逐字节不改
+                    reasoning_content: (!thinking.is_empty()).then(|| thinking.clone()),
+                });
+            }
             // 压缩摘要轮（2026-12-06）：一条 user 角色消息（说明 + 摘要正文 + 逐字
             // 锚点 + 结束标记，见 bbrt_context::compaction_message）。它不是用户输入，
             // 但只能是 user 角色——放 system 会破坏缓存前缀，放 assistant 会让模型
@@ -4586,15 +4591,38 @@ fn to_chat_messages(
             // 归属 id = 裸调用 id：须与 assistant.tool_calls[].id 逐字相等（严格
             // 上游校验）。此前写成「工具名:调用 id」——当时网关把整个字段丢弃、
             // 上游从没见过；工具名现在随 tool_calls 的 name 可见，不必再前缀
+            // 无主的工具结果（后台探查/专家的注入轮〔inject_bg_join，call_id
+            // 形如 `fanout-3`〕、压缩或装填把 assistant 轮挤掉的截断）：严格上游
+            // （OpenAI 系，含 Responses 转发的 heaven）以「No tool call found for
+            // function call output with call_id …」整轮 400，且此后该会话每轮都
+            // 失败。补一条空正文的 assistant 把调用 id 声明出来，结果才有归属；
+            // 宽松上游（GLM/DeepSeek）对这个形态同样照收
             Round::Tool {
-                call_id, summary, ..
-            } => msgs.push(ChatMessage {
-                role: "tool".into(),
-                content: summary.as_str().into(),
-                tool_calls: vec![],
-                tool_call_id: Some(call_id.clone()),
-                reasoning_content: None,
-            }),
+                call_id,
+                name,
+                summary,
+            } => {
+                if declared.insert(call_id.clone()) {
+                    msgs.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: String::new().into(),
+                        tool_calls: vec![ToolCallMsg {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: "{}".into(),
+                        }],
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    });
+                }
+                msgs.push(ChatMessage {
+                    role: "tool".into(),
+                    content: summary.as_str().into(),
+                    tool_calls: vec![],
+                    tool_call_id: Some(call_id.clone()),
+                    reasoning_content: None,
+                });
+            }
         }
     }
     msgs
@@ -5110,6 +5138,65 @@ mod tests {
             "{wire}"
         );
         assert!(!wire.contains("reasoningContent"), "{wire}");
+    }
+
+    /// 无主的工具结果（后台注入轮 inject_bg_join / 截断把 assistant 挤掉）补一条
+    /// 声明调用 id 的 assistant：严格上游要求 tool_call_id 与某条
+    /// assistant.tool_calls[].id 逐字相等，否则整轮 400——2026-12-22 真机
+    /// gpt-6.3 会话每轮都报「No tool call found for function call output with
+    /// call_id fc_fanout-3」
+    #[test]
+    fn to_chat_messages_pairs_orphan_tool_results() {
+        let history = vec![
+            // 后台探查注入轮：没有对应的 assistant 调用
+            Round::Tool {
+                call_id: "fanout-3".into(),
+                name: "subagent.join".into(),
+                summary: "## 并行子任务结果（后台完成）".into(),
+            },
+            // 正常配对的一组：不再多补
+            Round::Assistant {
+                content: String::new(),
+                tool_calls: vec![ToolCallRecord {
+                    id: "call-1".into(),
+                    name: "read_file".into(),
+                    args_digest: String::new(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                }],
+                thinking: String::new(),
+            },
+            Round::Tool {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                summary: "文件内容".into(),
+            },
+        ];
+        let assembled = bbrt_context::Assembled {
+            system: "sys".into(),
+            skills: String::new(),
+            project: String::new(),
+            memory_index: String::new(),
+            history,
+            est_tokens: 0,
+            truncated: false,
+        };
+        let cache = crate::attachments::ImageCache::default();
+        let vision = crate::attachments::VisionState {
+            cache: &cache,
+            unsupported: false,
+            with_images: true,
+        };
+        let msgs = to_chat_messages(&assembled, &vision);
+        assert_eq!(msgs.len(), 5, "system + 合成 assistant + 结果 + 原组两轮");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].content.text(), "");
+        assert_eq!(msgs[1].tool_calls[0].id, "fanout-3");
+        assert_eq!(msgs[1].tool_calls[0].name, "subagent.join");
+        assert_eq!(msgs[2].role, "tool");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("fanout-3"));
+        assert_eq!(msgs[3].role, "assistant", "已配对的一组不再补合成轮");
+        assert_eq!(msgs[3].tool_calls.len(), 1);
+        assert_eq!(msgs[4].tool_call_id.as_deref(), Some("call-1"));
     }
 
     /// 压缩摘要轮的线上形态（2026-12-06；2026-12-07 定位对齐 hermes）：一条 user 角色
