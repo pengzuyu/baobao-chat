@@ -388,11 +388,13 @@ function useWsLifecycle(): void {
 /**
  * 系统通知点击 → 应用内直达（2026-12-28）：notify 侧只维护 id→目标映射，
  * 路由与工作台会话切换在这里做（必须在 BrowserRouter 内注册）。
+ * 主窗可能隐在托盘（2026-12-29 关闭到托盘）：先把窗口拉到前台再直达，否则导航发生在看不见的窗口里。
  */
 function NotificationActionBridge() {
   const navigate = useNavigate();
   useEffect(() => {
     setNotificationActionHandler((t) => {
+      if (isTauriAvailable()) void invoke('win_show_main').catch(() => {});
       if (t.sessionId) useAgentStore.getState().selectSession(t.sessionId);
       navigate(t.path);
     });

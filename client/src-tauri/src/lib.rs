@@ -26,6 +26,7 @@ pub mod plugin_http;
 pub mod plugin_ui;
 pub mod schedule;
 pub mod screenshot;
+pub mod tray;
 pub mod workspace_root;
 
 use std::sync::{Arc, Mutex};
@@ -74,10 +75,16 @@ async fn http_get_stub(_url: String) -> Result<String, String> {
     Err("尚未实现：等待 Rust 传输引擎接入（02 篇）".into())
 }
 
-/// 最小化主窗口（关闭按钮=最小化到托盘的拦截策略在窗口事件中处理，D01 §3，TODO）
+/// 最小化主窗口（关闭按钮=隐藏到托盘的拦截在 on_window_event 里，见 tray.rs）
 #[tauri::command]
 fn win_minimize(window: tauri::Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
+}
+
+/// 把主窗口拉到前台（2026-12-29 关闭到托盘）：主窗隐在托盘时，系统通知点击等后台态唤起用
+#[tauri::command]
+fn win_show_main(app: tauri::AppHandle) {
+    tray::show_main(&app);
 }
 
 /// 打开 WebView 调试台（2026-11-23 开发者模式）：DevPanel·环境 Tab 按钮触发；
@@ -156,11 +163,7 @@ pub fn run() {
         // （主实例 on_open_url 收到 deep-link://new-url）再进本回调——回调只管把主窗拉前台。
         // 必须先于 deep-link 插件注册
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+            tray::show_main(app);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -202,7 +205,7 @@ pub fn run() {
     // 插件界面资源协议 `bbc-plugin://`（D45 §6.2）：只读、不是 IPC 命令、不受 capabilities
     // 管辖；须在 setup 之前挂上。入口 HTML 由主窗口取文本后以 srcdoc 注入
     builder = crate::plugin_ui::register(builder);
-    builder
+    let app = builder
         .setup(|app| {
             // TEMP 排错仪表（2026-11-11 泵静默死亡排查，验收后移除）：任意线程 panic
             // 落 stderr（tauri dev 日志）——事件泵线程 panic 后进程不死但事件全断
@@ -275,6 +278,8 @@ pub fn run() {
             // 壳侧告警落盘（此前全走 eprintln——装包版 stderr 不落文件，装配降级
             // 原因无处可看）：此后 hlog! 追加到与 RT 同一个 bbrt.log，带 [host] 前缀
             host_log::init(data_dir.clone());
+            // 系统托盘（2026-12-29 关闭到托盘）：就绪后主窗关闭才改为隐藏（tray.rs）
+            tray::setup(app.handle());
             // 外部智能体接入面（D30 批1）：ExtHub 先建——emit 闭包 fan-out
             // （WebView + ExtHub.dispatch 任务状态机）+ 命令层防环查询共用
             let hub = Arc::new(ext_agent::ExtHub::new());
@@ -360,6 +365,7 @@ pub fn run() {
             deeplink_auth_req_clear,
             http_get_stub,
             win_minimize,
+            win_show_main,
             open_devtools,
             // 开机自启（2026-12-09）：三平台原生登录项（autostart.rs）
             autostart::sys_get_autostart,
@@ -495,18 +501,41 @@ pub fn run() {
             screenshot::shot_set_hotkey,
             screenshot::shot_reset_hotkey
         ])
-        .on_window_event(|window, event| {
-            // 截图覆盖窗被系统/快捷键直接关掉（Alt+F4、⌘Q 之外的窗口关闭路径）时主窗
-            // 得回来——shot_finish/shot_cancel 正常路径已各自恢复，这里兜底
-            if window.label() != "screenshot" {
-                return;
+        .on_window_event(|window, event| match event {
+            // 主窗关闭=隐藏到托盘（托盘就绪才拦截，D01 §3）：Agent 会话/定时任务照常跑，
+            // 真退出走托盘菜单「退出」/ macOS ⌘Q
+            tauri::WindowEvent::CloseRequested { api, .. }
+                if window.label() == "main" && tray::close_to_tray() =>
+            {
+                api.prevent_close();
+                let _ = window.hide();
             }
-            if let tauri::WindowEvent::Destroyed = event {
+            // 截图覆盖窗被系统/快捷键直接关掉（Alt+F4、⌘Q 之外的窗口关闭路径）时主窗
+            // 得回来——shot_finish/shot_cancel 正常路径已各自恢复，这里兜底；主窗截图前
+            // 本就隐在托盘则不拉出来
+            tauri::WindowEvent::Destroyed
+                if window.label() == "screenshot" && screenshot::main_was_visible() =>
+            {
                 if let Some(main) = window.app_handle().get_webview_window("main") {
                     let _ = main.show();
                 }
             }
+            _ => {}
         })
-        .run(context)
+        .build(context)
         .expect("Tauri 应用启动失败");
+    app.run(|app, event| {
+        // macOS 点 Dock 图标（主窗已隐藏到托盘）→ 拉回主窗；有可见窗口时系统自己处理。
+        // Windows/Linux 无此事件：Dock 角色由单实例插件（再点图标=第二实例转发）承担
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } = event
+        {
+            tray::show_main(app);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app, event);
+    });
 }

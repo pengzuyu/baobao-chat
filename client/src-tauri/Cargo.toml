@@ -21,7 +21,8 @@ tauri-build = { version = "2", features = [] }
 # scope 运行时经 dialog 授权 + asset_grants 落盘恢复（tauri.conf.json assetProtocol）
 # macos-private-api（2026-12-09 截图）：透明覆盖窗在 macOS 依赖 WKWebView 私有 API
 # （tauri.conf.json app.macOSPrivateApi 对应）
-tauri = { version = "2", features = ["devtools", "protocol-asset", "macos-private-api"] }
+# tray-icon（2026-12-29 关闭到托盘）：系统托盘图标+菜单，主窗关闭只隐藏、托盘「退出」才真退
+tauri = { version = "2", features = ["devtools", "protocol-asset", "macos-private-api", "tray-icon"] }
 # 外链一律走系统浏览器（D01 §10），Tauri 2 官方 opener 插件
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"

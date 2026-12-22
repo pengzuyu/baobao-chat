@@ -32,6 +32,7 @@
 //! 那一屏），跨屏选区不做（与微信/QQ 行为一致）。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use arboard::{Clipboard, ImageData};
@@ -122,6 +123,14 @@ static FULL_IMG: Mutex<Option<RgbaImage>> = Mutex::new(None);
 /// 512KB 送：全屏画笔标注层可达数 MB，一次 invoke 走 WKWebView postMessage 大字符串有
 /// 被静默丢弃的先例（表现为「点完成没反应」）
 static CHUNKS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// 截图开始时主窗是否可见（2026-12-29 关闭到托盘）：主窗隐在托盘时经全局快捷键截图
+/// （给别的应用贴图），收尾不再把它拉出来——只在截图前可见时恢复 show+focus
+static MAIN_WAS_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+/// 主窗在本轮截图开始前是否可见（lib.rs 覆盖窗被系统直接关掉时的兜底恢复同用）
+pub fn main_was_visible() -> bool {
+    MAIN_WAS_VISIBLE.load(Ordering::Relaxed)
+}
 
 fn with_session<R>(f: impl FnOnce(&mut Option<serde_json::Value>) -> R) -> R {
     let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
@@ -133,6 +142,15 @@ fn with_session<R>(f: impl FnOnce(&mut Option<serde_json::Value>) -> R) -> R {
 /// （见 shot_cancel / shot_finish 的 close_overlay）。async 命令：抓屏 50-200ms 不占主线程
 #[tauri::command(async)]
 pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
+    let main_win = app.get_webview_window("main");
+    // 先记主窗可见性再动任何窗口：下面关残留覆盖窗会走 Destroyed 兜底，那里要读本轮的值
+    MAIN_WAS_VISIBLE.store(
+        main_win
+            .as_ref()
+            .map(|w| w.is_visible().unwrap_or(true))
+            .unwrap_or(true),
+        Ordering::Relaxed,
+    );
     if let Some(w) = app.get_webview_window(WIN_LABEL) {
         let _ = w.close();
     }
@@ -147,8 +165,8 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
     // 上一版 hide→抓屏→show：show 回来在真机不是立即可见（「应用在截图开始就隐藏、左键
     // 拖动后才显示回来」2026-12-28 两端报修）。排除失败（Win10 2004 以下不支持
     // WDA_EXCLUDEFROMCAPTURE）才回落 hide，抓完 show 回来（覆盖窗 always_on_top 盖在它上面；
-    // 一直隐着本应用会被系统切到后台，覆盖窗拿不到键盘焦点）
-    let main_win = app.get_webview_window("main");
+    // 一直隐着本应用会被系统切到后台，覆盖窗拿不到键盘焦点——主窗本就隐在托盘时另说，
+    // 见 MAIN_WAS_VISIBLE）
     let excluded = match &main_win {
         Some(main) => match set_excluded_from_capture(main, true) {
             Ok(()) => true,
@@ -209,7 +227,7 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
                     "[bbc-shot] 主窗恢复采集失败（{e}）：本窗口在其它录屏/截图软件里将持续不可见，重启应用可恢复"
                 );
             }
-        } else {
+        } else if main_was_visible() {
             let _ = main.show();
         }
     }
@@ -372,9 +390,12 @@ fn close_overlay(app: &AppHandle, window: &tauri::WebviewWindow) {
         let _ = std::fs::remove_file(f);
     }
     let _ = window.close();
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.set_focus();
+    // 主窗只在截图前可见时才拉回来（隐在托盘时截图是给别的应用贴图，别把窗口弹出来）
+    if main_was_visible() {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
     }
 }
 
