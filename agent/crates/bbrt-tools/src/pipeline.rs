@@ -983,6 +983,16 @@ impl ToolExecutor for PipelineExecutor {
         outcome
     }
 
+    /// D57 v2 §3.3：进化项目每轮子 agent 预算（倾向表）；非进化 → None
+    fn evolution_spawn_cap(&self, workspace: &std::path::Path) -> Option<u32> {
+        let ws = workspace.to_path_buf();
+        builtin::evolution::spawn_cap_for(
+            Some(ws.as_path()),
+            self.config.evolution_dir.as_deref(),
+            self.config.store.as_ref(),
+        )
+    }
+
     /// 审批通过后落记忆（§4.2；高危 permanent 由 GrantStore 硬名单拒绝）。
     /// 2026-11-26 读审批化：读工具路由到读授权登记表（once=精确票据 /
     /// session=父目录树；敏感恒精确票据），不走命令级 GrantStore

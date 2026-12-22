@@ -22,8 +22,15 @@
 //! 风险档位：全部 ReadOnly 类别（写入目标=本应用自己的进化状态目录，不是用户文件；
 //! 进化轮次无人值守，FileEdit 档会被自动拒绝）。`read_only` 只给 evolution_context
 //! （子 agent 工具面另整体剔除 evolution_*，见 bbrt_session::subagent）。
-//! 错误码：8002 参数；8030 进化状态不可用/读写失败。
+//! 错误码：8002 参数；8030 进化状态不可用/读写失败，以及 v2 的准入/预算/否决查重拒绝。
+//!
+//! v2 机制修订（D57-v2 §2.1/§2.4/§3.2/§3.3/§3.7/§3.8）：机会 evidence 格式校验、两轮确认制
+//! （confirm 动作 + confirmed_rounds）、倾向硬预算表、否决查重（Jaccard）、决策 severity 例外。
+//! 这些约束依赖壳写的 project.json（activeRoundId / tendency / budget）；测试环境无该文件时
+//! roundId=None、tendency 按 3——不做预算与 confirm 校验。
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -46,10 +53,18 @@ const CONTEXT_DOC_CAP: usize = 12_000;
 const CONTEXT_TOTAL_CAP: usize = 48_000;
 const PROPOSAL_BODY_CAP: usize = 60_000;
 const RESEARCH_NOTE_CAP: usize = 20_000;
-/// 注意力预算（D57 §14）：同项目待决策上限，超过拒建——负责人须合并或自行解决
+/// 注意力预算（D57 §14）：同项目待决策上限，超过拒建——负责人须合并或自行解决；
+/// v2：severity=high 的决策不受此限（§3.8）
 const PENDING_DECISION_CAP: usize = 6;
 const WAKE_MIN_SECS: i64 = 60;
 const WAKE_MAX_SECS: i64 = 30 * 86_400;
+/// 否决查重（§3.7）：新建与已否决事项的 Jaccard 相似度达到此值即拒建
+const REJECT_SIMILARITY: f64 = 0.4;
+/// 上下文「已否决」段最多列多少条
+const REJECTED_LIST_CAP: usize = 30;
+const DECISION_SEVERITIES: &[&str] = &["normal", "high"];
+const DECISION_KINDS: &[&str] = &["direction", "scope", "cost", "risk", "other"];
+const BUDGET_CLASSES: &[&str] = &["goal", "problem", "curiosity"];
 
 const OPPORTUNITY_STATUSES: &[&str] = &[
     "investigating",
@@ -118,6 +133,22 @@ pub struct Opportunity {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    /// v2 两轮确认制（§3.2）：被复核确认的轮次数，≥1 才可升提案（status=proposed）
+    #[serde(default)]
+    pub confirmed_rounds: u32,
+    /// v2：最近一次确认所在 round id——同一轮重复 confirm 不计（幂等）
+    #[serde(default)]
+    pub last_confirmed_round: Option<String>,
+    /// v2：创建所在 round id——「本轮已建数」预算按它统计
+    #[serde(default)]
+    pub origin_round: Option<String>,
+    /// v2 预算归类（§3.3）：goal | problem | curiosity（curiosity 另受好奇心配额约束）
+    #[serde(default = "default_budget_class")]
+    pub budget_class: String,
+}
+
+fn default_budget_class() -> String {
+    "goal".into()
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -181,6 +212,20 @@ pub struct Decision {
     pub created_at: i64,
     #[serde(default)]
     pub resolved_at: Option<i64>,
+    /// v2（§2.4/§3.8）：normal | high——high 不受 pending 上限约束，UI 置顶
+    #[serde(default = "default_severity")]
+    pub severity: String,
+    /// v2（§2.4）：direction | scope | cost | risk | other
+    #[serde(default = "default_decision_kind")]
+    pub kind: String,
+}
+
+fn default_severity() -> String {
+    "normal".into()
+}
+
+fn default_decision_kind() -> String {
+    "other".into()
 }
 
 /// 本轮收尾（evolution_finish_round 写；壳侧在会话 idle 时读取并据此安排下次唤醒）
@@ -250,7 +295,7 @@ fn now_ms() -> i64 {
 }
 
 /// 会话项目目录 → 进化状态目录 `{evolution_dir}/projects/<ws-id>`
-fn project_dir(
+pub(crate) fn project_dir(
     workspace: Option<&Path>,
     evolution_dir: Option<&Path>,
     store: Option<&Arc<Mutex<Store>>>,
@@ -418,6 +463,206 @@ fn next_id(counters: &mut Counters, prefix: &str) -> String {
     format!("{prefix}-{n:03}")
 }
 
+// ── v2 机制：预算 / 否决查重 / evidence 格式 ───────────────────────────────
+
+/// 进化倾向 → 每轮硬预算（§3.3）：(新机会/轮, 子 agent/轮, 好奇心配额)；表外值按 3（平衡）
+pub(super) fn budget_for(tendency: u32) -> (u32, u32, u32) {
+    match tendency {
+        1 => (0, 2, 0),
+        2 => (1, 3, 0),
+        3 => (2, 4, 1),
+        4 => (3, 6, 2),
+        5 => (4, 8, 3),
+        _ => (2, 4, 1),
+    }
+}
+
+/// 壳写的 project.json 里本模块只读的键：当前轮 id（confirm 幂等 / 预算统计）、倾向、
+/// 用户覆盖的新机会上限。文件缺失或解析失败 → None（测试环境/未开启进化）。
+/// D57 v2 §3.3：进化项目每轮子 agent 预算（给 loop_runner 的 spawn 截断用）。
+/// 非进化目录 / 未装配 → None。与壳侧 `store::budget_for` 同表。
+pub(crate) fn spawn_cap_for(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+) -> Option<u32> {
+    let dir = project_dir(workspace, evolution_dir, store).ok()?;
+    let project = read_project_json(&dir)?;
+    let tendency = project.get("tendency").and_then(Value::as_u64).unwrap_or(3) as u32;
+    Some(budget_for(tendency).1)
+}
+
+pub(crate) fn read_project_json(dir: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(dir.join("project.json")).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(&raw).ok()
+}
+
+fn current_round_id(project: Option<&Value>) -> Option<String> {
+    project
+        .and_then(|v| v.get("activeRoundId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 否决查重的分词（§3.7）：英文/数字按 `\w+` 切小写；中文按每 2 个相邻汉字一个 token
+/// （单个孤立汉字丢弃）；长度 <2 的 token 丢弃
+fn tokens(s: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut word = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            word.push(ch);
+            cjk.clear();
+        } else {
+            if word.chars().count() >= 2 {
+                out.insert(word.to_lowercase());
+            }
+            word.clear();
+            if ('一'..='鿿').contains(&ch) {
+                cjk.push(ch);
+                if cjk.len() == 2 {
+                    let t: String = cjk.iter().collect();
+                    out.insert(t);
+                    cjk.remove(0);
+                }
+            } else {
+                cjk.clear();
+            }
+        }
+    }
+    if word.chars().count() >= 2 {
+        out.insert(word.to_lowercase());
+    }
+    out
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.iter().filter(|t| b.contains(*t)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// evidence 合规形态（§2.1）：`路径:行号` / `sess_xxxxxxxx` / `http(s)://` 任一——包含匹配，
+/// 条目可带前后说明文字（「src/a.rs:12 导出后手工 diff」合规）
+fn evidence_ok(item: &str) -> bool {
+    let s = item.trim();
+    if s.contains("http://") || s.contains("https://") {
+        return true;
+    }
+    if let Some(p) = s.find("sess_") {
+        let hex: String = s[p + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        if hex.len() >= 8 {
+            return true;
+        }
+    }
+    // 路径:行号 —— 概念正则 [\w./-]+\.\w+:\d+：扩展名(≥1 字母数字) + ':' + 数字，后不以数字续
+    let bytes: Vec<char> = s.chars().collect();
+    for (i, ch) in bytes.iter().enumerate() {
+        if *ch != ':' {
+            continue;
+        }
+        let mut j = i;
+        while j > 0
+            && (bytes[j - 1].is_alphanumeric() || matches!(bytes[j - 1], '.' | '_' | '/' | '-'))
+        {
+            j -= 1;
+        }
+        // [j, i) 是路径；要求 形如 stem.ext（ext 非空、全字母数字）
+        let path: String = bytes[j..i].iter().collect();
+        let has_ext = path
+            .rfind('.')
+            .map(|d| {
+                d > 0 && d + 1 < path.len() && path[d + 1..].chars().all(|c| c.is_alphanumeric())
+            })
+            .unwrap_or(false);
+        if !has_ext {
+            continue;
+        }
+        let mut k = i + 1;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k > i + 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn evidence_error(bad: &[String]) -> ToolBlock {
+    deny(
+        CODE_ARGS,
+        format!(
+            "evolution_opportunity：evidence 须 ≥1 条且每条可核实，以下 {} 条不合规：{}；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接",
+            bad.len(),
+            bad.iter().map(|b| format!("「{b}」")).collect::<Vec<_>>().join("、")
+        ),
+    )
+}
+
+/// 否决查重（§3.7）：title+problem（机会）/ title+note（提案）与所有已否决事项比对，
+/// Jaccard ≥ REJECT_SIMILARITY 即返回命中的 (id, title)；`explicit` 里列了该 id 则跳过。
+/// 任一侧 token 集为空不比（无可比内容）。
+fn rejected_duplicate_of<'a>(
+    state: &'a State,
+    text_a: &str,
+    text_b: &str,
+    explicit: &[String],
+) -> Option<(&'a str, &'a str)> {
+    let mine = tokens(&format!("{text_a} {text_b}"));
+    if mine.is_empty() {
+        return None;
+    }
+    let candidates: Vec<(&str, &str, String)> = state
+        .opportunities
+        .iter()
+        .filter(|o| o.status == "rejected")
+        .map(|o| (o.id.as_str(), o.title.as_str(), o.reason.clone()))
+        .chain(
+            state
+                .proposals
+                .iter()
+                .filter(|p| p.status == "rejected")
+                .map(|p| (p.id.as_str(), p.title.as_str(), p.note.clone())),
+        )
+        .collect();
+    for (id, title, reason) in candidates {
+        if explicit.iter().any(|e| e == id) {
+            continue;
+        }
+        let theirs = tokens(&format!("{title} {reason}"));
+        if jaccard(&mine, &theirs) >= REJECT_SIMILARITY {
+            return Some((id, title));
+        }
+    }
+    None
+}
+
+fn not_duplicate_error(id: &str, title: &str) -> ToolBlock {
+    deny(
+        CODE_STATE,
+        format!(
+            "与 {id} 已否决事项相似度过高：{title}；若情况已变可传 explicit_not_duplicate_of=[\"{id}\"]"
+        ),
+    )
+}
+
 // ── 工具定义 ────────────────────────────────────────────────────────────────
 
 pub fn context_def() -> ToolDef {
@@ -431,7 +676,7 @@ pub fn context_def() -> ToolDef {
                       (O-…/P-…/D-…) to read one object in full (proposal body / research \
                       notes included); pass `include` to limit sections: config, goals, \
                       principles, overview, capabilities, roadmap, opportunities, proposals, \
-                      decisions, rounds"
+                      decisions, rejected, rounds"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -482,18 +727,27 @@ pub fn update_doc_def() -> ToolDef {
 pub fn opportunity_def() -> ToolDef {
     ToolDef {
         name: "evolution_opportunity".into(),
-        description: "Create or update an improvement opportunity (机会) in the shared pool. \
-                      Every candidate must state the problem and the evidence; statuses move \
-                      forward investigating → evidence → evaluating → shaping → reviewing → \
-                      proposed, or sideways to watching / waiting_decision; rejected, \
-                      archived and superseded require `reason`. Fewer, well-evidenced \
-                      opportunities beat many vague ones: merge duplicates, retire stale ones. \
-                      `research_note` appends a dated note to the opportunity's research file"
+        description: "Create, update or confirm an improvement opportunity (机会) in the \
+                      shared pool. Every candidate must state the problem and at least one \
+                      verifiable evidence item (a `path:line`, a session id `sess_…`, or an \
+                      http(s) link); statuses move forward investigating → evidence → \
+                      evaluating → shaping → reviewing → proposed, or sideways to watching / \
+                      waiting_decision; rejected, archived and superseded require `reason`. \
+                      Two-round rule: an opportunity becomes `proposed` only after it was \
+                      re-confirmed in a later round (`action=confirm`), never in the round it \
+                      was created. Each round has a hard budget of new opportunities derived \
+                      from the project's tendency (curiosity-class ones have a smaller quota); \
+                      re-confirming existing opportunities is not budgeted. Items too similar to \
+                      a previously rejected one are refused — pass `explicit_not_duplicate_of` \
+                      only if circumstances really changed. Fewer, well-evidenced opportunities \
+                      beat many vague ones. `research_note` appends a dated note to the \
+                      opportunity's research file"
             .into(),
         input_schema: json!({
             "type": "object",
             "properties": {
-                "id": { "type": "string", "description": "Existing opportunity id (O-…); omit to create" },
+                "id": { "type": "string", "description": "Existing opportunity id (O-…); omit to create; required for action=confirm" },
+                "action": { "type": "string", "enum": ["confirm"], "description": "confirm: re-confirm this opportunity still holds (counts once per round; needed before it can become proposed)" },
                 "title": { "type": "string", "maxLength": 120 },
                 "kind": {
                     "type": "string",
@@ -506,7 +760,9 @@ pub fn opportunity_def() -> ToolDef {
                 "status": { "type": "string", "enum": OPPORTUNITY_STATUSES },
                 "goal": { "type": "string", "description": "Related project goal (short)" },
                 "problem": { "type": "string" },
-                "evidence": { "type": "array", "items": { "type": "string" }, "description": "Verifiable evidence: file:line, data, user words, test result" },
+                "evidence": { "type": "array", "items": { "type": "string" }, "description": "≥1 verifiable item, each one of: `path:line` (src/main.rs:120), a session id (sess_xxxxxxxx), or an http(s):// link" },
+                "budget_class": { "type": "string", "enum": BUDGET_CLASSES, "description": "goal (serves a stated goal) | problem (fixes a pain) | curiosity (exploratory; smaller per-round quota)" },
+                "explicit_not_duplicate_of": { "type": "array", "items": { "type": "string" }, "description": "Rejected object ids (O-…/P-…) you knowingly re-raise because circumstances changed" },
                 "expected_value": { "type": "string" },
                 "alternatives": { "type": "array", "items": { "type": "string" }, "description": "Including 'do nothing' and 'solve without code'" },
                 "risks": { "type": "array", "items": { "type": "string" } },
@@ -542,7 +798,8 @@ pub fn proposal_def() -> ToolDef {
                 "title": { "type": "string", "maxLength": 120 },
                 "status": { "type": "string", "enum": PROPOSAL_STATUSES },
                 "body": { "type": "string", "description": "Full proposal Markdown (≤60k chars)" },
-                "note": { "type": "string", "description": "What changed in this revision / why" }
+                "note": { "type": "string", "description": "What changed in this revision / why" },
+                "explicit_not_duplicate_of": { "type": "array", "items": { "type": "string" }, "description": "Rejected object ids you knowingly re-raise because circumstances changed" }
             },
             "required": ["title", "status"]
         }),
@@ -584,6 +841,8 @@ pub fn request_decision_def() -> ToolDef {
                 },
                 "recommendation": { "type": "integer", "description": "Index of the option you recommend (0-based) and why, in `note`" },
                 "note": { "type": "string", "description": "Context the user needs to decide (evidence summary, your reasoning)" },
+                "severity": { "type": "string", "enum": DECISION_SEVERITIES, "description": "normal (default) | high — urgent, bypasses the pending cap and is pinned on top" },
+                "kind": { "type": "string", "enum": DECISION_KINDS, "description": "direction | scope | cost | risk | other (default)" },
                 "opportunity_id": { "type": "string" },
                 "proposal_id": { "type": "string" }
             },
@@ -718,12 +977,25 @@ pub(crate) fn context(
         if active.is_empty() {
             out.push_str("(none open)\n");
         }
+        // v2（§3.2）：confirmed_rounds=0 的先复核——每轮第一件事
+        let to_review: Vec<&str> = active
+            .iter()
+            .filter(|o| o.confirmed_rounds == 0)
+            .map(|o| o.id.as_str())
+            .collect();
+        if !to_review.is_empty() {
+            out.push_str(&format!(
+                "待复核（confirmed=0，本轮先复核）: {}\n",
+                to_review.join(", ")
+            ));
+        }
         for o in &active {
             out.push_str(&format!(
-                "- {} [{}] {} — goal: {}; problem: {}; evidence: {}; unknowns: {}\n",
+                "- {} [{}] {} — confirmed: {}; goal: {}; problem: {}; evidence: {}; unknowns: {}\n",
                 o.id,
                 o.status,
                 o.title,
+                o.confirmed_rounds,
                 o.goal,
                 truncate_chars(&o.problem, 240).replace('\n', " "),
                 o.evidence.len(),
@@ -750,6 +1022,47 @@ pub(crate) fn context(
                 p.revision,
                 truncate_chars(&p.note, 200).replace('\n', " ")
             ));
+        }
+    }
+    // v2（§3.7）：已否决清单——新建同类事项会被查重拒建，情况变了要显式声明
+    if want("rejected") {
+        out.push_str(
+            "\n## Rejected (do not re-raise; if circumstances changed, pass explicit_not_duplicate_of)\n",
+        );
+        let mut lines: Vec<(i64, String)> = Vec::new();
+        for o in state
+            .opportunities
+            .iter()
+            .filter(|o| o.status == "rejected")
+        {
+            lines.push((
+                o.updated_at,
+                format!(
+                    "- {} {} — {}\n",
+                    o.id,
+                    o.title,
+                    truncate_chars(&o.reason, 120).replace('\n', " ")
+                ),
+            ));
+        }
+        for p in state.proposals.iter().filter(|p| p.status == "rejected") {
+            lines.push((
+                p.updated_at,
+                format!(
+                    "- {} {} — {}\n",
+                    p.id,
+                    p.title,
+                    truncate_chars(&p.note, 120).replace('\n', " ")
+                ),
+            ));
+        }
+        if lines.is_empty() {
+            out.push_str("(none)\n");
+        } else {
+            lines.sort_by_key(|(at, _)| Reverse(*at));
+            for (_, l) in lines.iter().take(REJECTED_LIST_CAP) {
+                out.push_str(l);
+            }
         }
     }
     let decisions = list_decisions(&dir);
@@ -803,11 +1116,16 @@ pub(crate) fn context(
         lines.reverse();
         for l in lines.iter().take(6) {
             let v: Value = serde_json::from_str(l).unwrap_or(Value::Null);
+            let visible = match v.get("visibleOutcome") {
+                Some(Value::Bool(b)) => format!(" visibleOutcome={b}"),
+                _ => String::new(),
+            };
             out.push_str(&format!(
-                "- [{}] trigger={} outcome={} :: {}\n",
+                "- [{}] trigger={} outcome={}{} :: {}\n",
                 v["startedAt"],
                 v["trigger"],
                 v["outcome"],
+                visible,
                 truncate_chars(v["summary"].as_str().unwrap_or(""), 240).replace('\n', " ")
             ));
         }
@@ -926,6 +1244,13 @@ pub(crate) fn opportunity(
             format!("research_note 超过 {RESEARCH_NOTE_CAP} 字符，请精简"),
         ));
     }
+    // 壳写的当前轮：confirm 幂等与本轮预算都按它判；无 project.json（测试环境）则不校验
+    let project = read_project_json(&dir);
+    let round_id = current_round_id(project.as_ref());
+    // v2 confirm 动作（§3.2）：同轮重复确认不计
+    if str_arg(args, "action").as_deref() == Some("confirm") {
+        return confirm_opportunity(&dir, &mut state, args, round_id.as_deref());
+    }
     let existing = match str_arg(args, "id") {
         Some(id) => {
             let idx = state
@@ -944,6 +1269,7 @@ pub(crate) fn opportunity(
             fresh.id = next_id(&mut state.counters, "O");
             fresh.status = "investigating".into();
             fresh.created_at = now;
+            fresh.origin_round = round_id.clone();
             fresh
         }
     };
@@ -971,6 +1297,24 @@ pub(crate) fn opportunity(
     if let Some(v) = str_list(args, "evidence") {
         o.evidence = v;
     }
+    // v2 准入（§2.1）：evidence ≥1 条且每条可核实——新建必检，更新传了也检
+    if existing.is_none() || args.get("evidence").is_some() {
+        if o.evidence.is_empty() {
+            return Err(deny(
+                CODE_ARGS,
+                "evolution_opportunity：evidence 至少 1 条且可核实；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接",
+            ));
+        }
+        let bad: Vec<String> = o
+            .evidence
+            .iter()
+            .filter(|e| !evidence_ok(e))
+            .cloned()
+            .collect();
+        if !bad.is_empty() {
+            return Err(evidence_error(&bad));
+        }
+    }
     if let Some(v) = str_arg(args, "expected_value") {
         o.expected_value = v;
     }
@@ -985,6 +1329,78 @@ pub(crate) fn opportunity(
     }
     if let Some(v) = str_arg(args, "reason") {
         o.reason = v;
+    }
+    if let Some(v) = str_arg(args, "budget_class") {
+        if !BUDGET_CLASSES.contains(&v.as_str()) {
+            return Err(deny(
+                CODE_ARGS,
+                format!(
+                    "evolution_opportunity：未知 budget_class「{v}」（goal|problem|curiosity）"
+                ),
+            ));
+        }
+        o.budget_class = v;
+    }
+    // v2 两轮确认制（§2.1/§3.2）：status=proposed 须至少跨一轮复核
+    if o.status == "proposed" && o.confirmed_rounds == 0 {
+        return Err(deny(
+            CODE_STATE,
+            "机会尚未经第二轮确认（confirmed_rounds=0），下轮复核后再提",
+        ));
+    }
+    if existing.is_none() {
+        // v2 否决查重（§3.7）
+        let explicit = str_list(args, "explicit_not_duplicate_of").unwrap_or_default();
+        if let Some((rid, rtitle)) = rejected_duplicate_of(&state, &o.title, &o.problem, &explicit)
+        {
+            return Err(not_duplicate_error(rid, rtitle));
+        }
+        // v2 硬预算（§3.3）：本轮新建数按 origin_round 统计；tendency 由 project.json 读，
+        // 用户覆盖的 budget.maxNewOpportunitiesPerRound 优先。无 project.json 时 round_id=None 跳过。
+        if let Some(rid) = round_id.as_deref() {
+            let tendency = project
+                .as_ref()
+                .and_then(|v| v.get("tendency"))
+                .and_then(Value::as_u64)
+                .map(|t| t as u32)
+                .unwrap_or(3);
+            let (table_max, _, curiosity) = budget_for(tendency);
+            let max_new = project
+                .as_ref()
+                .and_then(|v| v.get("budget"))
+                .and_then(|b| b.get("maxNewOpportunitiesPerRound"))
+                .and_then(Value::as_u64)
+                .map(|m| m as u32)
+                .unwrap_or(table_max);
+            let made_this_round = state
+                .opportunities
+                .iter()
+                .filter(|x| x.origin_round.as_deref() == Some(rid))
+                .count() as u32;
+            if made_this_round >= max_new {
+                return Err(deny(
+                    CODE_STATE,
+                    format!("本轮机会预算已用完（tendency={tendency}，上限 {max_new}），下轮再提"),
+                ));
+            }
+            if o.budget_class == "curiosity" {
+                let curiosity_made = state
+                    .opportunities
+                    .iter()
+                    .filter(|x| {
+                        x.origin_round.as_deref() == Some(rid) && x.budget_class == "curiosity"
+                    })
+                    .count() as u32;
+                if curiosity_made >= curiosity {
+                    return Err(deny(
+                        CODE_STATE,
+                        format!(
+                            "本轮好奇心配额已用完（tendency={tendency}，配额 {curiosity}）；curiosity 类机会下轮再提"
+                        ),
+                    ));
+                }
+            }
+        }
     }
     if matches!(o.status.as_str(), "rejected" | "archived" | "superseded")
         && o.reason.trim().is_empty()
@@ -1026,6 +1442,43 @@ fn title_of(state: &State, id: &str) -> String {
         .find(|o| o.id == id)
         .map(|o| o.title.clone())
         .unwrap_or_default()
+}
+
+/// v2 confirm 动作（§3.2）：须给 id；`last_confirmed_round == 当前 roundId` 则幂等直接返回，
+/// 否则 confirmed_rounds += 1。不改 status、不吃预算（复核是义务不是预算）。
+/// 无 project.json（roundId=None）时只累加，不做同轮幂等判断。
+fn confirm_opportunity(
+    dir: &Path,
+    state: &mut State,
+    args: &Value,
+    round_id: Option<&str>,
+) -> Result<ExecOutput, ToolBlock> {
+    let id = str_arg(args, "id").ok_or_else(|| {
+        deny(
+            CODE_ARGS,
+            "evolution_opportunity：confirm 须给 id（要复核确认的机会）",
+        )
+    })?;
+    let o = state
+        .opportunities
+        .iter_mut()
+        .find(|o| o.id == id)
+        .ok_or_else(|| deny(CODE_STATE, format!("机会 {id} 不存在")))?;
+    if matches!(round_id, Some(r) if o.last_confirmed_round.as_deref() == Some(r)) {
+        return Ok(ok_output(format!(
+            "机会 {id} 本轮已确认过（confirmed_rounds={}），不重复计",
+            o.confirmed_rounds
+        )));
+    }
+    o.confirmed_rounds += 1;
+    o.last_confirmed_round = round_id.map(str::to_string);
+    o.updated_at = now_ms();
+    let n = o.confirmed_rounds;
+    save_state(dir, state)?;
+    Ok(ok_output(format!(
+        "已确认机会 {id}（confirmed_rounds={n}{}）",
+        if n >= 1 { "，可以升提案" } else { "" }
+    )))
 }
 
 pub(crate) fn proposal(
@@ -1092,6 +1545,16 @@ pub(crate) fn proposal(
             CODE_ARGS,
             "evolution_proposal：新建须给 body（完整提案正文）",
         ));
+    }
+    if existing.is_none() {
+        // v2 否决查重（§3.7）：title+note 对所有已否决机会/提案
+        let explicit = str_list(args, "explicit_not_duplicate_of").unwrap_or_default();
+        let note_for_check = str_arg(args, "note").unwrap_or_default();
+        if let Some((rid, rtitle)) =
+            rejected_duplicate_of(&state, &p.title, &note_for_check, &explicit)
+        {
+            return Err(not_duplicate_error(rid, rtitle));
+        }
     }
     p.status = status.clone();
     if let Some(n) = str_arg(args, "note") {
@@ -1194,12 +1657,31 @@ pub(crate) fn request_decision(
             ));
         }
     }
+    // v2（§2.4）：severity / kind 枚举校验，缺省 normal / other
+    let severity = str_arg(args, "severity").unwrap_or_else(|| "normal".into());
+    if !DECISION_SEVERITIES.contains(&severity.as_str()) {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_request_decision：未知 severity「{severity}」（normal|high）"),
+        ));
+    }
+    let kind = str_arg(args, "kind").unwrap_or_else(|| "other".into());
+    if !DECISION_KINDS.contains(&kind.as_str()) {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_request_decision：未知 kind「{kind}」（direction|scope|cost|risk|other）"),
+        ));
+    }
+    // v2（§3.8）：severity=high 不受 pending 上限约束
     let pending = list_decisions(&dir)
         .iter()
         .filter(|d| d.status == "pending")
         .count();
-    if pending >= PENDING_DECISION_CAP {
-        return Err(deny(CODE_STATE, format!("待决策已有 {pending} 项（上限 {PENDING_DECISION_CAP}）：用户注意力有限，请合并问题或先自行研究解决")));
+    if severity != "high" && pending >= PENDING_DECISION_CAP {
+        return Err(deny(
+            CODE_STATE,
+            format!("待决策已满 {pending} 条，请先处理或合并；若情况紧急可标 severity=high"),
+        ));
     }
     let state = load_state(&dir)?;
     let opp_id = str_arg(args, "opportunity_id").unwrap_or_default();
@@ -1224,6 +1706,8 @@ pub(crate) fn request_decision(
         resolution: None,
         created_at: now_ms(),
         resolved_at: None,
+        severity,
+        kind,
     };
     // 计数回写 state（决策本体在独立文件，壳侧定夺不碰 state.json）
     let mut state = state;

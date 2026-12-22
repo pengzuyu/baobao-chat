@@ -4,6 +4,12 @@
 //! opportunity 与 body、正文改动升 rev 并落 revisions；request_decision 校验与
 //! 待决策上限；finish_round 三模式校验与 roundEnd 落 state；无项目会话/未装配
 //! 目录 → 8030。
+//!
+//! v2 机制修订（§2.1/§2.4/§3.2/§3.3/§3.7/§3.8）：evidence 格式准入、confirm 同轮幂等、
+//! confirmed_rounds=0 不得升提案、倾向硬预算与好奇心配额、severity=high 绕过上限、
+//! 否决查重与 explicit_not_duplicate_of 放行。预算/幂等依赖壳写的 project.json
+//! （activeRoundId/tendency/budget），夹具用 `write_project` 注入；无该文件时 roundId=None，
+//! 预算与同轮幂等不校验（现有 V1 用例照旧）。
 
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -83,6 +89,29 @@ fn proj_dir(f: &Fx) -> std::path::PathBuf {
     entries.remove(0)
 }
 
+/// 壳写的 project.json（本模块只读）：activeRoundId 驱动 confirm 幂等与本轮预算，
+/// tendency 决定硬预算表，budget.maxNewOpportunitiesPerRound 为用户覆盖值
+fn write_project(f: &Fx, active_round: &str, tendency: u32, override_max: Option<u32>) {
+    // 读类工具不建目录：先写一份 RT 文档让 projects/<ws-id>/ 出现
+    let _ = run(
+        &f.ex,
+        "evolution_update_doc",
+        serde_json::json!({"doc": "capabilities", "content": "# 能力"}),
+    );
+    let dir = proj_dir(f);
+    let mut v = serde_json::json!({
+        "activeRoundId": active_round, "tendency": tendency, "status": "running"
+    });
+    if let Some(m) = override_max {
+        v["budget"] = serde_json::json!({ "maxNewOpportunitiesPerRound": m });
+    }
+    fs::write(dir.join("project.json"), v.to_string()).unwrap();
+}
+
+fn state_json(f: &Fx) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(proj_dir(f).join("state.json")).unwrap()).unwrap()
+}
+
 #[test]
 fn evolution_context_empty_then_sections() {
     let f = fx();
@@ -141,7 +170,7 @@ fn evolution_opportunity_lifecycle() {
         "evolution_opportunity",
         serde_json::json!({
             "title": "查询结果对比", "kind": "feature", "source": "sessions",
-            "problem": "两次查询结果无法直接比较", "evidence": ["sess-1 用户原话", "导出后手工 diff"],
+            "problem": "两次查询结果无法直接比较", "evidence": ["见 sess_1a2b3c4d 用户原话", "docs/compare.md:12 导出后手工 diff"],
             "goal": "提升 SQL 开发效率", "research_note": "现有导出可部分覆盖"
         }),
     );
@@ -199,7 +228,7 @@ fn evolution_proposal_revisions_and_decision_flow() {
     run(
         &f.ex,
         "evolution_opportunity",
-        serde_json::json!({"title": "跨设备同步", "kind": "feature"}),
+        serde_json::json!({"title": "跨设备同步", "kind": "feature", "evidence": ["src/sync.rs:40"]}),
     );
     // 新建须 opportunity + body
     let (ok, _, code) = run(
@@ -395,4 +424,457 @@ fn evolution_tools_require_bound_project_and_dir() {
         f.ex.check(PermissionMode::Ask, &c),
         bbrt_session::CheckOutcome::Allow { .. }
     ));
+}
+
+// ── v2 机制修订 ──────────────────────────────────────────────────────────────
+
+#[test]
+fn evolution_v2_evidence_must_be_verifiable() {
+    let f = fx();
+    // 无 evidence → 8002
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "暗色模式", "problem": "夜间刺眼"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    // 空数组同效
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "暗色模式", "evidence": []}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    // 不可核实的条目被点名，三种合规形态在文案里
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "暗色模式", "evidence": ["用户觉得不错", "src/theme.rs:88"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    assert!(
+        out.contains("「用户觉得不错」") && !out.contains("「src/theme.rs:88」"),
+        "{out}"
+    );
+    assert!(
+        out.contains("路径:行号") && out.contains("sess_") && out.contains("http"),
+        "{out}"
+    );
+    // 三种合规形态各建一条
+    for ev in [
+        serde_json::json!("client/src/theme.rs:120"),
+        serde_json::json!("见会话 sess_deadbeef00112233 的讨论"),
+        serde_json::json!("https://example.com/contrast-guide"),
+    ] {
+        let (ok, out, _) = run(
+            &f.ex,
+            "evolution_opportunity",
+            serde_json::json!({"title": format!("暗色模式 {ev}"), "evidence": [ev]}),
+        );
+        assert!(ok, "{ev}: {out}");
+    }
+    // 更新已有机会时传了 evidence 也检：合规通过，不合规拒
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "evidence": ["docs/dark.md:3"]}),
+    );
+    assert!(ok, "{out}");
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "evidence": ["随便说说"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    // 未知 budget_class → 8002
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "x", "evidence": ["a.rs:1"], "budget_class": "whim"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+}
+
+#[test]
+fn evolution_v2_confirm_is_idempotent_per_round_and_gates_promote() {
+    let f = fx();
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "结果对比", "evidence": ["src/cmp.rs:10"]}),
+    );
+    // 首轮创建 confirmed_rounds=0 → proposed 被拒 8030
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "status": "proposed"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("confirmed_rounds=0") && out.contains("下轮复核"),
+        "{out}"
+    );
+    // 上下文标待复核 + confirmed: 0
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["opportunities"]}),
+    );
+    assert!(
+        out.contains("待复核（confirmed=0，本轮先复核）: O-001") && out.contains("confirmed: 0"),
+        "{out}"
+    );
+    // confirm 须给 id
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"action": "confirm"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    // 壳写当前轮 r1；同轮两次 confirm 只计一次
+    write_project(&f, "r1", 3, None);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert!(ok && out.contains("confirmed_rounds=1"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert!(ok && out.contains("本轮已确认过"), "{out}");
+    let st = state_json(&f);
+    assert_eq!(st["opportunities"][0]["confirmedRounds"], 1);
+    assert_eq!(st["opportunities"][0]["lastConfirmedRound"], "r1");
+    assert_eq!(
+        st["opportunities"][0]["status"], "investigating",
+        "confirm 不改 status"
+    );
+    // confirm 后可升提案
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "status": "proposed"}),
+    );
+    assert!(ok, "{out}");
+    // 下一轮再确认 +1
+    write_project(&f, "r2", 3, None);
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert_eq!(state_json(&f)["opportunities"][0]["confirmedRounds"], 2);
+}
+
+#[test]
+fn evolution_v2_tendency_budget_and_curiosity_quota() {
+    let f = fx();
+    // tendency=1：新机会/轮 = 0 → 任何新建被拒
+    write_project(&f, "r1", 1, None);
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "a", "evidence": ["a.rs:1"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("tendency=1") && out.contains("上限 0") && out.contains("下轮再提"),
+        "{out}"
+    );
+    // 复核不吃预算：没机会可复核，这里只验用户覆盖值生效
+    write_project(&f, "r1", 1, Some(1));
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "a", "evidence": ["a.rs:1"]}),
+    );
+    assert!(ok, "覆盖值优先于倾向表: {out}");
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "b", "evidence": ["b.rs:1"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "覆盖上限 1，第二条超");
+    // 新一轮预算重新计
+    write_project(&f, "r2", 1, Some(1));
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "c", "evidence": ["c.rs:1"]}),
+    );
+    assert!(ok, "{out}");
+    // tendency=3：上限 2，curiosity 配额 1——两条 goal 后第三条拒；curiosity 第二条拒
+    write_project(&f, "r3", 3, None);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "g1", "evidence": ["g.rs:1"]}),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "c1", "evidence": ["c.rs:1"], "budget_class": "curiosity"}),
+    );
+    assert!(ok, "{out}");
+    let c1 = state_json(&f)["opportunities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["title"] == "c1")
+        .cloned()
+        .expect("c1");
+    assert_eq!(c1["budgetClass"], "curiosity");
+    assert_eq!(c1["originRound"], "r3");
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "g2", "evidence": ["g.rs:2"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "新机会上限 2: {out}");
+    assert!(out.contains("上限 2"), "{out}");
+    // 用户覆盖放开新机会数后，curiosity 仍受配额 1 约束
+    write_project(&f, "r3", 3, Some(5));
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "c2", "evidence": ["c.rs:2"], "budget_class": "curiosity"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("好奇心配额") && out.contains("配额 1"),
+        "{out}"
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "g3", "evidence": ["g.rs:3"]}),
+    );
+    assert!(ok, "{out}");
+    // 更新已有机会不吃预算
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "status": "watching"}),
+    );
+    assert!(ok, "{out}");
+}
+
+#[test]
+fn evolution_v2_severity_high_bypasses_pending_cap() {
+    let f = fx();
+    // 枚举校验
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({"title": "t", "why_user": "w", "options": [{"label": "a"}, {"label": "b"}], "severity": "critical"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({"title": "t", "why_user": "w", "options": [{"label": "a"}, {"label": "b"}], "kind": "budget"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    for i in 1..=6 {
+        let (ok, out, _) = run(
+            &f.ex,
+            "evolution_request_decision",
+            serde_json::json!({"title": format!("q{i}"), "why_user": "w", "options": [{"label": "a"}, {"label": "b"}]}),
+        );
+        assert!(ok, "{out}");
+    }
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({"title": "q7", "why_user": "w", "options": [{"label": "a"}, {"label": "b"}]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("待决策已满 6 条") && out.contains("severity=high"),
+        "{out}"
+    );
+    // severity=high 穿透上限，落盘 severity/kind
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({
+            "title": "线上数据是否会丢", "why_user": "风险偏好", "options": [{"label": "回滚"}, {"label": "热修"}],
+            "severity": "high", "kind": "risk"
+        }),
+    );
+    assert!(ok && out.contains("D-007"), "{out}");
+    let d: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(proj_dir(&f).join("decisions/D-007.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (d["severity"].as_str(), d["kind"].as_str()),
+        (Some("high"), Some("risk"))
+    );
+    // 缺省 normal/other
+    let d1: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(proj_dir(&f).join("decisions/D-001.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (d1["severity"].as_str(), d1["kind"].as_str()),
+        (Some("normal"), Some("other"))
+    );
+}
+
+#[test]
+fn evolution_v2_rejected_duplicate_check_and_explicit_override() {
+    let f = fx();
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "导出查询结果为 CSV 文件", "problem": "用户要把结果发给同事", "evidence": ["src/export.rs:20"]}),
+    );
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "status": "rejected", "reason": "用户已经有导出 Excel 插件，不做"}),
+    );
+    // 上下文出已否决段
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["rejected"]}),
+    );
+    assert!(
+        out.contains("## Rejected (do not re-raise")
+            && out.contains("- O-001 导出查询结果为 CSV 文件 — 用户已经有导出 Excel 插件"),
+        "{out}"
+    );
+    assert!(!out.contains("## Opportunities"), "{out}");
+    // 换说法但主题与理由重合 → 8030 并点名（Jaccard ≥0.4）
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "导出查询结果为 CSV 文件", "problem": "用户已经有导出 Excel 插件，不做", "evidence": ["src/export.rs:21"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("与 O-001 已否决事项相似度过高")
+            && out.contains("explicit_not_duplicate_of=[\"O-001\"]"),
+        "{out}"
+    );
+    // 不同话题不受影响；同一话题但措辞差异大（重合度 <0.4）也放行——查重只拦近似重提
+    for (t, p) in [
+        ("深色主题", "夜间刺眼"),
+        ("把查询结果导出为 CSV", "用户要发给同事"),
+    ] {
+        let (ok, out, _) = run(
+            &f.ex,
+            "evolution_opportunity",
+            serde_json::json!({"title": t, "problem": p, "evidence": ["src/theme.rs:3"]}),
+        );
+        assert!(ok, "{t}: {out}");
+    }
+    // 显式声明放行
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({
+            "title": "导出查询结果为 CSV 文件", "problem": "用户已经有导出 Excel 插件，不做", "evidence": ["src/export.rs:22"],
+            "explicit_not_duplicate_of": ["O-001"]
+        }),
+    );
+    assert!(ok, "{out}");
+    // 提案同样查重：已否决提案 vs 新提案 title+note
+    let opp = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "快捷键体系", "evidence": ["src/keys.rs:1"]}),
+    );
+    assert!(opp.0, "{}", opp.1);
+    let o_id = ["O-004", "O-005", "O-006"]
+        .into_iter()
+        .find(|id| opp.1.contains(id))
+        .expect("快捷键机会 id");
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o_id, "status": "proposed"}),
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "统一用 Vim 风格快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b", "note": "用户习惯 Emacs 键位，不做"}),
+    );
+    assert!(ok, "{out}");
+    run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "rejected", "note": "用户习惯 Emacs 键位，不做"}),
+    );
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b2", "note": "用户习惯 Emacs 键位，不做"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(out.contains("与 P-001 已否决事项相似度过高"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b3", "note": "用户习惯 Emacs 键位，不做", "explicit_not_duplicate_of": ["P-001"]}),
+    );
+    assert!(ok, "{out}");
+    // 已否决段含提案、按更新时间倒序（P-001 最新在前）、不带 include 时也在
+    let (_, out, _) = run(&f.ex, "evolution_context", serde_json::json!({}));
+    let r = out.find("## Rejected").expect("rejected section");
+    let tail = &out[r..];
+    let p1 = tail
+        .find("- P-001 统一用 Vim 风格快捷键 — 用户习惯 Emacs 键位，不做")
+        .expect("P-001 line");
+    let o1 = tail.find("- O-001 ").expect("O-001 line");
+    assert!(p1 < o1, "最新在前: {tail}");
+}
+
+#[test]
+fn evolution_v2_rounds_section_carries_visible_outcome() {
+    let f = fx();
+    let _ = run(
+        &f.ex,
+        "evolution_update_doc",
+        serde_json::json!({"doc": "overview", "content": "# 项目"}),
+    );
+    let dir = proj_dir(&f);
+    let mut lines = Vec::new();
+    for (i, vis) in [(1, true), (2, false)] {
+        let mut v = serde_json::json!({
+            "startedAt": 1700 + i, "trigger": "schedule", "outcome": "no_action", "summary": format!("s{i}")
+        });
+        if i == 1 {
+            v["visibleOutcome"] = serde_json::json!(vis);
+        }
+        lines.push(v.to_string());
+    }
+    fs::write(dir.join("rounds.jsonl"), lines.join("\n") + "\n").unwrap();
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["rounds"]}),
+    );
+    let l1 = out
+        .lines()
+        .find(|l| l.contains("[1702]"))
+        .expect("round 2 line");
+    let l2 = out
+        .lines()
+        .find(|l| l.contains("[1701]"))
+        .expect("round 1 line");
+    assert!(
+        l1.ends_with(":: s2") && !l1.contains("visibleOutcome"),
+        "{l1}"
+    );
+    assert!(
+        l2.contains("visibleOutcome=true") && l2.ends_with(":: s1"),
+        "{l2}"
+    );
 }

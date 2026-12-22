@@ -397,13 +397,14 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
     ] {
         assert!(wal.iter().any(|(_, t, _)| t == ty), "WAL 缺 {ty}");
     }
-    assert!(wal
-        .iter()
-        .any(|(_, t, p)| t == "subagent.fanout" && p.contains("sp-1") && p.contains("\"explorer\"")));
+    assert!(wal.iter().any(|(_, t, p)| t == "subagent.fanout"
+        && p.contains("sp-1")
+        && p.contains("\"explorer\"")));
     // spawn 行=完整任务原文且合法 JSON（run.history 回放的 User 种子；右栏过程流
     // 顶部用户条目据此显示主 agent 发的整段提示词，不再是 60 字摘要）
     for (_, _, p) in wal.iter().filter(|(_, t, _)| t == "subagent.spawn") {
-        let v: serde_json::Value = serde_json::from_str(p).unwrap_or_else(|e| panic!("spawn 行坏 JSON: {e}: {p}"));
+        let v: serde_json::Value =
+            serde_json::from_str(p).unwrap_or_else(|e| panic!("spawn 行坏 JSON: {e}: {p}"));
         let task = v["task"].as_str().unwrap_or_default();
         assert!(
             task == "查认证模块结构" || task == "查配置加载链路",
@@ -434,7 +435,10 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
     // explorer 工具面=只读：grep_files 在；write_file（写）/memory_save（记忆
     // 写入）/ask_user（无用户对话面）不在；主控制面不在
     for (_, names) in tools_seen.iter().filter(|(p, _)| *p) {
-        assert!(names.iter().any(|n| n == "grep_files"), "explorer 应有只读工具");
+        assert!(
+            names.iter().any(|n| n == "grep_files"),
+            "explorer 应有只读工具"
+        );
         for banned in ["write_file", "memory_save", "ask_user", "todo"] {
             assert!(
                 !names.iter().any(|n| n == banned),
@@ -443,16 +447,16 @@ fn spawn_subagents_runs_two_probes_and_returns_digest() {
         }
     }
     // explorer system 带只读约束段、不带通用执行段
-    assert!(seen
-        .iter()
-        .all(|(s, _)| s.contains("[Read-only subagent]") && !s.contains("[Subagent] You are the main agent's counterpart")));
+    assert!(seen.iter().all(|(s, _)| s.contains("[Read-only subagent]")
+        && !s.contains("[Subagent] You are the main agent's counterpart")));
 
     // 主 system 带派发策略段（[Delegation] 只在派发入口在工具面时追加）；
     // 子 agent system 是 base，不含
     let main_seen = probe_model.main_seen.lock().unwrap();
-    assert!(main_seen
-        .iter()
-        .all(|rounds| rounds.first().map(|s| s.contains("[Delegation]")).unwrap_or(false)));
+    assert!(main_seen.iter().all(|rounds| rounds
+        .first()
+        .map(|s| s.contains("[Delegation]"))
+        .unwrap_or(false)));
     assert!(seen.iter().all(|(s, _)| !s.contains("[Delegation]")));
 }
 
@@ -478,7 +482,10 @@ fn general_purpose_keeps_write_tools_but_not_memory_or_control_plane() {
     let sub_rounds: Vec<_> = tools_seen.iter().filter(|(p, _)| *p).collect();
     assert!(!sub_rounds.is_empty(), "应派出了子 agent: {tools_seen:?}");
     for (_, names) in sub_rounds {
-        assert!(names.iter().any(|n| n == "write_file"), "general 应有写工具: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "write_file"),
+            "general 应有写工具: {names:?}"
+        );
         assert!(names.iter().any(|n| n == "grep_files"));
         for banned in ["memory_save", "ask_user", "spawn_subagents", "todo"] {
             assert!(
@@ -488,9 +495,9 @@ fn general_purpose_keeps_write_tools_but_not_memory_or_control_plane() {
         }
     }
     let seen = model.seen.lock().unwrap().clone();
-    assert!(seen
-        .iter()
-        .all(|(s, _)| s.contains("[Subagent] You are the main agent's counterpart") && !s.contains("[Read-only subagent]")));
+    assert!(seen.iter().all(|(s, _)| s
+        .contains("[Subagent] You are the main agent's counterpart")
+        && !s.contains("[Read-only subagent]")));
 }
 
 /// 主模型一轮：派一个 general_purpose 任务
@@ -897,7 +904,101 @@ fn spawn_subagents_caps_dispatch_at_max_concurrency() {
         .find(|(_, t, _)| t == "subagent.fanout")
         .map(|(_, _, p)| p.clone())
         .expect("应有 subagent.fanout 行");
-    assert!(fanout.contains(&format!("\"count\":{PROBE_MAX_CONCURRENCY}")), "{fanout}");
+    assert!(
+        fanout.contains(&format!("\"count\":{PROBE_MAX_CONCURRENCY}")),
+        "{fanout}"
+    );
+}
+
+/// D57 v2 §3.3：进化场景每轮子 agent 预算——按项目倾向（manager.start 挂到 runner），
+/// 与单次上限取小；跨多次 spawn 调用累计；预算耗尽后再派 → 8002 阻止（明说预算用完，
+/// 不是「需要 1-N 条任务」误报）；非进化场景不设预算照旧。
+#[test]
+fn evolution_spawn_budget_accumulates_across_calls_and_blocks_when_spent() {
+    use bbrt_session::loop_runner::Scene;
+    // 模型：第一次派 3 条（预算 2 → 只派 2），拿到 tool 结果后第二次再派 2 条（预算已耗 → 阻止）
+    struct BudgetModel;
+    impl ChatClient for BudgetModel {
+        fn chat(
+            &self,
+            req: &ChatRequest,
+        ) -> Result<Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>, AigwError>
+        {
+            let round: Round = if is_probe_req(req) {
+                text_round("结论。")
+            } else if req.messages.iter().any(|m| m.role == "tool") {
+                let tool_results = req.messages.iter().filter(|m| m.role == "tool").count();
+                if tool_results == 1 {
+                    spawn_call_with(
+                        r#"{"tasks":[{"kind":"explorer","task":"第三次派-1"},{"kind":"explorer","task":"第三次派-2"}]}"#,
+                    )
+                } else {
+                    text_round("预算用完，整理落状态。")
+                }
+            } else {
+                spawn_call_with(
+                    r#"{"tasks":[{"kind":"explorer","task":"第一轮研究-1"},{"kind":"explorer","task":"第一轮研究-2"},{"kind":"explorer","task":"第一轮研究-3"}]}"#,
+                )
+            };
+            Ok(Box::new(round.into_iter()))
+        }
+    }
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = SharedLog::default();
+    let deps = deps_for(
+        Arc::new(BudgetModel),
+        fresh_tools(),
+        sink.clone(),
+        log.clone(),
+    );
+    let mut runner = new_runner("s-evo-budget");
+    runner.scene = Scene::Evolution;
+    runner.evolution_spawn_cap = Some(2);
+    runner.run_turn("【项目进化·第 3 轮】", &deps, None);
+
+    let evs = sink.0.lock().unwrap().clone();
+    let spawns = evs
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::SubagentSpawned { .. }))
+        .count();
+    assert_eq!(spawns, 2, "预算 2：第一次派 3 只派 2，第二次派被阻止");
+    let blocked = evs
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::ToolResult { .. }))
+        .filter_map(|e| match e {
+            SessionEvent::ToolResult {
+                summary,
+                blocked_code,
+                ..
+            } => Some((summary.clone(), *blocked_code)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let spent = blocked
+        .iter()
+        .find(|(s, c)| *c == Some(8002) && s.contains("预算已用完"));
+    assert!(
+        spent.is_some(),
+        "第二次 spawn 应被 8002 阻止并明说预算用完：{blocked:?}"
+    );
+    // 非进化场景：同一 runner 改回 Task 场景，预算不再生效（单次上限 10 内照派）
+    let mut runner2 = new_runner("s-evo-budget-2");
+    runner2.scene = Scene::Task;
+    runner2.evolution_spawn_cap = Some(0);
+    let sink2 = Arc::new(CollectSink(Mutex::new(vec![])));
+    let deps2 = deps_for(
+        Arc::new(BudgetModel),
+        fresh_tools(),
+        sink2.clone(),
+        SharedLog::default(),
+    );
+    runner2.run_turn("普通任务", &deps2, None);
+    let evs2 = sink2.0.lock().unwrap().clone();
+    let spawns2 = evs2
+        .iter()
+        .filter(|e| matches!(e, SessionEvent::SubagentSpawned { .. }))
+        .count();
+    assert_eq!(spawns2, 3 + 2, "非进化场景预算不生效");
 }
 
 /// 参数校验（不静默丢弃，逐条明说，模型能纠正）：空任务表、未知类型、缺 kind、
@@ -927,9 +1028,15 @@ fn spawn_subagents_rejects_bad_tasks() {
             "未知子 agent 类型",
         ),
         (r#"{"tasks":[{"task":"查认证模块结构"}]}"#, "kind"),
-        (r#"{"tasks":[{"kind":"explorer","task":""}]}"#, "task（缺失或为空串）"),
+        (
+            r#"{"tasks":[{"kind":"explorer","task":""}]}"#,
+            "task（缺失或为空串）",
+        ),
         // 截断：字符串没收口就结束
-        (r#"{"tasks":[{"kind":"explorer","task":"查认证模块结构"}"#, "不是合法 JSON"),
+        (
+            r#"{"tasks":[{"kind":"explorer","task":"查认证模块结构"}"#,
+            "不是合法 JSON",
+        ),
         // 尾部写坏：任务文本没收口，长出乱键（实况 `,"kind2_message\": null}, {"`）
         (
             r#"{"tasks":[{"kind":"explorer","task":"目标：实现 X"},"kind2_message\": null}, {"}"#,
@@ -964,7 +1071,10 @@ fn spawn_subagents_rejects_bad_tasks() {
         assert!(summary.contains(expect), "{args} → {summary}");
         // 未知类型：把可用类型列出来，模型据此纠正
         if expect == "未知子 agent 类型" {
-            assert!(summary.contains("explorer") && summary.contains("general_purpose"), "应列出可用类型：{summary}");
+            assert!(
+                summary.contains("explorer") && summary.contains("general_purpose"),
+                "应列出可用类型：{summary}"
+            );
         }
         assert!(
             !log.0

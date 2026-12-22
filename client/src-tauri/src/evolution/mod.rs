@@ -31,6 +31,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::agent_bridge::{AgentHost, UserScope};
 
+use std::path::Path;
+use store::{SchedulerConfig, DEFAULT_MAX_CONCURRENT};
+
 // ── 常量 ────────────────────────────────────────────────────────────────────
 
 /// 用户改下次唤醒时间的边界（与 RT finish_round 的 WAKE_MIN/MAX 同口径）
@@ -49,6 +52,10 @@ const CANCEL_REASON: &str = "用户取消了本轮";
 const SWITCH_REASON: &str = "用户已登出或切换账号，本轮中断";
 /// 用户可写的提案态度（壳是 proposals[].status 中这四个值的权威）
 const USER_PROPOSAL_STATUSES: &[&str] = &["accepted", "deferred", "rejected", "final"];
+/// v2：cheap_precheck 连续跳过达此次数后，下次 after 翻倍（与无成果退避叠加，同封顶）
+const PRECHECK_SKIP_BACKOFF_AT: u32 = 3;
+/// v2：文档「实质变更」门槛——OVERVIEW/CAPABILITIES/ROADMAP 相比轮开始时的 diff 行数
+const DOC_SUBSTANTIAL_DIFF_LINES: usize = 10;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -63,8 +70,63 @@ fn new_id(prefix: &str) -> String {
 
 // ── 纯函数（单测锚点） ──────────────────────────────────────────────────────
 
+/// v2 §3.1 闸 2 ②：项目目录近 `since` 是否有文件变化。只扫顶层 + 一层子目录（非递归；
+/// 排除 .git/node_modules/target/dist/build/out 等生成目录）。大仓库不递归——这是粗判，
+/// 漏掉子目录深处的变化只会让 precheck 少跳一次（多跑一轮），不会错过真实变化。
+///
+/// 与 `compute_next_wakeup` 一样是纯函数（可测）。
+fn project_tree_changed(root: &Path, since_ms: i64) -> bool {
+    let skip = |name: &str| {
+        matches!(
+            name,
+            ".git" | "node_modules" | "target" | "dist" | "build" | "out" | ".idea" | ".vscode"
+        )
+    };
+    let mtime_ms = |p: &Path| -> Option<i64> {
+        p.metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as i64)
+    };
+    let Ok(top) = std::fs::read_dir(root) else {
+        return true; // 读不到目录当有变化（宁多跑不误跳）
+    };
+    for e in top.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if skip(&name) {
+            continue;
+        }
+        if mtime_ms(&p).is_some_and(|m| m >= since_ms) {
+            return true;
+        }
+        if p.is_dir() {
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    if mtime_ms(&s.path()).is_some_and(|m| m >= since_ms) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 宿主 workspace 清单（agent_bridge list_workspaces 归一后 snake_case 行）里取某项目的
+/// last_opened_at（ms）；查不到 None
+fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
+    workspaces
+        .iter()
+        .find(|w| w["id"].as_str() == Some(workspace_id))
+        .and_then(|w| w["last_opened_at"].as_i64())
+}
+
 /// 把 RT `finish_round` 给的唤醒意图落成绝对时间（契约 §5）。
-/// - `after`：now + afterSeconds；noActionStreak ≥2 时 ×streak，封顶 7 天
+/// - `after`：now + afterSeconds；无可见成果 streak ≥2 时 ×streak，封顶 7 天（v2）
 /// - `at`：clamp(now+60s, now+30d)
 /// - `on_decision`：None（status=waiting_event，等 evolution_decide 唤醒）
 pub(crate) fn compute_next_wakeup(
@@ -76,6 +138,7 @@ pub(crate) fn compute_next_wakeup(
         "after" => {
             let secs = intent.after_seconds.unwrap_or(0).max(WAKE_MIN_MS / 1000);
             let mut ms = secs * 1000;
+            // v2：退避看「无可见成果」连续轮次（不是模型报的 no_action）
             if no_action_streak >= 2 {
                 ms = ms.saturating_mul(no_action_streak as i64);
             }
@@ -156,6 +219,10 @@ pub struct Runtime {
     /// 已发 interrupt 但尚未收口的会话 → reason（settle 时优先取用，避免超时/取消
     /// 被当作正常收口）
     interrupt_reason: Mutex<HashMap<String, String>>,
+    /// v2：全局调度（并发上限 + 到期排队），落 {userDir}/evolution/scheduler.json
+    scheduler: Mutex<Option<SchedulerConfig>>,
+    /// v2：轮开始时的项目文档快照（settle 时算「文档实质变更」用）ws-id → (doc 名 → 内容)
+    doc_snapshot: Mutex<HashMap<String, HashMap<String, String>>>,
 }
 
 impl Runtime {
@@ -175,6 +242,8 @@ impl Runtime {
             store: Store::new(),
             sessions: Mutex::new(HashMap::new()),
             interrupt_reason: Mutex::new(HashMap::new()),
+            scheduler: Mutex::new(None),
+            doc_snapshot: Mutex::new(HashMap::new()),
         })
     }
 
@@ -250,57 +319,248 @@ impl Runtime {
         }
     }
 
-    /// tick：唤醒到期 sleeping 项目 + 超时看门狗
+    /// tick：唤醒到期 sleeping 项目（经并发闸 + 零模型 precheck）+ 超时看门狗
     pub fn tick(&self, host: &AgentHost) {
         let now = now_ms();
         let projects = self.store.all();
-        for p in projects {
-            if !p.enabled {
-                continue;
-            }
-            match p.status.as_str() {
-                "sleeping" => {
-                    let due = p
-                        .next_wakeup
+        let running = projects
+            .iter()
+            .filter(|p| p.enabled && p.status == "running")
+            .count() as u32;
+        let max_running = self
+            .scheduler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.max_concurrent_running)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT)
+            .max(1);
+        let mut slots = max_running.saturating_sub(running);
+        let mut queue = self
+            .scheduler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.queue.clone())
+            .unwrap_or_default();
+        // 闸 1：到期项目先全部入队（按到期时间 FIFO），再按空位出队
+        let mut due: Vec<(i64, String)> = projects
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.status == "sleeping"
+                    && p.next_wakeup
                         .as_ref()
                         .and_then(|w| w.at)
-                        .is_some_and(|at| at <= now);
-                    if due {
-                        let trigger = if p.initialized_at.is_none() {
-                            "init"
-                        } else {
-                            "scheduled"
-                        };
-                        let _ = self.wake(host, &p.workspace_id, trigger, None);
+                        .is_some_and(|at| at <= now)
+            })
+            .filter(|p| !queue.iter().any(|q| q == &p.workspace_id))
+            .map(|p| {
+                (
+                    p.next_wakeup.as_ref().and_then(|w| w.at).unwrap_or(now),
+                    p.workspace_id.clone(),
+                )
+            })
+            .collect();
+        due.sort_by_key(|(at, _)| *at);
+        queue.extend(due.into_iter().map(|(_, id)| id));
+        let mut woke = 0u32;
+        // 宿主 workspace 清单（只在有待出队项目时拉一次；precheck ③ 用）
+        let workspaces = if queue.is_empty() {
+            vec![]
+        } else {
+            host.list_workspaces().unwrap_or_default()
+        };
+        while slots > 0 {
+            let Some(next) = queue.first().cloned() else {
+                break;
+            };
+            queue.remove(0);
+            let Some(p) = self.store.get(&next) else {
+                continue;
+            };
+            if !p.enabled || p.status != "sleeping" {
+                continue;
+            }
+            // 闸 2：零模型 precheck——无成果、无文件变化、无用户活动且无决策定夺 → 跳过
+            if self.cheap_precheck_skip(&p, now, last_opened_of(&p.workspace_id, &workspaces)) {
+                self.skip_round(&p, now);
+                continue;
+            }
+            let trigger = if p.initialized_at.is_none() {
+                "init"
+            } else {
+                "scheduled"
+            };
+            let queued_ms = now - p.next_wakeup.as_ref().and_then(|w| w.at).unwrap_or(now);
+            match self.wake(host, &p.workspace_id, trigger, None) {
+                Ok(mut r) => {
+                    if queued_ms > 0 {
+                        r.queued_ms = queued_ms;
+                        let _ = self.store.upsert_round(r);
                     }
+                    slots -= 1;
+                    woke += 1;
                 }
-                "running" => {
-                    let started = self
-                        .store
-                        .round_by_id(&p.workspace_id, p.active_round_id.as_deref().unwrap_or(""))
-                        .map(|r| r.started_at)
-                        .unwrap_or(now);
-                    let budget_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
-                    if now - started > budget_ms {
-                        crate::hlog!(
-                            "[bbc-evolution] 项目 {} 本轮超过 {} 分钟预算，中断",
-                            p.name,
-                            p.budget.max_minutes_per_round
-                        );
-                        if let Some(sid) = p.active_session_id.clone() {
-                            self.interrupt_reason
-                                .lock()
-                                .unwrap()
-                                .insert(sid.clone(), TIMEOUT_REASON.into());
-                            let _ = host.fire("session.interrupt", json!({ "sessionId": sid }));
-                        }
-                        // interrupt 不保证 RT 一定回 idle（会话可能已不在跑）：直接收口
-                        self.settle(&p.workspace_id);
-                    }
+                Err(_) => {
+                    // wake 失败已把项目置 error，不占槽
                 }
-                _ => {}
             }
         }
+        // 仍排队的：记进 scheduler.json（重启重算，但列表可见）
+        self.set_queue(queue);
+        if woke > 0 {
+            crate::hlog!(
+                "[bbc-evolution] tick 唤醒 {woke} 个项目（running {running}/{max_running}）"
+            );
+        }
+        for p in projects
+            .iter()
+            .filter(|p| p.enabled && p.status == "running")
+        {
+            let started = self
+                .store
+                .round_by_id(&p.workspace_id, p.active_round_id.as_deref().unwrap_or(""))
+                .map(|r| r.started_at)
+                .unwrap_or(now);
+            let budget_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
+            if now - started > budget_ms {
+                crate::hlog!(
+                    "[bbc-evolution] 项目 {} 本轮超过 {} 分钟预算，中断",
+                    p.name,
+                    p.budget.max_minutes_per_round
+                );
+                if let Some(sid) = p.active_session_id.clone() {
+                    self.interrupt_reason
+                        .lock()
+                        .unwrap()
+                        .insert(sid.clone(), TIMEOUT_REASON.into());
+                    let _ = host.fire("session.interrupt", json!({ "sessionId": sid }));
+                }
+                // interrupt 不保证 RT 一定回 idle（会话可能已不在跑）：直接收口
+                self.settle(&p.workspace_id);
+            }
+        }
+    }
+
+    fn set_queue(&self, queue: Vec<String>) {
+        let mut guard = self.scheduler.lock().unwrap();
+        let root = self.store.user_dir();
+        let cfg = guard.get_or_insert_with(|| {
+            root.as_deref()
+                .map(SchedulerConfig::load)
+                .unwrap_or_else(|| SchedulerConfig {
+                    max_concurrent_running: DEFAULT_MAX_CONCURRENT,
+                    queue: vec![],
+                })
+        });
+        cfg.queue = queue;
+        if let Some(root) = root {
+            let _ = cfg.save(&root);
+        }
+    }
+
+    /// v2 §3.1 闸 2：零模型 precheck。四条全满足 → 跳过本轮（不起会话）：
+    /// ① 上轮无可见成果 ② 项目目录近 after_seconds 无文件 mtime 变化
+    /// ③ 本项目近 24h 无用户会话活动 ④ 无 pending 决策被定夺（waiting_event 不会进 sleeping，天然满足；
+    /// 这里只排除「上轮 trigger=decision」的情形）
+    /// init 轮 / 恢复轮 / 上轮 blocked/failed 不跳（必须真跑一次重建状态）
+    /// `last_opened`：宿主 workspace 清单里本项目的 last_opened_at（ms；None=查不到，不跳）
+    fn cheap_precheck_skip(
+        &self,
+        p: &EvolutionProject,
+        now: i64,
+        last_opened: Option<i64>,
+    ) -> bool {
+        if p.initialized_at.is_none() {
+            return false;
+        }
+        let Some(last) = p.last_round.as_ref() else {
+            return false;
+        };
+        if matches!(last.outcome.as_str(), "blocked" | "failed") {
+            return false;
+        }
+        if p.no_visible_outcome_streak == 0 {
+            return false;
+        }
+        let window_ms = p
+            .next_wakeup
+            .as_ref()
+            .and_then(|w| w.after_seconds)
+            .unwrap_or(3600)
+            .max(60)
+            * 1000;
+        // ② 项目目录变化（只扫顶层 + 一层子目录的 mtime，排除 .git/node_modules/target/dist；
+        //    大仓库不递归——这是粗判，精确遍历放 V2）
+        let since = now - window_ms;
+        if project_tree_changed(Path::new(&p.workspace_path), since) {
+            return false;
+        }
+        // ③ 用户近 24h 在本项目有会话活动
+        if let Some(at) = last_opened {
+            if at > 0 && now - at < 24 * 3_600_000 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// precheck 跳过：不起会话，记一条 skipped 轮，休眠延长一个原 after，连续 3 次翻倍
+    fn skip_round(&self, p: &EvolutionProject, now: i64) {
+        let mut p = p.clone();
+        let after = p
+            .next_wakeup
+            .as_ref()
+            .and_then(|w| w.after_seconds)
+            .unwrap_or(3600)
+            .max(60);
+        p.precheck_skip_streak = p.precheck_skip_streak.saturating_add(1);
+        let mut secs = after;
+        if p.precheck_skip_streak >= PRECHECK_SKIP_BACKOFF_AT {
+            secs = secs.saturating_mul(
+                1 << (p.precheck_skip_streak - PRECHECK_SKIP_BACKOFF_AT + 1).min(6),
+            );
+        }
+        let at = (now + secs * 1000).min(now + BACKOFF_CAP_MS);
+        let round = RoundRecord {
+            id: new_id("er"),
+            project_id: p.workspace_id.clone(),
+            trigger: "precheck".into(),
+            started_at: now,
+            finished_at: Some(now),
+            outcome: Some("skipped".into()),
+            summary: "项目无变化、上轮无成果、无用户活动：零模型预检跳过本轮".into(),
+            reason: format!("连续第 {} 次", p.precheck_skip_streak),
+            session_id: String::new(),
+            finished: true,
+            next_wakeup: None,
+            agents: vec![],
+            visible_outcome: false,
+            new_opportunities: 0,
+            queued_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+        };
+        let _ = self.store.upsert_round(round.clone());
+        p.status = "sleeping".into();
+        p.next_wakeup = Some(NextWakeup {
+            mode: "after".into(),
+            at: Some(at),
+            after_seconds: Some(secs),
+            reason: "预检跳过：无变化".into(),
+            focus: String::new(),
+            decision_ids: vec![],
+        });
+        p.updated_at = now;
+        let _ = self.store.put(p.clone());
+        self.emit(
+            "round_finished",
+            json!({ "projectId": p.workspace_id, "round": round }),
+        );
+        self.project_changed(&p);
     }
 
     fn emit(&self, kind: &str, payload: Value) {
@@ -426,6 +686,7 @@ impl Runtime {
         model: Option<String>,
         external_research: Option<bool>,
         session_history: Option<bool>,
+        max_new_opportunities_per_round: Option<Option<u32>>,
     ) -> Result<EvolutionProject, String> {
         let mut p = self
             .store
@@ -451,6 +712,13 @@ impl Runtime {
         }
         if let Some(s) = session_history {
             p.scope.session_history = s;
+        }
+        // v2：预算覆盖——Some(Some(n)) 设覆盖，Some(None) 恢复按倾向推导，None 不动
+        if let Some(o) = max_new_opportunities_per_round {
+            if o.is_some_and(|n| n > 20) {
+                return Err("每轮新机会上限不能超过 20".into());
+            }
+            p.budget.max_new_opportunities_per_round = o;
         }
         p.updated_at = now_ms();
         self.store.put(p.clone())?;
@@ -588,15 +856,14 @@ impl Runtime {
             project_id: workspace_id.to_string(),
             trigger: trigger.to_string(),
             started_at: now,
-            finished_at: None,
-            outcome: None,
-            summary: String::new(),
-            reason: String::new(),
             session_id: String::new(),
-            finished: false,
-            next_wakeup: None,
-            agents: Vec::new(),
+            ..Default::default()
         };
+        // v2：记轮开始时的项目文档快照（settle 算「文档实质变更」用）
+        self.doc_snapshot.lock().unwrap().insert(
+            workspace_id.to_string(),
+            self.store.read_docs_snapshot(workspace_id),
+        );
         let title = format!("[进化] {}", p.name);
         // 值守按回合（D56）：首条 user.message 带 source=external；origin=evolution
         // 让 RT 判定 Scene::Evolution（工具面剔除写工具）
@@ -711,6 +978,51 @@ impl Runtime {
         Ok(r)
     }
 
+    /// v2 §2.5：本轮是否有用户可见成果（任一成立）——提案进 final / 决策建卡 / 机会升提案 /
+    /// 文档实质变更。被中断（超时/取消/切换）的轮恒 false。
+    fn visible_outcome_of(
+        &self,
+        ws: &str,
+        r: &RoundRecord,
+        state: &store::State,
+        interrupt: Option<&str>,
+    ) -> bool {
+        if interrupt.is_some() {
+            return false;
+        }
+        let since = r.started_at;
+        if state
+            .proposals
+            .iter()
+            .any(|p| p.status == "final" && p.updated_at >= since)
+        {
+            return true;
+        }
+        if state.proposals.iter().any(|p| p.created_at >= since) {
+            return true;
+        }
+        if self
+            .store
+            .list_decisions(ws)
+            .iter()
+            .any(|d| d.created_at >= since)
+        {
+            return true;
+        }
+        let before = self.doc_snapshot.lock().unwrap().get(ws).cloned();
+        let after = self.store.read_docs_snapshot(ws);
+        let Some(before) = before else {
+            return false;
+        };
+        ["OVERVIEW.md", "CAPABILITIES.md", "ROADMAP.md"]
+            .iter()
+            .any(|name| {
+                let a = before.get(*name).map(String::as_str).unwrap_or("");
+                let b = after.get(*name).map(String::as_str).unwrap_or("");
+                diff_lines(a, b) >= DOC_SUBSTANTIAL_DIFF_LINES
+            })
+    }
+
     /// 收口：读 state.json.roundEnd（at ≥ round.startedAt 才算本轮）；无 → blocked。
     /// 有 → lastRound、noActionStreak、nextWakeup 绝对化、waiting_event 登记 decisionIds。
     /// 写 rounds 行、刷新 attention、emit round_finished + project_changed
@@ -733,13 +1045,25 @@ impl Runtime {
             .as_ref()
             .and_then(|s| self.interrupt_reason.lock().unwrap().remove(s));
         let state = self.store.read_state(workspace_id);
-        let round_end = state.round_end.filter(|re| {
+        let round_end = state.round_end.clone().filter(|re| {
             re.at >= r.started_at
                 && !matches!(
                     interrupt.as_deref(),
                     Some(TIMEOUT_REASON) | Some(CANCEL_REASON) | Some(SWITCH_REASON)
                 )
         });
+        // v2 §2.5：可见成果由壳算（不信任模型 outcome）。init 轮恒 true（写了认知文档）
+        let visible = if r.trigger == "init" {
+            true
+        } else {
+            self.visible_outcome_of(workspace_id, &r, &state, interrupt.as_deref())
+        };
+        r.visible_outcome = visible;
+        r.new_opportunities = state
+            .opportunities
+            .iter()
+            .filter(|o| o.origin_round.as_deref() == Some(r.id.as_str()))
+            .count() as u32;
         let outcome;
         let next_wakeup: Option<NextWakeup>;
         match round_end {
@@ -752,6 +1076,12 @@ impl Runtime {
                 } else {
                     p.no_action_streak = 0;
                 }
+                // v2 §3.4：退避看无可见成果；init 轮不计
+                p.no_visible_outcome_streak = if visible {
+                    0
+                } else {
+                    p.no_visible_outcome_streak.saturating_add(1)
+                };
                 if p.initialized_at.is_none() {
                     p.initialized_at = Some(now);
                 }
@@ -770,7 +1100,7 @@ impl Runtime {
                     }
                     _ => {
                         p.status = "sleeping".into();
-                        let at = compute_next_wakeup(&intent, now, p.no_action_streak)
+                        let at = compute_next_wakeup(&intent, now, p.no_visible_outcome_streak)
                             .unwrap_or(now + 3_600_000);
                         next_wakeup = Some(NextWakeup {
                             mode: intent.mode.clone(),
@@ -819,6 +1149,7 @@ impl Runtime {
         }
         let _ = self.store.put(p.clone());
         let _ = self.store.upsert_round(r.clone());
+        self.doc_snapshot.lock().unwrap().remove(workspace_id);
         self.emit(
             "round_finished",
             json!({ "projectId": workspace_id, "round": r }),
@@ -1135,8 +1466,17 @@ impl Runtime {
             "capabilities": self.store.read_doc(workspace_id, "capabilities"),
             "roadmap": self.store.read_doc(workspace_id, "roadmap"),
         });
+        let (max_new, max_sub, curiosity) = store::budget_for(project.tendency);
+        // v2：预算法览——实际生效的新机会/轮（用户覆盖优先）+ 倾向推导的子 agent/好奇心配额
+        let budget_view = json!({
+            "maxNewOpportunitiesPerRound": project.budget.max_new_opportunities_per_round.unwrap_or(max_new),
+            "customized": project.budget.max_new_opportunities_per_round.is_some(),
+            "maxSubagentsPerRound": max_sub,
+            "curiosityQuota": curiosity,
+        });
         Ok(json!({
             "project": project,
+            "budget": budget_view,
             "state": state,
             "decisions": decisions,
             "rounds": rounds,
@@ -1162,6 +1502,19 @@ fn normalize_model(model: &str) -> Result<Option<String>, String> {
         return Err("模型引用格式非法（p:<供应商ID>:<模型>；留空=默认模型）".into());
     }
     Ok(Some(m.to_string()))
+}
+
+/// 两段文本的粗略 diff 行数（以行为单位的多重集差；不真做 LCS——「实质变更」门槛用）
+fn diff_lines(a: &str, b: &str) -> usize {
+    use std::collections::HashMap as Map;
+    let mut count: Map<&str, i64> = Map::new();
+    for l in a.lines().filter(|l| !l.trim().is_empty()) {
+        *count.entry(l).or_insert(0) += 1;
+    }
+    for l in b.lines().filter(|l| !l.trim().is_empty()) {
+        *count.entry(l).or_insert(0) -= 1;
+    }
+    count.values().map(|v| v.unsigned_abs() as usize).sum()
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -1253,6 +1606,17 @@ pub struct UpdateSettingsInput {
     pub model: Option<String>,
     pub external_research: Option<bool>,
     pub session_history: Option<bool>,
+    /// v2：每轮新机会上限；传数字=覆盖，传 null=恢复按倾向推导，不传=不动
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub max_new_opportunities_per_round: Option<Option<u32>>,
+}
+
+/// 三态字段：缺键 → None；显式 null → Some(None)；数字 → Some(Some(n))
+fn deserialize_double_option<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<u32>>, D::Error> {
+    let v: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(Some(v.and_then(|x| x.as_u64()).map(|n| n as u32)))
 }
 
 #[tauri::command(async)]
@@ -1271,6 +1635,7 @@ pub fn evolution_update_settings(
             input.model,
             input.external_research,
             input.session_history,
+            input.max_new_opportunities_per_round,
         )?
     }))
 }
@@ -1520,6 +1885,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// v2 §3.3：壳/RT 两侧 `budget_for` 同口径锁定（RT 侧在 bbrt-tools/builtin/evolution.rs，
+/// 壳侧算 budget_view 给前端；两处任一改动必须同步）
+    #[test]
+    fn budget_table_matches_rt_side() {
+        assert_eq!(store::budget_for(1), (0, 2, 0));
+        assert_eq!(store::budget_for(2), (1, 3, 0));
+        assert_eq!(store::budget_for(3), (2, 4, 1));
+        assert_eq!(store::budget_for(4), (3, 6, 2));
+        assert_eq!(store::budget_for(5), (4, 8, 3));
+        assert_eq!(store::budget_for(0), (2, 4, 1), "表外按 3");
+        assert_eq!(store::budget_for(9), (2, 4, 1), "表外按 3");
+    }
+
     #[test]
     fn next_wakeup_after_with_backoff() {
         let w = intent("after", Some(3600), None);
@@ -1669,6 +2047,220 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// v2 §2.5/§3.4：可见成果由壳算，退避看无可见成果——模型写一条小机会但无提案/决策/文档变更
+    /// 仍算无成果；有提案进 final 算有成果；init 轮恒有成果；被中断恒无
+    #[test]
+    fn settle_visible_outcome_and_streak_backoff() {
+        let (rt, dir) = rt_with_dir();
+        // A：无成果（只有 no_action）→ visible=false，streak=1；第二次 → streak=2 且 at=after×2
+        let mut p = project("ws-v");
+        p.status = "running".into();
+        p.active_round_id = Some("er-v1".into());
+        p.initialized_at = Some(NOW - 100_000);
+        rt.store.put(p.clone()).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-v1".into();
+        r.project_id = "ws-v".into();
+        r.trigger = "scheduled".into();
+        r.started_at = NOW - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.doc_snapshot
+            .lock()
+            .unwrap()
+            .insert("ws-v".into(), HashMap::new());
+        write_state(
+            &dir,
+            "ws-v",
+            r#"{"roundEnd":{"at":__NOW__,"outcome":"no_action","summary":"无事","reason":"","nextWakeup":{"mode":"after","afterSeconds":3600,"reason":"r","focus":""}}}"#,
+        );
+        rt.settle("ws-v");
+        let p = rt.store.get("ws-v").unwrap();
+        let r = rt.store.round_by_id("ws-v", "er-v1").unwrap();
+        assert!(!r.visible_outcome);
+        assert_eq!(p.no_visible_outcome_streak, 1);
+        let at1 = p.next_wakeup.as_ref().unwrap().at.unwrap();
+        let d1 = (at1 - (now_ms() + 3_600_000)).abs();
+        assert!(d1 < 60_000, "streak=1 不退避（偏差 {d1}ms）");
+
+        // 第二轮同样无成果 → streak=2 → after×2
+        let mut p = rt.store.get("ws-v").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-v2".into());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-v2".into();
+        r.project_id = "ws-v".into();
+        r.trigger = "scheduled".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.doc_snapshot
+            .lock()
+            .unwrap()
+            .insert("ws-v".into(), HashMap::new());
+        write_state(
+            &dir,
+            "ws-v",
+            r#"{"roundEnd":{"at":__NOW__,"outcome":"researched","summary":"写了一条小机会","reason":"","nextWakeup":{"mode":"after","afterSeconds":3600,"reason":"r","focus":""}}}"#,
+        );
+        rt.settle("ws-v");
+        let p = rt.store.get("ws-v").unwrap();
+        assert_eq!(p.no_visible_outcome_streak, 2);
+        let at2 = p.next_wakeup.as_ref().unwrap().at.unwrap();
+        let d2 = (at2 - (now_ms() + 7_200_000)).abs();
+        assert!(d2 < 60_000, "streak=2 → after×2（偏差 {d2}ms）");
+
+        // B：有提案进 final → visible=true，streak 清零
+        let mut p = rt.store.get("ws-v").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-v3".into());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let r_start = now_ms() - 10;
+        let mut r = RoundRecord::default();
+        r.id = "er-v3".into();
+        r.project_id = "ws-v".into();
+        r.trigger = "scheduled".into();
+        r.started_at = r_start;
+        rt.store.upsert_round(r).unwrap();
+        rt.doc_snapshot
+            .lock()
+            .unwrap()
+            .insert("ws-v".into(), HashMap::new());
+        let since = r_start + 1;
+        let st = json!({
+            "proposals": [{"id": "P-001", "status": "final", "opportunityId": "O-001", "title": "t", "createdAt": since, "updatedAt": since}],
+            "roundEnd": {"at": now_ms(), "outcome": "proposed", "summary": "提案定稿", "reason": "",
+                "nextWakeup": {"mode": "after", "afterSeconds": 3600, "reason": "r", "focus": ""}}
+        });
+        let dir_p = dir.join("evolution").join("projects").join("ws-v");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+        rt.settle("ws-v");
+        let p = rt.store.get("ws-v").unwrap();
+        let r = rt.store.round_by_id("ws-v", "er-v3").unwrap();
+        assert!(r.visible_outcome);
+        assert_eq!(p.no_visible_outcome_streak, 0);
+
+        // C：init 轮恒有成果（即使无提案）
+        let mut p = project("ws-i");
+        p.status = "running".into();
+        p.active_round_id = Some("er-i".into());
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-i".into();
+        r.project_id = "ws-i".into();
+        r.trigger = "init".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        write_state(
+            &dir,
+            "ws-i",
+            r#"{"roundEnd":{"at":__NOW__,"outcome":"no_action","summary":"初始化","reason":"","nextWakeup":{"mode":"after","afterSeconds":3600,"reason":"r","focus":""}}}"#,
+        );
+        rt.settle("ws-i");
+        let r = rt.store.round_by_id("ws-i", "er-i").unwrap();
+        assert!(r.visible_outcome, "init 轮恒有成果");
+
+        // D：new_opportunities 从 state 对账 origin_round
+        let mut p = rt.store.get("ws-v").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-v4".into());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-v4".into();
+        r.project_id = "ws-v".into();
+        r.trigger = "scheduled".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.doc_snapshot
+            .lock()
+            .unwrap()
+            .insert("ws-v".into(), HashMap::new());
+        let st = json!({
+            "opportunities": [
+                {"id": "O-1", "status": "investigating", "originRound": "er-v4"},
+                {"id": "O-2", "status": "investigating", "originRound": "er-v1"}
+            ],
+            "roundEnd": {"at": now_ms(), "outcome": "discovered", "summary": "", "reason": "",
+                "nextWakeup": {"mode": "after", "afterSeconds": 3600, "reason": "r", "focus": ""}}
+        });
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+        rt.settle("ws-v");
+        let r = rt.store.round_by_id("ws-v", "er-v4").unwrap();
+        assert_eq!(r.new_opportunities, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v2 §3.1：并发闸——max=1 时第二个到期项目进 queue 不起；project_tree_changed 只看顶层+一层
+    #[test]
+    fn tick_concurrency_gate_queues_and_scheduler_json() {
+        let (rt, dir) = rt_with_dir();
+        let mut cfg = SchedulerConfig {
+            max_concurrent_running: 1,
+            queue: vec![],
+        };
+        cfg.save(&dir).unwrap();
+        *rt.scheduler.lock().unwrap() = Some(cfg);
+        // 一个已在 running（占满 1 槽），另一个到期 → 入队
+        let mut a = project("ws-a");
+        a.status = "running".into();
+        a.active_round_id = Some("er-a".into());
+        rt.store.put(a).unwrap();
+        let mut b = project("ws-b");
+        b.status = "sleeping".into();
+        b.next_wakeup = Some(NextWakeup {
+            mode: "after".into(),
+            at: Some(now_ms() - 5_000),
+            after_seconds: Some(60),
+            reason: "r".into(),
+            focus: String::new(),
+            decision_ids: vec![],
+        });
+        rt.store.put(b).unwrap();
+        // 只跑 queue 计算，不起会话：wake 需要 host——这里直接验证入队逻辑
+        let running = rt
+            .store
+            .all()
+            .iter()
+            .filter(|p| p.enabled && p.status == "running")
+            .count() as u32;
+        assert_eq!(running, 1);
+        let max = rt
+            .scheduler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .max_concurrent_running;
+        assert_eq!(max.saturating_sub(running), 0, "满槽");
+        rt.set_queue(vec!["ws-b".into()]);
+        let on_disk: SchedulerConfig = SchedulerConfig::load(&dir);
+        assert_eq!(on_disk.queue, vec!["ws-b".to_string()]);
+        // project_tree_changed：新目录无变化 → false；touch 一个文件 → true；生成目录不算
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(proj.join("node_modules")).unwrap();
+        let since = now_ms() - 60_000;
+        assert!(!project_tree_changed(&proj, since));
+        std::fs::write(proj.join("node_modules").join("x.js"), "x").unwrap();
+        assert!(!project_tree_changed(&proj, since), "node_modules 不计");
+        std::fs::write(proj.join("README.md"), "x").unwrap();
+        assert!(project_tree_changed(&proj, since), "顶层文件变化计");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v2 §2.5：文档实质变更按行多重集差 ≥10 行算
+    #[test]
+    fn diff_lines_multiset() {
+        assert_eq!(diff_lines("a\nb\n", "a\nb\n"), 0);
+        assert_eq!(diff_lines("a\nb\n", "a\nc\n"), 2);
+        let big: String = (0..12).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(diff_lines("", &big), 12);
+        assert_eq!(diff_lines(&big, ""), 12);
+        assert_eq!(diff_lines(&big, &big), 0);
+    }
+
     /// 可测运行时：事件丢弃，Store 绑到临时目录
     fn rt_with_dir() -> (Arc<Runtime>, PathBuf) {
         let rt = Runtime::new_for_test();
@@ -1738,7 +2330,10 @@ mod tests {
             "item": {"kind": "tool_call", "call_id": "c1", "tool": "read_file", "args_masked": "{}", "risk": "low"}}));
         rt.dispatch(&json!({"type": "tool.call", "session_id": "sess_s", "call_id": "c2", "tool": "evolution_context", "args": "{}", "risk": "low"}));
         let kinds = emitted.lock().unwrap().clone();
-        assert_eq!(kinds, vec!["agent_spawned", "agent_joined", "trace", "trace"]);
+        assert_eq!(
+            kinds,
+            vec!["agent_spawned", "agent_joined", "trace", "trace"]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

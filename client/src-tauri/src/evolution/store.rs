@@ -42,6 +42,8 @@ impl Scope {
 pub struct Budget {
     pub max_minutes_per_round: u32,
     pub max_pending_decisions: u32,
+    /// v2：每轮新建机会上限；None=按 tendency 推导（budget_for），Some=用户覆盖
+    pub max_new_opportunities_per_round: Option<u32>,
 }
 
 impl Budget {
@@ -49,9 +51,53 @@ impl Budget {
         Self {
             max_minutes_per_round: 60,
             max_pending_decisions: 6,
+            max_new_opportunities_per_round: None,
         }
     }
 }
+
+/// 进化倾向 → 每轮硬预算（D57 v2 §3.3）：(新机会/轮, 子 agent/轮, 好奇心配额)
+/// RT 侧 `builtin/evolution.rs::budget_for` 同口径——改动须同步
+pub fn budget_for(tendency: u32) -> (u32, u32, u32) {
+    match tendency {
+        1 => (0, 2, 0),
+        2 => (1, 3, 0),
+        4 => (3, 6, 2),
+        5 => (4, 8, 3),
+        _ => (2, 4, 1),
+    }
+}
+
+/// 全局调度参数（D57 v2 §3.1）：同时 running 的项目上限 + 到期排队
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SchedulerConfig {
+    pub max_concurrent_running: u32,
+    /// 到期但因并发上限等待的项目（FIFO）
+    pub queue: Vec<String>,
+}
+
+impl SchedulerConfig {
+    pub fn load(root: &Path) -> Self {
+        fs::read_to_string(root.join("evolution").join("scheduler.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(Self {
+                max_concurrent_running: DEFAULT_MAX_CONCURRENT,
+                queue: vec![],
+            })
+    }
+    pub fn save(&self, root: &Path) -> Result<(), String> {
+        let dir = root.join("evolution");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        write_atomic(
+            &dir.join("scheduler.json"),
+            &serde_json::to_string_pretty(self).unwrap_or_default(),
+        )
+    }
+}
+
+pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -109,6 +155,10 @@ pub struct EvolutionProject {
     pub next_wakeup: Option<NextWakeup>,
     pub last_round: Option<LastRound>,
     pub no_action_streak: u32,
+    /// v2：连续「无可见成果」轮次（退避用这个，不用 no_action_streak）
+    pub no_visible_outcome_streak: u32,
+    /// v2：连续被 cheap_precheck 跳过次数（连续 3 次后 after 翻倍）
+    pub precheck_skip_streak: u32,
     pub active_round_id: Option<String>,
     pub active_session_id: Option<String>,
     pub attention: Attention,
@@ -168,6 +218,15 @@ pub struct RoundRecord {
     pub finished: bool,
     pub next_wakeup: Option<NextWakeup>,
     pub agents: Vec<RoundAgent>,
+    /// v2：本轮是否有用户可见成果（壳在 settle 时算，不信任模型的 outcome）——退避判据
+    pub visible_outcome: bool,
+    /// v2：本轮新建机会数（从 state.json 对账 origin_round 得出；预算用）
+    pub new_opportunities: u32,
+    /// v2：因全局并发上限排队等待的时长（ms；0=未排队）
+    pub queued_ms: i64,
+    /// v2：本轮模型用量（stream.done usage 累加；子 agent 不计）
+    pub tokens_in: u64,
+    pub tokens_out: u64,
 }
 
 // ── state.json（RT 拥有，壳只读；部分反序列化） ─────────────────────────────
@@ -188,6 +247,9 @@ pub struct StateProposal {
     pub status: String,
     pub opportunity_id: String,
     pub title: String,
+    /// v2：settle 算可见成果用（本轮内新建 / 进 final）
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// opportunities[] 全字段（与 RT `Opportunity` 同形）
@@ -209,6 +271,8 @@ pub struct StateOpportunity {
     pub reason: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// v2：创建所在轮 id（RT 写；settle 统计本轮新建机会数）
+    pub origin_round: Option<String>,
 }
 
 /// RT `finish_round` 落的 roundEnd（at/outcome/summary/reason/nextWakeup）
@@ -476,6 +540,21 @@ impl Store {
         let dir = self.user_dir.read().unwrap();
         dir.as_ref()
             .map(|d| EvolutionProject::project_dir(d, ws_id))
+    }
+
+    /// v2：三份 RT 文档的当前正文快照（wake 时记、settle 时比，算「文档实质变更」）
+    pub fn read_docs_snapshot(&self, ws_id: &str) -> HashMap<String, String> {
+        let mut m = HashMap::new();
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return m;
+        };
+        for name in ["OVERVIEW.md", "CAPABILITIES.md", "ROADMAP.md"] {
+            m.insert(
+                name.to_string(),
+                fs::read_to_string(dir.join(name)).unwrap_or_default(),
+            );
+        }
+        m
     }
 
     /// 读 state.json（缺失/坏文件 → 默认空 State）

@@ -290,6 +290,13 @@ impl SessionManager {
         // D56：值守按回合赋值（run_turn_src 入口），创建时不再设置；runner 初值 false
         // 场景注入（2026-11-23）：SYSTEM_PROMPT 末尾场景段由 runner 消费
         runner.scene = p.scene.clone();
+        // D57 v2 §3.3：进化场景每轮子 agent 预算（按项目倾向；执行器读不到 → None 不限）
+        if matches!(p.scene, crate::loop_runner::Scene::Evolution) {
+            runner.evolution_spawn_cap = self
+                .deps
+                .tools
+                .evolution_spawn_cap(std::path::Path::new(&workspace_real));
+        }
         self.permission_tx
             .lock()
             .unwrap()

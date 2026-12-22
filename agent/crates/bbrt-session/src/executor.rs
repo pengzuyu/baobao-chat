@@ -196,6 +196,11 @@ pub trait ToolExecutor: Send + Sync {
         call: &ToolInvocation,
         scope: GrantScope,
     ) -> Result<(), String>;
+    /// D57 v2 §3.3：进化场景每轮子 agent 预算（按项目倾向从 project.json 算；非进化项目
+    /// 或目录未装配 → None=不限）。manager.start 在设 scene 时读一次挂到 runner
+    fn evolution_spawn_cap(&self, _workspace: &std::path::Path) -> Option<u32> {
+        None
+    }
     /// 用户随消息附带的文件登记（2026-11-26）：附件是用户亲自给的——工具层读
     /// 这些路径视为已授权（工作区外/敏感文件读不走审批）。default=执行器无
     /// 读审批概念（测试桩/嵌入式）

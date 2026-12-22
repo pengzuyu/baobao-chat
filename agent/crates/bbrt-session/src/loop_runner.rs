@@ -688,6 +688,10 @@ pub struct SessionRunner {
     /// manager.start 赋值，raw runner 缺省 Task）。决定 SYSTEM_PROMPT 末尾
     /// 追加哪段场景段
     pub scene: Scene,
+    /// D57 v2 §3.3：进化场景每轮子 agent 预算（manager.start 按项目倾向算；None=不限）
+    pub evolution_spawn_cap: Option<u32>,
+    /// 本轮已派子 agent 数（run_turn_core 清零；进化场景下用于预算截断）
+    evolution_spawns: u32,
     /// 记忆索引会话级快照（前缀稳定：首次 run_turn 渲染定格，之后整会话
     /// 复用——原按每条消息精排会让 system 消息逐轮变化，打断模型侧
     /// prompt cache 的整个 history 缓存前缀。代价=本会话中途新存记忆
@@ -1126,6 +1130,8 @@ impl SessionRunner {
             subagent_wait_window: SUBAGENT_WAIT_WINDOW,
             bg_hub: None,
             scene: Scene::default(),
+            evolution_spawn_cap: None,
+            evolution_spawns: 0,
             memory_snapshot: None,
             skills_snapshot: None,
             skills_gen: 0,
@@ -1342,6 +1348,7 @@ impl SessionRunner {
         self.plan_touched = false;
         // 新回合 = 压缩的新机会：保留窗口随新用户轮移动，此前「压不动」的判定不再沿用
         self.ineffective_compactions = 0;
+        self.evolution_spawns = 0;
         self.state = state::accept_user_message(self.state).unwrap_or(SessionState::Running);
         emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
             session_id: id,
@@ -3605,10 +3612,25 @@ impl SessionRunner {
             };
         }
         // 并发护栏：超出上限的任务不派（工具描述已写明上限）
-        let specs: Vec<(&'static str, String, String)> = specs
-            .into_iter()
-            .take(crate::subagent::PROBE_MAX_CONCURRENCY)
-            .collect();
+        let mut cap = crate::subagent::PROBE_MAX_CONCURRENCY;
+        // D57 v2 §3.3：进化场景另有每轮预算（按项目倾向），与单次上限取小
+        if matches!(self.scene, Scene::Evolution) {
+            if let Some(budget) = self.evolution_spawn_cap {
+                let remaining = budget.saturating_sub(self.evolution_spawns) as usize;
+                if remaining == 0 {
+                    return ToolOutcome::Blocked {
+                        code: 8002,
+                        summary: format!(
+                            "本轮子 agent 预算已用完（{} 个）——把已拿到的研究结果整理落状态，不要再派",
+                            budget
+                        ),
+                    };
+                }
+                cap = cap.min(remaining);
+            }
+        }
+        let specs: Vec<(&'static str, String, String)> = specs.into_iter().take(cap).collect();
+        self.evolution_spawns += specs.len() as u32;
         // 类型随任务进 ProbeSpec：explorer/general_purpose 共用 run_probe 执行体，
         // 工具面与任务约束段按 kind 分（subagent.rs）
         let kinds: Vec<&str> = specs.iter().map(|(k, _, _)| *k).collect();
