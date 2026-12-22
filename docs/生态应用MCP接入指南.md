@@ -127,3 +127,6 @@ func bbcAuth(myAud string) func(http.Handler) http.Handler {
 
 变更与运维侧（管理员视角）：插件打包规则（url 只许写死、`x-bbc-auth` 声明）、
 受众格式闸与错误码 1015、验收清单见 [D38](detail/D38-统一身份票据与生态MCP验签设计.md)。
+
+给外部对接方、可整篇转发的版本（含现场参数、Java/Node/Python 示例、自测与 401 速查）：
+[生态应用对接说明-完整版](生态应用对接说明-完整版.md)（SSO 登录 + MCP 验签合一份）。两篇契约同源，改一处须同步另一处。
