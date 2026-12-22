@@ -1,7 +1,8 @@
 /**
  * 走查夹具：项目进化页（D57）。真实 EvolutionPage + 假 Tauri IPC（harness-fake-tauri）。
  * 断言：列表加载/自动选中/全览渲染/决策定夺参数名/未开启项目开启引导（evolution_get 拒也不影响）/
- * trace 事件追加/角标刷新/工作台列表过滤 [进化] 会话。
+ * trace 事件追加/角标刷新/工作台列表过滤 [进化] 会话/
+ * v2 提案卡：四段式四字段/补充一句话 evolution_comment 参数/「方向不对」理由框空理由被拦。
  * 跑法：node out/build-harness.mjs src/harness-evolution.tsx out/harness-evolution.js &&
  *       node out/cdp-run-nofreeze.mjs "$PWD/out/harness-evolution.html" 90
  */
@@ -70,10 +71,30 @@ const DETAIL = {
   state: {
     version: 1, updatedAt: NOW, counters: { opportunity: 1, proposal: 1, decision: 1 },
     opportunities: [{ id: 'O-001', title: '热点查询加缓存', kind: 'performance', source: 'code', status: 'evaluating', goal: '', problem: '', evidence: [], expectedValue: '', alternatives: [], risks: [], unknowns: [], reason: '', createdAt: NOW, updatedAt: NOW }],
-    proposals: [{ id: 'P-001', opportunityId: 'O-001', title: '缓存提案', status: 'final', note: '', revision: 1, createdAt: NOW, updatedAt: NOW }],
+    proposals: [{
+      id: 'P-001', opportunityId: 'O-001', title: '缓存提案', status: 'shaping', note: '', rev: 1, createdAt: NOW, updatedAt: NOW,
+      scenario: '同时开着 6 个项目的会话时，列表混在一起找不到当前项目的会话',
+      current: '按时间排序，项目名只在悬停提示里',
+      approach: '项目为一级、会话为二级；折叠态显示「N 运行中」角标',
+      cost: '列表高度增加；折叠后新会话不易被注意',
+      userVisible: true, directionDecisionId: 'D-002', researchRef: 'O-001',
+      userComments: [{ at: NOW - 60_000, text: '折叠态要能看到待处理数，光看运行中不够', consumedRound: null }],
+      reviews: [{ at: NOW - 120_000, runId: 'agent-r1', roundId: 'er-2', verdict: 'approve', objections: ['折叠后新会话不易被注意'], addressed: ['折叠态加「新」角标'] }],
+    }],
     roundEnd: null,
   },
-  decisions: [DECISION, { ...DECISION, id: 'D-000', title: '旧决策', status: 'resolved', resolvedAt: NOW - 1000, resolution: { optionIndex: 1, text: null, note: null, at: NOW - 1000 } }],
+  decisions: [
+    DECISION,
+    { ...DECISION, id: 'D-000', title: '旧决策', status: 'resolved', resolvedAt: NOW - 1000, resolution: { optionIndex: 1, text: null, note: null, at: NOW - 1000 } },
+    {
+      ...DECISION, id: 'D-002', title: '会话列表按项目分组还是按状态分组？', whyUser: '改变列表观感', proposalId: 'P-001',
+      options: [
+        { label: '项目分组', description: '项目为一级', tradeoff: '列表变长' },
+        { label: '按状态分组', description: '运行中/待处理/空闲', tradeoff: '项目边界模糊' },
+      ],
+      recommendation: 0, status: 'pending',
+    },
+  ],
   rounds: [
     { id: 'er-1', projectId: 'ws-1', trigger: 'init', startedAt: NOW - 7_200_000, finishedAt: NOW - 7_100_000, outcome: 'researched', summary: '初始化完成', reason: '', sessionId: 's1', finished: true, nextWakeup: null, agents: [] },
     { id: 'er-2', projectId: 'ws-1', trigger: 'scheduled', startedAt: NOW - 3_600_000, finishedAt: NOW - 3_500_000, outcome: 'no_action', summary: '', reason: '', sessionId: 's1', finished: true, nextWakeup: null, agents: [] },
@@ -93,7 +114,18 @@ setFakeInvoke((cmd, args) => {
     case 'evolution_enable':
       return Promise.resolve({ project: { ...P_DISABLED, status: 'initializing', enabled: true } });
     case 'evolution_read_doc':
-      return Promise.resolve({ content: args.name === 'proposal' ? '提案正文' : '' });
+      return Promise.resolve({ content: args.name === 'proposal' ? '提案正文' : args.name === 'research' ? '## 研究\n缓存命中率实测 62%' : '' });
+    case 'evolution_comment':
+      return Promise.resolve({
+        proposal: {
+          ...DETAIL.state.proposals[0], status: 'shaping',
+          userComments: [...(DETAIL.state.proposals[0] as { userComments: unknown[] }).userComments, { at: NOW, text: args.text, consumedRound: null }],
+        },
+      });
+    case 'evolution_reject_proposal':
+      return Promise.resolve({ proposal: { ...DETAIL.state.proposals[0], status: 'rejected', note: String(args.reason) } });
+    case 'evolution_set_proposal_status':
+      return Promise.resolve({ proposal: { ...DETAIL.state.proposals[0], status: args.status } });
     case 'plugin:event|listen':
     case 'plugin:event|unlisten':
       return Promise.resolve(1);
@@ -206,6 +238,66 @@ function Harness() {
       emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, attention: { pendingDecisions: 0, finalProposals: 1 } } });
       await waitFor(() => document.querySelector('.ant-menu-horizontal .ant-badge-count') === null, 3000);
       check('S7 角标随 project_changed 归零消失', document.querySelector('.ant-menu-horizontal .ant-badge-count') === null);
+
+      // S9 v2 提案卡四段式：提案页签 → 打开 P-001 → 四字段标 + 内容 + 行内 •1/✓1 小标 + 方向征询内嵌
+      nav('/agent/evolution/ws-1?tab=proposals');
+      await waitFor(() => document.querySelector('[data-testid="evolution-proposal-row-P-001"]') !== null);
+      const rowText = document.querySelector('[data-testid="evolution-proposal-row-P-001"]')?.textContent ?? '';
+      check('S9a 列表行小标 •1（待消化补充）与 ✓1（评审通过）', rowText.includes('•1') && rowText.includes('✓1'), rowText);
+      (document.querySelector('[data-testid="evolution-proposal-row-P-001"]') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-proposal-fourpart"]') !== null);
+      const four = ['场景', '现状', '方案', '代价'].map((l) => document.querySelector(`[data-testid="evolution-proposal-section-${l}"]`)?.textContent ?? '');
+      check('S9b 四段式卡渲染四个字段标', four.every((t) => t.length > 0), four);
+      check('S9c 四段内容在场', four[0].includes('6 个项目') && four[2].includes('项目为一级') && four[3].includes('列表高度增加'), four);
+      check('S9d 已有补充显「待消化」', (document.querySelector('[data-testid="evolution-proposal-comment"]')?.textContent ?? '').includes('待消化'));
+      check('S9e 方向征询内嵌（pending 两选项）', !!document.querySelector('[data-testid="evolution-proposal-direction-option-0"]') && !!document.querySelector('[data-testid="evolution-proposal-direction-option-1"]'));
+      // 技术细节折叠：展开后读 research 并渲染
+      (document.querySelector('[data-testid="evolution-proposal-research"] > a') as HTMLElement | null)?.click();
+      await waitFor(() => (document.querySelector('[data-testid="evolution-proposal-research"]')?.textContent ?? '').includes('62%'), 4000);
+      check('S9f 技术细节展开读 research', (document.querySelector('[data-testid="evolution-proposal-research"]')?.textContent ?? '').includes('62%'));
+
+      // S10 补充一句话 → evolution_comment 参数名=契约
+      resetCalls();
+      const ci = document.querySelector('[data-testid="evolution-proposal-comment-input"]') as HTMLInputElement | null;
+      if (ci) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(ci, '折叠态要显示待处理数');
+        ci.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await sleep(100);
+      const send = document.querySelector('[data-testid="evolution-proposal-comment-send"]') as HTMLButtonElement | null;
+      check('S10a 填写后发送钮可用', !!send && send.disabled === false, send?.disabled);
+      resetCalls();
+      send?.click();
+      await waitFor(() => callsOf('evolution_comment').length >= 1);
+      const c = callsOf('evolution_comment')[0];
+      check('S10b evolution_comment 参数=契约', c && c.args.workspaceId === 'ws-1' && c.args.proposalId === 'P-001' && c.args.text === '折叠态要显示待处理数', c?.args);
+      await waitFor(() => document.querySelectorAll('[data-testid="evolution-proposal-comment"]').length >= 2, 4000);
+      check('S10c 补充后列表就地刷新（2 条）', document.querySelectorAll('[data-testid="evolution-proposal-comment"]').length >= 2);
+
+      // S11 「方向不对」→ 理由框：空理由被拦；填理由 → evolution_reject_proposal
+      resetCalls();
+      (document.querySelector('[data-testid="evolution-proposal-reject"]') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-proposal-reject-reason"]') !== null);
+      check('S11a 点「方向不对」弹理由框', !!document.querySelector('[data-testid="evolution-proposal-reject-reason"]'));
+      (document.querySelector('[data-testid="evolution-proposal-reject-ok"]') as HTMLElement | null)?.click();
+      await sleep(150);
+      const modalText = document.querySelector('.ant-modal')?.textContent ?? '';
+      check('S11b 空理由被拦（不出 IPC、弹提示）', callsOf('evolution_reject_proposal').length === 0 && modalText.includes('请写一下理由'), { calls: callsOf('evolution_reject_proposal').length, modal: modalText.slice(0, 120) });
+      const ta = document.querySelector('[data-testid="evolution-proposal-reject-reason"]') as HTMLTextAreaElement | null;
+      if (ta) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(ta, '近期不做这块');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await sleep(100);
+      (document.querySelector('[data-testid="evolution-proposal-reject-ok"]') as HTMLElement | null)?.click();
+      await waitFor(() => callsOf('evolution_reject_proposal').length >= 1);
+      const r = callsOf('evolution_reject_proposal')[0];
+      check('S11c 填理由后 evolution_reject_proposal 参数=契约', r && r.args.workspaceId === 'ws-1' && r.args.proposalId === 'P-001' && r.args.reason === '近期不做这块', r?.args);
+      await waitFor(() => (document.querySelector('[data-testid="evolution-proposal-row-P-001"]')?.textContent ?? '').includes('已拒绝'), 4000);
+      check('S11d 拒绝后列表行状态=已拒绝', (document.querySelector('[data-testid="evolution-proposal-row-P-001"]')?.textContent ?? '').includes('已拒绝'));
+
       log(`RESULT pass=${pass} fail=${fail}`);
       document.title = 'DONE';
     })();

@@ -101,8 +101,8 @@
 | schedule_create / schedule_cancel / schedule_list | 定时任务创建/取消/列表（**B3 2026-11-23**，`mcp.local.*` 壳本地供给——D35 纯客户端调度，创建=未来自动化行为） | 高 / 高 / 低 | create/cancel 全模式确认（永不全自动）；list 全模式自动 | —（本地回环，token 每次 spawn 轮换） |
 | evolution_context | 读项目进化共享记忆（配置、GOALS/PRINCIPLES、OVERVIEW/CAPABILITIES/ROADMAP、活跃机会、提案、决策、最近轮次；`id` 读单个对象全文）——D57，每轮第一个调用 | 低（`read_only`） | 全模式自动；**仅 Scene::Evolution 会话，子 agent 剔除** | —（本机进化状态目录，无 OBO） |
 | evolution_update_doc | 整文重写 OVERVIEW / CAPABILITIES / ROADMAP（负责人拥有的三份项目文档；GOALS/PRINCIPLES 用户拥有不可写） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
-| evolution_opportunity | 创建/更新机会（problem + evidence 必写；rejected/archived/superseded 须 reason；`research_note` 追加研究笔记） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
-| evolution_proposal | 创建/更新提案（针对已存在机会；正文变化存 revision；final 前须经反方评审子 agent——行为准则） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_opportunity | 创建/更新机会（problem + evidence 必写且每条须含 路径:行 / sess_ / http(s)；`action=confirm` 两轮确认（同轮幂等）；status=proposed 须 confirmed_rounds≥1；倾向硬预算（新机会/轮 + curiosity 配额，project.json 可覆盖）；否决查重 Jaccard≥0.4（`explicit_not_duplicate_of` 放行）；rejected/archived/superseded 须 reason；`research_note` 追加研究笔记） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_proposal | 创建/更新提案（针对已确认机会；**v2.1 body 为四段式对象** {scenario,current,approach,cost} 各 ≤200 字、禁代码标识符；`action=review` 写 Review 记录——reject 自动 rejected；reviewing 须无待消化补充 ∧ user_visible 时方向决策 resolved；final 须最后一条 Review approve ∧ objections 全回应 ∧ verified≠false；`consumed_comment_idx` 消化用户补充；正文变化存 revision） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
 | evolution_request_decision | 创建待决策（只有用户能定的事；options ≥2 带取舍；同项目 pending ≥6 拒建 8030） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
 | evolution_finish_round | 收口一轮：outcome + 给用户看的 summary + 下次唤醒意图（after / at / on_decision）；每轮恰好一次、最后一个动作 | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
 | file_upload | 上传文件到云盘/会话（中转 OBO） | 中 | ask 确认；auto-edit+ 确认 | OBO `file:upload` |

@@ -149,6 +149,25 @@ export interface Opportunity {
   updatedAt?: number;
 }
 
+/** v2：用户在提案卡下的一句话补充（只追加；壳 evolution_comment 写入，负责人消化后置 consumedRound） */
+export interface UserComment {
+  at: number;
+  text: string;
+  /** null=待消化；有值=已在那一轮被负责人消化进四段式 */
+  consumedRound?: string | null;
+}
+
+/** v2：反方评审记录（负责人 evolution_proposal(action=review) 写入；verified=false 为壳对账发现 run 不属本轮评审） */
+export interface Review {
+  at: number;
+  runId: string;
+  roundId?: string;
+  verdict: 'approve' | 'revise' | 'reject';
+  objections: string[];
+  addressed: string[];
+  verified?: boolean | null;
+}
+
 export interface ProposalMeta {
   id: string;
   title: string;
@@ -156,6 +175,18 @@ export interface ProposalMeta {
   opportunityId: string;
   note?: string;
   rev: number;
+  /** v2 四段式（各 ≤200 字）；V1 提案无这些字段，正文仍在 proposal.md */
+  scenario?: string;
+  current?: string;
+  approach?: string;
+  cost?: string;
+  /** v2 技术附件引用（research/<O-id>.md）；缺省按 opportunityId 读 */
+  researchRef?: string;
+  /** v2 是否改变用户可见行为（true 时进 reviewing 前须方向决策卡 resolved） */
+  userVisible?: boolean;
+  userComments?: UserComment[];
+  directionDecisionId?: string | null;
+  reviews?: Review[];
   createdAt?: number;
   updatedAt?: number;
 }
@@ -371,7 +402,9 @@ export type EvolutionDocName =
   | 'overview'
   | 'capabilities'
   | 'roadmap'
-  | 'proposal';
+  | 'proposal'
+  /** 机会研究笔记 research/<id>.md（proposalId 位传机会 id） */
+  | 'research';
 
 export async function evolutionReadDoc(
   workspaceId: string,
@@ -412,6 +445,18 @@ export async function evolutionSetProposalStatus(
     proposalId,
     status,
   });
+  return res.proposal;
+}
+
+/** v2 共创：用户在提案卡下补一句话；壳追加 UserComment、status 回 shaping，回新 proposal */
+export async function evolutionComment(workspaceId: string, proposalId: string, text: string): Promise<ProposalMeta> {
+  const res = await invoke<{ proposal: ProposalMeta }>('evolution_comment', { workspaceId, proposalId, text });
+  return res.proposal;
+}
+
+/** v2「方向不对」：rejected + 必填理由（壳写进 note 并入已否决清单），回新 proposal */
+export async function evolutionRejectProposal(workspaceId: string, proposalId: string, reason: string): Promise<ProposalMeta> {
+  const res = await invoke<{ proposal: ProposalMeta }>('evolution_reject_proposal', { workspaceId, proposalId, reason });
   return res.proposal;
 }
 

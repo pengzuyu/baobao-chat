@@ -222,6 +222,16 @@ fn evolution_opportunity_lifecycle() {
     assert_eq!((ok, code), (false, Some(8030)));
 }
 
+/// v2.1 四段式 body 夹具
+fn body(approach: &str) -> serde_json::Value {
+    serde_json::json!({
+        "scenario": "同时开着多个项目时，会话列表混在一起找不到当前项目的会话",
+        "current": "按时间排序，项目名只在悬停提示里",
+        "approach": approach,
+        "cost": "列表高度增加；折叠后新会话不易被注意"
+    })
+}
+
 #[test]
 fn evolution_proposal_revisions_and_decision_flow() {
     let f = fx();
@@ -229,6 +239,19 @@ fn evolution_proposal_revisions_and_decision_flow() {
         &f.ex,
         "evolution_opportunity",
         serde_json::json!({"title": "跨设备同步", "kind": "feature", "evidence": ["src/sync.rs:40"]}),
+    );
+    // 机会未确认 → 建提案 8030；确认后再建
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "同步方案", "status": "draft", "opportunity_id": "O-001", "body": body("项目为一级")}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    write_project(&f, "r1", 3, None);
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
     );
     // 新建须 opportunity + body
     let (ok, _, code) = run(
@@ -242,30 +265,34 @@ fn evolution_proposal_revisions_and_decision_flow() {
         "evolution_proposal",
         serde_json::json!({
             "title": "兼容第三方同步目录", "status": "shaping", "opportunity_id": "O-001",
-            "body": "# 方案 v1\n完整对比", "note": "初稿"
+            "body": body("项目为一级、会话为二级"), "note": "初稿"
         }),
     );
     assert!(ok, "{out}");
     assert!(out.contains("P-001") && out.contains("rev 1"), "{out}");
     let dir = proj_dir(&f);
-    assert!(
-        dir.join("proposals/P-001/revisions/001-").exists()
-            || fs::read_dir(dir.join("proposals/P-001/revisions"))
-                .unwrap()
-                .count()
-                == 1
+    assert_eq!(
+        fs::read_dir(dir.join("proposals/P-001/revisions"))
+            .unwrap()
+            .count(),
+        1
     );
-    // 正文不变只改状态：不升 rev；正文改动：升 rev 并落 revisions
+    // 四段渲染成固定格式的 proposal.md
+    let md = fs::read_to_string(dir.join("proposals/P-001/proposal.md")).unwrap();
+    for head in ["## 场景", "## 现状", "## 方案", "## 代价", "\n---\n初稿"] {
+        assert!(md.contains(head), "缺 {head}: {md}");
+    }
+    // 正文不变只改状态（shaping → shaping）：不升 rev；正文改动：升 rev 并落 revisions
     let (ok, out, _) = run(
         &f.ex,
         "evolution_proposal",
-        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+        serde_json::json!({"id": "P-001", "status": "shaping"}),
     );
     assert!(ok && out.contains("rev 1"), "{out}");
     let (ok, out, _) = run(
         &f.ex,
         "evolution_proposal",
-        serde_json::json!({"id": "P-001", "status": "final", "body": "# 方案 v2\n只保留上一次快照", "note": "反方评审后收窄"}),
+        serde_json::json!({"id": "P-001", "status": "shaping", "body": body("只保留上一次快照"), "note": "反方评审后收窄"}),
     );
     assert!(ok && out.contains("rev 2"), "{out}");
     assert_eq!(
@@ -275,7 +302,14 @@ fn evolution_proposal_revisions_and_decision_flow() {
         2
     );
     let current = fs::read_to_string(dir.join("proposals/P-001/proposal.md")).unwrap();
-    assert!(current.contains("v2") && !current.contains("完整对比"));
+    assert!(current.contains("只保留上一次快照") && !current.contains("项目为一级、会话为二级"));
+    // 结构化四段落 state.json
+    let st = state_json(&f);
+    assert_eq!(
+        st["proposals"][0]["scenario"],
+        "同时开着多个项目时，会话列表混在一起找不到当前项目的会话"
+    );
+    assert_eq!(st["proposals"][0]["approach"], "只保留上一次快照");
     // 按 id 读提案带当前正文
     let (_, out, _) = run(
         &f.ex,
@@ -796,15 +830,22 @@ fn evolution_v2_rejected_duplicate_check_and_explicit_override() {
         .into_iter()
         .find(|id| opp.1.contains(id))
         .expect("快捷键机会 id");
+    // 建提案须先经一轮确认（v2 两轮确认制）
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "统一用 Vim 风格快捷键", "status": "draft", "opportunity_id": o_id, "body": body("统一用 Vim 风格"), "note": "用户习惯 Emacs 键位，不做"}),
+    );
+    assert!(!ok, "未确认不得建提案: {out}");
     run(
         &f.ex,
         "evolution_opportunity",
-        serde_json::json!({"id": o_id, "status": "proposed"}),
+        serde_json::json!({"id": o_id, "action": "confirm"}),
     );
     let (ok, out, _) = run(
         &f.ex,
         "evolution_proposal",
-        serde_json::json!({"title": "统一用 Vim 风格快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b", "note": "用户习惯 Emacs 键位，不做"}),
+        serde_json::json!({"title": "统一用 Vim 风格快捷键", "status": "draft", "opportunity_id": o_id, "body": body("统一用 Vim 风格"), "note": "用户习惯 Emacs 键位，不做"}),
     );
     assert!(ok, "{out}");
     run(
@@ -815,14 +856,14 @@ fn evolution_v2_rejected_duplicate_check_and_explicit_override() {
     let (ok, out, code) = run(
         &f.ex,
         "evolution_proposal",
-        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b2", "note": "用户习惯 Emacs 键位，不做"}),
+        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": body("统一用 Vim 风格 b2"), "note": "用户习惯 Emacs 键位，不做"}),
     );
     assert_eq!((ok, code), (false, Some(8030)), "{out}");
     assert!(out.contains("与 P-001 已否决事项相似度过高"), "{out}");
     let (ok, out, _) = run(
         &f.ex,
         "evolution_proposal",
-        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": "# b3", "note": "用户习惯 Emacs 键位，不做", "explicit_not_duplicate_of": ["P-001"]}),
+        serde_json::json!({"title": "统一用 Vim 风格的快捷键", "status": "draft", "opportunity_id": o_id, "body": body("统一用 Vim 风格 b3"), "note": "用户习惯 Emacs 键位，不做", "explicit_not_duplicate_of": ["P-001"]}),
     );
     assert!(ok, "{out}");
     // 已否决段含提案、按更新时间倒序（P-001 最新在前）、不带 include 时也在
@@ -877,4 +918,535 @@ fn evolution_v2_rounds_section_carries_visible_outcome() {
         l2.contains("visibleOutcome=true") && l2.ends_with(":: s1"),
         "{l2}"
     );
+}
+
+// ── v2.1 提案四段式 / 反方评审 / 状态迁移 ────────────────────────────────────
+//
+// 前置：一个已确认的机会（两轮确认制），返回其 id。无 project.json 时 confirm 不做同轮幂等。
+
+fn confirmed_opportunity(f: &Fx, overlap: bool) -> &'static str {
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({
+            "title": "会话列表按项目分组", "evidence": ["src/list.rs:10"],
+            "user_activity_overlap": overlap
+        }),
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("O-001"), "{out}");
+    "O-001"
+}
+
+#[test]
+fn evolution_v21_body_must_be_structured_four_parts_without_code() {
+    let f = fx();
+    let o = confirmed_opportunity(&f, false);
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    // body 为字符串（V1 自由 Markdown）→ 8002
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o, "body": "# 方案 v1\n自由正文"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    assert!(out.contains("body 须为对象"), "{out}");
+    // 缺 cost → 8002 并点名
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+            "body": {"scenario": "a", "current": "b", "approach": "c"}}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    assert!(out.contains("cost"), "{out}");
+    // 空串同缺
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+            "body": {"scenario": "a", "current": "b", "approach": "c", "cost": "  "}}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    // 四段含文件名 .tsx → 8002；其它代码标识符形态逐个拒（fn / function / 调用 / research 笔记引用以外的扩展名）
+    for bad in [
+        serde_json::json!("改 SessionList.tsx 的排序"),
+        serde_json::json!("新增 fn group_by_sessions"),
+        serde_json::json!("调用 function renderGroup()"),
+        serde_json::json!("复用 groupSessions( )"),
+        serde_json::json!("复用 groupSessions()"),
+        serde_json::json!("见 src/main.rs 与 docs/a.md"),
+    ] {
+        let (ok, out, code) = run(
+            &f.ex,
+            "evolution_proposal",
+            serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+                "body": {"scenario": bad, "current": "b", "approach": "c", "cost": "d"}}),
+        );
+        assert_eq!((ok, code), (false, Some(8002)), "{bad}: {out}");
+        assert!(out.contains("不写实现细节"), "{out}");
+    }
+    // note 同受扫描；中文括号与句末括号不算调用形态；括号内不闭合也不算
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+            "body": {"scenario": "a", "current": "b", "approach": "c", "cost": "d"}, "note": "见 foo.rs:12"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    for fine in [
+        "按项目分组（折叠态显示角标）",
+        "折叠后的高度变化（见下）",
+        "仅保留最近 N 个（可配置）",
+        "代价是列表变高（约 20%）",
+    ] {
+        let (ok, out, _) = run(
+            &f.ex,
+            "evolution_proposal",
+            serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+                "body": {"scenario": fine, "current": "b", "approach": "c", "cost": "d"}}),
+        );
+        assert!(ok, "{fine}: {out}");
+    }
+    // 超长（>200 字）→ 8002；research_ref 可选且可指向 research 文件
+    let long = "字".repeat(201);
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+            "body": {"scenario": long, "current": "b", "approach": "c", "cost": "d"}}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    assert!(out.contains("scenario（201 字）"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o,
+            "body": {"scenario": "a", "current": "b", "approach": "c", "cost": "d", "research_ref": "技术细节见 research/O-001.md"}}),
+    );
+    assert!(ok, "{out}");
+    let st = state_json(&f);
+    let last = st["proposals"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["researchRef"], "技术细节见 research/O-001.md");
+    assert_eq!(last["userVisible"], false);
+    assert!(last["reviews"].as_array().unwrap().is_empty());
+    let pid = last["id"].as_str().unwrap();
+    let md = fs::read_to_string(proj_dir(&f).join(format!("proposals/{pid}/proposal.md"))).unwrap();
+    assert!(
+        md.contains("技术细节：技术细节见 research/O-001.md"),
+        "{md}"
+    );
+    // 前面几条没传 research_ref 的提案：字段缺省空串，文件里不出「技术细节」行
+    let first = fs::read_to_string(proj_dir(&f).join("proposals/P-001/proposal.md")).unwrap();
+    assert!(!first.contains("技术细节"), "{first}");
+}
+
+#[test]
+fn evolution_v21_overlap_opportunity_needs_second_confirmation() {
+    let f = fx();
+    let o = confirmed_opportunity(&f, true);
+    // overlap=true：confirmed=1 建提案 → 8030
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o, "body": body("x")}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("与用户近期活动重叠") && out.contains("再观察一轮"),
+        "{out}"
+    );
+    // 标记落盘；再确认一轮后可建
+    assert_eq!(
+        state_json(&f)["opportunities"][0]["userActivityOverlap"],
+        true
+    );
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "draft", "opportunity_id": o, "body": body("x")}),
+    );
+    assert!(ok, "{out}");
+}
+
+/// 已建好的 shaping 提案 + 一个 pending 的方向决策 D-001
+fn shaping_proposal(f: &Fx, user_visible: bool) -> (&'static str, &'static str) {
+    let o = confirmed_opportunity(f, false);
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "会话列表分组", "status": "shaping", "opportunity_id": o,
+            "body": body("项目为一级"), "user_visible": user_visible}),
+    );
+    assert!(ok && out.contains("P-001"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({
+            "title": "列表按项目还是按时间", "why_user": "改变每日看到的界面", "kind": "direction",
+            "options": [{"label": "按项目分组"}, {"label": "保持按时间"}],
+            "proposal_id": "P-001"
+        }),
+    );
+    assert!(ok && out.contains("D-001"), "{out}");
+    ("O-001", "D-001")
+}
+
+/// 模拟壳侧 evolution_comment：追加 UserComment 并把 status 回 shaping
+fn push_comment(f: &Fx, pid: &str, text: &str) {
+    let path = proj_dir(f).join("state.json");
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let p = st["proposals"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == pid)
+        .unwrap();
+    p["status"] = serde_json::json!("shaping");
+    p["userComments"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"at": 1, "text": text, "consumedRound": null}));
+    fs::write(&path, st.to_string()).unwrap();
+}
+
+/// 模拟壳侧 evolution_decide：把决策置 resolved 并记 resolution
+fn resolve_decision(f: &Fx, did: &str, option_index: usize) {
+    let path = proj_dir(f).join(format!("decisions/{did}.json"));
+    let mut d: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    d["status"] = serde_json::json!("resolved");
+    d["resolution"] =
+        serde_json::json!({"optionIndex": option_index, "text": "", "note": "", "at": 2});
+    d["resolvedAt"] = serde_json::json!(2);
+    fs::write(path, d.to_string()).unwrap();
+}
+
+#[test]
+fn evolution_v21_reviewing_gates_consumed_comments_and_direction_decision() {
+    let f = fx();
+    let (_o, did) = shaping_proposal(&f, true);
+    // (a) 未消化补充 → 8030
+    push_comment(&f, "P-001", "希望折叠态显示运行数");
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("未消化") && out.contains("consumed_comment_idx"),
+        "{out}"
+    );
+    // 上下文行带 comments pending: 1 / userVisible=true
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["proposals"]}),
+    );
+    assert!(
+        out.contains("userVisible=true; comments pending: 1; reviews: 0"),
+        "{out}"
+    );
+    // 消化下标越界 → 8002；消化后 consumed_round 落当前 round
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing", "consumed_comment_idx": [3]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    write_project(&f, "r5", 3, None);
+    // (b) 补充已消化，但 user_visible 且决策仍 pending → 8030
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing", "direction_decision_id": did, "consumed_comment_idx": [0]}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(out.contains("须先建方向决策卡"), "{out}");
+    // consumed_round 已置（即使本次迁移被拒，消化是事实）
+    let st = state_json(&f);
+    assert_eq!(st["proposals"][0]["userComments"][0]["consumedRound"], "r5");
+    assert_eq!(st["proposals"][0]["directionDecisionId"], did);
+    // 决策 resolved 后放行进 reviewing
+    resolve_decision(&f, did, 0);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(state_json(&f)["proposals"][0]["status"], "reviewing");
+    // direction_decision_id 指向不存在的决策 → 8030
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "shaping", "direction_decision_id": "D-404"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    // 非 user_visible 提案不看方向决策
+    let f2 = fx();
+    let _ = shaping_proposal(&f2, false);
+    let (ok, out, _) = run(
+        &f2.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    assert!(ok, "非 user_visible 直接进 reviewing: {out}");
+}
+
+#[test]
+fn evolution_v21_final_requires_approved_review_with_all_objections_addressed() {
+    let f = fx();
+    let _ = shaping_proposal(&f, false);
+    run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    // 无 Review 直接 final → 8030
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(out.contains("未经反方评审通过"), "{out}");
+    // review 参数校验：缺 run_id / verdict 三值 / objections ≤8 / addressed 等长 / 无空回应
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "verdict": "approve"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-1", "verdict": "meh"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-1", "verdict": "revise",
+        "objections": ["a", "b"], "addressed": ["x"]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "{out}");
+    assert!(out.contains("等长"), "{out}");
+    let nine: Vec<String> = (1..=9).map(|i| format!("o{i}")).collect();
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-1", "verdict": "revise",
+        "objections": nine, "addressed": Vec::<String>::new()}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-1", "verdict": "revise",
+        "objections": ["a"], "addressed": [""]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-404", "action": "review", "run_id": "agent-1", "verdict": "approve"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    assert!(
+        state_json(&f)["proposals"][0]["reviews"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "被拒的 review 不落盘"
+    );
+    // verdict=revise 落记录、不改 status
+    write_project(&f, "r7", 3, None);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-1", "verdict": "revise",
+        "objections": ["折叠态看不出哪个项目在跑"], "addressed": ["接受，加运行数角标"]}),
+    );
+    assert!(
+        ok && out.contains("评审 #1") && out.contains("verdict=revise"),
+        "{out}"
+    );
+    let st = state_json(&f);
+    assert_eq!(
+        st["proposals"][0]["status"], "reviewing",
+        "revise 不改 status"
+    );
+    assert_eq!(st["proposals"][0]["reviews"][0]["roundId"], "r7");
+    assert_eq!(
+        st["proposals"][0]["reviews"][0]["verified"],
+        serde_json::Value::Null
+    );
+    // 最后一条是 revise → final 仍拒
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    // approve + 等长回应 → final 通过
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-2", "verdict": "approve",
+        "objections": ["成本一栏没提折叠后的高度"], "addressed": ["已补进 cost"]}),
+    );
+    assert!(ok && out.contains("评审 #2"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert!(ok, "{out}");
+    // 上下文行 reviews: 2 (last=approve)；详情把评审与回应逐条列出
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["proposals"]}),
+    );
+    assert!(out.contains("reviews: 2 (last=approve)"), "{out}");
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"id": "P-001"}),
+    );
+    assert!(
+        out.contains("## Reviews")
+            && out.contains("verdict=revise run=agent-1")
+            && out.contains("反方: 成本一栏没提折叠后的高度")
+            && out.contains("回应: 已补进 cost"),
+        "{out}"
+    );
+    // verified=false 的 approve（壳侧对账判编造）视同未通过：回 shaping 再 final → 8030
+    {
+        let path = proj_dir(&f).join("state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let p = st["proposals"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .next()
+            .unwrap();
+        p["status"] = serde_json::json!("shaping");
+        p["reviews"][1]["verified"] = serde_json::json!(false);
+        fs::write(path, st.to_string()).unwrap();
+    }
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(out.contains("verified=false"), "{out}");
+}
+
+#[test]
+fn evolution_v21_review_reject_auto_rejects_until_revised() {
+    let f = fx();
+    let _ = shaping_proposal(&f, false);
+    run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    // reject 无 objections 不合理 → 8002
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "r1", "verdict": "reject"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "r1", "verdict": "reject",
+        "objections": ["与上个月否决的方案相同", "成本被低估"], "addressed": ["不成立，情况已变", "已补数据"]}),
+    );
+    assert!(ok && out.contains("已自动置 rejected"), "{out}");
+    let st = state_json(&f);
+    assert_eq!(st["proposals"][0]["status"], "rejected");
+    assert_eq!(
+        st["proposals"][0]["note"],
+        "反方评审否决：与上个月否决的方案相同"
+    );
+    // 进已否决清单（否决查重源）
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["rejected"]}),
+    );
+    assert!(
+        out.contains("- P-001 会话列表分组 — 反方评审否决：与上个月否决的方案相同"),
+        "{out}"
+    );
+    // 被拒后不改正文直接回 reviewing → 8030
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(out.contains("上次评审被拒"), "{out}");
+    // 修订正文（rev +1）后可回 reviewing
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing", "body": body("按项目分组，折叠态显示运行数")}),
+    );
+    assert!(ok && out.contains("rev 2"), "{out}");
+    assert_eq!(state_json(&f)["proposals"][0]["status"], "reviewing");
+    // 仍不能 final：最后一条评审是 reject（且发生在旧 revision）→ 须新一轮 approve
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    // 显式 rejected 须给 note（理由）
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "rejected"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "rejected", "note": "用户觉得不值"}),
+    );
+    assert!(ok);
+    // accepted / deferred 不拦（用户的定夺）
+    let (ok, _, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "deferred"}),
+    );
+    assert!(ok);
 }

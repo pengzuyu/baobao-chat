@@ -12,12 +12,14 @@ import { message } from 'antd';
 import {
   evolutionCancelRound,
   evolutionChat,
+  evolutionComment,
   evolutionDecide,
   evolutionDisable,
   evolutionEnable,
   evolutionGet,
   evolutionList,
   evolutionPause,
+  evolutionRejectProposal,
   evolutionResume,
   evolutionSaveDocs,
   evolutionSetProposalStatus,
@@ -30,6 +32,7 @@ import {
   type EvolutionEvent,
   type EvolutionProjectView,
   type EvolutionSettingsInput,
+  type ProposalMeta,
   type RoundRecord,
   type TraceItem,
 } from '../bridge/evolution';
@@ -68,6 +71,10 @@ export interface EvolutionState {
     proposalId: string,
     status: 'accepted' | 'deferred' | 'rejected' | 'final',
   ) => Promise<void>;
+  /** v2 共创：提案卡下补一句话（壳追加 UserComment、status 回 shaping） */
+  comment: (workspaceId: string, proposalId: string, text: string) => Promise<void>;
+  /** v2「方向不对」：rejected + 必填理由 */
+  rejectProposal: (workspaceId: string, proposalId: string, reason: string) => Promise<void>;
   chat: (workspaceId: string, text: string) => Promise<RoundRecord | null>;
   cancelRound: (workspaceId: string) => Promise<void>;
   handleEvent: (ev: EvolutionEvent) => void;
@@ -197,6 +204,23 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
     if (get().currentId === project.workspaceId) refreshThrottled();
   };
 
+  /** 提案写操作回执就地替换（setProposalStatus / comment / rejectProposal 同口径） */
+  const applyProposal = (workspaceId: string, proposal: ProposalMeta) => {
+    set((s) => ({
+      current:
+        s.current && s.currentId === workspaceId
+          ? {
+              ...s.current,
+              state: {
+                ...s.current.state,
+                proposals: s.current.state.proposals.map((p) => (p.id === proposal.id ? proposal : p)),
+              },
+            }
+          : s.current,
+    }));
+    refreshThrottled();
+  };
+
   return {
     projects: [],
     current: undefined,
@@ -304,20 +328,15 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
     },
 
     setProposalStatus: async (workspaceId, proposalId, status) => {
-      const proposal = await evolutionSetProposalStatus(workspaceId, proposalId, status);
-      set((s) => ({
-        current:
-          s.current && s.currentId === workspaceId
-            ? {
-                ...s.current,
-                state: {
-                  ...s.current.state,
-                  proposals: s.current.state.proposals.map((p) => (p.id === proposal.id ? proposal : p)),
-                },
-              }
-            : s.current,
-      }));
-      refreshThrottled();
+      applyProposal(workspaceId, await evolutionSetProposalStatus(workspaceId, proposalId, status));
+    },
+
+    comment: async (workspaceId, proposalId, text) => {
+      applyProposal(workspaceId, await evolutionComment(workspaceId, proposalId, text));
+    },
+
+    rejectProposal: async (workspaceId, proposalId, reason) => {
+      applyProposal(workspaceId, await evolutionRejectProposal(workspaceId, proposalId, reason));
     },
 
     chat: async (workspaceId, text) => {

@@ -634,6 +634,158 @@ impl Store {
         Ok(p)
     }
 
+    /// v2 §3.5：用户对提案写一句话补充——追加 userComments、status 回 shaping、清掉
+    /// directionDecisionId 以外的评审状态（评审作废：内容要改）。壳是 userComments 的权威
+    pub fn add_proposal_comment(
+        &self,
+        ws_id: &str,
+        proposal_id: &str,
+        text: &str,
+    ) -> Result<Value, String> {
+        let dir = self
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能操作提案".to_string())?;
+        let path = dir.join("state.json");
+        let raw = fs::read_to_string(&path)
+            .map_err(|_| "state.json 不存在（项目尚未初始化）".to_string())?;
+        let mut v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("state.json 解析失败：{e}"))?;
+        let arr = v
+            .get_mut("proposals")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "state.json 缺 proposals".to_string())?;
+        let mut found = None;
+        for p in arr.iter_mut() {
+            if p.get("id").and_then(Value::as_str) == Some(proposal_id) {
+                let Some(obj) = p.as_object_mut() else {
+                    continue;
+                };
+                let status = obj
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if matches!(status.as_str(), "accepted" | "rejected" | "final") {
+                    return Err(format!("提案已{status}，不能再补充；请先由负责人重新打开"));
+                }
+                let mut comments = obj
+                    .get("userComments")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(vec![]));
+                if !comments.is_array() {
+                    comments = Value::Array(vec![]);
+                }
+                comments.as_array_mut().unwrap().push(serde_json::json!({
+                    "at": now_ms(),
+                    "text": text,
+                    "consumedRound": null
+                }));
+                obj.insert("userComments".into(), comments);
+                // 补充=内容要改：回成形中，作废已有评审通过（负责人修订后重新评审）
+                obj.insert("status".into(), Value::String("shaping".into()));
+                obj.insert("updatedAt".into(), Value::from(now_ms()));
+                found = Some(p.clone());
+                break;
+            }
+        }
+        let p = found.ok_or_else(|| format!("提案 {proposal_id} 不存在"))?;
+        let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&path, &out)?;
+        Ok(p)
+    }
+
+    /// v2 §3.5「方向不对」一键拒：status=rejected + note 前缀「用户否决：」+ 理由（进已否决清单）
+    pub fn reject_proposal_with_reason(
+        &self,
+        ws_id: &str,
+        proposal_id: &str,
+        reason: &str,
+    ) -> Result<Value, String> {
+        let dir = self
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能操作提案".to_string())?;
+        let path = dir.join("state.json");
+        let raw = fs::read_to_string(&path)
+            .map_err(|_| "state.json 不存在（项目尚未初始化）".to_string())?;
+        let mut v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("state.json 解析失败：{e}"))?;
+        let arr = v
+            .get_mut("proposals")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "state.json 缺 proposals".to_string())?;
+        let mut found = None;
+        for p in arr.iter_mut() {
+            if p.get("id").and_then(Value::as_str) == Some(proposal_id) {
+                let Some(obj) = p.as_object_mut() else {
+                    continue;
+                };
+                obj.insert("status".into(), Value::String("rejected".into()));
+                obj.insert(
+                    "note".into(),
+                    Value::String(format!("用户否决：{}", reason.trim())),
+                );
+                obj.insert("updatedAt".into(), Value::from(now_ms()));
+                found = Some(p.clone());
+                break;
+            }
+        }
+        let p = found.ok_or_else(|| format!("提案 {proposal_id} 不存在"))?;
+        let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&path, &out)?;
+        Ok(p)
+    }
+
+    /// v2 §2.3：settle 时对账——本轮写入的 Review 里 run_id 不在本轮评审子 agent 集合 →
+    /// verified=false（final 校验视同未评审）。只动 verified 字段，其余原样
+    pub fn verify_proposal_reviews(
+        &self,
+        ws_id: &str,
+        round_id: &str,
+        reviewer_run_ids: &[String],
+    ) {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return;
+        };
+        let path = dir.join("state.json");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut v) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let Some(arr) = v.get_mut("proposals").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut touched = false;
+        for p in arr.iter_mut() {
+            let Some(reviews) = p.get_mut("reviews").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for rv in reviews.iter_mut() {
+                let Some(obj) = rv.as_object_mut() else {
+                    continue;
+                };
+                if obj.get("roundId").and_then(Value::as_str) != Some(round_id) {
+                    continue;
+                }
+                let run = obj
+                    .get("runId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let ok = reviewer_run_ids.iter().any(|r| r == &run);
+                obj.insert("verified".into(), Value::Bool(ok));
+                touched = true;
+            }
+        }
+        if !touched {
+            return;
+        }
+        if let Ok(out) = serde_json::to_string_pretty(&v) {
+            let _ = write_atomic(&path, &out);
+        }
+    }
+
     /// 刷新 attention（冗余缓存：pendingDecisions=decisions 目录 status=pending 数；
     /// finalProposals=state.proposals status=final 数）
     pub fn refresh_attention(&self, p: &mut EvolutionProject) {

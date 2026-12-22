@@ -28,6 +28,13 @@
 //! （confirm 动作 + confirmed_rounds）、倾向硬预算表、否决查重（Jaccard）、决策 severity 例外。
 //! 这些约束依赖壳写的 project.json（activeRoundId / tendency / budget）；测试环境无该文件时
 //! roundId=None、tendency 按 3——不做预算与 confirm 校验。
+//!
+//! v2.1（D57-v2 §2.2/§2.3/§3.5/§3.6/§3.9）：提案 body 改结构化四段（scenario/current/approach/cost，
+//! 各 ≤200 字、禁代码标识符，渲染成固定格式 proposal.md）；新建须机会 confirmed（与用户活跃重叠
+//! 须 ≥2）；状态迁移校验（reviewing：补充全消化 + user_visible 须方向决策 resolved + 被拒后须修订；
+//! final：最后一条 Review approve 且 objections 全回应且 verified≠false；rejected：须给 note）；
+//! `action=review` 写 Review 记录（run_id/verdict/objections≤8/addressed 等长），verdict=reject 自动置
+//! rejected。`verified` 与 Review 对账归壳；RT 只写 None。
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -65,6 +72,11 @@ const REJECTED_LIST_CAP: usize = 30;
 const DECISION_SEVERITIES: &[&str] = &["normal", "high"];
 const DECISION_KINDS: &[&str] = &["direction", "scope", "cost", "risk", "other"];
 const BUDGET_CLASSES: &[&str] = &["goal", "problem", "curiosity"];
+/// v2 提案四段式（§3.5）：四段各 ≤200 字；research_ref 同限
+const PROPOSAL_SECTION_CAP: usize = 200;
+/// v2 反方评审（§2.3）：objections ≤8 条、各 ≤200 字
+const REVIEW_OBJECTIONS_CAP: usize = 8;
+const REVIEW_VERDICTS: &[&str] = &["approve", "revise", "reject"];
 
 const OPPORTUNITY_STATUSES: &[&str] = &[
     "investigating",
@@ -145,6 +157,9 @@ pub struct Opportunity {
     /// v2 预算归类（§3.3）：goal | problem | curiosity（curiosity 另受好奇心配额约束）
     #[serde(default = "default_budget_class")]
     pub budget_class: String,
+    /// v2（§3.9）：与用户近 24h 活跃重叠——升提案须 confirmed_rounds ≥2（多观察一轮）
+    #[serde(default)]
+    pub user_activity_overlap: bool,
 }
 
 fn default_budget_class() -> String {
@@ -166,6 +181,62 @@ pub struct Proposal {
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
+    // ── v2 四段式（§2.2/§3.5）：各 ≤200 字，禁代码标识符；正文文件由四段渲染 ──
+    #[serde(default)]
+    pub scenario: String,
+    #[serde(default)]
+    pub current: String,
+    #[serde(default)]
+    pub approach: String,
+    #[serde(default)]
+    pub cost: String,
+    /// v2：技术细节指向 research/<O-n>.md 的引用（可选，≤200 字）
+    #[serde(default)]
+    pub research_ref: String,
+    /// v2：是否改变用户可见行为——进 reviewing 前须方向决策卡 resolved
+    #[serde(default)]
+    pub user_visible: bool,
+    /// v2：用户在提案卡下的一句话补充（壳侧 evolution_comment 追加，只追加不删）
+    #[serde(default)]
+    pub user_comments: Vec<UserComment>,
+    /// v2：征询决策卡 id（user_visible=true 时进 reviewing 前须 resolved）
+    #[serde(default)]
+    pub direction_decision_id: Option<String>,
+    /// v2：反方评审记录（action=review 写入；verified 由壳对账后写，RT 不动）
+    #[serde(default)]
+    pub reviews: Vec<Review>,
+}
+
+/// v2（§2.2）：用户的一句话补充；`consumed_round` 为 None 表示负责人尚未在修订里消化
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserComment {
+    pub at: i64,
+    pub text: String,
+    #[serde(default)]
+    pub consumed_round: Option<String>,
+}
+
+/// v2（§2.3）：评审记录——评审子 agent 的回报由负责人带 run_id 写入；
+/// `verified` 由壳在 settle 时对账（run_id 是否为本轮评审子 agent），None=未对账
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Review {
+    pub at: i64,
+    pub run_id: String,
+    #[serde(default)]
+    pub round_id: String,
+    /// approve | revise | reject
+    pub verdict: String,
+    #[serde(default)]
+    pub objections: Vec<String>,
+    #[serde(default)]
+    pub addressed: Vec<String>,
+    #[serde(default)]
+    pub verified: Option<bool>,
+    /// 写入该评审时提案的 revision——「被拒后正文是否已改」的机械判据（§2.2 4c）
+    #[serde(default)]
+    pub revision_at: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -663,6 +734,322 @@ fn not_duplicate_error(id: &str, title: &str) -> ToolBlock {
     )
 }
 
+// ── v2.1 提案四段式 / 反方评审 ────────────────────────────────────────────────
+
+/// 提案正文（§3.5）：结构化四段，`research_ref` 可选
+#[derive(Clone, Debug, Default)]
+struct ProposalBody {
+    scenario: String,
+    current: String,
+    approach: String,
+    cost: String,
+    research_ref: String,
+}
+
+impl ProposalBody {
+    fn sections(&self) -> [(&'static str, &str); 4] {
+        [
+            ("scenario", &self.scenario),
+            ("current", &self.current),
+            ("approach", &self.approach),
+            ("cost", &self.cost),
+        ]
+    }
+
+    /// 四段 → proposal.md（§3.5 固定格式：四节标题 + 分隔线 + note）
+    fn render(&self, note: &str) -> String {
+        let mut s = String::new();
+        for (i, (_, text)) in self.sections().iter().enumerate() {
+            let head = match i {
+                0 => "## 场景",
+                1 => "## 现状",
+                2 => "## 方案",
+                _ => "## 代价",
+            };
+            s.push_str(head);
+            s.push('\n');
+            s.push_str(text.trim());
+            s.push('\n');
+        }
+        if !self.research_ref.trim().is_empty() {
+            s.push_str(&format!("技术细节：{}\n", self.research_ref.trim()));
+        }
+        s.push_str("\n---\n");
+        s.push_str(note.trim());
+        s.push('\n');
+        s
+    }
+}
+
+/// 解析 `body` 参数：对象形态（§3.5）；字符串形态是 V1 的自由 Markdown，拒（8002）。
+/// 缺段与超长在此拒；代码标识符扫描见 `code_identifier_hit`。
+fn parse_body(body: Option<&Value>, note: &str) -> Result<ProposalBody, ToolBlock> {
+    let body_err = || {
+        deny(
+            CODE_ARGS,
+            "evolution_proposal：body 须为对象 {scenario, current, approach, cost}（四段各非空且 ≤200 字，不写实现细节）",
+        )
+    };
+    let obj = body.and_then(Value::as_object).ok_or_else(body_err)?;
+    let get = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let b = ProposalBody {
+        scenario: get("scenario"),
+        current: get("current"),
+        approach: get("approach"),
+        cost: get("cost"),
+        research_ref: get("research_ref"),
+    };
+    let missing: Vec<&str> = b
+        .sections()
+        .iter()
+        .filter(|(_, s)| s.is_empty())
+        .map(|(k, _)| *k)
+        .collect();
+    if !missing.is_empty() {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：body 缺少或为空的段：{}（四段 scenario/current/approach/cost 均必填）",
+                missing.join("、")
+            ),
+        ));
+    }
+    let too_long: Vec<String> = b
+        .sections()
+        .iter()
+        .filter(|(_, s)| s.chars().count() > PROPOSAL_SECTION_CAP)
+        .map(|(k, s)| format!("{k}（{} 字）", s.chars().count()))
+        .chain(
+            (b.research_ref.chars().count() > PROPOSAL_SECTION_CAP)
+                .then(|| format!("research_ref（{} 字）", b.research_ref.chars().count())),
+        )
+        .collect();
+    if !too_long.is_empty() {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：以下段超过 {PROPOSAL_SECTION_CAP} 字：{}",
+                too_long.join("、")
+            ),
+        ));
+    }
+    if let Some(hit) = b
+        .sections()
+        .iter()
+        .map(|(_, s)| *s)
+        .chain(std::iter::once(b.research_ref.as_str()))
+        .chain(std::iter::once(note))
+        .find_map(code_identifier_hit)
+    {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：提案正文不写实现细节（不含文件名/函数名），技术细节放 research 笔记；命中「{hit}」"
+            ),
+        ));
+    }
+    Ok(b)
+}
+
+/// 代码标识符扫描（§2.2，手写、不引 regex）：概念正则
+/// `[A-Za-z_][\w.-]*\.(ts|tsx|rs|go|py|java|vue|js|jsx|css|html|md|sql|sh)\b`、`\bfn\s+\w+`、
+/// `\bfunction\s+\w+`、`\b\w+\(\w*\)`（函数调用形态；中文括号不算，括号内可空）。
+/// 返回首个命中片段（供错误文案点名）。
+fn code_identifier_hit(s: &str) -> Option<String> {
+    const EXTS: &[&str] = &[
+        "ts", "tsx", "rs", "go", "py", "java", "vue", "js", "jsx", "css", "html", "md", "sql", "sh",
+    ];
+    let ch: Vec<char> = s.chars().collect();
+    let n = ch.len();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    for i in 0..n {
+        if ch[i] != '.' {
+            continue;
+        }
+        // 点前须是标识符字符，且起点（向前走到非 [\w.-]）以字母/下划线开头
+        if i == 0 || !is_word(ch[i - 1]) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && (is_word(ch[j - 1]) || ch[j - 1] == '.') {
+            j -= 1;
+        }
+        if j >= i || !(ch[j].is_ascii_alphabetic() || ch[j] == '_') {
+            continue;
+        }
+        let mut k = i + 1;
+        while k < n && ch[k].is_ascii_alphanumeric() {
+            k += 1;
+        }
+        let ext: String = ch[i + 1..k].iter().collect();
+        if EXTS.contains(&ext.as_str()) && (k >= n || !is_word(ch[k])) {
+            return Some(ch[j..k].iter().collect());
+        }
+    }
+    for kw in ["fn", "function"] {
+        let kwc: Vec<char> = kw.chars().collect();
+        let mut i = 0;
+        while i + kwc.len() <= n {
+            if ch[i..i + kwc.len()] == kwc[..]
+                && (i == 0 || !(is_word(ch[i - 1]) || ch[i - 1] == '-'))
+            {
+                let ws = i + kwc.len();
+                let mut k = ws;
+                while k < n && ch[k].is_whitespace() {
+                    k += 1;
+                }
+                if k > ws && k < n && (ch[k].is_alphabetic() || ch[k] == '_') {
+                    let mut e = k;
+                    while e < n && is_word(ch[e]) {
+                        e += 1;
+                    }
+                    return Some(ch[i..e].iter().collect());
+                }
+                i = ws.max(i + 1);
+                continue;
+            }
+            i += 1;
+        }
+    }
+    // 函数调用形态：`\b\w+\(` —— 左括号前紧贴 \w，括号内只允许 \w 与空白，到右括号闭合成命中。
+    // 中文括号（（ ））不在扫描范围；未闭合不算。
+    for i in 0..n {
+        if ch[i] != '(' || i == 0 || !is_word(ch[i - 1]) {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && is_word(ch[j - 1]) {
+            j -= 1;
+        }
+        if j == i {
+            continue;
+        }
+        let mut k = i + 1;
+        while k < n && (is_word(ch[k]) || ch[k].is_whitespace()) {
+            k += 1;
+        }
+        if k < n && ch[k] == ')' {
+            return Some(ch[j..=k].iter().collect());
+        }
+    }
+    None
+}
+
+/// 解析 `consumed_comment_idx`（§3.5）：非负整数数组；越界下标拒（8002）
+fn consumed_comment_idx(args: &Value, comments: &[UserComment]) -> Result<Vec<usize>, ToolBlock> {
+    let raw = match args.get("consumed_comment_idx") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a.clone(),
+        Some(_) => {
+            return Err(deny(
+                CODE_ARGS,
+                "evolution_proposal：consumed_comment_idx 须为整数数组（user_comments 的下标）",
+            ))
+        }
+    };
+    let mut out = Vec::new();
+    for v in raw {
+        let i = v.as_u64().ok_or_else(|| {
+            deny(
+                CODE_ARGS,
+                "evolution_proposal：consumed_comment_idx 须为整数数组",
+            )
+        })? as usize;
+        if i >= comments.len() {
+            return Err(deny(
+                CODE_ARGS,
+                format!(
+                    "evolution_proposal：consumed_comment_idx 下标 {i} 越界（该提案有 {} 条用户补充）",
+                    comments.len()
+                ),
+            ));
+        }
+        out.push(i);
+    }
+    Ok(out)
+}
+
+/// 状态迁移校验（§2.2）：按「当前 status → 目标 status」拦；其它迁移不拦
+fn check_proposal_transition(
+    dir: &Path,
+    p: &Proposal,
+    target: &str,
+    note: &str,
+) -> Result<(), ToolBlock> {
+    if p.status == target {
+        return Ok(());
+    }
+    match target {
+        "reviewing" => {
+            let pending = p
+                .user_comments
+                .iter()
+                .filter(|c| c.consumed_round.is_none())
+                .count();
+            if pending > 0 {
+                return Err(deny(
+                    CODE_STATE,
+                    format!("用户有 {pending} 条未消化的补充，先修订并标 consumed_comment_idx"),
+                ));
+            }
+            if p.user_visible {
+                let did = p.direction_decision_id.as_deref().unwrap_or("");
+                let resolved = !did.is_empty()
+                    && list_decisions(dir)
+                        .into_iter()
+                        .any(|d| d.id == did && d.status == "resolved");
+                if !resolved {
+                    return Err(deny(
+                        CODE_STATE,
+                        "涉及用户可见变化，须先建方向决策卡并等用户定夺（direction_decision_id 指向 resolved 的 kind=direction 决策）",
+                    ));
+                }
+            }
+            if let Some(last) = p.reviews.last() {
+                if last.verdict == "reject" && p.revision <= last.revision_at {
+                    return Err(deny(CODE_STATE, "上次评审被拒，请先修订"));
+                }
+            }
+            Ok(())
+        }
+        "final" => {
+            let Some(last) = p.reviews.last() else {
+                return Err(deny(CODE_STATE, "未经反方评审通过不得定稿（无评审记录）"));
+            };
+            let passed = last.verdict == "approve"
+                && last.objections.len() == last.addressed.len()
+                && last.addressed.iter().all(|a| !a.trim().is_empty())
+                && last.verified != Some(false);
+            if !passed {
+                return Err(deny(
+                    CODE_STATE,
+                    format!(
+                        "未经反方评审通过不得定稿（最后一条评审 verdict={}，objections {} 条 / addressed {} 条，verified={}）",
+                        last.verdict,
+                        last.objections.len(),
+                        last.addressed.len(),
+                        last.verified.map(|b| b.to_string()).unwrap_or_else(|| "未对账".into())
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        "rejected" => {
+            if note.trim().is_empty() {
+                return Err(deny(CODE_ARGS, "evolution_proposal：拒绝须给理由（note）"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 // ── 工具定义 ────────────────────────────────────────────────────────────────
 
 pub fn context_def() -> ToolDef {
@@ -762,6 +1149,7 @@ pub fn opportunity_def() -> ToolDef {
                 "problem": { "type": "string" },
                 "evidence": { "type": "array", "items": { "type": "string" }, "description": "≥1 verifiable item, each one of: `path:line` (src/main.rs:120), a session id (sess_xxxxxxxx), or an http(s):// link" },
                 "budget_class": { "type": "string", "enum": BUDGET_CLASSES, "description": "goal (serves a stated goal) | problem (fixes a pain) | curiosity (exploratory; smaller per-round quota)" },
+                "user_activity_overlap": { "type": "boolean", "description": "Overlaps with what the user worked on in the last 24h (then it needs a second confirmation round before becoming a proposal)" },
                 "explicit_not_duplicate_of": { "type": "array", "items": { "type": "string" }, "description": "Rejected object ids (O-…/P-…) you knowingly re-raise because circumstances changed" },
                 "expected_value": { "type": "string" },
                 "alternatives": { "type": "array", "items": { "type": "string" }, "description": "Including 'do nothing' and 'solve without code'" },
@@ -781,14 +1169,28 @@ pub fn opportunity_def() -> ToolDef {
 pub fn proposal_def() -> ToolDef {
     ToolDef {
         name: "evolution_proposal".into(),
-        description: "Create or update a proposal (提案) for an existing opportunity. `body` \
-                      is the full proposal Markdown (background, confirmed user decisions, \
-                      scope, explicitly-not-doing, technical approach, risks, rollout, \
-                      acceptance criteria, open questions); each body change on an existing \
-                      proposal is saved as a new revision. Statuses: draft → shaping → \
-                      reviewing → final (only after an independent reviewer subagent \
-                      challenged it); accepted / deferred / rejected are the user's calls. \
-                      One proposal per opportunity unless the scope genuinely splits"
+        description: "Create, update or review a proposal (提案) for an existing opportunity. \
+                       `body` is structured (four parts, each ≤200 chars, no code identifiers \
+                       — file names / function names / calls belong in the research note): \
+                       scenario (which interaction, what the user hits), current (how it \
+                       works today), approach (what to change, in product terms), cost \
+                       (trade-offs); `research_ref` optionally points at research/<O-id>.md. \
+                       Every body change on an existing proposal is saved as a new revision. \
+                       Statuses and their gates: draft → shaping (free) → reviewing (all user \
+                       comments must be consumed via `consumed_comment_idx`; if \
+                       `user_visible` the `direction_decision_id` decision must be resolved; \
+                       after a rejected review the body must be revised first) → final (the \
+                       last `action=review` record must be verdict=approve with every \
+                       objection addressed, and not flagged unverified). `rejected` requires \
+                       `note` (the reason). accepted / deferred are the user's calls. \
+                       `action=review` records the adversarial reviewer subagent's verdict: \
+                       `run_id` required, `verdict` approve|revise|reject, `objections` ≤8 \
+                       (each ≤200 chars), `addressed` must be the same length (your reply \
+                       to each objection; empty array only when there are no objections). \
+                       verdict=reject sets the proposal to rejected automatically. \
+                       Creating requires the opportunity to be confirmed in a later round \
+                       (twice if it overlaps with recent user activity). One proposal per \
+                       opportunity unless the scope genuinely splits"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -796,9 +1198,27 @@ pub fn proposal_def() -> ToolDef {
                 "id": { "type": "string", "description": "Existing proposal id (P-…); omit to create" },
                 "opportunity_id": { "type": "string", "description": "O-… (required when creating)" },
                 "title": { "type": "string", "maxLength": 120 },
-                "status": { "type": "string", "enum": PROPOSAL_STATUSES },
-                "body": { "type": "string", "description": "Full proposal Markdown (≤60k chars)" },
-                "note": { "type": "string", "description": "What changed in this revision / why" },
+                "status": { "type": "string", "enum": PROPOSAL_STATUSES, "description": "Target status; transitions are validated (see reviewing / final / rejected gates)" },
+                "body": {
+                    "type": "object",
+                    "properties": {
+                        "scenario": { "type": "string", "description": "Which interaction scenario, what the user runs into (non-empty, ≤200 chars, no code identifiers)" },
+                        "current": { "type": "string", "description": "How it works today (non-empty, ≤200 chars)" },
+                        "approach": { "type": "string", "description": "What to change, in product terms (non-empty, ≤200 chars)" },
+                        "cost": { "type": "string", "description": "Cost / trade-offs (non-empty, ≤200 chars)" },
+                        "research_ref": { "type": "string", "description": "Optional pointer to technical details, e.g. research/O-001.md (≤200 chars)" }
+                    },
+                    "required": ["scenario", "current", "approach", "cost"]
+                },
+                "note": { "type": "string", "description": "What changed in this revision / why; required when status is rejected" },
+                "user_visible": { "type": "boolean", "description": "The proposal changes user-visible behaviour (then reviewing needs a resolved direction decision)" },
+                "direction_decision_id": { "type": "string", "description": "D-… of the direction decision (kind=direction) backing a user_visible proposal" },
+                "consumed_comment_idx": { "type": "array", "items": { "type": "integer" }, "description": "Indexes into user_comments that this revision addressed (marks them consumed in the current round)" },
+                "action": { "type": "string", "enum": ["review"], "description": "review: record the adversarial reviewer's verdict (needs id, run_id, verdict, objections, addressed)" },
+                "run_id": { "type": "string", "description": "action=review: the reviewer subagent's run id (verified by the shell at round settle)" },
+                "verdict": { "type": "string", "enum": REVIEW_VERDICTS, "description": "action=review: approve | revise | reject" },
+                "objections": { "type": "array", "items": { "type": "string" }, "description": "action=review: the reviewer's objections (≤8, each ≤200 chars)" },
+                "addressed": { "type": "array", "items": { "type": "string" }, "description": "action=review: your reply to each objection, same length as objections, none empty" },
                 "explicit_not_duplicate_of": { "type": "array", "items": { "type": "string" }, "description": "Rejected object ids you knowingly re-raise because circumstances changed" }
             },
             "required": ["title", "status"]
@@ -1013,13 +1433,26 @@ pub(crate) fn context(
             out.push_str("(none)\n");
         }
         for p in &state.proposals {
+            // v2.1：方向可见性 / 未消化补充 / 评审概要——进 reviewing 前要同时看这三样
+            let pending = p
+                .user_comments
+                .iter()
+                .filter(|c| c.consumed_round.is_none())
+                .count();
+            let reviews = match p.reviews.last() {
+                Some(r) => format!("{} (last={})", p.reviews.len(), r.verdict),
+                None => "0".to_string(),
+            };
             out.push_str(&format!(
-                "- {} [{}] {} (for {}; rev {}) — {}\n",
+                "- {} [{}] {} (for {}; rev {}; userVisible={}; comments pending: {}; reviews: {}) — {}\n",
                 p.id,
                 p.status,
                 p.title,
                 p.opportunity_id,
                 p.revision,
+                p.user_visible,
+                pending,
+                reviews,
                 truncate_chars(&p.note, 200).replace('\n', " ")
             ));
         }
@@ -1158,6 +1591,43 @@ fn read_object(dir: &Path, id: &str) -> Result<ExecOutput, ToolBlock> {
             &read_doc(&dir.join("proposals").join(id).join("proposal.md")),
             PROPOSAL_BODY_CAP,
         ));
+        // v2.1：评审记录与用户补充单独成节（to_string_pretty 已含这两段，这里再列一遍便于
+        // 负责人按时间顺序读；空则不出节标题）
+        if !p.user_comments.is_empty() {
+            s.push_str("\n\n## User comments (壳侧追加；consumedRound 为空=未消化)\n");
+            for (i, c) in p.user_comments.iter().enumerate() {
+                s.push_str(&format!(
+                    "- [{}] {} consumed={}\n",
+                    i,
+                    c.text.replace('\n', " "),
+                    c.consumed_round.as_deref().unwrap_or("-")
+                ));
+            }
+        }
+        if !p.reviews.is_empty() {
+            s.push_str("\n\n## Reviews (反方评审记录，按时间顺序)\n");
+            for (i, r) in p.reviews.iter().enumerate() {
+                s.push_str(&format!(
+                    "- [{}] {} verdict={} run={} round={} verified={}\n",
+                    i,
+                    r.at,
+                    r.verdict,
+                    r.run_id,
+                    r.round_id,
+                    r.verified
+                        .map(|b| b.to_string())
+                        .unwrap_or_else(|| "-".into())
+                ));
+                for (k, o) in r.objections.iter().enumerate() {
+                    let reply = r.addressed.get(k).map(String::as_str).unwrap_or("");
+                    s.push_str(&format!(
+                        "    - 反方: {}\n      回应: {}\n",
+                        o.replace('\n', " "),
+                        reply.replace('\n', " ")
+                    ));
+                }
+            }
+        }
         s
     } else if id.starts_with("D-") {
         let Some(d) = list_decisions(dir).into_iter().find(|d| d.id == id) else {
@@ -1341,6 +1811,10 @@ pub(crate) fn opportunity(
         }
         o.budget_class = v;
     }
+    // v2（§3.9）：与用户近 24h 活跃重叠——升提案须多观察一轮
+    if let Some(Value::Bool(b)) = args.get("user_activity_overlap") {
+        o.user_activity_overlap = *b;
+    }
     // v2 两轮确认制（§2.1/§3.2）：status=proposed 须至少跨一轮复核
     if o.status == "proposed" && o.confirmed_rounds == 0 {
         return Err(deny(
@@ -1490,6 +1964,12 @@ pub(crate) fn proposal(
     let dir = project_dir(workspace, evolution_dir, store)?;
     let mut state = load_state(&dir)?;
     let now = now_ms();
+    let project = read_project_json(&dir);
+    let round_id = current_round_id(project.as_ref());
+    // v2.1（§2.3）：评审动作单独走——不碰 status 参数，校验面不同
+    if str_arg(args, "action").as_deref() == Some("review") {
+        return review_proposal(&dir, &mut state, args, round_id.as_deref());
+    }
     let status =
         str_arg(args, "status").ok_or_else(|| deny(CODE_ARGS, "evolution_proposal 缺 status"))?;
     if !PROPOSAL_STATUSES.contains(&status.as_str()) {
@@ -1498,15 +1978,24 @@ pub(crate) fn proposal(
             format!("evolution_proposal：未知 status「{status}」"),
         ));
     }
-    let body = args.get("body").and_then(|b| b.as_str()).map(str::trim);
-    if let Some(b) = body {
-        if b.chars().count() > PROPOSAL_BODY_CAP {
+    // v2.1（§3.5）：body 结构化四段；字符串形态（V1 自由 Markdown）拒。更新时可不传 body。
+    let note_arg = str_arg(args, "note").unwrap_or_default();
+    let body = match args.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(_)) => Some(parse_body(args.get("body"), &note_arg)?),
+        Some(Value::String(_)) => {
             return Err(deny(
                 CODE_ARGS,
-                format!("evolution_proposal：body 超过 {PROPOSAL_BODY_CAP} 字符，请精简"),
-            ));
+                "evolution_proposal：body 须为对象 {scenario, current, approach, cost}（四段各非空且 ≤200 字，不写实现细节）",
+            ))
         }
-    }
+        Some(_) => {
+            return Err(deny(
+                CODE_ARGS,
+                "evolution_proposal：body 须为对象 {scenario, current, approach, cost}",
+            ))
+        }
+    };
     let existing = match str_arg(args, "id") {
         Some(id) => {
             let idx = state
@@ -1523,8 +2012,27 @@ pub(crate) fn proposal(
         None => {
             let opp_id = str_arg(args, "opportunity_id")
                 .ok_or_else(|| deny(CODE_ARGS, "evolution_proposal：新建须给 opportunity_id"))?;
-            if !state.opportunities.iter().any(|o| o.id == opp_id) {
-                return Err(deny(CODE_STATE, format!("机会 {opp_id} 不存在")));
+            let opp = state
+                .opportunities
+                .iter()
+                .find(|o| o.id == opp_id)
+                .ok_or_else(|| deny(CODE_STATE, format!("机会 {opp_id} 不存在")))?;
+            // v2 两轮确认制（§2.2）：新建须 confirmed_rounds ≥1；与用户近 24h 活跃重叠的机会
+            // 须 ≥2（§3.9，多观察一轮——用户可能已经做完了）
+            let need = if opp.user_activity_overlap { 2 } else { 1 };
+            if opp.confirmed_rounds < need {
+                return Err(deny(
+                    CODE_STATE,
+                    if need == 2 {
+                        "与用户近期活动重叠的机会需再观察一轮（confirmed_rounds ≥2 才能建提案）"
+                            .into()
+                    } else {
+                        format!(
+                            "机会尚未经第二轮确认（confirmed_rounds={}），下轮复核后再提",
+                            opp.confirmed_rounds
+                        )
+                    },
+                ));
             }
             let mut fresh = Proposal::default();
             fresh.id = next_id(&mut state.counters, "P");
@@ -1543,58 +2051,232 @@ pub(crate) fn proposal(
     if existing.is_none() && body.is_none() {
         return Err(deny(
             CODE_ARGS,
-            "evolution_proposal：新建须给 body（完整提案正文）",
+            "evolution_proposal：新建须给 body（四段式对象 {scenario, current, approach, cost}）",
         ));
     }
     if existing.is_none() {
         // v2 否决查重（§3.7）：title+note 对所有已否决机会/提案
         let explicit = str_list(args, "explicit_not_duplicate_of").unwrap_or_default();
-        let note_for_check = str_arg(args, "note").unwrap_or_default();
-        if let Some((rid, rtitle)) =
-            rejected_duplicate_of(&state, &p.title, &note_for_check, &explicit)
-        {
+        if let Some((rid, rtitle)) = rejected_duplicate_of(&state, &p.title, &note_arg, &explicit) {
             return Err(not_duplicate_error(rid, rtitle));
         }
     }
-    p.status = status.clone();
+    // v2.1（§2.2/§3.6）：user_visible / direction_decision_id 可随更新传；决策 id 须指向存在的决策
+    if let Some(Value::Bool(b)) = args.get("user_visible") {
+        p.user_visible = *b;
+    }
+    if let Some(did) = str_arg(args, "direction_decision_id") {
+        if !did.is_empty() && !list_decisions(&dir).iter().any(|d| d.id == did) {
+            return Err(deny(CODE_STATE, format!("决策 {did} 不存在")));
+        }
+        p.direction_decision_id = if did.is_empty() { None } else { Some(did) };
+    }
+    // v2.1（§3.5）：标 consumed——消化是事实，即便随后的迁移校验拦下本次 status 变更也要落盘
+    let consumed = consumed_comment_idx(args, &p.user_comments)?;
+    for i in &consumed {
+        p.user_comments[*i].consumed_round = Some(round_id.clone().unwrap_or_else(|| "-".into()));
+    }
     if let Some(n) = str_arg(args, "note") {
         p.note = n;
     }
+    // 四段落进结构（正文文件见下）
+    if let Some(b) = &body {
+        p.scenario = b.scenario.clone();
+        p.current = b.current.clone();
+        p.approach = b.approach.clone();
+        p.cost = b.cost.clone();
+        p.research_ref = b.research_ref.clone();
+    }
     p.updated_at = now;
     let id = p.id.clone();
+    // 迁移校验先于任何落盘：被拦下时磁盘与 state 都不动（否则 proposal.md 升了 rev 而 state 没记）。
+    // 「修订后」的 revision 预判：正文文件内容将变化才 +1
     let pdir = dir.join("proposals").join(&id);
-    let mut saved_rev = p.revision;
-    if let Some(b) = body {
-        let current = read_doc(&pdir.join("proposal.md"));
-        let new_body = format!("{b}\n");
-        if new_body != current {
-            if existing.is_some() {
-                p.revision += 1;
-            }
-            saved_rev = p.revision;
-            write_atomic(&pdir.join("proposal.md"), &new_body)?;
-            let header = format!(
-                "<!-- revision {} · {} · status {} · {} -->\n",
-                p.revision,
-                now,
-                p.status,
-                p.note.replace('\n', " ")
-            );
-            write_atomic(
-                &pdir
-                    .join("revisions")
-                    .join(format!("{:03}-{}.md", p.revision, now)),
-                &format!("{header}{new_body}"),
-            )?;
-        }
+    let new_body = body.as_ref().map(|b| b.render(&p.note));
+    let body_changes = new_body
+        .as_ref()
+        .is_some_and(|nb| *nb != read_doc(&pdir.join("proposal.md")));
+    if body_changes && existing.is_some() {
+        p.revision += 1;
     }
+    // 拒绝理由须随本次调用给出（§3.5「方向不对」按钮的前端弹框即此形态），不拿旧 note 充数
+    if let Err(e) = check_proposal_transition(&dir, &p, &status, &note_arg) {
+        // 迁移被拦：只把「消化补充 / 关联方向决策 / 可见性」这几项事实落盘
+        // （不改 status / revision / 正文），再把迁移错误抛给模型——否则模型修一处又被另一处拦时，
+        // 前面已过的那处会被重复拦
+        if let Some(i) = existing {
+            let before = &state.proposals[i];
+            let touched = !consumed.is_empty()
+                || before.direction_decision_id != p.direction_decision_id
+                || before.user_visible != p.user_visible;
+            if touched {
+                let mut kept = before.clone();
+                kept.user_comments = p.user_comments.clone();
+                kept.direction_decision_id = p.direction_decision_id.clone();
+                kept.user_visible = p.user_visible;
+                kept.updated_at = now;
+                state.proposals[i] = kept;
+                save_state(&dir, &mut state)?;
+            }
+        }
+        return Err(e);
+    }
+    p.status = status.clone();
+    let saved_rev = p.revision;
+    if let Some(nb) = new_body.filter(|_| body_changes) {
+        write_atomic(&pdir.join("proposal.md"), &nb)?;
+        let header = format!(
+            "<!-- revision {} · {} · status {} · {} -->\n",
+            p.revision,
+            now,
+            p.status,
+            p.note.replace('\n', " ")
+        );
+        write_atomic(
+            &pdir
+                .join("revisions")
+                .join(format!("{:03}-{}.md", p.revision, now)),
+            &format!("{header}{nb}"),
+        )?;
+    }
+    let consumed_msg = if consumed.is_empty() {
+        String::new()
+    } else {
+        format!("，已消化补充 {consumed:?}")
+    };
     match existing {
         Some(i) => state.proposals[i] = p,
         None => state.proposals.push(p),
     }
     save_state(&dir, &mut state)?;
     Ok(ok_output(format!(
-        "已保存提案 {id} [{status}] rev {saved_rev}"
+        "已保存提案 {id} [{status}] rev {saved_rev}{consumed_msg}"
+    )))
+}
+
+/// v2.1（§2.3）`action=review`：把反方评审子 agent 的回报写成一条 Review 记录。
+/// verdict=reject → 提案自动置 rejected，note 前缀「反方评审否决：」+ 第一条 objection；
+/// approve 不改 status（负责人仍须显式 final，触发 check_proposal_transition 的 final 校验）。
+/// `verified` 留 None，由壳在 settle 时对账 run_id 后写。
+fn review_proposal(
+    dir: &Path,
+    state: &mut State,
+    args: &Value,
+    round_id: Option<&str>,
+) -> Result<ExecOutput, ToolBlock> {
+    let id = str_arg(args, "id").ok_or_else(|| {
+        deny(
+            CODE_ARGS,
+            "evolution_proposal：review 须给 id（被评审的提案）",
+        )
+    })?;
+    let run_id = str_arg(args, "run_id")
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(|| {
+            deny(
+                CODE_ARGS,
+                "evolution_proposal：review 须给 run_id（评审子 agent 的 run id）",
+            )
+        })?;
+    let verdict = str_arg(args, "verdict").ok_or_else(|| {
+        deny(
+            CODE_ARGS,
+            "evolution_proposal：review 须给 verdict（approve|revise|reject）",
+        )
+    })?;
+    if !REVIEW_VERDICTS.contains(&verdict.as_str()) {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_proposal：未知 verdict「{verdict}」（approve|revise|reject）"),
+        ));
+    }
+    // str_list 会过滤空串与空白项——objections/addressed 的等长判定必须按原始数组算，
+    // 否则「一条空回应」被静默吞掉变成等长假绿
+    let raw_list = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or("").trim().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let objections = raw_list("objections");
+    let addressed = raw_list("addressed");
+    if objections.len() > REVIEW_OBJECTIONS_CAP {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：objections 至多 {REVIEW_OBJECTIONS_CAP} 条（收到 {} 条）",
+                objections.len()
+            ),
+        ));
+    }
+    if let Some(long) = objections
+        .iter()
+        .find(|o| o.chars().count() > PROPOSAL_SECTION_CAP)
+    {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：objections 每条 ≤{PROPOSAL_SECTION_CAP} 字（「{}」超长）",
+                truncate_chars(long, 40)
+            ),
+        ));
+    }
+    if addressed.len() != objections.len() {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_proposal：addressed 须与 objections 等长（objections {} 条，addressed {} 条）——逐条回应反方要点",
+                objections.len(),
+                addressed.len()
+            ),
+        ));
+    }
+    if objections.is_empty() && verdict != "approve" {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_proposal：verdict={verdict} 须列出至少 1 条 objection（说明理由）"),
+        ));
+    }
+    if let Some(empty) = addressed.iter().position(|a| a.is_empty()) {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_proposal：addressed 第 {empty} 条为空——每条 objection 都要有回应"),
+        ));
+    }
+    let p = state
+        .proposals
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| deny(CODE_STATE, format!("提案 {id} 不存在")))?;
+    let now = now_ms();
+    let auto_reject = verdict == "reject";
+    p.reviews.push(Review {
+        at: now,
+        run_id,
+        round_id: round_id.unwrap_or("").to_string(),
+        verdict: verdict.clone(),
+        objections: objections.clone(),
+        addressed,
+        verified: None,
+        revision_at: p.revision,
+    });
+    let review_no = p.reviews.len();
+    let mut note_msg = String::new();
+    if auto_reject {
+        p.status = "rejected".into();
+        let first = objections.first().cloned().unwrap_or_default();
+        p.note = format!("反方评审否决：{first}");
+        note_msg = "；已自动置 rejected".into();
+    }
+    p.updated_at = now;
+    save_state(dir, state)?;
+    Ok(ok_output(format!(
+        "已记录评审 #{review_no}（{id} verdict={verdict}，objections {}）{note_msg}；verified 待壳侧对账",
+        objections.len()
     )))
 }
 

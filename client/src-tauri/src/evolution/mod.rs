@@ -1148,6 +1148,17 @@ impl Runtime {
             self.sessions.lock().unwrap().remove(s);
         }
         let _ = self.store.put(p.clone());
+        // v2 §2.3：对账本轮 Review 的 run_id 是否真是本轮 role 含「评审」的子 agent
+        let reviewers: Vec<String> = r
+            .agents
+            .iter()
+            .filter(|a| a.role.contains("评审"))
+            .map(|a| a.run_id.clone())
+            .collect();
+        if !reviewers.is_empty() {
+            self.store
+                .verify_proposal_reviews(workspace_id, &r.id, &reviewers);
+        }
         let _ = self.store.upsert_round(r.clone());
         self.doc_snapshot.lock().unwrap().remove(workspace_id);
         self.emit(
@@ -1717,6 +1728,20 @@ pub fn evolution_read_doc(
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         return Ok(json!({ "content": content }));
     }
+    if name == "research" {
+        // v2.1 §3.5 技术细节折叠区：research/<O-id>.md（proposalId 位置传的是机会 id）
+        let oid = proposal_id.ok_or("读研究笔记须给 opportunityId")?;
+        if !oid.starts_with("O-") {
+            return Err("研究笔记 id 须以 O- 开头".into());
+        }
+        let dir = rt
+            .store
+            .project_dir_of(&workspace_id)
+            .ok_or("未登录：登录后才能读取项目文档")?;
+        let path = dir.join("research").join(format!("{oid}.md"));
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        return Ok(json!({ "content": content }));
+    }
     Ok(json!({ "content": rt.store.read_doc(&workspace_id, &name) }))
 }
 
@@ -1742,6 +1767,60 @@ pub fn evolution_decide(
         note,
     )?;
     Ok(json!({ "decision": decision, "woke": woke }))
+}
+
+// ── v2.1 提案共创 ──────────────────────────────────────────────────────────
+
+/// 用户对提案写一句话补充（D57 v2 §3.5）：追加 userComments、提案回 shaping；
+/// accepted/rejected/final 态拒（已定稿的不接受补充）
+#[tauri::command(async)]
+pub fn evolution_comment(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    proposal_id: String,
+    text: String,
+) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("补充内容不能为空".into());
+    }
+    if text.chars().count() > 1000 {
+        return Err("补充内容不超过 1000 字".into());
+    }
+    let proposal = rt
+        .store
+        .add_proposal_comment(&workspace_id, &proposal_id, text)?;
+    rt.emit(
+        "proposal_changed",
+        json!({ "projectId": workspace_id, "proposal": proposal }),
+    );
+    Ok(json!({ "proposal": proposal }))
+}
+
+/// 「方向不对」一键拒（D57 v2 §3.5）：rejected + 理由进 note（已否决清单）
+#[tauri::command(async)]
+pub fn evolution_reject_proposal(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    proposal_id: String,
+    reason: String,
+) -> Result<Value, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("请说明为什么方向不对（进已否决清单，避免重复提）".into());
+    }
+    let proposal = rt
+        .store
+        .reject_proposal_with_reason(&workspace_id, &proposal_id, reason)?;
+    if let Some(mut p) = rt.store.get(&workspace_id) {
+        rt.store.refresh_attention(&mut p);
+        let _ = rt.store.put(p.clone());
+    }
+    rt.emit(
+        "proposal_changed",
+        json!({ "projectId": workspace_id, "proposal": proposal }),
+    );
+    Ok(json!({ "proposal": proposal }))
 }
 
 #[tauri::command(async)]
@@ -1886,7 +1965,7 @@ mod tests {
     }
 
     /// v2 §3.3：壳/RT 两侧 `budget_for` 同口径锁定（RT 侧在 bbrt-tools/builtin/evolution.rs，
-/// 壳侧算 budget_view 给前端；两处任一改动必须同步）
+    /// 壳侧算 budget_view 给前端；两处任一改动必须同步）
     #[test]
     fn budget_table_matches_rt_side() {
         assert_eq!(store::budget_for(1), (0, 2, 0));
@@ -2247,6 +2326,78 @@ mod tests {
         assert!(!project_tree_changed(&proj, since), "node_modules 不计");
         std::fs::write(proj.join("README.md"), "x").unwrap();
         assert!(project_tree_changed(&proj, since), "顶层文件变化计");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v2.1 §3.5/§2.3：提案共创三件——补充回 shaping 且已定稿拒、「方向不对」理由进 note、
+    /// settle 对账 Review 的 run_id（不在本轮评审子 agent 集合 → verified=false）
+    #[test]
+    fn proposal_comment_reject_and_review_verification() {
+        let (rt, dir) = rt_with_dir();
+        let p = project("ws-c");
+        rt.store.put(p).unwrap();
+        let dir_p = dir.join("evolution").join("projects").join("ws-c");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        let st = json!({
+            "proposals": [
+                {"id": "P-001", "status": "reviewing", "opportunityId": "O-001", "title": "t", "createdAt": 1, "updatedAt": 1},
+                {"id": "P-002", "status": "final", "opportunityId": "O-001", "title": "t2", "createdAt": 1, "updatedAt": 1}
+            ]
+        });
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+
+        // 补充：reviewing → shaping，追加 userComments
+        let p1 = rt
+            .store
+            .add_proposal_comment("ws-c", "P-001", "折叠态要能看到待处理数")
+            .unwrap();
+        assert_eq!(p1["status"], "shaping");
+        assert_eq!(p1["userComments"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["userComments"][0]["consumedRound"], Value::Null);
+        // 已 final 的拒
+        let err = rt
+            .store
+            .add_proposal_comment("ws-c", "P-002", "x")
+            .unwrap_err();
+        assert!(err.contains("已final"), "{err}");
+
+        // 方向不对：rejected + note 前缀
+        let p2 = rt
+            .store
+            .reject_proposal_with_reason("ws-c", "P-001", "不该按项目分，该按状态分")
+            .unwrap();
+        assert_eq!(p2["status"], "rejected");
+        assert_eq!(p2["note"], "用户否决：不该按项目分，该按状态分");
+
+        // Review 对账：本轮 er-1 的两个 Review，run_id 一个命中一个编造
+        let st = json!({
+            "proposals": [{
+                "id": "P-003", "status": "reviewing", "opportunityId": "O-001", "title": "t3", "createdAt": 1, "updatedAt": 1,
+                "reviews": [
+                    {"at": 1, "runId": "agent-real", "roundId": "er-1", "verdict": "approve", "objections": [], "addressed": []},
+                    {"at": 2, "runId": "agent-fake", "roundId": "er-1", "verdict": "approve", "objections": [], "addressed": []},
+                    {"at": 3, "runId": "agent-fake", "roundId": "er-0", "verdict": "approve", "objections": [], "addressed": []}
+                ]
+            }]
+        });
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+        rt.store
+            .verify_proposal_reviews("ws-c", "er-1", &["agent-real".into()]);
+        let st: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir_p.join("state.json")).unwrap())
+                .unwrap();
+        let reviews = st["proposals"][0]["reviews"].as_array().unwrap();
+        assert_eq!(
+            reviews[0]["verified"],
+            Value::Bool(true),
+            "本轮真评审 → true"
+        );
+        assert_eq!(
+            reviews[1]["verified"],
+            Value::Bool(false),
+            "本轮编造 → false"
+        );
+        assert_eq!(reviews[2]["verified"], Value::Null, "非本轮不动");
         let _ = std::fs::remove_dir_all(dir);
     }
 
