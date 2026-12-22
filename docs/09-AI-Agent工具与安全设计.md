@@ -23,6 +23,8 @@
 
 > **⚠ 2026-12-15 写审批化修订（用户拍板「别的项目也该能读能改，只是要审批而已」；推翻上面「读根不进写白名单 / 写一次一个」的硬拦口径）**：写白名单从「会话当前工作根单根硬拦」改为**两档**——①会话当前工作根（∪ 例外可写目录）内写：三档照旧自动；②**其余任何路径**（已登记项目、用户工作空间、系统目录、数据目录……）的写：ask/auto-edit 弹**写审批卡**（本次=精确目标 / 本会话=若干目录；风险级标 high）、**full-auto 放行**（与敏感读 12-25 拍板同口径）。**同日二修（用户明示「不再设置硬拒这种机制，所有的都是审批」）**：取消「完全界外一律 8020 硬拒」——审批粒度在命中用户工作空间/已登记项目时=那个根，其余路径回落**目标所在目录**（不把整个 `/` 一口气授出）。8020 保留但语义收窄为「**未经批准**的写被拒」=执行层深度防御（子代理/专家直调 `execute` 无审批链，天然被拦），不再是「不给审批机会」。实现=`bbrt-tools builtin/write_access.rs`（`decide` → `PipelineExecutor::check` 的 gate 放行后追加判定 / gate Confirm 改写文案；批准后 `record_grant` 把会话授权的可写根并入 `PathPolicy::writable_exceptions`，于是各 builtin 的 `validate(Write)` 自然放行；未授权的目标仍是 8020，子代理/专家直调 `execute` 无审批链天然被拦）。写目标解析与 `run_command` 预检**同源**（`cmd::write_paths`：重定向目标 + 写类命令操作数，cp/mv/install/rsync 取末操作数）。审批预览新增 `Preview::Write{path}`（preview_kind=write）。**同日三修（A+，用户拍板）——写域与目录基准解耦**：①**写域 = 会话首见快照**（`PipelineExecutor::born_roots`：首次见到该会话时的工作根；项目会话=项目目录，任务/日常=用户工作空间），**不随 `use_project` 漂移**——`use_project` 只改相对路径基准/`AGENTS.md` 白名单/记忆分区，**不带来任何写便利**（否则 agent 自己换根 = 给自己发写权限）；②**会话级授权收窄**：只有用户工作空间与已登记项目可授「本会话可写整棵」，其它路径（系统目录、数据目录等）只能授「本次」；③`run_command` 的 `cwd` 不再按写意图校验，改为「可进出域」=工作区根 ∪ 例外可写 ∪ 恒可信读根（进目录=读/执行，写目标另由 L2 预检逐条审批）。已知边界：写防线只剩词法预检（Seatbelt 已退役），**脚本内部落盘**（`python -c open(...)`、`make`、`npm install` 等）不经 `write_targets`、不会弹写卡——审批覆盖的是「词法可见的写」。变不变项：`eco/`（secrets.env）与用户数据目录其余部分同样可批（不再硬拒），但写凭据仍首选 `secret_set`（双确认）；敏感清单、危险规则库、`run_command` 危险命令双确认全部不变；写授权仍不跨会话（无永久级）。
 
+> **⚠ 2026-12-21 场景工具面修订（D57 项目进化）**：会话场景 `Scene::Evolution`——`session.start` 带 `origin="evolution"` 且 workspace 非空即判定，system 末尾追加场景段 `SCENE_EVOLUTION`（三区块场景提示词机制，08 篇）。该场景**收紧**工具面：剔除 `write_file` / `edit_file` / `skill_manage`（进化轮次只研究规划，不改项目文件——硬护栏，不靠提示词）；**反向**收紧：非 Evolution 会话整体剔除全部 `evolution_*`；子 agent 工具面也剔除 `evolution_*`（共享状态只由负责人写）。`evolution_*` 六件全部 `ReadOnly` 档，理由见 §3.1 表注。设计与拍板见 detail/D57。
+
 | 项 | 内容 |
 |---|---|
 | 文档版本 | v0.1 |
@@ -97,6 +99,12 @@
 | mail_read / mail_send | 邮件读取/外发（22 篇 §4.7 供给，此处补登记） | 低 / 高 | mail_read 全模式自动；mail_send 全模式确认（永不全自动） | OBO `mail:agent_tool` |
 | group_create / group_invite | 建群/拉人（**B4 2026-11-23**；触人面最大——type=2 普通群，广播群/踢人/解散不开放；租户开关=policy.disabled_tools 机制） | 高 | 全模式确认（永不全自动） | OBO `im:conv:manage` |
 | schedule_create / schedule_cancel / schedule_list | 定时任务创建/取消/列表（**B3 2026-11-23**，`mcp.local.*` 壳本地供给——D35 纯客户端调度，创建=未来自动化行为） | 高 / 高 / 低 | create/cancel 全模式确认（永不全自动）；list 全模式自动 | —（本地回环，token 每次 spawn 轮换） |
+| evolution_context | 读项目进化共享记忆（配置、GOALS/PRINCIPLES、OVERVIEW/CAPABILITIES/ROADMAP、活跃机会、提案、决策、最近轮次；`id` 读单个对象全文）——D57，每轮第一个调用 | 低（`read_only`） | 全模式自动；**仅 Scene::Evolution 会话，子 agent 剔除** | —（本机进化状态目录，无 OBO） |
+| evolution_update_doc | 整文重写 OVERVIEW / CAPABILITIES / ROADMAP（负责人拥有的三份项目文档；GOALS/PRINCIPLES 用户拥有不可写） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_opportunity | 创建/更新机会（problem + evidence 必写；rejected/archived/superseded 须 reason；`research_note` 追加研究笔记） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_proposal | 创建/更新提案（针对已存在机会；正文变化存 revision；final 前须经反方评审子 agent——行为准则） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_request_decision | 创建待决策（只有用户能定的事；options ≥2 带取舍；同项目 pending ≥6 拒建 8030） | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
+| evolution_finish_round | 收口一轮：outcome + 给用户看的 summary + 下次唤醒意图（after / at / on_decision）；每轮恰好一次、最后一个动作 | 低（ReadOnly） | 全模式自动；仅 Scene::Evolution，子 agent 剔除 | — |
 | file_upload | 上传文件到云盘/会话（中转 OBO） | 中 | ask 确认；auto-edit+ 确认 | OBO `file:upload` |
 | ~~coding.delegate / coding.resume / coding.cancel~~ | ~~委派编码任务给本地编码智能体（zcode/Claude Code 等）/续接/取消~~ | — | **已退役**：2026-11-19 委派域整域移除；后台任务取消由 `run.cancel`（内部 run 定向）承载 | —（子智能体零凭证，公司上下文由编排层以文本注入） |
 | a2a.call（二期预留） | 外呼外部 A2A Agent（跨系统/跨组织互操作；子 Agent 本地运行不依赖此工具，见 D14 决策记录） | 按目标 Agent Card 声明（默认高） | 默认隐藏，租户开关启用后按声明门控 | 调用者身份透传 |
@@ -108,6 +116,8 @@
 >
 > **scope 授予注记（2026-12-27）**：本表「OBO scope」列是**校验口径**，票里真的带哪些点由用户角色授权决定（agent 票 scope 缺省=用户有效权限点全量，D38 拍板 4）。PG 模式 `users.scopes` 不落库，所以内置「普通成员」角色默认含 `im:message:send` / `im:group:create` / `file:upload` / `doc:file:view` / `kb:query:use` / `agent:session:use`（D12 §2.5 落地注记）；写类高危 scope（`doc:file:edit`、`im:conv:manage`、`mail:agent_tool`）不默认授予，未授权时调用回 `-32002 OBO 令牌缺少 scope: …`——这是权限点缺失，不是身份没注入（身份缺失是 `-32001`）。
 >
+> **evolution_\* 档位注记（2026-12-21，D57）**：六件工具里五件会写盘，仍登记 `ReadOnly` 而非 `FileEdit`——写入目标是**本应用自己的进化状态目录**（`{userDir}/evolution/projects/<ws-id>/`），不是用户项目文件；且进化轮次无人值守，FileEdit 档在 D55 口径下会被自动拒绝。`read_only` 只给纯读的 `evolution_context`（让只读档的工具面判定语义准确）。错误码：参数 8002、状态不可用 **8030**（§6.4）。
+
 > 工具协议（inputSchema/结果格式）对齐 MCP tool jsonschema 概念（10 篇 §1.2）。**供给方式注记（2026-11-07 裁决，D14 §6）**：本表中公司域工具（kb_query / doc_read / doc_write / im_send / file_upload 及 app.*）经**服务端 MCP 网关动态供给**（Runtime 的 bbrt-mcp 连接期 list_tools 发现注册，D11 §2.10），不再作为 Runtime 内置工具硬编码；本地内置仅保留文件/命令/git/检索类。风险级、OBO scope 与门控要求**不变**——供给方式与治理解耦，本表仍是治理属性（风险级/scope/门控）的权威源。注册与合并规则见 10 篇 §4.6。
 
 ### 3.2 高危/重点工具详述
@@ -343,7 +353,7 @@ git 工作流统一经 run_command 表达，风险控制在命令层：只读子
 
 ### 6.4 错误码与权限点对齐
 
-**8xxx 扩充（不与 14 篇 §7 已列 8001-8006 冲突；08 篇占用 8010-8011，本篇占用 8012 与 8020-8028；原 17 篇委派段 8030-8035 已随委派域退役 2026-11-19）**：
+**8xxx 扩充（不与 14 篇 §7 已列 8001-8006 冲突；08 篇占用 8010-8011，本篇占用 8012、8020-8028 与 8030；原 17 篇委派段 8030-8035 随委派域退役 2026-11-19 后，**8030 自 2026-12-21（D57）起复用为进化状态不可用**，8031-8035 仍保留不复用）**：
 
 | code | 含义 |
 |---|---|
@@ -357,6 +367,7 @@ git 工作流统一经 run_command 表达，风险控制在命令层：只读子
 | 8026 | 敏感文件读取被拦截（2026-11-26 读审批化：清单命中→红卡仅本次批准，未批准执行即拦；2026-12-25 起 ask/auto-edit 弹卡、full-auto 放行） |
 | 8027 | 本地审计哈希链校验失败 |
 | 8028 | 钥匙串访问被用户拒绝/超时 |
+| 8030 | 进化状态不可用（D57，2026-12-21）：未绑定项目 / 进化目录未装配 / 读写或解析失败 / 对象不存在 / 待决策已满 / `on_decision` 引用的决策不 pending；码位原属 17 篇委派段，退役后复用 |
 
 **权限点（与 03 篇 §4.1 保持一致，本篇无新增）**：
 
