@@ -1,0 +1,606 @@
+//! 项目进化（D57）存储：project.json（壳拥有，配置 + 运行态）与 rounds.jsonl。
+//!
+//! 目录：`{userDir}/evolution/projects/<ws-id>/{project.json, rounds.jsonl}`；其余
+//! （state.json / decisions/ / Markdown 文档）由 RT 拥有，壳只读或经命令定点写回。
+//! 未登录（user_dir=None）时内存清单为空、不落盘；project.json 读时容错——
+//! 契约 §2 全部字段带 `#[serde(default)]`，坏文件/缺字段按空处理。
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::now_ms;
+use crate::schedule::write_atomic;
+
+/// 每项目保留的轮次记录上限（整体重写）
+pub const ROUNDS_KEEP_PER_PROJECT: usize = 200;
+
+// ── project.json（壳拥有，camelCase） ───────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Scope {
+    pub external_research: bool,
+    pub session_history: bool,
+}
+
+impl Scope {
+    pub fn standard() -> Self {
+        Self {
+            external_research: false,
+            session_history: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Budget {
+    pub max_minutes_per_round: u32,
+    pub max_pending_decisions: u32,
+}
+
+impl Budget {
+    pub fn standard() -> Self {
+        Self {
+            max_minutes_per_round: 60,
+            max_pending_decisions: 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NextWakeup {
+    /// after|at|on_decision
+    pub mode: String,
+    /// after/at 落成的绝对 epoch ms；on_decision 为 null
+    pub at: Option<i64>,
+    /// 原始意图（展示用）
+    pub after_seconds: Option<i64>,
+    pub reason: String,
+    pub focus: String,
+    pub decision_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LastRound {
+    pub at: i64,
+    pub outcome: String,
+    pub summary: String,
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Attention {
+    pub pending_decisions: u32,
+    pub final_proposals: u32,
+}
+
+/// project.json 本体（契约 §2）。`tendency`/`status` 等以 String/u32 裸存，默认值
+/// 由 [`EvolutionProject::new`] 给出（serde default 只保证读时容错）
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EvolutionProject {
+    pub version: u32,
+    pub workspace_id: String,
+    pub workspace_path: String,
+    pub name: String,
+    pub vision: String,
+    /// 1 稳定维护 … 5 大胆创新
+    pub tendency: u32,
+    /// ask|auto-edit|full-auto
+    pub mode: String,
+    /// null=默认；"p:<provider>:<model>"
+    pub model: Option<String>,
+    pub scope: Scope,
+    pub budget: Budget,
+    /// disabled|initializing|running|sleeping|waiting_event|paused|error
+    pub status: String,
+    pub enabled: bool,
+    pub enabled_at: Option<i64>,
+    pub initialized_at: Option<i64>,
+    pub next_wakeup: Option<NextWakeup>,
+    pub last_round: Option<LastRound>,
+    pub no_action_streak: u32,
+    pub active_round_id: Option<String>,
+    pub active_session_id: Option<String>,
+    pub attention: Attention,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl EvolutionProject {
+    pub fn new(workspace_id: &str, workspace_path: &str, name: &str, now: i64) -> Self {
+        Self {
+            version: 1,
+            workspace_id: workspace_id.into(),
+            workspace_path: workspace_path.into(),
+            name: name.into(),
+            tendency: 3,
+            mode: "auto-edit".into(),
+            scope: Scope::standard(),
+            budget: Budget::standard(),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        }
+    }
+
+    pub fn project_dir(root: &Path, workspace_id: &str) -> PathBuf {
+        root.join("evolution").join("projects").join(workspace_id)
+    }
+}
+
+// ── rounds.jsonl（壳写：每轮一行） ──────────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoundAgent {
+    pub run_id: String,
+    pub role: String,
+    pub kind: String,
+    pub summary: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+}
+
+/// scheduled|manual|decision|goal|chat|init
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoundRecord {
+    pub id: String,
+    pub project_id: String,
+    pub trigger: String,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+    /// null|no_action|discovered|researched|progressed|need_decision|proposed|rejected|waiting_decision|blocked|failed
+    pub outcome: Option<String>,
+    pub summary: String,
+    pub reason: String,
+    pub session_id: String,
+    pub finished: bool,
+    pub next_wakeup: Option<NextWakeup>,
+    pub agents: Vec<RoundAgent>,
+}
+
+// ── state.json（RT 拥有，壳只读；部分反序列化） ─────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Counters {
+    pub opportunity: u32,
+    pub proposal: u32,
+    pub decision: u32,
+}
+
+/// proposals[] 只取壳需要的字段（其余忽略）
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StateProposal {
+    pub id: String,
+    pub status: String,
+    pub opportunity_id: String,
+    pub title: String,
+}
+
+/// opportunities[] 全字段（与 RT `Opportunity` 同形）
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StateOpportunity {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub source: String,
+    pub status: String,
+    pub goal: String,
+    pub problem: String,
+    pub evidence: Vec<String>,
+    pub expected_value: String,
+    pub alternatives: Vec<String>,
+    pub risks: Vec<String>,
+    pub unknowns: Vec<String>,
+    pub reason: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// RT `finish_round` 落的 roundEnd（at/outcome/summary/reason/nextWakeup）
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoundEnd {
+    pub at: i64,
+    pub outcome: String,
+    pub summary: String,
+    pub reason: String,
+    pub next_wakeup: NextWakeup,
+}
+
+/// state.json 只反序列化壳要用的部分
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    pub version: u32,
+    pub updated_at: i64,
+    pub counters: Counters,
+    pub opportunities: Vec<StateOpportunity>,
+    pub proposals: Vec<StateProposal>,
+    pub round_end: Option<RoundEnd>,
+}
+
+// ── decisions/D-001.json（与 RT `Decision` 同形；壳定夺后写回） ──────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DecisionOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tradeoff: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DecisionResolution {
+    pub option_index: Option<usize>,
+    pub text: String,
+    pub note: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Decision {
+    pub id: String,
+    pub title: String,
+    pub why_user: String,
+    pub options: Vec<DecisionOption>,
+    pub recommendation: Option<usize>,
+    pub note: String,
+    pub opportunity_id: String,
+    pub proposal_id: String,
+    /// pending|resolved|deferred|obsolete
+    pub status: String,
+    pub resolution: Option<DecisionResolution>,
+    pub created_at: i64,
+    pub resolved_at: Option<i64>,
+}
+
+// ── Store ───────────────────────────────────────────────────────────────────
+
+/// 进化项目存储：内存清单按 ws-id 索引；未登录 None 时为空。project.json 原子写；
+/// rounds.jsonl 按项目内存 Vec 维护（启动读入、每项目保 200 条、upsert 按 id、整体重写）
+pub struct Store {
+    /// 当前用户的 evolution 目录（`{userDir}/evolution`）；未登录 None
+    user_dir: RwLock<Option<PathBuf>>,
+    projects: Mutex<HashMap<String, EvolutionProject>>,
+    /// ws-id → rounds（按 startedAt 升序；活动 round 以 finished=false 行存在）
+    rounds: Mutex<HashMap<String, Vec<RoundRecord>>>,
+    wake: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl Store {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            user_dir: RwLock::new(None),
+            projects: Mutex::new(HashMap::new()),
+            rounds: Mutex::new(HashMap::new()),
+            wake: Mutex::new(None),
+        })
+    }
+
+    /// 当前用户根目录（未登录 None）
+    pub fn user_dir(&self) -> Option<PathBuf> {
+        self.user_dir.read().unwrap().clone()
+    }
+
+    /// 用户切换重绑：换目录并从磁盘重载清单与轮次
+    pub fn rebind(&self, user_dir: Option<PathBuf>) {
+        let (projects, rounds) = Self::load_from(user_dir.as_deref());
+        {
+            let mut dir = self.user_dir.write().unwrap();
+            *self.projects.lock().unwrap() = projects;
+            *self.rounds.lock().unwrap() = rounds;
+            *dir = user_dir;
+        }
+        self.notify();
+    }
+
+    fn projects_root(user_dir: Option<&Path>) -> Option<PathBuf> {
+        user_dir.map(|d| d.join("evolution").join("projects"))
+    }
+
+    /// 读目录下全部 project.json（缺失/坏文件跳过）
+    pub(crate) fn load_from(
+        user_dir: Option<&Path>,
+    ) -> (
+        HashMap<String, EvolutionProject>,
+        HashMap<String, Vec<RoundRecord>>,
+    ) {
+        let mut projects = HashMap::new();
+        let mut rounds = HashMap::new();
+        let Some(root) = Self::projects_root(user_dir) else {
+            return (projects, rounds);
+        };
+        let Ok(entries) = fs::read_dir(&root) else {
+            return (projects, rounds);
+        };
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            if let Ok(raw) = fs::read_to_string(dir.join("project.json")) {
+                if let Ok(p) = serde_json::from_str::<EvolutionProject>(&raw) {
+                    if !p.workspace_id.is_empty() {
+                        let id = p.workspace_id.clone();
+                        projects.insert(id.clone(), p);
+                        rounds.insert(id, Self::read_rounds(&dir));
+                    }
+                }
+            }
+        }
+        (projects, rounds)
+    }
+
+    /// 读某项目的 rounds.jsonl（每行一条；坏行跳过；只保最近 200 条）
+    pub fn read_rounds(dir: &Path) -> Vec<RoundRecord> {
+        let mut out = Vec::new();
+        if let Ok(raw) = fs::read_to_string(dir.join("rounds.jsonl")) {
+            for line in raw.lines() {
+                if let Ok(r) = serde_json::from_str::<RoundRecord>(line) {
+                    out.push(r);
+                }
+            }
+        }
+        if out.len() > ROUNDS_KEEP_PER_PROJECT {
+            let cut = out.len() - ROUNDS_KEEP_PER_PROJECT;
+            out.drain(0..cut);
+        }
+        out
+    }
+
+    fn write_rounds(dir: &Path, rounds: &[RoundRecord]) -> Result<(), String> {
+        let mut out = String::new();
+        for r in rounds {
+            if let Ok(line) = serde_json::to_string(r) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        write_atomic(&dir.join("rounds.jsonl"), &out)
+    }
+
+    fn write_project(&self, p: &EvolutionProject) -> Result<(), String> {
+        let dir = self.user_dir.read().unwrap();
+        let Some(user_dir) = dir.as_ref() else {
+            return Ok(()); // 未登录：无落盘目标
+        };
+        let d = EvolutionProject::project_dir(user_dir, &p.workspace_id);
+        let raw = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
+        write_atomic(&d.join("project.json"), &raw)
+    }
+
+    /// 写回并替换内存清单（原子写失败时仍更新内存——返回 Err 让命令层报错）
+    pub fn put(&self, p: EvolutionProject) -> Result<(), String> {
+        let wid = p.workspace_id.clone();
+        let r = self.write_project(&p);
+        self.projects.lock().unwrap().insert(wid, p);
+        r
+    }
+
+    pub fn get(&self, ws_id: &str) -> Option<EvolutionProject> {
+        self.projects.lock().unwrap().get(ws_id).cloned()
+    }
+
+    /// 全部项目快照（未登录为空；按创建时间升序）
+    pub fn all(&self) -> Vec<EvolutionProject> {
+        let mut v: Vec<EvolutionProject> =
+            self.projects.lock().unwrap().values().cloned().collect();
+        v.sort_by_key(|a| a.created_at);
+        v
+    }
+
+    /// 只替换内存清单（不落盘；启动修正后由调用方统一 persist）
+    pub fn replace(&self, p: EvolutionProject) {
+        self.projects
+            .lock()
+            .unwrap()
+            .insert(p.workspace_id.clone(), p);
+    }
+
+    // ── rounds.jsonl ──
+
+    pub fn rounds_of(&self, ws_id: &str) -> Vec<RoundRecord> {
+        self.rounds
+            .lock()
+            .unwrap()
+            .get(ws_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn round_by_id(&self, ws_id: &str, round_id: &str) -> Option<RoundRecord> {
+        self.rounds
+            .lock()
+            .unwrap()
+            .get(ws_id)
+            .and_then(|v| v.iter().find(|r| r.id == round_id).cloned())
+    }
+
+    /// upsert 按 id（活动 round 累积 agents 时反复调用）；每项目保 200 条、整体重写
+    pub fn upsert_round(&self, r: RoundRecord) -> Result<(), String> {
+        let dir = self.user_dir.read().unwrap();
+        let wid = r.project_id.clone();
+        let to_write: Vec<RoundRecord> = {
+            let mut map = self.rounds.lock().unwrap();
+            let v = map.entry(wid.clone()).or_default();
+            match v.iter_mut().find(|x| x.id == r.id) {
+                Some(slot) => *slot = r,
+                None => v.push(r),
+            }
+            if v.len() > ROUNDS_KEEP_PER_PROJECT {
+                let cut = v.len() - ROUNDS_KEEP_PER_PROJECT;
+                v.drain(0..cut);
+            }
+            v.clone()
+        };
+        let Some(user_dir) = dir.as_ref() else {
+            return Ok(()); // 未登录：内存可写，无落盘目标
+        };
+        Self::write_rounds(&EvolutionProject::project_dir(user_dir, &wid), &to_write)
+    }
+
+    /// 调度线程登记/唤醒（与 schedule::Store 同口径）
+    pub fn set_wake(&self, tx: std::sync::mpsc::Sender<()>) {
+        *self.wake.lock().unwrap() = Some(tx);
+    }
+
+    pub fn notify(&self) {
+        if let Some(tx) = self.wake.lock().unwrap().as_ref() {
+            let _ = tx.send(());
+        }
+    }
+
+    // ── state.json / decisions（RT 拥有；壳读 + 定点写回） ──
+
+    /// 项目目录（未登录 → None）
+    pub fn project_dir_of(&self, ws_id: &str) -> Option<PathBuf> {
+        let dir = self.user_dir.read().unwrap();
+        dir.as_ref()
+            .map(|d| EvolutionProject::project_dir(d, ws_id))
+    }
+
+    /// 读 state.json（缺失/坏文件 → 默认空 State）
+    pub fn read_state(&self, ws_id: &str) -> State {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return State::default();
+        };
+        fs::read_to_string(dir.join("state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<State>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// 列 decisions/*.json（按 createdAt 升序；坏文件跳过）
+    pub fn list_decisions(&self, ws_id: &str) -> Vec<Decision> {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Decision> = fs::read_dir(dir.join("decisions"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                    .filter_map(|e| fs::read_to_string(e.path()).ok())
+                    .filter_map(|raw| serde_json::from_str::<Decision>(&raw).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|d| d.created_at);
+        out
+    }
+
+    /// 写回单个决策文件（原子）
+    pub fn write_decision(&self, ws_id: &str, d: &Decision) -> Result<(), String> {
+        let dir = self
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能定夺决策".to_string())?;
+        let raw = serde_json::to_string_pretty(d).map_err(|e| e.to_string())?;
+        write_atomic(&dir.join("decisions").join(format!("{}.json", d.id)), &raw)
+    }
+
+    /// 把 proposals[].status 写回 state.json（壳是这一字段的权威，RT 只写
+    /// draft/shaping/reviewing/final）。先读原始 JSON 为 Value 再定点改——不经
+    /// State 反序列化回写，避免丢掉壳不认识的字段
+    pub fn set_proposal_status(
+        &self,
+        ws_id: &str,
+        proposal_id: &str,
+        status: &str,
+    ) -> Result<Value, String> {
+        let dir = self
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能操作提案".to_string())?;
+        let path = dir.join("state.json");
+        let raw = fs::read_to_string(&path)
+            .map_err(|_| "state.json 不存在（项目尚未初始化）".to_string())?;
+        let mut v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("state.json 解析失败：{e}"))?;
+        let arr = v
+            .get_mut("proposals")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| "state.json 缺 proposals".to_string())?;
+        let mut found = None;
+        for p in arr.iter_mut() {
+            if p.get("id").and_then(Value::as_str) == Some(proposal_id) {
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("status".into(), Value::String(status.into()));
+                    obj.insert("updatedAt".into(), Value::from(now_ms()));
+                }
+                found = Some(p.clone());
+                break;
+            }
+        }
+        let p = found.ok_or_else(|| format!("提案 {proposal_id} 不存在"))?;
+        let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&path, &out)?;
+        Ok(p)
+    }
+
+    /// 刷新 attention（冗余缓存：pendingDecisions=decisions 目录 status=pending 数；
+    /// finalProposals=state.proposals status=final 数）
+    pub fn refresh_attention(&self, p: &mut EvolutionProject) {
+        p.attention.pending_decisions = self
+            .list_decisions(&p.workspace_id)
+            .iter()
+            .filter(|d| d.status == "pending")
+            .count() as u32;
+        p.attention.final_proposals = self
+            .read_state(&p.workspace_id)
+            .proposals
+            .iter()
+            .filter(|x| x.status == "final")
+            .count() as u32;
+    }
+
+    /// 读文档正文（缺省空串）
+    pub fn read_doc(&self, ws_id: &str, name: &str) -> String {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return String::new();
+        };
+        let file = match name {
+            "goals" => "GOALS.md",
+            "principles" => "PRINCIPLES.md",
+            "overview" => "OVERVIEW.md",
+            "capabilities" => "CAPABILITIES.md",
+            "roadmap" => "ROADMAP.md",
+            _ => return String::new(),
+        };
+        fs::read_to_string(dir.join(file)).unwrap_or_default()
+    }
+
+    /// 写用户拥有的文档（只许 GOALS.md / PRINCIPLES.md）
+    pub fn write_user_doc(&self, ws_id: &str, name: &str, content: &str) -> Result<(), String> {
+        let dir = self
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能编辑项目文档".to_string())?;
+        let file = match name {
+            "goals" => "GOALS.md",
+            "principles" => "PRINCIPLES.md",
+            _ => {
+                return Err(
+                    "只允许编辑 GOALS.md / PRINCIPLES.md（其余文档由项目负责人维护）".into(),
+                )
+            }
+        };
+        write_atomic(&dir.join(file), content)
+    }
+}

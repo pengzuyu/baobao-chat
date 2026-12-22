@@ -31,6 +31,7 @@ import { mapMsgNew } from '../features/im/api/im';
 import { bindScreenshotEvents } from '../features/im/utils/screenshot';
 import { AgentWorkbenchPage } from '../features/agent/pages/AgentWorkbenchPage';
 import { SchedulesPage } from '../features/agent/pages/SchedulesPage';
+import { EvolutionPage } from '../features/agent/pages/EvolutionPage';
 import { AgentSettingsPage } from '../features/agent/pages/AgentSettingsPage';
 import { McpSettingsPage } from '../features/agent/pages/McpSettingsPage';
 import { PluginPage } from '../features/eco/pages/PluginPage';
@@ -551,6 +552,9 @@ export function App() {
         {/* 新建会话页（2026-11-23 懒创建）：?workspace=项目路径=项目新建，缺省=任务新建 */}
         <Route path="/agent/new" element={<AgentWorkbenchPage />} />
         <Route path="/agent/s/:sessionId" element={<AgentWorkbenchPage />} />
+        {/* 项目进化（D57）：独立实验菜单，/agent/evolution/:workspaceId=选中项目（仍同一页面） */}
+        <Route path="/agent/evolution" element={<EvolutionPage />} />
+        <Route path="/agent/evolution/:workspaceId" element={<EvolutionPage />} />
         <Route path="/agent/schedules" element={<SchedulesPage />} />
         <Route path="/agent/plugins" element={<PluginPage />} />
         {/* Agent 设置/MCP 服务（2026-11-25 自设置域迁入：与定时任务/插件同属 agent 域二级导航） */}

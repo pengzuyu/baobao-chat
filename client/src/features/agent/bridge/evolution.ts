@@ -1,0 +1,444 @@
+/**
+ * 项目进化 IPC 封装（D57 /agent/evolution）：壳侧命令前缀 evolution_*，事件 evolution://event。
+ * 数据权威在壳（{userDir}/evolution/projects/<ws-id>/project.json 等），前端只持投影。
+ * 非 Tauri（浏览器 dev/preview）返回空数据/不可用标记，页面显示提示。
+ * 契约：out/d57-contract.md §3 命令表 / §4 EvolutionProjectView / §5 rounds·nextWakeup 语义。
+ */
+
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { isTauriAvailable } from './tauri';
+
+export type EvolutionStatus =
+  | 'disabled'
+  | 'initializing'
+  | 'running'
+  | 'sleeping'
+  | 'waiting_event'
+  | 'paused'
+  | 'error';
+export type EvolutionMode = 'ask' | 'auto-edit' | 'full-auto';
+export type ProposalStatus =
+  | 'draft'
+  | 'shaping'
+  | 'reviewing'
+  | 'final'
+  | 'accepted'
+  | 'deferred'
+  | 'rejected';
+/** RT evolution_opportunity 的状态词表（builtin/evolution.rs OPPORTUNITY_STATUSES）；
+ * rejected/archived/superseded 为终态 */
+export type OpportunityStatus =
+  | 'investigating'
+  | 'evidence'
+  | 'evaluating'
+  | 'shaping'
+  | 'reviewing'
+  | 'watching'
+  | 'waiting_decision'
+  | 'proposed'
+  | 'rejected'
+  | 'archived'
+  | 'superseded';
+export type DecisionStatus = 'pending' | 'resolved' | 'deferred' | 'obsolete';
+export type DecisionAction = 'resolve' | 'defer';
+export type RoundOutcome =
+  | 'no_action'
+  | 'discovered'
+  | 'researched'
+  | 'progressed'
+  | 'need_decision'
+  | 'proposed'
+  | 'rejected'
+  | 'waiting_decision'
+  | 'blocked'
+  | 'failed';
+export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init';
+
+export interface NextWakeup {
+  /** after=相对间隔落成的绝对时间 / at=指定时刻 / on_decision=等决策 */
+  mode: 'after' | 'at' | 'on_decision';
+  /** after/at 落成的绝对 epoch ms；on_decision 为 null */
+  at: number | null;
+  /** 原始意图（展示用，秒） */
+  afterSeconds?: number | null;
+  reason?: string | null;
+  focus?: string | null;
+  decisionIds?: string[] | null;
+}
+
+export interface LastRound {
+  at: number;
+  outcome: RoundOutcome;
+  summary: string;
+  sessionId: string | null;
+}
+
+/** 壳拥有的项目摘要（evolution_list / project_changed 事件同形） */
+export interface EvolutionProjectView {
+  workspaceId: string;
+  workspacePath: string;
+  name: string;
+  vision: string;
+  tendency: 1 | 2 | 3 | 4 | 5;
+  mode: EvolutionMode;
+  /** null=默认；'p:<provider>:<model>' 直达引用 */
+  model: string | null;
+  scope: { externalResearch: boolean; sessionHistory: boolean };
+  status: EvolutionStatus;
+  enabled: boolean;
+  initializedAt: number | null;
+  nextWakeup: NextWakeup | null;
+  lastRound: LastRound | null;
+  noActionStreak: number;
+  activeRoundId: string | null;
+  activeSessionId: string | null;
+  attention: { pendingDecisions: number; finalProposals: number };
+  /** 保护参数（壳 project.json 透传；可缺） */
+  budget?: { maxMinutesPerRound: number; maxPendingDecisions: number };
+  /** 以下三项来自 workspace.list（列表用，可缺） */
+  sessionCount?: number;
+  lastOpenedAt?: number;
+  isRepo?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RoundAgent {
+  runId: string;
+  role: string;
+  kind: string;
+  /** 派出时=任务摘要，归队后=结果摘要 */
+  summary: string;
+  /** 壳侧 bool：派出时先记 true，归队按子任务结果回填——「进行中」要看所在 round.finished */
+  ok: boolean;
+  durationMs: number;
+}
+
+export interface RoundRecord {
+  id: string;
+  projectId: string;
+  trigger: RoundTrigger;
+  startedAt: number;
+  finishedAt: number | null;
+  outcome: RoundOutcome | null;
+  summary: string;
+  reason: string;
+  sessionId: string | null;
+  finished: boolean;
+  nextWakeup: NextWakeup | null;
+  agents: RoundAgent[];
+}
+
+export interface Opportunity {
+  id: string;
+  title: string;
+  kind: string;
+  source?: string;
+  status: OpportunityStatus;
+  goal?: string;
+  problem?: string;
+  evidence?: string[];
+  expectedValue?: string;
+  alternatives?: string[];
+  risks?: string[];
+  unknowns?: string[];
+  /** rejected/archived/superseded 时必填 */
+  reason?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface ProposalMeta {
+  id: string;
+  title: string;
+  status: ProposalStatus;
+  opportunityId: string;
+  note?: string;
+  rev: number;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface DecisionOption {
+  label: string;
+  description: string;
+  tradeoff: string;
+}
+
+export interface DecisionResolution {
+  optionIndex: number | null;
+  text: string | null;
+  note: string | null;
+  at: number;
+}
+
+export interface Decision {
+  id: string;
+  title: string;
+  whyUser: string;
+  options: DecisionOption[];
+  recommendation: number | null;
+  note: string | null;
+  opportunityId: string | null;
+  proposalId: string | null;
+  status: DecisionStatus;
+  resolution: DecisionResolution | null;
+  createdAt: number;
+  resolvedAt: number | null;
+}
+
+/** evolution_get 返回的 RT 拥有态（state.json 投影） */
+export interface EvolutionState {
+  version?: number;
+  updatedAt?: number;
+  counters?: { opportunity?: number; proposal?: number; decision?: number };
+  opportunities: Opportunity[];
+  proposals: ProposalMeta[];
+  roundEnd?: {
+    at: number;
+    outcome: RoundOutcome;
+    summary: string;
+    reason?: string | null;
+    nextWakeup?: NextWakeup | null;
+  } | null;
+}
+
+export interface EvolutionDocs {
+  goals: string;
+  principles: string;
+  overview: string;
+  capabilities: string;
+  roadmap: string;
+}
+
+export interface EvolutionDetail {
+  project: EvolutionProjectView;
+  state: EvolutionState;
+  decisions: Decision[];
+  rounds: RoundRecord[];
+  docs: EvolutionDocs;
+}
+
+export type EvolutionEventKind =
+  | 'project_changed'
+  | 'round_started'
+  | 'round_finished'
+  | 'decision_changed'
+  | 'agent_spawned'
+  | 'agent_joined'
+  | 'trace';
+
+/** evolution://event 载荷；trace 行字段原样 snake_case 附 sessionId */
+export interface EvolutionEvent {
+  kind: EvolutionEventKind;
+  projectId: string;
+  project?: EvolutionProjectView;
+  round?: RoundRecord;
+  decision?: Decision;
+  sessionId?: string | null;
+  /** trace 专用：RT 的 subagent.trace / tool.call / tool.result / stream.delta 原样 */
+  type?: string;
+  [k: string]: unknown;
+}
+
+/** trace 行（只对当前打开的项目渲染；环形 500 条） */
+export interface TraceItem {
+  kind: 'text' | 'reasoning' | 'tool_call' | 'tool_result' | 'subagent';
+  /** 来源：主负责人或子 agent runId */
+  runId: string | null;
+  /** subagent 行：spawn/join/trace */
+  sub?: 'spawn' | 'join' | 'trace' | null;
+  role?: string | null;
+  text?: string;
+  tool?: string;
+  args?: string;
+  argsMasked?: string;
+  callId?: string | null;
+  ok?: boolean | null;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  at: number;
+}
+
+export function evolutionAvailable(): boolean {
+  return isTauriAvailable();
+}
+
+export async function evolutionList(): Promise<EvolutionProjectView[]> {
+  if (!isTauriAvailable()) return [];
+  const res = await invoke<{ projects: EvolutionProjectView[] }>('evolution_list');
+  return res.projects;
+}
+
+export async function evolutionGet(workspaceId: string): Promise<EvolutionDetail> {
+  const res = await invoke<EvolutionDetail>('evolution_get', { workspaceId });
+  return res;
+}
+
+export interface EvolutionEnableInput {
+  vision?: string;
+  tendency?: number;
+  mode?: EvolutionMode;
+  externalResearch?: boolean;
+  sessionHistory?: boolean;
+}
+
+/** 嵌套 input 的壳命令：只带用户给了值的键（未给=不发，壳侧 Option 字段落 None=不改） */
+function compactInput(workspaceId: string, input: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { workspaceId };
+  for (const [k, v] of Object.entries(input)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+// 壳侧 evolution_enable 收 input:{workspaceId,…}（非顶层散参）
+export async function evolutionEnable(
+  workspaceId: string,
+  input: EvolutionEnableInput,
+): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_enable', {
+    input: compactInput(workspaceId, { ...input }),
+  });
+  return res.project;
+}
+
+export async function evolutionDisable(workspaceId: string): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_disable', { workspaceId });
+  return res.project;
+}
+
+export interface EvolutionSettingsInput {
+  vision?: string;
+  tendency?: number;
+  mode?: EvolutionMode;
+  model?: string | null;
+  externalResearch?: boolean;
+  sessionHistory?: boolean;
+}
+
+// 壳侧 evolution_update_settings 收 input:{workspaceId,…}；model 传 null=恢复默认模型
+export async function evolutionUpdateSettings(
+  workspaceId: string,
+  input: EvolutionSettingsInput,
+): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_update_settings', {
+    input: compactInput(workspaceId, { ...input }),
+  });
+  return res.project;
+}
+
+export async function evolutionPause(workspaceId: string): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_pause', { workspaceId });
+  return res.project;
+}
+
+export async function evolutionResume(workspaceId: string): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_resume', { workspaceId });
+  return res.project;
+}
+
+/** 壳回 {round}（契约写 {project}；以壳为准）；项目态随 round_started/project_changed 事件刷新 */
+export async function evolutionWakeNow(workspaceId: string): Promise<RoundRecord> {
+  const res = await invoke<{ round: RoundRecord }>('evolution_wake_now', { workspaceId });
+  return res.round;
+}
+
+export async function evolutionSetWakeup(workspaceId: string, at: number): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_set_wakeup', {
+    workspaceId,
+    at,
+  });
+  return res.project;
+}
+
+export async function evolutionSaveDocs(
+  workspaceId: string,
+  docs: { goals?: string; principles?: string },
+): Promise<EvolutionDocs> {
+  const res = await invoke<{ docs: EvolutionDocs }>('evolution_save_docs', {
+    workspaceId,
+    goals: docs.goals ?? null,
+    principles: docs.principles ?? null,
+  });
+  return res.docs;
+}
+
+export type EvolutionDocName =
+  | 'goals'
+  | 'principles'
+  | 'overview'
+  | 'capabilities'
+  | 'roadmap'
+  | 'proposal';
+
+export async function evolutionReadDoc(
+  workspaceId: string,
+  name: EvolutionDocName,
+  proposalId?: string,
+): Promise<string> {
+  const res = await invoke<{ content: string }>('evolution_read_doc', {
+    workspaceId,
+    name,
+    proposalId: proposalId ?? null,
+  });
+  return res.content;
+}
+
+export async function evolutionDecide(
+  workspaceId: string,
+  decisionId: string,
+  input: { action: DecisionAction; optionIndex?: number; text?: string; note?: string },
+): Promise<Decision> {
+  const res = await invoke<{ decision: Decision }>('evolution_decide', {
+    workspaceId,
+    decisionId,
+    action: input.action,
+    optionIndex: input.optionIndex ?? null,
+    text: input.text ?? null,
+    note: input.note ?? null,
+  });
+  return res.decision;
+}
+
+export async function evolutionSetProposalStatus(
+  workspaceId: string,
+  proposalId: string,
+  status: 'accepted' | 'deferred' | 'rejected' | 'final',
+): Promise<ProposalMeta> {
+  const res = await invoke<{ proposal: ProposalMeta }>('evolution_set_proposal_status', {
+    workspaceId,
+    proposalId,
+    status,
+  });
+  return res.proposal;
+}
+
+export async function evolutionChat(workspaceId: string, text: string): Promise<RoundRecord> {
+  // running 中走 steer 注入：round 可能为 null（无活动轮时壳仍注入），steered=true
+  const res = await invoke<{ round: RoundRecord | null; steered?: boolean }>('evolution_chat', { workspaceId, text });
+  return res.round ?? { id: '', projectId: workspaceId, trigger: 'chat', startedAt: Date.now(), finishedAt: null, outcome: null, summary: '', reason: '', sessionId: null, finished: false, nextWakeup: null, agents: [] };
+}
+
+export async function evolutionCancelRound(workspaceId: string): Promise<EvolutionProjectView> {
+  const res = await invoke<{ project: EvolutionProjectView }>('evolution_cancel_round', { workspaceId });
+  return res.project;
+}
+
+/** evolution://event 订阅；非 Tauri 返回 noop 取消函数 */
+export function onEvolutionEvent(cb: (ev: EvolutionEvent) => void): () => void {
+  if (!isTauriAvailable()) return () => {};
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<EvolutionEvent>('evolution://event', (e) => {
+    if (e.payload) cb(e.payload);
+  }).then((off) => {
+    if (disposed) off();
+    else unlisten = off;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}

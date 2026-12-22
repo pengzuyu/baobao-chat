@@ -671,6 +671,9 @@ export const AgentSessionList = memo(function AgentSessionList({
       byPath.set(w.path, { id: w.id, name: w.name, path: w.path, createdAt: w.createdAt, sessions: [] });
     }
     for (const s of sessions) {
+      // 项目进化会话（D57：壳 start_session title="[进化] <name>"）不进工作台列表——
+      // 它们由 /agent/evolution 页的轮次记录展示；只在此处剔除，其余（session_search 等）不动
+      if (s.title.startsWith('[进化]')) continue;
       if (!s.workspace) {
         daily.push(s);
         continue;

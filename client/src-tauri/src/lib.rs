@@ -15,6 +15,7 @@ pub mod badge;
 pub mod brand;
 pub mod bundled_plugins;
 pub mod downloads;
+pub mod evolution;
 pub mod ext_agent;
 pub mod file_open;
 pub mod git_clone;
@@ -283,6 +284,9 @@ pub fn run() {
             let schedule_store = schedule::Store::open(data_dir.join("schedules"))?;
             let schedule_rt = schedule::Runtime::new(app.handle().clone(), schedule_store);
             let rt_emit = schedule_rt.clone();
+            // D57 项目进化：壳拥有 project.json/rounds.jsonl，独立调度线程 + 事件旁路
+            let evo_rt = evolution::Runtime::new(app.handle().clone());
+            let evo_emit = evo_rt.clone();
             // D47 §1.3 C1 生效链：secret_* 工具的审批请求登记（request_id）——
             // agent_approve 批准命中后触发 MCP 重装配（stdio env 快照更新）
             let secret_approvals: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -304,6 +308,7 @@ pub fn run() {
                 }
                 hub_emit.dispatch(&payload);
                 rt_emit.dispatch(&payload);
+                evo_emit.dispatch(&payload);
                 // 定时会话的审批请求补真实等待窗口（前端倒计时用）
                 rt_emit.patch_event(&mut payload);
                 // 派发失败（无窗口监听）不影响桥运行
@@ -325,6 +330,10 @@ pub fn run() {
                 host.on_user_switch(Arc::new(move |scope| rt.on_user_switch(scope)));
             }
             {
+                let evo = evo_rt.clone();
+                host.on_user_switch(Arc::new(move |scope| evo.on_user_switch(scope)));
+            }
+            {
                 let assets = asset_grants.clone();
                 host.on_user_switch(Arc::new(move |scope| assets.rebind(scope.data_dir.clone())));
             }
@@ -338,6 +347,8 @@ pub fn run() {
                 crate::hlog!("[bbc-schedule] 另一实例持有调度锁，本实例进入待接管重试");
             }
             app.manage(schedule_rt);
+            app.manage(evo_rt.clone());
+            evolution::start(evo_rt, host.clone());
             ext_agent::start(app.handle().clone(), hub, data_dir);
             // 开机自启默认开（2026-12-26）：首次启动自动登记一次，此后跟随用户操作
             autostart::apply_default_on_startup(app.handle());
@@ -456,6 +467,22 @@ pub fn run() {
             schedule::schedule_cancel_run,
             schedule::schedule_sync_calendar,
             schedule::schedule_calendar_status,
+            // D57 项目进化（壳侧调度 + 收口 + 决策定夺）
+            evolution::evolution_list,
+            evolution::evolution_get,
+            evolution::evolution_enable,
+            evolution::evolution_disable,
+            evolution::evolution_update_settings,
+            evolution::evolution_pause,
+            evolution::evolution_resume,
+            evolution::evolution_wake_now,
+            evolution::evolution_set_wakeup,
+            evolution::evolution_save_docs,
+            evolution::evolution_read_doc,
+            evolution::evolution_decide,
+            evolution::evolution_set_proposal_status,
+            evolution::evolution_chat,
+            evolution::evolution_cancel_round,
             // 截图（2026-12-09）：start 供主窗按钮/菜单手动唤起；finish/cancel 由覆盖窗调
             screenshot::shot_start,
             screenshot::shot_info,
