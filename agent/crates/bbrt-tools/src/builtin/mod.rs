@@ -18,6 +18,8 @@
 
 pub mod ask_user;
 pub mod cmd;
+/// D57 项目进化：负责人回合与进化状态的读写面（只在 Scene::Evolution 会话进工具面）
+pub mod evolution;
 pub mod fs;
 pub mod http;
 pub mod memory;
@@ -271,6 +273,14 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     // （执行体在 pipeline dispatch——数据源为 ToolsConfig.store）
     registry.register(projects::list_projects_def());
     registry.register(projects::use_project_def());
+    // D57 项目进化六件：上下文 / 认知文档 / 机会 / 提案 / 决策 / 本轮收尾——
+    // 工具面只在 Scene::Evolution 会话放开（loop_runner 按场景过滤），子 agent 整体剔除
+    registry.register(evolution::context_def());
+    registry.register(evolution::update_doc_def());
+    registry.register(evolution::opportunity_def());
+    registry.register(evolution::proposal_def());
+    registry.register(evolution::request_decision_def());
+    registry.register(evolution::finish_round_def());
     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（四形态由参数组合推断）
     registry.register(sessions::session_search_def());
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由

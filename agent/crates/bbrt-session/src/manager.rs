@@ -310,6 +310,7 @@ impl SessionManager {
                         format!("embedded:{conv_id}")
                     }
                     crate::loop_runner::Scene::Task => "task".to_string(),
+                    crate::loop_runner::Scene::Evolution => "evolution".to_string(),
                 }
             ),
         );

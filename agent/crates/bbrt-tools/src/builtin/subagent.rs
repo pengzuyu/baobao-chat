@@ -29,6 +29,11 @@ pub fn spawn_subagents_def() -> ToolDef {
                                 "type": "string",
                                 "description": "Subagent kind for this task (one of the kinds listed above)"
                             },
+                            "role": {
+                                "type": "string",
+                                "maxLength": 24,
+                                "description": "Optional role label for this subagent as seen by the user (e.g. 技术分析 / 反方评审); shown in the project evolution team view"
+                            },
                             "task": {
                                 "type": "string",
                                 "description": "Self-contained task: the goal, where to look, and what to report back"

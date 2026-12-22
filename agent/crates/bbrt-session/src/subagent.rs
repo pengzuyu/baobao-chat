@@ -63,6 +63,9 @@ pub struct ProbeSpec {
     /// 子 agent 类型（SUBAGENT_KINDS 登记的 id；决定工具面与任务提示词）
     pub kind: &'static str,
     pub task: String,
+    /// 派发角色标签（D57 项目进化：项目负责人给的职责名，如「反方评审」；仅展示用，
+    /// 不影响工具面与提示词；普通会话空串）
+    pub role: String,
 }
 
 /// 子任务产物（join 聚合与主上下文回填用）
@@ -326,6 +329,7 @@ pub fn run_probe(
         task: spec.task.clone(),
         tool_subset: tool_names,
         kind: spec.kind.to_string(),
+        role: spec.role.clone(),
     });
     // spawn 行带完整任务原文（run.history 回放的 User 种子；serde 转义——此前
     // format! 直拼，任务里带引号/换行即整行坏 JSON、回放丢种子）
@@ -336,6 +340,7 @@ pub fn run_probe(
         &serde_json::json!({
             "run_id": run_id,
             "kind": spec.kind,
+            "role": spec.role,
             "eta_hint_ms": eta_hint,
             "task": spec.task
         })
@@ -371,6 +376,9 @@ pub fn run_probe(
         .tool_specs()
         .into_iter()
         .filter(|s| !main_only.contains(&s.name.as_str()))
+        // D57：进化业务状态只由项目负责人读写（子 agent 只研究、回报；evolution_*
+        // 即使在进化会话里也不进子 agent 工具面，与 spawn_subagents 同口径）
+        .filter(|s| !s.name.starts_with("evolution_"))
         .filter(|s| {
             if spec.kind == KIND_EXPLORER {
                 s.name == "run_command" || ctx.tools.tool_read_only(&s.name)

@@ -1436,6 +1436,10 @@ pub enum RuntimeToHost {
         /// 回落 runs.list 的类型
         #[serde(default, skip_serializing_if = "String::is_empty")]
         kind: String,
+        /// 派发角色（D57 项目进化：项目负责人给子 agent 的职责标签，如「技术分析」
+        /// 「反方评审」，随 spawn 下发供进化页 Agent 团队视图展示；普通会话空串）
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        role: String,
     },
 
     /// 子 Agent 事件（UNT；session_id 由 bin bridge 补挂——变体本身可选）

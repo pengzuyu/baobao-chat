@@ -150,6 +150,8 @@ pub enum SessionEvent {
         /// 派发类型（explorer / general_purpose / expert；旧 WAL 行缺省空串）——
         /// 前端子任务行的类型文案不再依赖 agent_run 行（2026-12-18）
         kind: String,
+        /// 派发角色（D57 项目进化：项目负责人的职责标签，如「反方评审」；普通会话空串）
+        role: String,
     },
     /// subagent.event（探查生命周期；phase: spawn|delta|done|fail）
     SubagentProbeEvt {

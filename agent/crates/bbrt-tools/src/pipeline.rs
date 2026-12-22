@@ -840,6 +840,44 @@ impl ToolExecutor for PipelineExecutor {
                     ),
                     // 任务感知工作台：工作台登记项目清单（本机登记表实时查询）
                     "list_projects" => builtin::projects::list(self.config.store.as_ref(), &args),
+                    // D57 项目进化六件：项目根=会话工作区（session_ws_path，与 memory 工具
+                    // 同源），目录=ToolsConfig.evolution_dir；非进化会话工具面本就没有它们
+                    "evolution_context" => builtin::evolution::context(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_update_doc" => builtin::evolution::update_doc(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_opportunity" => builtin::evolution::opportunity(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_proposal" => builtin::evolution::proposal(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_request_decision" => builtin::evolution::request_decision(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_finish_round" => builtin::evolution::finish_round(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
                     // 采纳已登记项目为会话工作根：校验通过后改会话工作区登记表，
                     // 下个工具调用起 session_env 自动路由到项目目录（相对路径基准/记忆
                     // 分区）；2026-12-15 A+：**写域不动**——先把首见快照固定住，再切根

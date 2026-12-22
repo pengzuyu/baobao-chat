@@ -578,6 +578,7 @@ pub fn run_expert(
         task: task.to_string(),
         tool_subset: assembled.tool_names.clone(),
         kind: "expert".to_string(),
+        role: String::new(),
     });
     wal.append_run(
         session_id,

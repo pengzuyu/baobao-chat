@@ -71,6 +71,9 @@ pub struct ToolsConfig {
     /// session_search 的数据源——项目登记表与会话事件索引都在这里；逐查询取锁）。
     /// None=未装配（单测/嵌入式）→ 三个工具降级返回不可用提示
     pub store: Option<Arc<Mutex<bbrt_store::Store>>>,
+    /// D57 项目进化：业务状态根 `{dataDir}/evolution`（evolution_* 六件的读写目录，
+    /// 按项目 workspace id 分目录）。None=未装配（单测/嵌入式）→ 工具降级返回不可用提示
+    pub evolution_dir: Option<PathBuf>,
     /// 用户级凭据文件（D47 §1：`eco/secrets.env`）。None=凭据工具降级拒绝、
     /// 沙箱命令不透传凭据 env（单测/嵌入式缺省 None）
     pub secrets_path: Option<PathBuf>,
@@ -109,6 +112,7 @@ impl ToolsConfig {
             skills_dir: None,
             plugins_dir: None,
             store: None,
+            evolution_dir: None,
             model: None,
             secrets_path: None,
             temp_write_exempt: false,
@@ -154,6 +158,7 @@ impl Default for ToolsConfig {
             skills_dir: None,
             plugins_dir: None,
             store: None,
+            evolution_dir: None,
             model: None,
             secrets_path: None,
             temp_write_exempt: false,

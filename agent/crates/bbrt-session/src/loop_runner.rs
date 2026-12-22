@@ -1766,6 +1766,15 @@ impl SessionRunner {
             if self.unattended {
                 tool_specs.retain(|s| s.name != "ask_user");
             }
+            if matches!(self.scene, Scene::Evolution) {
+                // D57 进化轮次只做研究/规划：项目文件写工具不进面（硬护栏，不靠提示词
+                // 自觉）；evolution_* 业务工具只对本场景开放（其余会话零 schema 开销）
+                tool_specs.retain(|s| {
+                    !matches!(s.name.as_str(), "write_file" | "edit_file" | "skill_manage")
+                });
+            } else {
+                tool_specs.retain(|s| !s.name.starts_with("evolution_"));
+            }
             let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 场景段（2026-11-23 三区块）：基底共用，末尾按 scene 追加；
             // 会话内恒定（conv_id 是会话常量）→ 不动缓存前缀。
@@ -3533,7 +3542,7 @@ impl SessionRunner {
         let v: serde_json::Value =
             serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
         // 逐条校验，不静默丢弃：哪一条缺什么、哪个类型不认识都明说，模型能纠正
-        let mut specs: Vec<(&'static str, String)> = Vec::new();
+        let mut specs: Vec<(&'static str, String, String)> = Vec::new();
         if let Some(arr) = v.get("tasks").and_then(|t| t.as_array()) {
             for (i, t) in arr.iter().enumerate() {
                 let kind = t
@@ -3546,6 +3555,15 @@ impl SessionRunner {
                     .and_then(|k| k.as_str())
                     .map(str::trim)
                     .unwrap_or_default();
+                // 角色标签（D57 项目进化团队视图展示用）：可选、截 24 字，非法形态忽略
+                let role: String = t
+                    .get("role")
+                    .and_then(|r| r.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(24)
+                    .collect();
                 // 缺哪个说哪个：模型写坏过 `"task": "长文…", "task": ""`（重复键后者
                 // 覆盖前者 → task 解析成空串），笼统的「需同时给出」让它看不出错在哪
                 if kind.is_empty() || task.is_empty() {
@@ -3574,7 +3592,7 @@ impl SessionRunner {
                         ),
                     };
                 };
-                specs.push((def.kind, task.to_string()));
+                specs.push((def.kind, task.to_string(), role));
             }
         }
         if specs.is_empty() {
@@ -3587,16 +3605,16 @@ impl SessionRunner {
             };
         }
         // 并发护栏：超出上限的任务不派（工具描述已写明上限）
-        let specs: Vec<(&'static str, String)> = specs
+        let specs: Vec<(&'static str, String, String)> = specs
             .into_iter()
             .take(crate::subagent::PROBE_MAX_CONCURRENCY)
             .collect();
         // 类型随任务进 ProbeSpec：explorer/general_purpose 共用 run_probe 执行体，
         // 工具面与任务约束段按 kind 分（subagent.rs）
-        let kinds: Vec<&str> = specs.iter().map(|(k, _)| *k).collect();
+        let kinds: Vec<&str> = specs.iter().map(|(k, _, _)| *k).collect();
         let subs: Vec<crate::subagent::ProbeSpec> = specs
             .into_iter()
-            .map(|(kind, task)| crate::subagent::ProbeSpec { kind, task })
+            .map(|(kind, task, role)| crate::subagent::ProbeSpec { kind, task, role })
             .collect();
         let started = std::time::Instant::now();
         self.state = crate::subagent::transition_fanout(self.state);
@@ -3721,6 +3739,7 @@ impl SessionRunner {
             Scene::Project => "workbench",
             Scene::Embedded { .. } => "embedded",
             Scene::Task => "task",
+            Scene::Evolution => "evolution",
         }
     }
 
@@ -4466,6 +4485,10 @@ pub enum Scene {
     },
     /// 任务会话（不绑定单一项目）
     Task,
+    /// 项目进化轮次（D57：壳侧进化调度器按项目负责人自主安排的时间唤醒——
+    /// 会话根=项目目录，但本轮只做研究/规划：写项目文件的工具不进面，业务状态
+    /// 经 evolution_* 工具落用户数据目录；工具面与场景段见 run_steps/SCENE_EVOLUTION）
+    Evolution,
 }
 
 impl Default for Scene {
@@ -4494,6 +4517,7 @@ impl Scene {
                 )
             }
             Scene::Task => SCENE_TASK.into(),
+            Scene::Evolution => SCENE_EVOLUTION.into(),
         }
     }
 }
@@ -4505,6 +4529,12 @@ const SCENE_PROJECT: &str = "\n\n[Scene: Project] This session works on the repo
 /// 工作根为界（v0.1 收紧），「把用户给的路径当工作目标」走不通——项目一律经
 /// list_projects 发现、use_project 采纳；历史对话经 session_search 可查
 const SCENE_TASK: &str = "\n\n[Scene: Task] This session is not bound to a single project and suits cross-project or general-purpose work. When a specific project is involved, call list_projects and use_project to make it the working target instead of guessing its path — a project the user has not opened in the workbench cannot be adopted, so ask them to open it there first. For earlier discussions of the same topic, call session_search before asking the user to repeat themselves.";
+
+/// 项目进化轮次场景段（D57）：定位=被进化调度器唤醒的「项目负责人」，本轮职责=
+/// 认知变化→判断是否值得推进→派子 agent 研究→落进化状态→finish_round 提交下次
+/// 唤醒。原则段按用户拍板的行为准则写（目标/证据优先、少做加法、注意力稀缺、
+/// 无事可做为正常结果）；硬护栏（写项目文件的工具不进面）在 run_steps 工具面收紧
+const SCENE_EVOLUTION: &str = "\n\n[Scene: Evolution] You are the long-running project lead for this project's autonomous evolution (项目进化). This session was woken by the evolution scheduler, not by a chat with the user. This round: learn what changed since the last round, decide whether anything is worth advancing, do the research (delegate to subagents via spawn_subagents with a short `role` label such as 产品分析 / 技术分析 / 行业研究 / 反方评审), record the results through the evolution_* tools, and finish by calling evolution_finish_round exactly once with the outcome and the next wakeup. Start every round with evolution_context. The evolution_* tools are the only memory that persists between rounds — anything not written there is lost when this session ends.\n\nWorking principles: (1) Goal-driven first (GOALS.md), then real problems with evidence, then a small share of curiosity, in the proportion implied by the project's evolution tendency. No evidence, no proposal. (2) Prefer not adding: check whether existing capabilities already cover the need, prefer the smallest change, and treat a capability missing from the map as a question, not a gap to fill. Have an independent reviewer subagent (role 反方评审) challenge every proposal before it reaches status final. (3) This round is research and planning only — never modify project files; record findings as opportunities (with evidence and research notes), proposals via evolution_proposal, and anything only the user can decide via evolution_request_decision — one decision per real fork, with options and trade-offs. (4) The user's attention is scarce: do not ask what you can find out yourself, do not re-raise a question that GOALS.md or PRINCIPLES.md already settle, and group related questions into one decision. (5) Keep facts, user decisions, inferences and hypotheses apart; GOALS.md and PRINCIPLES.md belong to the user — propose changes to them in your summary instead of editing them. (6) Finding nothing worth advancing is a valid, successful outcome: report it honestly with outcome no_action and a longer wakeup instead of inventing work.";
 
 /// 组装结果 → 模型消息序列（system/记忆/项目 → history → 工具结果）。
 ///

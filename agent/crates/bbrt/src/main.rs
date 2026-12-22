@@ -196,6 +196,9 @@ fn run() -> Result<(), String> {
         // 任务感知工作台：list_projects / use_project / session_search 的数据源
         // （项目登记表 + 会话事件索引，本机 runtime.db）
         store: Some(store.clone()),
+        // D57 项目进化：业务状态根 `{dataDir}/evolution/projects/<ws-id>/`（evolution_*
+        // 工具的读写目录；None=工具降级拒绝）
+        evolution_dir: Some(data_dir.join("evolution")),
         // vision_analyze：与主对话同一客户端单例（模型按会话登记表路由）
         model: Some(model.clone()),
         // 2026-12-21 用户拍板：系统临时目录的写免审批（测试副产品如
@@ -442,7 +445,11 @@ fn dispatch(
             // 场景判定（2026-11-23 三区块场景提示词）：workspace 非空=项目；
             // origin=embedded=日常对话（带 conv_id/conv_type）；其余（含缺省+
             // 空 workspace 的历史数据）=任务
-            let scene = if !workspace.is_empty() {
+            let scene = if origin.as_deref() == Some("evolution") && !workspace.is_empty() {
+                // D57 项目进化：壳侧进化调度器唤醒的项目负责人轮次（研究/规划场景，
+                // 工具面与场景段按 Evolution 收紧）
+                bbrt_session::Scene::Evolution
+            } else if !workspace.is_empty() {
                 bbrt_session::Scene::Project
             } else if origin.as_deref() == Some("embedded") {
                 bbrt_session::Scene::Embedded {
