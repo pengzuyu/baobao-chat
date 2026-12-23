@@ -53,6 +53,8 @@ export const OUTCOME_STATE_META: Record<ProjectOutcome, { text: string; color: s
   confirmed: { text: '已确认', color: 'blue' },
   not_reproduced: { text: '未复现', color: 'default' },
   no_change_needed: { text: '无需改动', color: 'green' },
+  // v5.1：执行方报完成即完成（与「已验证」是说法不同，不是高低之分）
+  completed: { text: '已完成', color: 'green' },
   partial: { text: '部分完成', color: 'gold' },
   failed: { text: '失败', color: 'red' },
   verify_failed: { text: '验证未过', color: 'red' },

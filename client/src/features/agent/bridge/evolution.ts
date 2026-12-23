@@ -657,6 +657,7 @@ export type ProjectOutcome =
   | 'confirmed'
   | 'not_reproduced'
   | 'no_change_needed'
+  | 'completed'
   | 'partial'
   | 'failed'
   | 'verify_failed'
