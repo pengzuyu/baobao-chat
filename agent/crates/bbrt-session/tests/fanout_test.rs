@@ -1218,3 +1218,93 @@ fn run_start_kind_carries_dispatched_kind() {
         "run 行 kind 应=派发类型: {kinds:?}"
     );
 }
+
+/// D57 v4 §2 执行模型池：任务带 model（模型引用 `p:<供应商>:<模型>`）时，该子 agent 的
+/// 请求用指定模型；不填的跟随会话模型；形态非法直接 8002（静默忽略会让助手以为换了模型）
+#[test]
+fn spawn_task_model_overrides_subagent_request_model() {
+    struct ModelSpy {
+        /// 每个请求用的模型（子 agent 与主会话都记）
+        seen: Mutex<Vec<String>>,
+        /// 非法 model 形态时的派发参数（第二轮用）
+        bad: bool,
+    }
+    impl ChatClient for ModelSpy {
+        fn chat(
+            &self,
+            req: &ChatRequest,
+        ) -> Result<Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>, AigwError>
+        {
+            self.seen.lock().unwrap().push(req.model.clone());
+            let round: Round = if is_probe_req(req) {
+                text_round("结论。")
+            } else if req.messages.iter().any(|m| m.role == "tool") {
+                text_round("好。")
+            } else if self.bad {
+                spawn_call_with(
+                    r#"{"tasks":[{"kind":"explorer","task":"查 auth","model":"glm-4-flash"}]}"#,
+                )
+            } else {
+                spawn_call_with(
+                    r#"{"tasks":[{"kind":"explorer","task":"查 auth","model":"p:zhipu:glm-4-flash"},{"kind":"explorer","task":"查配置加载"}]}"#,
+                )
+            };
+            Ok(Box::new(round.into_iter()))
+        }
+    }
+
+    // ① 指定模型的子任务用该模型、未指定的跟随会话模型
+    let spy = Arc::new(ModelSpy {
+        seen: Mutex::new(vec![]),
+        bad: false,
+    });
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = SharedLog::default();
+    let deps = deps_for(
+        Arc::clone(&spy) as Arc<dyn ChatClient>,
+        fresh_tools(),
+        sink.clone(),
+        log.clone(),
+    );
+    let mut runner = new_runner("s-task-model");
+    runner.run_turn("查两件事", &deps, None);
+    let seen = spy.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|m| m == "p:zhipu:glm-4-flash"),
+        "指定模型的子任务应使用该模型: {seen:?}"
+    );
+    // 会话模型是默认（空串）——未指定 model 的子任务与主会话都用它
+    assert!(
+        seen.iter().filter(|m| m.is_empty()).count() >= 2,
+        "未指定 model 的请求应跟随会话模型: {seen:?}"
+    );
+
+    // ② 非法形态 → 8002 明说（不静默回落）
+    let bad_spy = Arc::new(ModelSpy {
+        seen: Mutex::new(vec![]),
+        bad: true,
+    });
+    let sink2 = Arc::new(CollectSink(Mutex::new(vec![])));
+    let deps2 = deps_for(
+        Arc::clone(&bad_spy) as Arc<dyn ChatClient>,
+        fresh_tools(),
+        sink2.clone(),
+        SharedLog::default(),
+    );
+    let mut runner2 = new_runner("s-task-model-bad");
+    runner2.run_turn("查一下", &deps2, None);
+    let evs = sink2.0.lock().unwrap().clone();
+    let blocked = evs.iter().find_map(|e| match e {
+        SessionEvent::ToolResult {
+            ok: false,
+            summary,
+            blocked_code,
+            ..
+        } => Some((*blocked_code, summary.clone())),
+        _ => None,
+    });
+    let (code, summary) = blocked.expect("非法 model 应被阻止");
+    assert_eq!(code, Some(8002), "{summary}");
+    assert!(summary.contains("model"), "{summary}");
+    assert!(summary.contains("p:<供应商ID>:<模型名>"), "{summary}");
+}

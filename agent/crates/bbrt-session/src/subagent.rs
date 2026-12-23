@@ -66,6 +66,9 @@ pub struct ProbeSpec {
     /// 派发角色标签（D57 项目进化：项目负责人给的职责名，如「反方评审」；仅展示用，
     /// 不影响工具面与提示词；普通会话空串）
     pub role: String,
+    /// 本任务用哪个模型（D57 v4 §2 执行模型池）：模型引用 `p:<供应商>:<模型>`；
+    /// None=跟随会话模型。解析不到时回落会话模型并在摘要首行标注（见 run_probe）
+    pub model: Option<String>,
 }
 
 /// 子任务产物（join 聚合与主上下文回填用）
@@ -164,6 +167,12 @@ pub fn spawn_subagents_description() -> String {
          paste long specs or contracts into the task text: write them to a file and give \
          the path for the subagent to read (a task text of several thousand characters is \
          where tool-call arguments tend to get garbled and the whole dispatch fails).\n\
+         Optional `model` per task: a model ref `p:<provider-id>:<model-name>` copied from \
+         the 【执行模型池】 block of your first message selects which model runs that task \
+         (already-decided coding and summarizing are cheap-model work; hard root-cause and \
+         architecture are strong-model work; a review should differ from the implementer). \
+         Leave it out to follow the session model; an unresolvable ref falls back to the \
+         session model and says so at the head of the report.\n\
          Subagent kinds — choose one per task:\n{kinds}",
         PROBE_MAX_CONCURRENCY,
         SUBAGENT_REPORT_CHARS
@@ -404,6 +413,8 @@ pub fn run_probe(
     let mut cancel_noted = false;
     // 流期间泵出的补充指令（drain 里通道直收避免丢），步界按先后入史
     let mut pending_inputs: Vec<String> = vec![];
+    // D57 v4 §2：派工指定的模型不可用时的回落记录（None=没有降级）
+    let mut model_fallback: Option<String> = None;
     let mut result = 'probe: loop {
         // 补充指令 drain（每步轮询；注入为 user 轮——下一模型轮即见）
         let mut texts = std::mem::take(&mut pending_inputs);
@@ -461,8 +472,15 @@ pub fn run_probe(
             };
         }
         steps += 1;
-        let req = ChatRequest {
-            model: ctx.model_name.clone(),
+        // D57 v4 §2：本任务指定的模型（None=跟随会话）。解析不到就回落会话模型，
+        // 并在摘要首行标注——静默降级会让「换了便宜模型」这类判断失去依据
+        let mut task_model = spec.model.clone().unwrap_or_default();
+        let mut req = ChatRequest {
+            model: if task_model.is_empty() {
+                ctx.model_name.clone()
+            } else {
+                task_model.clone()
+            },
             messages: messages_with(&system_full, &history, &spec.task),
             tools: tools.clone(),
             // 跟随主会话当前档位（2026-12-07 供应商适配层；此前 None=厂商默认）
@@ -484,10 +502,37 @@ pub fn run_probe(
             }
             // 失败原因如实带回（类别短语 + 上游原文，密钥已掩码）——子任务卡片可见
             Err(e) => {
-                break ProbeResult {
-                    run_id: run_id.to_string(),
-                    ok: false,
-                    summary: format!("模型调用失败：{e}"),
+                // D57 v4 §2：派工指定的模型解析不到（供应商已删/模型池里没这一条）时
+                // 回落到会话模型重试一次——比整条任务失败有用；降级写进摘要首行，
+                // 助手下一轮看得到「这个任务其实是用会话模型跑的」
+                if task_model.is_empty() || e.kind() != bbrt_aigw::ErrorKind::NotConfigured {
+                    break ProbeResult {
+                        run_id: run_id.to_string(),
+                        ok: false,
+                        summary: format!("模型调用失败：{e}"),
+                    };
+                }
+                model_fallback = Some(task_model.clone());
+                task_model.clear();
+                req.model = ctx.model_name.clone();
+                match crate::loop_runner::open_stream_with_retry(
+                    ctx.model.as_ref(),
+                    &req,
+                    Some(Arc::clone(&cancelled)),
+                    &bbrt_aigw::RetryPolicy::default(),
+                ) {
+                    Ok(stream) => stream,
+                    Err(e2) if e2.is_cancelled() || cancelled.load(Ordering::Relaxed) => {
+                        wal_cancel_once(wal.as_ref(), session_id, run_id, &mut cancel_noted);
+                        break cancelled_result(run_id, &history)
+                    }
+                    Err(e2) => {
+                        break ProbeResult {
+                            run_id: run_id.to_string(),
+                            ok: false,
+                            summary: format!("模型调用失败（指定模型不可用，已回落会话模型）：{e2}"),
+                        }
+                    }
                 }
             }
         };
@@ -840,6 +885,11 @@ pub fn run_probe(
             });
         }
     };
+
+    // D57 v4 §2：指定模型不可用已回落会话模型——标在摘要首行（助手与用户都能看到真实用哪档）
+    if let Some(m) = model_fallback {
+        result.summary = format!("[指定模型 {m} 不可用，已回落会话模型] {}", result.summary);
+    }
 
     // D50 SubagentStop hooks：探针收尾——additionalContext 追加进回填报告
     //（clamp/spill 之前）；无决策语义

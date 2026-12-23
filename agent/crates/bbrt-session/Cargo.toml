@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bbrt-project = { workspace = true }
 bbrt-protocol = { workspace = true }
 bbrt-sec = { workspace = true }
 bbrt-memory = { workspace = true }

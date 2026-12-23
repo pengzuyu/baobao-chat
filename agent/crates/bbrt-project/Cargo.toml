@@ -1,0 +1,6 @@
+[package]
+name = "bbrt-project"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -116,6 +116,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bbrt-project"
+version = "0.1.73"
+
+[[package]]
 name = "bbrt-protocol"
 version = "0.1.73"
 dependencies = [
@@ -143,6 +147,7 @@ dependencies = [
  "bbrt-aigw",
  "bbrt-context",
  "bbrt-memory",
+ "bbrt-project",
  "bbrt-protocol",
  "bbrt-sec",
  "bbrt-store",

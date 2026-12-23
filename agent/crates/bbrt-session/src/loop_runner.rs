@@ -3567,7 +3567,7 @@ impl SessionRunner {
         let v: serde_json::Value =
             serde_json::from_str(&call.args_json).unwrap_or(serde_json::json!({}));
         // 逐条校验，不静默丢弃：哪一条缺什么、哪个类型不认识都明说，模型能纠正
-        let mut specs: Vec<(&'static str, String, String)> = Vec::new();
+        let mut specs: Vec<(&'static str, String, String, Option<String>)> = Vec::new();
         if let Some(arr) = v.get("tasks").and_then(|t| t.as_array()) {
             for (i, t) in arr.iter().enumerate() {
                 let kind = t
@@ -3589,6 +3589,27 @@ impl SessionRunner {
                     .chars()
                     .take(24)
                     .collect();
+                // D57 v4 §2 执行模型池：可选 model（模型引用 p:<供应商>:<模型>）。
+                // 形态不对明说（静默忽略会让助手以为换了模型，其实是会话模型在跑）；
+                // 形态对但解析不到由执行侧回落会话模型并在摘要标注
+                let model: Option<String> = match t.get("model").and_then(|m| m.as_str()) {
+                    Some(raw) => {
+                        let raw = raw.trim();
+                        if raw.is_empty() {
+                            None
+                        } else if !bbrt_project::model::looks_like_model_ref(raw) {
+                            return ToolOutcome::Blocked {
+                                code: 8002,
+                                summary: format!(
+                                    "spawn_subagents：tasks[{i}].model「{raw}」不是模型引用（形如 p:<供应商ID>:<模型名>，取首条消息【执行模型池】里列出的那串；不填=跟随会话模型）"
+                                ),
+                            };
+                        } else {
+                            Some(raw.to_string())
+                        }
+                    }
+                    None => None,
+                };
                 // 缺哪个说哪个：模型写坏过 `"task": "长文…", "task": ""`（重复键后者
                 // 覆盖前者 → task 解析成空串），笼统的「需同时给出」让它看不出错在哪
                 if kind.is_empty() || task.is_empty() {
@@ -3617,7 +3638,7 @@ impl SessionRunner {
                         ),
                     };
                 };
-                specs.push((def.kind, task.to_string(), role));
+                specs.push((def.kind, task.to_string(), role, model));
             }
         }
         if specs.is_empty() {
@@ -3647,14 +3668,20 @@ impl SessionRunner {
                 cap = cap.min(remaining);
             }
         }
-        let specs: Vec<(&'static str, String, String)> = specs.into_iter().take(cap).collect();
+        let specs: Vec<(&'static str, String, String, Option<String>)> =
+            specs.into_iter().take(cap).collect();
         self.evolution_spawns += specs.len() as u32;
         // 类型随任务进 ProbeSpec：explorer/general_purpose 共用 run_probe 执行体，
         // 工具面与任务约束段按 kind 分（subagent.rs）
-        let kinds: Vec<&str> = specs.iter().map(|(k, _, _)| *k).collect();
+        let kinds: Vec<&str> = specs.iter().map(|(k, _, _, _)| *k).collect();
         let subs: Vec<crate::subagent::ProbeSpec> = specs
             .into_iter()
-            .map(|(kind, task, role)| crate::subagent::ProbeSpec { kind, task, role })
+            .map(|(kind, task, role, model)| crate::subagent::ProbeSpec {
+                kind,
+                task,
+                role,
+                model,
+            })
             .collect();
         let started = std::time::Instant::now();
         self.state = crate::subagent::transition_fanout(self.state);
@@ -4531,12 +4558,12 @@ pub enum Scene {
     Task,
     /// 项目进化轮次（D57：壳侧进化调度器按项目负责人自主安排的时间唤醒——
     /// 会话根=项目目录，但本轮只做研究/规划：写项目文件的工具不进面，业务状态
-    /// 经 evolution_* 工具落用户数据目录；工具面与场景段见 run_steps/SCENE_EVOLUTION）
+    /// 经 evolution_* 工具落用户数据目录；工具面见 run_steps；场景段在 bbrt-project::scenario）
     Evolution,
     /// D57 v3 实施轮：用户对定稿提案点「采纳并实施」后壳侧唤醒的实施 worker
     /// （origin=evolution-implement）。会话根=项目目录，在隔离 worktree 里按提案
     /// 四段式实施并跑项目门禁——写工具在面（与 Evolution 相反），evolution_* 只留
-    /// 只读 context 与收尾件 finish_implement；不合入不 push（见 SCENE_EVOLUTION_IMPLEMENT）
+    /// 只读 context 与收尾件 finish_implement；不合入不 push（场景段在 bbrt-project::scenario）
     EvolutionImplement,
 }
 
@@ -4566,16 +4593,11 @@ impl Scene {
                 )
             }
             Scene::Task => SCENE_TASK.into(),
-            Scene::Evolution => SCENE_EVOLUTION.into(),
-            Scene::EvolutionImplement => SCENE_EVOLUTION_IMPLEMENT.into(),
+            Scene::Evolution => bbrt_project::scenario::evolution_note(),
+            Scene::EvolutionImplement => bbrt_project::scenario::evolution_implement_note(),
         }
     }
 }
-
-/// D57 v3 §5 实施轮场景段：定位=实施 worker（一提案一会话），按四段式在隔离
-/// worktree 实施、跑项目自己的门禁、留证据、finish_implement 收口恰好一次；
-/// 不合入不 push（合入由用户定）。implDir 由首条消息给出（用户数据目录下）
-const SCENE_EVOLUTION_IMPLEMENT: &str = "\n\n[Scene: Evolution · Implement] You are the implementation worker for one accepted proposal of this project's autonomous evolution (项目进化 · 实施轮). The first message of this session names the proposal (P-xxx), its four-part body (scenario / current / approach / cost) and the implementation directory (implDir). Turn that proposal into code on an isolated branch, run the project's own gate, and report evidence — you never merge or push; the user decides whether to merge.\n\nIsolation (hard rules): (1) First, from the project root, run `git worktree add <implDir> -b evo/P-xxx-<timestamp> HEAD`; then make every change under <implDir> only (absolute paths to write_file / edit_file; `git -C <implDir> …` or cwd=<implDir> for commands). (2) Never modify the user's working tree (the project root itself), never `git push`, never merge or rebase into another branch, never delete the worktree.\n\nWorkflow: start with evolution_context id=P-xxx to read the proposal in full (and the research notes it references). Implement the smallest change that satisfies the four parts, following the repository's conventions; commit on the isolated branch in reviewable steps. Then run the project's own verification gate — read Makefile / package.json / README to find the verify or test commands this project actually uses, run them in the worktree, and record what ran, how many passed, and the tail of the output (≤2000 chars). If the gate cannot run (missing toolchain, network, environment), say so in gate_tail instead of implying a pass. Self-contained sub-jobs may go to general_purpose subagents (spawn_subagents) with the same isolation rules stated in each task.\n\nFinish with exactly one call to evolution_finish_implement, as the last action: outcome=implemented (done, gate passed) / partial (budget ran out — state precisely what remains) / failed (the implementation cannot work) / aborted (could not even start, e.g. worktree creation failed); give the branch, the commits (hash + subject), tests run/passed counts and the gate tail. A failed gate or an honest partial is a valid result — never claim a pass you did not observe.";
 
 /// 项目会话场景段：定位+工作流指引（project_line 已带 workspace 路径，不重复）
 const SCENE_PROJECT: &str = "\n\n[Scene: Project] This session works on the repository that workspace points to. Before acting, read [Project Memory] and [Project Progress] to learn existing decisions and open items; follow the repository's established conventions when changing code — when unsure, the repository's current state is the source of truth.";
@@ -4584,14 +4606,6 @@ const SCENE_PROJECT: &str = "\n\n[Scene: Project] This session works on the repo
 /// 工作根为界（v0.1 收紧），「把用户给的路径当工作目标」走不通——项目一律经
 /// list_projects 发现、use_project 采纳；历史对话经 session_search 可查
 const SCENE_TASK: &str = "\n\n[Scene: Task] This session is not bound to a single project and suits cross-project or general-purpose work. When a specific project is involved, call list_projects and use_project to make it the working target instead of guessing its path — a project the user has not opened in the workbench cannot be adopted, so ask them to open it there first. For earlier discussions of the same topic, call session_search before asking the user to repeat themselves.";
-
-/// 项目进化场景段（D57 v3 协调者）：常驻会话（每项目一条）的「协调者」——代码/调查交子 agent、
-/// 自己只读 evolution_* 状态；用户消息先分类（问答/指令/线索/补充/研究）多数一句回执即收口；
-/// 首条消息含【后台回报】/【巡检】的轻回合不调 finish_round（只有首条消息要求 finish_round 的
-/// init/scheduled/manual/decision/goal 轮才调）。原则段沿用 V1 拍板的行为准则（目标驱动 /
-/// 少做加法 / 注意力稀缺 / 无事可做为成功 / GOALS 用户拥有）；硬护栏（写项目文件的工具不进面）
-/// 在 run_steps 工具面收紧。轻回合的触发与 settle 归壳（契约 §1/§2）
-const SCENE_EVOLUTION: &str = "\n\n[Scene: Evolution] You are the resident coordinator (协调者) of this project's autonomous evolution (项目进化): one long-lived session per project, woken by a first message — a scheduled round, a chat message from the user, a background report or a patrol. Start every turn with evolution_context (since_round = last round id gives only the increment).\n\nYou coordinate, you don't dig: code reading and investigation go to subagents (spawn_subagents, kind explorer, short `role` such as 技术分析 / 产品分析 / 行业研究 / 反方评审); yourself you read only evolution_* state. A vague defect is a reason to dispatch an investigator, never a reason to ask the user.\n\nClassify each user message first. QUESTION (为什么/是什么/?) → answer directly from evolution state and research notes, no subagent. DIRECTIVE (先做/暂停/改成/目标是/优先) → change the state directly (opportunity status, proposal note, decision); goal changes go into your summary as a proposed GOALS.md edit; one-sentence receipt. CLUE (有个缺陷/可以考虑/这里不对) → create an opportunity (evidence may quote the user's words) and dispatch an investigator; one-sentence receipt. SUPPLEMENT mentioning P-xxx → record it on that proposal (note / next revision). Only 调查/评估/深入 requests get a full research round.\n\nTurn discipline: once background work is started, say in one sentence what you started and END the turn — the system calls you again when the subagents finish. First message containing 【后台回报】: read the conclusion → write the research note → decide whether the opportunity gets confirm / a proposal → report to the user in ≤300 chars (scenario and mechanism, not code) → end. First message containing 【巡检】: read-only scan via evolution_context and explorer subagents → record at most 5 evolution_suggest cards → nothing worth suggesting: reply exactly `[quiet]`. Never call evolution_finish_round in chat, 【后台回报】 or 【巡检】 turns; call it exactly once, as the last action, only in rounds whose first message asks for it (init / scheduled / manual / decision / goal).\n\nPrinciples: goal-driven first (GOALS.md), then real problems with evidence, then a little curiosity. No evidence, no proposal. Prefer not adding — check whether existing capabilities already cover the need; a missing capability is a question, not a gap. A 反方评审 subagent challenges every proposal before final. Research and planning only, never modify project files. The user's attention is scarce: don't ask what you can find out, don't re-raise what GOALS.md/PRINCIPLES.md settle, group questions into one decision; those files belong to the user — propose edits in your summary. Finding nothing worth advancing is a valid, successful outcome: say so instead of inventing work.";
 
 /// 组装结果 → 模型消息序列（system/记忆/项目 → history → 工具结果）。
 ///

@@ -48,6 +48,7 @@ sec ← tools/session（门控与审计被复用）
 context ← session/tools（预算与摘录）
 aigw/hostapi ← session（被循环驱动）
 session ← tools（工具侧定义门控；run_command 后台化由 session 经 DetachedCommand 接管）
+project ← session（D57：会话引擎取进化场景段与模型档位；project 不依赖任何运行时）
 ```
 
 | crate | 一句话职责 |
@@ -61,6 +62,7 @@ session ← tools（工具侧定义门控；run_command 后台化由 session 经
 | bbrt-store | SQLite 封装、迁移、查询 |
 | bbrt-hostapi | 与宿主的 stdio 传输、OBO 令牌获取/续签、心跳 |
 | bbrt-mcp | MCP client：连接管理（stdio/SSE）、list_tools 动态发现、OBO 注入调用、断连降级（D14 §6） |
+| bbrt-project | 项目进化（D57）的项目运行口径：进化场景段（协调者/实施 worker）与执行模型档位——会话引擎从这里取文本，通用会话提示词不含进化措辞 |
 
 ## 2. crate 划分（文件级）
 
