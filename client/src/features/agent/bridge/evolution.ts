@@ -111,8 +111,6 @@ export interface EvolutionProjectView {
   funnel?: { opportunities: number; confirmed: number; proposals: number; final: number; decided: number };
   /** 保护参数（壳 project.json 透传；可缺） */
   budget?: { maxMinutesPerRound: number; maxPendingDecisions: number };
-  /** v4 执行模型池（project.json modelPool；可缺 → 四档全部跟随会话） */
-  modelPool?: Partial<ModelPool> | null;
   /** 以下三项来自 workspace.list（列表用，可缺） */
   sessionCount?: number;
   lastOpenedAt?: number;
@@ -317,14 +315,6 @@ export interface IssueView {
   updatedAt: number;
 }
 
-/** v4 执行模型池（契约 §2.1）：值 = p:<providerId>:<model>，空串 = 跟随会话 */
-export interface ModelPool {
-  strong: string;
-  balanced: string;
-  fast: string;
-  review: string;
-}
-
 /** evolution_get 返回的 RT 拥有态（state.json 投影） */
 export interface EvolutionState {
   version?: number;
@@ -491,8 +481,6 @@ export interface EvolutionSettingsInput {
   maxNewOpportunitiesPerRound?: number | null;
   /** v3：巡检间隔（分钟）；不传=不动 */
   patrolEveryMinutes?: number;
-  /** v4：执行模型池（四档全量提交；值空串=跟随会话） */
-  modelPool?: ModelPool;
 }
 
 // 壳侧 evolution_update_settings 收 input:{workspaceId,…}；model 传 null=恢复默认模型

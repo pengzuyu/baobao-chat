@@ -671,6 +671,20 @@ function Harness() {
       check('S12b 成本区 token 入/出格式化（1.2 万 / 678）', costTokens.includes('1.2 万') && costTokens.includes('678'), costTokens);
       check('S12c 排队占比=13%（30s / 100s+100s+30s）', (document.querySelector('[data-testid="evolution-cost-queued"]')?.textContent ?? '').includes('13%'), document.querySelector('[data-testid="evolution-cost-queued"]')?.textContent);
       check('S12d 预算视图三值', (document.querySelector('[data-testid="evolution-budget-view"]')?.textContent ?? '').includes('每轮新机会 ≤ 2'));
+      // S12m v5：执行模型池入口已收（项目助手与 worker 统一跟随全局模型）
+      const settingsText = document.querySelector('[data-testid="evolution-settings-card"]')?.textContent ?? '';
+      check(
+        'S12m1 设置页不再出现「执行模型池」',
+        !settingsText.includes('执行模型池') &&
+          !document.querySelector('[data-testid="evolution-model-pool"]') &&
+          !document.querySelector('[data-testid^="evolution-model-pool-"]'),
+        settingsText.slice(0, 200),
+      );
+      check(
+        'S12m2 设置页出现「统一使用全局模型」说明',
+        (document.querySelector('[data-testid="evolution-global-model-note"]')?.textContent ?? '').includes('统一使用全局模型'),
+        document.querySelector('[data-testid="evolution-global-model-note"]')?.textContent,
+      );
       const cb = document.querySelector('[data-testid="evolution-budget-override"] input[type="checkbox"]') as HTMLInputElement | null;
       cb?.click();
       await sleep(100);
@@ -690,6 +704,7 @@ function Harness() {
       await waitFor(() => callsOf('evolution_update_settings').length >= 1);
       const u = callsOf('evolution_update_settings')[0];
       check('S12f 保存传 maxNewOpportunitiesPerRound=3', (u?.args.input as Record<string, unknown>)?.maxNewOpportunitiesPerRound === 3, u?.args.input);
+      check('S12f2 保存参数不再带 modelPool', u !== undefined && !('modelPool' in (u.args.input as Record<string, unknown>)), u?.args.input);
       // 取消勾选再保存 → null（夹具 evolution_get 已回 customized=true，取消后 dirty）
       await waitFor(() => !!document.querySelector('[data-testid="evolution-budget-override"] input[type="checkbox"]:checked'), 4000);
       // 等壳刷新回 customized=true（否则 baseline 还在旧值，取消勾选后不 dirty）
