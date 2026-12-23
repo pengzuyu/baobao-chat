@@ -635,6 +635,207 @@ export async function evolutionCancelRound(workspaceId: string): Promise<Evoluti
   return res.project;
 }
 
+// ───────────── v5 项目助手（契约 §2~§5）：事项三维状态 / 任务 / 领取 / 进展 ─────────────
+
+/** 事项种类（契约 §2 kind） */
+export type ProjectIssueKind = 'defect' | 'improvement' | 'research' | 'maintenance' | 'question';
+export type ProjectIssueSource = 'user' | 'agent' | 'patrol';
+/** 工作阶段（契约 §2.1；cancelled 为终态） */
+export type ProjectStage =
+  | 'received'
+  | 'investigating'
+  | 'diagnosed'
+  | 'planning'
+  | 'reviewing'
+  | 'ready'
+  | 'implementing'
+  | 'verifying'
+  | 'accepted'
+  | 'done'
+  | 'cancelled';
+/** 运行状态（契约 §2.2） */
+export type ProjectRunState =
+  | 'idle'
+  | 'queued'
+  | 'running'
+  | 'waiting_dependency'
+  | 'waiting_decision'
+  | 'blocked'
+  | 'paused'
+  | 'ended';
+/** 工作结果（契约 §2.3；只有 verified/no_change_needed 允许 stage 推到 done） */
+export type ProjectOutcome =
+  | 'none'
+  | 'confirmed'
+  | 'not_reproduced'
+  | 'no_change_needed'
+  | 'partial'
+  | 'failed'
+  | 'verify_failed'
+  | 'verified'
+  | 'needs_human';
+
+/** 用户/助手补充要求（追加不改写；consumed=已被计划消化） */
+export interface ProjectRequirement {
+  at: number;
+  text: string;
+  source?: ProjectIssueSource | string;
+  consumed?: boolean;
+}
+
+export interface ProjectPlanStep {
+  id: string;
+  title: string;
+  status: 'todo' | 'doing' | 'done' | string;
+}
+
+export interface ProjectPlan {
+  steps: ProjectPlanStep[];
+  updatedAt?: number;
+}
+
+export interface ProjectIssueLinks {
+  opportunityId?: string | null;
+  proposalId?: string | null;
+  decisionIds?: string[];
+  taskIds?: string[];
+}
+
+export interface ProjectTask {
+  id: string;
+  issueId: string;
+  /** investigate|design|implement|verify|review|research（契约 §3） */
+  kind: string;
+  goal?: string;
+  scope?: 'readonly' | 'workspace' | 'isolated-worktree' | string;
+  acceptance?: string;
+  priority?: string;
+  dependsOn?: string[];
+  /** 派发时的 requirementVersion 快照 */
+  rev?: number;
+  status: 'queued' | 'done' | 'failed' | 'cancelled' | string;
+  maxMinutes?: number;
+  createdAt?: number;
+}
+
+/** 领取记录（壳写，契约 §4） */
+export interface ProjectClaim {
+  taskId: string;
+  runId: string;
+  sessionId?: string;
+  worker?: string;
+  attempt?: number;
+  leasedAt?: number;
+  heartbeatAt?: number;
+  state: 'running' | 'done' | 'failed' | 'cancelled' | 'lost' | string;
+  endedAt?: number | null;
+  error?: string;
+}
+
+/** 工作进展行（契约 §5；壳展示默认取最近 5 条） */
+export interface ProjectProgressLine {
+  at: number;
+  kind: 'note' | 'tool' | 'phase' | string;
+  text: string;
+}
+
+/** 事项（契约 §2；tasks/claims 是壳侧合成，旧壳可缺） */
+export interface ProjectIssue {
+  id: string;
+  title: string;
+  kind?: ProjectIssueKind | string;
+  source?: ProjectIssueSource | string;
+  priority?: IssuePriority | string;
+  stage: ProjectStage | string;
+  runState?: ProjectRunState | string;
+  outcome?: ProjectOutcome | string;
+  requirements?: ProjectRequirement[];
+  requirementVersion?: number;
+  plan?: ProjectPlan | null;
+  links?: ProjectIssueLinks | null;
+  nextStep?: string;
+  pauseReason?: string;
+  summary?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  tasks?: ProjectTask[];
+  claims?: ProjectClaim[];
+}
+
+/** 精简快照（契约 §8/§9：前端轮询/刷新用） */
+export interface ProjectSnapshot {
+  issues: ProjectIssue[];
+  tasks: ProjectTask[];
+  claims: ProjectClaim[];
+  /** 待决策与最近项目事件，壳侧形状未定，前端只透传展示 */
+  decisions?: unknown[];
+  events?: unknown[];
+  [k: string]: unknown;
+}
+
+export type ProjectIssueDirective = 'pause' | 'resume' | 'close' | 'reopen';
+
+/** v5 事项全量视图（含 §2 字段 + claims 运行态合成）；旧壳没有该命令 → 抛错，调用方回落 detail.issues */
+export async function projectIssues(workspaceId: string): Promise<ProjectIssue[]> {
+  if (!isTauriAvailable()) return [];
+  const res = await invoke<{ issues?: ProjectIssue[] } | ProjectIssue[]>('project_issues', { workspaceId });
+  return Array.isArray(res) ? res : res?.issues ?? [];
+}
+
+export async function projectSnapshot(workspaceId: string): Promise<ProjectSnapshot> {
+  const empty: ProjectSnapshot = { issues: [], tasks: [], claims: [] };
+  if (!isTauriAvailable()) return empty;
+  const res = await invoke<Partial<ProjectSnapshot>>('project_snapshot', { workspaceId });
+  return { ...empty, ...(res ?? {}) };
+}
+
+/** 立刻中断 worker 会话并把 claim 置 cancelled */
+export async function projectTaskStop(workspaceId: string, taskId: string): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke('project_task_stop', { workspaceId, taskId });
+}
+
+/** 把补充投递给运行中的 worker（steer）；已结束则壳记一条 directive */
+export async function projectTaskAdjust(workspaceId: string, taskId: string, text: string): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke('project_task_adjust', { workspaceId, taskId, text });
+}
+
+/** 读 progress/<runId>.jsonl 最近 N 行（默认 5） */
+export async function projectWorkerRecent(
+  workspaceId: string,
+  taskId: string,
+  limit = 5,
+): Promise<ProjectProgressLine[]> {
+  if (!isTauriAvailable()) return [];
+  const res = await invoke<{ lines?: ProjectProgressLine[] } | ProjectProgressLine[]>('project_worker_recent', {
+    workspaceId,
+    taskId,
+    limit,
+  });
+  return Array.isArray(res) ? res : res?.lines ?? [];
+}
+
+/** 暂停/恢复/关闭/重新打开：壳不写 issues.json，只发指令给 lead 会话（契约 §9） */
+async function projectIssueDirective(
+  workspaceId: string,
+  issueId: string,
+  action: ProjectIssueDirective,
+  note?: string,
+): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke(`project_issue_${action}`, { workspaceId, issueId, note: note ?? null });
+}
+
+export const projectIssuePause = (workspaceId: string, issueId: string, note?: string) =>
+  projectIssueDirective(workspaceId, issueId, 'pause', note);
+export const projectIssueResume = (workspaceId: string, issueId: string, note?: string) =>
+  projectIssueDirective(workspaceId, issueId, 'resume', note);
+export const projectIssueClose = (workspaceId: string, issueId: string, note?: string) =>
+  projectIssueDirective(workspaceId, issueId, 'close', note);
+export const projectIssueReopen = (workspaceId: string, issueId: string, note?: string) =>
+  projectIssueDirective(workspaceId, issueId, 'reopen', note);
+
 /** evolution://event 订阅；非 Tauri 返回 noop 取消函数 */
 export function onEvolutionEvent(cb: (ev: EvolutionEvent) => void): () => void {
   if (!isTauriAvailable()) return () => {};

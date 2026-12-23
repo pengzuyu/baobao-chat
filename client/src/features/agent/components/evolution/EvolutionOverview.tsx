@@ -1,36 +1,56 @@
 /**
- * 全览 Tab = Dashboard（D57 v4 契约 §3）：事项视图四区 + 常驻助手会话。
+ * 全览 Tab = Dashboard（D57 v5 契约 §9）：事项视图四区 + 常驻助手会话。
  * - 顶部状态条（常显）：运行中「● {role} · 第 N 步 · {工具}」/ 休眠「○ 下次 X 后 · {原因}」/
  *   等你定夺「⏸ D-xxx」/ 出错红；右侧「立即唤醒 / 暂停」
  * - 巡检建议条：「巡检建议 N 条 ▸」展开，每条「采纳为机会」「忽略」（evolution_suggest_decide）
- * - 四区：需要你决定（awaiting_user）/ 正在推进（其余活动态）/ 最近成果（done，默认折叠前 5 条；
+ * - 四区：需要你决定（waiting_decision / needs_human）/ 正在推进 / 最近成果（done·accepted，默认折叠前 5 条；
  *   cancelled 折进「已结束」再折一层）/ 助手对话（底部常驻会话流）
- * - 事项卡：priority 小标 + 标题 + 四格流水线（调研·方案·实施·验证）+ nextAction + 一句话 summary
- *   + 按 actions 出钮；点开复用现有机会抽屉 / 提案抽屉 / 决策卡
- * - 数据：detail.issues（壳侧派生，契约 §1）；底部对话流 = residentSessionId 当普通 agent 会话
+ * - 事项卡：priority 小标 + 标题 + 三维状态（stage · runState · outcome）+ 四格流水线（调研·方案·实施·验证）
+ *   + 一句话 summary + nextStep + 最近进展（运行中任务取最近 5 条）+ 动作条；点标题进事项详情抽屉
+ * - 数据：project_issues（v5 全量事项，契约 §2；命令不存在时回落 evolution_get 的 issues）
+ * - 底部对话流 = residentSessionId 当普通 agent 会话
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Alert, DatePicker, Input, Modal, Space, Tag, Typography, theme } from 'antd';
+import { Alert, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
 import { Check, ChevronDown, ChevronRight, Pause, Play, Send, Zap } from 'lucide-react';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
 import { useAgentStore } from '../../store/agent';
 import { useEvolutionStore } from '../../store/evolution';
-import type {
-  EvolutionDetail,
-  IssueAction,
-  IssueProgress,
-  IssueStage,
-  IssueView,
-  ProposalMeta,
-  RoundRecord,
-  Suggestion,
-  TraceItem,
+import {
+  projectIssueClose,
+  projectIssuePause,
+  projectIssueReopen,
+  projectIssueResume,
+  projectIssues,
+  projectTaskAdjust,
+  projectTaskStop,
+  projectWorkerRecent,
+  type EvolutionDetail,
+  type IssueAction,
+  type IssueProgress,
+  type ProjectIssue,
+  type ProjectProgressLine,
+  type ProposalMeta,
+  type RoundRecord,
+  type Suggestion,
+  type TraceItem,
 } from '../../bridge/evolution';
 import { AgentStreamView } from '../stream/AgentStreamView';
+import { EvolutionIssueDrawer } from './EvolutionIssueDrawer';
 import { EvolutionOpportunityDrawer } from './EvolutionOpportunityDrawer';
+import { IssueActionBar } from './IssueActionBar';
+import {
+  V5_ACTION_TEXT,
+  issueZone,
+  stateLine,
+  vmFromIssueView,
+  vmFromProjectIssue,
+  type IssueVM,
+  type IssueV5Action,
+} from './issue';
 import { EvoCard as Card, ImplementInfo, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText } from './shared';
 
 export type OverviewTab = 'proposals' | 'decisions' | 'knowledge';
@@ -274,20 +294,7 @@ function SuggestionBar({ workspaceId, suggestions }: { workspaceId: string; sugg
   );
 }
 
-// ───────────────────────── 左栏：计划（提案卡） ─────────────────────────// ───────────────────────── 事项卡（v4 契约 §1） ─────────────────────────
-
-/** 「正在推进」区（合约 §1.1；paused 也归此，它既未完成也未被取消） */
-const ACTIVE_STAGES: ReadonlySet<IssueStage> = new Set<IssueStage>([
-  'received',
-  'investigating',
-  'concluded',
-  'planning',
-  'reviewing',
-  'planned',
-  'implementing',
-  'verifying',
-  'paused',
-]);
+// ───────────────────────── 事项卡（D57 v5 契约 §2/§9） ─────────────────────────
 
 const PIPELINE_STEPS: { key: keyof IssueProgress; label: string }[] = [
   { key: 'research', label: '调研' },
@@ -297,17 +304,17 @@ const PIPELINE_STEPS: { key: keyof IssueProgress; label: string }[] = [
 ];
 
 /** 四格流水线：done=绿勾 / current=主色实底 / todo=灰框 / none=灰虚线（不适用） */
-function Pipeline({ issue }: { issue: IssueView }) {
+function Pipeline({ id, progress }: { id: string; progress: IssueProgress }) {
   const { token } = theme.useToken();
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginTop: 6 }} data-testid={`evolution-issue-pipeline-${issue.id}`}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginTop: 6 }} data-testid={`evolution-issue-pipeline-${id}`}>
       {PIPELINE_STEPS.map((s, i) => {
-        const state = issue.progress?.[s.key] ?? 'todo';
+        const state = progress?.[s.key] ?? 'todo';
         const color = state === 'done' ? token.colorSuccess : state === 'current' ? token.colorPrimary : token.colorTextQuaternary;
         return (
           <span key={s.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
             <span
-              data-testid={`evolution-issue-step-${issue.id}-${s.key}`}
+              data-testid={`evolution-issue-step-${id}-${s.key}`}
               data-state={state}
               style={{
                 display: 'inline-flex',
@@ -334,97 +341,106 @@ function Pipeline({ issue }: { issue: IssueView }) {
   );
 }
 
-function IssueCard({ issue, busy, proposal, onOpen, onAction }: {
-  issue: IssueView;
+/** 三维状态小标：「实施中 · 运行中 · 部分完成」（stage 主标 + runState/outcome 小标） */
+function StateCluster({ vm }: { vm: IssueVM }) {
+  return (
+    <Space size={4} wrap data-testid={`evolution-issue-state-${vm.id}`} title={stateLine(vm)}>
+      <Tag color={vm.stageColor} style={{ marginInlineEnd: 0 }} data-testid={`evolution-issue-stage-${vm.id}`}>
+        {vm.stageText}
+      </Tag>
+      {vm.runStateText ? (
+        <Tag color={vm.runStateColor} style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-run-${vm.id}`}>
+          {vm.runStateText}
+        </Tag>
+      ) : null}
+      {vm.outcomeText ? (
+        <Tag color={vm.outcomeColor} style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-outcome-${vm.id}`}>
+          {vm.outcomeText}
+        </Tag>
+      ) : null}
+    </Space>
+  );
+}
+
+/** 最近进展（运行中任务：project_worker_recent 最近 5 条；卡片与抽屉各拉一次） */
+function useRecentProgress(workspaceId: string, taskId: string | null): ProjectProgressLine[] {
+  const [lines, setLines] = useState<ProjectProgressLine[]>([]);
+  useEffect(() => {
+    if (!taskId) {
+      setLines([]);
+      return;
+    }
+    let disposed = false;
+    void projectWorkerRecent(workspaceId, taskId, 5)
+      .then((l) => {
+        if (!disposed) setLines(l);
+      })
+      .catch(() => {
+        if (!disposed) setLines([]);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [workspaceId, taskId]);
+  return lines;
+}
+
+function IssueCard({ workspaceId, vm, busy, proposal, onOpen, onAction, onV5 }: {
+  workspaceId: string;
+  vm: IssueVM;
   busy: boolean;
   /** done 且挂提案时补实施信息（分支/测试数） */
   proposal?: ProposalMeta;
   onOpen: () => void;
   onAction: (a: IssueAction) => void;
+  onV5: (a: IssueV5Action) => void;
 }) {
   const { token } = theme.useToken();
-  const has = (a: IssueAction) => (issue.actions ?? []).includes(a);
-  const openable = !!(issue.refs?.opportunityId || issue.refs?.proposalId || issue.refs?.decisionId);
-  const proposalId = issue.refs?.proposalId;
+  const lines = useRecentProgress(workspaceId, vm.runningTaskId);
   return (
     <div
-      data-testid={`evolution-issue-${issue.id}`}
-      role={openable ? 'button' : undefined}
-      tabIndex={openable ? 0 : undefined}
-      onClick={openable ? onOpen : undefined}
-      onKeyDown={
-        openable
-          ? (e) => {
-              if (e.key === 'Enter' || e.key === ' ') onOpen();
-            }
-          : undefined
-      }
-      style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px', cursor: openable ? 'pointer' : 'default' }}
+      data-testid={`evolution-issue-${vm.id}`}
+      style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px' }}
     >
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
-        {issue.priority === 'high' ? (
-          <Tag color="red" style={{ marginInlineEnd: 0, flexShrink: 0 }} data-testid={`evolution-issue-priority-${issue.id}`}>高</Tag>
+        {vm.priority === 'high' ? (
+          <Tag color="red" style={{ marginInlineEnd: 0, flexShrink: 0 }} data-testid={`evolution-issue-priority-${vm.id}`}>高</Tag>
         ) : null}
-        <Typography.Text type="secondary" style={{ fontFamily: 'monospace', fontSize: 12, flexShrink: 0 }}>{issue.id}</Typography.Text>
-        <Typography.Text strong style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: issue.title }}>
-          <a
-            onClick={(e) => {
-              e.stopPropagation();
-              if (openable) onOpen();
-            }}
-            data-testid={`evolution-issue-open-${issue.id}`}
-            style={{ color: 'inherit', cursor: openable ? 'pointer' : 'default' }}
-          >
-            {issue.title}
+        <Typography.Text type="secondary" style={{ fontFamily: 'monospace', fontSize: 12, flexShrink: 0 }}>{vm.id}</Typography.Text>
+        <Typography.Text strong style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: vm.title }}>
+          <a onClick={onOpen} data-testid={`evolution-issue-open-${vm.id}`} style={{ color: 'inherit', cursor: 'pointer' }}>
+            {vm.title}
           </a>
         </Typography.Text>
-        <Tag color={issue.stage === 'awaiting_user' ? 'orange' : 'default'} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
-          {issue.stageLabel}
-        </Tag>
+        <div style={{ flexShrink: 0 }}>
+          <StateCluster vm={vm} />
+        </div>
       </div>
-      <Pipeline issue={issue} />
-      {issue.summary ? (
-        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }} ellipsis={{ tooltip: issue.summary }} data-testid={`evolution-issue-summary-${issue.id}`}>
-          {clip(issue.summary, 160)}
+      <Pipeline id={vm.id} progress={vm.progress} />
+      {vm.summary ? (
+        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }} ellipsis={{ tooltip: vm.summary }} data-testid={`evolution-issue-summary-${vm.id}`}>
+          {clip(vm.summary, 160)}
         </Typography.Text>
       ) : null}
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginTop: 4 }}>
-        <Typography.Text style={{ fontSize: 12, color: token.colorTextSecondary, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: issue.nextAction }} data-testid={`evolution-issue-next-${issue.id}`}>
-          {issue.nextAction}
+        <Typography.Text style={{ fontSize: 12, color: token.colorTextSecondary, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: vm.nextStep }} data-testid={`evolution-issue-next-${vm.id}`}>
+          {vm.nextStep || '—'}
         </Typography.Text>
-        <Space size={4} wrap style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-          {has('decide') ? (
-            <Button size="small" disabled={busy} onClick={() => onAction('decide')} data-testid={`evolution-issue-decide-${issue.id}`}>
-              去定夺
-            </Button>
-          ) : null}
-          {has('implement') && proposalId ? (
-            <Button size="small" loading={busy} onClick={() => onAction('implement')} data-testid={`evolution-implement-${proposalId}`}>
-              采纳并实施
-            </Button>
-          ) : null}
-          {has('comment') ? (
-            <Button size="small" variant="secondary" disabled={busy} onClick={() => onAction('comment')} data-testid={`evolution-issue-comment-${issue.id}`}>
-              补充一句
-            </Button>
-          ) : null}
-          {has('reject') ? (
-            <Button size="small" variant="text" danger disabled={busy} onClick={() => onAction('reject')} data-testid={`evolution-issue-reject-${issue.id}`}>
-              不要这个
-            </Button>
-          ) : null}
-          {has('suggest_accept') ? (
-            <Button size="small" loading={busy} onClick={() => onAction('suggest_accept')} data-testid={`evolution-issue-suggest-accept-${issue.id}`}>
-              采纳为机会
-            </Button>
-          ) : null}
-          {has('suggest_dismiss') ? (
-            <Button size="small" variant="text" disabled={busy} onClick={() => onAction('suggest_dismiss')} data-testid={`evolution-issue-suggest-dismiss-${issue.id}`}>
-              忽略
-            </Button>
-          ) : null}
-        </Space>
+        <div style={{ flexShrink: 0 }}>
+          <IssueActionBar vm={vm} busy={busy} onAction={onAction} onV5={onV5} />
+        </div>
       </div>
+      {lines.length ? (
+        <div data-testid={`evolution-issue-progress-${vm.id}`} style={{ marginTop: 6, paddingLeft: 2 }}>
+          {lines.map((l, i) => (
+            <div key={`${l.at}-${i}`} data-testid={`evolution-issue-progress-${vm.id}-${i}`} style={{ display: 'flex', gap: 6, fontSize: 12, color: token.colorTextSecondary }}>
+              <span style={{ flexShrink: 0, opacity: 0.7 }}>{l.kind}</span>
+              <span style={{ flex: 1, minWidth: 0 }}>{clip(l.text, 120)}</span>
+              <span style={{ flexShrink: 0, opacity: 0.6 }}>{fmtRelative(l.at)}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {proposal?.implement?.length ? (
         <div style={{ marginTop: 6 }}>
           <ImplementInfo p={proposal} />
@@ -438,9 +454,9 @@ function IssueCard({ issue, busy, proposal, onOpen, onAction }: {
 function IssueZone({ title, testId, issues, empty, render }: {
   title: ReactNode;
   testId: string;
-  issues: IssueView[];
+  issues: IssueVM[];
   empty: string;
-  render: (i: IssueView) => ReactNode;
+  render: (i: IssueVM) => ReactNode;
 }) {
   return (
     <Card title={title} testId={testId}>
@@ -582,9 +598,29 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const [rejectFor, setRejectFor] = useState<{ kind: 'proposal' | 'opportunity'; id: string; title: string } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState<string | null>(null);
+  // v5：事项全量（project_issues）+ 详情抽屉 + 补充要求框
+  const [v5Issues, setV5Issues] = useState<ProjectIssue[] | null>(null);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [adjustFor, setAdjustFor] = useState<{ issue: IssueVM; taskId: string } | null>(null);
+  const [adjustText, setAdjustText] = useState('');
+  const [adjustError, setAdjustError] = useState<string | null>(null);
 
   const p = detail.project;
   const running = p.status === 'running' || p.status === 'initializing';
+
+  /** v5 事项全量：失败（旧壳没有 project_issues）回落 evolution_get 的 issues */
+  const reloadIssues = useCallback(async () => {
+    try {
+      setV5Issues(await projectIssues(p.workspaceId));
+    } catch {
+      setV5Issues(null);
+    }
+  }, [p.workspaceId]);
+
+  // detail 每次（节流）刷新后重拉事项：进展/三维状态跟着壳的写操作走
+  useEffect(() => {
+    void reloadIssues();
+  }, [reloadIssues, detail]);
 
   const run = (fn: () => Promise<unknown>) => async () => {
     setBusy(true);
@@ -614,59 +650,120 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const opp = oppId ? opps.find((o) => o.id === oppId) ?? null : null;
   const vision = p.vision?.trim();
 
-  // 四区分组（合约 §1.1：壳不返回分区，前端按 stage 归；priority high 先 → updatedAt 降序）
+  // 四区分组（v5：runState/stage 判定；旧壳回落 v4 派生 IssueView，同一个 VM 出口）
   const issues = useMemo(() => {
     const prio = { high: 0, normal: 1, low: 2 } as const;
-    return [...(detail.issues ?? [])].sort((a, b) => (prio[a.priority] ?? 1) - (prio[b.priority] ?? 1) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  }, [detail.issues]);
-  const awaiting = issues.filter((i) => i.stage === 'awaiting_user');
-  const active = issues.filter((i) => ACTIVE_STAGES.has(i.stage));
-  const done = issues.filter((i) => i.stage === 'done');
-  const ended = issues.filter((i) => i.stage === 'cancelled');
+    const list = v5Issues ? v5Issues.map(vmFromProjectIssue) : (detail.issues ?? []).map(vmFromIssueView);
+    // v5 事项的动作靠关联对象推：决策卡→去定夺；挂了机会/提案→补充与不要这个；提案 final →采纳并实施
+    const withActions = (i: IssueVM): IssueVM => {
+      if (!i.v5) return i;
+      const actions: IssueAction[] = [];
+      if (i.refs.decisionId) actions.push('decide');
+      if (i.refs.opportunityId || i.refs.proposalId) actions.push('comment', 'reject');
+      const prop = i.refs.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined;
+      if (prop?.status === 'final') actions.push('implement');
+      return { ...i, actions };
+    };
+    return list.map(withActions).sort((a, b) => (prio[a.priority] ?? 1) - (prio[b.priority] ?? 1) || b.updatedAt - a.updatedAt);
+  }, [v5Issues, detail.issues, proposals]);
+  const awaiting = issues.filter((i) => issueZone(i) === 'awaiting');
+  const active = issues.filter((i) => issueZone(i) === 'active');
+  const done = issues.filter((i) => issueZone(i) === 'done');
+  const ended = issues.filter((i) => issueZone(i) === 'ended');
+  const detailVM = detailId ? issues.find((i) => i.id === detailId) ?? null : null;
 
-  /** 点事项卡：机会→抽屉，提案→提案页，决策→决策页（契约 §3） */
-  const openIssue = (i: IssueView) => {
-    if (i.refs?.opportunityId && opps.some((o) => o.id === i.refs.opportunityId)) setOppId(i.refs.opportunityId);
-    else if (i.refs?.proposalId) onOpenProposal(i.refs.proposalId);
-    else if (i.refs?.decisionId) onOpenTab('decisions');
-    else if (i.refs?.opportunityId) setOppId(i.refs.opportunityId);
+  /** 关联下钻（v4 对象）：机会→抽屉，提案→提案页，决策→决策页 */
+  const openLinked = (i: IssueVM) => {
+    if (i.refs.opportunityId && opps.some((o) => o.id === i.refs.opportunityId)) setOppId(i.refs.opportunityId);
+    else if (i.refs.proposalId) onOpenProposal(i.refs.proposalId);
+    else if (i.refs.decisionId) onOpenTab('decisions');
+    else if (i.refs.opportunityId) setOppId(i.refs.opportunityId);
   };
 
-  const onIssueAction = (i: IssueView) => (a: IssueAction) => {
+  const onIssueAction = (i: IssueVM) => (a: IssueAction) => {
     switch (a) {
       case 'decide':
         onOpenTab('decisions');
         return;
       case 'comment':
-        openIssue(i);
+        openLinked(i);
         return;
       case 'implement':
-        if (i.refs?.proposalId) void run(() => implement(p.workspaceId, i.refs.proposalId as string))();
+        if (i.refs.proposalId) void run(() => implement(p.workspaceId, i.refs.proposalId as string))();
         return;
       case 'reject':
         setRejectReason('');
         setRejectError(null);
         setRejectFor(
-          i.refs?.proposalId
+          i.refs.proposalId
             ? { kind: 'proposal', id: i.refs.proposalId, title: i.title }
-            : { kind: 'opportunity', id: i.refs?.opportunityId ?? i.id, title: i.title },
+            : { kind: 'opportunity', id: i.refs.opportunityId ?? i.id, title: i.title },
         );
         return;
       case 'suggest_accept':
       case 'suggest_dismiss':
-        if (i.refs?.suggestionId) void run(() => suggestDecide(p.workspaceId, i.refs.suggestionId as string, a === 'suggest_accept' ? 'adopt' : 'ignore'))();
+        if (i.refs.suggestionId) void run(() => suggestDecide(p.workspaceId, i.refs.suggestionId as string, a === 'suggest_accept' ? 'adopt' : 'ignore'))();
         return;
     }
   };
 
-  const renderIssue = (i: IssueView) => (
+  /** v5 指令：暂停/恢复/关闭/重开/停止任务（壳只发 directive 给 lead 会话），补充要求弹框 */
+  const onV5Action = (i: IssueVM) => async (a: IssueV5Action) => {
+    if (a === 'adjust') {
+      if (!i.taskId) return;
+      setAdjustText('');
+      setAdjustError(null);
+      setAdjustFor({ issue: i, taskId: i.taskId });
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      if (a === 'pause') await projectIssuePause(p.workspaceId, i.id);
+      else if (a === 'resume') await projectIssueResume(p.workspaceId, i.id);
+      else if (a === 'close') await projectIssueClose(p.workspaceId, i.id);
+      else if (a === 'reopen') await projectIssueReopen(p.workspaceId, i.id);
+      else if (a === 'stop_task' && i.runningTaskId) await projectTaskStop(p.workspaceId, i.runningTaskId);
+      message.success(`已发送指令：${V5_ACTION_TEXT[a]} ${i.id}`);
+      await reloadIssues();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitAdjust = async () => {
+    if (!adjustFor) return;
+    const t = adjustText.trim();
+    if (!t) {
+      setAdjustError('写一句要补充的要求（会直接投递给正在干活的 worker）');
+      return;
+    }
+    setBusy(true);
+    setAdjustError(null);
+    try {
+      await projectTaskAdjust(p.workspaceId, adjustFor.taskId, t);
+      message.success(`已把补充要求投递给 ${adjustFor.taskId}`);
+      setAdjustFor(null);
+      await reloadIssues();
+    } catch (e) {
+      setAdjustError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const renderIssue = (i: IssueVM) => (
     <IssueCard
       key={i.id}
-      issue={i}
+      workspaceId={p.workspaceId}
+      vm={i}
       busy={busy}
-      proposal={i.refs?.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined}
-      onOpen={() => openIssue(i)}
+      proposal={i.refs.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined}
+      onOpen={() => setDetailId(i.id)}
       onAction={onIssueAction(i)}
+      onV5={(a) => void onV5Action(i)(a)}
     />
   );
 
@@ -787,6 +884,59 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
         }}
         onChat={(t) => chat(p.workspaceId, t)}
       />
+
+      {/* v5 事项详情：三维状态 / 用户要求 / 解决计划 / 执行进展（契约 §9） */}
+      <EvolutionIssueDrawer
+        workspaceId={p.workspaceId}
+        issue={detailVM}
+        busy={busy}
+        onClose={() => setDetailId(null)}
+        onAction={(a) => (detailVM ? onIssueAction(detailVM)(a) : undefined)}
+        onV5={(a) => (detailVM ? void onV5Action(detailVM)(a) : undefined)}
+        onOpenOpportunity={(id) => {
+          setDetailId(null);
+          setOppId(id);
+        }}
+        onOpenProposal={(id) => {
+          setDetailId(null);
+          onOpenProposal(id);
+        }}
+        onOpenTab={() => {
+          setDetailId(null);
+          onOpenTab('decisions');
+        }}
+      />
+
+      {/* v5 补充要求：投递给正在干活的 worker（project_task_adjust） */}
+      <Modal
+        open={adjustFor !== null}
+        title={`补充要求：${adjustFor?.issue.id ?? ''}「${adjustFor?.issue.title ?? ''}」`}
+        okText="投递"
+        okButtonProps={{ loading: busy, 'data-testid': 'evolution-issue-adjust-ok' }}
+        cancelText="取消"
+        onCancel={() => {
+          if (!busy) setAdjustFor(null);
+        }}
+        onOk={() => void submitAdjust()}
+        destroyOnClose
+      >
+        <Typography.Paragraph type="secondary" style={{ fontSize: 13 }}>
+          补充要求会直接给正在干的 worker（{adjustFor?.taskId}）：它还在跑就作为运行中的补充指令，已结束则记一条待办指令。
+        </Typography.Paragraph>
+        <Input.TextArea
+          data-testid="evolution-issue-adjust-input"
+          rows={3}
+          autoSize={{ minRows: 2, maxRows: 6 }}
+          placeholder="例如：只在重新打开历史会话时出现，不要动正常流程"
+          value={adjustText}
+          disabled={busy}
+          onChange={(e) => {
+            setAdjustText(e.target.value);
+            if (adjustError) setAdjustError(null);
+          }}
+        />
+        {adjustError ? <Alert type="error" showIcon message={adjustError} style={{ marginTop: 8 }} /> : null}
+      </Modal>
 
       <Modal
         open={rejectFor !== null}
