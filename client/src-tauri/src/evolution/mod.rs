@@ -282,6 +282,8 @@ pub struct Runtime {
     pending_worker_reports: Mutex<Vec<workers::PendingWorkerReport>>,
     /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
     workers_running: std::sync::atomic::AtomicUsize,
+    /// v5：多项目领取的轮转起点（每 tick 递增，避免同优先级总是第一个项目先领）
+    worker_cursor: std::sync::atomic::AtomicUsize,
 }
 
 impl Runtime {
@@ -306,6 +308,7 @@ impl Runtime {
             pending_reports: Mutex::new(Vec::new()),
             pending_worker_reports: Mutex::new(Vec::new()),
             workers_running: std::sync::atomic::AtomicUsize::new(0),
+            worker_cursor: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

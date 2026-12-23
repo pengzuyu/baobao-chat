@@ -521,6 +521,15 @@ pub fn pick_task(
     candidates.first().map(|t| (*t).clone())
 }
 
+/// 单项目每 tick 的领取名额：全局上限按活跃项目数均分，至少 1（契约 §7 公平性补丁）。
+/// 任务多的项目不能一次把槽位占满，否则别的项目长期不推进
+fn per_project_quota(max: u32, active_projects: usize) -> u32 {
+    if active_projects == 0 {
+        return 1;
+    }
+    (max as usize / active_projects).max(1) as u32
+}
+
 /// 续租：活着的 claim 推进 heartbeatAt，返回推进条数
 pub fn advance_heartbeats(claims: &mut Claims, alive: &HashSet<String>, now: i64) -> usize {
     let mut n = 0;
@@ -669,14 +678,39 @@ pub fn consume_results_in(
                     c.error = summary.clone();
                 }
             }
-            let text = if summary.is_empty() {
+            // 助手（lead）没有 read_file 工具，只有这条回报能看——所以把结论、证据、
+            // 产物都带进事件文本，否则「判断证据是否充分」无从谈起
+            let list = |key: &str, cap: usize| -> Vec<String> {
+                v[key]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .take(cap)
+                            .map(|s| s.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut text = if summary.is_empty() {
                 format!("{task_id} 收尾（outcome={outcome}）")
             } else {
                 format!(
                     "{task_id} 收尾（outcome={outcome}）：{}",
-                    truncate_chars(&summary, 200)
+                    truncate_chars(&summary, 600)
                 )
             };
+            let evidence = list("evidence", 5);
+            if !evidence.is_empty() {
+                text.push_str(&format!("\n证据：{}", evidence.join("；")));
+            }
+            let artifacts = list("artifacts", 5);
+            if !artifacts.is_empty() {
+                text.push_str(&format!("\n产物：{}", artifacts.join("；")));
+            }
+            if let Some(n) = v["testsPassed"].as_u64() {
+                text.push_str(&format!("\n通过测试：{n}"));
+            }
             out.push(ProjectEvent {
                 at: now,
                 kind: if failed { "task.failed" } else { "task.done" }.into(),
@@ -978,14 +1012,32 @@ impl Runtime {
         }
 
         // pass 2：领取（受全局并发约束）
+        // 公平：每轮从轮转起点开始遍历项目，且单项目每 tick 领取不超过
+        // max(1, 全局上限 / 活跃项目数)——否则任务多的项目会把槽位一次占满，
+        // 别的项目饿死（多项目都用同一个模型配额，饿死的观感是「这个项目不动」）
+        let active: Vec<usize> = ctxs
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.p.status != "paused")
+            .map(|(i, _)| i)
+            .collect();
+        let per_project = per_project_quota(max, active.len());
+        if ctxs.len() > 1 {
+            let start = self
+                .worker_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % ctxs.len();
+            ctxs.rotate_left(start);
+        }
         for ctx in ctxs.iter_mut() {
             if ctx.p.status == "paused" {
                 continue;
             }
             let issue_states = issue_run_states(&ctx.dir);
             let mut dirty = false;
+            let mut leased_here: u32 = 0;
             loop {
-                if running_global >= max {
+                if running_global >= max || leased_here >= per_project {
                     break;
                 }
                 let Some(task) = pick_task(&ctx.tasks, &issue_states, &ctx.claims, now) else {
@@ -1014,6 +1066,7 @@ impl Runtime {
                         );
                         append_event(&ctx.dir, &ev);
                         running_global += 1;
+                        leased_here += 1;
                     }
                     Err(e) => {
                         if let Some(c) = ctx.claims.claims.get_mut(&task.id) {
@@ -1654,6 +1707,17 @@ mod tests {
         a.status = "done".into();
         let picked = pick_task(&[a, b_blocked], &iss, &claims, 2_000).unwrap();
         assert_eq!(picked.id, "T-1-2");
+    }
+
+    /// 多项目公平：名额按活跃项目均分、至少 1（3 个槽 / 2 个项目 = 每项目 1，第 3 个槽
+    /// 由轮转顺序决定谁先领）
+    #[test]
+    fn per_project_quota_splits_the_global_slots() {
+        assert_eq!(per_project_quota(3, 1), 3);
+        assert_eq!(per_project_quota(3, 2), 1);
+        assert_eq!(per_project_quota(6, 2), 3);
+        assert_eq!(per_project_quota(3, 5), 1, "项目比槽多也至少给 1");
+        assert_eq!(per_project_quota(3, 0), 1);
     }
 
     /// 跨侧契约：RT 侧真实写出的 issues.json / tasks.jsonl（camelCase、rev 数字、
