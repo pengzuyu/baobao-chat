@@ -318,6 +318,8 @@ impl SessionManager {
                     }
                     crate::loop_runner::Scene::Task => "task".to_string(),
                     crate::loop_runner::Scene::Evolution => "evolution".to_string(),
+                    crate::loop_runner::Scene::EvolutionImplement =>
+                        "evolution-implement".to_string(),
                 }
             ),
         );

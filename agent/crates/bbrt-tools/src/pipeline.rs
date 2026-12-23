@@ -144,10 +144,18 @@ impl PipelineExecutor {
         if let Some(p) = cache.get(root) {
             return p.clone();
         }
-        let policy = bbrt_sec::sandbox::path::PathPolicy::with_roots(
-            vec![root.to_path_buf()],
-            self.config.extra_writable.clone(),
-        );
+        // D57 v3 实施轮：隔离 worktree 落 {evolution_dir}/worktrees/（壳建、分支 evo/P-xxx），
+        // 不在会话工作根内——把它加进可写例外，实施 worker 的 write_file / cwd 才不弹卡
+        // （进化轮无人值守，弹卡=自动拒）。该目录只有壳建的分支 worktree，属本应用自有面
+        let mut extra = self.config.extra_writable.clone();
+        if let Some(evo) = self.config.evolution_dir.as_ref() {
+            let wt = evo.join("worktrees");
+            if !extra.iter().any(|p| *p == wt) {
+                extra.push(wt);
+            }
+        }
+        let policy =
+            bbrt_sec::sandbox::path::PathPolicy::with_roots(vec![root.to_path_buf()], extra);
         cache.insert(root.to_path_buf(), policy.clone());
         policy
     }
@@ -873,6 +881,19 @@ impl ToolExecutor for PipelineExecutor {
                         &args,
                     ),
                     "evolution_finish_round" => builtin::evolution::finish_round(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    // D57 v3 §5 实施轮收尾件（工具面只属 Scene::EvolutionImplement）
+                    "evolution_finish_implement" => builtin::evolution::finish_implement(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "evolution_suggest" => builtin::evolution::suggest(
                         self.session_ws_path(&call.session_id).as_deref(),
                         self.config.evolution_dir.as_deref(),
                         self.config.store.as_ref(),

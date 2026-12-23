@@ -197,15 +197,19 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         // 图片识别（2026-12-02：转述路径看图，本体只读不落盘；工作区外/敏感图的
         // 读边界在读审批层表达——read_access READ_TOOLS 同步登记）
         | "vision_analyze"
-        // 项目进化六件（D57）：写入目标=本应用自己的进化状态目录（用户数据根下，
+        // 项目进化七件（D57）：写入目标=本应用自己的进化状态目录（用户数据根下，
         // 非用户项目文件），进化轮次无人值守——FileEdit 档会被自动拒；与 memory_save
-        // 同语义归只读档（全档自动）。仅 Scene::Evolution 会话进工具面，子 agent 剔除
+        // 同语义归只读档（全档自动）。协调者轮（Scene::Evolution）进前六件，实施轮
+        // （Scene::EvolutionImplement）只进 context 与 finish_implement；项目文件的写走
+        // write_file/edit_file/run_command 自身的审批链，与本表无关
         | "evolution_context"
         | "evolution_update_doc"
         | "evolution_opportunity"
         | "evolution_proposal"
         | "evolution_request_decision"
-        | "evolution_finish_round" => {
+        | "evolution_finish_round"
+        | "evolution_finish_implement"
+        | "evolution_suggest" => {
             Some(ActionCategory::ReadOnly)
         }
         // 用户级凭据三件（D47 §1，2026-12-25）：写/删/列名全部走高危档——三档

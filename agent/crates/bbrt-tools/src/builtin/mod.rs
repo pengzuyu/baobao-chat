@@ -281,6 +281,9 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     registry.register(evolution::proposal_def());
     registry.register(evolution::request_decision_def());
     registry.register(evolution::finish_round_def());
+    // D57 v3 §5：实施轮收尾件（仅 Scene::EvolutionImplement 工具面）
+    registry.register(evolution::finish_implement_def());
+    registry.register(evolution::suggest_def());
     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（四形态由参数组合推断）
     registry.register(sessions::session_search_def());
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由

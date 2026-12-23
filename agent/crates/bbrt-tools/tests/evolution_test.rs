@@ -10,6 +10,10 @@
 //! 否决查重与 explicit_not_duplicate_of 放行。预算/幂等依赖壳写的 project.json
 //! （activeRoundId/tendency/budget），夹具用 `write_project` 注入；无该文件时 roundId=None，
 //! 预算与同轮幂等不校验（现有 V1 用例照旧）。
+//!
+//! v3 常驻协调者（§3）：confirm 创建轮被拒（跨一轮复核）、`since_round` 增量只列变化 /
+//! 查不到回落全量 / 轮 id 进 rounds 段、context 巡检建议段（status=new 最近 20 条）、
+//! evidence 认 `user：<原话>`。evolution_suggest 写入与上限见 evolution.rs 的 suggest_tests。
 
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -1449,4 +1453,415 @@ fn evolution_v21_review_reject_auto_rejects_until_revised() {
         serde_json::json!({"id": "P-001", "status": "deferred"}),
     );
     assert!(ok);
+}
+
+// ── v3 §5 实施轮：evolution_finish_implement ──────────────────────────────────
+
+/// v3 前置：一个定稿（final）的提案 P-001。两轮确认制按跨轮走——机会在 r1 建，r2 才 confirm
+/// （project.json 的 activeRoundId 两次不同：confirm 同轮不计，与 r1 建机会的那轮区分开）
+fn v3_final_proposal(f: &Fx) -> &'static str {
+    write_project(f, "r1", 3, None);
+    let o = confirmed_opportunity(f, false);
+    assert_eq!(state_json(f)["opportunities"][0]["originRound"], "r1");
+    write_project(f, "r2", 3, None);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    assert!(
+        ok && out.contains("confirmed_rounds=1"),
+        "跨轮 confirm 应计 1: {out}"
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "会话列表按项目分组", "status": "shaping", "opportunity_id": o,
+            "body": body("项目为一级")}),
+    );
+    assert!(ok && out.contains("P-001"), "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "reviewing"}),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "action": "review", "run_id": "agent-v3", "verdict": "approve",
+            "objections": ["cost 没提折叠后的高度"], "addressed": ["已补进 cost"]}),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": "P-001", "status": "final"}),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(state_json(f)["proposals"][0]["status"], "final");
+    "P-001"
+}
+
+#[test]
+fn evolution_v3_finish_implement_writes_record_and_sets_status() {
+    let f = fx();
+    let pid = v3_final_proposal(&f);
+    // 参数校验：缺 proposal_id / 未知 outcome / summary 超长 → 8002；提案不存在 → 8030
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"outcome": "implemented", "summary": "x"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": pid, "outcome": "done", "summary": "x"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": pid, "outcome": "partial", "summary": "x"}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)), "partial 须给 branch");
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": "P-404", "outcome": "aborted", "summary": "x"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    assert!(
+        !proj_dir(&f).join("proposals/P-404/implement.json").exists(),
+        "被拒的调用不落盘"
+    );
+    // 实施状态只能经 finish_implement 写入（协调者直接置 implemented → 8030）
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_proposal",
+        serde_json::json!({"id": pid, "status": "implemented"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)));
+    // implemented：implement.json 落一条（带 at / roundId=r2 / 分支 / commits / 门禁证据），状态 implemented
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({
+            "proposal_id": pid, "outcome": "implemented",
+            "summary": "会话列表按项目分组，折叠态显示运行数",
+            "branch": "evo/P-001-1734880000", "commits": ["a1b2c3 列表按项目分组", "d4e5f6 折叠态角标"],
+            "impl_dir": "/data/evolution/worktrees/P-001-1734880000",
+            "tests_run": 12, "tests_passed": 12,
+            "gate_tail": "cargo test -p client: 12 passed\nmake verify: OK"
+        }),
+    );
+    assert!(
+        ok && out.contains("#1") && out.contains("implemented"),
+        "{out}"
+    );
+    let path = proj_dir(&f)
+        .join("proposals")
+        .join(pid)
+        .join("implement.json");
+    let recs: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let recs = recs.as_array().unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["outcome"], "implemented");
+    assert_eq!(recs[0]["roundId"], "r2");
+    assert_eq!(recs[0]["branch"], "evo/P-001-1734880000");
+    assert_eq!(recs[0]["commits"][1], "d4e5f6 折叠态角标");
+    assert_eq!(recs[0]["testsRun"], 12);
+    assert_eq!(recs[0]["testsPassed"], 12);
+    assert!(recs[0]["at"].as_i64().unwrap() > 0);
+    let st = state_json(&f);
+    assert_eq!(st["proposals"][0]["status"], "implemented");
+    // 再跑一轮（partial）：历史 append 为 #2，状态保持 implemented
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": pid, "outcome": "partial", "summary": "剩余：Windows 分支未验",
+            "branch": "evo/P-001-1734890000", "tests_run": 3, "tests_passed": 2, "gate_tail": "1 failed"}),
+    );
+    assert!(ok && out.contains("#2"), "{out}");
+    let recs: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(recs.as_array().unwrap().len(), 2);
+    assert_eq!(recs[1]["outcome"], "partial");
+    assert_eq!(state_json(&f)["proposals"][0]["status"], "implemented");
+    // failed：记录落盘但状态不动（另一夹具：final 提案 → failed → 仍 final）
+    let f2 = fx();
+    let pid2 = v3_final_proposal(&f2);
+    let (ok, out, _) = run(
+        &f2.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": pid2, "outcome": "failed", "summary": "门禁不过，方案不成立",
+            "branch": "evo/P-001-x", "tests_run": 5, "tests_passed": 3, "gate_tail": "2 failed"}),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(state_json(&f2)["proposals"][0]["status"], "final");
+    assert!(proj_dir(&f2)
+        .join("proposals")
+        .join(pid2)
+        .join("implement.json")
+        .exists());
+    // 只有定稿提案可实施：reviewing 的提案 → 8030（同样跨轮确认）
+    let f3 = fx();
+    write_project(&f3, "r1", 3, None);
+    let o = confirmed_opportunity(&f3, false);
+    write_project(&f3, "r2", 3, None);
+    run(
+        &f3.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": o, "action": "confirm"}),
+    );
+    let (ok, out, _) = run(
+        &f3.ex,
+        "evolution_proposal",
+        serde_json::json!({"title": "t", "status": "shaping", "opportunity_id": o, "body": body("a")}),
+    );
+    assert!(ok, "{out}");
+    let (ok, _, code) = run(
+        &f3.ex,
+        "evolution_finish_implement",
+        serde_json::json!({"proposal_id": "P-001", "outcome": "aborted", "summary": "x"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "非 final 提案不可实施");
+}
+
+// ── v3 常驻协调者（D57-v3 §3）：confirm 跨轮 / since_round 增量 / 巡检建议段 ──────────
+//
+// evolution_suggest 的写入与每轮上限在 evolution.rs 的 suggest_tests 里直测（注册/派发接线归主线，
+// 执行器路径调不到）；这里经执行器验 context 的新增面。
+
+#[test]
+fn evolution_v3_confirm_rejected_in_origin_round() {
+    let f = fx();
+    write_project(&f, "r1", 3, None);
+    // 线索形态：evidence 引用用户原话（user：<原话>）
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "登录偶尔白屏", "evidence": ["user：登录后偶尔白屏，刷新一下就好"]}),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(state_json(&f)["opportunities"][0]["originRound"], "r1");
+    // 创建轮不能确认 → 8030，不计数
+    let (ok, out, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert_eq!((ok, code), (false, Some(8030)), "{out}");
+    assert!(
+        out.contains("机会须跨一轮复核") && out.contains("本轮创建的不能本轮确认"),
+        "{out}"
+    );
+    let st = state_json(&f);
+    assert_eq!(st["opportunities"][0]["confirmedRounds"], 0);
+    assert!(st["opportunities"][0]["lastConfirmedRound"].is_null());
+    // 空原话的 user: 形态不算证据
+    let (ok, _, code) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "x", "evidence": ["user："]}),
+    );
+    assert_eq!((ok, code), (false, Some(8002)));
+    // origin_round 缺失（v2 前的旧数据）不拦
+    let path = proj_dir(&f).join("state.json");
+    let mut st: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    st["opportunities"][0]["originRound"] = serde_json::Value::Null;
+    fs::write(&path, st.to_string()).unwrap();
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert!(ok && out.contains("confirmed_rounds=1"), "{out}");
+    // 回到「创建于 r1」的事实，下一轮才确认
+    st["opportunities"][0]["originRound"] = serde_json::json!("r1");
+    st["opportunities"][0]["confirmedRounds"] = serde_json::json!(0);
+    st["opportunities"][0]["lastConfirmedRound"] = serde_json::Value::Null;
+    fs::write(&path, st.to_string()).unwrap();
+    write_project(&f, "r2", 3, None);
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    assert!(ok && out.contains("confirmed_rounds=1"), "{out}");
+    assert_eq!(
+        state_json(&f)["opportunities"][0]["lastConfirmedRound"],
+        "r2"
+    );
+}
+
+#[test]
+fn evolution_v3_context_since_round_lists_only_changes() {
+    let f = fx();
+    write_project(&f, "r-0", 3, None);
+    run(
+        &f.ex,
+        "evolution_request_decision",
+        serde_json::json!({"title": "d0", "why_user": "w", "options": [{"label": "a"}, {"label": "b"}]}),
+    );
+    let (ok, out, _) = run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "登录偶尔白屏", "evidence": ["user：登录后偶尔白屏"]}),
+    );
+    assert!(ok, "{out}");
+    // 参照点 = 后建的 O-001 的 updatedAt（D-001 / O-001 都不晚于它）
+    let u1 = state_json(&f)["opportunities"][0]["updatedAt"]
+        .as_i64()
+        .unwrap();
+    let dir = proj_dir(&f);
+    fs::write(
+        dir.join("rounds.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"id": "r-0", "startedAt": u1 - 1000, "trigger": "init", "outcome": "progressed", "summary": "s0"}),
+            serde_json::json!({"id": "r-1", "startedAt": u1, "trigger": "scheduled", "outcome": "no_action", "summary": "s1"})
+        ),
+    )
+    .unwrap();
+    // since r-1：三段都无变化，但段首标增量、待复核提醒仍看全部
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["opportunities", "proposals", "decisions"], "since_round": "r-1"}),
+    );
+    assert!(
+        out.contains("增量（自 r-1）；全量请不传 since_round"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("- O-001 [") && !out.contains("- D-001 ["),
+        "{out}"
+    );
+    assert!(
+        out.contains("(none changed)") && out.contains("(no pending decisions changed)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("待复核（confirmed=0，本轮先复核）: O-001"),
+        "{out}"
+    );
+    assert!(!out.contains("not found"), "{out}");
+    // 变化发生在 r-1 之后：确认旧机会 + 新建机会
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    write_project(&f, "r-2", 3, None);
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"id": "O-001", "action": "confirm"}),
+    );
+    run(
+        &f.ex,
+        "evolution_opportunity",
+        serde_json::json!({"title": "导出模板", "evidence": ["user：每天手动导出两次"]}),
+    );
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["opportunities", "proposals", "decisions"], "since_round": "r-1"}),
+    );
+    assert!(
+        out.contains("- O-001 [investigating]") && out.contains("confirmed: 1"),
+        "{out}"
+    );
+    assert!(out.contains("- O-002 [investigating]"), "{out}");
+    assert!(!out.contains("- D-001 ["), "r-1 之前建的决策不列: {out}");
+    assert!(out.contains("(no pending decisions changed)"), "{out}");
+    // include 照旧生效
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["opportunities"], "since_round": "r-1"}),
+    );
+    assert!(
+        out.contains("## Opportunities")
+            && !out.contains("## Decisions")
+            && !out.contains("## Proposals"),
+        "{out}"
+    );
+    // 查不到的轮 → 回落全量并标注
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["opportunities", "decisions"], "since_round": "r-404"}),
+    );
+    assert!(
+        out.contains("since_round r-404 not found") && !out.contains("增量（自"),
+        "{out}"
+    );
+    assert!(
+        out.contains("- D-001 [pending]") && !out.contains("(none changed)"),
+        "{out}"
+    );
+    // 轮 id 进 rounds 段（since_round 的候选来源）
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["rounds"]}),
+    );
+    assert!(
+        out.contains("r-1 trigger=\"scheduled\"") && out.contains("r-0 trigger=\"init\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn evolution_v3_context_suggestions_section_lists_new_only() {
+    let f = fx();
+    let _ = run(
+        &f.ex,
+        "evolution_update_doc",
+        serde_json::json!({"doc": "overview", "content": "# 项目"}),
+    );
+    let dir = proj_dir(&f);
+    let items: Vec<_> = (1..=25)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("S-{i:03}"), "title": format!("t{i}"), "why": format!("w{i}"),
+                "ask": "", "at": i, "roundId": "r1",
+                "status": if i == 25 { "dismissed" } else { "new" }
+            })
+        })
+        .collect();
+    fs::write(
+        dir.join("suggestions.json"),
+        serde_json::to_string(&items).unwrap(),
+    )
+    .unwrap();
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["suggestions"]}),
+    );
+    assert!(out.contains("## Suggestions"), "{out}");
+    assert!(
+        out.contains("- S-024 t24") && !out.contains("S-025"),
+        "忽略掉的与最新在前: {out}"
+    );
+    assert_eq!(out.lines().filter(|l| l.starts_with("- S-")).count(), 20);
+    assert!(!out.contains("## Opportunities"), "include 照旧: {out}");
+    // 默认（不传 include）也带建议段；无文件时空态
+    let (_, out, _) = run(&f.ex, "evolution_context", serde_json::json!({}));
+    assert!(
+        out.contains("## Suggestions") && out.contains("- S-024 t24"),
+        "{out}"
+    );
+    fs::remove_file(dir.join("suggestions.json")).unwrap();
+    let (_, out, _) = run(
+        &f.ex,
+        "evolution_context",
+        serde_json::json!({"include": ["suggestions"]}),
+    );
+    assert!(
+        out.contains("## Suggestions") && out.contains("(none)"),
+        "{out}"
+    );
 }

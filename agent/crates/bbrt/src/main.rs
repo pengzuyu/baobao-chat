@@ -449,6 +449,10 @@ fn dispatch(
                 // D57 项目进化：壳侧进化调度器唤醒的项目负责人轮次（研究/规划场景，
                 // 工具面与场景段按 Evolution 收紧）
                 bbrt_session::Scene::Evolution
+            } else if origin.as_deref() == Some("evolution-implement") && !workspace.is_empty() {
+                // D57 v3 §5：壳侧对定稿提案点「采纳并实施」唤醒的实施 worker——
+                // 会话根=项目目录，在隔离 worktree 里实施（Scene::EvolutionImplement）
+                bbrt_session::Scene::EvolutionImplement
             } else if !workspace.is_empty() {
                 bbrt_session::Scene::Project
             } else if origin.as_deref() == Some("embedded") {

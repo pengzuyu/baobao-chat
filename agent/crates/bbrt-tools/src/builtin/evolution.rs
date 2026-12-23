@@ -12,6 +12,7 @@
 //!   GOALS.md PRINCIPLES.md   用户拥有（工作台 UI 编辑）——本模块只读
 //!   OVERVIEW.md CAPABILITIES.md ROADMAP.md   RT 拥有（evolution_update_doc）
 //!   proposals/<P-n>/proposal.md + revisions/<rev>.md   提案正文与历史版本
+//!   proposals/<P-n>/implement.json   v3 实施记录（evolution_finish_implement append 的数组）
 //!   research/<O-n>.md  机会的研究笔记（evolution_opportunity 的 research_note 追加）
 //! ```
 //!
@@ -21,7 +22,8 @@
 //!
 //! 风险档位：全部 ReadOnly 类别（写入目标=本应用自己的进化状态目录，不是用户文件；
 //! 进化轮次无人值守，FileEdit 档会被自动拒绝）。`read_only` 只给 evolution_context
-//! （子 agent 工具面另整体剔除 evolution_*，见 bbrt_session::subagent）。
+//! （子 agent 工具面另整体剔除 evolution_*，见 bbrt_session::subagent；v3 实施轮例外：
+//! 子 agent 保留 evolution_context 与 evolution_finish_implement）。
 //! 错误码：8002 参数；8030 进化状态不可用/读写失败，以及 v2 的准入/预算/否决查重拒绝。
 //!
 //! v2 机制修订（D57-v2 §2.1/§2.4/§3.2/§3.3/§3.7/§3.8）：机会 evidence 格式校验、两轮确认制
@@ -35,6 +37,18 @@
 //! final：最后一条 Review approve 且 objections 全回应且 verified≠false；rejected：须给 note）；
 //! `action=review` 写 Review 记录（run_id/verdict/objections≤8/addressed 等长），verdict=reject 自动置
 //! rejected。`verified` 与 Review 对账归壳；RT 只写 None。
+//!
+//! v3（D57-v3 §5）实施轮：Scene::EvolutionImplement 会话按定稿提案四段式在隔离 worktree 实施，
+//! 收尾经 `evolution_finish_implement` 写 `proposals/<P-n>/implement.json`（append 历史）并把提案
+//! 置 `implemented`（failed/aborted 不改）；实施状态只能经该工具写入（evolution_proposal 直接置
+//! implemented 被 8030 拦）。不合入不 push——合入由用户定。
+//!
+//! v3（D57-v3 §3）常驻协调者：同一 Scene::Evolution 会话被壳按多种触发唤醒（scheduled / chat /
+//! subagent_report / patrol），场景段改为「协调者」口径（见 bbrt_session SCENE_EVOLUTION）。本模块随之：
+//! ①confirm 须跨一轮——创建轮（origin_round）不能确认；②`evolution_context` 增量模式（since_round：
+//! 从 rounds.jsonl 查该轮 startedAt，只列之后变化的机会/提案/决策，查不到回落全量）；③巡检建议
+//! `evolution_suggest` 写 `suggestions.json`（每轮 ≤5，壳渲染建议卡、改 status）；④evidence 认
+//! `user：<原话>` 形态（用户在对话里给的线索）。
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -77,6 +91,12 @@ const PROPOSAL_SECTION_CAP: usize = 200;
 /// v2 反方评审（§2.3）：objections ≤8 条、各 ≤200 字
 const REVIEW_OBJECTIONS_CAP: usize = 8;
 const REVIEW_VERDICTS: &[&str] = &["approve", "revise", "reject"];
+/// v3 巡检建议（§6）：每轮上限、三段字数上限、上下文只列最近多少条 status=new
+const SUGGEST_PER_ROUND_CAP: usize = 5;
+const SUGGEST_TITLE_CAP: usize = 80;
+const SUGGEST_WHY_CAP: usize = 400;
+const SUGGEST_ASK_CAP: usize = 2_000;
+const SUGGEST_LIST_CAP: usize = 20;
 
 const OPPORTUNITY_STATUSES: &[&str] = &[
     "investigating",
@@ -99,7 +119,13 @@ const PROPOSAL_STATUSES: &[&str] = &[
     "accepted",
     "deferred",
     "rejected",
+    // v3 §5：实施轮收尾写入（只能经 evolution_finish_implement）
+    "implemented",
 ];
+/// v3 §5 实施结论
+const IMPLEMENT_OUTCOMES: &[&str] = &["implemented", "partial", "failed", "aborted"];
+const IMPLEMENT_TEXT_CAP: usize = 2000;
+const IMPLEMENT_COMMITS_CAP: usize = 100;
 const OUTCOMES: &[&str] = &[
     "no_action",
     "discovered",
@@ -237,6 +263,55 @@ pub struct Review {
     /// 写入该评审时提案的 revision——「被拒后正文是否已改」的机械判据（§2.2 4c）
     #[serde(default)]
     pub revision_at: u32,
+}
+
+/// v3（§5）实施轮结论（evolution_finish_implement 写；壳 settle 与前端「查看 diff」读）。
+/// `proposals/<P-n>/implement.json` 是它的数组——同一提案可多轮实施，最新一条在末尾
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplementRecord {
+    pub at: i64,
+    #[serde(default)]
+    pub round_id: String,
+    /// implemented | partial | failed | aborted
+    pub outcome: String,
+    pub summary: String,
+    /// 隔离分支名（evo/P-xxx-<ts>；aborted 可空）
+    #[serde(default)]
+    pub branch: String,
+    /// 分支上的提交（<hash> <subject>）
+    #[serde(default)]
+    pub commits: Vec<String>,
+    /// 隔离 worktree 的绝对路径
+    #[serde(default)]
+    pub impl_dir: String,
+    #[serde(default)]
+    pub tests_run: u32,
+    #[serde(default)]
+    pub tests_passed: u32,
+    /// 门禁输出尾部（≤2000 字）
+    #[serde(default)]
+    pub gate_tail: String,
+}
+
+/// v3（§6）巡检建议：patrol 轮只读扫描的产物，壳读 suggestions.json 渲染建议卡（「采纳为机会」
+/// = 把 ask 作为 chat 消息发回常驻会话 / 「忽略」）。RT 只追加 status=new；adopted / dismissed
+/// 由壳改。`id` S-nnn 按文件内最大序号递增（壳裁剪旧条目不撞号）
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Suggestion {
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    /// 用户点「采纳」时发回常驻会话的一句话请求（可空）
+    #[serde(default)]
+    pub ask: String,
+    pub at: i64,
+    /// v3：产出所在 round id——「本轮 ≤5」按它统计；无 project.json 时 None（不限）
+    #[serde(default)]
+    pub round_id: Option<String>,
+    /// new | adopted | dismissed（后两者壳写）
+    pub status: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -580,6 +655,18 @@ fn current_round_id(project: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// v3 增量模式（§3）：rounds.jsonl（壳写，每轮一行）里该轮的 startedAt——since_round 的参照点；
+/// 查不到 / 行坏 / 无 startedAt → None（调用方回落全量）
+fn round_started_at(dir: &Path, round_id: &str) -> Option<i64> {
+    fs::read_to_string(dir.join("rounds.jsonl"))
+        .ok()?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v.get("id").and_then(Value::as_str) == Some(round_id))
+        .and_then(|v| v.get("startedAt").and_then(Value::as_i64))
+}
+
 /// 否决查重的分词（§3.7）：英文/数字按 `\w+` 切小写；中文按每 2 个相邻汉字一个 token
 /// （单个孤立汉字丢弃）；长度 <2 的 token 丢弃
 fn tokens(s: &str) -> HashSet<String> {
@@ -633,6 +720,14 @@ fn evidence_ok(item: &str) -> bool {
     if s.contains("http://") || s.contains("https://") {
         return true;
     }
+    // v3（§3）：用户在对话里给的线索——「user：<原话>」/「用户：<原话>」四种写法（协调者不读仓库，
+    // 线索的可核实处就是常驻会话的对话记录）
+    if let Some(rest) = ["user:", "user：", "用户:", "用户："]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+    {
+        return !rest.trim().is_empty();
+    }
     if let Some(p) = s.find("sess_") {
         let hex: String = s[p + 5..]
             .chars()
@@ -680,7 +775,7 @@ fn evidence_error(bad: &[String]) -> ToolBlock {
     deny(
         CODE_ARGS,
         format!(
-            "evolution_opportunity：evidence 须 ≥1 条且每条可核实，以下 {} 条不合规：{}；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接",
+            "evolution_opportunity：evidence 须 ≥1 条且每条可核实，以下 {} 条不合规：{}；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接 ④ user：<用户原话>（用户在对话里给的线索）",
             bad.len(),
             bad.iter().map(|b| format!("「{b}」")).collect::<Vec<_>>().join("、")
         ),
@@ -1046,6 +1141,21 @@ fn check_proposal_transition(
             }
             Ok(())
         }
+        // v3 §5：实施状态只能经 evolution_finish_implement 写入（它落 implement.json 证据）
+        "implemented" => {
+            if !dir
+                .join("proposals")
+                .join(&p.id)
+                .join("implement.json")
+                .is_file()
+            {
+                return Err(deny(
+                    CODE_STATE,
+                    "实施状态只能经 evolution_finish_implement 写入（先在隔离分支完成实施并留门禁证据）",
+                ));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1059,11 +1169,14 @@ pub fn context_def() -> ToolDef {
                       persists between evolution rounds): project config (tendency, vision), \
                       GOALS.md / PRINCIPLES.md (user-owned), OVERVIEW.md / CAPABILITIES.md / \
                       ROADMAP.md, active opportunities, proposals, pending decisions and the \
-                      last rounds' conclusions. Call it first in every round. Pass `id` \
+                      last rounds' conclusions. Call it first in every turn. Pass `id` \
                       (O-…/P-…/D-…) to read one object in full (proposal body / research \
                       notes included); pass `include` to limit sections: config, goals, \
                       principles, overview, capabilities, roadmap, opportunities, proposals, \
-                      decisions, rejected, rounds"
+                      decisions, rejected, rounds, suggestions. In the resident session pass \
+                       `since_round` (the previous round id, listed in the rounds section) to \
+                       get only the opportunities / proposals / decisions changed after that \
+                       round started instead of the full lists"
             .into(),
         input_schema: json!({
             "type": "object",
@@ -1076,6 +1189,10 @@ pub fn context_def() -> ToolDef {
                 "id": {
                     "type": "string",
                     "description": "Read a single object in full: an opportunity (O-…), proposal (P-…) or decision (D-…)"
+                },
+                "since_round": {
+                    "type": "string",
+                    "description": "Incremental mode: a previous round id (from the rounds section) — opportunities / proposals / decisions sections then list only what changed after that round started; unknown id falls back to the full lists"
                 }
             }
         }),
@@ -1147,7 +1264,7 @@ pub fn opportunity_def() -> ToolDef {
                 "status": { "type": "string", "enum": OPPORTUNITY_STATUSES },
                 "goal": { "type": "string", "description": "Related project goal (short)" },
                 "problem": { "type": "string" },
-                "evidence": { "type": "array", "items": { "type": "string" }, "description": "≥1 verifiable item, each one of: `path:line` (src/main.rs:120), a session id (sess_xxxxxxxx), or an http(s):// link" },
+                "evidence": { "type": "array", "items": { "type": "string" }, "description": "≥1 verifiable item, each one of: `path:line` (src/main.rs:120), a session id (sess_xxxxxxxx), or an http(s):// link, or `user:<the user's words>` for a clue the user gave in the chat" },
                 "budget_class": { "type": "string", "enum": BUDGET_CLASSES, "description": "goal (serves a stated goal) | problem (fixes a pain) | curiosity (exploratory; smaller per-round quota)" },
                 "user_activity_overlap": { "type": "boolean", "description": "Overlaps with what the user worked on in the last 24h (then it needs a second confirmation round before becoming a proposal)" },
                 "explicit_not_duplicate_of": { "type": "array", "items": { "type": "string" }, "description": "Rejected object ids (O-…/P-…) you knowingly re-raise because circumstances changed" },
@@ -1278,8 +1395,11 @@ pub fn finish_round_def() -> ToolDef {
     ToolDef {
         name: "evolution_finish_round".into(),
         description: "Close this evolution round: record the outcome, a short summary the \
-                      user will read, and when to wake the project lead again. Call it \
-                      exactly once, as the last action of the round. outcome=no_action \
+                      user will read, and when to wake the project lead again. Only for rounds \
+                      whose first message asks for it (init / scheduled / manual / decision / \
+                      goal): call it exactly once, as the last action. Never in chat, \
+                      【后台回报】 or 【巡检】 turns — those end without it (the shell keeps \
+                      the planned wakeup). outcome=no_action \
                       (nothing worth advancing) is a valid, successful result — do not \
                       invent work. next_wakeup.mode: `after` (after_seconds), `at` \
                       (at_ms, epoch ms) or `on_decision` (decision_ids; the round resumes \
@@ -1314,6 +1434,69 @@ pub fn finish_round_def() -> ToolDef {
     }
 }
 
+/// v3 §5 实施轮收尾件：只在 Scene::EvolutionImplement 工具面（协调者与其它会话不进面）
+pub fn finish_implement_def() -> ToolDef {
+    ToolDef {
+        name: "evolution_finish_implement".into(),
+        description: "Close the implementation round for one proposal — call it exactly once, as \
+                       the last action. Records what was implemented on the isolated branch, the \
+                       commits, the gate evidence (what ran / how many passed / output tail) and \
+                       the outcome: implemented = done and the gate passed; partial = budget ran \
+                       out (state precisely what remains); failed = the implementation cannot \
+                       work; aborted = could not start. An honest failure beats a claimed pass. \
+                       Sets the proposal status to implemented (failed/aborted leave it); nothing \
+                       is merged — the user decides"
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "proposal_id": { "type": "string", "description": "The proposal being implemented (P-xxx)" },
+                "outcome": { "type": "string", "enum": IMPLEMENT_OUTCOMES },
+                "summary": { "type": "string", "maxLength": 2000, "description": "What was done / what remains, for the user (≤2000 chars)" },
+                "branch": { "type": "string", "description": "Isolated branch name (evo/P-xxx-<ts>); required for implemented/partial" },
+                "commits": { "type": "array", "items": { "type": "string" }, "description": "Commits on the branch: `<hash> <subject>`" },
+                "impl_dir": { "type": "string", "description": "Absolute path of the isolated worktree" },
+                "tests_run": { "type": "integer", "description": "Tests executed by the gate (0 if the project has none)" },
+                "tests_passed": { "type": "integer", "description": "Tests passed" },
+                "gate_tail": { "type": "string", "maxLength": 2000, "description": "Tail of the gate output (≤2000 chars); name the commands that ran" }
+            },
+            "required": ["proposal_id", "outcome", "summary"]
+        }),
+        risk: RiskLevel::Low,
+        category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: false,
+    }
+}
+
+/// v3 巡检建议（§6）：只在 【巡检】 轮用——只读扫描后把值得看的事项写成建议卡，壳渲染
+/// 「采纳为机会 / 忽略」；无事不调（回 quiet marker）。注册与派发接线在 builtin/mod.rs 与
+/// pipeline.rs，gate.rs 静态表登记 ReadOnly（漏登记会落任意命令档弹卡）
+pub fn suggest_def() -> ToolDef {
+    ToolDef {
+        name: "evolution_suggest".into(),
+        description: "Record one patrol suggestion (巡检建议) as a card the user can adopt as an \
+                       opportunity or dismiss. Use it only in 【巡检】 turns after a read-only \
+                       scan: `title` = what to look at (≤80 chars), `why` = the evidence and \
+                       expected value in product terms (≤400 chars), `ask` = the one-line \
+                       request sent to the coordinator when the user taps 采纳 (optional, \
+                       ≤2000 chars). At most 5 per round. Nothing worth suggesting → do \
+                       not call this tool, reply `[quiet]`"
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "maxLength": SUGGEST_TITLE_CAP, "description": "What to look at, in one line" },
+                "why": { "type": "string", "maxLength": SUGGEST_WHY_CAP, "description": "Evidence and expected value, in product terms (no code identifiers)" },
+                "ask": { "type": "string", "maxLength": SUGGEST_ASK_CAP, "description": "The one-line request to send when the user adopts it (e.g. 先做 O-xxx …)" }
+            },
+            "required": ["title", "why"]
+        }),
+        risk: RiskLevel::Low,
+        category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only: false,
+    }
+}
+
 // ── 执行体 ──────────────────────────────────────────────────────────────────
 
 pub(crate) fn context(
@@ -1333,7 +1516,27 @@ pub(crate) fn context(
             .map(|v| v.iter().any(|s| s == k))
             .unwrap_or(true)
     };
+    // v3 增量模式（§3）：since_round=上一轮 id → opportunities / proposals / decisions 只列
+    // 该轮 startedAt 之后变化的对象（常驻会话每轮不必重读全量）；rounds.jsonl 查不到该轮 →
+    // 回落全量并在开头标注
+    let since_round = str_arg(args, "since_round");
+    let since_ms = since_round
+        .as_deref()
+        .and_then(|rid| round_started_at(&dir, rid));
+    let incremental = since_ms.is_some();
+    // 对象时间戳是否晚于参照轮（全量模式恒 true）
+    let changed = |at: i64| since_ms.is_none_or(|t| at > t);
+    // 增量段首标（opportunities / proposals / decisions 三段各标一次）
+    let inc_line: Option<String> = since_round
+        .as_ref()
+        .filter(|_| incremental)
+        .map(|rid| format!("增量（自 {rid}）；全量请不传 since_round\n"));
     let mut out = String::new();
+    if let Some(rid) = since_round.as_deref().filter(|_| !incremental) {
+        out.push_str(&format!(
+            "(since_round {rid} not found in rounds.jsonl — showing full context)\n"
+        ));
+    }
     if want("config") {
         let raw = fs::read_to_string(dir.join("project.json")).unwrap_or_default();
         out.push_str("## Project config (project.json)\n");
@@ -1389,16 +1592,30 @@ pub(crate) fn context(
     let state = load_state(&dir)?;
     if want("opportunities") {
         out.push_str("\n## Opportunities\n");
-        let active: Vec<&Opportunity> = state
+        if let Some(l) = &inc_line {
+            out.push_str(l);
+        }
+        let all_active: Vec<&Opportunity> = state
             .opportunities
             .iter()
             .filter(|o| !matches!(o.status.as_str(), "rejected" | "archived" | "superseded"))
             .collect();
+        // v3 增量：只列参照轮之后动过的
+        let active: Vec<&Opportunity> = all_active
+            .iter()
+            .copied()
+            .filter(|o| changed(o.updated_at.max(o.created_at)))
+            .collect();
         if active.is_empty() {
-            out.push_str("(none open)\n");
+            out.push_str(if incremental {
+                "(none changed)\n"
+            } else {
+                "(none open)\n"
+            });
         }
-        // v2（§3.2）：confirmed_rounds=0 的先复核——每轮第一件事
-        let to_review: Vec<&str> = active
+        // v2（§3.2）：confirmed_rounds=0 的先复核——每轮第一件事（增量模式下仍看全部未关闭的：
+        // 复核义务不随增量消失，没列出的按 id 读）
+        let to_review: Vec<&str> = all_active
             .iter()
             .filter(|o| o.confirmed_rounds == 0)
             .map(|o| o.id.as_str())
@@ -1422,17 +1639,29 @@ pub(crate) fn context(
                 o.unknowns.len()
             ));
         }
-        let closed = state.opportunities.len() - active.len();
+        let closed = state.opportunities.len() - all_active.len();
         out.push_str(&format!(
             "({closed} rejected/archived/superseded — read by id)\n"
         ));
     }
     if want("proposals") {
         out.push_str("\n## Proposals\n");
-        if state.proposals.is_empty() {
-            out.push_str("(none)\n");
+        if let Some(l) = &inc_line {
+            out.push_str(l);
         }
-        for p in &state.proposals {
+        let proposals: Vec<&Proposal> = state
+            .proposals
+            .iter()
+            .filter(|p| changed(p.updated_at.max(p.created_at)))
+            .collect();
+        if proposals.is_empty() {
+            out.push_str(if incremental {
+                "(none changed)\n"
+            } else {
+                "(none)\n"
+            });
+        }
+        for p in &proposals {
             // v2.1：方向可见性 / 未消化补充 / 评审概要——进 reviewing 前要同时看这三样
             let pending = p
                 .user_comments
@@ -1501,9 +1730,20 @@ pub(crate) fn context(
     let decisions = list_decisions(&dir);
     if want("decisions") {
         out.push_str("\n## Decisions\n");
-        let pending: Vec<&Decision> = decisions.iter().filter(|d| d.status == "pending").collect();
+        if let Some(l) = &inc_line {
+            out.push_str(l);
+        }
+        // v3 增量：新建的 pending 与该轮之后定夺的 resolved 算「变化」
+        let pending: Vec<&Decision> = decisions
+            .iter()
+            .filter(|d| d.status == "pending" && changed(d.created_at))
+            .collect();
         if pending.is_empty() {
-            out.push_str("(no pending decisions)\n");
+            out.push_str(if incremental {
+                "(no pending decisions changed)\n"
+            } else {
+                "(no pending decisions)\n"
+            });
         }
         for d in pending {
             out.push_str(&format!(
@@ -1523,11 +1763,15 @@ pub(crate) fn context(
         }
         let resolved: Vec<&Decision> = decisions
             .iter()
-            .filter(|d| d.status == "resolved")
+            .filter(|d| d.status == "resolved" && changed(d.resolved_at.unwrap_or(d.created_at)))
             .collect();
         out.push_str("\n### Resolved decisions (user's calls — binding)\n");
         if resolved.is_empty() {
-            out.push_str("(none)\n");
+            out.push_str(if incremental {
+                "(none changed)\n"
+            } else {
+                "(none)\n"
+            });
         }
         for d in resolved {
             let r = d.resolution.clone().unwrap_or_default();
@@ -1538,8 +1782,27 @@ pub(crate) fn context(
             out.push_str(&format!("- {} {} → {}\n", d.id, d.title, chosen));
         }
     }
+    // v3 巡检建议（§6）：status=new 的最近 SUGGEST_LIST_CAP 条（采纳/忽略后先掉）；用户点「采纳」
+    // 时壳把 ask 作为 chat 消息发回常驻会话——协调者按线索/指令处理
+    if want("suggestions") {
+        out.push_str("\n## Suggestions (patrol cards, status=new, newest first)\n");
+        let list: Vec<Suggestion> = read_json(&dir.join("suggestions.json"))?.unwrap_or_default();
+        let mut fresh: Vec<&Suggestion> = list.iter().filter(|s| s.status == "new").collect();
+        if fresh.is_empty() {
+            out.push_str("(none)\n");
+        }
+        fresh.reverse();
+        for s in fresh.iter().take(SUGGEST_LIST_CAP) {
+            out.push_str(&format!(
+                "- {} {} — {}\n",
+                s.id,
+                s.title,
+                truncate_chars(&s.why, 160).replace('\n', " ")
+            ));
+        }
+    }
     if want("rounds") {
-        out.push_str("\n## Last rounds (shell log, newest first)\n");
+        out.push_str("\n## Last rounds (shell log, newest first; id = since_round 候选)\n");
         let mut lines: Vec<String> = fs::read_to_string(dir.join("rounds.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -1553,9 +1816,15 @@ pub(crate) fn context(
                 Some(Value::Bool(b)) => format!(" visibleOutcome={b}"),
                 _ => String::new(),
             };
+            // v3：轮 id 进列表（since_round 要用；旧日志无 id 不显）
+            let rid = match v["id"].as_str().filter(|s| !s.is_empty()) {
+                Some(id) => format!("{id} "),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "- [{}] trigger={} outcome={}{} :: {}\n",
+                "- [{}] {}trigger={} outcome={}{} :: {}\n",
                 v["startedAt"],
+                rid,
                 v["trigger"],
                 v["outcome"],
                 visible,
@@ -1772,7 +2041,7 @@ pub(crate) fn opportunity(
         if o.evidence.is_empty() {
             return Err(deny(
                 CODE_ARGS,
-                "evolution_opportunity：evidence 至少 1 条且可核实；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接",
+                "evolution_opportunity：evidence 至少 1 条且可核实；合规形态任一：① 路径:行号（如 src/main.rs:120）② 会话 id（sess_ 开头 8 位 hex）③ http(s):// 链接 ④ user：<用户原话>",
             ));
         }
         let bad: Vec<String> = o
@@ -1921,6 +2190,8 @@ fn title_of(state: &State, id: &str) -> String {
 /// v2 confirm 动作（§3.2）：须给 id；`last_confirmed_round == 当前 roundId` 则幂等直接返回，
 /// 否则 confirmed_rounds += 1。不改 status、不吃预算（复核是义务不是预算）。
 /// 无 project.json（roundId=None）时只累加，不做同轮幂等判断。
+/// v3：创建轮（origin_round）不能确认——两轮确认制要的是真的跨一轮；origin_round 为 None（旧数据/
+/// 无 project.json）跳过
 fn confirm_opportunity(
     dir: &Path,
     state: &mut State,
@@ -1944,6 +2215,16 @@ fn confirm_opportunity(
             o.confirmed_rounds
         )));
     }
+    if let (Some(cur), Some(origin)) = (round_id, o.origin_round.as_deref()) {
+        if cur == origin {
+            return Err(deny(
+                CODE_STATE,
+                format!(
+                    "机会须跨一轮复核（本轮创建的不能本轮确认）：{id} 创建于 {origin}，下一轮再 confirm"
+                ),
+            ));
+        }
+    }
     o.confirmed_rounds += 1;
     o.last_confirmed_round = round_id.map(str::to_string);
     o.updated_at = now_ms();
@@ -1952,6 +2233,90 @@ fn confirm_opportunity(
     Ok(ok_output(format!(
         "已确认机会 {id}（confirmed_rounds={n}{}）",
         if n >= 1 { "，可以升提案" } else { "" }
+    )))
+}
+
+/// v3 巡检建议（§6）：追加一条 status=new 到 `suggestions.json`，带 at / roundId（当前轮，来自
+/// project.json）；每轮 ≤SUGGEST_PER_ROUND_CAP（无 project.json 时不限）。三段字数超限 8002，
+/// 上限 8030。id 按文件内最大序号 +1（壳裁剪旧条目不撞号）
+pub(crate) fn suggest(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = project_dir(workspace, evolution_dir, store)?;
+    let title = str_arg(args, "title").ok_or_else(|| {
+        deny(
+            CODE_ARGS,
+            "evolution_suggest 缺 title（建议看什么，一句话）",
+        )
+    })?;
+    let why = str_arg(args, "why")
+        .ok_or_else(|| deny(CODE_ARGS, "evolution_suggest 缺 why（依据与预期价值）"))?;
+    let ask = str_arg(args, "ask").unwrap_or_default();
+    for (name, value, cap) in [
+        ("title", &title, SUGGEST_TITLE_CAP),
+        ("why", &why, SUGGEST_WHY_CAP),
+        ("ask", &ask, SUGGEST_ASK_CAP),
+    ] {
+        if value.chars().count() > cap {
+            return Err(deny(
+                CODE_ARGS,
+                format!("evolution_suggest：{name} 超过 {cap} 字符，请精简"),
+            ));
+        }
+    }
+    let path = dir.join("suggestions.json");
+    let mut list: Vec<Suggestion> = read_json(&path)?.unwrap_or_default();
+    let round_id = current_round_id(read_project_json(&dir).as_ref());
+    if let Some(rid) = round_id.as_deref() {
+        let made = list
+            .iter()
+            .filter(|s| s.round_id.as_deref() == Some(rid))
+            .count();
+        if made >= SUGGEST_PER_ROUND_CAP {
+            return Err(deny(
+                CODE_STATE,
+                format!("本轮巡检建议已达上限（{SUGGEST_PER_ROUND_CAP} 条/轮），只留最重要的"),
+            ));
+        }
+    }
+    let next = list
+        .iter()
+        .filter_map(|s| s.id.strip_prefix("S-").and_then(|n| n.parse::<u32>().ok()))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let s = Suggestion {
+        id: format!("S-{next:03}"),
+        title,
+        why,
+        ask,
+        at: now_ms(),
+        round_id: round_id.clone(),
+        status: "new".into(),
+    };
+    let id = s.id.clone();
+    list.push(s);
+    let made = round_id
+        .clone()
+        .map(|rid| {
+            list.iter()
+                .filter(|s| s.round_id.as_deref() == Some(rid.as_str()))
+                .count()
+        })
+        .unwrap_or(list.len());
+    let raw = serde_json::to_string_pretty(&list)
+        .map_err(|e| deny(CODE_STATE, format!("巡检建议序列化失败: {e}")))?;
+    write_atomic(&path, &raw)?;
+    Ok(ok_output(format!(
+        "已记录巡检建议 {id}（本轮 {made}{}）",
+        if round_id.is_some() {
+            format!("/{SUGGEST_PER_ROUND_CAP}")
+        } else {
+            String::new()
+        }
     )))
 }
 
@@ -2529,4 +2894,258 @@ pub(crate) fn finish_round(
     Ok(ok_output(
         "本轮已收口：结论与下次唤醒已记录，本回合可以结束（不要再做其它工作）",
     ))
+}
+
+/// v3 §5 实施轮收尾：写 `proposals/<P>/implement.json`（append 历史，带 at/roundId），
+/// implemented/partial 把提案置 implemented（failed/aborted 不改）。校验失败 8002；
+/// 提案不存在或非 final/implemented → 8030（只有定稿提案可实施——壳侧 wake 前已查，
+/// 这里是工具层兜底）
+pub(crate) fn finish_implement(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = project_dir(workspace, evolution_dir, store)?;
+    let pid = str_arg(args, "proposal_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            deny(
+                CODE_ARGS,
+                "evolution_finish_implement 缺 proposal_id（P-xxx）",
+            )
+        })?;
+    let outcome = str_arg(args, "outcome")
+        .ok_or_else(|| deny(CODE_ARGS, "evolution_finish_implement 缺 outcome"))?;
+    if !IMPLEMENT_OUTCOMES.contains(&outcome.as_str()) {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "evolution_finish_implement：未知 outcome「{outcome}」（implemented|partial|failed|aborted）"
+            ),
+        ));
+    }
+    let summary = str_arg(args, "summary").unwrap_or_default();
+    if summary.trim().is_empty() {
+        return Err(deny(
+            CODE_ARGS,
+            "evolution_finish_implement 缺 summary（做了什么 / 还剩什么）",
+        ));
+    }
+    if summary.chars().count() > IMPLEMENT_TEXT_CAP {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_finish_implement：summary 超过 {IMPLEMENT_TEXT_CAP} 字符"),
+        ));
+    }
+    let gate_tail = str_arg(args, "gate_tail").unwrap_or_default();
+    if gate_tail.chars().count() > IMPLEMENT_TEXT_CAP {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_finish_implement：gate_tail 超过 {IMPLEMENT_TEXT_CAP} 字符"),
+        ));
+    }
+    // 做了东西就得说清在哪条分支上；aborted/failed 可以没有
+    let branch = str_arg(args, "branch")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if branch.is_empty() && matches!(outcome.as_str(), "implemented" | "partial") {
+        return Err(deny(
+            CODE_ARGS,
+            "evolution_finish_implement：implemented/partial 须给 branch（隔离分支名）",
+        ));
+    }
+    let tests_run = args.get("tests_run").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let tests_passed = args
+        .get("tests_passed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    if tests_passed > tests_run {
+        return Err(deny(
+            CODE_ARGS,
+            format!("evolution_finish_implement：tests_passed（{tests_passed}）不得大于 tests_run（{tests_run}）"),
+        ));
+    }
+    let mut state = load_state(&dir)?;
+    let idx = state
+        .proposals
+        .iter()
+        .position(|p| p.id == pid)
+        .ok_or_else(|| deny(CODE_STATE, format!("提案 {pid} 不存在")))?;
+    let status = state.proposals[idx].status.clone();
+    if !matches!(status.as_str(), "final" | "implemented") {
+        return Err(deny(
+            CODE_STATE,
+            format!("提案 {pid} 状态为 {status}，只有定稿（final）的提案可实施"),
+        ));
+    }
+    let project = read_project_json(&dir);
+    let now = now_ms();
+    let rec = ImplementRecord {
+        at: now,
+        round_id: current_round_id(project.as_ref()).unwrap_or_default(),
+        outcome: outcome.clone(),
+        summary,
+        branch: branch.clone(),
+        commits: str_list(args, "commits")
+            .unwrap_or_default()
+            .into_iter()
+            .take(IMPLEMENT_COMMITS_CAP)
+            .collect(),
+        impl_dir: str_arg(args, "impl_dir")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        tests_run,
+        tests_passed,
+        gate_tail,
+    };
+    // 证据先落盘再改 state：implement.json 写失败时提案状态不动
+    let pdir = dir.join("proposals").join(&pid);
+    fs::create_dir_all(&pdir).map_err(|e| {
+        deny(
+            CODE_STATE,
+            format!("提案目录创建失败 {}: {e}", pdir.display()),
+        )
+    })?;
+    let path = pdir.join("implement.json");
+    let mut history: Vec<ImplementRecord> = read_json(&path)?.unwrap_or_default();
+    let nth = history.len() + 1;
+    history.push(rec);
+    let body = serde_json::to_string_pretty(&history)
+        .map_err(|e| deny(CODE_STATE, format!("实施记录序列化失败：{e}")))?;
+    write_atomic(&path, &body)?;
+    if matches!(outcome.as_str(), "implemented" | "partial") {
+        state.proposals[idx].status = "implemented".into();
+    }
+    state.proposals[idx].updated_at = now;
+    save_state(&dir, &mut state)?;
+    Ok(ok_output(format!(
+        "实施记录 #{nth} 已落盘（{pid} · {outcome} · 分支 {branch}）；提案状态 {}。本回合可以结束（不要再做其它工作）",
+        state.proposals[idx].status
+    )))
+}
+
+/// v3 `evolution_suggest` 执行体直测：注册（builtin/mod.rs）与派发（pipeline.rs）接线归主线，
+/// 而 ExecOutput / ToolBlock 是 crate 私有类型——集成测试经执行器调不到，只能在本 crate 内验
+#[cfg(test)]
+mod suggest_tests {
+    use super::*;
+
+    /// (项目目录, 进化根, 该项目的进化状态目录)——无 store，目录键走 fallback_key
+    fn setup() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let proj = tempfile::tempdir().expect("proj");
+        let evo = tempfile::tempdir().expect("evo");
+        let dir = project_dir(Some(proj.path()), Some(evo.path()), None).expect("dir");
+        fs::create_dir_all(&dir).expect("mkdir");
+        (proj, evo, dir)
+    }
+
+    fn set_round(dir: &Path, round: &str) {
+        fs::write(
+            dir.join("project.json"),
+            json!({ "activeRoundId": round, "tendency": 3 }).to_string(),
+        )
+        .expect("project.json");
+    }
+
+    fn call(proj: &Path, evo: &Path, args: Value) -> Result<ExecOutput, ToolBlock> {
+        suggest(Some(proj), Some(evo), None, &args)
+    }
+
+    fn sugg(title: &str) -> Value {
+        json!({ "title": title, "why": "用户每天手动导出两次同样的表", "ask": format!("先做 {title}") })
+    }
+
+    fn list(dir: &Path) -> Vec<Suggestion> {
+        read_json(&dir.join("suggestions.json"))
+            .expect("read")
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn suggest_appends_with_round_id_and_caps_per_round() {
+        let (proj, evo, dir) = setup();
+        // 无 project.json（roundId=None）：不限，roundId 落 null
+        let out = call(proj.path(), evo.path(), sugg("导出模板")).expect("ok");
+        assert!(
+            out.summary.starts_with("已记录巡检建议 S-001"),
+            "{}",
+            out.summary
+        );
+        let l = list(&dir);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].status, "new");
+        assert!(l[0].round_id.is_none());
+        assert!(l[0].at > 0);
+        assert_eq!(l[0].ask, "先做 导出模板");
+        // r1：5 条凑满上限，第 6 条 8030 且不落盘
+        set_round(&dir, "r1");
+        for i in 0..5 {
+            let out = call(proj.path(), evo.path(), sugg(&format!("r1-{i}"))).expect("ok");
+            let expect = format!("本轮 {}/5", i + 1);
+            assert!(out.summary.contains(&expect), "{}", out.summary);
+        }
+        let err = call(proj.path(), evo.path(), sugg("over")).unwrap_err();
+        assert_eq!(err.code, CODE_STATE);
+        assert!(
+            err.message.contains("本轮巡检建议已达上限"),
+            "{}",
+            err.message
+        );
+        assert_eq!(list(&dir).len(), 6, "超限不落盘");
+        // 新轮重新计；id 接最大序号不回退
+        set_round(&dir, "r2");
+        let out = call(proj.path(), evo.path(), sugg("r2")).expect("ok");
+        assert!(out.summary.contains("S-007"), "{}", out.summary);
+        assert!(out.summary.contains("本轮 1/5"), "{}", out.summary);
+        let l = list(&dir);
+        let r1 = l
+            .iter()
+            .filter(|s| s.round_id.as_deref() == Some("r1"))
+            .count();
+        assert_eq!(r1, 5);
+        assert_eq!(l.last().unwrap().round_id.as_deref(), Some("r2"));
+        // 壳裁剪旧条目后序号仍递增（不撞号）
+        let trimmed = serde_json::to_string_pretty(&l[6..]).unwrap();
+        fs::write(dir.join("suggestions.json"), trimmed).unwrap();
+        let out = call(proj.path(), evo.path(), sugg("after-trim")).expect("ok");
+        assert!(out.summary.contains("S-008"), "{}", out.summary);
+        assert_eq!(list(&dir)[0].id, "S-007");
+    }
+
+    #[test]
+    fn suggest_validates_args_and_declares_readonly() {
+        let (proj, evo, _dir) = setup();
+        let e = |v: Value| call(proj.path(), evo.path(), v).unwrap_err();
+        assert_eq!(e(json!({ "why": "w" })).code, CODE_ARGS, "缺 title");
+        assert_eq!(e(json!({ "title": "t" })).code, CODE_ARGS, "缺 why");
+        assert_eq!(
+            e(json!({ "title": "   ", "why": "w" })).code,
+            CODE_ARGS,
+            "空白 title"
+        );
+        assert_eq!(
+            e(json!({ "title": "x".repeat(81), "why": "w" })).code,
+            CODE_ARGS
+        );
+        assert_eq!(
+            e(json!({ "title": "t", "why": "x".repeat(401) })).code,
+            CODE_ARGS
+        );
+        assert_eq!(
+            e(json!({ "title": "t", "why": "w", "ask": "a".repeat(2001) })).code,
+            CODE_ARGS
+        );
+        // def 口径：ReadOnly 类别——gate.rs 静态表须同名登记，否则落任意命令档弹卡
+        let d = suggest_def();
+        assert_eq!(d.name, "evolution_suggest");
+        assert!(matches!(
+            d.category,
+            bbrt_sec::gate::ActionCategory::ReadOnly
+        ));
+        assert!(!d.read_only);
+    }
 }

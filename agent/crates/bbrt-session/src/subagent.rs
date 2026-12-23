@@ -196,6 +196,9 @@ pub struct ProbeCtx {
     /// 无人值守随主会话继承（2026-12-18 拍板）：需审批的操作在执行前按 check
     /// 自动拒绝——子 agent 没有审批卡可弹，不拒就等于免审直跑
     pub unattended: bool,
+    /// D57 v3 §5：实施轮（Scene::EvolutionImplement）的子 agent 保留 evolution_context
+    /// 与 evolution_finish_implement；其余场景子 agent 一律剔除 evolution_*
+    pub evolution_tools: bool,
 }
 
 /// 只读调查（explorer）的任务约束段：工具面已剔除写工具（硬边界），这里补
@@ -377,8 +380,16 @@ pub fn run_probe(
         .into_iter()
         .filter(|s| !main_only.contains(&s.name.as_str()))
         // D57：进化业务状态只由项目负责人读写（子 agent 只研究、回报；evolution_*
-        // 即使在进化会话里也不进子 agent 工具面，与 spawn_subagents 同口径）
-        .filter(|s| !s.name.starts_with("evolution_"))
+        // 即使在进化会话里也不进子 agent 工具面，与 spawn_subagents 同口径）。
+        // v3 §5 例外：实施轮保留 evolution_context 与 finish_implement（见 ProbeCtx）
+        .filter(|s| {
+            !s.name.starts_with("evolution_")
+                || (ctx.evolution_tools
+                    && matches!(
+                        s.name.as_str(),
+                        "evolution_context" | "evolution_finish_implement"
+                    ))
+        })
         .filter(|s| {
             if spec.kind == KIND_EXPLORER {
                 s.name == "run_command" || ctx.tools.tool_read_only(&s.name)
@@ -979,6 +990,7 @@ pub fn fanout_probes(
             thinking: env.thinking,
             hooks: env.hooks.as_ref().map(|h| std::sync::Arc::clone(h)),
             unattended: env.unattended,
+            evolution_tools: env.evolution_tools,
         };
         let tx = tx.clone();
         let sink = Arc::clone(&sink);
@@ -1085,6 +1097,8 @@ pub struct FanoutEnv<'a> {
     pub hooks: Option<std::sync::Arc<crate::hooks::HookSys>>,
     /// 主会话无人值守（子 agent 继承：需审批的操作自动拒绝）
     pub unattended: bool,
+    /// D57 v3 §5：主会话为实施轮时子 agent 保留两件 evolution 工具（随 ProbeCtx）
+    pub evolution_tools: bool,
 }
 
 /// join 收口：协议事件 + WAL + 摘要文本（主上下文回填用）
