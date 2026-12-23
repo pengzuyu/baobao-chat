@@ -7,14 +7,16 @@
  *   cancelled 折进「已结束」再折一层）/ 助手对话（底部常驻会话流）
  * - 事项卡：priority 小标 + 标题 + 三维状态（stage · runState · outcome）+ 四格流水线（调研·方案·实施·验证）
  *   + 一句话 summary + nextStep + 最近进展（运行中任务取最近 5 条）+ 动作条；点标题进事项详情抽屉
+ * - 批量调整（M5）：事项卡左上 checkbox 多选（已终态 done/accepted/cancelled 不可选）→ 顶部「已选 N 项」
+ *   工具条（暂停 / 恢复 / 关闭 / 取消选择）→ 逐个调已有的 project_issue_* 指令，完成后重拉事项
  * - 数据：project_issues（v5 全量事项，契约 §2；命令不存在时回落 evolution_get 的 issues）
  * - 底部对话流 = residentSessionId 当普通 agent 会话
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Alert, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
+import { Alert, Checkbox, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { Check, ChevronDown, ChevronRight, Pause, Play, Send, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Pause, Play, Power, Send, Zap } from 'lucide-react';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
 import { useAgentStore } from '../../store/agent';
@@ -43,11 +45,13 @@ import { EvolutionIssueDrawer } from './EvolutionIssueDrawer';
 import { EvolutionOpportunityDrawer } from './EvolutionOpportunityDrawer';
 import { IssueActionBar } from './IssueActionBar';
 import {
+  TERMINAL_STAGES,
   V5_ACTION_TEXT,
   issueZone,
   stateLine,
   vmFromIssueView,
   vmFromProjectIssue,
+  type BulkAction,
   type IssueVM,
   type IssueV5Action,
 } from './issue';
@@ -385,10 +389,14 @@ function useRecentProgress(workspaceId: string, taskId: string | null): ProjectP
   return lines;
 }
 
-function IssueCard({ workspaceId, vm, busy, proposal, onOpen, onAction, onV5 }: {
+function IssueCard({ workspaceId, vm, busy, selectable, selected, onToggleSelect, proposal, onOpen, onAction, onV5 }: {
   workspaceId: string;
   vm: IssueVM;
   busy: boolean;
+  /** 可选：v5 且未到终态（done/accepted/cancelled）；否则 checkbox 置灰 */
+  selectable: boolean;
+  selected: boolean;
+  onToggleSelect: () => void;
   /** done 且挂提案时补实施信息（分支/测试数） */
   proposal?: ProposalMeta;
   onOpen: () => void;
@@ -403,6 +411,14 @@ function IssueCard({ workspaceId, vm, busy, proposal, onOpen, onAction, onV5 }: 
       style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px' }}
     >
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
+        <div style={{ flexShrink: 0, alignSelf: 'center' }} title={selectable ? '加入批量调整' : '已结束的事不能批量调整'}>
+          <Checkbox
+            checked={selected}
+            disabled={!selectable}
+            onChange={onToggleSelect}
+            data-testid={`evolution-bulk-check-${vm.id}`}
+          />
+        </div>
         {vm.priority === 'high' ? (
           <Tag color="red" style={{ marginInlineEnd: 0, flexShrink: 0 }} data-testid={`evolution-issue-priority-${vm.id}`}>高</Tag>
         ) : null}
@@ -468,6 +484,39 @@ function IssueZone({ title, testId, issues, empty, render }: {
         </Space>
       )}
     </Card>
+  );
+}
+
+/** 批量调整工具条（M5）：选中后出现，三个批量指令 + 取消选择 */
+function BulkBar({ count, busy, onAct, onClear }: {
+  count: number;
+  busy: boolean;
+  onAct: (a: BulkAction) => void;
+  onClear: () => void;
+}) {
+  return (
+    <div
+      data-testid="evolution-bulk-bar"
+      style={{ border: '1px solid rgba(127,127,127,0.25)', borderRadius: 10, padding: '6px 14px', marginBottom: 10, display: 'flex', alignItems: 'center', gap: 8 }}
+    >
+      <Typography.Text strong data-testid="evolution-bulk-count">已选 {count} 项</Typography.Text>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>指令逐项发给负责人</Typography.Text>
+      <div style={{ flex: 1 }} />
+      <Space size={4} wrap>
+        <Button size="small" variant="secondary" icon={<Pause size={13} />} disabled={busy} onClick={() => onAct('pause')} data-testid="evolution-bulk-pause">
+          暂停
+        </Button>
+        <Button size="small" variant="secondary" icon={<Play size={13} />} disabled={busy} onClick={() => onAct('resume')} data-testid="evolution-bulk-resume">
+          恢复
+        </Button>
+        <Button size="small" variant="secondary" danger icon={<Power size={13} />} disabled={busy} onClick={() => onAct('close')} data-testid="evolution-bulk-close">
+          关闭
+        </Button>
+        <Button size="small" variant="text" disabled={busy} onClick={onClear} data-testid="evolution-bulk-clear">
+          取消选择
+        </Button>
+      </Space>
+    </div>
   );
 }
 
@@ -604,6 +653,8 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const [adjustFor, setAdjustFor] = useState<{ issue: IssueVM; taskId: string } | null>(null);
   const [adjustText, setAdjustText] = useState('');
   const [adjustError, setAdjustError] = useState<string | null>(null);
+  // M5 批量调整：选中事项的 id（只存 id，事项消失/进终态时自动落选）
+  const [picked, setPicked] = useState<string[]>([]);
 
   const p = detail.project;
   const running = p.status === 'running' || p.status === 'initializing';
@@ -671,6 +722,19 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const done = issues.filter((i) => issueZone(i) === 'done');
   const ended = issues.filter((i) => issueZone(i) === 'ended');
   const detailVM = detailId ? issues.find((i) => i.id === detailId) ?? null : null;
+  const selectableOf = (i: IssueVM) => i.v5 && !TERMINAL_STAGES.has(i.stage);
+  const pickedVms = useMemo(() => issues.filter((i) => picked.includes(i.id) && selectableOf(i)), [issues, picked]);
+
+  // 选中项绣在 project_issues 上：重拉后消失或进终态的就自动落选
+  useEffect(() => {
+    setPicked((prev) => {
+      const next = prev.filter((id) => issues.some((i) => i.id === id && selectableOf(i)));
+      return next.length === prev.length ? prev : next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [issues]);
+
+  const togglePick = (id: string) => setPicked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
   /** 关联下钻（v4 对象）：机会→抽屉，提案→提案页，决策→决策页 */
   const openLinked = (i: IssueVM) => {
@@ -733,6 +797,28 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
     }
   };
 
+  /** M5 批量调整：逐个调已有的 project_issue_* 指令（不新增命令），失败逐项提示，完成后清选并重拉 */
+  const runBulk = async (a: BulkAction) => {
+    const ids = pickedVms.map((i) => i.id);
+    if (!ids.length) return;
+    const send = a === 'pause' ? projectIssuePause : a === 'resume' ? projectIssueResume : projectIssueClose;
+    setBusy(true);
+    setError(null);
+    let ok = 0;
+    for (const id of ids) {
+      try {
+        await send(p.workspaceId, id);
+        ok += 1;
+      } catch (e) {
+        message.error(`${id} ${V5_ACTION_TEXT[a]}失败：${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    setBusy(false);
+    setPicked([]);
+    if (ok) message.success(`已发送 ${ok} 条指令`);
+    await reloadIssues();
+  };
+
   const submitAdjust = async () => {
     if (!adjustFor) return;
     const t = adjustText.trim();
@@ -760,6 +846,9 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
       workspaceId={p.workspaceId}
       vm={i}
       busy={busy}
+      selectable={selectableOf(i)}
+      selected={picked.includes(i.id)}
+      onToggleSelect={() => togglePick(i.id)}
       proposal={i.refs.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined}
       onOpen={() => setDetailId(i.id)}
       onAction={onIssueAction(i)}
@@ -810,6 +899,10 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
       ) : null}
 
       {suggestions.length ? <SuggestionBar workspaceId={p.workspaceId} suggestions={suggestions} /> : null}
+
+      {pickedVms.length ? (
+        <BulkBar count={pickedVms.length} busy={busy} onAct={(a) => void runBulk(a)} onClear={() => setPicked([])} />
+      ) : null}
 
       <div data-testid="evolution-issues">
         <IssueZone

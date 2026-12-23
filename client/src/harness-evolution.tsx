@@ -6,6 +6,7 @@
  * v2.2：提案全景漏斗四列/成本区与预算覆盖（maxNewOpportunitiesPerRound 数字/null）/证据列/运行中进度行/记录页跳过·成果·token 小标。
  * v3（契约 §4 §6）：S13 dashboard（状态条文案/机会卡抽屉+证据芯片/对话流 history+直播/输入调 evolution_chat）/
  * S14 采纳并实施调 evolution_implement + implemented 态/S15 巡检建议条采纳·忽略/S12h 巡检间隔。
+ * v5 批量调整（M5）：S18 多选工具条/计数/批量暂停逐项指令/终态不可选/取消选择。
  * 跑法：node out/build-harness.mjs src/harness-evolution.tsx out/harness-evolution.js &&
  *       node out/cdp-run-nofreeze.mjs "$PWD/out/harness-evolution.html" 120
  */
@@ -38,6 +39,11 @@ async function waitFor(cond: () => boolean, ms = 8000) {
   }
   return true;
 }
+/**
+ * 慢等待上限（S13d 系列专用）：这些断言都跟在「点一下后等壳重拉事项/抽屉」之后，
+ * 机器被并行构建压满时 4s 不够（S13d6 就是因此偶发超时），统一给 12s。
+ */
+const SLOW_MS = 12000;
 let pass = 0;
 let fail = 0;
 function check(name: string, ok: boolean, extra?: unknown) {
@@ -844,14 +850,14 @@ function Harness() {
       check('S13c3 研究笔记（research）', (document.querySelector('[data-testid="evolution-opp-research"]')?.textContent ?? '').includes('62%'));
       resetCalls();
       (document.querySelector('[data-testid="evolution-opp-do-now"]') as HTMLElement | null)?.click();
-      await waitFor(() => callsOf('evolution_chat').length >= 1, 4000);
+      await waitFor(() => callsOf('evolution_chat').length >= 1, SLOW_MS);
       const chat1 = callsOf('evolution_chat')[0];
       check('S13d 「现在就做」=chat「先做 O-001」', chat1?.args.workspaceId === 'ws-1' && chat1?.args.text === '先做 O-001', chat1?.args);
-      await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, 12000);
+      await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, SLOW_MS);
       check('S13d2 发送后抽屉关闭', !document.querySelector('[data-testid="evolution-opp-problem"]'));
       // 补充：弹输入 → chat「补充 O-xxx：…」
       await openOpportunityOf('O-001');
-      await waitFor(() => document.querySelector('[data-testid="evolution-opp-supplement"]') !== null, 12000);
+      await waitFor(() => document.querySelector('[data-testid="evolution-opp-supplement"]') !== null, SLOW_MS);
       (document.querySelector('[data-testid="evolution-opp-supplement"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-supplement-input"]') !== null);
       const sup = document.querySelector('[data-testid="evolution-opp-supplement-input"]') as HTMLTextAreaElement | null;
@@ -863,21 +869,21 @@ function Harness() {
       await sleep(100);
       resetCalls();
       (document.querySelector('[data-testid="evolution-opp-supplement-ok"]') as HTMLElement | null)?.click();
-      await waitFor(() => callsOf('evolution_chat').length >= 1, 4000);
+      await waitFor(() => callsOf('evolution_chat').length >= 1, SLOW_MS);
       const chat2 = callsOf('evolution_chat')[0];
       check('S13d3 「补充」=chat「补充 O-001：…」', chat2?.args.text === '补充 O-001：失效要走写路径触发', chat2?.args);
-      await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, 12000);
+      await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, SLOW_MS);
       // 不要这个：空理由被拦 → 填理由 → evolution_reject_opportunity → 事项进「已结束」
       await openIssueDetail('O-001');
       await waitFor(() => document.querySelector('[data-testid="evolution-issue-link-opportunity"]') !== null, 4000);
       (document.querySelector('[data-testid="evolution-issue-link-opportunity"]') as HTMLElement | null)?.click();
-      await waitFor(() => document.querySelector('[data-testid="evolution-opp-reject"]') !== null, 12000);
+      await waitFor(() => document.querySelector('[data-testid="evolution-opp-reject"]') !== null, SLOW_MS);
       (document.querySelector('[data-testid="evolution-opp-reject"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-reject-reason"]') !== null);
       resetCalls();
       (document.querySelector('[data-testid="evolution-opp-reject-ok"]') as HTMLElement | null)?.click();
       const rejectModal = () => document.querySelector('[data-testid="evolution-opp-reject-ok"]')?.closest('.ant-modal')?.textContent ?? '';
-      await waitFor(() => rejectModal().includes('请写一下理由'), 4000);
+      await waitFor(() => rejectModal().includes('请写一下理由'), SLOW_MS);
       check('S13d4 「不要这个」空理由被拦', callsOf('evolution_reject_opportunity').length === 0 && rejectModal().includes('请写一下理由'), { calls: callsOf('evolution_reject_opportunity').length, modal: rejectModal().slice(0, 100) });
       const rr = document.querySelector('[data-testid="evolution-opp-reject-reason"]') as HTMLTextAreaElement | null;
       if (rr) {
@@ -887,10 +893,10 @@ function Harness() {
       }
       await sleep(100);
       (document.querySelector('[data-testid="evolution-opp-reject-ok"]') as HTMLElement | null)?.click();
-      await waitFor(() => callsOf('evolution_reject_opportunity').length >= 1, 4000);
+      await waitFor(() => callsOf('evolution_reject_opportunity').length >= 1, SLOW_MS);
       const ro = callsOf('evolution_reject_opportunity')[0];
       check('S13d5 evolution_reject_opportunity 参数=契约', ro?.args.workspaceId === 'ws-1' && ro?.args.opportunityId === 'O-001' && ro?.args.reason === '缓存层已由中间件提供', ro?.args);
-      await waitFor(() => (document.querySelector('[data-testid="evolution-zone-done"]')?.textContent ?? '').includes('已结束 1'), 4000);
+      await waitFor(() => (document.querySelector('[data-testid="evolution-zone-done"]')?.textContent ?? '').includes('已结束 1'), SLOW_MS);
       check('S13d6 否决后机会事项移出「正在推进」、计入已结束', !document.querySelector('[data-testid="evolution-issue-O-001"]') && (document.querySelector('[data-testid="evolution-zone-done"]')?.textContent ?? '').includes('已结束 1'), document.querySelector('[data-testid="evolution-zone-done"]')?.textContent);
       // 对话流：直播（history 拉取已在 S13a0 断言）
       await waitFor(() => (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('已派调查 agent'), 4000);
@@ -972,6 +978,47 @@ function Harness() {
       check('S15c 忽略 → evolution_suggest_decide(ws-1, S-003, ignore)', si?.args.workspaceId === 'ws-1' && si?.args.id === 'S-003' && si?.args.action === 'ignore', si?.args);
       await waitFor(() => (document.querySelector('[data-testid="evolution-suggest-S-003"]')?.textContent ?? '').includes('已忽略'), 4000);
       check('S15c2 行变「已忽略」、条头 0 条（已处理）', (document.querySelector('[data-testid="evolution-suggest-bar"]')?.textContent ?? '').includes('0 条'));
+
+      // S18 v5 批量调整事项（M5）：多选工具条 + 逐个 project_issue_* 指令 + 终态不可选
+      nav('/agent/evolution/ws-1?tab=overview');
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-D-001"]') !== null, SLOW_MS);
+      check('S18a 未选中时不出批量工具条', !document.querySelector('[data-testid="evolution-bulk-bar"]'));
+      // 已终态（P-000 stage=done）不可选
+      await waitFor(() => document.querySelector('[data-testid="evolution-done-toggle"]') !== null, SLOW_MS);
+      (document.querySelector('[data-testid="evolution-done-toggle"]') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-bulk-check-P-000"]') !== null, SLOW_MS);
+      const cbDone = document.querySelector('[data-testid="evolution-bulk-check-P-000"]') as HTMLInputElement | null;
+      check('S18b 已终态事项（P-000 已完成）的 checkbox 不可选', !!cbDone && cbDone.disabled === true, cbDone?.disabled);
+      resetCalls();
+      cbDone?.click();
+      await sleep(200);
+      check('S18b2 点终态 checkbox 选不上（不出工具条）', !document.querySelector('[data-testid="evolution-bulk-bar"]'));
+      // 选中两项 → 工具条 + 计数
+      (document.querySelector('[data-testid="evolution-bulk-check-D-001"]') as HTMLElement | null)?.click();
+      await waitFor(() => (document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '').includes('已选 1 项'), 4000);
+      (document.querySelector('[data-testid="evolution-bulk-check-I-002"]') as HTMLElement | null)?.click();
+      await waitFor(() => (document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '').includes('已选 2 项'), 4000);
+      const bulkText = document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '';
+      check('S18c 选中 2 项出工具条与计数（暂停/恢复/关闭/取消选择）', bulkText.includes('已选 2 项') && bulkText.includes('暂停') && bulkText.includes('恢复') && bulkText.includes('关闭') && bulkText.includes('取消选择'), bulkText);
+      // 批量暂停 = 逐项调 project_issue_pause
+      resetCalls();
+      (document.querySelector('[data-testid="evolution-bulk-pause"]') as HTMLElement | null)?.click();
+      await waitFor(() => callsOf('project_issue_pause').length >= 2, SLOW_MS);
+      const bp = callsOf('project_issue_pause');
+      check(
+        'S18d 批量暂停逐项调 project_issue_pause（2 次，D-001/I-002）',
+        bp.length === 2 && bp.every((c) => c.args.workspaceId === 'ws-1') && ['D-001', 'I-002'].every((id) => bp.some((c) => c.args.issueId === id)),
+        bp.map((c) => c.args),
+      );
+      await waitFor(() => !document.querySelector('[data-testid="evolution-bulk-bar"]'), SLOW_MS);
+      check('S18e 执行后清空选择、工具条消失', !document.querySelector('[data-testid="evolution-bulk-bar"]'));
+      // 再选一项 → 取消选择钮清空（不发任何指令）
+      resetCalls();
+      (document.querySelector('[data-testid="evolution-bulk-check-I-002"]') as HTMLElement | null)?.click();
+      await waitFor(() => (document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '').includes('已选 1 项'), SLOW_MS);
+      (document.querySelector('[data-testid="evolution-bulk-clear"]') as HTMLElement | null)?.click();
+      await waitFor(() => !document.querySelector('[data-testid="evolution-bulk-bar"]'), 4000);
+      check('S18f 「取消选择」清空工具条且不发指令', !document.querySelector('[data-testid="evolution-bulk-bar"]') && callsOf('project_issue_pause').length === 0, callsOf('project_issue_pause').length);
 
       // S12r v2.2 进化记录：er-3 precheck 显「跳过」标；er-1 显「✓ 成果」+ token；er-2 显「• 无成果」
       nav('/agent/evolution/ws-1?tab=rounds');

@@ -106,6 +106,9 @@ export const V5_ACTION_TEXT: Record<IssueV5Action, string> = {
   adjust: '补充要求',
 };
 
+/** 批量调整（M5）：三个批量指令 = 对每个选中项各调一次对应的 project_issue_* */
+export type BulkAction = 'pause' | 'resume' | 'close';
+
 export interface IssueVM {
   id: string;
   title: string;
