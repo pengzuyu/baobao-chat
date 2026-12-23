@@ -56,6 +56,23 @@ rm -rf "$PKG"
 mkdir -p "$PKG/images" "$PKG/chart" "$PKG/deps"
 
 cp "$OUT/images/bbc-app-$VER.tar.gz" "$OUT/images/web-$VER.tar.gz" "$PKG/images/"
+
+# ---- 镜像指纹（防「私服没收到镜像、节点从别处拿到坏镜像」的白屏复发；2026-12-21 教训）----
+# config digest 直接从 tar 的 manifest.json 取，不依赖本机 docker 里是否还留着镜像。
+img_digest() {
+  tar -xzOf "$1" manifest.json | node -e '
+    let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+      const m = JSON.parse(s)[0] || {};
+      process.stdout.write(String(m.Config || "").replace(/^blobs\//, ""));
+    });'
+}
+{
+  echo "# 本包镜像指纹（config digest = 推私服后 \`docker image inspect --format '{{.Id}}'\` 的值）"
+  echo "# 升级时逐项核对：对不上说明私服/节点拿到的不是这份包里的镜像——2026-12-21 内网白屏"
+  echo "# 就是推送没落库、节点从缓存源拿到坏镜像，而 pod 状态与探针全绿。"
+  echo "bbc-app:$VER  $(img_digest "$OUT/images/bbc-app-$VER.tar.gz")"
+  echo "web:$VER      $(img_digest "$OUT/images/web-$VER.tar.gz")"
+} > "$PKG/EXPECTED-IMAGES.txt"
 # OIDC 密钥生成脚本随包（INSTALL 的「后续启用 OIDC」段直接 bash gen-oidc-key.sh）
 cp "$ROOT/scripts/release/gen-oidc-key.sh" "$PKG/"
 chmod +x "$PKG/gen-oidc-key.sh"
@@ -298,8 +315,36 @@ kubectl -n baobao-chat rollout status deploy/bbc-app
 
 ## 升级（后续版本）
 
+数据与凭据全部保留；迁移由 migrateJob（helm hook）自动重跑，幂等。**三步都要做完**，
+其中第 1、3 步是 2026-12-21 内网白屏（官网打不开、pod 却全绿）的补丁。
+
+### 1. 镜像入私服 —— 必须核对「私服真的收下了」
+
 \`\`\`bash
-# 新版本包内：镜像 load + push 私服（同步骤 1）后：
+docker load -i images/bbc-app-$VER.tar.gz
+docker load -i images/web-$VER.tar.gz
+docker tag baobaochat/bbc-app:$VER $REGISTRY/bbc-app:$VER
+docker tag baobaochat/web:$VER     $REGISTRY/web:$VER
+docker push $REGISTRY/bbc-app:$VER
+docker push $REGISTRY/web:$VER
+\`\`\`
+
+⚠ 推送成功不等于落库。上次就是这步静默失败（私服里没有 manifest/blobs），节点从镜像
+加速缓存拿到一份 assets 缺失的坏镜像——pod Running、探针全绿、/api 正常，只有打开网页白屏。
+所以推完立刻回读核对指纹（\`EXPECTED-IMAGES.txt\` 是打包时从 tar 里取的 config digest）：
+
+\`\`\`bash
+docker pull $REGISTRY/bbc-app:$VER
+docker pull $REGISTRY/web:$VER
+docker image inspect --format '{{.Id}}' $REGISTRY/bbc-app:$VER   # 须 = EXPECTED-IMAGES.txt 的 bbc-app:$VER
+docker image inspect --format '{{.Id}}' $REGISTRY/web:$VER       # 须 = EXPECTED-IMAGES.txt 的 web:$VER
+\`\`\`
+
+对不上就停下排查（是否 login 到 8182、是否推去了别的私服、磁盘是否满），不要继续 rollout。
+
+### 2. 应用与接入层滚动
+
+\`\`\`bash
 # ⚠ 保数据升级必须 --reuse-values：包内 values 每次打包都重新随机生成 PG/JWT/S3 凭据，
 #   带 -f values-k8s.example.yaml 升级会把线上凭据覆盖掉（应用连不上库）。
 #   包内 values 只用于「从零重装」；需要新增配置项时用 --set 逐项追加。
@@ -307,10 +352,37 @@ helm -n baobao-chat upgrade bbc chart/$CHART_NAME.tgz \\
   --reuse-values \\
   --set global.imageTag=$VER
 kubectl -n baobao-chat rollout status deploy/bbc-app
-# 接入层镜像更新（官网或接入层 nginx 配置变更时必做）
+
+# 接入层（官网 + 入口代理 + 更新源）：本次版本有接入层改动，必做
 kubectl -n baobao-chat set image deploy/bbc-web web=$REGISTRY/web:$VER
 kubectl -n baobao-chat rollout status deploy/bbc-web
 \`\`\`
+
+> 每个版本镜像 tag 唯一，正常会拉新；万一某次复用了旧 tag，节点因
+> \`imagePullPolicy: IfNotPresent\` 会用旧层，须 \`kubectl -n baobao-chat rollout restart deploy/bbc-web\` 强拉。
+
+### 3. 升级后三项验证（缺一项都可能白屏而不自知）
+
+\`\`\`bash
+# ① pod 跑的真是这份镜像：imageID 的 config digest 与 EXPECTED-IMAGES.txt 一致
+kubectl -n baobao-chat get pod -l app.kubernetes.io/name=bbc-app -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\\n"}'
+kubectl -n baobao-chat get pod -l app.kubernetes.io/name=bbc-web  -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\\n"}'
+
+# ② 接入层静态资源真的在里面
+POD=\$(kubectl -n baobao-chat get pod -l app.kubernetes.io/name=bbc-web -o jsonpath='{.items[0].metadata.name}')
+kubectl -n baobao-chat exec \$POD -- ls /usr/share/nginx/html/assets
+
+# ③ 按浏览器视角自测一次：须 200 + application/javascript（回 404 或 text/html 都是静态资源不对）
+JS=\$(kubectl -n baobao-chat exec \$POD -- sh -c 'grep -o "/assets/[^\\"]*\\.js" /usr/share/nginx/html/index.html | head -1')
+echo "自测资源：\$JS"
+curl -sI "http://$NODE_IP:30808\$JS" | head -5
+curl -s  "http://$NODE_IP:30808\$JS" | head -c 80; echo
+\`\`\`
+
+> 本版（≥0.1.74）接入层 nginx 把 \`/assets/\` 单独摘出、缺文件直接回 404（旧镜像会 SPA
+> fallback 成 200 text/html 的假白屏）。因此「/assets/*.js 回 404」= 镜像内容不对，
+> 不是路由问题。
+> \`curl /healthz\` 只证明 app 活着，**不证明官网可用**；上面第 ③ 步才是官网可用的判据。
 
 > migrateJob 是 helm hook：升级时自动重跑（迁移脚本幂等）。
 > 回滚：\`helm -n baobao-chat rollback bbc\`（超出迁移窗口需恢复数据备份）。

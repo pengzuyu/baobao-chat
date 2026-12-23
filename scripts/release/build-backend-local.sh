@@ -93,6 +93,20 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "k8s" ]; then
   cp -R website/dist/. "$BUILD_DIR/website-dist/"
   cp deploy/k8s/baobao-chat/web-image/Dockerfile deploy/k8s/baobao-chat/web-image/nginx.conf "$BUILD_DIR/"
   docker buildx build --platform linux/amd64 --load -t "baobaochat/web:$VER" "$BUILD_DIR"
+  # 自检（2026-12-21 白屏教训）：镜像里必须真有 index.html 与它引用的每个 /assets/ 文件，
+  # 缺一个就会在浏览器里静默白屏、而所有健康信号全绿。检查不过直接阻断出包。
+  docker run --rm --entrypoint sh "baobaochat/web:$VER" -c '
+    set -e
+    cd /usr/share/nginx/html
+    [ -s index.html ] || { echo "[自检] index.html 缺失" >&2; exit 1; }
+    miss=0
+    for r in $(grep -o "/assets/[^\"'"'"']*" index.html); do
+      [ -s ".$r" ] || { echo "[自检] index.html 引用了但镜像里没有：$r" >&2; miss=1; }
+    done
+    [ -s favicon.png ] || { echo "[自检] favicon.png 缺失" >&2; miss=1; }
+    [ "$miss" = 0 ] || exit 1
+    nginx -t -q
+  ' || { echo "[build-backend-local] 接入层镜像自检失败（静态资源不全或 nginx 配置不合法），已阻断出包" >&2; exit 1; }
   docker save "baobaochat/web:$VER" | gzip > "dist/images/web-$VER.tar.gz"
   rm -rf "$BUILD_DIR"
 
