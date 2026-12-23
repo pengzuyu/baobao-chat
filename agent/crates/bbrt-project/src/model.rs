@@ -53,36 +53,9 @@ pub fn looks_like_model_ref(text: &str) -> bool {
     matches!(rest.split_once(':'), Some((id, model)) if !id.is_empty() && !model.is_empty())
 }
 
-/// 场景段的「执行模型池」说明：档位→用途，模型引用怎么写、不填怎么办。
-pub fn dispatch_note() -> String {
-    let lines = PROFILES
-        .iter()
-        .map(|p| format!("- {}（{}）：{}", p.id, p.label, p.usage))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "\n\nExecution models: spawn_subagents accepts an optional `model` per task \
-         (a model ref `p:<provider-id>:<model-name>` exactly as listed in the 【执行模型池】 \
-         block of your first message). Pick the cheapest profile that can do the job — \
-         already-decided coding, test writing and summarizing are `fast` work; open-ended \
-         investigation is `balanced`; architecture trade-offs and hard root-cause analysis \
-         are `strong`; an independent review should use `review` (a different model than the \
-         implementer's). Leave `model` unset to follow the session model; never invent a ref \
-         that the block does not list.\n{lines}"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn profiles_cover_the_four_ids_in_order() {
-        let ids: Vec<&str> = PROFILES.iter().map(|p| p.id).collect();
-        assert_eq!(ids, vec!["strong", "balanced", "fast", "review"]);
-        assert!(profile("fast").is_some());
-        assert!(profile("turbo").is_none());
-    }
 
     #[test]
     fn model_ref_shape_is_checked_not_guessed() {
@@ -93,14 +66,4 @@ mod tests {
         assert!(!looks_like_model_ref(""));
     }
 
-    #[test]
-    fn dispatch_note_names_every_profile_and_the_ref_shape() {
-        let note = dispatch_note();
-        for p in PROFILES {
-            assert!(note.contains(p.id), "缺少档位 {}", p.id);
-            assert!(note.contains(p.usage), "缺少用途 {}", p.id);
-        }
-        assert!(note.contains("p:<provider-id>:<model-name>"));
-        assert!(note.contains("never invent a ref"));
-    }
 }

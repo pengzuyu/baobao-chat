@@ -482,6 +482,72 @@ fn task_finish_writes_result_and_marks_the_task() {
     assert_eq!(issues_json(&f)[0]["stage"], "received");
 }
 
+/// v5 M4：实施类任务收口后自动派生一条独立验证任务——「代码写完了」不等于「问题解决了」；
+/// 验证任务依赖实施任务、只读、并把事项推进到 verifying
+#[test]
+fn implement_finish_derives_a_verify_task() {
+    let f = fx();
+    let id = make_issue(&f, "历史会话记录缺失");
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({
+            "issueId": id, "kind": "implement", "goal": "补齐历史事件回放",
+            "scope": "workspace", "acceptance": "回放不再丢记录"
+        }),
+    );
+    assert!(ok, "{out}");
+    // 助手把事项推进到实施中（真实流程里由 lead 更新）
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "stage": "implementing", "runState": "running", "nextStep": "实施中" }),
+    );
+    assert!(ok, "{out}");
+    write_claim(&f, "T-001-1", "r-impl", "sess-worker", "running");
+    let (ok, out, _) = f.run_as(
+        "sess-worker",
+        "project_task_finish",
+        serde_json::json!({
+            "taskId": "T-001-1", "outcome": "verified",
+            "summary": "已补齐回放并跑通测试"
+        }),
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("独立验证任务 T-001-2"), "{out}");
+    let v = task_row(&f, "T-001-2");
+    assert_eq!(v["kind"], "verify");
+    assert_eq!(v["scope"], "readonly");
+    assert_eq!(v["status"], "queued");
+    assert_eq!(v["dependsOn"][0], "T-001-1");
+    // 事项推进到验证中，下一步指向验证任务
+    let issue = &issues_json(&f)[0];
+    assert_eq!(issue["stage"], "verifying");
+    assert_eq!(issue["runState"], "queued");
+    assert!(issue["nextStep"].as_str().unwrap().contains("T-001-2"));
+    assert!(issue["links"]["taskIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x == "T-001-2"));
+
+    // 只读调查类任务收口不派生验证（避免无意义的验证链）
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({
+            "issueId": id, "kind": "investigate", "goal": "再查一遍",
+            "scope": "readonly", "acceptance": "结论"
+        }),
+    );
+    assert!(ok, "{out}");
+    write_claim(&f, "T-001-3", "r-q", "sess-worker", "running");
+    let (ok, out, _) = f.run_as(
+        "sess-worker",
+        "project_task_finish",
+        serde_json::json!({ "taskId": "T-001-3", "outcome": "confirmed", "summary": "确认存在" }),
+    );
+    assert!(ok, "{out}");
+    assert!(!out.contains("独立验证任务"), "{out}");
+}
+
 #[test]
 fn task_finish_with_failure_marks_the_task_failed() {
     let f = fx();

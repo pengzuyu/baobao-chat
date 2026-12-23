@@ -944,8 +944,56 @@ pub(crate) fn task_finish(
         )
         .map_err(|e| deny(CODE_STATE, e))?;
     }
+    // v5 M4：实施类任务收口后**自动派生一条独立验证任务**——「代码写完了」不等于「问题解决
+    // 了」，把验证做成流程的一部分，而不是指望助手每轮都记得补一条（漏一次就虚报完成）。
+    // 事项推到 done 仍需 outcome=verified（见 Issue::check_transition）。
+    let mut verify_id: Option<String> = None;
+    if task.kind == "implement" && passed {
+        let mut issues = issue::read_issues(&dir);
+        if let Some(pos) = issues.iter().position(|i| i.id == task.issue_id) {
+            if !issues[pos].is_terminal() {
+                let fresh = issue::read_tasks(&dir);
+                let vid = next_task_id(&fresh, &task.issue_id);
+                let mut v = Task::new(&vid, &task.issue_id, now);
+                v.kind = "verify".into();
+                v.scope = "readonly".into();
+                v.priority = issues[pos].priority.clone();
+                v.goal = format!(
+                    "独立验证「{}」是否真正解决原问题",
+                    issues[pos].title.chars().take(40).collect::<String>()
+                );
+                v.acceptance = format!(
+                    "按原问题复现路径确认修改后不再出现；检查兼容性与回归；给出 verified 或 verify_failed 与证据。实施方结论：{}",
+                    summary.chars().take(120).collect::<String>()
+                );
+                v.depends_on = vec![task_id.clone()];
+                v.rev = issues[pos].requirement_version;
+                if let Err(e) = issue::append_task(&dir, &v) {
+                    return Err(deny(CODE_STATE, e));
+                }
+                let item = &mut issues[pos];
+                item.links.task_ids.push(vid.clone());
+                if item.run_state != "paused" {
+                    item.run_state = "queued".into();
+                }
+                item.next_step = format!("独立验证中（{vid}）");
+                item.stage = if item.stage == "implementing" {
+                    "verifying".into()
+                } else {
+                    item.stage.clone()
+                };
+                item.updated_at = now;
+                write_issues(&dir, &issues)?;
+                verify_id = Some(vid);
+            }
+        }
+    }
+    let tail = match &verify_id {
+        Some(vid) => format!("\n已自动派生独立验证任务 {vid}（排队中）——验证结论决定事项能不能 done"),
+        None => String::new(),
+    };
     Ok(ok_output(format!(
-        "{task_id} 已收尾：{}（{}）· 结果已写 results/{task_id}.json\n{}",
+        "{task_id} 已收尾：{}（{}）· 结果已写 results/{task_id}.json\n{}{tail}",
         issue::outcome_label(&outcome),
         task.status,
         summary

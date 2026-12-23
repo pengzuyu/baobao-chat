@@ -167,12 +167,6 @@ pub fn spawn_subagents_description() -> String {
          paste long specs or contracts into the task text: write them to a file and give \
          the path for the subagent to read (a task text of several thousand characters is \
          where tool-call arguments tend to get garbled and the whole dispatch fails).\n\
-         Optional `model` per task: a model ref `p:<provider-id>:<model-name>` copied from \
-         the 【执行模型池】 block of your first message selects which model runs that task \
-         (already-decided coding and summarizing are cheap-model work; hard root-cause and \
-         architecture are strong-model work; a review should differ from the implementer). \
-         Leave it out to follow the session model; an unresolvable ref falls back to the \
-         session model and says so at the head of the report.\n\
          Subagent kinds — choose one per task:\n{kinds}",
         PROBE_MAX_CONCURRENCY,
         SUBAGENT_REPORT_CHARS
