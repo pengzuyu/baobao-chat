@@ -7,6 +7,8 @@
  * v3（契约 §4 §6）：S13 dashboard（状态条文案/机会卡抽屉+证据芯片/对话流 history+直播/输入调 evolution_chat）/
  * S14 采纳并实施调 evolution_implement + implemented 态/S15 巡检建议条采纳·忽略/S12h 巡检间隔。
  * v5 批量调整（M5）：S18 多选工具条/计数/批量暂停逐项指令/终态不可选/取消选择。
+ * v5 全部事项（M5）：S19 页签位置与切换/全量行/排序/阶段·优先级·关键词·只看有任务的筛选/
+ * 行尾指令钮按状态出/行可点开抽屉/空态文案/切回全览同一份数据。
  * 跑法：node out/build-harness.mjs src/harness-evolution.tsx out/harness-evolution.js &&
  *       node out/cdp-run-nofreeze.mjs "$PWD/out/harness-evolution.html" 120
  */
@@ -148,6 +150,8 @@ let decided: Record<string, unknown> | null = null;
 let rejectedOpp = false;
 /** v5 回落断言用：project_issues 命令失败 → 全览回落 detail.issues（v4 派生） */
 let projectIssuesFail = false;
+/** 「全部事项」空态（S19k）：让 project_issues 返回空列表 */
+let projectIssuesEmpty = false;
 
 const PROGRESS_NONE = { research: 'none', plan: 'none', implement: 'none', verify: 'none' };
 /** v4 事项（夹具侧轻量类型；真壳按契约 §1 下发） */
@@ -246,6 +250,7 @@ type V5Issue = {
   updatedAt: number;
 };
 function projectIssuesFor(): V5Issue[] {
+  if (projectIssuesEmpty) return [];
   const list: V5Issue[] = [
     {
       id: 'D-001', title: '缓存层用 Caffeine 还是手写？', kind: 'question', source: 'agent', priority: 'high',
@@ -873,6 +878,111 @@ function Harness() {
       const chat2 = callsOf('evolution_chat')[0];
       check('S13d3 「补充」=chat「补充 O-001：…」', chat2?.args.text === '补充 O-001：失效要走写路径触发', chat2?.args);
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, SLOW_MS);
+      // S19 「全部事项」页签（M5）：事项全量一屏看完 + 筛选 + 行尾指令钮
+      await waitFor(() => document.querySelector('[data-testid="evolution-tab-overview"]') !== null, SLOW_MS);
+      const tabTexts = () => [...document.querySelectorAll('.ant-tabs-tab')].map((t) => (t.textContent ?? '').trim());
+      const tabOf = (name: string) => [...document.querySelectorAll('.ant-tabs-tab')].find((t) => (t.textContent ?? '').trim() === name) as HTMLElement | undefined;
+      check(
+        'S19a 页签「全部事项」紧跟在全览之后',
+        tabTexts().includes('全部事项') && tabTexts().indexOf('全部事项') === tabTexts().indexOf('全览') + 1,
+        tabTexts(),
+      );
+      tabOf('全部事项')?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-tab-issues"]') !== null, SLOW_MS);
+      await waitFor(() => document.querySelectorAll('[data-testid^="evolution-all-row-"]').length >= 5, SLOW_MS);
+      const rowIds = () => [...document.querySelectorAll('[data-testid^="evolution-all-row-"]')].map((e) => e.getAttribute('data-issue-id'));
+      check(
+        'S19b 切到「全部事项」：全量 5 项（含已暂停 I-002 与终态 P-000，不再按区分区折叠）',
+        !!document.querySelector('[data-testid="evolution-tab-issues"]') && ['D-001', 'O-001', 'P-002', 'I-002', 'P-000'].every((id) => rowIds().includes(id)),
+        rowIds(),
+      );
+      check('S19c 排序：高优先级在前、低优先级沉底', rowIds()[0] === 'D-001' && rowIds()[rowIds().length - 1] === 'P-000', rowIds());
+      // 阶段筛选（Segmented 内部是 radio input）
+      const segItem = (host: string, idx: number) =>
+        document.querySelector(`[data-testid="${host}"]`)?.querySelectorAll('.ant-segmented-item-input')[idx] as HTMLElement | undefined;
+      segItem('evolution-all-filter-stage', 2)?.click(); // 等你决定
+      const zonesOf = () => [...document.querySelectorAll('[data-testid^="evolution-all-row-"]')].map((e) => e.getAttribute('data-zone'));
+      await waitFor(() => zonesOf().length > 0 && zonesOf().every((z) => z === 'awaiting'), 5000);
+      check(
+        'S19d 阶段筛选「等你决定」只剩等待定的行（D-001/S-001），进行中与终态被滤掉',
+        rowIds().length > 0 && zonesOf().every((z) => z === 'awaiting') && !rowIds().includes('O-001') && !rowIds().includes('P-000'),
+        { ids: rowIds(), zones: zonesOf() },
+      );
+      segItem('evolution-all-filter-stage', 4)?.click(); // 已取消
+      await waitFor(() => rowIds().length === 0, 5000);
+      check(
+        'S19e 阶段筛选「已取消」无事项时给「没有匹配的事项」空态',
+        !!document.querySelector('[data-testid="evolution-all-empty"]') && (document.querySelector('[data-testid="evolution-all-empty"]')?.textContent ?? '').includes('没有匹配的事项'),
+        document.querySelector('[data-testid="evolution-all-empty"]')?.textContent,
+      );
+      segItem('evolution-all-filter-stage', 0)?.click(); // 全部
+      await waitFor(() => rowIds().length === 5, 5000);
+      // 优先级筛选
+      segItem('evolution-all-filter-priority', 1)?.click(); // 高
+      await waitFor(() => rowIds().length === 1, 5000);
+      check('S19f 优先级筛选「高」只剩 D-001', rowIds().length === 1 && rowIds()[0] === 'D-001', rowIds());
+      segItem('evolution-all-filter-priority', 0)?.click();
+      await waitFor(() => rowIds().length === 5, 5000);
+      // 关键词：命中 title、不命中给空态
+      const kwInput = document.querySelector('[data-testid="evolution-all-search"]') as HTMLInputElement | null;
+      const setKw = (v: string) => {
+        if (!kwInput) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(kwInput, v);
+        kwInput.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      setKw('滚动');
+      await waitFor(() => rowIds().length === 1, 5000);
+      check('S19g 关键词搜「滚动」命中 I-002', rowIds().length === 1 && rowIds()[0] === 'I-002', rowIds());
+      setKw('这条不存在的关键词');
+      await waitFor(() => rowIds().length === 0, 5000);
+      check(
+        'S19h 关键词搜不到时不出任何行',
+        rowIds().length === 0 && !!document.querySelector('[data-testid="evolution-all-empty"]'),
+        { rows: rowIds().length, empty: document.querySelector('[data-testid="evolution-all-empty"]')?.textContent },
+      );
+      setKw('');
+      await waitFor(() => rowIds().length === 5, 5000);
+      // 只看有任务在跑的
+      (document.querySelector('[data-testid="evolution-all-running-toggle"]') as HTMLElement | null)?.click();
+      await waitFor(() => rowIds().length === 1, 5000);
+      check('S19i 「只看有任务在跑的」只剩 O-001（claim running）', rowIds().length === 1 && rowIds()[0] === 'O-001', rowIds());
+      (document.querySelector('[data-testid="evolution-all-running-toggle"]') as HTMLElement | null)?.click();
+      await waitFor(() => rowIds().length === 5, 5000);
+      // 行尾指令钮按状态出
+      check(
+        'S19j 行尾钮按状态：进行中出暂停/关闭、已暂停出恢复、终态无钮',
+        !!document.querySelector('[data-testid="evolution-all-pause-O-001"]') &&
+          !!document.querySelector('[data-testid="evolution-all-close-D-001"]') &&
+          !!document.querySelector('[data-testid="evolution-all-resume-I-002"]') &&
+          !document.querySelector('[data-testid="evolution-all-pause-I-002"]') &&
+          !document.querySelector('[data-testid="evolution-all-pause-P-000"]') &&
+          !document.querySelector('[data-testid="evolution-all-close-P-000"]'),
+        [...document.querySelectorAll('[data-testid^="evolution-all-row-P-000"] button')].map((b) => b.textContent),
+      );
+      // 行可点 → 事项详情抽屉
+      (document.querySelector('[data-testid="evolution-all-open-D-001"]') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-drawer"]') !== null, SLOW_MS);
+      check('S19k 行可点开事项详情抽屉，且显三维状态', !!document.querySelector('[data-testid="evolution-issue-drawer"]') && issueText('evolution-issue-drawer-state-line').includes('等你决定'));
+      (document.querySelector('.ant-drawer-close') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-drawer"]') === null, SLOW_MS);
+      // 空态：project_issues 返回空
+      projectIssuesEmpty = true;
+      emit('evolution://event', { kind: 'round_finished', projectId: 'ws-1' });
+      await waitFor(() => !!document.querySelector('[data-testid="evolution-all-empty"]'), SLOW_MS);
+      check(
+        'S19l 还没有事项时给「在下面直接告诉助手要做什么」空态',
+        (document.querySelector('[data-testid="evolution-all-empty"]')?.textContent ?? '').includes('还没有事项——在下面直接告诉助手要做什么'),
+        document.querySelector('[data-testid="evolution-all-empty"]')?.textContent,
+      );
+      projectIssuesEmpty = false;
+      emit('evolution://event', { kind: 'round_finished', projectId: 'ws-1' });
+      await waitFor(() => rowIds().length === 5, SLOW_MS);
+      // 切回全览：两页用的是同一份事项（全览事项卡同样在）
+      tabOf('全览')?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-open-O-001"]') !== null, SLOW_MS);
+      check('S19m 切回全览仍渲染同一份事项（事项卡在）', !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'));
+
       // 不要这个：空理由被拦 → 填理由 → evolution_reject_opportunity → 事项进「已结束」
       await openIssueDetail('O-001');
       await waitFor(() => document.querySelector('[data-testid="evolution-issue-link-opportunity"]') !== null, 4000);

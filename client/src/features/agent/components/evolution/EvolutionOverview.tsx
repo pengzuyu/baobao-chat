@@ -9,7 +9,8 @@
  *   + 一句话 summary + nextStep + 最近进展（运行中任务取最近 5 条）+ 动作条；点标题进事项详情抽屉
  * - 批量调整（M5）：事项卡左上 checkbox 多选（已终态 done/accepted/cancelled 不可选）→ 顶部「已选 N 项」
  *   工具条（暂停 / 恢复 / 关闭 / 取消选择）→ 逐个调已有的 project_issue_* 指令，完成后重拉事项
- * - 数据：project_issues（v5 全量事项，契约 §2；命令不存在时回落 evolution_get 的 issues）
+ * - 数据：事项全量由页面经 useProjectIssues 统一持有（与「全部事项」页同一份，project_issues，
+ *   命令不存在时回落 evolution_get 的 issues），本组件只渲染
  * - 底部对话流 = residentSessionId 当普通 agent 会话
  */
 
@@ -26,14 +27,12 @@ import {
   projectIssuePause,
   projectIssueReopen,
   projectIssueResume,
-  projectIssues,
   projectTaskAdjust,
   projectTaskStop,
   projectWorkerRecent,
   type EvolutionDetail,
   type IssueAction,
   type IssueProgress,
-  type ProjectIssue,
   type ProjectProgressLine,
   type ProposalMeta,
   type RoundRecord,
@@ -49,8 +48,6 @@ import {
   V5_ACTION_TEXT,
   issueZone,
   stateLine,
-  vmFromIssueView,
-  vmFromProjectIssue,
   type BulkAction,
   type IssueVM,
   type IssueV5Action,
@@ -621,8 +618,11 @@ function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend 
 
 // ───────────────────────── Dashboard ─────────────────────────
 
-export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
+export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, onOpenProposal }: {
   detail: EvolutionDetail;
+  /** 事项全量：与「全部事项」页共用同一份（useProjectIssues） */
+  issues: IssueVM[];
+  onReloadIssues: () => Promise<void>;
   onOpenTab: (t: OverviewTab) => void;
   onOpenProposal: (id: string) => void;
 }) {
@@ -647,8 +647,7 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const [rejectFor, setRejectFor] = useState<{ kind: 'proposal' | 'opportunity'; id: string; title: string } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState<string | null>(null);
-  // v5：事项全量（project_issues）+ 详情抽屉 + 补充要求框
-  const [v5Issues, setV5Issues] = useState<ProjectIssue[] | null>(null);
+  // v5：详情抽屉 + 补充要求框（事项全量由页面经 useProjectIssues 统一持有）
   const [detailId, setDetailId] = useState<string | null>(null);
   const [adjustFor, setAdjustFor] = useState<{ issue: IssueVM; taskId: string } | null>(null);
   const [adjustText, setAdjustText] = useState('');
@@ -658,20 +657,6 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
 
   const p = detail.project;
   const running = p.status === 'running' || p.status === 'initializing';
-
-  /** v5 事项全量：失败（旧壳没有 project_issues）回落 evolution_get 的 issues */
-  const reloadIssues = useCallback(async () => {
-    try {
-      setV5Issues(await projectIssues(p.workspaceId));
-    } catch {
-      setV5Issues(null);
-    }
-  }, [p.workspaceId]);
-
-  // detail 每次（节流）刷新后重拉事项：进展/三维状态跟着壳的写操作走
-  useEffect(() => {
-    void reloadIssues();
-  }, [reloadIssues, detail]);
 
   const run = (fn: () => Promise<unknown>) => async () => {
     setBusy(true);
@@ -702,21 +687,6 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const vision = p.vision?.trim();
 
   // 四区分组（v5：runState/stage 判定；旧壳回落 v4 派生 IssueView，同一个 VM 出口）
-  const issues = useMemo(() => {
-    const prio = { high: 0, normal: 1, low: 2 } as const;
-    const list = v5Issues ? v5Issues.map(vmFromProjectIssue) : (detail.issues ?? []).map(vmFromIssueView);
-    // v5 事项的动作靠关联对象推：决策卡→去定夺；挂了机会/提案→补充与不要这个；提案 final →采纳并实施
-    const withActions = (i: IssueVM): IssueVM => {
-      if (!i.v5) return i;
-      const actions: IssueAction[] = [];
-      if (i.refs.decisionId) actions.push('decide');
-      if (i.refs.opportunityId || i.refs.proposalId) actions.push('comment', 'reject');
-      const prop = i.refs.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined;
-      if (prop?.status === 'final') actions.push('implement');
-      return { ...i, actions };
-    };
-    return list.map(withActions).sort((a, b) => (prio[a.priority] ?? 1) - (prio[b.priority] ?? 1) || b.updatedAt - a.updatedAt);
-  }, [v5Issues, detail.issues, proposals]);
   const awaiting = issues.filter((i) => issueZone(i) === 'awaiting');
   const active = issues.filter((i) => issueZone(i) === 'active');
   const done = issues.filter((i) => issueZone(i) === 'done');
@@ -789,7 +759,7 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
       else if (a === 'reopen') await projectIssueReopen(p.workspaceId, i.id);
       else if (a === 'stop_task' && i.runningTaskId) await projectTaskStop(p.workspaceId, i.runningTaskId);
       message.success(`已发送指令：${V5_ACTION_TEXT[a]} ${i.id}`);
-      await reloadIssues();
+      await onReloadIssues();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -816,7 +786,7 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
     setBusy(false);
     setPicked([]);
     if (ok) message.success(`已发送 ${ok} 条指令`);
-    await reloadIssues();
+    await onReloadIssues();
   };
 
   const submitAdjust = async () => {
@@ -832,7 +802,7 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
       await projectTaskAdjust(p.workspaceId, adjustFor.taskId, t);
       message.success(`已把补充要求投递给 ${adjustFor.taskId}`);
       setAdjustFor(null);
-      await reloadIssues();
+      await onReloadIssues();
     } catch (e) {
       setAdjustError(e instanceof Error ? e.message : String(e));
     } finally {

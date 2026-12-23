@@ -1,6 +1,6 @@
 /**
  * 项目进化页（D57 /agent/evolution，实验）：独立于工作台与定时任务的同级菜单。
- * - 左栏：工作台登记的项目列表（含未开启分组）/ 右侧：选中项目的 7 个页签（v3：「计划」并入全览左栏）
+ * - 左栏：工作台登记的项目列表（含未开启分组）/ 右侧：选中项目的 8 个页签（v3：「计划」并入全览左栏；v5：「全部事项」跟在全览之后）
  * - 未开启项目：开启引导卡（愿景/倾向/档位/范围 → evolution_enable 立即起首轮）
  * - 数据权威在壳（project.json/state.json/rounds.jsonl）；本页只持 store 投影，事件驱动刷新
  * - 非 Tauri（浏览器 dev）显示空态提示
@@ -14,6 +14,8 @@ import { AgentSubNav } from '../components/AgentSubNav';
 import { EvolutionProjectList } from '../components/evolution/EvolutionProjectList';
 import { EvolutionEnableForm } from '../components/evolution/EvolutionEnableForm';
 import { EvolutionOverview } from '../components/evolution/EvolutionOverview';
+import { EvolutionIssues } from '../components/evolution/EvolutionIssues';
+import { useProjectIssues } from '../components/evolution/useProjectIssues';
 import { EvolutionProposals } from '../components/evolution/EvolutionProposals';
 import { EvolutionDecisions } from '../components/evolution/EvolutionDecisions';
 import { EvolutionAgents } from '../components/evolution/EvolutionAgents';
@@ -23,9 +25,9 @@ import { EvolutionSettings } from '../components/evolution/EvolutionSettings';
 import { useEvolutionStore } from '../store/evolution';
 import { evolutionAvailable, onEvolutionEvent } from '../bridge/evolution';
 
-type TabKey = 'overview' | 'proposals' | 'decisions' | 'agents' | 'rounds' | 'knowledge' | 'settings';
+type TabKey = 'overview' | 'issues' | 'proposals' | 'decisions' | 'agents' | 'rounds' | 'knowledge' | 'settings';
 
-const TAB_KEYS: TabKey[] = ['overview', 'proposals', 'decisions', 'agents', 'rounds', 'knowledge', 'settings'];
+const TAB_KEYS: TabKey[] = ['overview', 'issues', 'proposals', 'decisions', 'agents', 'rounds', 'knowledge', 'settings'];
 
 function isTabKey(v: string | null | undefined): v is TabKey {
   return !!v && (TAB_KEYS as string[]).includes(v);
@@ -92,6 +94,9 @@ export function EvolutionPage() {
 
   // 只认与 URL 一致的详情（select 异步，切项目瞬间 current 可能还是上一个）
   const currentOfUrl = current && current.project.workspaceId === workspaceId ? current : undefined;
+
+  // 事项全量：全览与「全部事项」共用这一份（project_issues → 失败回落 evolution_get.issues）
+  const { issues, reload: reloadIssues } = useProjectIssues(currentOfUrl);
 
   const onSelect = (id: string) => {
     navigate(`/agent/evolution/${id}${tabParam ? `?tab=${tabParam}` : ''}`);
@@ -176,6 +181,26 @@ export function EvolutionPage() {
         children: (
           <EvolutionOverview
             detail={current}
+            issues={issues}
+            onReloadIssues={reloadIssues}
+            onOpenTab={setTab}
+            onOpenProposal={(id) => {
+              const next = new URLSearchParams(searchParams);
+              next.set('tab', 'proposals');
+              next.set('proposal', id);
+              setSearchParams(next);
+            }}
+          />
+        ),
+      },
+      {
+        key: 'issues',
+        label: '全部事项',
+        children: (
+          <EvolutionIssues
+            detail={current}
+            issues={issues}
+            onReload={reloadIssues}
             onOpenTab={setTab}
             onOpenProposal={(id) => {
               const next = new URLSearchParams(searchParams);
