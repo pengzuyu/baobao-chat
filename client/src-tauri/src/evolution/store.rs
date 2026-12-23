@@ -94,13 +94,26 @@ impl ModelPool {
     }
 }
 
-/// 全局调度参数（D57 v2 §3.1）：同时 running 的项目上限 + 到期排队
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+/// 全局调度参数（D57 v2 §3.1）：同时 running 的项目上限 + 到期排队；
+/// v5 增 `maxWorkers`（同时执行的后台任务数，契约 §7 规则 5）
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SchedulerConfig {
     pub max_concurrent_running: u32,
     /// 到期但因并发上限等待的项目（FIFO）
     pub queue: Vec<String>,
+    /// v5：同时运行的 worker 任务上限（默认 3，壳侧再夹到 1..=6）
+    pub max_workers: u32,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_running: DEFAULT_MAX_CONCURRENT,
+            queue: vec![],
+            max_workers: DEFAULT_MAX_WORKERS,
+        }
+    }
 }
 
 impl SchedulerConfig {
@@ -108,10 +121,7 @@ impl SchedulerConfig {
         fs::read_to_string(root.join("evolution").join("scheduler.json"))
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(Self {
-                max_concurrent_running: DEFAULT_MAX_CONCURRENT,
-                queue: vec![],
-            })
+            .unwrap_or_default()
     }
     pub fn save(&self, root: &Path) -> Result<(), String> {
         let dir = root.join("evolution");
@@ -124,6 +134,8 @@ impl SchedulerConfig {
 }
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
+/// v5：worker 并发缺省值（契约 §7 规则 5）
+pub const DEFAULT_MAX_WORKERS: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]

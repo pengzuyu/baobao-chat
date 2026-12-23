@@ -16,6 +16,7 @@
 
 mod issues;
 mod store;
+pub mod workers;
 
 pub use issues::{IssueCounts, IssueProgress, IssueRefs, IssueView};
 pub use store::{
@@ -299,6 +300,10 @@ pub struct Runtime {
     doc_snapshot: Mutex<HashMap<String, HashMap<String, String>>>,
     /// v3 A1：后台子 agent 回报待消化（subagent.join 到达时项目不在跑 → tick 里起轻回合）
     pending_reports: Mutex<Vec<(String, Value)>>,
+    /// v5：worker 任务结果待消化（ws-id → 首条消息文本；与 pending_reports 同一消费规则）
+    pending_worker_reports: Mutex<Vec<(String, String)>>,
+    /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
+    workers_running: std::sync::atomic::AtomicUsize,
 }
 
 impl Runtime {
@@ -321,6 +326,8 @@ impl Runtime {
             scheduler: Mutex::new(None),
             doc_snapshot: Mutex::new(HashMap::new()),
             pending_reports: Mutex::new(Vec::new()),
+            pending_worker_reports: Mutex::new(Vec::new()),
+            workers_running: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -382,6 +389,15 @@ impl Runtime {
 
     /// 调度线程等待：最近 nextWakeup 距今，clamp(1s, 60s)
     pub fn wait_ms(&self) -> u64 {
+        // v5：有 worker 在跑就勤快点（5s）——任务收口后最多 5s 就让助手接手；
+        // 没有 worker 时按最近唤醒时间/60s 照旧，不空转
+        if self
+            .workers_running
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            return 5_000;
+        }
         let now = now_ms();
         let next = self
             .store
@@ -431,6 +447,24 @@ impl Runtime {
             }
         }
         *self.pending_reports.lock().unwrap() = still_pending;
+        // v5：worker 任务结果的轻回合（与子 agent 回报同一槽位与规则：项目空闲才起）
+        let worker_reports: Vec<(String, String)> =
+            std::mem::take(&mut *self.pending_worker_reports.lock().unwrap());
+        let mut still_worker = Vec::new();
+        for (ws, text) in worker_reports {
+            let Some(p) = self.store.get(&ws) else {
+                continue;
+            };
+            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
+                still_worker.push((ws, text));
+                continue;
+            }
+            slots -= 1;
+            if let Err(e) = self.wake(host, &ws, "subagent_report", Some(&text)) {
+                crate::hlog!("[bbc-evolution] 项目 {} 任务结果轻回合起失败：{e}", p.name);
+            }
+        }
+        self.pending_worker_reports.lock().unwrap().extend(still_worker);
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -582,6 +616,22 @@ impl Runtime {
                 self.settle(&p.workspace_id);
             }
         }
+        // v5：任务队列自动领取 + worker 执行管理（合约 §7；与上面轮调度互不干扰）
+        self.worker_tick(host);
+    }
+
+    /// v5：把一批任务结果登记成「待助手消化」（下一轮 tick 起轻回合）
+    pub(crate) fn queue_worker_report(&self, ws_id: &str, text: String) {
+        self.pending_worker_reports
+            .lock()
+            .unwrap()
+            .push((ws_id.to_string(), text));
+    }
+
+    /// v5：worker 在跑数量（供 tick 间隔与调试查看）
+    pub(crate) fn set_workers_running(&self, n: usize) {
+        self.workers_running
+            .store(n, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_queue(&self, queue: Vec<String>) {
@@ -592,7 +642,7 @@ impl Runtime {
                 .map(SchedulerConfig::load)
                 .unwrap_or_else(|| SchedulerConfig {
                     max_concurrent_running: DEFAULT_MAX_CONCURRENT,
-                    queue: vec![],
+                    ..Default::default()
                 })
         });
         cfg.queue = queue;
@@ -2712,6 +2762,7 @@ mod tests {
         let mut cfg = SchedulerConfig {
             max_concurrent_running: 1,
             queue: vec![],
+            ..Default::default()
         };
         cfg.save(&dir).unwrap();
         *rt.scheduler.lock().unwrap() = Some(cfg);

@@ -1,0 +1,1764 @@
+//! D57 v5 任务队列与 Worker 执行（壳侧，契约 §1/§3/§4/§7/§9）。
+//!
+//! 分工（契约 §1）：RT 写 `issues.json` / `tasks.jsonl` / `progress/<runId>.jsonl` /
+//! `results/<taskId>.json`（「是什么/做到哪」）；壳写 `claims.json` / `events.jsonl` /
+//! `inbox.jsonl`（「谁在跑/何时丢」）。**互不改对方的文件**。
+//!
+//! 每轮 tick：
+//! 1. 心跳推进活着的 claim（`heartbeatAt = now`）；
+//! 2. 消费 `results/*.json`（对应 claim 置 done/failed、写 events、文件改名 `.consumed`）；
+//! 3. 判丢：`now - heartbeatAt > 60s`，或 worker 会话已结束却没写结果
+//!    —— `attempt < 2` 且 scope 为 `readonly`/`design` 则 `state=lost`（可重新领取），
+//!    否则 `state=failed`；
+//! 4. 领取：按契约 §7 六条规则选一个任务 → 写 claim → 起 worker 会话（auto-edit）
+//!    → 发任务书首条消息；并发上限 `scheduler.json` 的 `maxWorkers`（缺省 3、封顶 6）。
+//!
+//! 与 v3/v4 能力的关系：worker 会话**不**进 `Runtime::sessions` 旁路（不进常驻会话、
+//! 不触发 evolution 轮收口），只在 claim 里记 sessionId，靠轮询判活；常驻协调者
+//! （`resident_session_id`）、轻回合、巡检、实施轮一律不动。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::agent_bridge::AgentHost;
+use crate::schedule::write_atomic;
+
+use super::store::{EvolutionProject, SchedulerConfig, DEFAULT_MAX_WORKERS};
+use super::{now_ms, truncate_chars, Runtime};
+
+// ── 常量 ────────────────────────────────────────────────────────────────────
+
+/// 租约：`now - heartbeatAt > TTL` 判 lost（契约 §7）
+pub const CLAIM_TTL_MS: i64 = 60_000;
+/// 租约可重排的 attempt 上限（attempt < 此值才重排）
+pub const REQUEUE_MAX_ATTEMPT: u32 = 2;
+/// 壳侧并发封顶（`maxWorkers` 再大也压到这里）
+pub const MAX_WORKERS_CAP: u32 = 6;
+/// 已 failed 的 claim 在该窗口内不再重领（给 RT 对账/改派留时间，避免每 tick 重拉）
+pub const FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
+/// worker 会话权限档：固定 auto-edit（永不 full-auto，用户/项目档不影响 worker）
+pub const WORKER_MODE: &str = "auto-edit";
+/// worker 会话场景来源（RT 侧 Scene::ProjectWorker）
+pub const WORKER_ORIGIN: &str = "project-worker";
+/// 会话标题里任务目标的前缀长度
+const TITLE_GOAL_CHARS: usize = 30;
+/// `project_worker_recent` 缺省条数（契约 §9）
+pub const RECENT_DEFAULT: usize = 5;
+
+const TASKS_FILE: &str = "tasks.jsonl";
+const ISSUES_FILE: &str = "issues.json";
+const CLAIMS_FILE: &str = "claims.json";
+const EVENTS_FILE: &str = "events.jsonl";
+const INBOX_FILE: &str = "inbox.jsonl";
+const PROGRESS_DIR: &str = "progress";
+const RESULTS_DIR: &str = "results";
+
+// ── 数据模型（契约 §3/§4） ──────────────────────────────────────────────────
+
+/// 任务定义（`tasks.jsonl`，RT 写；同 id 后者覆盖前者）
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Task {
+    pub id: String,
+    pub issue_id: String,
+    /// investigate|design|implement|verify|review|research
+    pub kind: String,
+    pub goal: String,
+    /// readonly|workspace|isolated-worktree
+    pub scope: String,
+    pub acceptance: String,
+    /// high|normal|low
+    pub priority: String,
+    pub depends_on: Vec<String>,
+    pub rev: i64,
+    /// queued|done|failed|cancelled（定义层；非 queued 不再领取）
+    pub status: String,
+    pub max_minutes: u32,
+    pub created_at: i64,
+}
+
+/// 领取记录（`claims.json`，壳写）
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Claim {
+    pub task_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub worker: String,
+    pub attempt: u32,
+    pub leased_at: i64,
+    pub heartbeat_at: i64,
+    /// running|done|failed|cancelled|lost
+    pub state: String,
+    pub ended_at: Option<i64>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Claims {
+    pub version: u32,
+    /// taskId → Claim
+    pub claims: HashMap<String, Claim>,
+}
+
+impl Default for Claims {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            claims: HashMap::new(),
+        }
+    }
+}
+
+/// v5 §7：任务收口的轻回合首条消息——助手据此推进事项、建后续任务或问用户
+fn worker_report_text(ws_id: &str, lines: &[String]) -> String {
+    format!(
+        "【任务结果】项目 {ws_id} 有任务已收口：\n{}\n\n请消化：先用 project_snapshot 对齐事项与任务现状，再读对应 results/<taskId>.json；判断证据是否充分；用 project_issue_update 推进事项的 stage/outcome/nextStep（阶段推到 done 必须 outcome 为 verified 或 no_change_needed）；需要下一步就用 project_task_create 建后续任务（design / implement / verify），或者建决策问用户。最后用不超过 300 字向用户汇报（讲场景与机制，不讲代码）。这是轻回合：不要调 evolution_finish_round，汇报完即结束。",
+        lines.join("\n")
+    )
+}
+
+/// `events.jsonl` 一行（壳写，RT 读）
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectEvent {
+    pub at: i64,
+    /// task.leased|task.done|task.failed|task.lost|issue.paused|issue.resumed|worker.note
+    pub kind: String,
+    pub ws_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub text: String,
+}
+
+fn event(now: i64, kind: &str, ws_id: &str, text: String) -> ProjectEvent {
+    ProjectEvent {
+        at: now,
+        kind: kind.into(),
+        ws_id: ws_id.into(),
+        text,
+        ..Default::default()
+    }
+}
+
+fn task_event(
+    now: i64,
+    kind: &str,
+    ws_id: &str,
+    t: &Task,
+    run_id: &str,
+    text: String,
+) -> ProjectEvent {
+    ProjectEvent {
+        at: now,
+        kind: kind.into(),
+        ws_id: ws_id.into(),
+        issue_id: Some(t.issue_id.clone()).filter(|s| !s.is_empty()),
+        task_id: Some(t.id.clone()),
+        run_id: Some(run_id.to_string()),
+        text,
+    }
+}
+
+// ── 文件读写（原子写 / 追加写） ─────────────────────────────────────────────
+
+pub fn project_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name)
+}
+
+/// `tasks.jsonl`（同 id 后者覆盖前者）
+pub fn read_tasks(dir: &Path) -> Vec<Task> {
+    let raw = fs::read_to_string(project_file(dir, TASKS_FILE)).unwrap_or_default();
+    let mut order: Vec<String> = Vec::new();
+    let mut by_id: HashMap<String, Task> = HashMap::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(t) = serde_json::from_str::<Task>(line) else {
+            continue;
+        };
+        if t.id.is_empty() {
+            continue;
+        }
+        if !by_id.contains_key(&t.id) {
+            order.push(t.id.clone());
+        }
+        by_id.insert(t.id.clone(), t);
+    }
+    order
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
+
+/// `issues.json`（RT 写；壳只读，字段原样保留给前端）
+pub fn read_issues(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(project_file(dir, ISSUES_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// issueId → runState（缺失即「事项不存在」，契约 §7 规则 2 直接拒）
+pub fn issue_run_states(dir: &Path) -> HashMap<String, String> {
+    read_issues(dir)
+        .iter()
+        .filter_map(|i| {
+            Some((
+                i["id"].as_str()?.to_string(),
+                i["runState"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect()
+}
+
+pub fn read_claims(dir: &Path) -> Claims {
+    fs::read_to_string(project_file(dir, CLAIMS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Claims>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_claims(dir: &Path, claims: &Claims) -> Result<(), String> {
+    let mut c = claims.clone();
+    c.version = 1;
+    let raw = serde_json::to_string_pretty(&c).unwrap_or_else(|_| "{}".into());
+    write_atomic(&project_file(dir, CLAIMS_FILE), &raw)
+}
+
+fn append_line(path: &Path, line: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// `events.jsonl` 追加一行（对 RT 的唯一出口；失败不阻断调度）
+pub fn append_event(dir: &Path, ev: &ProjectEvent) {
+    let line = serde_json::to_string(ev).unwrap_or_default();
+    if line.is_empty() {
+        return;
+    }
+    append_line(&project_file(dir, EVENTS_FILE), &line);
+}
+
+/// `inbox.jsonl` 追加一行（用户指令 / 补充，供 RT 恢复对账）
+pub fn append_inbox(dir: &Path, v: &Value) {
+    let line = serde_json::to_string(v).unwrap_or_default();
+    if line.is_empty() {
+        return;
+    }
+    append_line(&project_file(dir, INBOX_FILE), &line);
+}
+
+fn read_jsonl_tail(path: &Path, n: usize) -> Vec<Value> {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    let rows: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    let start = rows.len().saturating_sub(n.max(1));
+    rows[start..].to_vec()
+}
+
+/// `events.jsonl` 最近 n 条（快照用）
+pub fn read_events_tail(dir: &Path, n: usize) -> Vec<Value> {
+    read_jsonl_tail(&project_file(dir, EVENTS_FILE), n)
+}
+
+// ── 纯函数：领取 / 心跳 / 判丢 / 消费结果（单测锚点） ───────────────────────
+
+fn priority_rank(priority: &str) -> u8 {
+    match priority {
+        "high" => 0,
+        "low" => 2,
+        _ => 1,
+    }
+}
+
+/// 该 issue 的 runState 是否允许领取（契约 §7 规则 2）
+fn issue_claimable(run_state: &str) -> bool {
+    !matches!(
+        run_state,
+        "paused" | "cancelled" | "ended" | "waiting_decision"
+    )
+}
+
+/// 判丢处置：可重排（attempt 用尽前 + 只读类 scope）→ `lost`，否则 `failed`（契约 §7）
+fn requeuable(claim: &Claim, task_scope: &str) -> bool {
+    claim.attempt < REQUEUE_MAX_ATTEMPT && matches!(task_scope, "readonly" | "design")
+}
+
+/// 契约 §7 六条规则（规则 5「并发未满」由调用方先判，其余在此）：
+/// 1. status=queued；2. 所属 issue 存在且 runState 允许；3. dependsOn 全部 done；
+/// 4. 该 task 无 state=running 的 claim；6. 该 issue 无其它 scope≠readonly 的运行中任务。
+///
+/// 另加壳侧防抖（不改变上面六条语义）：`state=failed` 且 `endedAt` 在
+/// `FAILED_COOLDOWN_MS` 内的任务不重领——否则失败的 worker 会每 tick 被重新拉起。
+pub fn pick_task(
+    tasks: &[Task],
+    issue_states: &HashMap<String, String>,
+    claims: &Claims,
+    now: i64,
+) -> Option<Task> {
+    let done: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.status == "done")
+        .map(|t| t.id.as_str())
+        .collect();
+    let running: HashSet<&str> = claims
+        .claims
+        .values()
+        .filter(|c| c.state == "running")
+        .map(|c| c.task_id.as_str())
+        .collect();
+    // 规则 6：有 scope≠readonly 的运行中任务的 issue 整体暂不领（写冲突互斥）
+    let busy_issue: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.scope != "readonly" && running.contains(t.id.as_str()))
+        .map(|t| t.issue_id.as_str())
+        .collect();
+    let mut candidates: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.status == "queued")
+        .filter(|t| {
+            issue_states
+                .get(&t.issue_id)
+                .is_some_and(|rs| issue_claimable(rs))
+        })
+        .filter(|t| t.depends_on.iter().all(|d| done.contains(d.as_str())))
+        .filter(|t| !running.contains(t.id.as_str()))
+        .filter(|t| !busy_issue.contains(t.issue_id.as_str()))
+        .filter(|t| match claims.claims.get(&t.id) {
+            Some(c) if c.state == "failed" => now - c.ended_at.unwrap_or(0) > FAILED_COOLDOWN_MS,
+            _ => true,
+        })
+        .collect();
+    candidates.sort_by_key(|t| (priority_rank(&t.priority), t.created_at, t.id.clone()));
+    candidates.first().map(|t| (*t).clone())
+}
+
+/// 续租：活着的 claim 推进 heartbeatAt，返回推进条数
+pub fn advance_heartbeats(claims: &mut Claims, alive: &HashSet<String>, now: i64) -> usize {
+    let mut n = 0;
+    for c in claims.claims.values_mut() {
+        if c.state != "running" || c.session_id.is_empty() {
+            continue;
+        }
+        if !alive.contains(&c.session_id) {
+            continue;
+        }
+        c.heartbeat_at = now;
+        n += 1;
+    }
+    n
+}
+
+/// 租约超时判丢（契约 §7）：返回要写的 events
+pub fn sweep_lost(claims: &mut Claims, tasks: &[Task], ws_id: &str, now: i64) -> Vec<ProjectEvent> {
+    let find_task = |id: &str| tasks.iter().find(|t| t.id == id).cloned();
+    let mut out = Vec::new();
+    for c in claims.claims.values_mut() {
+        if c.state != "running" || now - c.heartbeat_at <= CLAIM_TTL_MS {
+            continue;
+        }
+        let task = find_task(&c.task_id);
+        let scope = task.as_ref().map(|t| t.scope.clone()).unwrap_or_default();
+        let run_id = c.run_id.clone();
+        c.ended_at = Some(now);
+        if requeuable(c, &scope) {
+            c.state = "lost".into();
+            let text = format!(
+                "{} 心跳超时（{}s），重新排队（第 {} 次）",
+                c.task_id,
+                (now - c.heartbeat_at) / 1000,
+                c.attempt
+            );
+            out.push(match task.as_ref() {
+                Some(t) => task_event(now, "task.lost", ws_id, t, &run_id, text),
+                None => event(now, "task.lost", ws_id, text),
+            });
+        } else {
+            c.state = "failed".into();
+            c.error = "租约超时（worker 未续心跳）".into();
+            let text = format!(
+                "{} 心跳超时，标记失败（attempt {}，不再自动重排）",
+                c.task_id, c.attempt
+            );
+            out.push(match task.as_ref() {
+                Some(t) => task_event(now, "task.failed", ws_id, t, &run_id, text),
+                None => event(now, "task.failed", ws_id, text),
+            });
+        }
+    }
+    out
+}
+
+/// worker 会话已结束但没写结果 → 按同一处置策略标 lost/failed
+pub fn close_ended_without_result(
+    claims: &mut Claims,
+    tasks: &[Task],
+    alive: &HashSet<String>,
+    ws_id: &str,
+    now: i64,
+) -> Vec<ProjectEvent> {
+    let find_task = |id: &str| tasks.iter().find(|t| t.id == id).cloned();
+    let mut out = Vec::new();
+    for c in claims.claims.values_mut() {
+        if c.state != "running" {
+            continue;
+        }
+        if !c.session_id.is_empty() && alive.contains(&c.session_id) {
+            continue;
+        }
+        let task = find_task(&c.task_id);
+        let scope = task.as_ref().map(|t| t.scope.clone()).unwrap_or_default();
+        let run_id = c.run_id.clone();
+        c.ended_at = Some(now);
+        if requeuable(c, &scope) {
+            c.state = "lost".into();
+            let text = format!("{} 的 worker 会话已结束但没写结果，重新排队", c.task_id);
+            out.push(match task.as_ref() {
+                Some(t) => task_event(now, "task.lost", ws_id, t, &run_id, text),
+                None => event(now, "task.lost", ws_id, text),
+            });
+        } else {
+            c.state = "failed".into();
+            c.error = "worker 会话已结束但没写结果".into();
+            let text = format!("{} 的 worker 会话已结束但没写结果，标记失败", c.task_id);
+            out.push(match task.as_ref() {
+                Some(t) => task_event(now, "task.failed", ws_id, t, &run_id, text),
+                None => event(now, "task.failed", ws_id, text),
+            });
+        }
+    }
+    out
+}
+
+/// 任务结果 outcome 视为失败（契约 §6/§2.3）
+fn outcome_is_failure(outcome: &str) -> bool {
+    matches!(outcome, "failed" | "verify_failed")
+}
+
+/// 消费 `results/<taskId>.json`：对应 claim 置 done/failed + 写 events，随后改名
+/// `*.json.consumed` 防重复消费（runId 不匹配的旧结果只改名、不改 claim）
+pub fn consume_results_in(
+    dir: &Path,
+    claims: &mut Claims,
+    ws_id: &str,
+    now: i64,
+) -> Vec<ProjectEvent> {
+    let rdir = dir.join(RESULTS_DIR);
+    let Ok(entries) = fs::read_dir(&rdir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let task_id = v["taskId"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let run_id = v["runId"].as_str().unwrap_or("").to_string();
+        let summary = v["summary"].as_str().unwrap_or("").trim().to_string();
+        let outcome = v["outcome"].as_str().unwrap_or("").to_string();
+        let matched = claims
+            .claims
+            .get(&task_id)
+            .is_some_and(|c| c.state == "running" && c.run_id == run_id);
+        if matched {
+            let failed = outcome_is_failure(&outcome);
+            if let Some(c) = claims.claims.get_mut(&task_id) {
+                c.state = if failed { "failed" } else { "done" }.into();
+                c.ended_at = Some(now);
+                c.heartbeat_at = now;
+                if failed {
+                    c.error = summary.clone();
+                }
+            }
+            let text = if summary.is_empty() {
+                format!("{task_id} 收尾（outcome={outcome}）")
+            } else {
+                format!(
+                    "{task_id} 收尾（outcome={outcome}）：{}",
+                    truncate_chars(&summary, 200)
+                )
+            };
+            out.push(ProjectEvent {
+                at: now,
+                kind: if failed { "task.failed" } else { "task.done" }.into(),
+                ws_id: ws_id.into(),
+                issue_id: None,
+                task_id: Some(task_id.clone()),
+                run_id: Some(run_id.clone()).filter(|r| !r.is_empty()),
+                text,
+            });
+        }
+        // 无论是否消费：改名，避免下一 tick 重复看到（旧 runId 的结果是过期产物）
+        let consumed = path.with_extension("json.consumed");
+        let _ = fs::rename(&path, &consumed);
+    }
+    out
+}
+
+fn new_run_id() -> String {
+    let s = uuid::Uuid::new_v4().simple().to_string();
+    format!("r-{}", &s[..8])
+}
+
+/// 写一条领取记录（attempt 接着旧记录 +1，`lost` 重排后仍能触发 attempt 上限）
+pub fn lease(claims: &mut Claims, task: &Task, worker_no: u32, now: i64) -> Claim {
+    let attempt = claims
+        .claims
+        .get(&task.id)
+        .map(|c| c.attempt)
+        .unwrap_or(0)
+        .saturating_add(1);
+    let claim = Claim {
+        task_id: task.id.clone(),
+        run_id: new_run_id(),
+        session_id: String::new(),
+        worker: format!("w-{}", worker_no.max(1)),
+        attempt,
+        leased_at: now,
+        heartbeat_at: now,
+        state: "running".into(),
+        ended_at: None,
+        error: String::new(),
+    };
+    claims.claims.insert(task.id.clone(), claim.clone());
+    claim
+}
+
+// ── 会话状态 ────────────────────────────────────────────────────────────────
+
+/// 会话 id → status（`session.state` 归一后的值：starting/running/idle/waiting_*/ended/error）
+fn session_statuses(host: &AgentHost) -> HashMap<String, String> {
+    host.list_sessions()
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r["id"].as_str()?.to_string(),
+                r["status"].as_str().unwrap_or("").to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// 会话还活着（还在跑或等审批）；idle/ended/error/查不到都算已结束
+fn is_alive(status: &str) -> bool {
+    !matches!(status, "" | "idle" | "ended" | "error")
+}
+
+// ── 任务书（契约 §8：worker 首条消息） ──────────────────────────────────────
+
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "investigate" => "调查",
+        "design" => "设计",
+        "implement" => "实施",
+        "verify" => "验证",
+        "review" => "评审",
+        "research" => "调研",
+        other => other,
+    }
+}
+
+fn scope_hint(scope: &str) -> &'static str {
+    match scope {
+        "readonly" => "只做只读调查——不写文件、不改状态，结论进证据",
+        "isolated-worktree" => "在壳准备的独立工作目录里改动，不动主工作树",
+        _ => "可在项目目录内读写",
+    }
+}
+
+/// worker 首条消息：任务 id/目标/验收/scope + issue 背景 + 收尾要求
+pub fn worker_first_message(
+    p: &EvolutionProject,
+    task: &Task,
+    issue: Option<&Value>,
+    run_id: &str,
+) -> String {
+    let mut s = format!(
+        "【项目任务 {}】{} · scope={}（run {run_id}）\n目标：{}\n验收：{}",
+        task.id,
+        kind_label(&task.kind),
+        if task.scope.is_empty() {
+            "workspace"
+        } else {
+            &task.scope
+        },
+        task.goal.trim(),
+        if task.acceptance.trim().is_empty() {
+            "（未写验收标准：给出可核对的结论与证据）"
+        } else {
+            task.acceptance.trim()
+        }
+    );
+    if let Some(i) = issue {
+        let title = i["title"].as_str().unwrap_or("");
+        let stage = i["stage"].as_str().unwrap_or("");
+        let run_state = i["runState"].as_str().unwrap_or("");
+        s.push_str(&format!(
+            "\n\n事项 {}「{title}」{stage}/{run_state}",
+            task.issue_id
+        ));
+        let summary = i["summary"].as_str().unwrap_or("").trim();
+        if !summary.is_empty() {
+            s.push_str(&format!("\n背景：{summary}"));
+        }
+        let next = i["nextStep"].as_str().unwrap_or("").trim();
+        if !next.is_empty() {
+            s.push_str(&format!("\n当前下一步：{next}"));
+        }
+        if let Some(reqs) = i["requirements"].as_array() {
+            let tail: Vec<String> = reqs
+                .iter()
+                .rev()
+                .take(3)
+                .filter_map(|r| r["text"].as_str())
+                .map(|t| format!("- {}", truncate_chars(t.trim(), 120)))
+                .collect();
+            if !tail.is_empty() {
+                s.push_str("\n用户补充：\n");
+                s.push_str(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+            }
+        }
+    }
+    s.push_str(&format!(
+        "\n\n你在「{}」项目目录内工作：{}。本任务 scope 约束：{}。\n\
+进展随时用 project_worker_note 记一条（≤200 字）；完成时**必须**调用 project_task_finish\
+（outcome/summary/evidence/artifacts/testsPassed）收尾——没写结果会被判为任务丢失。\
+不要改事项与任务定义（那是项目助手的职责）。本任务 ≤{} 分钟。",
+        p.name,
+        p.workspace_path.trim(),
+        scope_hint(if task.scope.is_empty() {
+            "workspace"
+        } else {
+            &task.scope
+        }),
+        task.max_minutes.max(1)
+    ));
+    s
+}
+
+// ── 运行时：调度（挂在 mod.rs 的 tick 里） ──────────────────────────────────
+
+struct ProjectCtx {
+    p: EvolutionProject,
+    dir: PathBuf,
+    tasks: Vec<Task>,
+    claims: Claims,
+}
+
+impl Runtime {
+    /// worker 并发上限：`scheduler.json` 的 maxWorkers（缺省 3，夹到 1..=6）
+    pub fn max_workers(&self) -> u32 {
+        let cached = self
+            .scheduler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.max_workers);
+        let n = match cached {
+            Some(n) => n,
+            None => self
+                .store
+                .user_dir()
+                .map(|r| SchedulerConfig::load(&r).max_workers)
+                .unwrap_or(DEFAULT_MAX_WORKERS),
+        };
+        n.clamp(1, MAX_WORKERS_CAP)
+    }
+
+    /// 每个 evolution tick 调一次：心跳 → 消费结果 → 判丢 → 领取 → 起 worker
+    pub fn worker_tick(&self, host: &AgentHost) {
+        let now = now_ms();
+        let mut ctxs: Vec<ProjectCtx> = Vec::new();
+        for p in self.store.all() {
+            if !p.enabled {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            let tasks = read_tasks(&dir);
+            // 没任务也没领取记录的项目不参与（省一次 session.list）
+            if tasks.is_empty() && !project_file(&dir, CLAIMS_FILE).exists() {
+                continue;
+            }
+            let claims = read_claims(&dir);
+            ctxs.push(ProjectCtx {
+                p,
+                dir,
+                tasks,
+                claims,
+            });
+        }
+        if ctxs.is_empty() {
+            return;
+        }
+        let statuses = session_statuses(host);
+        let alive: HashSet<String> = statuses
+            .iter()
+            .filter(|(_, st)| is_alive(st))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let max = self.max_workers();
+        let mut running_global: u32 = 0;
+
+        // pass 1：续租 / 消费结果 / 判丢
+        for ctx in ctxs.iter_mut() {
+            let before = ctx.claims.clone();
+            advance_heartbeats(&mut ctx.claims, &alive, now);
+            let mut events =
+                consume_results_in(&ctx.dir, &mut ctx.claims, &ctx.p.workspace_id, now);
+            events.extend(sweep_lost(
+                &mut ctx.claims,
+                &ctx.tasks,
+                &ctx.p.workspace_id,
+                now,
+            ));
+            events.extend(close_ended_without_result(
+                &mut ctx.claims,
+                &ctx.tasks,
+                &alive,
+                &ctx.p.workspace_id,
+                now,
+            ));
+            // v5 §7：收口/失败/判丢要有人接手——攒成一条轻回合回报（任务完成后
+            // 无人推进事项，事项就会永远停在「调查中」，这正是 v4 的老毛病）
+            let mut report: Vec<String> = Vec::new();
+            for e in &events {
+                append_event(&ctx.dir, e);
+                if matches!(e.kind.as_str(), "task.done" | "task.failed" | "task.lost") {
+                    report.push(format!(
+                        "- {} {}",
+                        e.task_id.clone().unwrap_or_default(),
+                        e.text
+                    ));
+                }
+            }
+            if !report.is_empty() {
+                self.queue_worker_report(
+                    &ctx.p.workspace_id,
+                    worker_report_text(&ctx.p.workspace_id, &report),
+                );
+            }
+            if ctx.claims != before {
+                if let Err(e) = write_claims(&ctx.dir, &ctx.claims) {
+                    crate::hlog!("[bbc-evolution] 写 claims.json 失败：{e}");
+                }
+            }
+            running_global += ctx
+                .claims
+                .claims
+                .values()
+                .filter(|c| c.state == "running" && alive.contains(&c.session_id))
+                .count() as u32;
+        }
+
+        // pass 2：领取（受全局并发约束）
+        for ctx in ctxs.iter_mut() {
+            if ctx.p.status == "paused" {
+                continue;
+            }
+            let issue_states = issue_run_states(&ctx.dir);
+            let mut dirty = false;
+            loop {
+                if running_global >= max {
+                    break;
+                }
+                let Some(task) = pick_task(&ctx.tasks, &issue_states, &ctx.claims, now) else {
+                    break;
+                };
+                let claim = lease(&mut ctx.claims, &task, running_global + 1, now);
+                dirty = true;
+                match self.spawn_worker(host, &ctx.p, &ctx.dir, &task, &claim.run_id) {
+                    Ok(sid) => {
+                        if let Some(c) = ctx.claims.claims.get_mut(&task.id) {
+                            c.session_id = sid.clone();
+                        }
+                        let ev = task_event(
+                            now,
+                            "task.leased",
+                            &ctx.p.workspace_id,
+                            &task,
+                            &claim.run_id,
+                            format!(
+                                "{} 领取 {}（{}）：{}",
+                                claim.worker,
+                                task.id,
+                                claim.run_id,
+                                truncate_chars(task.goal.trim(), 120)
+                            ),
+                        );
+                        append_event(&ctx.dir, &ev);
+                        running_global += 1;
+                    }
+                    Err(e) => {
+                        if let Some(c) = ctx.claims.claims.get_mut(&task.id) {
+                            c.state = "failed".into();
+                            c.ended_at = Some(now_ms());
+                            c.error = e.clone();
+                        }
+                        let ev = task_event(
+                            now,
+                            "task.failed",
+                            &ctx.p.workspace_id,
+                            &task,
+                            &claim.run_id,
+                            format!("{} 起 worker 失败：{e}", task.id),
+                        );
+                        append_event(&ctx.dir, &ev);
+                        crate::hlog!(
+                            "[bbc-evolution] 项目 {} 任务 {} 起 worker 失败：{e}",
+                            ctx.p.name,
+                            task.id
+                        );
+                        // 起不来的话同一个任务别在本 tick 内反复重试
+                        break;
+                    }
+                }
+            }
+            if dirty {
+                if let Err(e) = write_claims(&ctx.dir, &ctx.claims) {
+                    crate::hlog!("[bbc-evolution] 写 claims.json 失败：{e}");
+                }
+            }
+        }
+        // v5：在跑的 worker 数（>0 时 tick 收紧到 5s）
+        let active = ctxs
+            .iter()
+            .flat_map(|c| c.claims.claims.values())
+            .filter(|c| c.state == "running" && alive.contains(&c.session_id))
+            .count();
+        self.set_workers_running(active);
+    }
+
+    /// 起 worker 会话并发任务书。worker 会话**不**登记进 `sessions` 旁路——轮询判活，
+    /// 不参与 evolution 轮收口；权限档固定 auto-edit（永不 full-auto）
+    fn spawn_worker(
+        &self,
+        host: &AgentHost,
+        p: &EvolutionProject,
+        dir: &Path,
+        task: &Task,
+        run_id: &str,
+    ) -> Result<String, String> {
+        if p.workspace_path.trim().is_empty() {
+            return Err("项目未关联工作目录".into());
+        }
+        let title = format!(
+            "[任务] {}",
+            truncate_chars(task.goal.trim(), TITLE_GOAL_CHARS)
+        );
+        let sid = host.start_session(
+            &p.workspace_path,
+            WORKER_MODE,
+            p.model.as_deref(),
+            Some(&title),
+            Some(WORKER_ORIGIN),
+            None,
+            None,
+        )?;
+        let issue = read_issues(dir)
+            .into_iter()
+            .find(|i| i["id"].as_str() == Some(task.issue_id.as_str()));
+        let text = worker_first_message(p, task, issue.as_ref(), run_id);
+        let rep = match host.request(
+            "user.message",
+            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = host.fire(
+                    "session.end",
+                    json!({ "sessionId": sid, "reason": "normal" }),
+                );
+                return Err(e);
+            }
+        };
+        if rep["type"] == "error" {
+            let msg = format!(
+                "消息被拒：{}",
+                rep["message"].as_str().unwrap_or("runtime error")
+            );
+            let _ = host.fire(
+                "session.end",
+                json!({ "sessionId": sid, "reason": "normal" }),
+            );
+            return Err(msg);
+        }
+        Ok(sid)
+    }
+
+    // ── 壳命令的后端（契约 §9） ─────────────────────────────────────────────
+
+    fn ctx_dir(&self, ws_id: &str) -> Result<PathBuf, String> {
+        self.store
+            .project_dir_of(ws_id)
+            .ok_or_else(|| "未登录：登录后才能读取项目任务".to_string())
+    }
+
+    /// 精简快照（契约 §8/§9，与 RT `project_snapshot` 同口径）
+    pub fn project_snapshot(&self, ws_id: &str) -> Result<Value, String> {
+        let dir = self.ctx_dir(ws_id)?;
+        let p = self.store.get(ws_id);
+        let issues = read_issues(&dir);
+        let tasks = read_tasks(&dir);
+        let claims = read_claims(&dir);
+        let brief: Vec<Value> = issues
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i["id"], "title": i["title"], "stage": i["stage"],
+                    "runState": i["runState"], "nextStep": i["nextStep"], "priority": i["priority"],
+                })
+            })
+            .collect();
+        let task_rows: Vec<Value> = tasks
+            .iter()
+            .map(|t| {
+                let c = claims.claims.get(&t.id);
+                json!({
+                    "id": t.id, "issueId": t.issue_id, "kind": t.kind, "status": t.status,
+                    "scope": t.scope, "priority": t.priority, "goal": t.goal,
+                    "claimState": c.map(|x| x.state.clone()).unwrap_or_default(),
+                    "runId": c.map(|x| x.run_id.clone()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        let decisions: Vec<Value> = self
+            .store
+            .list_decisions(ws_id)
+            .into_iter()
+            .filter(|d| d.status == "pending")
+            .map(|d| json!({ "id": d.id, "title": d.title }))
+            .collect();
+        let claim_rows: Vec<Value> = claims
+            .claims
+            .values()
+            .filter_map(|c| serde_json::to_value(c).ok())
+            .collect();
+        Ok(json!({
+            "projectId": ws_id,
+            "name": p.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+            "status": p.as_ref().map(|p| p.status.clone()).unwrap_or_default(),
+            "issues": brief,
+            "tasks": task_rows,
+            "claims": claim_rows,
+            "decisions": decisions,
+            "events": read_events_tail(&dir, 10),
+        }))
+    }
+
+    /// 事项全量视图：issues.json 全字段 + 该事项的 tasks（带 claim）+ claims + running{taskId:runId}
+    pub fn project_issues(&self, ws_id: &str) -> Result<Value, String> {
+        let dir = self.ctx_dir(ws_id)?;
+        let tasks = read_tasks(&dir);
+        let claims = read_claims(&dir);
+        let mut out: Vec<Value> = Vec::new();
+        for issue in read_issues(&dir) {
+            let iid = issue["id"].as_str().unwrap_or("").to_string();
+            let mut rows: Vec<Value> = Vec::new();
+            let mut claim_rows: Vec<Value> = Vec::new();
+            let mut running: serde_json::Map<String, Value> = serde_json::Map::new();
+            for t in tasks.iter().filter(|t| t.issue_id == iid) {
+                let claim = claims.claims.get(&t.id);
+                if claim.is_some_and(|c| c.state == "running") {
+                    running.insert(
+                        t.id.clone(),
+                        json!(claim.map(|c| c.run_id.clone()).unwrap_or_default()),
+                    );
+                }
+                if let Some(c) = claim.and_then(|c| serde_json::to_value(c).ok()) {
+                    claim_rows.push(c);
+                }
+                let mut row = match serde_json::to_value(t) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Some(obj) = row.as_object_mut() {
+                    obj.insert(
+                        "claim".into(),
+                        claim
+                            .and_then(|c| serde_json::to_value(c).ok())
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                rows.push(row);
+            }
+            let mut obj = issue.clone();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("tasks".into(), json!(rows));
+                m.insert("claims".into(), json!(claim_rows));
+                m.insert("running".into(), Value::Object(running));
+            }
+            out.push(obj);
+        }
+        Ok(json!({ "issues": out }))
+    }
+
+    /// 立即停止某任务的 worker（interrupt 会话 + claim 置 cancelled + events）
+    pub fn task_stop(&self, host: &AgentHost, ws_id: &str, task_id: &str) -> Result<Value, String> {
+        let dir = self.ctx_dir(ws_id)?;
+        let mut claims = read_claims(&dir);
+        let now = now_ms();
+        let Some(claim) = claims.claims.get(task_id).cloned() else {
+            return Err(format!("任务 {task_id} 没有领取记录"));
+        };
+        if claim.state != "running" {
+            return Err(format!("任务 {task_id} 当前不在运行（{}）", claim.state));
+        }
+        if !claim.session_id.is_empty() {
+            // session.interrupt 是事件回执，不走 REQ→RES
+            let _ = host.fire(
+                "session.interrupt",
+                json!({ "sessionId": claim.session_id, "reason": "用户停止任务" }),
+            );
+        }
+        if let Some(c) = claims.claims.get_mut(task_id) {
+            c.state = "cancelled".into();
+            c.ended_at = Some(now);
+            c.error = "用户停止".into();
+        }
+        write_claims(&dir, &claims)?;
+        let task = read_tasks(&dir).into_iter().find(|t| t.id == task_id);
+        let ev = match task.as_ref() {
+            Some(t) => task_event(
+                now,
+                "task.failed",
+                ws_id,
+                t,
+                &claim.run_id,
+                format!("用户停止了 {task_id}（claim=cancelled）"),
+            ),
+            None => event(
+                now,
+                "task.failed",
+                ws_id,
+                format!("用户停止了 {task_id}（claim=cancelled）"),
+            ),
+        };
+        append_event(&dir, &ev);
+        Ok(json!({ "ok": true, "event": ev }))
+    }
+
+    /// 给运行中的 worker 派补充指令（steer）；已结束则记一条 inbox 指令
+    pub fn task_adjust(
+        &self,
+        host: &AgentHost,
+        ws_id: &str,
+        task_id: &str,
+        text: &str,
+    ) -> Result<Value, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("补充内容不能为空".into());
+        }
+        let dir = self.ctx_dir(ws_id)?;
+        let now = now_ms();
+        let claims = read_claims(&dir);
+        let claim = claims.claims.get(task_id).cloned();
+        let alive_session = claim
+            .as_ref()
+            .filter(|c| c.state == "running" && !c.session_id.is_empty())
+            .map(|c| c.session_id.clone())
+            .filter(|sid| {
+                session_statuses(host)
+                    .get(sid)
+                    .is_some_and(|st| is_alive(st))
+            });
+        if let Some(sid) = alive_session {
+            let msg = format!("【项目补充指令 · {task_id}】{text}");
+            let rep = host.request(
+                "user.message",
+                json!({ "sessionId": sid, "text": msg, "attachments": [], "thinking": Value::Null }),
+            )?;
+            if rep["type"] == "error" {
+                return Err(format!(
+                    "补充指令被拒：{}",
+                    rep["message"].as_str().unwrap_or("runtime error")
+                ));
+            }
+            return Ok(json!({ "ok": true, "steered": true, "sessionId": sid }));
+        }
+        append_inbox(
+            &dir,
+            &json!({
+                "at": now, "kind": "adjust", "source": "user",
+                "taskId": task_id,
+                "runId": claim.as_ref().map(|c| c.run_id.clone()).unwrap_or_default(),
+                "text": text,
+            }),
+        );
+        Ok(json!({ "ok": true, "steered": false }))
+    }
+
+    /// worker 最近进展（`progress/<runId>.jsonl` 末尾 N 行）
+    pub fn worker_recent(&self, ws_id: &str, task_id: &str, limit: usize) -> Result<Value, String> {
+        let dir = self.ctx_dir(ws_id)?;
+        let claims = read_claims(&dir);
+        let claim = claims
+            .claims
+            .get(task_id)
+            .ok_or_else(|| format!("任务 {task_id} 还没有领取记录"))?;
+        let path = dir
+            .join(PROGRESS_DIR)
+            .join(format!("{}.jsonl", claim.run_id));
+        let lines = read_jsonl_tail(&path, limit.max(1));
+        Ok(json!({
+            "taskId": task_id,
+            "runId": claim.run_id,
+            "worker": claim.worker,
+            "state": claim.state,
+            "lines": lines,
+        }))
+    }
+
+    /// 事项指令（暂停/恢复/关闭/重开）：壳**不写** issues.json（RT 拥有），
+    /// 只写 inbox 指令 + events，并唤醒常驻协调者
+    pub fn issue_directive(
+        &self,
+        host: &AgentHost,
+        ws_id: &str,
+        issue_id: &str,
+        action: &str,
+        note: &str,
+    ) -> Result<Value, String> {
+        let p = self
+            .store
+            .get(ws_id)
+            .ok_or_else(|| "项目未开启进化".to_string())?;
+        let dir = self.ctx_dir(ws_id)?;
+        let now = now_ms();
+        let note = note.trim();
+        let label = match action {
+            "pause" => "暂停",
+            "resume" => "恢复",
+            "close" => "关闭",
+            "reopen" => "重开",
+            other => other,
+        };
+        let kind = match action {
+            "resume" | "reopen" => "issue.resumed",
+            _ => "issue.paused",
+        };
+        let text = if note.is_empty() {
+            format!("用户{label}了事项 {issue_id}")
+        } else {
+            format!("用户{label}了事项 {issue_id}：{note}")
+        };
+        append_inbox(
+            &dir,
+            &json!({
+                "at": now, "kind": "directive", "source": "user",
+                "issueId": issue_id, "action": action, "note": note, "text": text,
+            }),
+        );
+        let mut ev = event(now, kind, ws_id, text.clone());
+        ev.issue_id = Some(issue_id.to_string());
+        append_event(&dir, &ev);
+        // 唤醒常驻协调者：由 RT 落盘 issues.json（壳没有写权限）
+        let mut woken = false;
+        if let Some(sid) = p
+            .resident_session_id
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+        {
+            let msg = format!(
+                "【项目指令】{text}\n请更新事项 {issue_id} 的 stage/runState/pauseReason，并在 project_snapshot 里核对结果。"
+            );
+            match host.request(
+                "user.message",
+                json!({ "sessionId": sid, "text": msg, "attachments": [], "thinking": Value::Null }),
+            ) {
+                Ok(rep) if rep["type"] != "error" => woken = true,
+                Ok(_) => {}
+                Err(e) => {
+                    crate::hlog!("[bbc-evolution] 事项指令唤醒协调者失败：{e}");
+                }
+            }
+        }
+        Ok(json!({ "ok": true, "woken": woken, "event": ev }))
+    }
+}
+
+// ── Tauri 命令（契约 §9；参数 camelCase） ───────────────────────────────────
+
+#[tauri::command(async)]
+pub fn project_snapshot(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+) -> Result<Value, String> {
+    rt.project_snapshot(&workspace_id)
+}
+
+#[tauri::command(async)]
+pub fn project_issues(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+) -> Result<Value, String> {
+    rt.project_issues(&workspace_id)
+}
+
+#[tauri::command(async)]
+pub fn project_task_stop(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    task_id: String,
+) -> Result<Value, String> {
+    rt.task_stop(&host, &workspace_id, &task_id)
+}
+
+#[tauri::command(async)]
+pub fn project_task_adjust(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    task_id: String,
+    text: String,
+) -> Result<Value, String> {
+    rt.task_adjust(&host, &workspace_id, &task_id, &text)
+}
+
+#[tauri::command(async)]
+pub fn project_worker_recent(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    task_id: String,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    rt.worker_recent(&workspace_id, &task_id, limit.unwrap_or(RECENT_DEFAULT))
+}
+
+#[tauri::command(async)]
+pub fn project_issue_pause(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    rt.issue_directive(
+        &host,
+        &workspace_id,
+        &issue_id,
+        "pause",
+        &note.unwrap_or_default(),
+    )
+}
+
+#[tauri::command(async)]
+pub fn project_issue_resume(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    rt.issue_directive(
+        &host,
+        &workspace_id,
+        &issue_id,
+        "resume",
+        &note.unwrap_or_default(),
+    )
+}
+
+#[tauri::command(async)]
+pub fn project_issue_close(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    rt.issue_directive(
+        &host,
+        &workspace_id,
+        &issue_id,
+        "close",
+        &note.unwrap_or_default(),
+    )
+}
+
+#[tauri::command(async)]
+pub fn project_issue_reopen(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    rt.issue_directive(
+        &host,
+        &workspace_id,
+        &issue_id,
+        "reopen",
+        &note.unwrap_or_default(),
+    )
+}
+
+// ── 单测 ────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bbc-workers-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn task(id: &str, issue: &str, scope: &str) -> Task {
+        Task {
+            id: id.into(),
+            issue_id: issue.into(),
+            kind: "investigate".into(),
+            goal: format!("{id} 目标"),
+            scope: scope.into(),
+            acceptance: "给结论".into(),
+            priority: "normal".into(),
+            status: "queued".into(),
+            max_minutes: 30,
+            created_at: 1_000,
+            ..Default::default()
+        }
+    }
+
+    fn running_claim(id: &str, run: &str, attempt: u32, at: i64) -> Claim {
+        Claim {
+            task_id: id.into(),
+            run_id: run.into(),
+            session_id: "sess_x".into(),
+            worker: "w-1".into(),
+            attempt,
+            leased_at: at,
+            heartbeat_at: at,
+            state: "running".into(),
+            ..Default::default()
+        }
+    }
+
+    fn claims_with(items: Vec<Claim>) -> Claims {
+        let mut c = Claims::default();
+        for it in items {
+            c.claims.insert(it.task_id.clone(), it);
+        }
+        c
+    }
+
+    fn states(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    /// 规则 3：dependsOn 未 done 不领；ready 后可领
+    #[test]
+    fn pick_rejects_unfinished_dependency() {
+        let mut a = task("T-1-1", "I-1", "workspace");
+        let b = task("T-1-2", "I-1", "workspace");
+        a.status = "queued".into();
+        let mut b_blocked = b.clone();
+        b_blocked.depends_on = vec!["T-1-1".into()];
+        let iss = states(&[("I-1", "running")]);
+        let claims = Claims::default();
+        assert!(pick_task(&[a.clone(), b_blocked.clone()], &iss, &claims, 2_000).is_some());
+        // a 未 done → b 不可领；把 a 置 done 后才能领 b
+        let only_b = pick_task(&[a.clone(), b_blocked.clone()], &iss, &claims, 2_000);
+        assert_eq!(only_b.unwrap().id, "T-1-1");
+        a.status = "done".into();
+        let picked = pick_task(&[a, b_blocked], &iss, &claims, 2_000).unwrap();
+        assert_eq!(picked.id, "T-1-2");
+    }
+
+    /// 跨侧契约：RT 侧真实写出的 issues.json / tasks.jsonl（camelCase、rev 数字、
+    /// requirementVersion/plan/links 都在）必须被壳侧原样读懂并选出任务——
+    /// 两侧各自实现同一份 JSON 契约，这是它们唯一的连接点，必须有护栏
+    #[test]
+    fn reads_rt_written_files_and_picks_the_task() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join(ISSUES_FILE),
+            json!([{
+                "id": "I-001",
+                "title": "历史会话记录缺失",
+                "kind": "defect",
+                "source": "user",
+                "priority": "high",
+                "stage": "investigating",
+                "runState": "queued",
+                "outcome": "none",
+                "requirements": [{"at": 1, "text": "只在重新打开时出现", "source": "user", "consumed": false}],
+                "requirementVersion": 2,
+                "plan": {"steps": [{"id": "s1", "title": "补齐回放", "status": "todo"}], "updatedAt": 1},
+                "links": {"opportunityId": "", "proposalId": "", "decisionIds": [], "taskIds": ["T-001-1"]},
+                "nextStep": "技术分析调查中",
+                "pauseReason": "",
+                "summary": "重新打开后没有过程记录。",
+                "createdAt": 1,
+                "updatedAt": 2
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(TASKS_FILE),
+            format!(
+                "{}\n",
+                json!({
+                    "id": "T-001-1", "issueId": "I-001", "kind": "investigate",
+                    "goal": "确认问题是否存在", "scope": "readonly", "acceptance": "给结论",
+                    "priority": "high", "dependsOn": [], "rev": 2, "status": "queued",
+                    "maxMinutes": 30, "createdAt": 3
+                })
+            ),
+        )
+        .unwrap();
+        let tasks = read_tasks(&dir);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].rev, 2, "RT 的 requirementVersion 快照要能读进来");
+        assert_eq!(tasks[0].scope, "readonly");
+        let picked = pick_task(&tasks, &issue_run_states(&dir), &Claims::default(), 10).unwrap();
+        assert_eq!(picked.id, "T-001-1");
+        assert_eq!(picked.issue_id, "I-001");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 规则 2：issue 暂停/结束/不存在都不领
+    #[test]
+    fn pick_rejects_paused_ended_or_missing_issue() {
+        let t = task("T-1-1", "I-1", "workspace");
+        let claims = Claims::default();
+        for rs in ["paused", "cancelled", "ended", "waiting_decision"] {
+            let iss = states(&[("I-1", rs)]);
+            assert!(
+                pick_task(std::slice::from_ref(&t), &iss, &claims, 2_000).is_none(),
+                "{rs} 不该领"
+            );
+        }
+        // issue 不存在
+        assert!(pick_task(std::slice::from_ref(&t), &HashMap::new(), &claims, 2_000).is_none());
+        // idle 可以领
+        let iss = states(&[("I-1", "idle")]);
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &claims, 2_000).is_some());
+        // 任务非 queued（RT 已标 done/cancelled）不领
+        let mut done = t.clone();
+        done.status = "done".into();
+        assert!(pick_task(&[done], &iss, &claims, 2_000).is_none());
+    }
+
+    /// 规则 4：该 task 已有 running claim 不重复领；failed 冷却后才可重领
+    #[test]
+    fn pick_rejects_task_with_running_claim() {
+        let t = task("T-1-1", "I-1", "workspace");
+        let iss = states(&[("I-1", "running")]);
+        let claims = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, 1_000)]);
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &claims, 2_000).is_none());
+        // claim 结束（done）后可领
+        let mut done_claim = claims.clone();
+        if let Some(c) = done_claim.claims.get_mut("T-1-1") {
+            c.state = "done".into();
+        }
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &done_claim, 2_000).is_some());
+        // failed：冷却窗口内不领，过窗可领
+        let mut failed = claims.clone();
+        if let Some(c) = failed.claims.get_mut("T-1-1") {
+            c.state = "failed".into();
+            c.ended_at = Some(2_000);
+        }
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &failed, 2_000).is_none());
+        let later = 2_000 + FAILED_COOLDOWN_MS + 1;
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &failed, later).is_some());
+    }
+
+    /// 规则 6：同事项已有非只读任务在跑 → 该事项别的任务一律不领（写冲突互斥）
+    #[test]
+    fn pick_rejects_write_conflict_in_same_issue() {
+        let running = task("T-1-1", "I-1", "workspace");
+        let other = task("T-1-2", "I-1", "readonly");
+        let unrelated = task("T-2-1", "I-2", "workspace");
+        let iss = states(&[("I-1", "running"), ("I-2", "running")]);
+        let claims = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, 1_000)]);
+        let picked = pick_task(
+            &[running.clone(), other.clone(), unrelated.clone()],
+            &iss,
+            &claims,
+            2_000,
+        );
+        // I-1 有写任务在跑 → 只可能领到别的 issue
+        assert_eq!(picked.map(|t| t.id), Some("T-2-1".into()));
+        // 运行中的是只读任务时，同事项的排他任务可以领
+        let ro_claims = claims_with(vec![running_claim("T-1-2", "r-bbbb", 1, 1_000)]);
+        let mut ro_running = other.clone();
+        ro_running.status = "queued".into();
+        let picked2 = pick_task(
+            &[ro_running, task("T-1-3", "I-1", "workspace")],
+            &iss,
+            &ro_claims,
+            2_000,
+        );
+        assert_eq!(picked2.map(|t| t.id), Some("T-1-3".into()));
+        // 同事项另一条只读任务在跑：不影响领取（规则 6 只看 scope≠readonly）
+        let picked3 = pick_task(
+            &[task("T-1-4", "I-1", "readonly")],
+            &iss,
+            &claims_with(vec![running_claim("T-1-2", "r-cccc", 1, 1_000)]),
+            2_000,
+        );
+        assert_eq!(picked3.map(|t| t.id), Some("T-1-4".into()));
+    }
+
+    /// 优先级 high > normal > low，同级按 createdAt，再按 id
+    #[test]
+    fn pick_orders_by_priority_then_created_at() {
+        let mut a = task("T-1-1", "I-1", "readonly");
+        a.priority = "low".into();
+        a.created_at = 10;
+        let mut b = task("T-2-1", "I-2", "readonly");
+        b.priority = "high".into();
+        b.created_at = 30;
+        let mut c = task("T-3-1", "I-3", "readonly");
+        c.priority = "normal".into();
+        c.created_at = 20;
+        let iss = states(&[("I-1", "idle"), ("I-2", "idle"), ("I-3", "idle")]);
+        let picked = pick_task(&[a, b, c], &iss, &Claims::default(), 2_000).unwrap();
+        assert_eq!(picked.id, "T-2-1");
+    }
+
+    /// 租约超时：只读类且 attempt<2 → lost（可重排）
+    #[test]
+    fn sweep_requeues_readonly_when_attempt_left() {
+        let t = task("T-1-1", "I-1", "readonly");
+        let mut claims = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, 1_000)]);
+        let now = 1_000 + CLAIM_TTL_MS + 1;
+        let evs = sweep_lost(&mut claims, std::slice::from_ref(&t), "ws-a", now);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "task.lost");
+        assert_eq!(evs[0].task_id.as_deref(), Some("T-1-1"));
+        let c = claims.claims.get("T-1-1").unwrap();
+        assert_eq!(c.state, "lost");
+        assert_eq!(c.ended_at, Some(now));
+        // lost 不再挡领取（规则 4 只看 running）
+        let iss = states(&[("I-1", "running")]);
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &claims, now).is_some());
+        // 心跳还在窗口内的不动
+        let mut fresh = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, now)]);
+        assert!(sweep_lost(&mut fresh, std::slice::from_ref(&t), "ws-a", now).is_empty());
+        assert_eq!(fresh.claims.get("T-1-1").unwrap().state, "running");
+    }
+
+    /// 租约超时：写类 scope 或 attempt 已用尽 → failed
+    #[test]
+    fn sweep_fails_writable_or_exhausted_attempt() {
+        let writable = task("T-1-1", "I-1", "workspace");
+        let ro = task("T-2-1", "I-2", "readonly");
+        let now = 1_000 + CLAIM_TTL_MS + 1;
+        // workspace scope 第一次超时也直接 failed（不重排）
+        let mut c1 = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, 1_000)]);
+        let evs = sweep_lost(&mut c1, std::slice::from_ref(&writable), "ws-a", now);
+        assert_eq!(evs[0].kind, "task.failed");
+        assert_eq!(c1.claims.get("T-1-1").unwrap().state, "failed");
+        // readonly 但 attempt 已到 2 → failed
+        let mut c2 = claims_with(vec![running_claim("T-2-1", "r-bbbb", 2, 1_000)]);
+        let evs = sweep_lost(&mut c2, std::slice::from_ref(&ro), "ws-a", now);
+        assert_eq!(evs[0].kind, "task.failed");
+        assert_eq!(c2.claims.get("T-2-1").unwrap().state, "failed");
+        // 会话已结束但没结果：readonly attempt=1 → lost
+        let mut c3 = claims_with(vec![running_claim("T-2-1", "r-cccc", 1, now)]);
+        let alive: HashSet<String> = HashSet::new();
+        let evs =
+            close_ended_without_result(&mut c3, std::slice::from_ref(&ro), &alive, "ws-a", now);
+        assert_eq!(evs[0].kind, "task.lost");
+    }
+
+    /// 结果消费：claim 置 done、写 events、文件改名；重跑不再消费第二次
+    #[test]
+    fn consume_results_marks_claim_once() {
+        let dir = tmpdir();
+        let rdir = dir.join(RESULTS_DIR);
+        fs::create_dir_all(&rdir).unwrap();
+        fs::write(
+            rdir.join("T-1-1.json"),
+            json!({
+                "taskId": "T-1-1", "runId": "r-aaaa", "outcome": "confirmed",
+                "summary": "历史恢复阶段过滤掉了一类事件（src/history.rs:88）。",
+                "evidence": ["src/history.rs:88"], "artifacts": [], "finishedAt": 2_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut claims = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, 1_000)]);
+        let evs = consume_results_in(&dir, &mut claims, "ws-a", 2_100);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "task.done");
+        let c = claims.claims.get("T-1-1").unwrap();
+        assert_eq!(c.state, "done");
+        assert_eq!(c.ended_at, Some(2_100));
+        // 文件已改名，第二次不再命中
+        assert!(!rdir.join("T-1-1.json").exists());
+        assert!(rdir.join("T-1-1.json.consumed").exists());
+        let again = consume_results_in(&dir, &mut claims, "ws-a", 2_200);
+        assert!(again.is_empty());
+        assert_eq!(claims.claims.get("T-1-1").unwrap().ended_at, Some(2_100));
+    }
+
+    /// 结果 outcome=failed → claim failed；runId 不匹配（过期结果）只改名不改 claim
+    #[test]
+    fn consume_results_handles_failure_and_stale_run() {
+        let dir = tmpdir();
+        let rdir = dir.join(RESULTS_DIR);
+        fs::create_dir_all(&rdir).unwrap();
+        fs::write(
+            rdir.join("T-1-1.json"),
+            json!({ "taskId": "T-1-1", "runId": "r-aaaa", "outcome": "failed", "summary": "构建不过" })
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            rdir.join("T-1-2.json"),
+            json!({ "taskId": "T-1-2", "runId": "r-old", "outcome": "confirmed" }).to_string(),
+        )
+        .unwrap();
+        let mut claims = claims_with(vec![
+            running_claim("T-1-1", "r-aaaa", 1, 1_000),
+            running_claim("T-1-2", "r-new", 1, 1_000),
+        ]);
+        let evs = consume_results_in(&dir, &mut claims, "ws-a", 2_100);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "task.failed");
+        assert_eq!(claims.claims.get("T-1-1").unwrap().state, "failed");
+        // 过期结果（runId 不符）不改 claim，但文件已改名
+        assert_eq!(claims.claims.get("T-1-2").unwrap().state, "running");
+        assert!(rdir.join("T-1-2.json.consumed").exists());
+    }
+
+    /// 心跳只推活着的会话；死会话保持原时刻（供 sweep 判丢）
+    #[test]
+    fn heartbeat_advances_only_alive_sessions() {
+        let mut claims = claims_with(vec![
+            running_claim("T-1-1", "r-aaaa", 1, 100),
+            running_claim("T-1-2", "r-bbbb", 1, 100),
+        ]);
+        if let Some(c) = claims.claims.get_mut("T-1-2") {
+            c.session_id = "sess_dead".into();
+        }
+        let alive: HashSet<String> = ["sess_x".to_string()].into_iter().collect();
+        assert_eq!(advance_heartbeats(&mut claims, &alive, 5_000), 1);
+        assert_eq!(claims.claims.get("T-1-1").unwrap().heartbeat_at, 5_000);
+        assert_eq!(claims.claims.get("T-1-2").unwrap().heartbeat_at, 100);
+    }
+
+    /// 存量 scheduler.json（无 maxWorkers）读回缺省 3；0 被夹到 1、超 6 被夹到 6
+    #[test]
+    fn scheduler_json_without_max_workers_defaults_to_three() {
+        let root = tmpdir();
+        let evo = root.join("evolution");
+        fs::create_dir_all(&evo).unwrap();
+        fs::write(
+            evo.join("scheduler.json"),
+            json!({ "maxConcurrentRunning": 1, "queue": [] }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            SchedulerConfig::load(&root).max_workers,
+            DEFAULT_MAX_WORKERS
+        );
+        fs::write(
+            evo.join("scheduler.json"),
+            json!({ "maxWorkers": 0 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            SchedulerConfig::load(&root).max_workers,
+            0,
+            "落盘值原样读回（夹取在 max_workers()）"
+        );
+    }
+
+    /// tasks.jsonl：同 id 后者覆盖前者；坏行跳过
+    #[test]
+    fn tasks_jsonl_last_wins_and_tolerates_bad_lines() {
+        let dir = tmpdir();
+        let mut t1 = task("T-1-1", "I-1", "readonly");
+        t1.status = "queued".into();
+        let mut t1b = t1.clone();
+        t1b.status = "done".into();
+        let mut t2 = task("T-1-2", "I-1", "workspace");
+        t2.status = "queued".into();
+        let body = format!(
+            "{}\n{}\nnot-json\n{}\n",
+            serde_json::to_string(&t1).unwrap(),
+            serde_json::to_string(&t1b).unwrap(),
+            serde_json::to_string(&t2).unwrap()
+        );
+        fs::write(dir.join(TASKS_FILE), body).unwrap();
+        let tasks = read_tasks(&dir);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].id, "T-1-1");
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].id, "T-1-2");
+    }
+
+    /// 领取记录：attempt 递增（lost 重排后仍受 attempt 上限约束）
+    #[test]
+    fn lease_increments_attempt_and_writes_claim() {
+        let dir = tmpdir();
+        let t = task("T-1-1", "I-1", "readonly");
+        let mut claims = Claims::default();
+        let c1 = lease(&mut claims, &t, 1, 1_000);
+        assert_eq!(c1.attempt, 1);
+        assert_eq!(c1.state, "running");
+        assert_eq!(c1.worker, "w-1");
+        assert!(c1.run_id.starts_with("r-"));
+        assert_eq!(c1.run_id.len(), 10);
+        // lost 后重领：attempt=2
+        if let Some(c) = claims.claims.get_mut("T-1-1") {
+            c.state = "lost".into();
+        }
+        let c2 = lease(&mut claims, &t, 2, 2_000);
+        assert_eq!(c2.attempt, 2);
+        assert_eq!(c2.worker, "w-2");
+        assert_ne!(c1.run_id, c2.run_id);
+        write_claims(&dir, &claims).unwrap();
+        let back = read_claims(&dir);
+        assert_eq!(back.claims.get("T-1-1").unwrap().attempt, 2);
+        assert_eq!(back.version, 1);
+    }
+}
