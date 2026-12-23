@@ -138,6 +138,83 @@ let savedBudget: Record<string, unknown> | null = null;
 const suggestionStatus: Record<string, string> = {};
 /** S4d 用：决策定夺落盘后 evolution_get 回 resolved（与真壳一致；否则节流刷新把本地就地更新刷回 pending） */
 let decided: Record<string, unknown> | null = null;
+/** v4：机会「不要这个」后 evolution_get 的事项视图把 O-001 折成 cancelled */
+let rejectedOpp = false;
+
+const PROGRESS_NONE = { research: 'none', plan: 'none', implement: 'none', verify: 'none' };
+/** v4 事项（夹具侧轻量类型；真壳按契约 §1 下发） */
+type FixtureIssue = {
+  id: string;
+  kind: string;
+  source: string;
+  title: string;
+  stage: string;
+  stageLabel: string;
+  priority: string;
+  summary: string;
+  nextAction: string;
+  progress: Record<string, string>;
+  refs: Record<string, unknown>;
+  counts: { evidence: number; risks: number; comments: number };
+  actions: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+/** v4 事项视图（契约 §1）：真壳侧派生；夹具按当前状态（实施/定夺/建议/否决）动态推导 */
+function issuesFor() {
+  const list: FixtureIssue[] = [
+    {
+      id: 'D-001', kind: 'decision', source: 'agent', title: '缓存层用 Caffeine 还是手写？',
+      stage: 'awaiting_user', stageLabel: '等你决定', priority: 'high',
+      summary: '两条路都可行，影响依赖面', nextAction: '等你定夺',
+      progress: { research: 'done', plan: 'current', implement: 'none', verify: 'none' },
+      refs: { decisionId: 'D-001', opportunityId: 'O-001' }, counts: { evidence: 2, risks: 1, comments: 1 },
+      actions: ['decide'], createdAt: NOW, updatedAt: NOW + 3,
+    },
+    {
+      id: 'O-001', kind: 'defect', source: 'agent', title: '热点查询加缓存',
+      stage: rejectedOpp ? 'cancelled' : 'investigating', stageLabel: rejectedOpp ? '已否决' : '调查中', priority: 'normal',
+      summary: '热点查询每次都打到数据库，高峰期 P99 到 800ms。可以在服务层加一层本地缓存。',
+      nextAction: rejectedOpp ? '已否决 · 缓存层已由中间件提供' : '技术分析调查中',
+      progress: rejectedOpp
+        ? { research: 'none', plan: 'none', implement: 'none', verify: 'none' }
+        : { research: 'current', plan: 'todo', implement: 'none', verify: 'none' },
+      refs: { opportunityId: 'O-001' }, counts: { evidence: 2, risks: 1, comments: 1 },
+      actions: rejectedOpp ? [] : ['comment', 'reject'], createdAt: NOW, updatedAt: NOW + 2,
+    },
+    {
+      id: 'P-002', kind: 'improvement', source: 'agent', title: '服务层加本地缓存',
+      stage: implemented ? 'done' : 'planned', stageLabel: implemented ? '已完成' : '方案就绪', priority: 'normal',
+      summary: '高峰期列表与详情接口 P99 超过 800ms',
+      nextAction: implemented ? '已实施 · 合入由你定' : '方案就绪 · 可采纳实施',
+      progress: implemented
+        ? { research: 'done', plan: 'done', implement: 'done', verify: 'current' }
+        : { research: 'done', plan: 'done', implement: 'todo', verify: 'none' },
+      refs: { proposalId: 'P-002', opportunityId: 'O-001', branch: 'evo/P-002-1734', testsPassed: 12 },
+      counts: { evidence: 2, risks: 1, comments: 0 },
+      actions: implemented ? [] : ['implement', 'reject', 'comment'], createdAt: NOW - 5000, updatedAt: NOW - 2000,
+    },
+    {
+      id: 'P-000', kind: 'research', source: 'agent', title: '统一日志前缀',
+      stage: 'done', stageLabel: '已完成', priority: 'low',
+      summary: '日志行首统一带上模块名', nextAction: '已实施 · 合入由你定',
+      progress: { research: 'done', plan: 'done', implement: 'done', verify: 'current' },
+      refs: { branch: 'evo/P-000-1', testsPassed: 8 }, counts: { evidence: 1, risks: 0, comments: 0 },
+      actions: [], createdAt: NOW - 86_400_000, updatedAt: NOW - 86_400_000,
+    },
+  ];
+  // 已采纳/已忽略的建议不再出事项（契约 §1.1）
+  if ((suggestionStatus['S-001'] ?? 'new') === 'new') {
+    list.push({
+      id: 'S-001', kind: 'idea', source: 'patrol', title: 'CI 上 flaky 的用例可以跑三次取多数',
+      stage: 'awaiting_user', stageLabel: '等你决定', priority: 'low',
+      summary: '近 7 天测试三次超时里两次是同一个用例', nextAction: '要不要我在下一个实施轮里把它标成 retry？',
+      progress: PROGRESS_NONE, refs: { suggestionId: 'S-001' }, counts: { evidence: 0, risks: 0, comments: 0 },
+      actions: ['suggest_accept', 'suggest_dismiss'], createdAt: NOW - 1_200_000, updatedAt: NOW - 1_200_000,
+    });
+  }
+  return list;
+}
 /** v3 常驻会话（s-res）的 WAL 历史：dashboard 底部对话流渲染它 */
 const RESIDENT_HISTORY = [
   { kind: 'user', text: '先看 O-001 的缓存方案', ts: NOW - 600_000 },
@@ -158,9 +235,11 @@ setFakeInvoke((cmd, args) => {
         const base = implemented ? { ...DETAIL, state: { ...DETAIL.state, proposals: [DETAIL.state.proposals[0], P002_IMPLEMENTED] } } : DETAIL;
         const withSugg = { ...base, suggestions: (DETAIL.suggestions as { id: string; status: string }[]).map((s) => ({ ...s, status: suggestionStatus[s.id] ?? s.status })) };
         const withDecided = decided ? { ...withSugg, decisions: withSugg.decisions.map((d: { id: string }) => (d.id === (decided as { id: string }).id ? decided : d)) } : withSugg;
-        return Promise.resolve({ ...withDecided, budget, project: { ...P_ENABLED, ...(projectOverride ?? {}) } });
+        return Promise.resolve({ ...withDecided, budget, issues: issuesFor(), project: { ...P_ENABLED, ...(projectOverride ?? {}) } });
       }
       return Promise.reject('项目未开启进化');
+    case 'evolution_issues':
+      return Promise.resolve({ issues: issuesFor() });
     case 'evolution_decide':
       decided = { ...DECISION, status: 'resolved', resolution: { optionIndex: args.optionIndex, text: args.text, note: args.note, at: NOW } };
       return Promise.resolve({ decision: decided });
@@ -177,6 +256,7 @@ setFakeInvoke((cmd, args) => {
     case 'evolution_chat':
       return Promise.resolve({ round: null, steered: true });
     case 'evolution_reject_opportunity':
+      rejectedOpp = true;
       return Promise.resolve({ opportunity: { ...DETAIL.state.opportunities[0], status: 'rejected', reason: String(args.reason) } });
     // v3 dashboard 对话流：常驻会话 history（session_history）+ 外部会话列表补行（session_list）
     case 'session_history':
@@ -264,7 +344,18 @@ function Harness() {
       const list = document.querySelector('[data-testid="evolution-project-list"]')?.textContent ?? '';
       check('S3e 左栏含未开启分组', list.includes('未开启') && list.includes('Beta'), list);
       check('S3d 状态条待你定夺计数=2', (document.querySelector('[data-testid="evolution-status-pending"]')?.textContent ?? '').includes('2'), document.querySelector('[data-testid="evolution-status-pending"]')?.textContent);
-      check('S3f 两栏：计划（2 张）+ 机会（1 张）', !!document.querySelector('[data-testid="evolution-plan-card-P-002"]') && !!document.querySelector('[data-testid="evolution-opp-card-O-001"]'));
+      // v4 四区（契约 §3）：需要你决定 / 正在推进 / 最近成果 / 助手对话
+      check('S3f 四区分区：需要你决定 / 正在推进 / 最近成果', !!document.querySelector('[data-testid="evolution-zone-awaiting"]') && !!document.querySelector('[data-testid="evolution-zone-active"]') && !!document.querySelector('[data-testid="evolution-zone-done"]'));
+      // v4 事项卡：分区归属 + priority 高标 + 四格流水线四态（done/current/todo/none）
+      const zoneHas = (zone: string, id: string) => !!document.querySelector(`[data-testid="evolution-zone-${zone}"] [data-testid="evolution-issue-${id}"]`);
+      check('S3i 分区归属：待决定含 D-001/S-001、在推进含 O-001/P-002、D-001 出「高」标',
+        zoneHas('awaiting', 'D-001') && zoneHas('awaiting', 'S-001') && zoneHas('active', 'O-001') && zoneHas('active', 'P-002') && !!document.querySelector('[data-testid="evolution-issue-priority-D-001"]'),
+        { a: document.querySelector('[data-testid="evolution-zone-awaiting"]')?.textContent?.slice(0, 80), b: document.querySelector('[data-testid="evolution-zone-active"]')?.textContent?.slice(0, 80) });
+      const stepState = (id: string, k: string) => document.querySelector(`[data-testid="evolution-issue-step-${id}-${k}"]`)?.getAttribute('data-state');
+      check('S3j 流水线四态 A：D-001 调研=done、方案=current、实施=none', stepState('D-001', 'research') === 'done' && stepState('D-001', 'plan') === 'current' && stepState('D-001', 'implement') === 'none', { r: stepState('D-001', 'research'), p: stepState('D-001', 'plan'), i: stepState('D-001', 'implement') });
+      check('S3k 流水线四态 B：P-002 调研·方案=done、实施=todo、验证=none', stepState('P-002', 'research') === 'done' && stepState('P-002', 'plan') === 'done' && stepState('P-002', 'implement') === 'todo' && stepState('P-002', 'verify') === 'none', { r: stepState('P-002', 'research'), p: stepState('P-002', 'plan'), i: stepState('P-002', 'implement'), v: stepState('P-002', 'verify') });
+      check('S3l 事项卡：标题 + 一句话现状 + 下一步动作', (document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('热点查询加缓存') && (document.querySelector('[data-testid="evolution-issue-summary-O-001"]')?.textContent ?? '').includes('P99') && (document.querySelector('[data-testid="evolution-issue-next-O-001"]')?.textContent ?? '').includes('技术分析调查中'));
+      check('S3m 最近成果默认折叠', !!document.querySelector('[data-testid="evolution-done-hint"]') && !document.querySelector('[data-testid="evolution-done-toggle"]')?.textContent?.includes('收起'));
       check('S3g 页签无「计划」（并入全览）', ![...document.querySelectorAll('.ant-tabs-tab')].some((t) => t.textContent?.trim() === '计划'));
       (document.querySelector('[data-testid="evolution-status-pending"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-tab-decisions"]') !== null, 4000);
@@ -485,9 +576,9 @@ function Harness() {
       // 对话流 history 拉取由 S13e2（DOM 渲染出 history 文本）证明，不单独断言调用时序
       const barText = document.querySelector('[data-testid="evolution-status-bar"]')?.textContent ?? '';
       check('S13a3 状态条右侧「立即唤醒」「暂停」', barText.includes('立即唤醒') && barText.includes('暂停'), barText.slice(-80));
-      const oppCard = document.querySelector('[data-testid="evolution-opp-card-O-001"]')?.textContent ?? '';
-      check('S13b 机会卡：标题 + problem 首句 + 为什么▶', oppCard.includes('热点查询加缓存') && oppCard.includes('热点查询每次都打到数据库') && !!document.querySelector('[data-testid="evolution-opp-why-O-001"]'), oppCard);
-      (document.querySelector('[data-testid="evolution-opp-why-O-001"]') as HTMLElement | null)?.click();
+      const issueCard = document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '';
+      check('S13b 事项卡：标题 + problem 首句 + 展开入口', issueCard.includes('热点查询加缓存') && issueCard.includes('热点查询每次都打到数据库') && !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'), issueCard);
+      (document.querySelector('[data-testid="evolution-issue-open-O-001"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') !== null, 4000);
       const prob = document.querySelector('[data-testid="evolution-opp-problem"]')?.textContent ?? '';
       const evid = document.querySelectorAll('[data-testid="evolution-opp-evidence"] li');
@@ -505,7 +596,7 @@ function Harness() {
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, 4000);
       check('S13d2 发送后抽屉关闭', !document.querySelector('[data-testid="evolution-opp-problem"]'));
       // 补充：弹输入 → chat「补充 O-xxx：…」
-      (document.querySelector('[data-testid="evolution-opp-why-O-001"]') as HTMLElement | null)?.click();
+      (document.querySelector('[data-testid="evolution-issue-open-O-001"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-supplement"]') !== null, 4000);
       (document.querySelector('[data-testid="evolution-opp-supplement"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-supplement-input"]') !== null);
@@ -522,8 +613,8 @@ function Harness() {
       const chat2 = callsOf('evolution_chat')[0];
       check('S13d3 「补充」=chat「补充 O-001：…」', chat2?.args.text === '补充 O-001：失效要走写路径触发', chat2?.args);
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') === null, 4000);
-      // 不要这个：空理由被拦 → 填理由 → evolution_reject_opportunity → 卡片进「已关闭/已否决」
-      (document.querySelector('[data-testid="evolution-opp-why-O-001"]') as HTMLElement | null)?.click();
+      // 不要这个：空理由被拦 → 填理由 → evolution_reject_opportunity → 事项进「已结束」
+      (document.querySelector('[data-testid="evolution-issue-open-O-001"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-reject"]') !== null, 4000);
       (document.querySelector('[data-testid="evolution-opp-reject"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-reject-reason"]') !== null);
@@ -543,8 +634,8 @@ function Harness() {
       await waitFor(() => callsOf('evolution_reject_opportunity').length >= 1, 4000);
       const ro = callsOf('evolution_reject_opportunity')[0];
       check('S13d5 evolution_reject_opportunity 参数=契约', ro?.args.workspaceId === 'ws-1' && ro?.args.opportunityId === 'O-001' && ro?.args.reason === '缓存层已由中间件提供', ro?.args);
-      await waitFor(() => (document.querySelector('[data-testid="evolution-opp-card-O-001"]')?.textContent ?? '').includes('已否决'), 4000);
-      check('S13d6 否决后机会卡显「已否决」', (document.querySelector('[data-testid="evolution-opp-card-O-001"]')?.textContent ?? '').includes('已否决'));
+      await waitFor(() => (document.querySelector('[data-testid="evolution-zone-done"]')?.textContent ?? '').includes('已结束 1'), 4000);
+      check('S13d6 否决后机会事项移出「正在推进」、计入已结束', !document.querySelector('[data-testid="evolution-issue-O-001"]') && (document.querySelector('[data-testid="evolution-zone-done"]')?.textContent ?? '').includes('已结束 1'), document.querySelector('[data-testid="evolution-zone-done"]')?.textContent);
       // 对话流：直播（history 拉取已在 S13a0 断言）
       await waitFor(() => (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('已派调查 agent'), 4000);
       const body = document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '';
@@ -591,6 +682,9 @@ function Harness() {
       await waitFor(() => callsOf('evolution_implement').length >= 1, 4000);
       const im = callsOf('evolution_implement')[0];
       check('S14b evolution_implement 参数=契约', im?.args.workspaceId === 'ws-1' && im?.args.proposalId === 'P-002', im?.args);
+      // v4：实施完成后事项转 done，落进默认折叠的「最近成果」——展开后再看实施信息
+      await waitFor(() => document.querySelector('[data-testid="evolution-done-toggle"]') !== null, 6000);
+      (document.querySelector('[data-testid="evolution-done-toggle"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-implement-info"]') !== null, 6000);
       const ii = document.querySelector('[data-testid="evolution-implement-info"]')?.textContent ?? '';
       check('S14c implemented 态：分支名 + 测试数 +「已实施 · 合入由你定」', ii.includes('evo/P-002-1734') && ii.includes('12/13') && ii.includes('已实施 · 合入由你定'), ii);

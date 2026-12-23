@@ -1,37 +1,37 @@
 /**
- * 全览 Tab = Dashboard（D57 v3 契约 §4）：常驻助手会话的投影面。
- * - 顶部状态条（常显）：运行中「● {role} · 第 N 步 · {工具}」（trace 按 sub_id 聚合）/
- *   休眠「○ 下次 X 后 · {原因}」/ 等你定夺「⏸ D-xxx」/ 出错红；右侧「立即唤醒 / 暂停」
+ * 全览 Tab = Dashboard（D57 v4 契约 §3）：事项视图四区 + 常驻助手会话。
+ * - 顶部状态条（常显）：运行中「● {role} · 第 N 步 · {工具}」/ 休眠「○ 下次 X 后 · {原因}」/
+ *   等你定夺「⏸ D-xxx」/ 出错红；右侧「立即唤醒 / 暂停」
  * - 巡检建议条：「巡检建议 N 条 ▸」展开，每条「采纳为机会」「忽略」（evolution_suggest_decide）
- * - 中区两栏：左「计划」= 提案卡（四段式四行 + 采纳并实施/暂缓/方向不对）；右「机会」= 机会卡
- * - 底部对话流：residentSessionId 当普通 agent 会话拉 history（store/agent.ts）+ 订阅流，
- *   AgentStreamView 渲染；输入框 → evolution_chat。高度可拖（localStorage）
+ * - 四区：需要你决定（awaiting_user）/ 正在推进（其余活动态）/ 最近成果（done，默认折叠前 5 条；
+ *   cancelled 折进「已结束」再折一层）/ 助手对话（底部常驻会话流）
+ * - 事项卡：priority 小标 + 标题 + 四格流水线（调研·方案·实施·验证）+ nextAction + 一句话 summary
+ *   + 按 actions 出钮；点开复用现有机会抽屉 / 提案抽屉 / 决策卡
+ * - 数据：detail.issues（壳侧派生，契约 §1）；底部对话流 = residentSessionId 当普通 agent 会话
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, DatePicker, Input, Modal, Space, Tag, Typography, theme } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { ChevronDown, ChevronRight, Pause, Play, Send, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Pause, Play, Send, Zap } from 'lucide-react';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
 import { useAgentStore } from '../../store/agent';
 import { useEvolutionStore } from '../../store/evolution';
-import type { EvolutionDetail, Opportunity, ProposalMeta, RoundRecord, Suggestion, TraceItem } from '../../bridge/evolution';
+import type {
+  EvolutionDetail,
+  IssueAction,
+  IssueProgress,
+  IssueStage,
+  IssueView,
+  ProposalMeta,
+  RoundRecord,
+  Suggestion,
+  TraceItem,
+} from '../../bridge/evolution';
 import { AgentStreamView } from '../stream/AgentStreamView';
 import { EvolutionOpportunityDrawer } from './EvolutionOpportunityDrawer';
-import {
-  OPPORTUNITY_META,
-  OPPORTUNITY_TERMINAL,
-  OpportunityKindTag,
-  EvoCard as Card,
-  ImplementInfo,
-  ProposalTag,
-  StatusDot,
-  clip,
-  fmtDuration,
-  fmtRelative,
-  lastRoundText,
-} from './shared';
+import { EvoCard as Card, ImplementInfo, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText } from './shared';
 
 export type OverviewTab = 'proposals' | 'decisions' | 'knowledge';
 
@@ -61,14 +61,6 @@ function readChatHeight(): number {
   } catch {
     return CHAT_HEIGHT_DEFAULT;
   }
-}
-
-/** 机会 problem / why 首句（列表卡一行） */
-function firstSentence(text: string | null | undefined, max = 80): string {
-  if (!text) return '';
-  const t = text.trim();
-  const m = t.split(/(?<=[。！？!?；;])\s*/u)[0] ?? t;
-  return clip(m, max);
 }
 
 // ───────────────────────── 状态条 ─────────────────────────
@@ -282,117 +274,184 @@ function SuggestionBar({ workspaceId, suggestions }: { workspaceId: string; sugg
   );
 }
 
-// ───────────────────────── 左栏：计划（提案卡） ─────────────────────────
+// ───────────────────────── 左栏：计划（提案卡） ─────────────────────────// ───────────────────────── 事项卡（v4 契约 §1） ─────────────────────────
 
-/** 四段式折成四行（每行一段，超长省略；V1 提案无四段式时显示 note） */
-const PLAN_SECTIONS: { key: 'scenario' | 'current' | 'approach' | 'cost'; label: string }[] = [
-  { key: 'scenario', label: '场景' },
-  { key: 'current', label: '现状' },
-  { key: 'approach', label: '方案' },
-  { key: 'cost', label: '代价' },
+/** 「正在推进」区（合约 §1.1；paused 也归此，它既未完成也未被取消） */
+const ACTIVE_STAGES: ReadonlySet<IssueStage> = new Set<IssueStage>([
+  'received',
+  'investigating',
+  'concluded',
+  'planning',
+  'reviewing',
+  'planned',
+  'implementing',
+  'verifying',
+  'paused',
+]);
+
+const PIPELINE_STEPS: { key: keyof IssueProgress; label: string }[] = [
+  { key: 'research', label: '调研' },
+  { key: 'plan', label: '方案' },
+  { key: 'implement', label: '实施' },
+  { key: 'verify', label: '验证' },
 ];
 
-function PlanCard({ p, busy, onOpen, onImplement, onDefer, onReject }: {
-  p: ProposalMeta;
-  busy: boolean;
-  onOpen: () => void;
-  onImplement: () => void;
-  onDefer: () => void;
-  onReject: () => void;
-}) {
-  const isFourPart = !!p.scenario;
-  const implemented = p.status === 'implemented';
-  const active = implemented || p.status === 'draft' || p.status === 'shaping' || p.status === 'reviewing' || p.status === 'final';
+/** 四格流水线：done=绿勾 / current=主色实底 / todo=灰框 / none=灰虚线（不适用） */
+function Pipeline({ issue }: { issue: IssueView }) {
+  const { token } = theme.useToken();
   return (
-    <div
-      data-testid={`evolution-plan-card-${p.id}`}
-      style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px', opacity: active ? 1 : 0.7 }}
-    >
-      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
-        <Typography.Text type="secondary" style={{ fontFamily: 'monospace', fontSize: 12, flexShrink: 0 }}>{p.id}</Typography.Text>
-        <Typography.Text strong style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: p.title }}>
-          <a onClick={onOpen} style={{ color: 'inherit' }}>{p.title}</a>
-        </Typography.Text>
-        <ProposalTag status={p.status} />
-      </div>
-      {implemented ? <div style={{ marginTop: 6 }}><ImplementInfo p={p} /></div> : null}
-      {isFourPart ? (
-        <div style={{ marginTop: 6 }}>
-          {PLAN_SECTIONS.map((sec) => (
-            <div key={sec.key} style={{ display: 'flex', gap: 6, alignItems: 'baseline', fontSize: 12, lineHeight: 1.7 }} data-testid={`evolution-plan-section-${sec.label}`}>
-              <Typography.Text type="secondary" style={{ fontSize: 11, width: 24, flexShrink: 0 }}>{sec.label}</Typography.Text>
-              <Typography.Text type="secondary" style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: p[sec.key] }}>
-                {p[sec.key]}
-              </Typography.Text>
-            </div>
-          ))}
-        </div>
-      ) : p.note ? (
-        <Typography.Paragraph type="secondary" style={{ fontSize: 12, margin: '4px 0 0' }} ellipsis={{ rows: 2, tooltip: p.note }}>
-          {p.note}
-        </Typography.Paragraph>
-      ) : null}
-      <Space size={4} style={{ marginTop: 8 }} wrap>
-        {p.status === 'final' ? (
-          <Button size="small" loading={busy} onClick={onImplement} data-testid={`evolution-implement-${p.id}`}>
-            采纳并实施
-          </Button>
-        ) : null}
-        {implemented ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>合入由你定</Typography.Text> : null}
-        {p.status === 'final' || p.status === 'accepted' || p.status === 'deferred' ? (
-          <Button size="small" variant="secondary" disabled={busy} onClick={onDefer} data-testid={`evolution-defer-${p.id}`}>
-            {p.status === 'deferred' ? '取消暂缓' : '暂缓'}
-          </Button>
-        ) : null}
-        {p.status !== 'rejected' && !implemented ? (
-          <Button size="small" variant="text" danger={p.status === 'final'} disabled={busy} onClick={onReject} data-testid={`evolution-plan-reject-${p.id}`}>
-            方向不对
-          </Button>
-        ) : null}
-      </Space>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 2, marginTop: 6 }} data-testid={`evolution-issue-pipeline-${issue.id}`}>
+      {PIPELINE_STEPS.map((s, i) => {
+        const state = issue.progress?.[s.key] ?? 'todo';
+        const color = state === 'done' ? token.colorSuccess : state === 'current' ? token.colorPrimary : token.colorTextQuaternary;
+        return (
+          <span key={s.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+            <span
+              data-testid={`evolution-issue-step-${issue.id}-${s.key}`}
+              data-state={state}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 3,
+                padding: '0 6px',
+                height: 18,
+                borderRadius: 9,
+                fontSize: 11,
+                border: `1px ${state === 'none' ? 'dashed' : 'solid'} ${state === 'done' || state === 'current' ? color : token.colorBorder}`,
+                color: state === 'done' || state === 'current' ? color : token.colorTextQuaternary,
+                background: state === 'current' ? token.colorPrimaryBg : 'transparent',
+                fontWeight: state === 'current' ? 600 : 400,
+              }}
+            >
+              {state === 'done' ? <Check size={10} /> : null}
+              {s.label}
+            </span>
+            {i < PIPELINE_STEPS.length - 1 ? <span style={{ color: token.colorTextQuaternary, fontSize: 11 }}>›</span> : null}
+          </span>
+        );
+      })}
     </div>
   );
 }
 
-// ───────────────────────── 右栏：机会 ─────────────────────────
-
-function OppCard({ o, linkedProposalId, onOpen }: { o: Opportunity; linkedProposalId?: string; onOpen: () => void }) {
-  const meta = OPPORTUNITY_META[o.status] ?? { color: 'default', text: o.status };
+function IssueCard({ issue, busy, proposal, onOpen, onAction }: {
+  issue: IssueView;
+  busy: boolean;
+  /** done 且挂提案时补实施信息（分支/测试数） */
+  proposal?: ProposalMeta;
+  onOpen: () => void;
+  onAction: (a: IssueAction) => void;
+}) {
+  const { token } = theme.useToken();
+  const has = (a: IssueAction) => (issue.actions ?? []).includes(a);
+  const openable = !!(issue.refs?.opportunityId || issue.refs?.proposalId || issue.refs?.decisionId);
+  const proposalId = issue.refs?.proposalId;
   return (
     <div
-      data-testid={`evolution-opp-card-${o.id}`}
-      role="button"
-      tabIndex={0}
-      onClick={onOpen}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') onOpen();
-      }}
-      style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px', cursor: 'pointer' }}
+      data-testid={`evolution-issue-${issue.id}`}
+      role={openable ? 'button' : undefined}
+      tabIndex={openable ? 0 : undefined}
+      onClick={openable ? onOpen : undefined}
+      onKeyDown={
+        openable
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') onOpen();
+            }
+          : undefined
+      }
+      style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 8, padding: '8px 12px', cursor: openable ? 'pointer' : 'default' }}
     >
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline' }}>
-        <Typography.Text type="secondary" style={{ fontFamily: 'monospace', fontSize: 12, flexShrink: 0 }}>{o.id}</Typography.Text>
-        <Typography.Text strong style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: o.title }}>{o.title}</Typography.Text>
+        {issue.priority === 'high' ? (
+          <Tag color="red" style={{ marginInlineEnd: 0, flexShrink: 0 }} data-testid={`evolution-issue-priority-${issue.id}`}>高</Tag>
+        ) : null}
+        <Typography.Text type="secondary" style={{ fontFamily: 'monospace', fontSize: 12, flexShrink: 0 }}>{issue.id}</Typography.Text>
+        <Typography.Text strong style={{ flex: 1, minWidth: 0 }} ellipsis={{ tooltip: issue.title }}>
+          <a
+            onClick={(e) => {
+              e.stopPropagation();
+              if (openable) onOpen();
+            }}
+            data-testid={`evolution-issue-open-${issue.id}`}
+            style={{ color: 'inherit', cursor: openable ? 'pointer' : 'default' }}
+          >
+            {issue.title}
+          </a>
+        </Typography.Text>
+        <Tag color={issue.stage === 'awaiting_user' ? 'orange' : 'default'} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+          {issue.stageLabel}
+        </Tag>
       </div>
-      <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }} ellipsis={{ tooltip: o.problem }}>
-        {firstSentence(o.problem) || '（还没有问题描述）'}
-      </Typography.Text>
-      <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 6 }}>
-        <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.text}</Tag>
-        <OpportunityKindTag kind={o.kind} />
-        {linkedProposalId ? <Tag color="purple" style={{ marginInlineEnd: 0 }}>{linkedProposalId}</Tag> : null}
-        <div style={{ flex: 1 }} />
-        <a
-          data-testid={`evolution-opp-why-${o.id}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onOpen();
-          }}
-          style={{ fontSize: 12 }}
-        >
-          为什么▶
-        </a>
+      <Pipeline issue={issue} />
+      {issue.summary ? (
+        <Typography.Text type="secondary" style={{ display: 'block', fontSize: 12, marginTop: 4 }} ellipsis={{ tooltip: issue.summary }} data-testid={`evolution-issue-summary-${issue.id}`}>
+          {clip(issue.summary, 160)}
+        </Typography.Text>
+      ) : null}
+      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginTop: 4 }}>
+        <Typography.Text style={{ fontSize: 12, color: token.colorTextSecondary, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: issue.nextAction }} data-testid={`evolution-issue-next-${issue.id}`}>
+          {issue.nextAction}
+        </Typography.Text>
+        <Space size={4} wrap style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+          {has('decide') ? (
+            <Button size="small" disabled={busy} onClick={() => onAction('decide')} data-testid={`evolution-issue-decide-${issue.id}`}>
+              去定夺
+            </Button>
+          ) : null}
+          {has('implement') && proposalId ? (
+            <Button size="small" loading={busy} onClick={() => onAction('implement')} data-testid={`evolution-implement-${proposalId}`}>
+              采纳并实施
+            </Button>
+          ) : null}
+          {has('comment') ? (
+            <Button size="small" variant="secondary" disabled={busy} onClick={() => onAction('comment')} data-testid={`evolution-issue-comment-${issue.id}`}>
+              补充一句
+            </Button>
+          ) : null}
+          {has('reject') ? (
+            <Button size="small" variant="text" danger disabled={busy} onClick={() => onAction('reject')} data-testid={`evolution-issue-reject-${issue.id}`}>
+              不要这个
+            </Button>
+          ) : null}
+          {has('suggest_accept') ? (
+            <Button size="small" loading={busy} onClick={() => onAction('suggest_accept')} data-testid={`evolution-issue-suggest-accept-${issue.id}`}>
+              采纳为机会
+            </Button>
+          ) : null}
+          {has('suggest_dismiss') ? (
+            <Button size="small" variant="text" disabled={busy} onClick={() => onAction('suggest_dismiss')} data-testid={`evolution-issue-suggest-dismiss-${issue.id}`}>
+              忽略
+            </Button>
+          ) : null}
+        </Space>
       </div>
+      {proposal?.implement?.length ? (
+        <div style={{ marginTop: 6 }}>
+          <ImplementInfo p={proposal} />
+        </div>
+      ) : null}
     </div>
+  );
+}
+
+/** 一区：标题带计数 + 事项卡列（空区留一句说明） */
+function IssueZone({ title, testId, issues, empty, render }: {
+  title: ReactNode;
+  testId: string;
+  issues: IssueView[];
+  empty: string;
+  render: (i: IssueView) => ReactNode;
+}) {
+  return (
+    <Card title={title} testId={testId}>
+      {issues.length === 0 ? (
+        <Typography.Text type="secondary" style={{ fontSize: 13 }}>{empty}</Typography.Text>
+      ) : (
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          {issues.map(render)}
+        </Space>
+      )}
+    </Card>
   );
 }
 
@@ -508,15 +567,19 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
   const resume = useEvolutionStore((s) => s.resume);
   const setWakeup = useEvolutionStore((s) => s.setWakeup);
   const cancelRound = useEvolutionStore((s) => s.cancelRound);
-  const setProposalStatus = useEvolutionStore((s) => s.setProposalStatus);
   const rejectProposal = useEvolutionStore((s) => s.rejectProposal);
+  const rejectOpportunity = useEvolutionStore((s) => s.rejectOpportunity);
+  const suggestDecide = useEvolutionStore((s) => s.suggestDecide);
   const implement = useEvolutionStore((s) => s.implement);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // 机会抽屉
   const [oppId, setOppId] = useState<string | null>(null);
-  // 「方向不对」理由框（计划卡）
-  const [rejectFor, setRejectFor] = useState<ProposalMeta | null>(null);
+  // 「最近成果」默认折叠（只展开前 5 条）；「已结束」（cancelled）再折一层
+  const [doneOpen, setDoneOpen] = useState(false);
+  const [endedOpen, setEndedOpen] = useState(false);
+  // 「不要这个」理由框（提案 / 机会同一个框，按 kind 落不同命令）
+  const [rejectFor, setRejectFor] = useState<{ kind: 'proposal' | 'opportunity'; id: string; title: string } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState<string | null>(null);
 
@@ -547,11 +610,65 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
     [detail.state.proposals],
   );
   const opps = useMemo(() => detail.state.opportunities, [detail.state.opportunities]);
-  const activeOpps = opps.filter((o) => !OPPORTUNITY_TERMINAL.has(o.status));
-  const closedOpps = opps.filter((o) => OPPORTUNITY_TERMINAL.has(o.status));
   const suggestions = detail.suggestions ?? [];
   const opp = oppId ? opps.find((o) => o.id === oppId) ?? null : null;
   const vision = p.vision?.trim();
+
+  // 四区分组（合约 §1.1：壳不返回分区，前端按 stage 归；priority high 先 → updatedAt 降序）
+  const issues = useMemo(() => {
+    const prio = { high: 0, normal: 1, low: 2 } as const;
+    return [...(detail.issues ?? [])].sort((a, b) => (prio[a.priority] ?? 1) - (prio[b.priority] ?? 1) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }, [detail.issues]);
+  const awaiting = issues.filter((i) => i.stage === 'awaiting_user');
+  const active = issues.filter((i) => ACTIVE_STAGES.has(i.stage));
+  const done = issues.filter((i) => i.stage === 'done');
+  const ended = issues.filter((i) => i.stage === 'cancelled');
+
+  /** 点事项卡：机会→抽屉，提案→提案页，决策→决策页（契约 §3） */
+  const openIssue = (i: IssueView) => {
+    if (i.refs?.opportunityId && opps.some((o) => o.id === i.refs.opportunityId)) setOppId(i.refs.opportunityId);
+    else if (i.refs?.proposalId) onOpenProposal(i.refs.proposalId);
+    else if (i.refs?.decisionId) onOpenTab('decisions');
+    else if (i.refs?.opportunityId) setOppId(i.refs.opportunityId);
+  };
+
+  const onIssueAction = (i: IssueView) => (a: IssueAction) => {
+    switch (a) {
+      case 'decide':
+        onOpenTab('decisions');
+        return;
+      case 'comment':
+        openIssue(i);
+        return;
+      case 'implement':
+        if (i.refs?.proposalId) void run(() => implement(p.workspaceId, i.refs.proposalId as string))();
+        return;
+      case 'reject':
+        setRejectReason('');
+        setRejectError(null);
+        setRejectFor(
+          i.refs?.proposalId
+            ? { kind: 'proposal', id: i.refs.proposalId, title: i.title }
+            : { kind: 'opportunity', id: i.refs?.opportunityId ?? i.id, title: i.title },
+        );
+        return;
+      case 'suggest_accept':
+      case 'suggest_dismiss':
+        if (i.refs?.suggestionId) void run(() => suggestDecide(p.workspaceId, i.refs.suggestionId as string, a === 'suggest_accept' ? 'adopt' : 'ignore'))();
+        return;
+    }
+  };
+
+  const renderIssue = (i: IssueView) => (
+    <IssueCard
+      key={i.id}
+      issue={i}
+      busy={busy}
+      proposal={i.refs?.proposalId ? proposals.find((x) => x.id === i.refs.proposalId) : undefined}
+      onOpen={() => openIssue(i)}
+      onAction={onIssueAction(i)}
+    />
+  );
 
   const submitReject = async () => {
     if (!rejectFor) return;
@@ -563,7 +680,8 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
     setBusy(true);
     setRejectError(null);
     try {
-      await rejectProposal(p.workspaceId, rejectFor.id, reason);
+      if (rejectFor.kind === 'proposal') await rejectProposal(p.workspaceId, rejectFor.id, reason);
+      else await rejectOpportunity(p.workspaceId, rejectFor.id, reason);
       setRejectFor(null);
     } catch (e) {
       setRejectError(e instanceof Error ? e.message : String(e));
@@ -596,53 +714,50 @@ export function EvolutionOverview({ detail, onOpenTab, onOpenProposal }: {
 
       {suggestions.length ? <SuggestionBar workspaceId={p.workspaceId} suggestions={suggestions} /> : null}
 
-      <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-        <div style={{ flex: 1, minWidth: 0 }} data-testid="evolution-plan-col">
-          <Card title={`计划（${proposals.length}）`} testId="evolution-plan-card-list">
-            {proposals.length === 0 ? (
-              <Typography.Text type="secondary" style={{ fontSize: 13 }}>还没有提案——负责人研究机会后，成形的方向会在这里出现。</Typography.Text>
-            ) : (
-              <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                {proposals.map((x) => (
-                  <PlanCard
-                    key={x.id}
-                    p={x}
-                    busy={busy}
-                    onOpen={() => onOpenProposal(x.id)}
-                    onImplement={() => void run(() => implement(p.workspaceId, x.id))()}
-                    onDefer={() => void run(() => setProposalStatus(p.workspaceId, x.id, x.status === 'deferred' ? 'accepted' : 'deferred'))()}
-                    onReject={() => {
-                      setRejectReason('');
-                      setRejectError(null);
-                      setRejectFor(x);
-                    }}
-                  />
-                ))}
-              </Space>
-            )}
-          </Card>
-        </div>
-        <div style={{ flex: 1, minWidth: 0 }} data-testid="evolution-opp-col">
-          <Card title={`机会（${activeOpps.length}）`} testId="evolution-opportunities-card">
-            {opps.length === 0 ? (
-              <Typography.Text type="secondary" style={{ fontSize: 13 }}>还没有登记机会。</Typography.Text>
-            ) : (
-              <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                {activeOpps.map((o) => (
-                  <OppCard key={o.id} o={o} linkedProposalId={proposals.find((x) => x.opportunityId === o.id)?.id} onOpen={() => setOppId(o.id)} />
-                ))}
-                {closedOpps.length ? (
-                  <>
-                    <Typography.Text type="secondary" style={{ fontSize: 11, paddingTop: 4 }}>已关闭</Typography.Text>
-                    {closedOpps.map((o) => (
-                      <OppCard key={o.id} o={o} onOpen={() => setOppId(o.id)} />
-                    ))}
-                  </>
-                ) : null}
-              </Space>
-            )}
-          </Card>
-        </div>
+      <div data-testid="evolution-issues">
+        <IssueZone
+          testId="evolution-zone-awaiting"
+          title={`需要你决定（${awaiting.length}）`}
+          issues={awaiting}
+          empty="没有等你拍板的事。"
+          render={renderIssue}
+        />
+        <IssueZone
+          testId="evolution-zone-active"
+          title={`正在推进（${active.length}）`}
+          issues={active}
+          empty="手上没有在推进的事——负责人醒来后会自己找事。"
+          render={renderIssue}
+        />
+        <Card
+          testId="evolution-zone-done"
+          title={`最近成果（${done.length}）${ended.length ? ` · 已结束 ${ended.length}` : ''}`}
+          extra={
+            done.length || ended.length ? (
+              <a data-testid="evolution-done-toggle" onClick={() => setDoneOpen((v) => !v)} style={{ fontSize: 12 }}>
+                {doneOpen ? '收起' : '展开'}
+              </a>
+            ) : null
+          }
+        >
+          {done.length === 0 && ended.length === 0 ? (
+            <Typography.Text type="secondary" style={{ fontSize: 13 }}>还没有已完成的事。</Typography.Text>
+          ) : !doneOpen ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12 }} data-testid="evolution-done-hint">
+              默认折叠（展开看前 5 条成果）
+            </Typography.Text>
+          ) : (
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              {done.slice(0, 5).map(renderIssue)}
+              {ended.length ? (
+                <a data-testid="evolution-ended-toggle" onClick={() => setEndedOpen((v) => !v)} style={{ fontSize: 12 }}>
+                  {endedOpen ? '收起已结束' : `已结束（${ended.length}）▸`}
+                </a>
+              ) : null}
+              {endedOpen ? ended.map(renderIssue) : null}
+            </Space>
+          )}
+        </Card>
       </div>
 
       <ResidentStream

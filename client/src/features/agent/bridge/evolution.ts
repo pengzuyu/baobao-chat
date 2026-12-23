@@ -111,6 +111,8 @@ export interface EvolutionProjectView {
   funnel?: { opportunities: number; confirmed: number; proposals: number; final: number; decided: number };
   /** 保护参数（壳 project.json 透传；可缺） */
   budget?: { maxMinutesPerRound: number; maxPendingDecisions: number };
+  /** v4 执行模型池（project.json modelPool；可缺 → 四档全部跟随会话） */
+  modelPool?: Partial<ModelPool> | null;
   /** 以下三项来自 workspace.list（列表用，可缺） */
   sessionCount?: number;
   lastOpenedAt?: number;
@@ -256,6 +258,73 @@ export interface Decision {
   resolvedAt: number | null;
 }
 
+/** v4 事项阶段（契约 §1；壳侧派生，不改磁盘格式） */
+export type IssueStage =
+  | 'received'
+  | 'investigating'
+  | 'concluded'
+  | 'planning'
+  | 'reviewing'
+  | 'planned'
+  | 'implementing'
+  | 'verifying'
+  | 'done'
+  | 'paused'
+  | 'cancelled'
+  | 'awaiting_user';
+
+export type IssueKind = 'defect' | 'improvement' | 'idea' | 'decision' | 'research';
+export type IssueSource = 'user' | 'agent' | 'patrol' | 'repo';
+export type IssuePriority = 'high' | 'normal' | 'low';
+/** 四阶段流水线单格：none=不适用（画灰虚线） */
+export type IssueStepState = 'done' | 'current' | 'todo' | 'none';
+export type IssueAction = 'comment' | 'implement' | 'reject' | 'decide' | 'suggest_accept' | 'suggest_dismiss';
+
+export interface IssueProgress {
+  research: IssueStepState;
+  plan: IssueStepState;
+  implement: IssueStepState;
+  verify: IssueStepState;
+}
+
+/** 事项视图（v4 契约 §1）：全览四区按 stage 分组渲染，点开复用机会抽屉/提案/决策卡 */
+export interface IssueView {
+  /** 机会 O-xxx / 建议 S-xxx / 决策 D-xxx */
+  id: string;
+  kind: IssueKind;
+  source: IssueSource;
+  title: string;
+  stage: IssueStage;
+  /** 中文阶段名（壳给，前端只展示） */
+  stageLabel: string;
+  priority: IssuePriority;
+  /** 一句话现状（壳侧已截到 160 字内） */
+  summary: string;
+  /** 当前动作或下一步 */
+  nextAction: string;
+  progress: IssueProgress;
+  refs: {
+    opportunityId?: string;
+    proposalId?: string;
+    decisionId?: string;
+    suggestionId?: string;
+    branch?: string;
+    testsPassed?: number;
+  };
+  counts: { evidence: number; risks: number; comments: number };
+  actions: IssueAction[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** v4 执行模型池（契约 §2.1）：值 = p:<providerId>:<model>，空串 = 跟随会话 */
+export interface ModelPool {
+  strong: string;
+  balanced: string;
+  fast: string;
+  review: string;
+}
+
 /** evolution_get 返回的 RT 拥有态（state.json 投影） */
 export interface EvolutionState {
   version?: number;
@@ -310,6 +379,8 @@ export interface EvolutionDetail {
   budget?: EvolutionBudget;
   /** v3 巡检建议（旧壳可缺） */
   suggestions?: Suggestion[];
+  /** v4 事项视图（契约 §1；旧壳缺省 → 全览四区为空） */
+  issues?: IssueView[];
 }
 
 export type EvolutionEventKind =
@@ -369,6 +440,13 @@ export async function evolutionGet(workspaceId: string): Promise<EvolutionDetail
   return res;
 }
 
+/** v4 事项列表（契约 §1）：全览推荐直接用 evolution_get 里的 issues（省一次往返） */
+export async function evolutionIssues(workspaceId: string): Promise<IssueView[]> {
+  if (!isTauriAvailable()) return [];
+  const res = await invoke<{ issues: IssueView[] }>('evolution_issues', { workspaceId });
+  return res.issues ?? [];
+}
+
 export interface EvolutionEnableInput {
   vision?: string;
   tendency?: number;
@@ -413,6 +491,8 @@ export interface EvolutionSettingsInput {
   maxNewOpportunitiesPerRound?: number | null;
   /** v3：巡检间隔（分钟）；不传=不动 */
   patrolEveryMinutes?: number;
+  /** v4：执行模型池（四档全量提交；值空串=跟随会话） */
+  modelPool?: ModelPool;
 }
 
 // 壳侧 evolution_update_settings 收 input:{workspaceId,…}；model 传 null=恢复默认模型
