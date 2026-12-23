@@ -222,40 +222,6 @@ pub(crate) fn first_message(
     }
 }
 
-/// v4 §2.2：执行模型池注入文本（每轮首条消息尾部）。四档全空时只给一行「未配置」
-fn model_pool_text(pool: &ModelPool, label_of: &dyn Fn(&str) -> String) -> String {
-    if pool.is_unset() {
-        return "【执行模型池】未配置，派工一律跟随本会话模型。".into();
-    }
-    let mut s = String::from(
-        "【执行模型池】派工用 spawn_subagents 的每个任务的 model 字段指定模型引用；不填则跟随本会话模型。\n",
-    );
-    let rows = [
-        ("strong", "深推理/助手本人", &pool.strong),
-        ("balanced", "常规调查", &pool.balanced),
-        ("fast", "明确编码/整理", &pool.fast),
-        ("review", "独立评审", &pool.review),
-    ];
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|(profile, desc, value)| {
-            let v = value.trim();
-            let shown = if v.is_empty() {
-                "跟随会话".to_string()
-            } else {
-                let label = label_of(v);
-                if label.trim().is_empty() || label == v {
-                    v.to_string()
-                } else {
-                    format!("{v}（{label}）")
-                }
-            };
-            format!("- {profile}（{desc}）：{shown}")
-        })
-        .collect();
-    s.push_str(&lines.join("\n"));
-    s
-}
 
 /// v3 A1：后台回报 → 轻回合首条消息（助手读结论、落状态、凝练汇报，不调 finish_round）
 fn report_text(ev: &Value) -> String {
@@ -1152,15 +1118,7 @@ impl Runtime {
             p.initialized_at.is_some(),
             p.patrol_every_minutes.max(1),
         );
-        // v4 §2.2：每轮首条消息尾部追加执行模型池（显示名取壳内模型配置）
-        let labels_root = self.store.user_dir();
-        let label_of = |r: &str| {
-            labels_root
-                .as_deref()
-                .and_then(|d| crate::ai_provider_commands::model_label(d, r))
-                .unwrap_or_else(|| r.to_string())
-        };
-        let text = format!("{text}\n\n{}", model_pool_text(&p.model_pool, &label_of));
+        // v5 §5：统一全局模型——首条消息不再注入按任务选模型的清单
         let rep = match host.request(
             "user.message",
             json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null, "source": "external" }),
@@ -3315,39 +3273,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// v4 §2.2：注入文本——四档全空只给一行；有配置时逐档出 ref（+显示名），空档写「跟随会话」
-    #[test]
-    fn model_pool_text_lines() {
-        let empty = ModelPool::default();
-        assert_eq!(
-            model_pool_text(&empty, &|r| r.to_string()),
-            "【执行模型池】未配置，派工一律跟随本会话模型。"
-        );
-        let pool = ModelPool {
-            strong: "p:a:big".into(),
-            balanced: "p:a:mid".into(),
-            fast: "".into(),
-            review: "p:b:other".into(),
-        };
-        // 显示名来自壳内模型配置；查不到的 ref 回落 ref 本身（不重复括号）
-        let text = model_pool_text(&pool, &|r| {
-            if r == "p:a:big" {
-                "GLM-5.4".to_string()
-            } else {
-                r.to_string()
-            }
-        });
-        assert!(
-            text.starts_with("【执行模型池】派工用 spawn_subagents"),
-            "{text}"
-        );
-        assert!(
-            text.contains("- strong（深推理/助手本人）：p:a:big（GLM-5.4）"),
-            "{text}"
-        );
-        assert!(text.contains("- balanced（常规调查）：p:a:mid\n"), "{text}");
-        assert!(text.contains("- fast（明确编码/整理）：跟随会话"), "{text}");
-        assert!(text.contains("- review（独立评审）：p:b:other"), "{text}");
-        assert!(!text.ends_with('\n'), "尾行不留空行（拼接处自己加）");
-    }
 }

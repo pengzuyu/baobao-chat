@@ -78,7 +78,6 @@ fn main() {
             "ask",
             None,
             None,
-            false,
             None,
             None,
             None,

@@ -38,7 +38,6 @@ fn main() {
             "ask",
             model.as_deref(),
             None,
-            false,
             None,
             None,
             None,
