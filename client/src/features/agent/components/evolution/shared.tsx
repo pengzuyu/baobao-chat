@@ -12,6 +12,7 @@ import type {
   LastRound,
   NextWakeup,
   OpportunityStatus,
+  ProposalMeta,
   ProposalStatus,
   RoundOutcome,
   RoundTrigger,
@@ -39,6 +40,10 @@ export const OUTCOME_META: Record<RoundOutcome, { color: string; text: string }>
   blocked: { color: 'volcano', text: '被中断' },
   failed: { color: 'red', text: '失败' },
   skipped: { color: 'default', text: '跳过' },
+  // v3 轻回合 / 实施轮
+  report: { color: 'cyan', text: '后台回报' },
+  patrol: { color: 'default', text: '巡检' },
+  implemented: { color: 'geekblue', text: '已实施' },
 };
 
 export const PROPOSAL_META: Record<ProposalStatus, { color: string; text: string }> = {
@@ -49,6 +54,7 @@ export const PROPOSAL_META: Record<ProposalStatus, { color: string; text: string
   accepted: { color: 'green', text: '已采纳' },
   deferred: { color: 'gold', text: '暂缓' },
   rejected: { color: 'default', text: '已拒绝' },
+  implemented: { color: 'geekblue', text: '已实施' },
 };
 
 /** 机会状态（RT 词表）：按阶段着色；rejected/archived/superseded 终态灰 */
@@ -109,6 +115,9 @@ export const TRIGGER_TEXT: Record<RoundTrigger, string> = {
   chat: '对话',
   init: '初始化',
   precheck: '预检',
+  subagent_report: '后台回报',
+  implement: '实施',
+  patrol: '巡检',
 };
 
 export const DECISION_STATUS_META: Record<Decision['status'], { color: string; text: string }> = {
@@ -146,6 +155,20 @@ export function OutcomeTag({ outcome }: { outcome: RoundOutcome | null | undefin
 export function ProposalTag({ status }: { status: ProposalStatus | string }) {
   const m = PROPOSAL_META[status as ProposalStatus] ?? { color: 'default', text: status };
   return <Tag color={m.color}>{m.text}</Tag>;
+}
+
+/** v3 实施态：最后一次实施记录（分支名 + 测试数 + 提交数）；「合入由你定」=实施轮不合入不 push */
+export function ImplementInfo({ p }: { p: ProposalMeta }) {
+  const last = p.implement?.[p.implement.length - 1];
+  if (!last) return <Typography.Text type="secondary" style={{ fontSize: 12 }}>已实施</Typography.Text>;
+  return (
+    <div data-testid="evolution-implement-info" style={{ fontSize: 12, display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'baseline' }}>
+      <Typography.Text type="secondary">已实施 · 合入由你定</Typography.Text>
+      <Typography.Text style={{ fontFamily: 'monospace' }} title={last.branch}>{last.branch}</Typography.Text>
+      <Typography.Text type="secondary">测试 {last.testsPassed}/{last.testsRun}</Typography.Text>
+      {last.commits?.length ? <Typography.Text type="secondary">{last.commits.length} 提交</Typography.Text> : null}
+    </div>
+  );
 }
 
 /** 状态点（左栏行首）：running 绿脉动 / sleeping 灰 / waiting_event 橙 / paused 黄 / error 红 / disabled 不显示 */

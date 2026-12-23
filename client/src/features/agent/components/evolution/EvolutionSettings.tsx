@@ -1,6 +1,6 @@
 /**
  * 设置 Tab（D57）：倾向 / 档位 / 模型 / 范围（update_settings）+ 预算（只读保护参数 + v2.2 每轮新机会上限可覆盖）
- * + v2.2 成本卡（近 7 天轮次 / token / 平均耗时 / 排队占比）+ 暂停/恢复/立即唤醒/关闭进化。
+ * + v2.2 成本卡（近 7 天轮次 / token / 平均耗时 / 排队占比）+ v3 巡检间隔 + 暂停/恢复/立即唤醒/关闭进化。
  */
 
 import { useEffect, useState } from 'react';
@@ -65,6 +65,8 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
   const [model, setModel] = useState(project.model ?? '');
   const [externalResearch, setExternalResearch] = useState(project.scope?.externalResearch ?? false);
   const [sessionHistory, setSessionHistory] = useState(project.scope?.sessionHistory ?? true);
+  // v3 巡检间隔（分钟）：project.patrolEveryMinutes 缺省（旧壳）按契约默认 240 展示；只在改动时随保存下发
+  const [patrolMinutes, setPatrolMinutes] = useState<number>(project.patrolEveryMinutes ?? 240);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
@@ -94,14 +96,16 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
       setModel(next.model);
       setExternalResearch(next.externalResearch);
       setSessionHistory(next.sessionHistory);
+      setPatrolMinutes(project.patrolEveryMinutes ?? 240);
     }
     setBaseline(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.tendency, project.mode, project.model, project.scope?.externalResearch, project.scope?.sessionHistory]);
+  }, [project.tendency, project.mode, project.model, project.scope?.externalResearch, project.scope?.sessionHistory, project.patrolEveryMinutes]);
 
   const dirty =
     tendency !== baseline.tendency || mode !== baseline.mode || model !== baseline.model ||
     externalResearch !== baseline.externalResearch || sessionHistory !== baseline.sessionHistory;
+  const patrolDirty = patrolMinutes !== (project.patrolEveryMinutes ?? 240);
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -124,7 +128,11 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
         externalResearch,
         sessionHistory,
         ...(oppsDirty ? { maxNewOpportunitiesPerRound: customOpps ? maxOpps : null } : {}),
+        ...(patrolDirty && patrolMinutes > 0 ? { patrolEveryMinutes: patrolMinutes } : {}),
       });
+      // 保存成功即同步 baseline（不等 evolution_get 节流刷新）——否则用户保存后马上取消勾选
+      // 在 get 回来前 baseline 还是旧值，不 dirty → 第二次保存不带 null
+      setOppBaseline({ customized: customOpps, max: maxOpps });
       setSavedAt(Date.now());
       onChanged();
     });
@@ -146,7 +154,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
           <Space size={6}>
             <StatusTag status={project.status} />
             {savedAt && !dirty ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>已保存</Typography.Text> : null}
-            <Button variant="primary" size="small" loading={busy} disabled={!dirty && !oppsDirty} onClick={() => void save()}>
+            <Button variant="primary" size="small" loading={busy} disabled={!dirty && !oppsDirty && !patrolDirty} onClick={() => void save()}>
               保存
             </Button>
           </Space>
@@ -184,6 +192,19 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
             <Space size={8}>
               <Switch size="small" checked={sessionHistory} onChange={setSessionHistory} disabled={busy} />
               <Typography.Text style={{ fontSize: 13 }}>参考历史会话</Typography.Text>
+            </Space>
+            <Space size={8} data-testid="evolution-patrol-interval">
+              <Typography.Text style={{ fontSize: 13 }}>巡检间隔（分钟）</Typography.Text>
+              <InputNumber
+                min={15}
+                max={14 * 24 * 60}
+                step={30}
+                size="small"
+                value={patrolMinutes}
+                disabled={busy}
+                onChange={(v) => setPatrolMinutes(typeof v === 'number' && v > 0 ? v : 240)}
+              />
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>负责人只读扫一遍项目、产出建议；无事沉默</Typography.Text>
             </Space>
           </div>
           <div>

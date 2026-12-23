@@ -17,13 +17,16 @@ import {
   evolutionDisable,
   evolutionEnable,
   evolutionGet,
+  evolutionImplement,
   evolutionList,
   evolutionPause,
   evolutionRejectProposal,
+  evolutionRejectOpportunity,
   evolutionResume,
   evolutionSaveDocs,
   evolutionSetProposalStatus,
   evolutionSetWakeup,
+  evolutionSuggestDecide,
   evolutionUpdateSettings,
   evolutionWakeNow,
   type DecisionAction,
@@ -80,6 +83,12 @@ export interface EvolutionState {
   rejectProposal: (workspaceId: string, proposalId: string, reason: string) => Promise<void>;
   chat: (workspaceId: string, text: string) => Promise<RoundRecord | null>;
   cancelRound: (workspaceId: string) => Promise<void>;
+  /** v3：final 提案「采纳并实施」→ 实施轮（trigger=implement） */
+  implement: (workspaceId: string, proposalId: string) => Promise<RoundRecord | null>;
+  /** v3：巡检建议采纳/忽略（就地把 status 换掉；详情随后续事件刷新） */
+  suggestDecide: (workspaceId: string, id: string, action: 'adopt' | 'ignore') => Promise<void>;
+  /** v3：机会「不要这个」（rejected + 理由） */
+  rejectOpportunity: (workspaceId: string, opportunityId: string, reason: string) => Promise<void>;
   handleEvent: (ev: EvolutionEvent) => void;
 }
 
@@ -364,6 +373,52 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
 
     cancelRound: async (workspaceId) => {
       applyProject(await evolutionCancelRound(workspaceId));
+    },
+
+    implement: async (workspaceId, proposalId) => {
+      try {
+        const round = await evolutionImplement(workspaceId, proposalId);
+        void get().loadList();
+        if (get().currentId === workspaceId) refreshThrottled();
+        return round;
+      } catch (e) {
+        message.error(`启动实施失败：${errMsg(e)}`);
+        return null;
+      }
+    },
+
+    suggestDecide: async (workspaceId, id, action) => {
+      const suggestion = await evolutionSuggestDecide(workspaceId, id, action);
+      set((s) => ({
+        current:
+          s.current && s.currentId === workspaceId && s.current.suggestions
+            ? {
+                ...s.current,
+                suggestions: suggestion
+                  ? s.current.suggestions.map((x) => (x.id === suggestion.id ? suggestion : x))
+                  : s.current.suggestions.map((x) => (x.id === id ? { ...x, status: action === 'adopt' ? 'adopted' : 'ignored' } : x)),
+              }
+            : s.current,
+      }));
+      void get().loadList();
+      if (get().currentId === workspaceId) refreshThrottled();
+    },
+
+    rejectOpportunity: async (workspaceId, opportunityId, reason) => {
+      const opportunity = await evolutionRejectOpportunity(workspaceId, opportunityId, reason);
+      set((s) => ({
+        current:
+          s.current && s.currentId === workspaceId
+            ? {
+                ...s.current,
+                state: {
+                  ...s.current.state,
+                  opportunities: s.current.state.opportunities.map((o) => (o.id === opportunity.id ? opportunity : o)),
+                },
+              }
+            : s.current,
+      }));
+      refreshThrottled();
     },
 
     handleEvent: (ev) => {

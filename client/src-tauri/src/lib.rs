@@ -489,6 +489,9 @@ pub fn run() {
             evolution::evolution_set_proposal_status,
             evolution::evolution_comment,
             evolution::evolution_reject_proposal,
+            evolution::evolution_implement,
+            evolution::evolution_suggest_decide,
+            evolution::evolution_reject_opportunity,
             evolution::evolution_chat,
             evolution::evolution_cancel_round,
             // 截图（2026-12-09）：start 供主窗按钮/菜单手动唤起；finish/cancel 由覆盖窗调

@@ -125,6 +125,10 @@ fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
         .and_then(|w| w["last_opened_at"].as_i64())
 }
 
+/// 轻回合触发（v3 A2）：后台子 agent 回报消化——不计进化轮预算、不要求 finish_round、
+/// 不算 RoundRecord（只在 rounds.jsonl 记 trigger=subagent_report 的轻行）；会话 idle 即收口
+const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol"];
+
 /// 把 RT `finish_round` 给的唤醒意图落成绝对时间（契约 §5）。
 /// - `after`：now + afterSeconds；无可见成果 streak ≥2 时 ×streak，封顶 7 天（v2）
 /// - `at`：clamp(now+60s, now+30d)
@@ -173,20 +177,29 @@ pub(crate) fn first_message(
     max_minutes: u32,
     max_pending: u32,
     initialized: bool,
+    patrol_every: u32,
 ) -> String {
     let budget = format!(
         "本轮 ≤{max_minutes} 分钟；待决策 ≥{max_pending} 时不要再建决策（用户注意力有限）。"
     );
     match trigger {
         "init" => format!(
-            "【项目进化·初始化】你是「{name}」项目的负责人。先调用 evolution_context 读取当前认知与文档；\
-然后通读项目建立认知（结构、模块、依赖、测试、近期提交），写出 OVERVIEW.md / CAPABILITIES.md / ROADMAP.md；\
-用户愿景：{}；进化倾向：{tendency}/5。完成后调用 evolution_finish_round 收口（outcome=discovered 或 researched，并给出 next_wakeup）。\n{budget}",
+            "【项目进化·初始化】你是「{name}」项目的负责人（协调者：研究工作交子 agent，自己不读仓库）。先调用 evolution_context 读取当前认知与文档；\
+然后派子 agent 通读项目建立认知（结构、模块、依赖、测试、近期提交），据回报写出 OVERVIEW.md / CAPABILITIES.md / ROADMAP.md；\
+用户愿景：{}；进化倾向：{tendency}/5。完成后调用 evolution_finish_round 收口（outcome=discovered 或 researched，并给出 next_wakeup）。{budget}",
             if vision.trim().is_empty() { "（未填写）" } else { vision.trim() }
         ),
         "chat" => format!(
-            "【项目进化·第 {round_no} 轮】触发：用户对项目负责人说。\n【用户对项目负责人说】{}\n\n先调用 evolution_context 对齐当前状态再行动；完成后调用 evolution_finish_round 收口。\n{budget}",
+            "【用户对项目负责人说】{}\n\n先调用 evolution_context 对齐当前状态再行动；按消息类型处理：问答直接答、指令直接改状态、线索建机会并派调查、补充挂到提案；只有明确要求研究/实施才完整展开。启动了后台工作就用一句话说清启动了什么然后结束回合（不调 finish_round）；完整研究轮才调 evolution_finish_round 收口。{budget}",
             user_text.unwrap_or("").trim()
+        ),
+        "subagent_report" => user_text.unwrap_or("").to_string(),
+        "patrol" => format!(
+            "【巡检】只读扫一遍本项目（git 变更/最近会话/待办机会），对照 GOALS 找是否有值得提的建议；最多 5 条（evolution_suggest：title/why/ask），没有就只回 [quiet]。不派子 agent、不改任何状态、不调 evolution_finish_round。巡检间隔 {patrol_every} 分钟。"
+        ),
+        "implement" => format!(
+            "{}\n本轮 ≤{max_minutes} 分钟。",
+            user_text.unwrap_or("")
         ),
         other => {
             let trigger_desc = match other {
@@ -206,6 +219,30 @@ pub(crate) fn first_message(
     }
 }
 
+/// v3 A1：后台回报 → 轻回合首条消息（助手读结论、落状态、凝练汇报，不调 finish_round）
+fn report_text(ev: &Value) -> String {
+    let role = ev["role"].as_str().unwrap_or("子 agent");
+    let mut lines = String::new();
+    if let Some(rs) = ev["results"].as_array() {
+        for r in rs {
+            let ok = r["ok"].as_bool().unwrap_or(false);
+            let s = r["summary"].as_str().unwrap_or("");
+            lines.push_str(&format!(
+                "- [{}] {}\n{}\n",
+                if ok { "完成" } else { "失败" },
+                r["sub_id"].as_str().unwrap_or(""),
+                truncate_chars(s, 600)
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines = "（无回报正文）\n".into();
+    }
+    format!(
+        "【后台回报】你派出的「{role}」已完成：\n{lines}\n请消化：把结论写进对应机会的研究笔记；判断该机会是否可以 confirm 或升提案（两轮确认制照旧）；然后用不超过 300 字向用户汇报（讲场景与机制，不讲代码）。这是轻回合：不要派子 agent、不要调 evolution_finish_round，汇报完即结束。（同一份回报可能也以工具结果形式出现在本轮——同一 run 只处理一次。）"
+    )
+}
+
 // ── 运行时 ──────────────────────────────────────────────────────────────────
 
 /// 事件出口（生产=AppHandle.emit("evolution://event")；单测=空实现）
@@ -223,6 +260,8 @@ pub struct Runtime {
     scheduler: Mutex<Option<SchedulerConfig>>,
     /// v2：轮开始时的项目文档快照（settle 时算「文档实质变更」用）ws-id → (doc 名 → 内容)
     doc_snapshot: Mutex<HashMap<String, HashMap<String, String>>>,
+    /// v3 A1：后台子 agent 回报待消化（subagent.join 到达时项目不在跑 → tick 里起轻回合）
+    pending_reports: Mutex<Vec<(String, Value)>>,
 }
 
 impl Runtime {
@@ -244,6 +283,7 @@ impl Runtime {
             interrupt_reason: Mutex::new(HashMap::new()),
             scheduler: Mutex::new(None),
             doc_snapshot: Mutex::new(HashMap::new()),
+            pending_reports: Mutex::new(Vec::new()),
         })
     }
 
@@ -323,6 +363,37 @@ impl Runtime {
     pub fn tick(&self, host: &AgentHost) {
         let now = now_ms();
         let projects = self.store.all();
+        // v3 A1：先消化后台回报——项目空闲（非 running）时起轻回合让助手读结论
+        let reports: Vec<(String, Value)> =
+            std::mem::take(&mut *self.pending_reports.lock().unwrap());
+        let mut still_pending = Vec::new();
+        let running_now = projects
+            .iter()
+            .filter(|p| p.enabled && p.status == "running")
+            .count() as u32;
+        let mut slots = self
+            .scheduler
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.max_concurrent_running)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT)
+            .max(1)
+            .saturating_sub(running_now);
+        for (ws, ev) in reports {
+            let Some(p) = self.store.get(&ws) else {
+                continue;
+            };
+            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
+                still_pending.push((ws, ev));
+                continue;
+            }
+            slots -= 1;
+            if let Err(e) = self.wake(host, &ws, "subagent_report", Some(&report_text(&ev))) {
+                crate::hlog!("[bbc-evolution] 项目 {} 后台回报轻回合起失败：{e}", p.name);
+            }
+        }
+        *self.pending_reports.lock().unwrap() = still_pending;
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -414,6 +485,31 @@ impl Runtime {
                 "[bbc-evolution] tick 唤醒 {woke} 个项目（running {running}/{max_running}）"
             );
         }
+        // v3 D：巡检——sleeping 且距上次巡检 ≥ patrolEveryMinutes（首巡必跑；已巡过且 precheck 判无变化则只推时间）
+        for p in projects
+            .iter()
+            .filter(|p| {
+                p.enabled
+                    && p.status == "sleeping"
+                    && p.initialized_at.is_some()
+                    && now - p.last_patrol_at.unwrap_or(0)
+                        >= p.patrol_every_minutes.max(1) as i64 * 60_000
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            let mut p2 = p.clone();
+            p2.last_patrol_at = Some(now);
+            let _ = self.store.put(p2);
+            if p.last_patrol_at.is_some() && self.cheap_precheck_skip(&p, now, None) {
+                continue;
+            }
+            if slots == 0 {
+                break;
+            }
+            slots -= 1;
+            let _ = self.wake(host, &p.workspace_id, "patrol", None);
+        }
         for p in projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -423,7 +519,15 @@ impl Runtime {
                 .round_by_id(&p.workspace_id, p.active_round_id.as_deref().unwrap_or(""))
                 .map(|r| r.started_at)
                 .unwrap_or(now);
-            let budget_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
+            let budget_ms = if p.active_round_id.as_deref().is_some_and(|_| {
+                self.store
+                    .round_by_id(&p.workspace_id, p.active_round_id.as_deref().unwrap_or(""))
+                    .is_some_and(|r| r.trigger == "implement")
+            }) {
+                p.budget.max_minutes_per_implement.max(1) as i64 * 60_000
+            } else {
+                p.budget.max_minutes_per_round.max(1) as i64 * 60_000
+            };
             if now - started > budget_ms {
                 crate::hlog!(
                     "[bbc-evolution] 项目 {} 本轮超过 {} 分钟预算，中断",
@@ -687,6 +791,7 @@ impl Runtime {
         external_research: Option<bool>,
         session_history: Option<bool>,
         max_new_opportunities_per_round: Option<Option<u32>>,
+        patrol_every_minutes: Option<u32>,
     ) -> Result<EvolutionProject, String> {
         let mut p = self
             .store
@@ -719,6 +824,12 @@ impl Runtime {
                 return Err("每轮新机会上限不能超过 20".into());
             }
             p.budget.max_new_opportunities_per_round = o;
+        }
+        if let Some(m) = patrol_every_minutes {
+            if !(30..=1440).contains(&m) {
+                return Err("巡检间隔须在 30–1440 分钟".into());
+            }
+            p.patrol_every_minutes = m;
         }
         p.updated_at = now_ms();
         self.store.put(p.clone())?;
@@ -865,37 +976,57 @@ impl Runtime {
             self.store.read_docs_snapshot(workspace_id),
         );
         let title = format!("[进化] {}", p.name);
-        // 值守按回合（D56）：首条 user.message 带 source=external；origin=evolution
+        // v3 A1 常驻会话：项目已有活跃会话则复用（上下文跨轮累积，压缩照常），
+        // 否则新建；值守按回合（D56）：首条 user.message 带 source=external；origin=evolution
         // 让 RT 判定 Scene::Evolution（工具面剔除写工具）
-        let sid = match host.start_session(
-            &p.workspace_path,
-            &p.mode,
-            p.model.as_deref(),
-            Some(&title),
-            Some("evolution"),
-            None,
-            None,
-        ) {
-            Ok(sid) => sid,
-            Err(e) => {
-                let mut r = round.clone();
-                r.finished = true;
-                r.finished_at = Some(now);
-                r.outcome = Some("failed".into());
-                r.reason = e.clone();
-                let _ = self.store.upsert_round(r);
-                p.status = "error".into();
-                p.next_wakeup = None;
-                p.updated_at = now;
-                let _ = self.store.put(p.clone());
-                self.project_changed(&p);
-                return Err(e);
-            }
+        let reused = p
+            .resident_session_id
+            .clone()
+            .filter(|s| !s.is_empty() && p.status != "error" && trigger != "implement");
+        let sid = match reused {
+            Some(sid) => sid,
+            None => host
+                .start_session(
+                    &p.workspace_path,
+                    &p.mode,
+                    p.model.as_deref(),
+                    Some(&title),
+                    Some(match trigger {
+                        "implement" => "evolution-implement",
+                        _ => "evolution",
+                    }),
+                    None,
+                    None,
+                )
+                .inspect_err(|e| {
+                    let mut r = round.clone();
+                    r.finished = true;
+                    r.finished_at = Some(now);
+                    r.outcome = Some("failed".into());
+                    r.reason = e.clone();
+                    let _ = self.store.upsert_round(r);
+                    p.status = "error".into();
+                    p.resident_session_id = None;
+                    p.next_wakeup = None;
+                    p.updated_at = now;
+                    let _ = self.store.put(p.clone());
+                    self.project_changed(&p);
+                })?,
         };
         // 先落库再发消息：RT 可能在 user.message 回执前就发 session.state
         p.status = "running".into();
         p.active_round_id = Some(round.id.clone());
         p.active_session_id = Some(sid.clone());
+        // v3 A1：常驻会话只记协调者的；实施轮是独立会话（工具面不同），不覆盖
+        if trigger != "implement" {
+            p.resident_session_id = Some(sid.clone());
+        }
+        // v3 A2：轻回合保留原 nextWakeup（settle 时恢复）
+        p.next_wakeup_before_light = if LIGHT_TRIGGERS.contains(&trigger) {
+            p.next_wakeup.take()
+        } else {
+            None
+        };
         p.next_wakeup = None;
         p.updated_at = now;
         self.sessions
@@ -922,6 +1053,7 @@ impl Runtime {
             p.budget.max_minutes_per_round,
             p.budget.max_pending_decisions,
             p.initialized_at.is_some(),
+            p.patrol_every_minutes.max(1),
         );
         let rep = match host.request(
             "user.message",
@@ -940,6 +1072,7 @@ impl Runtime {
                 p.status = "error".into();
                 p.active_round_id = None;
                 p.active_session_id = None;
+                p.resident_session_id = None;
                 p.updated_at = now_ms();
                 let _ = self.store.put(p);
                 self.emit("round_finished", json!({ "projectId": workspace_id, "round": r2 }));
@@ -966,6 +1099,7 @@ impl Runtime {
             p.status = "error".into();
             p.active_round_id = None;
             p.active_session_id = None;
+            p.resident_session_id = None;
             p.updated_at = now_ms();
             let _ = self.store.put(p.clone());
             self.emit(
@@ -1064,6 +1198,41 @@ impl Runtime {
             .iter()
             .filter(|o| o.origin_round.as_deref() == Some(r.id.as_str()))
             .count() as u32;
+        // v3 A2：轻回合（后台回报/巡检）——不要求 finish_round、不计退避、保留原 nextWakeup
+        if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) {
+            let outcome = if r.trigger == "patrol" {
+                "patrol"
+            } else {
+                "report"
+            };
+            r.outcome = Some(outcome.into());
+            r.visible_outcome = true;
+            r.finished = true;
+            r.finished_at = Some(now);
+            r.reason = interrupt.clone().unwrap_or_default();
+            let restore = p
+                .next_wakeup_before_light
+                .as_ref()
+                .is_some_and(|w| w.mode == "on_decision");
+            p.status = if restore { "waiting_event" } else { "sleeping" }.into();
+            p.next_wakeup = p.next_wakeup_before_light.take();
+            p.active_round_id = None;
+            p.active_session_id = None;
+            p.updated_at = now;
+            // 轻回合不动 no_visible_outcome_streak；也不碰 lastRound（那是完整轮的结论）
+            if let Some(s) = sid.as_ref() {
+                self.sessions.lock().unwrap().remove(s);
+            }
+            let _ = self.store.put(p.clone());
+            let _ = self.store.upsert_round(r.clone());
+            self.doc_snapshot.lock().unwrap().remove(workspace_id);
+            self.emit(
+                "round_finished",
+                json!({ "projectId": workspace_id, "round": r }),
+            );
+            self.project_changed(&p);
+            return;
+        }
         let outcome;
         let next_wakeup: Option<NextWakeup>;
         match round_end {
@@ -1262,6 +1431,29 @@ impl Runtime {
                                 }
                                 let _ = self.store.upsert_round(r);
                             }
+                        } else {
+                            // v3 A1：项目不在跑时后台 worker 才回报（超窗转后台的子 agent）
+                            // → 登记待消化，tick 起轻回合让助手读结论（不等定时）
+                            let role = self
+                                .store
+                                .rounds_of(&ws)
+                                .iter()
+                                .flat_map(|r| r.agents.iter().map(move |a| (r.id.clone(), a)))
+                                .find(|(_, a)| {
+                                    payload["results"].as_array().is_some_and(|rs| {
+                                        rs.iter().any(|x| {
+                                            x["sub_id"].as_str() == Some(a.run_id.as_str())
+                                        })
+                                    })
+                                })
+                                .map(|(_, a)| a.role.clone())
+                                .unwrap_or_default();
+                            let mut ev = payload.clone();
+                            ev["projectId"] = json!(ws);
+                            if !role.is_empty() {
+                                ev["role"] = json!(role);
+                            }
+                            self.pending_reports.lock().unwrap().push((ws.clone(), ev));
                         }
                         let mut ev = payload.clone();
                         ev["projectId"] = json!(ws);
@@ -1397,6 +1589,79 @@ impl Runtime {
         Ok(json!({ "round": r, "steered": false }))
     }
 
+    /// v3 C：采纳并实施——final 提案 → 隔离 worktree → 实施轮（独立会话，origin=evolution-implement）
+    pub fn implement(
+        &self,
+        host: &AgentHost,
+        workspace_id: &str,
+        proposal_id: &str,
+    ) -> Result<RoundRecord, String> {
+        let p = self
+            .store
+            .get(workspace_id)
+            .ok_or_else(|| "项目未开启进化".to_string())?;
+        if p.status == "running" {
+            return Err("协调者正在跑，等它收口后再实施".into());
+        }
+        let state = self.store.read_state(workspace_id);
+        let prop = state
+            .proposals
+            .iter()
+            .find(|x| x.id == proposal_id)
+            .ok_or_else(|| format!("提案 {proposal_id} 不存在"))?;
+        if prop.status != "final" {
+            return Err(format!("只有 final 提案可实施（当前 {}）", prop.status));
+        }
+        let body = self
+            .store
+            .read_proposal_body(workspace_id, proposal_id)
+            .unwrap_or_default();
+        // 隔离 worktree：{userDir}/evolution/worktrees/P-xxx-<ts>，分支 evo/P-xxx-<ts>
+        let ts = now_ms();
+        let branch = format!("evo/{proposal_id}-{ts}");
+        let impl_dir = self
+            .store
+            .user_dir()
+            .map(|d| {
+                d.join("evolution")
+                    .join("worktrees")
+                    .join(format!("{proposal_id}-{ts}"))
+            })
+            .ok_or("未登录：登录后才能实施")?;
+        std::fs::create_dir_all(&impl_dir).map_err(|e| e.to_string())?;
+        // worktree add 要求目标目录为空：上面 create_dir_all 建的空目录 git 会拒——用父目录 + -b
+        let _ = std::fs::remove_dir(&impl_dir);
+        std::fs::create_dir_all(impl_dir.parent().unwrap()).map_err(|e| e.to_string())?;
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                impl_dir.to_string_lossy().as_ref(),
+                "HEAD",
+            ])
+            .current_dir(&p.workspace_path)
+            .output()
+            .map_err(|e| format!("git 不可用：{e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "建隔离 worktree 失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let payload = json!({
+            "id": proposal_id,
+            "title": prop.title,
+            "implDir": impl_dir.to_string_lossy(),
+            "body": truncate_chars(&body, 12_000),
+        });
+        let mut r = self.wake(host, workspace_id, "implement", Some(&payload.to_string()))?;
+        r.summary = branch.clone();
+        let _ = self.store.upsert_round(r.clone());
+        Ok(r)
+    }
+
     /// 停止当前轮（interrupt 会话）→ settle 记 blocked
     pub fn cancel_round(
         &self,
@@ -1528,9 +1793,11 @@ impl Runtime {
             "maxSubagentsPerRound": max_sub,
             "curiosityQuota": curiosity,
         });
+        let suggestions = self.store.read_suggestions(workspace_id);
         Ok(json!({
             "project": project,
             "budget": budget_view,
+            "suggestions": suggestions,
             "state": state,
             "decisions": decisions,
             "rounds": rounds,
@@ -1663,6 +1930,8 @@ pub struct UpdateSettingsInput {
     /// v2：每轮新机会上限；传数字=覆盖，传 null=恢复按倾向推导，不传=不动
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_new_opportunities_per_round: Option<Option<u32>>,
+    /// v3：巡检间隔（分钟，30…1440）
+    pub patrol_every_minutes: Option<u32>,
 }
 
 /// 三态字段：缺键 → None；显式 null → Some(None)；数字 → Some(Some(n))
@@ -1690,6 +1959,7 @@ pub fn evolution_update_settings(
             input.external_research,
             input.session_history,
             input.max_new_opportunities_per_round,
+            input.patrol_every_minutes,
         )?
     }))
 }
@@ -1813,6 +2083,54 @@ pub fn evolution_decide(
 }
 
 // ── v2.1 提案共创 ──────────────────────────────────────────────────────────
+
+/// v3 C：用户对 final 提案点「采纳并实施」→ 建隔离 worktree → wake(implement)。
+/// 分支 evo/P-xxx-<ts>；worktree 落 {userDir}/evolution/worktrees/P-xxx-<ts>；不合入不 push
+#[tauri::command(async)]
+pub fn evolution_implement(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    proposal_id: String,
+) -> Result<Value, String> {
+    let round = rt.implement(&host, &workspace_id, &proposal_id)?;
+    Ok(json!({ "round": round }))
+}
+
+/// v3 D：巡检建议采纳/忽略（只改 status；adopted 后由前端 chat 发「先做建议：…」起轮）
+#[tauri::command(async)]
+pub fn evolution_suggest_decide(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    id: String,
+    action: String,
+) -> Result<Value, String> {
+    let status = match action.as_str() {
+        "adopt" => "adopted",
+        "ignore" => "ignored",
+        _ => return Err("action 须为 adopt|ignore".into()),
+    };
+    let suggestion = rt.store.set_suggestion_status(&workspace_id, &id, status)?;
+    Ok(json!({ "suggestion": suggestion }))
+}
+
+/// v3 B：机会「不要这个」——rejected + 「用户否决：」理由（进已否决清单）
+#[tauri::command(async)]
+pub fn evolution_reject_opportunity(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    opportunity_id: String,
+    reason: String,
+) -> Result<Value, String> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err("请说明为什么不要这个（进已否决清单，避免重复提）".into());
+    }
+    let opportunity =
+        rt.store
+            .reject_opportunity_with_reason(&workspace_id, &opportunity_id, reason)?;
+    Ok(json!({ "opportunity": opportunity }))
+}
 
 /// 用户对提案写一句话补充（D57 v2 §3.5）：追加 userComments、提案回 shaping；
 /// accepted/rejected/final 态拒（已定稿的不接受补充）
@@ -2444,6 +2762,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// v3 A2：轻回合（后台回报）——settle 不要求 finish_round、保留原 nextWakeup、不计退避
+    #[test]
+    fn settle_light_round_restores_wakeup_and_skips_streak() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-l");
+        p.status = "running".into();
+        p.initialized_at = Some(NOW - 100_000);
+        p.no_visible_outcome_streak = 2;
+        p.active_round_id = Some("er-l".into());
+        let saved = NextWakeup {
+            mode: "after".into(),
+            at: Some(now_ms() + 7_200_000),
+            after_seconds: Some(7200),
+            reason: "r".into(),
+            focus: String::new(),
+            decision_ids: vec![],
+        };
+        p.next_wakeup_before_light = Some(saved.clone());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-l".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "subagent_report".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        // state.json 无 roundEnd（轻回合不调 finish_round）
+        write_state(&dir, "ws-l", r#"{"roundEnd":null}"#);
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        let r = rt.store.round_by_id("ws-l", "er-l").unwrap();
+        assert_eq!(r.outcome.as_deref(), Some("report"));
+        assert!(r.finished);
+        assert_eq!(p.status, "sleeping");
+        assert_eq!(p.next_wakeup, Some(saved), "轻回合恢复原 nextWakeup");
+        assert_eq!(p.no_visible_outcome_streak, 2, "轻回合不动退避 streak");
+        assert!(p.next_wakeup_before_light.is_none());
+        assert!(p.active_round_id.is_none());
+        // waiting_event 恢复
+        let mut p = rt.store.get("ws-l").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-l2".into());
+        p.next_wakeup = None;
+        p.next_wakeup_before_light = Some(NextWakeup {
+            mode: "on_decision".into(),
+            at: None,
+            after_seconds: None,
+            reason: "r".into(),
+            focus: String::new(),
+            decision_ids: vec!["D-1".into()],
+        });
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-l2".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "patrol".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        let r = rt.store.round_by_id("ws-l", "er-l2").unwrap();
+        assert_eq!(p.status, "waiting_event");
+        assert_eq!(r.outcome.as_deref(), Some("patrol"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v3 C：实施——非 final 拒；final 建隔离 worktree（本地 git 仓）→ 实施轮 trigger=implement、
+    /// 常驻会话不被实施轮覆盖（本测试无 host，只测前置校验与 worktree 命令拼装不跑）
+    #[test]
+    fn implement_requires_final_proposal() {
+        let (rt, dir) = rt_with_dir();
+        let p = project("ws-i");
+        rt.store.put(p).unwrap();
+        let dir_p = dir.join("evolution").join("projects").join("ws-i");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        let st = json!({"proposals": [
+            {"id": "P-001", "status": "shaping", "opportunityId": "O-001", "title": "t", "createdAt": 1, "updatedAt": 1},
+            {"id": "P-002", "status": "final", "opportunityId": "O-001", "title": "t2", "createdAt": 1, "updatedAt": 1}
+        ]});
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+        // 非 final 拒（不碰 host：校验在 wake 之前）
+        let host = AgentHost::new(std::env::temp_dir(), Arc::new(|_: Value| {}));
+        let err = rt.implement(&host, "ws-i", "P-001").unwrap_err();
+        assert!(err.contains("只有 final"), "{err}");
+        let err = rt.implement(&host, "ws-i", "P-999").unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// v2 §2.5：文档实质变更按行多重集差 ≥10 行算
     #[test]
     fn diff_lines_multiset() {
@@ -2548,17 +2955,62 @@ mod tests {
 
     #[test]
     fn first_message_shapes() {
-        let init = first_message("init", 1, None, "DB", "", 3, 60, 6, false);
+        let init = first_message("init", 1, None, "DB", "", 3, 60, 6, false, 240);
         assert!(init.starts_with("【项目进化·初始化】"));
         assert!(init.contains("evolution_context"));
         assert!(init.contains("本轮 ≤60 分钟"));
-        let chat = first_message("chat", 2, Some("  请关注性能  "), "DB", "", 3, 60, 6, true);
-        assert!(chat.starts_with("【项目进化·第 2 轮】"));
+        assert!(init.contains("协调者"), "v3：init 也要求派子 agent 读仓");
+        let chat = first_message(
+            "chat",
+            2,
+            Some("  请关注性能  "),
+            "DB",
+            "",
+            3,
+            60,
+            6,
+            true,
+            240,
+        );
         assert!(chat.contains("【用户对项目负责人说】请关注性能"));
-        let sched = first_message("scheduled", 3, None, "DB", "", 3, 60, 6, true);
+        assert!(chat.contains("一句话说清"), "v3：chat 分档+回合纪律");
+        let sched = first_message("scheduled", 3, None, "DB", "", 3, 60, 6, true, 240);
         assert!(sched.contains("按计划的自主唤醒"));
-        let goal = first_message("goal", 4, None, "DB", "", 3, 60, 6, true);
+        let goal = first_message("goal", 4, None, "DB", "", 3, 60, 6, true, 240);
         assert!(goal.contains("用户更新了项目愿景"));
+        // v3：轻回合首条消息——patrol 只读 + quiet；subagent_report 透传；implement 透传+预算
+        let patrol = first_message("patrol", 5, None, "DB", "", 3, 60, 6, true, 120);
+        assert!(
+            patrol.starts_with("【巡检】")
+                && patrol.contains("[quiet]")
+                && patrol.contains("120 分钟")
+        );
+        let rep = first_message(
+            "subagent_report",
+            6,
+            Some("【后台回报】x"),
+            "DB",
+            "",
+            3,
+            60,
+            6,
+            true,
+            240,
+        );
+        assert_eq!(rep, "【后台回报】x");
+        let imp = first_message(
+            "implement",
+            7,
+            Some("【实施】P-1"),
+            "DB",
+            "",
+            3,
+            120,
+            6,
+            true,
+            240,
+        );
+        assert!(imp.starts_with("【实施】P-1") && imp.contains("≤120 分钟"));
     }
 
     #[test]

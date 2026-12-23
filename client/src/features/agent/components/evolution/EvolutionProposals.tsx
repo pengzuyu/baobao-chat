@@ -18,7 +18,7 @@ import {
   type ProposalMeta,
   type UserComment,
 } from '../../bridge/evolution';
-import { EvoCard, OPPORTUNITY_META, OPPORTUNITY_TERMINAL, OpportunityKindTag, ProposalTag, clip, fmtTime } from './shared';
+import { EvoCard, ImplementInfo, OPPORTUNITY_META, OPPORTUNITY_TERMINAL, OpportunityKindTag, ProposalTag, clip, fmtTime } from './shared';
 
 /** 可写补充的提案阶段（final 后改不了四段式，只能定夺） */
 const COMMENTABLE: ReadonlySet<string> = new Set(['draft', 'shaping', 'reviewing']);
@@ -315,6 +315,7 @@ export function EvolutionProposals({ detail, onDiscuss, openProposalId }: {
 }) {
   const setProposalStatus = useEvolutionStore((s) => s.setProposalStatus);
   const rejectProposal = useEvolutionStore((s) => s.rejectProposal);
+  const implement = useEvolutionStore((s) => s.implement);
   const [selectedId, setSelectedId] = useState<string | null>(openProposalId ?? null);
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -388,6 +389,17 @@ export function EvolutionProposals({ detail, onDiscuss, openProposalId }: {
       await setProposalStatus(detail.project.workspaceId, p.id, status);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** v3：final 提案「采纳并实施」→ 实施轮（隔离分支，不合入） */
+  const runImplement = async (p: ProposalMeta) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await implement(detail.project.workspaceId, p.id);
     } finally {
       setBusy(false);
     }
@@ -490,10 +502,15 @@ export function EvolutionProposals({ detail, onDiscuss, openProposalId }: {
         footer={
           selected ? (
             <Space wrap>
+              {selected.status === 'final' ? (
+                <Button size="small" disabled={busy} onClick={() => void runImplement(selected)} data-testid="evolution-proposal-implement">
+                  采纳并实施
+                </Button>
+              ) : null}
               <Button
                 size="small"
                 variant={selected.status === 'accepted' ? 'primary' : 'secondary'}
-                disabled={busy}
+                disabled={busy || selected.status === 'implemented'}
                 onClick={() => void act(selected, 'accepted')}
               >
                 采纳
@@ -543,6 +560,7 @@ export function EvolutionProposals({ detail, onDiscuss, openProposalId }: {
             {SECTIONS.map((sec) => (
               <SectionLine key={sec.key} label={sec.label} text={(selected[sec.key] ?? '').trim() || '—'} />
             ))}
+            {selected.status === 'implemented' ? <div style={{ marginBottom: 10 }}><ImplementInfo p={selected} /></div> : null}
             <ResearchFold workspaceId={detail.project.workspaceId} researchRef={researchRef ?? selected.opportunityId} />
           </div>
         ) : null}

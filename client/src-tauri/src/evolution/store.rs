@@ -44,6 +44,8 @@ pub struct Budget {
     pub max_pending_decisions: u32,
     /// v2：每轮新建机会上限；None=按 tendency 推导（budget_for），Some=用户覆盖
     pub max_new_opportunities_per_round: Option<u32>,
+    /// v3：实施轮预算（默认 120 分钟）
+    pub max_minutes_per_implement: u32,
 }
 
 impl Budget {
@@ -52,6 +54,7 @@ impl Budget {
             max_minutes_per_round: 60,
             max_pending_decisions: 6,
             max_new_opportunities_per_round: None,
+            max_minutes_per_implement: 120,
         }
     }
 }
@@ -161,6 +164,13 @@ pub struct EvolutionProject {
     pub precheck_skip_streak: u32,
     pub active_round_id: Option<String>,
     pub active_session_id: Option<String>,
+    /// v3 A1：常驻会话 id——跨轮复用（上下文累积、压缩照常），只在关闭/暂停/换用户/出错时销毁
+    pub resident_session_id: Option<String>,
+    /// v3 D：巡检间隔（分钟，默认 240）与上次巡检时间
+    pub patrol_every_minutes: u32,
+    pub last_patrol_at: Option<i64>,
+    /// v3 A2：轻回合（后台回报/巡检）开始前的 nextWakeup——settle 时恢复，不被轻回合覆盖
+    pub next_wakeup_before_light: Option<NextWakeup>,
     pub attention: Attention,
     pub created_at: i64,
     pub updated_at: i64,
@@ -177,6 +187,7 @@ impl EvolutionProject {
             mode: "auto-edit".into(),
             scope: Scope::standard(),
             budget: Budget::standard(),
+            patrol_every_minutes: 240,
             created_at: now,
             updated_at: now,
             ..Default::default()
@@ -557,6 +568,89 @@ impl Store {
             );
         }
         m
+    }
+
+    /// v3 C：读提案正文（四段式渲染后的 proposal.md）
+    pub fn read_proposal_body(&self, ws_id: &str, proposal_id: &str) -> Option<String> {
+        let dir = self.project_dir_of(ws_id)?;
+        fs::read_to_string(dir.join("proposals").join(proposal_id).join("proposal.md")).ok()
+    }
+
+    /// v3 D：巡检建议（RT 写 suggestions.json；壳只读透传 + 改 status）
+    pub fn read_suggestions(&self, ws_id: &str) -> Vec<Value> {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return vec![];
+        };
+        fs::read_to_string(dir.join("suggestions.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// v3 D：建议采纳/忽略——只改 status（adopted 由前端另发 chat 起轮）
+    pub fn set_suggestion_status(
+        &self,
+        ws_id: &str,
+        id: &str,
+        status: &str,
+    ) -> Result<Value, String> {
+        let dir = self.project_dir_of(ws_id).ok_or("未登录：登录后才能操作")?;
+        let path = dir.join("suggestions.json");
+        let raw = fs::read_to_string(&path).map_err(|_| "建议文件不存在".to_string())?;
+        let mut arr: Vec<Value> =
+            serde_json::from_str(&raw).map_err(|e| format!("suggestions.json 解析失败：{e}"))?;
+        let mut found = None;
+        for s in arr.iter_mut() {
+            if s.get("id").and_then(Value::as_str) == Some(id) {
+                if let Some(obj) = s.as_object_mut() {
+                    obj.insert("status".into(), Value::String(status.into()));
+                }
+                found = Some(s.clone());
+                break;
+            }
+        }
+        let s = found.ok_or_else(|| format!("建议 {id} 不存在"))?;
+        let out = serde_json::to_string_pretty(&arr).map_err(|e| e.to_string())?;
+        write_atomic(&path, &out)?;
+        Ok(s)
+    }
+
+    /// v3 B：「不要这个」——机会 rejected + 理由（raw Value 定点改，保未知字段）
+    pub fn reject_opportunity_with_reason(
+        &self,
+        ws_id: &str,
+        opportunity_id: &str,
+        reason: &str,
+    ) -> Result<Value, String> {
+        let dir = self.project_dir_of(ws_id).ok_or("未登录：登录后才能操作")?;
+        let path = dir.join("state.json");
+        let raw = fs::read_to_string(&path).map_err(|_| "state.json 不存在".to_string())?;
+        let mut v: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("state.json 解析失败：{e}"))?;
+        let arr = v
+            .get_mut("opportunities")
+            .and_then(Value::as_array_mut)
+            .ok_or("state.json 缺 opportunities")?;
+        let mut found = None;
+        for o in arr.iter_mut() {
+            if o.get("id").and_then(Value::as_str) == Some(opportunity_id) {
+                let Some(obj) = o.as_object_mut() else {
+                    continue;
+                };
+                obj.insert("status".into(), Value::String("rejected".into()));
+                obj.insert(
+                    "reason".into(),
+                    Value::String(format!("用户否决：{}", reason.trim())),
+                );
+                obj.insert("updatedAt".into(), Value::from(now_ms()));
+                found = Some(o.clone());
+                break;
+            }
+        }
+        let o = found.ok_or_else(|| format!("机会 {opportunity_id} 不存在"))?;
+        let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        write_atomic(&path, &out)?;
+        Ok(o)
     }
 
     /// 读 state.json（缺失/坏文件 → 默认空 State）

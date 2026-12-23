@@ -25,7 +25,9 @@ export type ProposalStatus =
   | 'final'
   | 'accepted'
   | 'deferred'
-  | 'rejected';
+  | 'rejected'
+  /** v3：实施轮完成（隔离分支已产出 diff+门禁证据，未合入） */
+  | 'implemented';
 /** RT evolution_opportunity 的状态词表（builtin/evolution.rs OPPORTUNITY_STATUSES）；
  * rejected/archived/superseded 为终态 */
 export type OpportunityStatus =
@@ -53,8 +55,12 @@ export type RoundOutcome =
   | 'waiting_decision'
   | 'blocked'
   | 'failed'
-  | 'skipped';
-export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck';
+  | 'skipped'
+  /** v3 轻回合 / 实施轮（契约 §1）：后台回报 / 巡检 / 已实施 */
+  | 'report'
+  | 'patrol'
+  | 'implemented';
+export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck' | 'subagent_report' | 'implement' | 'patrol';
 
 export interface NextWakeup {
   /** after=相对间隔落成的绝对时间 / at=指定时刻 / on_decision=等决策 */
@@ -94,7 +100,11 @@ export interface EvolutionProjectView {
   noActionStreak: number;
   activeRoundId: string | null;
   activeSessionId: string | null;
+  /** v3 常驻助手会话（跨轮复用；dashboard 底部对话流投影它）；关闭/暂停/换用户/出错时为 null */
+  residentSessionId?: string | null;
   attention: { pendingDecisions: number; finalProposals: number };
+  /** v3 巡检间隔（分钟；缺省 240） */
+  patrolEveryMinutes?: number;
   /** v2.2 近 7 天成本（壳侧从 rounds.jsonl 累加；列表行粗算，可缺） */
   cost7d?: { rounds: number; tokensIn: number; tokensOut: number; queuedMs: number };
   /** v2.2 提案全景漏斗（列表行粗算，可缺；全览页用 detail 重算） */
@@ -200,8 +210,22 @@ export interface ProposalMeta {
   userComments?: UserComment[];
   directionDecisionId?: string | null;
   reviews?: Review[];
+  /** v3 实施记录（实施轮 evolution_finish_implement 追加；最后一条为最新） */
+  implement?: ImplementRecord[];
   createdAt?: number;
   updatedAt?: number;
+}
+
+/** v3 实施轮产出（契约 §5 implement.json 的一条历史） */
+export interface ImplementRecord {
+  at: number;
+  outcome: 'implemented' | 'partial' | 'failed' | 'aborted';
+  summary?: string;
+  branch: string;
+  commits: string[];
+  testsRun: number;
+  testsPassed: number;
+  gateTail: string;
 }
 
 export interface DecisionOption {
@@ -256,6 +280,16 @@ export interface EvolutionDocs {
   roadmap: string;
 }
 
+/** v3 巡检建议（evolution_get 透传壳 suggestions.json） */
+export interface Suggestion {
+  id: string;
+  at: number;
+  title: string;
+  why: string;
+  ask: string;
+  status: 'new' | 'adopted' | 'ignored';
+}
+
 export interface EvolutionBudget {
   maxMinutesPerRound: number;
   maxPendingDecisions: number;
@@ -274,6 +308,8 @@ export interface EvolutionDetail {
   docs: EvolutionDocs;
   /** v2.2 预算视图（倾向推导值 + 用户覆盖标记；旧壳可缺） */
   budget?: EvolutionBudget;
+  /** v3 巡检建议（旧壳可缺） */
+  suggestions?: Suggestion[];
 }
 
 export type EvolutionEventKind =
@@ -375,6 +411,8 @@ export interface EvolutionSettingsInput {
   sessionHistory?: boolean;
   /** v2.2：数字=覆盖每轮新建机会上限 / null=恢复按倾向推导 / 不传=不动 */
   maxNewOpportunitiesPerRound?: number | null;
+  /** v3：巡检间隔（分钟）；不传=不动 */
+  patrolEveryMinutes?: number;
 }
 
 // 壳侧 evolution_update_settings 收 input:{workspaceId,…}；model 传 null=恢复默认模型
@@ -488,10 +526,28 @@ export async function evolutionRejectProposal(workspaceId: string, proposalId: s
   return res.proposal;
 }
 
+/** v3「采纳并实施」：final 提案 → 壳 wake("implement")（隔离分支实施轮），回 {round} */
+export async function evolutionImplement(workspaceId: string, proposalId: string): Promise<RoundRecord> {
+  const res = await invoke<{ round: RoundRecord }>('evolution_implement', { workspaceId, proposalId });
+  return res.round;
+}
+
 export async function evolutionChat(workspaceId: string, text: string): Promise<RoundRecord> {
   // running 中走 steer 注入：round 可能为 null（无活动轮时壳仍注入），steered=true
   const res = await invoke<{ round: RoundRecord | null; steered?: boolean }>('evolution_chat', { workspaceId, text });
   return res.round ?? { id: '', projectId: workspaceId, trigger: 'chat', startedAt: Date.now(), finishedAt: null, outcome: null, summary: '', reason: '', sessionId: null, finished: false, nextWakeup: null, agents: [] };
+}
+
+/** v3 巡检建议定夺：adopt=壳代发 chat「先做建议：{title}」并标 adopted；ignore 标 ignored。回执形状以壳为准，缺省靠刷新 */
+export async function evolutionSuggestDecide(workspaceId: string, id: string, action: 'adopt' | 'ignore'): Promise<Suggestion | null> {
+  const res = await invoke<{ suggestion?: Suggestion | null }>('evolution_suggest_decide', { workspaceId, id, action });
+  return res.suggestion ?? null;
+}
+
+/** v3 机会「不要这个」：rejected + 必填理由（契约 §4；壳侧命令待主线提供） */
+export async function evolutionRejectOpportunity(workspaceId: string, opportunityId: string, reason: string): Promise<Opportunity> {
+  const res = await invoke<{ opportunity: Opportunity }>('evolution_reject_opportunity', { workspaceId, opportunityId, reason });
+  return res.opportunity;
 }
 
 export async function evolutionCancelRound(workspaceId: string): Promise<EvolutionProjectView> {

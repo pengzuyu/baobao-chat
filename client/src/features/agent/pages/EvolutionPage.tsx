@@ -1,6 +1,6 @@
 /**
  * 项目进化页（D57 /agent/evolution，实验）：独立于工作台与定时任务的同级菜单。
- * - 左栏：工作台登记的项目列表（含未开启分组）/ 右侧：选中项目的 8 个页签
+ * - 左栏：工作台登记的项目列表（含未开启分组）/ 右侧：选中项目的 7 个页签（v3：「计划」并入全览左栏）
  * - 未开启项目：开启引导卡（愿景/倾向/档位/范围 → evolution_enable 立即起首轮）
  * - 数据权威在壳（project.json/state.json/rounds.jsonl）；本页只持 store 投影，事件驱动刷新
  * - 非 Tauri（浏览器 dev）显示空态提示
@@ -14,7 +14,6 @@ import { AgentSubNav } from '../components/AgentSubNav';
 import { EvolutionProjectList } from '../components/evolution/EvolutionProjectList';
 import { EvolutionEnableForm } from '../components/evolution/EvolutionEnableForm';
 import { EvolutionOverview } from '../components/evolution/EvolutionOverview';
-import { EvolutionPlan } from '../components/evolution/EvolutionPlan';
 import { EvolutionProposals } from '../components/evolution/EvolutionProposals';
 import { EvolutionDecisions } from '../components/evolution/EvolutionDecisions';
 import { EvolutionAgents } from '../components/evolution/EvolutionAgents';
@@ -24,9 +23,9 @@ import { EvolutionSettings } from '../components/evolution/EvolutionSettings';
 import { useEvolutionStore } from '../store/evolution';
 import { evolutionAvailable, onEvolutionEvent } from '../bridge/evolution';
 
-type TabKey = 'overview' | 'plan' | 'proposals' | 'decisions' | 'agents' | 'rounds' | 'knowledge' | 'settings';
+type TabKey = 'overview' | 'proposals' | 'decisions' | 'agents' | 'rounds' | 'knowledge' | 'settings';
 
-const TAB_KEYS: TabKey[] = ['overview', 'plan', 'proposals', 'decisions', 'agents', 'rounds', 'knowledge', 'settings'];
+const TAB_KEYS: TabKey[] = ['overview', 'proposals', 'decisions', 'agents', 'rounds', 'knowledge', 'settings'];
 
 function isTabKey(v: string | null | undefined): v is TabKey {
   return !!v && (TAB_KEYS as string[]).includes(v);
@@ -177,8 +176,7 @@ export function EvolutionPage() {
         children: (
           <EvolutionOverview
             detail={current}
-            onOpenDecisions={() => setTab('decisions')}
-            onOpenTab={(t) => setTab(t)}
+            onOpenTab={setTab}
             onOpenProposal={(id) => {
               const next = new URLSearchParams(searchParams);
               next.set('tab', 'proposals');
@@ -188,7 +186,6 @@ export function EvolutionPage() {
           />
         ),
       },
-      { key: 'plan', label: '计划', children: <EvolutionPlan detail={current} /> },
       {
         key: 'proposals',
         label: `提案${finalCount ? ` · ${finalCount}` : ''}`,
