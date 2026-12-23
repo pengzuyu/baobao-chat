@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -138,5 +139,31 @@ func TestUserinfoRejectsInvalidToken(t *testing.T) {
 				t.Fatalf("status=%d, want 401; body=%s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+// 等待页的下载引导（2026-12-30）：浏览器无法探测自定义协议是否可用——本机没装桌面端时
+// 深链静默无动作，页面只能干等「正在等待桌面端确认」。页面因此常备一行「去官网下载」
+// （相对 / = 同入口官网的下载区，白标换域自动跟随），并在发起深链 3s 内页面始终未失焦
+// 时升级为醒目提示。锁两处：常驻链接 + 升级脚本判据，防止改版把这条路径删掉。
+func TestWaitPageOffersDownloadWhenDesktopMissing(t *testing.T) {
+	mod := newWebTestModule(t)
+	var buf bytes.Buffer
+	data := waitPageData{ID: "req-1", AppName: "测试应用", Code6: "123456",
+		BrandName: mod.brandName, Scheme: mod.deepLinkScheme}
+	if err := pageTpl.Execute(&buf, data); err != nil {
+		t.Fatalf("渲染等待页失败: %v", err)
+	}
+	body := buf.String()
+	for _, want := range []string{
+		`id="dl"`,  // 常驻下载入口
+		`href="/"`, // 相对根：接入层 location / 即官网
+		"去官网下载桌面端",
+		"leftPage", // 唤起无响应判据（失焦跟踪）
+		"用工号密码登录",  // 兜底路径仍在（下载不是唯一出路）
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("等待页应包含 %q（本机没装桌面端时的下载引导），body=%s", want, body)
+		}
 	}
 }

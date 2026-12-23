@@ -194,7 +194,7 @@ oidc_web_session(                 -- IdP 浏览器会话（web 兜底登录态�
 
 ### 5.1 desktop 确认卡（一期主体交互）
 
-- 深链：`tauri.conf.json` 注册 URL scheme `bbc`（`bbc://auth?req=...`）；等待页 JS 尝试唤起，300ms 无响应视为无 desktop（回落 §5.3）。
+- 深链：`tauri.conf.json` 注册 URL scheme `bbc`（`bbc://auth?req=...`）；等待页 JS 在 400ms 后尝试唤起，并以「3s 内页面是否失焦」判定本机有没有可唤起的 desktop（浏览器无法直接探测自定义协议）——未失焦则把下载入口升级为醒目提示（§5.2）。
 - desktop 收到深链 → 弹确认卡：应用名+logo、申请 scope 的人类可读清单、**页面同源 6 位码**、用户自己头像（点击即确认）。
 - 确认动作：`POST /oauth2/confirm {req_id, confirm_code}`，鉴权用 desktop 自身 access token（Bearer）——服务端由此得知「用户是谁」，回填 AuthRequest.user_id。
 - 防钓鱼分层：
@@ -207,6 +207,7 @@ oidc_web_session(                 -- IdP 浏览器会话（web 兜底登录态�
 ### 5.2 服务端「授权等待页」
 
 - `GET /oauth2/wait?req={id}`：服务端 `html/template` 单页（**零前端工程依赖**，Go 内嵌模板，几十行）——展示 6 位码、深链尝试、账密回落表单、超时/拒绝态。
+- 本机没装 desktop 的引导（2026-12-30 增）：下载入口**常驻**一行「这台电脑还没安装 {品牌}？去官网下载桌面端」，链接用**相对根 `/`**——接入层 `location /` 就是官网（按平台下载区），白标换域自动跟随，不新增配置项。发起深链 3s 内页面始终未失焦（blur/visibilitychange 都没触发）→ 说明唤起没响应，该行升级为醒目提示并重申「也可用工号密码登录」。仅做软提示：浏览器无权探测协议是否已安装，误判代价只是多一行疑问句文案。
 - 轮询感知：页面 2s 轮询 `GET /oauth2/wait/status?req={id}`（或 SSE），确认完成即由库完成 302 回 redirect_uri。
 - ⚠ 与「客户端形态仅桌面端」拍板（2026-11-08）的关系：**不冲突**——该页是 IdP 协议必需的浏览器交互面（Keycloak 同款），不是产品客户端形态，不进 client 前端工程、不进 tauri 分发。
 

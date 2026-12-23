@@ -38,6 +38,10 @@ var pageTpl = template.Must(template.New("wait").Parse(`<!DOCTYPE html>
   .code-box .code { font-size:32px; letter-spacing:8px; font-weight:700; font-variant-numeric:tabular-nums; }
   #hint { font-size:13px; color:#999; line-height:1.6; margin-bottom:14px; min-height:20px; }
   #hint a { color:#fff; }
+  #dl { font-size:12px; color:#888; line-height:1.6; margin:0 0 14px; }
+  #dl a { color:#fff; }
+  #dl.warn { color:#e0b05a; background:#1a1408; border:1px solid #4a3a18;
+         border-radius:8px; padding:10px 12px; }
   details { border-top:1px solid #222; padding-top:14px; }
   summary { font-size:13px; color:#888; cursor:pointer; margin-bottom:4px; }
   label { display:block; font-size:12px; color:#999; margin:12px 0 6px; }
@@ -57,6 +61,7 @@ var pageTpl = template.Must(template.New("wait").Parse(`<!DOCTYPE html>
     <div class="code">{{.Code6}}</div>
   </div>
   <div id="hint">正在等待桌面端确认…若未弹出，<a href="{{.Scheme}}://auth?req={{.ID}}">点此唤起 {{.BrandName}}</a>；核对上方确认码与桌面端卡片一致后再点头像。</div>
+  <p id="dl">这台电脑还没安装 {{.BrandName}}？<a href="/" target="_blank" rel="noopener">去官网下载桌面端</a>；也可以展开下方用工号密码登录。</p>
   <details>
     <summary>桌面端不在身边？使用工号密码登录</summary>
     <form method="POST" action="/oauth2/web-login">
@@ -71,8 +76,20 @@ var pageTpl = template.Must(template.New("wait").Parse(`<!DOCTYPE html>
   </details>
 </div>
 <script>
-  // 深链唤起（无 desktop 的浏览器静默无动作，300ms 后回落密码表单可见）
+  // 唤起无响应判定：浏览器无法探测自定义协议是否可用，只能看「发起深链后页面有没有失焦」。
+  // 3s 内始终停在前台 → 基本可判定本机没有可唤起的桌面端，把下载入口升级为醒目提示。
+  var leftPage = false;
+  window.addEventListener('blur', function () { leftPage = true; });
+  document.addEventListener('visibilitychange', function () { if (document.hidden) leftPage = true; });
+  // 深链唤起（无 desktop 的浏览器静默无动作，400ms 后回落密码表单可见）
   setTimeout(function(){ try { window.location.href = '{{.Scheme}}://auth?req={{.ID}}'; } catch (e) {} }, 400);
+  setTimeout(function () {
+    if (leftPage) return;
+    var dl = document.getElementById('dl');
+    if (!dl) return;
+    dl.className = 'warn';
+    dl.innerHTML = '没有自动唤起 {{.BrandName}}？这台电脑可能还没安装桌面端 → <a href="/" target="_blank" rel="noopener">下载桌面端</a>；也可以展开下方用工号密码登录。';
+  }, 3000);
   // 状态轮询（desktop 确认卡完成认领 → 回跳 authorize callback 签 code）
   var timer = setInterval(function () {
     fetch('/oauth2/wait/status?id={{.ID}}').then(function (r) { return r.json(); }).then(function (d) {
