@@ -163,11 +163,20 @@ fn all_ten_project_tools_are_registered() {
         "project_task_cancel",
         "project_worker_note",
         "project_task_finish",
+        // v5 补丁（契约 §11/§14）：到点提醒与项目文档四件
+        "project_followup_set",
+        "project_doc_list",
+        "project_doc_get",
+        "project_doc_update",
     ];
     for name in names {
         let def = reg.get(name).unwrap_or_else(|| panic!("{name} 未注册"));
-        // 只有快照是纯读（worker 子面 explorer 类收紧靠它）
-        assert_eq!(def.read_only, name == "project_snapshot", "{name}");
+        // 只有纯读的三件是 read_only（worker 子面 explorer 类收紧靠它）
+        let read_only = matches!(
+            name,
+            "project_snapshot" | "project_doc_list" | "project_doc_get"
+        );
+        assert_eq!(def.read_only, read_only, "{name}");
         assert!(!def.description.is_empty(), "{name}");
     }
 }
@@ -612,4 +621,198 @@ fn snapshot_lists_issues_and_claimable_tasks() {
     // 无项目目录的会话 → 8030（快照也不越界）
     let (ok, out, code) = f.run_as("sess-none", "project_snapshot", serde_json::json!({}));
     assert!(!ok && code == Some(8030), "{out}");
+}
+
+// ── 跟进提醒（契约 §11）────────────────────────────────────────────────────
+
+fn followups(f: &Fx) -> Vec<serde_json::Value> {
+    serde_json::from_str(&fs::read_to_string(proj_dir(f).join("followups.json")).unwrap()).unwrap()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[test]
+fn followup_set_writes_file_and_increments_id() {
+    let f = fx();
+    let before = now_ms();
+    let (ok, out, _) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "inMinutes": 30, "text": "汇总今天三个协议事项的进展" }),
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("F-001") && out.contains("30 分钟"), "{out}");
+    let rows = followups(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], "F-001");
+    assert_eq!(rows[0]["text"], "汇总今天三个协议事项的进展");
+    assert_eq!(rows[0]["createdBy"], "agent");
+    let at = rows[0]["at"].as_i64().unwrap();
+    assert!(
+        at >= before + 30 * 60_000 && at < before + 31 * 60_000,
+        "at={at} 应为 30 分钟后"
+    );
+    // 第二条递增编号，不覆盖第一条
+    let (ok, out, _) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "inMinutes": 24 * 60, "text": "明天的进度" }),
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("F-002") && out.contains("1 天"), "{out}");
+    let rows = followups(&f);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[1]["id"], "F-002");
+}
+
+#[test]
+fn followup_set_rejects_bad_time_arguments() {
+    let f = fx();
+    // 先排一条合法的（后续看坏参数是否真的没落盘）
+    let (ok, out, _) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "inMinutes": 10, "text": "合法的那一条" }),
+    );
+    assert!(ok, "{out}");
+    // 同时给 inMinutes 与 at
+    let (ok, out, code) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "inMinutes": 10, "at": 1_800_000_000_000i64, "text": "x" }),
+    );
+    assert!(!ok && code == Some(8002), "{out}");
+    assert!(out.contains("二选一"), "{out}");
+    // 两个都不给
+    let (ok, out, code) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "text": "汇总进展" }),
+    );
+    assert!(!ok && code == Some(8002), "{out}");
+    // 超过 7 天 / 0 分钟
+    for bad in [0, 10081] {
+        let (ok, out, code) = f.run(
+            "project_followup_set",
+            serde_json::json!({ "inMinutes": bad, "text": "x" }),
+        );
+        assert!(!ok && code == Some(8002), "{bad}: {out}");
+    }
+    // at 已过去
+    let (ok, out, code) = f.run(
+        "project_followup_set",
+        serde_json::json!({ "at": 1_000, "text": "x" }),
+    );
+    assert!(!ok && code == Some(8002), "{out}");
+    // 坏参数一次都没落盘（只有开头那一条）
+    let rows = followups(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["text"], "合法的那一条");
+}
+
+// ── 项目文档（契约 §14）────────────────────────────────────────────────────
+
+#[test]
+fn doc_update_and_get_share_the_evolution_doc_file() {
+    let f = fx();
+    // 1) evolution_update_doc 写的 OVERVIEW.md，project_doc_get 读回一致（同一份文件）
+    let (ok, out, _) = f.run(
+        "evolution_update_doc",
+        serde_json::json!({ "doc": "overview", "content": "# 概览\n协议编辑器，单仓。" }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = f.run("project_doc_get", serde_json::json!({ "doc": "overview" }));
+    assert!(ok, "{out}");
+    assert!(out.contains("协议编辑器，单仓。"), "{out}");
+    // 2) project_doc_update 写的也是同一个文件（不另建副本）
+    let (ok, out, _) = f.run(
+        "project_doc_update",
+        serde_json::json!({ "doc": "overview", "text": "# 概览\n协议编辑器，多仓。" }),
+    );
+    assert!(ok, "{out}");
+    let disk = fs::read_to_string(proj_dir(&f).join("OVERVIEW.md")).unwrap();
+    assert!(disk.contains("多仓") && !disk.contains("单仓"), "{disk}");
+    let (_, out, _) = f.run("project_doc_get", serde_json::json!({ "doc": "overview" }));
+    assert!(out.contains("多仓"), "{out}");
+    // 3) goals/principles/knowledge 落在同一目录下的既有/新增文档
+    for (doc, file) in [
+        ("goals", "GOALS.md"),
+        ("principles", "PRINCIPLES.md"),
+        ("knowledge", "KNOWLEDGE.md"),
+    ] {
+        let (ok, out, _) = f.run(
+            "project_doc_update",
+            serde_json::json!({ "doc": doc, "text": format!("# {doc}") }),
+        );
+        assert!(ok, "{doc}: {out}");
+        assert_eq!(
+            fs::read_to_string(proj_dir(&f).join(file)).unwrap().trim(),
+            format!("# {doc}")
+        );
+    }
+    // 没被写的文档不动
+    assert!(fs::read_to_string(proj_dir(&f).join("OVERVIEW.md"))
+        .unwrap()
+        .contains("多仓"));
+}
+
+#[test]
+fn doc_tools_reject_unknown_doc_and_empty_text() {
+    let f = fx();
+    // 先写一份合法的，后续看坏参数是否把它改坏
+    let (ok, out, _) = f.run(
+        "project_doc_update",
+        serde_json::json!({ "doc": "goals", "text": "# 目标\n最轻量的协议编辑器" }),
+    );
+    assert!(ok, "{out}");
+    for tool in ["project_doc_get", "project_doc_update"] {
+        // 不在契约取值内（capabilities/roadmap 属 evolution 面）
+        let (ok, out, code) = f.run(tool, serde_json::json!({ "doc": "roadmap", "text": "x" }));
+        assert!(!ok && code == Some(8002), "{tool}: {out}");
+        assert!(out.contains("goals"), "{tool} 应列出允许取值：{out}");
+        // 缺 doc
+        let (ok, out, code) = f.run(tool, serde_json::json!({ "text": "x" }));
+        assert!(!ok && code == Some(8002), "{tool}: {out}");
+    }
+    // 空正文被拒
+    let (ok, out, code) = f.run(
+        "project_doc_update",
+        serde_json::json!({ "doc": "goals", "text": "   " }),
+    );
+    assert!(!ok && code == Some(8002), "{out}");
+    // 文件没被坏参数改坏
+    let disk = fs::read_to_string(proj_dir(&f).join("GOALS.md")).unwrap();
+    assert!(disk.contains("最轻量的协议编辑器"), "{disk}");
+}
+
+#[test]
+fn doc_list_reports_each_project_doc() {
+    let f = fx();
+    let (ok, out, _) = f.run("project_doc_list", serde_json::json!({}));
+    assert!(ok, "{out}");
+    for doc in ["goals", "principles", "knowledge", "overview"] {
+        assert!(out.contains(doc), "{out}");
+        // 一份都没写时全标「（空）」
+        assert!(out.contains("（空）"), "{out}");
+    }
+    let (ok, out, _) = f.run(
+        "project_doc_update",
+        serde_json::json!({ "doc": "goals", "text": "# 目标\n最轻量的协议编辑器" }),
+    );
+    assert!(ok, "{out}");
+    let (_, out, _) = f.run("project_doc_list", serde_json::json!({}));
+    assert!(out.contains("GOALS.md") && out.contains("字符"), "{out}");
+    assert!(!out.contains("- goals（GOALS.md）：（空）"), "{out}");
+}
+
+/// 助手场景段（v5 补丁三条分支）：巡检 / 定时汇报 / 文档直改
+#[test]
+fn lead_note_carries_patrol_followup_and_docs() {
+    let note = bbrt_project::scenario::lead_note();
+    assert!(note.starts_with("\n\n[Scene: Project Lead]"), "{note}");
+    assert!(note.contains("【巡检】"), "{note}");
+    assert!(note.contains("source=patrol"), "{note}");
+    assert!(note.contains("【定时汇报】") && note.contains("project_followup_set"));
+    assert!(note.contains("project_doc_update") && note.contains("explicitly asks"));
+    assert!(note.contains("≤400 characters"), "{note}");
 }

@@ -300,6 +300,12 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     registry.register(project::task_cancel_def());
     registry.register(project::worker_note_def());
     registry.register(project::task_finish_def());
+    // v5 补丁（契约 §11/§14）：到点提醒与项目文档——文档与 evolution_update_doc
+    // 同一批文件（GOALS/PRINCIPLES/KNOWLEDGE/OVERVIEW.md），不另建一份
+    registry.register(project::followup_set_def());
+    registry.register(project::doc_list_def());
+    registry.register(project::doc_get_def());
+    registry.register(project::doc_update_def());
     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（四形态由参数组合推断）
     registry.register(sessions::session_search_def());
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由

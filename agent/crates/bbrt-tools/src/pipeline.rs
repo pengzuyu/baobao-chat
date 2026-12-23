@@ -978,6 +978,32 @@ impl ToolExecutor for PipelineExecutor {
                         &call.session_id,
                         &args,
                     ),
+                    // v5 补丁（契约 §11/§14）：到点提醒（壳读 followups.json 起
+                    // 【定时汇报】轻回合）与项目文档（与 evolution_* 同一批文件）
+                    "project_followup_set" => builtin::project::followup_set(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_doc_list" => builtin::project::doc_list(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_doc_get" => builtin::project::doc_get(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_doc_update" => builtin::project::doc_update(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
                     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
                     "session_search" => builtin::sessions::search(
                         self.config.store.as_ref(),

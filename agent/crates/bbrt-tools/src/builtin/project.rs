@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use bbrt_project::issue::{
@@ -40,6 +41,12 @@ const EVENT_SHOW: usize = 10;
 /// 事项 nextStep 里引用的任务目标截断长度
 const NEXT_STEP_GOAL_CAP: usize = 20;
 const TASK_MAX_MINUTES_CAP: u32 = 240;
+/// 跟进提醒最长能排到多少分钟后（契约 §11 补丁：上限 7 天）
+const FOLLOWUP_MAX_MINUTES: u32 = 7 * 24 * 60;
+/// 一条跟进提醒的 `text` 字数上限（写到点要做什么，不是长文）
+const FOLLOWUP_TEXT_CAP: usize = 200;
+/// 助手可读写的项目文档（契约 §14；文件名映射见 [`super::evolution::doc_file`]）
+const PROJECT_DOCS: &[&str] = &["goals", "principles", "knowledge", "overview"];
 
 const ISSUE_KINDS: &[&str] = &[
     "defect",
@@ -49,6 +56,8 @@ const ISSUE_KINDS: &[&str] = &[
     "question",
 ];
 const PRIORITIES: &[&str] = &["high", "normal", "low"];
+/// 事项来源（契约 §2）
+const ISSUE_SOURCES: &[&str] = &["user", "agent", "patrol"];
 const TASK_KINDS: &[&str] = &[
     "investigate",
     "design",
@@ -144,6 +153,66 @@ fn run_of(dir: &Path, session_id: &str, task_id: Option<&str>) -> Option<(String
         .map(|c| (c.run_id.clone(), c.task_id.clone()))
 }
 
+// ── 跟进提醒（契约 §11）─────────────────────────────────────────────────────
+
+/// `followups.json` 一行：RT 写、壳到点读（壳起【定时汇报】轻回合后把 id 写进
+/// `followups-fired.json`，两边不改对方文件）
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Followup {
+    id: String,
+    /// 触发时刻 epoch 毫秒
+    at: i64,
+    /// 到点要做什么
+    text: String,
+    /// user | agent（本工具只写 agent）
+    created_by: String,
+}
+
+fn followups_path(dir: &Path) -> PathBuf {
+    dir.join("followups.json")
+}
+
+/// 已排期的提醒（缺文件/坏文件按空——刚建的项目本来就没有）
+fn read_followups(dir: &Path) -> Vec<Followup> {
+    fs::read_to_string(followups_path(dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn next_followup_id(list: &[Followup]) -> String {
+    let max = list
+        .iter()
+        .filter_map(|f| f.id.strip_prefix("F-"))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("F-{:03}", max.saturating_add(1))
+}
+
+/// 还要等多久的人读文案（向上取整到分钟；≥60 分给小时、≥24 小时给天）
+fn human_delay(ms: i64) -> String {
+    let mins = (ms.max(0) + 59_999) / 60_000;
+    if mins < 60 {
+        format!("{mins} 分钟")
+    } else if mins < 24 * 60 {
+        let (h, m) = (mins / 60, mins % 60);
+        if m == 0 {
+            format!("{h} 小时")
+        } else {
+            format!("{h} 小时 {m} 分")
+        }
+    } else {
+        let (d, h) = (mins / (24 * 60), (mins % (24 * 60)) / 60);
+        if h == 0 {
+            format!("{d} 天")
+        } else {
+            format!("{d} 天 {h} 小时")
+        }
+    }
+}
+
 // ── 小工具 ──────────────────────────────────────────────────────────────────
 
 fn find_issue(issues: &[Issue], id: &str) -> Result<usize, ToolBlock> {
@@ -205,6 +274,15 @@ fn check_enum(value: &str, allowed: &[&str], what: &str) -> Result<(), ToolBlock
             format!("{what}「{value}」不在允许取值内：{}", allowed.join(" / ")),
         ))
     }
+}
+
+/// `doc` 参数 → 文档文件名（校验取值；文件名与 `evolution_update_doc` 同一张表）
+fn doc_file_arg(args: &Value) -> Result<&'static str, ToolBlock> {
+    let doc = str_arg(args, "doc")
+        .ok_or_else(|| deny(CODE_ARGS, format!("缺 doc（{}）", PROJECT_DOCS.join(" / "))))?;
+    check_enum(&doc, PROJECT_DOCS, "doc")?;
+    super::evolution::doc_file(&doc)
+        .ok_or_else(|| deny(CODE_ARGS, format!("doc「{doc}」没有对应文档")))
 }
 
 /// plan 参数 → 计划步骤（id 缺省 s1..sN、status 缺省 todo）
@@ -288,6 +366,11 @@ pub fn issue_create_def() -> ToolDef {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "用户补充的要求/现象，逐条追加（只增不改）"
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["user", "agent", "patrol"],
+                    "description": "这件事是谁发现的（用户说的=user、你自己想到的=agent、巡检轮发现的=patrol）"
                 }
             },
             "required": ["title"]
@@ -474,6 +557,73 @@ pub fn task_finish_def() -> ToolDef {
     )
 }
 
+pub fn followup_set_def() -> ToolDef {
+    def(
+        "project_followup_set",
+        "排一个到点提醒/汇报（写 followups.json，到点系统会以【定时汇报】叫醒你）。inMinutes 与 at \
+         二选一：近处用 inMinutes（≤10080=7 天），绝对时刻用 at（epoch 毫秒）。text 写清到点要 \
+         做什么（如「汇总今天三个协议事项的进展」），一句话即可。",
+        json!({
+            "type": "object",
+            "properties": {
+                "inMinutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": FOLLOWUP_MAX_MINUTES,
+                    "description": "多少分钟后（≤10080，即 7 天）"
+                },
+                "at": { "type": "integer", "description": "绝对时刻 epoch 毫秒（与 inMinutes 二选一）" },
+                "text": { "type": "string", "description": "到点要做什么，例如「汇总今天三个协议事项的进展」" }
+            },
+            "required": ["text"]
+        }),
+        false,
+    )
+}
+
+pub fn doc_list_def() -> ToolDef {
+    def(
+        "project_doc_list",
+        "列本项目四份文档（goals 目标 / principles 原则 / knowledge 知识 / overview 概览）\
+         及各自字数——先看哪份要读，不要一份份试。",
+        json!({ "type": "object", "properties": {} }),
+        true,
+    )
+}
+
+pub fn doc_get_def() -> ToolDef {
+    def(
+        "project_doc_get",
+        "读一份项目文档全文（doc: goals / principles / knowledge / overview）。查目标/原则/\
+         已沉淀的知识用这一件，不要靠猜。",
+        json!({
+            "type": "object",
+            "properties": {
+                "doc": { "type": "string", "enum": PROJECT_DOCS, "description": "哪一份" }
+            },
+            "required": ["doc"]
+        }),
+        true,
+    )
+}
+
+pub fn doc_update_def() -> ToolDef {
+    def(
+        "project_doc_update",
+        "整份替换一份项目文档（doc: goals / principles / knowledge / overview）。只用在用户\
+         明确要求改目标/原则/知识时；不是「写文档流水账」的入口——进展写事项，不写文档。",
+        json!({
+            "type": "object",
+            "properties": {
+                "doc": { "type": "string", "enum": PROJECT_DOCS, "description": "哪一份" },
+                "text": { "type": "string", "description": "文档全文（Markdown，整份覆盖）" }
+            },
+            "required": ["doc", "text"]
+        }),
+        false,
+    )
+}
+
 // ── 执行体 ──────────────────────────────────────────────────────────────────
 
 pub(crate) fn snapshot(
@@ -505,11 +655,15 @@ pub(crate) fn issue_create(
     check_enum(&kind, ISSUE_KINDS, "kind")?;
     let priority = str_arg(args, "priority").unwrap_or_else(|| "normal".into());
     check_enum(&priority, PRIORITIES, "priority")?;
+    // 来源（契约 §2：user | agent | patrol）——巡检轮建的事项不能当成用户提的
+    let source = str_arg(args, "source").unwrap_or_else(|| "user".into());
+    check_enum(&source, ISSUE_SOURCES, "source")?;
     let mut issues = issue::read_issues(&dir);
     let now = now_ms();
     let id = next_issue_id(&issues);
     let mut item = Issue::new(&id, &title, now);
     item.kind = kind.clone();
+    item.source = source;
     item.priority = priority.clone();
     if let Some(s) = str_arg(args, "summary") {
         item.summary = s;
@@ -997,5 +1151,140 @@ pub(crate) fn task_finish(
         issue::outcome_label(&outcome),
         task.status,
         summary
+    )))
+}
+
+// ── 跟进提醒与项目文档（契约 §11 / §14）────────────────────────────────────
+
+pub(crate) fn followup_set(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let text =
+        str_arg(args, "text").ok_or_else(|| deny(CODE_ARGS, "缺 text（到点要做什么，一句话）"))?;
+    if text.chars().count() > FOLLOWUP_TEXT_CAP {
+        return Err(deny(
+            CODE_ARGS,
+            format!("text 超过 {FOLLOWUP_TEXT_CAP} 字符——一句话写清到点要做什么"),
+        ));
+    }
+    let in_minutes = args.get("inMinutes").and_then(|v| v.as_u64());
+    let at_arg = args.get("at").and_then(|v| v.as_i64());
+    let now = now_ms();
+    // inMinutes 与 at 二选一（同时给= 8002：模型想混用时宁可让它重填，不替它猜）
+    let at = match (in_minutes, at_arg) {
+        (Some(_), Some(_)) => {
+            return Err(deny(
+                CODE_ARGS,
+                "inMinutes 与 at 二选一，不要同时给（近处用 inMinutes，绝对时刻用 at）",
+            ))
+        }
+        (Some(m), None) => {
+            if m == 0 || m > FOLLOWUP_MAX_MINUTES as u64 {
+                return Err(deny(
+                    CODE_ARGS,
+                    format!("inMinutes 取 1..={FOLLOWUP_MAX_MINUTES}（最长 7 天）"),
+                ));
+            }
+            now + (m as i64) * 60_000
+        }
+        (None, Some(a)) => {
+            if a <= now {
+                return Err(deny(
+                    CODE_ARGS,
+                    "at 已经过去——给未来的 epoch 毫秒，或改用 inMinutes",
+                ));
+            }
+            a
+        }
+        (None, None) => {
+            return Err(deny(
+                CODE_ARGS,
+                "缺 inMinutes 或 at（二选一：多少分钟后 / 绝对时刻）",
+            ))
+        }
+    };
+    let mut list = read_followups(&dir);
+    let id = next_followup_id(&list);
+    list.push(Followup {
+        id: id.clone(),
+        at,
+        text: text.clone(),
+        created_by: "agent".into(),
+    });
+    issue::write_json_atomic(&followups_path(&dir), &list).map_err(|e| deny(CODE_STATE, e))?;
+    Ok(ok_output(format!(
+        "{id} 已排期：{}后提醒「{text}」\n（到点系统以【定时汇报】叫醒你，按这条要求汇总）",
+        human_delay(at - now)
+    )))
+}
+
+pub(crate) fn doc_list(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    _args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let mut out = String::from("项目文档（project_doc_get 读全文，project_doc_update 整份替换）：");
+    for doc in PROJECT_DOCS {
+        let name = super::evolution::doc_file(doc).unwrap_or(doc);
+        let body = super::evolution::read_doc(&dir.join(name));
+        let state = if body.trim().is_empty() {
+            "（空）".to_string()
+        } else {
+            format!("{} 字符", body.chars().count())
+        };
+        out.push_str(&format!("\n- {doc}（{name}）：{state}"));
+    }
+    out.push_str("\n只在用户明确要求改目标/原则/知识时才写，不要主动重写。");
+    Ok(ok_output(out))
+}
+
+pub(crate) fn doc_get(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let name = doc_file_arg(args)?;
+    let body = super::evolution::read_doc(&dir.join(name));
+    if body.trim().is_empty() {
+        return Ok(ok_output(format!(
+            "{name} 还是空的——用户明确要求时可以用 project_doc_update 写（现在先按项目现状判断）"
+        )));
+    }
+    Ok(ok_output(body))
+}
+
+pub(crate) fn doc_update(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let name = doc_file_arg(args)?;
+    let text = args
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| deny(CODE_ARGS, "缺 text（整份文档正文，Markdown）"))?;
+    let chars = text.chars().count();
+    if chars > super::evolution::DOC_CAP {
+        return Err(deny(
+            CODE_ARGS,
+            format!("text 超过 {} 字符，请精简", super::evolution::DOC_CAP),
+        ));
+    }
+    // 与 evolution_update_doc 同一落盘函数与同一份文件（契约 §14：不另建一份）
+    super::evolution::write_atomic(&dir.join(name), &format!("{text}\n"))?;
+    Ok(ok_output(format!(
+        "已更新 {name}（{chars} 字符）——只改了这一份，其余文档没动"
     )))
 }

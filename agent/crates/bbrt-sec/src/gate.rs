@@ -212,7 +212,8 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "evolution_suggest" => {
             Some(ActionCategory::ReadOnly)
         }
-        // D57 v5 项目运行十件（2026-12-23）：与 evolution_* 同语义——写入目标是本应用
+        // D57 v5 项目运行十件（2026-12-23）+ 跟进提醒与项目文档四件（§11/§14 补丁）：
+        // 与 evolution_* 同语义——写入目标是本应用
         // 自己的项目状态目录（{userDir}/evolution/projects/<ws-id>/），不是用户项目
         // 文件；队列自动领取是无人值守的，FileEdit 档会被自动拒。项目文件的写仍走
         // write_file / edit_file / run_command 自身的审批链，与本表无关
@@ -225,7 +226,13 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "project_task_create"
         | "project_task_cancel"
         | "project_worker_note"
-        | "project_task_finish" => {
+        | "project_task_finish"
+        // v5 补丁（契约 §11/§14）：followups.json 与项目文档同样写在项目状态目录，
+        // 同属只读档（无人值守的轻回合不许逐次弹卡）
+        | "project_followup_set"
+        | "project_doc_list"
+        | "project_doc_get"
+        | "project_doc_update" => {
             Some(ActionCategory::ReadOnly)
         }
         // 用户级凭据三件（D47 §1，2026-12-25）：写/删/列名全部走高危档——三档
@@ -807,6 +814,10 @@ mod tests {
             "project_task_cancel",
             "project_worker_note",
             "project_task_finish",
+            "project_followup_set",
+            "project_doc_list",
+            "project_doc_get",
+            "project_doc_update",
         ] {
             let args = json!({});
             let c = call(tool, &args);

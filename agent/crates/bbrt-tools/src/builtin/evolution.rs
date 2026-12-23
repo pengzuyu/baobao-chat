@@ -9,7 +9,9 @@
 //!   project.json        壳拥有：配置（倾向/愿景/范围）+ 运行态（状态/下次唤醒）——本模块只读
 //!   state.json          RT 拥有：机会 / 提案元数据 / 本轮收尾（round_end）——机会与提案写这里
 //!   decisions/<D-n>.json  决策：RT 创建（pending），用户经壳侧命令定夺
-//!   GOALS.md PRINCIPLES.md   用户拥有（工作台 UI 编辑）——本模块只读
+//!   GOALS.md PRINCIPLES.md   用户拥有（工作台 UI 编辑）——本模块只读；v5 起项目助手在
+//!                            用户明确要求时可经 project_doc_update 写同一份（见 `super::project`）
+//!   KNOWLEDGE.md             v5 新增的项目知识文档（同上归属：用户拥有，助手在明确要求时可写）
 //!   OVERVIEW.md CAPABILITIES.md ROADMAP.md   RT 拥有（evolution_update_doc）
 //!   proposals/<P-n>/proposal.md + revisions/<rev>.md   提案正文与历史版本
 //!   proposals/<P-n>/implement.json   v3 实施记录（evolution_finish_implement append 的数组）
@@ -69,7 +71,7 @@ const CODE_ARGS: u32 = 8002;
 /// 进化状态不可用（未绑定项目 / 目录未装配 / 读写失败 / 对象不存在）
 const CODE_STATE: u32 = 8030;
 
-const DOC_CAP: usize = 60_000;
+pub(crate) const DOC_CAP: usize = 60_000;
 const CONTEXT_DOC_CAP: usize = 12_000;
 const CONTEXT_TOTAL_CAP: usize = 48_000;
 const PROPOSAL_BODY_CAP: usize = 60_000;
@@ -521,7 +523,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Too
     }
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<(), ToolBlock> {
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), ToolBlock> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| deny(CODE_STATE, format!("进化状态目录创建失败: {e}")))?;
@@ -544,8 +546,20 @@ fn save_state(dir: &Path, state: &mut State) -> Result<(), ToolBlock> {
     write_atomic(&dir.join("state.json"), &raw)
 }
 
-fn read_doc(path: &Path) -> String {
+pub(crate) fn read_doc(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_default()
+}
+
+/// 文档名 → 文件名（D57 v5 §14：`project_doc_*` 与 `evolution_update_doc` 读写同一批文件，
+/// 都在 `{项目目录}/<NAME>.md`——两套工具共用一份，不另建目录或副本）
+pub(crate) fn doc_file(doc: &str) -> Option<&'static str> {
+    match doc {
+        "goals" => Some("GOALS.md"),
+        "principles" => Some("PRINCIPLES.md"),
+        "knowledge" => Some("KNOWLEDGE.md"),
+        "overview" => Some("OVERVIEW.md"),
+        _ => None,
+    }
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

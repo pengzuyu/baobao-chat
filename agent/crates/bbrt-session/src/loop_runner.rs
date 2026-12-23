@@ -1812,7 +1812,8 @@ impl SessionRunner {
                 }
                 Scene::ProjectWorker => {
                     // 任务执行者：常规执行工具在面（按任务 scope 收紧是提示词责任），
-                    // 但事项与任务定义是助手的权限，worker 只记进展与收尾
+                    // 但事项与任务定义是助手的权限，worker 只记进展与收尾；合同文档与
+                    // 排期也是助手的事（契约 §14：文档不在 worker 工具面）
                     tool_specs.retain(|s| {
                         !matches!(
                             s.name.as_str(),
@@ -1822,6 +1823,10 @@ impl SessionRunner {
                                 | "project_issue_split"
                                 | "project_task_create"
                                 | "project_task_cancel"
+                                | "project_followup_set"
+                                | "project_doc_list"
+                                | "project_doc_get"
+                                | "project_doc_update"
                                 | "skill_manage"
                                 | "spawn_subagents"
                                 | "memory_save"

@@ -435,6 +435,10 @@ impl ToolExecutor for SceneTools {
             "project_task_cancel",
             "project_worker_note",
             "project_task_finish",
+            "project_followup_set",
+            "project_doc_list",
+            "project_doc_get",
+            "project_doc_update",
         ]
         .into_iter()
         .map(|n| ToolSpec {
@@ -482,6 +486,11 @@ fn project_lead_surface_is_project_tools_and_ask_user_only() {
         "project_issue_update",
         "project_task_create",
         "ask_user",
+        // v5 补丁（契约 §11/§14）：到点提醒与项目文档在助手面
+        "project_followup_set",
+        "project_doc_list",
+        "project_doc_get",
+        "project_doc_update",
     ] {
         assert!(
             names.contains(&kept.to_string()),
@@ -531,6 +540,10 @@ fn project_worker_surface_keeps_execution_but_drops_issue_tools() {
         "project_issue_update",
         "project_task_create",
         "project_task_cancel",
+        // v5 补丁（契约 §14）：文档与排期是助手的权限
+        "project_doc_update",
+        "project_doc_get",
+        "project_followup_set",
         "skill_manage",
         "spawn_subagents",
         "memory_save",
