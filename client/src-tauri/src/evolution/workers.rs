@@ -49,6 +49,8 @@ pub const FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
 pub const LEASE_GRACE_MS: i64 = 5_000;
 /// worker 会话权限档：固定 auto-edit（永不 full-auto，用户/项目档不影响 worker）
 pub const WORKER_MODE: &str = "auto-edit";
+/// scope=readonly 的任务用 ask 档：写操作必弹卡、无人值守自动拒（v5.1 真实只读边界）
+pub const READONLY_WORKER_MODE: &str = "ask";
 /// worker 会话场景来源（RT 侧 Scene::ProjectWorker）
 pub const WORKER_ORIGIN: &str = "project-worker";
 /// 会话标题里任务目标的前缀长度
@@ -129,7 +131,7 @@ impl Default for Claims {
 /// v5 §7：任务收口的轻回合首条消息——助手据此推进事项、建后续任务或问用户
 fn worker_report_text(ws_id: &str, lines: &[String]) -> String {
     format!(
-        "【任务结果】项目 {ws_id} 有任务已收口：\n{}\n\n请消化：先用 project_snapshot 对齐事项与任务现状，再读对应 results/<taskId>.json；判断证据是否充分；用 project_issue_update 推进事项的 stage/outcome/nextStep（阶段推到 done 必须 outcome 为 verified 或 no_change_needed）；需要下一步就用 project_task_create 建后续任务（design / implement / verify），或者建决策问用户。最后用不超过 300 字向用户汇报（讲场景与机制，不讲代码）。这是轻回合：不要调 evolution_finish_round，汇报完即结束。",
+        "【任务结果】项目 {ws_id} 有任务已收口：\n{}\n\n请消化：先用 project_snapshot 对齐事项与任务现状；摘要不够就用 project_task_result 读完整结论/证据/产物；然后 project_issue_update 推进事项的 stage/outcome/nextStep（阶段推到 done 需要 outcome 为 completed / verified / no_change_needed——worker 报完成你就可以推进，不必再安排一道验证；要验证是你按事情性质自己决定的）。需要下一步就用 project_task_create 建后续任务，或者建决策问用户。最后用不超过 300 字向用户汇报（讲场景与机制，不讲代码）。这是轻回合：不要调 evolution_finish_round，汇报完即结束。",
         lines.join("\n")
     )
 }
@@ -733,6 +735,119 @@ pub fn consume_results_in(
     out
 }
 
+/// 助手指令消费需要的两个宿主动作（生产=AgentHost；测试用内存桩），与具体宿主解耦
+pub trait DirectiveSink {
+    /// 中断 worker 会话（事件回执，不等结果）
+    fn interrupt(&self, session_id: &str, reason: &str);
+    /// 给运行中的 worker 投一句话；回 true=送达
+    fn steer(&self, session_id: &str, text: &str) -> bool;
+}
+
+impl DirectiveSink for AgentHost {
+    fn interrupt(&self, session_id: &str, reason: &str) {
+        let _ = self.fire("session.interrupt", json!({ "sessionId": session_id, "reason": reason }));
+    }
+    fn steer(&self, session_id: &str, text: &str) -> bool {
+        self.request(
+            "user.message",
+            json!({ "sessionId": session_id, "text": text, "attachments": [], "thinking": Value::Null }),
+        )
+        .map(|rep| rep["type"] != "error")
+        .unwrap_or(false)
+    }
+}
+
+/// v5.1 消费助手指令 `directives.jsonl`（RT 的 project_task_stop / project_task_adjust 写，
+/// 每行 {kind: stop|adjust, taskId, text?, reason?}）：stop → 中断 worker 会话 + claim 置
+/// cancelled；adjust → 运行中 steer 投递、已结束落 inbox。处理完整份改名 `.consumed`
+/// （与 results 同一套防重），回事件列表给 tick 落 events.jsonl
+pub fn consume_directives_in(
+    dir: &Path,
+    claims: &mut Claims,
+    ws_id: &str,
+    sink: &dyn DirectiveSink,
+    now: i64,
+) -> Vec<ProjectEvent> {
+    let path = dir.join("directives.jsonl");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = v["kind"].as_str().unwrap_or("");
+        let Some(task_id) = v["taskId"].as_str() else {
+            continue;
+        };
+        match kind {
+            "stop" => {
+                let Some(c) = claims.claims.get(task_id) else {
+                    continue;
+                };
+                if c.state != "running" {
+                    continue;
+                }
+                let (sid, run_id) = (c.session_id.clone(), c.run_id.clone());
+                if !sid.is_empty() {
+                    sink.interrupt(&sid, "负责人停止任务");
+                }
+                if let Some(c) = claims.claims.get_mut(task_id) {
+                    c.state = "cancelled".into();
+                    c.ended_at = Some(now);
+                    c.error = "负责人停止".into();
+                }
+                let task = read_tasks(dir).into_iter().find(|t| t.id == task_id);
+                out.push(match task.as_ref() {
+                    Some(t) => task_event(
+                        now,
+                        "task.failed",
+                        ws_id,
+                        t,
+                        &run_id,
+                        format!("负责人停止了 {task_id}（claim=cancelled）"),
+                    ),
+                    None => event(
+                        now,
+                        "task.failed",
+                        ws_id,
+                        format!("负责人停止了 {task_id}（claim=cancelled）"),
+                    ),
+                });
+            }
+            "adjust" => {
+                let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+                    continue;
+                };
+                let claim = claims.claims.get(task_id).cloned();
+                let sid = claim
+                    .as_ref()
+                    .filter(|c| c.state == "running" && !c.session_id.is_empty())
+                    .map(|c| c.session_id.clone());
+                let delivered = match sid {
+                    Some(sid) => sink.steer(&sid, &format!("【项目补充指令 · {task_id}】{text}")),
+                    None => false,
+                };
+                if !delivered {
+                    append_inbox(
+                        dir,
+                        &json!({
+                            "at": now, "kind": "adjust", "source": "lead",
+                            "taskId": task_id,
+                            "runId": claim.as_ref().map(|c| c.run_id.clone()).unwrap_or_default(),
+                            "text": text,
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = fs::rename(&path, path.with_extension("jsonl.consumed"));
+    out
+}
+
 fn new_run_id() -> String {
     let s = uuid::Uuid::new_v4().simple().to_string();
     format!("r-{}", &s[..8])
@@ -812,7 +927,7 @@ pub fn worker_first_message(
     run_id: &str,
 ) -> String {
     let mut s = format!(
-        "【项目任务 {}】{} · scope={}（run {run_id}）\n目标：{}\n验收：{}",
+        "【项目任务 {}】{} · scope={}（run {run_id}）\n目标：{}",
         task.id,
         kind_label(&task.kind),
         if task.scope.is_empty() {
@@ -821,12 +936,11 @@ pub fn worker_first_message(
             &task.scope
         },
         task.goal.trim(),
-        if task.acceptance.trim().is_empty() {
-            "（未写验收标准：给出可核对的结论与证据）"
-        } else {
-            task.acceptance.trim()
-        }
     );
+    let acc = task.acceptance.trim();
+    if !acc.is_empty() {
+        s.push_str(&format!("\n要求：{acc}"));
+    }
     if let Some(i) = issue {
         let title = i["title"].as_str().unwrap_or("");
         let stage = i["stage"].as_str().unwrap_or("");
@@ -860,7 +974,7 @@ pub fn worker_first_message(
     s.push_str(&format!(
         "\n\n你在「{}」项目目录内工作：{}。本任务 scope 约束：{}。\n\
 进展随时用 project_worker_note 记一条（≤200 字）；完成时**必须**调用 project_task_finish\
-（outcome/summary/evidence/artifacts/testsPassed）收尾——没写结果会被判为任务丢失。\
+（outcome=completed 表示你判断活干完了；evidence/artifacts/testsPassed 有就写）收尾——没写结果会被判为任务丢失。\
 不要改事项与任务定义（那是项目助手的职责）。本任务 ≤{} 分钟。",
         p.name,
         p.workspace_path.trim(),
@@ -969,6 +1083,15 @@ impl Runtime {
             advance_heartbeats(&mut ctx.claims, &alive, now);
             let mut events =
                 consume_results_in(&ctx.dir, &mut ctx.claims, &ctx.p.workspace_id, now);
+            // v5.1：消费助手指令（stop/adjust）——在结果之后：worker 刚收口的结果先落
+            // done，同 tick 的 stop 看到 state≠running 就不执行，不会把已完成的任务标成取消
+            events.extend(consume_directives_in(
+                &ctx.dir,
+                &mut ctx.claims,
+                &ctx.p.workspace_id,
+                host,
+                now,
+            ));
             // §15：先按「会话不存在/已结束」对账（不等 60s TTL），再按租约超时判丢——
             // 两条途径共用 settle_lost 同一套处置（readonly/design 且 attempt<2 重排，否则 failed）
             events.extend(close_ended_or_missing(
@@ -1188,9 +1311,16 @@ impl Runtime {
             "[任务] {}",
             truncate_chars(task.goal.trim(), TITLE_GOAL_CHARS)
         );
+        // v5.1：scope=readonly 的任务以 ask 档起会话——写操作必弹卡、无人值守自动拒，
+        // 是真实权限边界；之前全走 auto-edit，只读只是提示词里的一句话
+        let mode = if task.scope == "readonly" {
+            READONLY_WORKER_MODE
+        } else {
+            WORKER_MODE
+        };
         let sid = host.start_session(
             &workspace,
-            WORKER_MODE,
+            mode,
             p.model.as_deref(),
             Some(&title),
             Some(WORKER_ORIGIN),
@@ -1988,6 +2118,74 @@ mod tests {
         // 过期结果（runId 不符）不改 claim，但文件已改名
         assert_eq!(claims.claims.get("T-1-2").unwrap().state, "running");
         assert!(rdir.join("T-1-2.json.consumed").exists());
+    }
+
+    /// 内存桩：记下中断/投递，不碰宿主
+    #[derive(Default)]
+    struct SinkStub {
+        interrupted: std::sync::Mutex<Vec<String>>,
+        steered: std::sync::Mutex<Vec<(String, String)>>,
+        steer_ok: bool,
+    }
+    impl DirectiveSink for SinkStub {
+        fn interrupt(&self, session_id: &str, _reason: &str) {
+            self.interrupted.lock().unwrap().push(session_id.to_string());
+        }
+        fn steer(&self, session_id: &str, text: &str) -> bool {
+            self.steered.lock().unwrap().push((session_id.to_string(), text.to_string()));
+            self.steer_ok
+        }
+    }
+
+    /// v5.1 助手指令：stop 中断会话 + claim cancelled + 事件；adjust 运行中 steer 送达；
+    /// 已完成的任务 stop 不生效；整份文件改名防重
+    #[test]
+    fn consume_directives_stops_running_and_steers_alive() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join("directives.jsonl"),
+            concat!(
+                "{\"kind\":\"stop\",\"taskId\":\"T-1-1\",\"reason\":\"方向不对\"}\n",
+                "{\"kind\":\"adjust\",\"taskId\":\"T-1-2\",\"text\":\"只看重新打开后的情况\"}\n",
+                "{\"kind\":\"stop\",\"taskId\":\"T-1-3\"}\n",
+                "not json\n",
+            ),
+        )
+        .unwrap();
+        let mut claims = claims_with(vec![
+            running_claim("T-1-1", "r-a", 1, 1_000),
+            running_claim("T-1-2", "r-b", 1, 1_000),
+            Claim { state: "done".into(), ..running_claim("T-1-3", "r-c", 1, 1_000) },
+        ]);
+        let sink = SinkStub { steer_ok: true, ..Default::default() };
+        let evs = consume_directives_in(&dir, &mut claims, "ws-a", &sink, 2_100);
+        assert_eq!(evs.len(), 1, "只有 stop 产事件");
+        assert_eq!(evs[0].kind, "task.failed");
+        assert_eq!(claims.claims.get("T-1-1").unwrap().state, "cancelled");
+        assert_eq!(claims.claims.get("T-1-3").unwrap().state, "done", "已完成的 stop 不生效");
+        assert_eq!(*sink.interrupted.lock().unwrap(), vec!["sess_x".to_string()]);
+        let st = sink.steered.lock().unwrap().clone();
+        assert_eq!(st.len(), 1);
+        assert!(st[0].1.contains("只看重新打开后"));
+        assert!(dir.join("directives.jsonl.consumed").exists());
+        // 再跑一次：文件已改名，零事件
+        assert!(consume_directives_in(&dir, &mut claims, "ws-a", &sink, 2_200).is_empty());
+    }
+
+    /// steer 没送达（会话刚结束）→ 落 inbox，下次安排时带上
+    #[test]
+    fn consume_directives_falls_back_to_inbox_when_steer_fails() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join("directives.jsonl"),
+            "{\"kind\":\"adjust\",\"taskId\":\"T-1-1\",\"text\":\"补一句\"}\n",
+        )
+        .unwrap();
+        let mut claims = claims_with(vec![running_claim("T-1-1", "r-a", 1, 1_000)]);
+        let sink = SinkStub { steer_ok: false, ..Default::default() };
+        assert!(consume_directives_in(&dir, &mut claims, "ws-a", &sink, 2_100).is_empty());
+        let inbox = fs::read_to_string(dir.join("inbox.jsonl")).unwrap();
+        assert!(inbox.contains("补一句") && inbox.contains("\"source\":\"lead\""), "{inbox}");
     }
 
     /// 心跳只推活着的会话；死会话保持原时刻（供 sweep 判丢）

@@ -130,7 +130,7 @@ fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
 
 /// 轻回合触发（v3 A2）：后台子 agent 回报消化——不计进化轮预算、不要求 finish_round、
 /// 不算 RoundRecord（只在 rounds.jsonl 记 trigger=subagent_report 的轻行）；会话 idle 即收口
-const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup"];
+const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup", "chat"];
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
 /// 会话工具面没有 `project_*`，复用会让助手「看不见事项」，所以按未标记处理、丢弃重开一次
@@ -187,7 +187,6 @@ pub(crate) fn first_message(
     user_text: Option<&str>,
     name: &str,
     vision: &str,
-    tendency: u32,
     max_minutes: u32,
     max_pending: u32,
     initialized: bool,
@@ -198,13 +197,11 @@ pub(crate) fn first_message(
     );
     match trigger {
         "init" => format!(
-            "【项目进化·初始化】你是「{name}」项目的负责人（协调者：研究工作交子 agent，自己不读仓库）。先调用 evolution_context 读取当前认知与文档；\
-然后派子 agent 通读项目建立认知（结构、模块、依赖、测试、近期提交），据回报写出 OVERVIEW.md / CAPABILITIES.md / ROADMAP.md；\
-用户愿景：{}；进化倾向：{tendency}/5。完成后调用 evolution_finish_round 收口（outcome=discovered 或 researched，并给出 next_wakeup）。{budget}",
+            "【项目接手】你是「{name}」项目的负责人。先 project_snapshot 看现状（可能已有事项）；再 project_doc_list / project_doc_get 看已有的目标/原则/知识（没有就当空白）。然后把这个项目摸清：用 project_task_create 建一条只读调查任务（kind=research、scope=readonly，目标=通读项目建立认知：结构、模块、依赖、测试、近期提交，并把结论写成 overview 文档），让队列去跑；同时用 project_doc_update 把用户愿景写进 goals（用户愿景：{}）。两件事做完用一句话回执并结束回合——不要自己读仓、不要等调查结果（结果回来会叫你）。{budget}",
             if vision.trim().is_empty() { "（未填写）" } else { vision.trim() }
         ),
         "chat" => format!(
-            "【用户对项目负责人说】{}\n\n先调用 evolution_context 对齐当前状态再行动；按消息类型处理：问答直接答、指令直接改状态、线索建机会并派调查、补充挂到提案；只有明确要求研究/实施才完整展开。启动了后台工作就用一句话说清启动了什么然后结束回合（不调 finish_round）；完整研究轮才调 evolution_finish_round 收口。{budget}",
+            "【用户对项目负责人说】{}\n\n先 project_snapshot 对齐现状再行动；按消息类型处理：问答直接答、指令直接改状态、线索建事项并派调查、补充挂到事项；只有明确要求研究/实施才建大任务。启动了后台工作就用一句话说清启动了什么然后结束回合。{budget}",
             user_text.unwrap_or("").trim()
         ),
         // 后台回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
@@ -225,10 +222,8 @@ pub(crate) fn first_message(
                 _ => other,
             };
             format!(
-                "【项目进化·第 {round_no} 轮】触发：{trigger_desc}。先调用 evolution_context 读取当前认知、待办机会与用户已定夺的决策，\
-再挑选本轮最值得推进的一到两件事（优先推进已有机会，不要重复已完成的工作；无事可做时 outcome=no_action 也是正常结果）。\
-完成后调用 evolution_finish_round 收口并给出 next_wakeup。{}{budget}",
-                if initialized { "" } else { "（项目尚未初始化：先补 OVERVIEW/CAPABILITIES/ROADMAP。）" }
+                "【项目巡看·第 {round_no} 轮】触发：{trigger_desc}。先 project_snapshot 看事项与任务现状：有停在半路的事项就推下一步（project_task_create / project_issue_update），有结果没消化的就消化，没事可做就直接结束（无事可做是正常结果，不要为了有产出而建任务）。做完用一句话收尾。{}{budget}",
+                if initialized { "" } else { "（项目尚未初始化：先补 overview 文档。）" }
             )
         }
     }
@@ -1155,7 +1150,6 @@ impl Runtime {
             user_text,
             &p.name,
             &p.vision,
-            p.tendency,
             p.budget.max_minutes_per_round,
             p.budget.max_pending_decisions,
             p.initialized_at.is_some(),
@@ -1232,6 +1226,18 @@ impl Runtime {
             return false;
         }
         let since = r.started_at;
+        // v5.1：lead 写的是 issues.json（事项/任务）与项目文档，不是 v1~v4 的机会/提案——
+        // 本轮里有事项被创建或推进就是可见成果
+        if let Some(dir) = self.store.project_dir_of(ws) {
+            let touched = workers::read_issues(&dir).iter().any(|i| {
+                let u = i["updatedAt"].as_i64().unwrap_or(0);
+                let created = i["createdAt"].as_i64().unwrap_or(0);
+                u >= since || created >= since
+            });
+            if touched {
+                return true;
+            }
+        }
         if state
             .proposals
             .iter()
@@ -1305,6 +1311,80 @@ impl Runtime {
             .iter()
             .filter(|o| o.origin_round.as_deref() == Some(r.id.as_str()))
             .count() as u32;
+        // v5.1：项目助手（lead 场景）没有 evolution_finish_round——它的每一轮都是
+        // 「模型说完了就完了」，不走 v1~v4 的 round_end 收口。以前 lead 轮落到下面
+        // round_end=None 分支被标 blocked 一小时重试，是新旧协议没切干净。
+        // chat / patrol / report / followup 保留原唤醒；scheduled / manual / decision /
+        // goal / init 这些「完整轮」按可见成果退避（v2 §3.4 同口径），由壳定时间——
+        // lead 没有 next_wakeup 工具，自主节奏由壳代管
+        if p.lead_session && r.trigger != "implement" {
+            if r.trigger == "init" && p.initialized_at.is_none() {
+                p.initialized_at = Some(now);
+            }
+            if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) {
+                r.outcome = Some(if r.trigger == "patrol" { "patrol" } else { "report" }.into());
+                r.visible_outcome = true;
+                let restore = p
+                    .next_wakeup_before_light
+                    .as_ref()
+                    .is_some_and(|w| w.mode == "on_decision");
+                p.status = if restore { "waiting_event" } else { "sleeping" }.into();
+                p.next_wakeup = p.next_wakeup_before_light.take();
+            } else {
+                // 完整轮（chat 首次起轮 / scheduled / manual / decision / goal / init）：
+                // 可见成果 → 按基础间隔；无成果 → 连续计数退避（复用 v2 §3.4 的 ×streak 封顶）
+                p.no_visible_outcome_streak = if visible {
+                    0
+                } else {
+                    p.no_visible_outcome_streak.saturating_add(1)
+                };
+                let base_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
+                let mut ms = (base_ms * 3).max(WAKE_MIN_MS);
+                if p.no_visible_outcome_streak >= 2 {
+                    ms = ms.saturating_mul(p.no_visible_outcome_streak as i64);
+                }
+                let at = (now + ms).min(now + BACKOFF_CAP_MS);
+                let summary = r.summary.clone();
+                p.last_round = Some(LastRound {
+                    at: now,
+                    outcome: if visible { "progress" } else { "no_action" }.into(),
+                    summary: truncate_chars(&summary, 400),
+                    session_id: sid.clone().unwrap_or_default(),
+                });
+                p.status = "sleeping".into();
+                p.next_wakeup = Some(NextWakeup {
+                    mode: "at".into(),
+                    at: Some(at),
+                    after_seconds: Some(ms / 1000),
+                    reason: if visible {
+                        "有进展，按计划再看".into()
+                    } else {
+                        "本轮无可见成果，稍后再看".into()
+                    },
+                    focus: String::new(),
+                    decision_ids: vec![],
+                });
+            }
+            r.finished = true;
+            r.finished_at = Some(now);
+            r.reason = interrupt.clone().unwrap_or_default();
+            p.active_round_id = None;
+            p.active_session_id = None;
+            p.updated_at = now;
+            if let Some(s) = sid.as_ref() {
+                self.sessions.lock().unwrap().remove(s);
+            }
+            let _ = self.store.put(p.clone());
+            let _ = self.store.upsert_round(r.clone());
+            self.doc_snapshot.lock().unwrap().remove(workspace_id);
+            self.emit(
+                "round_finished",
+                json!({ "projectId": workspace_id, "round": r }),
+            );
+            self.project_changed(&p);
+            self.store.notify();
+            return;
+        }
         // v3 A2：轻回合（后台回报/巡检）——不要求 finish_round、不计退避、保留原 nextWakeup
         if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) {
             let outcome = if r.trigger == "patrol" {
@@ -2952,6 +3032,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// v5.1 核心修复：lead 场景没有 evolution_finish_round——chat / scheduled 轮 state.json
+    /// 无 roundEnd 时**不能再标 blocked 一小时重试**。chat 保留原唤醒；scheduled 按可见成果
+    /// （本轮 issues.json 有动过）定下次唤醒；init 落 initializedAt
+    #[test]
+    fn settle_lead_round_never_blocks_without_finish_round() {
+        let (rt, dir) = rt_with_dir();
+        // chat 轮：保留原唤醒，不 blocked
+        let mut p = project("ws-l");
+        p.lead_session = true;
+        p.status = "running".into();
+        p.initialized_at = Some(NOW - 100_000);
+        p.active_round_id = Some("er-c".into());
+        let saved = NextWakeup {
+            mode: "after".into(),
+            at: Some(now_ms() + 3_600_000),
+            after_seconds: Some(3600),
+            reason: "r".into(),
+            focus: String::new(),
+            decision_ids: vec![],
+        };
+        p.next_wakeup_before_light = Some(saved.clone());
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-c".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "chat".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        write_state(&dir, "ws-l", r#"{"roundEnd":null}"#);
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        let r = rt.store.round_by_id("ws-l", "er-c").unwrap();
+        assert!(r.finished);
+        assert_ne!(r.outcome.as_deref(), Some("blocked"), "lead chat 轮不能因为没有 finish_round 就 blocked");
+        assert_eq!(p.status, "sleeping");
+        assert_eq!(p.next_wakeup, Some(saved), "chat 保留原唤醒");
+        assert!(p.active_round_id.is_none());
+
+        // scheduled 轮（无 roundEnd）：本轮 issues.json 有事项被改过 → 有进展 → 排下次唤醒
+        let mut p = rt.store.get("ws-l").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-s".into());
+        p.next_wakeup = None;
+        p.no_visible_outcome_streak = 0;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-s".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "scheduled".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        let dir_p = dir.join("evolution").join("projects").join("ws-l");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        std::fs::write(
+            dir_p.join("issues.json"),
+            json!([{"id": "I-1", "createdAt": now_ms(), "updatedAt": now_ms()}]).to_string(),
+        )
+        .unwrap();
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        let r = rt.store.round_by_id("ws-l", "er-s").unwrap();
+        assert_ne!(r.outcome.as_deref(), Some("blocked"));
+        assert_eq!(p.status, "sleeping");
+        let w = p.next_wakeup.as_ref().expect("scheduled 轮要排下次唤醒");
+        assert!(w.at.unwrap() > now_ms());
+        assert_eq!(p.no_visible_outcome_streak, 0, "有进展清零");
+        assert_eq!(p.last_round.as_ref().map(|l| l.outcome.as_str()), Some("progress"));
+
+        // scheduled 轮无进展 → streak +1、下次唤醒退避
+        let mut p = rt.store.get("ws-l").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-s2".into());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-s2".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "scheduled".into();
+        r.started_at = now_ms() + 5;
+        rt.store.upsert_round(r).unwrap();
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        assert_eq!(p.no_visible_outcome_streak, 1, "无进展 streak+1");
+        assert!(p.next_wakeup.is_some(), "也要排下次，不 blocked");
+
+        // init 轮：落 initializedAt
+        let mut p = rt.store.get("ws-l").unwrap();
+        p.lead_session = true;
+        p.status = "running".into();
+        p.initialized_at = None;
+        p.active_round_id = Some("er-i".into());
+        p.next_wakeup = None;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-i".into();
+        r.project_id = "ws-l".into();
+        r.trigger = "init".into();
+        r.started_at = now_ms() + 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.settle("ws-l");
+        let p = rt.store.get("ws-l").unwrap();
+        assert!(p.initialized_at.is_some(), "init 轮落 initializedAt");
+        assert!(p.next_wakeup.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// v3 C：实施——非 final 拒；final 建隔离 worktree（本地 git 仓）→ 实施轮 trigger=implement、
     /// 常驻会话不被实施轮覆盖（本测试无 host，只测前置校验与 worktree 命令拼装不跑）
     #[test]
@@ -3079,18 +3265,18 @@ mod tests {
 
     #[test]
     fn first_message_shapes() {
-        let init = first_message("init", 1, None, "DB", "", 3, 60, 6, false, 240);
-        assert!(init.starts_with("【项目进化·初始化】"));
-        assert!(init.contains("evolution_context"));
+        let init = first_message("init", 1, None, "DB", "", 60, 6, false, 240);
+        assert!(init.starts_with("【项目接手】"));
+        assert!(init.contains("project_snapshot") && init.contains("project_doc_list"));
+        assert!(!init.contains("evolution_"), "v5.1：lead 没有 evolution_* 工具，首条消息不能再要求它调");
         assert!(init.contains("本轮 ≤60 分钟"));
-        assert!(init.contains("协调者"), "v3：init 也要求派子 agent 读仓");
+        assert!(init.contains("project_task_create"), "init 要派调查任务建认知");
         let chat = first_message(
             "chat",
             2,
             Some("  请关注性能  "),
             "DB",
             "",
-            3,
             60,
             6,
             true,
@@ -3098,12 +3284,12 @@ mod tests {
         );
         assert!(chat.contains("【用户对项目负责人说】请关注性能"));
         assert!(chat.contains("一句话说清"), "v3：chat 分档+回合纪律");
-        let sched = first_message("scheduled", 3, None, "DB", "", 3, 60, 6, true, 240);
+        let sched = first_message("scheduled", 3, None, "DB", "", 60, 6, true, 240);
         assert!(sched.contains("按计划的自主唤醒"));
-        let goal = first_message("goal", 4, None, "DB", "", 3, 60, 6, true, 240);
+        let goal = first_message("goal", 4, None, "DB", "", 60, 6, true, 240);
         assert!(goal.contains("用户更新了项目愿景"));
         // v3：轻回合首条消息——patrol 只读 + quiet；subagent_report 透传；implement 透传+预算
-        let patrol = first_message("patrol", 5, None, "DB", "", 3, 60, 6, true, 120);
+        let patrol = first_message("patrol", 5, None, "DB", "", 60, 6, true, 120);
         assert!(
             patrol.starts_with("【巡检】")
                 && patrol.contains("[quiet]")
@@ -3115,7 +3301,6 @@ mod tests {
             Some("【后台回报】x"),
             "DB",
             "",
-            3,
             60,
             6,
             true,
@@ -3128,7 +3313,6 @@ mod tests {
             Some("【实施】P-1"),
             "DB",
             "",
-            3,
             120,
             6,
             true,
