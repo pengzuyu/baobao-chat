@@ -203,6 +203,9 @@ pub struct EvolutionProject {
     pub active_session_id: Option<String>,
     /// v3 A1：常驻会话 id——跨轮复用（上下文累积、压缩照常），只在关闭/暂停/换用户/出错时销毁
     pub resident_session_id: Option<String>,
+    /// v5：该常驻会话是 ProjectLead 场景（工具面有 project_*）。v4 遗留的 evolution
+    /// 会话没有它，复用会导致助手「看不见事项」——未标记即丢弃重开
+    pub lead_session: bool,
     /// v3 D：巡检间隔（分钟，默认 240）与上次巡检时间
     pub patrol_every_minutes: u32,
     pub last_patrol_at: Option<i64>,

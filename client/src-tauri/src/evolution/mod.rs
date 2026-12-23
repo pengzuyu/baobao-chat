@@ -130,7 +130,18 @@ fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
 
 /// 轻回合触发（v3 A2）：后台子 agent 回报消化——不计进化轮预算、不要求 finish_round、
 /// 不算 RoundRecord（只在 rounds.jsonl 记 trigger=subagent_report 的轻行）；会话 idle 即收口
-const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol"];
+const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup"];
+
+/// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
+/// 会话工具面没有 `project_*`，复用会让助手「看不见事项」，所以按未标记处理、丢弃重开一次
+fn reusable_resident(p: &EvolutionProject, trigger: &str) -> Option<String> {
+    if trigger == "implement" || p.status == "error" || !p.lead_session {
+        return None;
+    }
+    p.resident_session_id
+        .clone()
+        .filter(|s| !s.is_empty())
+}
 
 /// 把 RT `finish_round` 给的唤醒意图落成绝对时间（契约 §5）。
 /// - `after`：now + afterSeconds；无可见成果 streak ≥2 时 ×streak，封顶 7 天（v2）
@@ -196,9 +207,10 @@ pub(crate) fn first_message(
             "【用户对项目负责人说】{}\n\n先调用 evolution_context 对齐当前状态再行动；按消息类型处理：问答直接答、指令直接改状态、线索建机会并派调查、补充挂到提案；只有明确要求研究/实施才完整展开。启动了后台工作就用一句话说清启动了什么然后结束回合（不调 finish_round）；完整研究轮才调 evolution_finish_round 收口。{budget}",
             user_text.unwrap_or("").trim()
         ),
-        "subagent_report" => user_text.unwrap_or("").to_string(),
+        // 后台回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
+        "subagent_report" | "followup" => user_text.unwrap_or("").to_string(),
         "patrol" => format!(
-            "【巡检】只读扫一遍本项目（git 变更/最近会话/待办机会），对照 GOALS 找是否有值得提的建议；最多 5 条（evolution_suggest：title/why/ask），没有就只回 [quiet]。不派子 agent、不改任何状态、不调 evolution_finish_round。巡检间隔 {patrol_every} 分钟。"
+            "【巡检】先 project_snapshot 看现状，找这个项目里值得做但还没进事项的事（真实缺陷、明显体验问题、与 GOALS 不符的地方）。发现就用 project_issue_create（source=patrol、priority low 或 normal）记下来，再给一个只读调查任务（project_task_create：kind=investigate、scope=readonly）让队列去核；本轮最多 2 件。没有就只回 [quiet]。不调 evolution_finish_round。巡检间隔 {patrol_every} 分钟。"
         ),
         "implement" => format!(
             "{}\n本轮 ≤{max_minutes} 分钟。",
@@ -266,8 +278,8 @@ pub struct Runtime {
     doc_snapshot: Mutex<HashMap<String, HashMap<String, String>>>,
     /// v3 A1：后台子 agent 回报待消化（subagent.join 到达时项目不在跑 → tick 里起轻回合）
     pending_reports: Mutex<Vec<(String, Value)>>,
-    /// v5：worker 任务结果待消化（ws-id → 首条消息文本；与 pending_reports 同一消费规则）
-    pending_worker_reports: Mutex<Vec<(String, String)>>,
+    /// v5：待消化的轻回合（任务结果 / 定时汇报；项目空闲时 tick 里起）
+    pending_worker_reports: Mutex<Vec<workers::PendingWorkerReport>>,
     /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
     workers_running: std::sync::atomic::AtomicUsize,
 }
@@ -381,6 +393,8 @@ impl Runtime {
     /// tick：唤醒到期 sleeping 项目（经并发闸 + 零模型 precheck）+ 超时看门狗
     pub fn tick(&self, host: &AgentHost) {
         let now = now_ms();
+        // v5 §11：先排到点的定时汇报（与任务结果同一条轻回合通道；本 tick 就能起）
+        self.scan_followups(now);
         let projects = self.store.all();
         // v3 A1：先消化后台回报——项目空闲（非 running）时起轻回合让助手读结论
         let reports: Vec<(String, Value)> =
@@ -413,24 +427,39 @@ impl Runtime {
             }
         }
         *self.pending_reports.lock().unwrap() = still_pending;
-        // v5：worker 任务结果的轻回合（与子 agent 回报同一槽位与规则：项目空闲才起）
-        let worker_reports: Vec<(String, String)> =
-            std::mem::take(&mut *self.pending_worker_reports.lock().unwrap());
+        // v5：worker 任务结果 / 定时汇报的轻回合（与子 agent 回报同一槽位与规则：项目空闲才起）
+        let worker_reports = std::mem::take(&mut *self.pending_worker_reports.lock().unwrap());
         let mut still_worker = Vec::new();
-        for (ws, text) in worker_reports {
+        for rep in worker_reports {
+            let ws = rep.ws_id.clone();
             let Some(p) = self.store.get(&ws) else {
                 continue;
             };
             if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
-                still_worker.push((ws, text));
+                still_worker.push(rep);
                 continue;
             }
             slots -= 1;
-            if let Err(e) = self.wake(host, &ws, "subagent_report", Some(&text)) {
-                crate::hlog!("[bbc-evolution] 项目 {} 任务结果轻回合起失败：{e}", p.name);
+            match self.wake(host, &ws, "subagent_report", Some(&rep.text)) {
+                Ok(_) => {
+                    // §11：轻回合真起来了才算这条定时汇报已用掉（失败/排队中不标记）
+                    if let Some(id) = rep.followup_id.as_deref() {
+                        if let Some(dir) = self.store.project_dir_of(&ws) {
+                            if let Err(e) = workers::mark_followup_fired(&dir, id) {
+                                crate::hlog!("[bbc-evolution] 写 followups-fired.json 失败：{e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::hlog!("[bbc-evolution] 项目 {} 任务结果轻回合起失败：{e}", p.name);
+                }
             }
         }
-        self.pending_worker_reports.lock().unwrap().extend(still_worker);
+        self.pending_worker_reports
+            .lock()
+            .unwrap()
+            .extend(still_worker);
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -591,7 +620,11 @@ impl Runtime {
         self.pending_worker_reports
             .lock()
             .unwrap()
-            .push((ws_id.to_string(), text));
+            .push(workers::PendingWorkerReport {
+                ws_id: ws_id.to_string(),
+                text,
+                followup_id: None,
+            });
     }
 
     /// v5：worker 在跑数量（供 tick 间隔与调试查看）
@@ -1042,10 +1075,7 @@ impl Runtime {
         // v3 A1 常驻会话：项目已有活跃会话则复用（上下文跨轮累积，压缩照常），
         // 否则新建；值守按回合（D56）：首条 user.message 带 source=external；origin=evolution
         // 让 RT 判定 Scene::Evolution（工具面剔除写工具）
-        let reused = p
-            .resident_session_id
-            .clone()
-            .filter(|s| !s.is_empty() && p.status != "error" && trigger != "implement");
+        let reused = reusable_resident(&p, trigger);
         let sid = match reused {
             Some(sid) => sid,
             None => host
@@ -1056,7 +1086,9 @@ impl Runtime {
                     Some(&title),
                     Some(match trigger {
                         "implement" => "evolution-implement",
-                        _ => "evolution",
+                        // v5：项目助手就是 ProjectLead（工具面只有 project_* + ask_user）；
+                        // 巡检 / 定时汇报 / 后台回报 / 对话 / 定时轮全走它
+                        _ => "project-lead",
                     }),
                     None,
                     None,
@@ -1083,6 +1115,8 @@ impl Runtime {
         // v3 A1：常驻会话只记协调者的；实施轮是独立会话（工具面不同），不覆盖
         if trigger != "implement" {
             p.resident_session_id = Some(sid.clone());
+            // v5：记下这是 lead 场景的会话（复用时据此判断能不能用）
+            p.lead_session = true;
         }
         // v3 A2：轻回合保留原 nextWakeup（settle 时恢复）
         p.next_wakeup_before_light = if LIGHT_TRIGGERS.contains(&trigger) {
@@ -3144,6 +3178,32 @@ mod tests {
         assert!(s.write_user_doc("ws-u", "overview", "x").is_err());
         assert_eq!(s.read_doc("ws-u", "overview"), "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v5：常驻会话只有 lead 场景才能复用——v4 遗留会话（lead_session=false）要丢弃重开，
+    /// 否则助手拿到的会话没有 project_* 工具面（「看不见事项」这种故障很难查）
+    #[test]
+    fn only_lead_scene_resident_session_is_reused() {
+        let mut p = project("ws-lead");
+        p.resident_session_id = Some("sess-lead".into());
+        p.lead_session = true;
+        assert_eq!(
+            reusable_resident(&p, "scheduled").as_deref(),
+            Some("sess-lead")
+        );
+        assert_eq!(reusable_resident(&p, "followup").as_deref(), Some("sess-lead"));
+        // 实施轮永远是独立会话
+        assert!(reusable_resident(&p, "implement").is_none());
+        // 出错状态不复用（避免把坏会话带下去）
+        p.status = "error".into();
+        assert!(reusable_resident(&p, "scheduled").is_none());
+        // v4 遗留：有会话 id 但没有 lead 标记 → 不复用
+        p.status = "sleeping".into();
+        p.lead_session = false;
+        assert!(reusable_resident(&p, "scheduled").is_none());
+        p.lead_session = true;
+        p.resident_session_id = Some(String::new());
+        assert!(reusable_resident(&p, "scheduled").is_none());
     }
 
     /// v4 §1：实施轮在跑时，那条提案的事项卡应显示「实施中」而不是仍停「方案就绪」

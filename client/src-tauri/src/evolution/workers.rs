@@ -7,11 +7,13 @@
 //! 每轮 tick：
 //! 1. 心跳推进活着的 claim（`heartbeatAt = now`）；
 //! 2. 消费 `results/*.json`（对应 claim 置 done/failed、写 events、文件改名 `.consumed`）；
-//! 3. 判丢：`now - heartbeatAt > 60s`，或 worker 会话已结束却没写结果
-//!    —— `attempt < 2` 且 scope 为 `readonly`/`design` 则 `state=lost`（可重新领取），
-//!    否则 `state=failed`；
+//! 3. 会话对账 + 判丢：worker 会话不存在/已结束却没写结果（§15，不等 60s TTL）或
+//!    `now - heartbeatAt > 60s` —— `attempt < 2` 且 scope 为 `readonly`/`design` 则
+//!    `state=lost`（可重新领取），否则 `state=failed`；
 //! 4. 领取：按契约 §7 六条规则选一个任务 → 写 claim → 起 worker 会话（auto-edit）
-//!    → 发任务书首条消息；并发上限 `scheduler.json` 的 `maxWorkers`（缺省 3、封顶 6）。
+//!    → 发任务书首条消息；并发上限 `scheduler.json` 的 `maxWorkers`（缺省 3、封顶 6）；
+//!    `scope=isolated-worktree` 在派发前先代建隔离工作树（§12）。
+//! 5. 定时汇报（§11）：`followups.json` 里到点且未触发的登记 → 与任务结果同一条轻回合通道。
 //!
 //! 与 v3/v4 能力的关系：worker 会话**不**进 `Runtime::sessions` 旁路（不进常驻会话、
 //! 不触发 evolution 轮收口），只在 claim 里记 sessionId，靠轮询判活；常驻协调者
@@ -42,6 +44,9 @@ pub const REQUEUE_MAX_ATTEMPT: u32 = 2;
 pub const MAX_WORKERS_CAP: u32 = 6;
 /// 已 failed 的 claim 在该窗口内不再重领（给 RT 对账/改派留时间，避免每 tick 重拉）
 pub const FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
+/// 领取保护窗（契约 §15）：`leasedAt` 距今小于此值的 claim 不判「会话不存在/已结束」——
+/// worker 会话从 `start_session` 到出现在 `session.list` 快照之间有窗口，否则刚领就判丢
+pub const LEASE_GRACE_MS: i64 = 5_000;
 /// worker 会话权限档：固定 auto-edit（永不 full-auto，用户/项目档不影响 worker）
 pub const WORKER_MODE: &str = "auto-edit";
 /// worker 会话场景来源（RT 侧 Scene::ProjectWorker）
@@ -58,6 +63,10 @@ const EVENTS_FILE: &str = "events.jsonl";
 const INBOX_FILE: &str = "inbox.jsonl";
 const PROGRESS_DIR: &str = "progress";
 const RESULTS_DIR: &str = "results";
+const FOLLOWUPS_FILE: &str = "followups.json";
+const FOLLOWUPS_FIRED_FILE: &str = "followups-fired.json";
+/// 隔离工作树根：`{userDir}/evolution/worktrees`（契约 §12）
+const WORKTREES_DIR: &str = "worktrees";
 
 // ── 数据模型（契约 §3/§4） ──────────────────────────────────────────────────
 
@@ -283,6 +292,163 @@ pub fn read_events_tail(dir: &Path, n: usize) -> Vec<Value> {
     read_jsonl_tail(&project_file(dir, EVENTS_FILE), n)
 }
 
+// ── 定时汇报（契约 §11：followups.json 由 RT 写、壳只读；fired 由壳写） ────
+
+/// 定时汇报登记（`followups.json` 数组元素）
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Followup {
+    pub id: String,
+    /// epoch ms：到点即触发
+    pub at: i64,
+    pub text: String,
+    /// user|agent
+    pub created_by: String,
+}
+
+/// `followups.json`（RT 写；坏行/坏元素跳过，不阻断调度）
+pub fn read_followups(dir: &Path) -> Vec<Followup> {
+    fs::read_to_string(project_file(dir, FOLLOWUPS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Followup>(v).ok())
+        .filter(|f| !f.id.is_empty())
+        .collect()
+}
+
+/// `followups-fired.json` 的 `{fired:[...]}`（壳写；缺失即空）
+pub fn read_fired_followups(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_to_string(project_file(dir, FOLLOWUPS_FIRED_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("fired").and_then(|x| x.as_array()).cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 标记一条 followup 已触发（幂等；排序后落盘，便于人看 diff）
+pub fn mark_followup_fired(dir: &Path, id: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Ok(());
+    }
+    let mut fired = read_fired_followups(dir);
+    if !fired.iter().any(|f| f == id) {
+        fired.push(id.to_string());
+        fired.sort();
+    }
+    let raw = serde_json::to_string_pretty(&json!({ "fired": fired }))
+        .unwrap_or_else(|_| "{\n  \"fired\": []\n}".into());
+    write_atomic(&project_file(dir, FOLLOWUPS_FIRED_FILE), &raw)
+}
+
+/// 到点且未触发的 followup（契约 §11），按 `at` → `id` 升序
+pub fn due_followups(dir: &Path, now: i64) -> Vec<Followup> {
+    let fired = read_fired_followups(dir);
+    let mut out: Vec<Followup> = read_followups(dir)
+        .into_iter()
+        .filter(|f| f.at <= now && !fired.iter().any(|x| x == &f.id))
+        .collect();
+    out.sort_by_key(|f| (f.at, f.id.clone()));
+    out
+}
+
+/// §11 定时汇报的轻回合首条消息（走与【任务结果】同一条通道）
+pub fn followup_text(f: &Followup) -> String {
+    let text = f.text.trim();
+    format!(
+        "【定时汇报】{}\n\n请读快照（project_snapshot + 各事项现状）后按这条要求汇报：事项阶段、任务结果、待决策；≤400 字。这是轻回合：不额外派任务（用户明确要求除外），汇报完即结束、不要调 evolution_finish_round。",
+        if text.is_empty() {
+            "（这条登记没写内容：汇总项目当前进展与待决策）"
+        } else {
+            text
+        }
+    )
+}
+
+// ── 隔离工作树（契约 §12：派发前由壳代建） ────────────────────────────────
+
+/// 隔离工作树
+#[derive(Clone, Debug, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+/// 任务 id → 可直接当目录名/分支名的段（RT 写的 id 不信；非法字符换 `_`）
+fn safe_segment(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "task".into()
+    } else {
+        out
+    }
+}
+
+/// §12：`git -C <项目目录> worktree add <root>/<taskId>-<ts> -b evo/<taskId>-<ts> HEAD`
+///
+/// 失败即 Err（调用方把 claim 置 failed + 写事件，本 tick 不再重试）；半成品目录清掉，
+/// 免得下次同名撞车。成功的工作树**不自动删除**（留待用户评审/合入）。
+pub fn create_worktree(
+    project_dir: &Path,
+    worktrees_root: &Path,
+    task_id: &str,
+    ts: i64,
+) -> Result<Worktree, String> {
+    let name = format!("{}-{ts}", safe_segment(task_id));
+    let path = worktrees_root.join(&name);
+    let branch = format!("evo/{name}");
+    fs::create_dir_all(worktrees_root).map_err(|e| format!("建工作树目录失败：{e}"))?;
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_dir)
+        .arg("worktree")
+        .arg("add")
+        .arg(&path)
+        .arg("-b")
+        .arg(&branch)
+        .arg("HEAD")
+        .output()
+        .map_err(|e| format!("运行 git 失败：{e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = fs::remove_dir_all(&path);
+        let why = if stderr.is_empty() {
+            "git worktree add 退出非零"
+        } else {
+            stderr.as_str()
+        };
+        return Err(format!(
+            "为 {task_id} 建隔离工作树失败：{}",
+            truncate_chars(why, 300)
+        ));
+    }
+    Ok(Worktree { path, branch })
+}
+
+/// §12：隔离任务的额外约束（追加在任务书末尾）
+pub fn worktree_note(wt: &Worktree) -> String {
+    format!(
+        "\n\n本次工作在独立工作树内：{}（分支 {}）。只在这个工作树里改，不要动主工作目录、不要切分支；不合入、不 push、不要删工作树（留待用户评审）。",
+        wt.path.display(),
+        wt.branch
+    )
+}
+
 // ── 纯函数：领取 / 心跳 / 判丢 / 消费结果（单测锚点） ───────────────────────
 
 fn priority_rank(priority: &str) -> u8 {
@@ -371,83 +537,81 @@ pub fn advance_heartbeats(claims: &mut Claims, alive: &HashSet<String>, now: i64
     n
 }
 
-/// 租约超时判丢（契约 §7）：返回要写的 events
+/// 判丢/判失的单一处置（契约 §7）：可重排（attempt 用尽前 + 只读类 scope）→ `lost`，
+/// 否则 `failed`。心跳超时与「会话不存在/已结束」共用这一套，不留第二条规则。
+fn settle_lost(
+    c: &mut Claim,
+    task: Option<&Task>,
+    ws_id: &str,
+    now: i64,
+    reason: &str,
+) -> ProjectEvent {
+    let scope = task.map(|t| t.scope.clone()).unwrap_or_default();
+    let run_id = c.run_id.clone();
+    c.ended_at = Some(now);
+    let requeue = requeuable(c, &scope);
+    if requeue {
+        c.state = "lost".into();
+    } else {
+        c.state = "failed".into();
+        c.error = reason.to_string();
+    }
+    let text = if requeue {
+        format!("{} {reason}，重新排队（第 {} 次）", c.task_id, c.attempt)
+    } else {
+        format!(
+            "{} {reason}，标记失败（attempt {}，不再自动重排）",
+            c.task_id, c.attempt
+        )
+    };
+    let kind = if requeue { "task.lost" } else { "task.failed" };
+    match task {
+        Some(t) => task_event(now, kind, ws_id, t, &run_id, text),
+        None => event(now, kind, ws_id, text),
+    }
+}
+
+/// 租约超时判丢（契约 §7）：`now - heartbeatAt > TTL` → 按 §7 处置
 pub fn sweep_lost(claims: &mut Claims, tasks: &[Task], ws_id: &str, now: i64) -> Vec<ProjectEvent> {
-    let find_task = |id: &str| tasks.iter().find(|t| t.id == id).cloned();
     let mut out = Vec::new();
     for c in claims.claims.values_mut() {
         if c.state != "running" || now - c.heartbeat_at <= CLAIM_TTL_MS {
             continue;
         }
-        let task = find_task(&c.task_id);
-        let scope = task.as_ref().map(|t| t.scope.clone()).unwrap_or_default();
-        let run_id = c.run_id.clone();
-        c.ended_at = Some(now);
-        if requeuable(c, &scope) {
-            c.state = "lost".into();
-            let text = format!(
-                "{} 心跳超时（{}s），重新排队（第 {} 次）",
-                c.task_id,
-                (now - c.heartbeat_at) / 1000,
-                c.attempt
-            );
-            out.push(match task.as_ref() {
-                Some(t) => task_event(now, "task.lost", ws_id, t, &run_id, text),
-                None => event(now, "task.lost", ws_id, text),
-            });
-        } else {
-            c.state = "failed".into();
-            c.error = "租约超时（worker 未续心跳）".into();
-            let text = format!(
-                "{} 心跳超时，标记失败（attempt {}，不再自动重排）",
-                c.task_id, c.attempt
-            );
-            out.push(match task.as_ref() {
-                Some(t) => task_event(now, "task.failed", ws_id, t, &run_id, text),
-                None => event(now, "task.failed", ws_id, text),
-            });
-        }
+        let tid = c.task_id.clone();
+        let task = tasks.iter().find(|t| t.id == tid);
+        let reason = format!("心跳超时（{}s）", (now - c.heartbeat_at) / 1000);
+        out.push(settle_lost(c, task, ws_id, now, &reason));
     }
     out
 }
 
-/// worker 会话已结束但没写结果 → 按同一处置策略标 lost/failed
-pub fn close_ended_without_result(
+/// 会话不存在 / 已结束但没写结果 → 与租约超时同一处置（契约 §7/§15）。
+///
+/// §15 启动对账：`sessionId` 不在本次 `session.list` 快照里（RT 重启后 worker 会话必然
+/// 消失）直接按 lost 处理，不等 60s TTL；两者是**同一条规则**，不分开写。
+/// 刚领取的 claim（`leasedAt` 距今 < `LEASE_GRACE_MS`）跳过——worker 会话从
+/// `start_session` 到出现在快照之间有窗口。
+pub fn close_ended_or_missing(
     claims: &mut Claims,
     tasks: &[Task],
-    alive: &HashSet<String>,
+    statuses: &HashMap<String, String>,
     ws_id: &str,
     now: i64,
 ) -> Vec<ProjectEvent> {
-    let find_task = |id: &str| tasks.iter().find(|t| t.id == id).cloned();
     let mut out = Vec::new();
     for c in claims.claims.values_mut() {
-        if c.state != "running" {
+        if c.state != "running" || now - c.leased_at < LEASE_GRACE_MS {
             continue;
         }
-        if !c.session_id.is_empty() && alive.contains(&c.session_id) {
-            continue;
-        }
-        let task = find_task(&c.task_id);
-        let scope = task.as_ref().map(|t| t.scope.clone()).unwrap_or_default();
-        let run_id = c.run_id.clone();
-        c.ended_at = Some(now);
-        if requeuable(c, &scope) {
-            c.state = "lost".into();
-            let text = format!("{} 的 worker 会话已结束但没写结果，重新排队", c.task_id);
-            out.push(match task.as_ref() {
-                Some(t) => task_event(now, "task.lost", ws_id, t, &run_id, text),
-                None => event(now, "task.lost", ws_id, text),
-            });
-        } else {
-            c.state = "failed".into();
-            c.error = "worker 会话已结束但没写结果".into();
-            let text = format!("{} 的 worker 会话已结束但没写结果，标记失败", c.task_id);
-            out.push(match task.as_ref() {
-                Some(t) => task_event(now, "task.failed", ws_id, t, &run_id, text),
-                None => event(now, "task.failed", ws_id, text),
-            });
-        }
+        let reason = match statuses.get(&c.session_id) {
+            Some(st) if is_alive(st) => continue,
+            Some(_) => "worker 会话已结束但没写结果",
+            None => "worker 会话不存在（可能应用重启）",
+        };
+        let tid = c.task_id.clone();
+        let task = tasks.iter().find(|t| t.id == tid);
+        out.push(settle_lost(c, task, ws_id, now, reason));
     }
     out
 }
@@ -671,7 +835,31 @@ pub fn worker_first_message(
     s
 }
 
+/// worker 首条消息：任务书 + （隔离任务）工作树约束
+pub fn worker_message(
+    p: &EvolutionProject,
+    task: &Task,
+    issue: Option<&Value>,
+    run_id: &str,
+    wt: Option<&Worktree>,
+) -> String {
+    let mut s = worker_first_message(p, task, issue, run_id);
+    if let Some(w) = wt {
+        s.push_str(&worktree_note(w));
+    }
+    s
+}
+
 // ── 运行时：调度（挂在 mod.rs 的 tick 里） ──────────────────────────────────
+
+/// 待消化的轻回合（任务结果与定时汇报共用一条通道；tick 里项目空闲时起）
+#[derive(Clone, Debug)]
+pub(crate) struct PendingWorkerReport {
+    pub ws_id: String,
+    pub text: String,
+    /// §11：定时汇报的登记 id——轻回合真正起来后才写进 `followups-fired.json`
+    pub followup_id: Option<String>,
+}
 
 struct ProjectCtx {
     p: EvolutionProject,
@@ -700,7 +888,7 @@ impl Runtime {
         n.clamp(1, MAX_WORKERS_CAP)
     }
 
-    /// 每个 evolution tick 调一次：心跳 → 消费结果 → 判丢 → 领取 → 起 worker
+    /// 每个 evolution tick 调一次：心跳 → 消费结果 → 会话对账/判丢 → 领取 → 起 worker
     pub fn worker_tick(&self, host: &AgentHost) {
         let now = now_ms();
         let mut ctxs: Vec<ProjectCtx> = Vec::new();
@@ -742,16 +930,18 @@ impl Runtime {
             advance_heartbeats(&mut ctx.claims, &alive, now);
             let mut events =
                 consume_results_in(&ctx.dir, &mut ctx.claims, &ctx.p.workspace_id, now);
-            events.extend(sweep_lost(
+            // §15：先按「会话不存在/已结束」对账（不等 60s TTL），再按租约超时判丢——
+            // 两条途径共用 settle_lost 同一套处置（readonly/design 且 attempt<2 重排，否则 failed）
+            events.extend(close_ended_or_missing(
                 &mut ctx.claims,
                 &ctx.tasks,
+                &statuses,
                 &ctx.p.workspace_id,
                 now,
             ));
-            events.extend(close_ended_without_result(
+            events.extend(sweep_lost(
                 &mut ctx.claims,
                 &ctx.tasks,
-                &alive,
                 &ctx.p.workspace_id,
                 now,
             ));
@@ -865,6 +1055,43 @@ impl Runtime {
         self.set_workers_running(active);
     }
 
+    /// §11：到点的定时汇报 → 与任务结果同一条轻回合通道（项目暂停/未启用不起、不标记，
+    /// 等恢复；已排在队列里没起来的也不重复排）
+    pub(crate) fn scan_followups(&self, now: i64) {
+        let mut queued: HashSet<(String, String)> = self
+            .pending_worker_reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                r.followup_id
+                    .as_ref()
+                    .map(|id| (r.ws_id.clone(), id.clone()))
+            })
+            .collect();
+        for p in self.store.all() {
+            if !p.enabled || p.status == "paused" {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            for f in due_followups(&dir, now) {
+                if !queued.insert((p.workspace_id.clone(), f.id.clone())) {
+                    continue;
+                }
+                self.pending_worker_reports
+                    .lock()
+                    .unwrap()
+                    .push(PendingWorkerReport {
+                        ws_id: p.workspace_id.clone(),
+                        text: followup_text(&f),
+                        followup_id: Some(f.id),
+                    });
+            }
+        }
+    }
+
     /// 起 worker 会话并发任务书。worker 会话**不**登记进 `sessions` 旁路——轮询判活，
     /// 不参与 evolution 轮收口；权限档固定 auto-edit（永不 full-auto）
     fn spawn_worker(
@@ -878,12 +1105,33 @@ impl Runtime {
         if p.workspace_path.trim().is_empty() {
             return Err("项目未关联工作目录".into());
         }
+        // §12：isolated-worktree 由壳**派发前**代建；失败即 Err（claim=failed + 事件，
+        // 本 tick 不重试；任务定义不变，重派由 RT 决定）
+        let wt = if task.scope == "isolated-worktree" {
+            let root = self
+                .store
+                .user_dir()
+                .ok_or_else(|| "未登录：建隔离工作树需要用户目录".to_string())?;
+            let worktrees_root = root.join("evolution").join(WORKTREES_DIR);
+            Some(create_worktree(
+                Path::new(p.workspace_path.trim()),
+                &worktrees_root,
+                &task.id,
+                now_ms(),
+            )?)
+        } else {
+            None
+        };
+        let workspace = match wt.as_ref() {
+            Some(w) => w.path.to_string_lossy().into_owned(),
+            None => p.workspace_path.trim().to_string(),
+        };
         let title = format!(
             "[任务] {}",
             truncate_chars(task.goal.trim(), TITLE_GOAL_CHARS)
         );
         let sid = host.start_session(
-            &p.workspace_path,
+            &workspace,
             WORKER_MODE,
             p.model.as_deref(),
             Some(&title),
@@ -894,7 +1142,7 @@ impl Runtime {
         let issue = read_issues(dir)
             .into_iter()
             .find(|i| i["id"].as_str() == Some(task.issue_id.as_str()));
-        let text = worker_first_message(p, task, issue.as_ref(), run_id);
+        let text = worker_message(p, task, issue.as_ref(), run_id, wt.as_ref());
         let rep = match host.request(
             "user.message",
             json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
@@ -1600,11 +1848,15 @@ mod tests {
         let evs = sweep_lost(&mut c2, std::slice::from_ref(&ro), "ws-a", now);
         assert_eq!(evs[0].kind, "task.failed");
         assert_eq!(c2.claims.get("T-2-1").unwrap().state, "failed");
-        // 会话已结束但没结果：readonly attempt=1 → lost
-        let mut c3 = claims_with(vec![running_claim("T-2-1", "r-cccc", 1, now)]);
-        let alive: HashSet<String> = HashSet::new();
-        let evs =
-            close_ended_without_result(&mut c3, std::slice::from_ref(&ro), &alive, "ws-a", now);
+        // 会话已不存在/已结束但没写结果（已过 5s 保护窗）：readonly attempt=1 → lost
+        let mut c3 = claims_with(vec![running_claim("T-2-1", "r-cccc", 1, now - 10_000)]);
+        let evs = close_ended_or_missing(
+            &mut c3,
+            std::slice::from_ref(&ro),
+            &HashMap::new(),
+            "ws-a",
+            now,
+        );
         assert_eq!(evs[0].kind, "task.lost");
     }
 
@@ -1760,5 +2012,266 @@ mod tests {
         let back = read_claims(&dir);
         assert_eq!(back.claims.get("T-1-1").unwrap().attempt, 2);
         assert_eq!(back.version, 1);
+    }
+
+    // ── §11 定时汇报 ────────────────────────────────────────────────────────
+
+    fn followup_json(id: &str, at: i64, text: &str) -> Value {
+        json!({ "id": id, "at": at, "text": text, "createdBy": "user" })
+    }
+
+    /// 到期 → 轻回合首条消息以【定时汇报】开头；标记后不再重复触发（幂等）
+    #[test]
+    fn due_followup_fires_once_with_report_prefix() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join(FOLLOWUPS_FILE),
+            json!([followup_json("F-001", 1_000, "汇总三个协议事项的进展")]).to_string(),
+        )
+        .unwrap();
+        let due = due_followups(&dir, 2_000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].created_by, "user");
+        let text = followup_text(&due[0]);
+        assert!(
+            text.starts_with("【定时汇报】汇总三个协议事项的进展"),
+            "首条消息必须带【定时汇报】前缀 + 登记正文：{text}"
+        );
+        assert!(text.contains("≤400 字"), "{text}");
+        assert!(text.contains("不额外派任务"), "{text}");
+        mark_followup_fired(&dir, "F-001").unwrap();
+        assert!(due_followups(&dir, 2_000).is_empty(), "已触发的不再重复");
+        // 幂等：同一 id 重复标记不重复计
+        mark_followup_fired(&dir, "F-001").unwrap();
+        assert_eq!(read_fired_followups(&dir), vec!["F-001".to_string()]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 未到点的不动，也不写 fired
+    #[test]
+    fn followup_not_due_is_ignored() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join(FOLLOWUPS_FILE),
+            json!([
+                followup_json("F-001", 5_000, "晚点再说"),
+                followup_json("F-002", 1_000, "到点了"),
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let due = due_followups(&dir, 2_000);
+        assert_eq!(
+            due.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            vec!["F-002"]
+        );
+        assert!(!dir.join(FOLLOWUPS_FIRED_FILE).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// 项目暂停/未启用：不排轻回合、不标记（恢复后还能补）；恢复后只排一条
+    #[test]
+    fn paused_project_does_not_fire_followup() {
+        let rt = super::Runtime::new_for_test();
+        let root = tmpdir();
+        rt.store.rebind(Some(root.clone()));
+        let ws = "ws-a";
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let mut p = EvolutionProject::new(ws, repo.to_string_lossy().as_ref(), "演示项目", 1);
+        p.enabled = true;
+        p.status = "paused".into();
+        rt.store.put(p.clone()).unwrap();
+        let dir = rt.store.project_dir_of(ws).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(FOLLOWUPS_FILE),
+            json!([followup_json("F-001", 1_000, "汇总进展")]).to_string(),
+        )
+        .unwrap();
+        rt.scan_followups(2_000);
+        assert!(
+            rt.pending_worker_reports.lock().unwrap().is_empty(),
+            "暂停不排轻回合"
+        );
+        assert!(
+            !dir.join(FOLLOWUPS_FIRED_FILE).exists(),
+            "暂停时不标记（恢复后要能补）"
+        );
+        // 恢复：排一条；重复扫不重复排（已排队的不再入）
+        p.status = "sleeping".into();
+        rt.store.put(p.clone()).unwrap();
+        rt.scan_followups(2_000);
+        rt.scan_followups(2_500);
+        {
+            let q = rt.pending_worker_reports.lock().unwrap();
+            assert_eq!(q.len(), 1, "同一登记只排一次");
+            assert_eq!(q[0].followup_id.as_deref(), Some("F-001"));
+            assert!(q[0].text.starts_with("【定时汇报】"));
+        }
+        // 未启用：同样不排
+        p.enabled = false;
+        p.status = "sleeping".into();
+        rt.store.put(p).unwrap();
+        rt.pending_worker_reports.lock().unwrap().clear();
+        rt.scan_followups(3_000);
+        assert!(rt.pending_worker_reports.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ── §12 隔离工作树 ──────────────────────────────────────────────────────
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(args)
+            .output()
+            .expect("git 可执行");
+        assert!(
+            out.status.success(),
+            "git {args:?} 失败：{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// 建树成功：新分支 evo/<taskId>-<ts> + 工作树有效；任务书带分支与禁 push
+    #[test]
+    fn isolated_worktree_creates_branch_and_message_forbids_push() {
+        let root = tmpdir();
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join("a.txt"), "hi").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let wt_root = root.join("evolution").join(WORKTREES_DIR);
+        let wt = create_worktree(&repo, &wt_root, "T-001-1", 1_700).expect("建树应成功");
+        assert_eq!(wt.branch, "evo/T-001-1-1700");
+        assert_eq!(wt.path, wt_root.join("T-001-1-1700"));
+        assert!(wt.path.join("a.txt").exists(), "工作树要真检出仓库内容");
+        assert_eq!(
+            git(&wt.path, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            wt.branch
+        );
+        // 主工作树没被切分支（仍是原分支）
+        assert_ne!(
+            git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            wt.branch
+        );
+
+        let p = EvolutionProject::new("ws-a", repo.to_string_lossy().as_ref(), "演示", 1);
+        let t = task("T-001-1", "I-1", "isolated-worktree");
+        let text = worker_message(&p, &t, None, "r-aaaa", Some(&wt));
+        assert!(text.contains("evo/T-001-1-1700"), "任务书要写分支：{text}");
+        assert!(
+            text.contains("不 push") && text.contains("不合入"),
+            "{text}"
+        );
+        assert!(text.contains("只在这个工作树里改"), "{text}");
+        // 不隔离的任务不附工作树约束
+        let plain = worker_message(&p, &t, None, "r-aaaa", None);
+        assert!(!plain.contains("独立工作树内"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 建树失败（不是 git 仓库）：返回可读错误且不留半成品目录
+    #[test]
+    fn isolated_worktree_failure_is_an_error() {
+        let root = tmpdir();
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let wt_root = root.join("worktrees");
+        let err = create_worktree(&plain, &wt_root, "T-9-9", 42).unwrap_err();
+        assert!(err.contains("建隔离工作树失败"), "{err}");
+        assert!(
+            !wt_root.join("T-9-9-42").exists(),
+            "失败后不留半成品目录（下次同名不会撞车）"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    // ── §15 启动对账（会话不存在） ───────────────────────────────────────────
+
+    /// 会话不在快照里：只读且 attempt<2 → lost（可重排）；写类 → failed + 事件
+    #[test]
+    fn missing_session_requeues_readonly_and_fails_writable() {
+        let now = 100_000;
+        let ro = task("T-1-1", "I-1", "readonly");
+        let wr = task("T-1-2", "I-2", "workspace");
+        let mut claims = claims_with(vec![
+            running_claim("T-1-1", "r-aaaa", 1, now - 30_000),
+            running_claim("T-1-2", "r-bbbb", 1, now - 30_000),
+        ]);
+        // 两条会话都不在 session.list 快照里（RT 重启后 worker 会话必然消失）
+        let evs =
+            close_ended_or_missing(&mut claims, &[ro.clone(), wr], &HashMap::new(), "ws-a", now);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(claims.claims["T-1-1"].state, "lost");
+        assert_eq!(claims.claims["T-1-2"].state, "failed");
+        assert!(claims.claims["T-1-1"].error.is_empty());
+        assert!(claims.claims["T-1-2"].error.contains("不存在"));
+        assert!(evs.iter().any(|e| e.kind == "task.lost"));
+        assert!(evs.iter().any(|e| e.kind == "task.failed"));
+        // lost 不挡重排（规则 4 只看 running）
+        let iss = states(&[("I-1", "running")]);
+        assert!(pick_task(&[ro], &iss, &claims, now).is_some());
+    }
+
+    /// 领取 5s 内不误判（会话还没登记）；过窗后才按 lost/failed；活会话不动
+    #[test]
+    fn freshly_leased_claim_is_not_judged_missing() {
+        let now = 100_000;
+        let t = task("T-1-1", "I-1", "workspace");
+        let mut claims = claims_with(vec![running_claim("T-1-1", "r-aaaa", 1, now - 1_000)]);
+        assert!(
+            close_ended_or_missing(
+                &mut claims,
+                std::slice::from_ref(&t),
+                &HashMap::new(),
+                "ws-a",
+                now
+            )
+            .is_empty(),
+            "刚领取的 claim（会话还没出现在快照）不能判丢"
+        );
+        assert_eq!(claims.claims["T-1-1"].state, "running");
+        // 过保护窗仍未出现 → 写类 failed
+        let later = now - 1_000 + LEASE_GRACE_MS;
+        let evs = close_ended_or_missing(
+            &mut claims,
+            std::slice::from_ref(&t),
+            &HashMap::new(),
+            "ws-a",
+            later,
+        );
+        assert_eq!(evs.len(), 1);
+        assert_eq!(claims.claims["T-1-1"].state, "failed");
+        // 会话活着（running/waiting_*）：不动
+        let mut alive = claims_with(vec![running_claim("T-2-1", "r-cccc", 1, now - 30_000)]);
+        let st = states(&[("sess_x", "waiting_permission")]);
+        assert!(close_ended_or_missing(
+            &mut alive,
+            &[task("T-2-1", "I-2", "workspace")],
+            &st,
+            "ws-a",
+            now
+        )
+        .is_empty());
+        assert_eq!(alive.claims["T-2-1"].state, "running");
+        // 会话存在但已 idle（跑完没写结果）：同一套处置
+        let st_idle = states(&[("sess_x", "idle")]);
+        let evs = close_ended_or_missing(
+            &mut alive,
+            &[task("T-2-1", "I-2", "workspace")],
+            &st_idle,
+            "ws-a",
+            now,
+        );
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].text.contains("已结束"));
     }
 }
