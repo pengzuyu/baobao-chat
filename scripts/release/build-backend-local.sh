@@ -105,8 +105,12 @@ if [ "$ONLY" = "all" ] || [ "$ONLY" = "k8s" ]; then
     done
     [ -s favicon.png ] || { echo "[自检] favicon.png 缺失" >&2; miss=1; }
     [ "$miss" = 0 ] || exit 1
-    nginx -t -q
-  ' || { echo "[build-backend-local] 接入层镜像自检失败（静态资源不全或 nginx 配置不合法），已阻断出包" >&2; exit 1; }
+  ' || { echo "[build-backend-local] 接入层镜像自检失败（静态资源不全），已阻断出包" >&2; exit 1; }
+  # nginx 配置语法同样自检：上游是集群内 Service 名，本机跑起来解析不到，
+  # 用 --add-host 指本机把「配置能不能起来」与「上游在不在」分开判。
+  docker run --rm --add-host bbc-app:127.0.0.1 --add-host bbc-rustfs:127.0.0.1 \
+    --entrypoint nginx "baobaochat/web:$VER" -t \
+    || { echo "[build-backend-local] 接入层 nginx.conf 语法/引用自检失败，已阻断出包" >&2; exit 1; }
   docker save "baobaochat/web:$VER" | gzip > "dist/images/web-$VER.tar.gz"
   rm -rf "$BUILD_DIR"
 

@@ -63,7 +63,7 @@ img_digest() {
   tar -xzOf "$1" manifest.json | node -e '
     let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
       const m = JSON.parse(s)[0] || {};
-      process.stdout.write(String(m.Config || "").replace(/^blobs\//, ""));
+      process.stdout.write(String(m.Config || "").replace(/^blobs\/sha256\//, "sha256:"));
     });'
 }
 {
