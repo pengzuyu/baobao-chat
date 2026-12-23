@@ -71,6 +71,29 @@ pub fn budget_for(tendency: u32) -> (u32, u32, u32) {
     }
 }
 
+/// v4 §2.1：执行模型池——四档各存模型引用 `p:<供应商>:<模型>`，空串=跟随会话模型
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelPool {
+    /// 项目助手本人 / 架构·复杂缺陷分析等深推理
+    pub strong: String,
+    /// 常规代码调查 / 方案汇总
+    pub balanced: String,
+    /// 目标明确的编码 / 测试 / 文档整理 / 进展摘要
+    pub fast: String,
+    /// 独立评审（与实施者不同的模型）
+    pub review: String,
+}
+
+impl ModelPool {
+    /// 四档全空 = 未配置（注入文本走「未配置」那一行）
+    pub fn is_unset(&self) -> bool {
+        [&self.strong, &self.balanced, &self.fast, &self.review]
+            .iter()
+            .all(|s| s.trim().is_empty())
+    }
+}
+
 /// 全局调度参数（D57 v2 §3.1）：同时 running 的项目上限 + 到期排队
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -148,6 +171,8 @@ pub struct EvolutionProject {
     pub mode: String,
     /// null=默认；"p:<provider>:<model>"
     pub model: Option<String>,
+    /// v4 §2.1：四档执行模型池（空串=跟随会话模型）
+    pub model_pool: ModelPool,
     pub scope: Scope,
     pub budget: Budget,
     /// disabled|initializing|running|sleeping|waiting_event|paused|error
@@ -261,6 +286,15 @@ pub struct StateProposal {
     /// v2：settle 算可见成果用（本轮内新建 / 进 final）
     pub created_at: i64,
     pub updated_at: i64,
+    /// v4：事项卡一句话现状（四段式第一段）
+    #[serde(default)]
+    pub scenario: String,
+    /// v4：被否决/暂缓时的说明（壳写「用户否决：…」）
+    #[serde(default)]
+    pub note: String,
+    /// v4：一句话补充条数（事项卡 counts.comments）
+    #[serde(default)]
+    pub user_comments: Vec<Value>,
 }
 
 /// opportunities[] 全字段（与 RT `Opportunity` 同形）
@@ -574,6 +608,67 @@ impl Store {
     pub fn read_proposal_body(&self, ws_id: &str, proposal_id: &str) -> Option<String> {
         let dir = self.project_dir_of(ws_id)?;
         fs::read_to_string(dir.join("proposals").join(proposal_id).join("proposal.md")).ok()
+    }
+
+    /// v4 §1.1：实施记录（RT `evolution_finish_implement` append 的数组，最新在末尾）
+    pub fn read_implement_records(&self, ws_id: &str, proposal_id: &str) -> Vec<Value> {
+        let Some(dir) = self.project_dir_of(ws_id) else {
+            return vec![];
+        };
+        fs::read_to_string(
+            dir.join("proposals")
+                .join(proposal_id)
+                .join("implement.json"),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
+        .unwrap_or_default()
+    }
+
+    /// v4 §1：事项视图（派生，不写盘）—— opportunities/proposals + decisions +
+    /// suggestions + implement.json 拍平成前端列表卡
+    pub fn issues(&self, ws_id: &str) -> Vec<super::issues::IssueView> {
+        let state = self.read_state(ws_id);
+        let decisions = self.list_decisions(ws_id);
+        let suggestions = self.read_suggestions(ws_id);
+        let mut impls: HashMap<String, Vec<Value>> = HashMap::new();
+        for p in &state.proposals {
+            if p.status != "implemented" {
+                continue;
+            }
+            let recs = self.read_implement_records(ws_id, &p.id);
+            if !recs.is_empty() {
+                impls.insert(p.id.clone(), recs);
+            }
+        }
+        // v4：实施轮正在跑时把那条提案置 implementing。轮记录里 summary=branch
+        // (`evo/P-001-<ts>`)——实施入口写回的，从它反解提案 id
+        let implementing = self
+            .get(ws_id)
+            .and_then(|p| p.active_round_id)
+            .and_then(|rid| {
+                self.rounds_of(ws_id)
+                    .into_iter()
+                    .find(|r| r.id == rid && r.trigger == "implement" && !r.finished)
+            })
+            .and_then(|r| {
+                let branch = r.summary.trim().to_string();
+                let pid = branch
+                    .strip_prefix("evo/")?
+                    .rsplit_once('-')
+                    .map(|(id, _)| id.to_string())?;
+                Some((pid, branch))
+            });
+        let implementing_ref = implementing
+            .as_ref()
+            .map(|(pid, branch)| (pid.as_str(), branch.as_str()));
+        super::issues::build(
+            &state,
+            &decisions,
+            &suggestions,
+            &impls,
+            implementing_ref,
+        )
     }
 
     /// v3 D：巡检建议（RT 写 suggestions.json；壳只读透传 + 改 status）

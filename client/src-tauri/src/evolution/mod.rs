@@ -14,11 +14,13 @@
 //! `subagent.spawn/join/trace`、`tool.call/result`、`stream.delta` → 累积 agents +
 //! 转发 `evolution://event`（kind=agent_spawned/agent_joined/trace）。
 
+mod issues;
 mod store;
 
+pub use issues::{IssueCounts, IssueProgress, IssueRefs, IssueView};
 pub use store::{
-    Budget, Decision, DecisionOption, DecisionResolution, EvolutionProject, LastRound, NextWakeup,
-    RoundAgent, RoundRecord, Scope, State, Store,
+    Budget, Decision, DecisionOption, DecisionResolution, EvolutionProject, LastRound, ModelPool,
+    NextWakeup, RoundAgent, RoundRecord, Scope, State, Store,
 };
 
 use std::collections::HashMap;
@@ -217,6 +219,41 @@ pub(crate) fn first_message(
             )
         }
     }
+}
+
+/// v4 §2.2：执行模型池注入文本（每轮首条消息尾部）。四档全空时只给一行「未配置」
+fn model_pool_text(pool: &ModelPool, label_of: &dyn Fn(&str) -> String) -> String {
+    if pool.is_unset() {
+        return "【执行模型池】未配置，派工一律跟随本会话模型。".into();
+    }
+    let mut s = String::from(
+        "【执行模型池】派工用 spawn_subagents 的每个任务的 model 字段指定模型引用；不填则跟随本会话模型。\n",
+    );
+    let rows = [
+        ("strong", "深推理/助手本人", &pool.strong),
+        ("balanced", "常规调查", &pool.balanced),
+        ("fast", "明确编码/整理", &pool.fast),
+        ("review", "独立评审", &pool.review),
+    ];
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(profile, desc, value)| {
+            let v = value.trim();
+            let shown = if v.is_empty() {
+                "跟随会话".to_string()
+            } else {
+                let label = label_of(v);
+                if label.trim().is_empty() || label == v {
+                    v.to_string()
+                } else {
+                    format!("{v}（{label}）")
+                }
+            };
+            format!("- {profile}（{desc}）：{shown}")
+        })
+        .collect();
+    s.push_str(&lines.join("\n"));
+    s
 }
 
 /// v3 A1：后台回报 → 轻回合首条消息（助手读结论、落状态、凝练汇报，不调 finish_round）
@@ -788,6 +825,7 @@ impl Runtime {
         tendency: Option<u32>,
         mode: Option<String>,
         model: Option<String>,
+        model_pool: Option<ModelPool>,
         external_research: Option<bool>,
         session_history: Option<bool>,
         max_new_opportunities_per_round: Option<Option<u32>>,
@@ -811,6 +849,15 @@ impl Runtime {
         }
         if let Some(m) = model {
             p.model = normalize_model(&m)?;
+        }
+        // v4 §2.1：四档执行模型池——逐档形态宽松校验（空串=跟随会话模型）
+        if let Some(pool) = model_pool {
+            p.model_pool = ModelPool {
+                strong: normalize_model(&pool.strong)?.unwrap_or_default(),
+                balanced: normalize_model(&pool.balanced)?.unwrap_or_default(),
+                fast: normalize_model(&pool.fast)?.unwrap_or_default(),
+                review: normalize_model(&pool.review)?.unwrap_or_default(),
+            };
         }
         if let Some(e) = external_research {
             p.scope.external_research = e;
@@ -1055,6 +1102,15 @@ impl Runtime {
             p.initialized_at.is_some(),
             p.patrol_every_minutes.max(1),
         );
+        // v4 §2.2：每轮首条消息尾部追加执行模型池（显示名取壳内模型配置）
+        let labels_root = self.store.user_dir();
+        let label_of = |r: &str| {
+            labels_root
+                .as_deref()
+                .and_then(|d| crate::ai_provider_commands::model_label(d, r))
+                .unwrap_or_else(|| r.to_string())
+        };
+        let text = format!("{text}\n\n{}", model_pool_text(&p.model_pool, &label_of));
         let rep = match host.request(
             "user.message",
             json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null, "source": "external" }),
@@ -1794,10 +1850,13 @@ impl Runtime {
             "curiosityQuota": curiosity,
         });
         let suggestions = self.store.read_suggestions(workspace_id);
+        // v4 §1：同一份事项视图（前端全览直接用这份，免得两次往返）
+        let issues = self.store.issues(workspace_id);
         Ok(json!({
             "project": project,
             "budget": budget_view,
             "suggestions": suggestions,
+            "issues": issues,
             "state": state,
             "decisions": decisions,
             "rounds": rounds,
@@ -1925,6 +1984,8 @@ pub struct UpdateSettingsInput {
     pub tendency: Option<u32>,
     pub mode: Option<String>,
     pub model: Option<String>,
+    /// v4 §2.1：四档执行模型池（不传=不动；传了逐档覆盖，空串=跟随会话模型）
+    pub model_pool: Option<ModelPool>,
     pub external_research: Option<bool>,
     pub session_history: Option<bool>,
     /// v2：每轮新机会上限；传数字=覆盖，传 null=恢复按倾向推导，不传=不动
@@ -1956,6 +2017,7 @@ pub fn evolution_update_settings(
             input.tendency,
             input.mode,
             input.model,
+            input.model_pool,
             input.external_research,
             input.session_history,
             input.max_new_opportunities_per_round,
@@ -2227,6 +2289,16 @@ pub fn evolution_get(
     workspace_id: String,
 ) -> Result<Value, String> {
     rt.get(&workspace_id)
+}
+
+/// v4 §1：事项视图（派生列表；全览用 evolution_get 里的同一份）
+#[tauri::command(async)]
+pub fn evolution_issues(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+) -> Result<Value, String> {
+    let issues = rt.store.issues(&workspace_id);
+    Ok(json!({ "issues": issues }))
 }
 
 #[tauri::command(async)]
@@ -3063,5 +3135,168 @@ mod tests {
         assert!(s.write_user_doc("ws-u", "overview", "x").is_err());
         assert_eq!(s.read_doc("ws-u", "overview"), "");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v4 §1：实施轮在跑时，那条提案的事项卡应显示「实施中」而不是仍停「方案就绪」
+    /// （轮记录 summary=分支名 evo/P-xxx-<ts>，事项视图从它反解提案）
+    #[test]
+    fn issues_show_implementing_while_implement_round_runs() {
+        let (s, dir) = tmp_store();
+        let mut p = project("ws-impl");
+        p.status = "running".into();
+        p.active_round_id = Some("r-impl-1".into());
+        s.put(p).unwrap();
+        let st = json!({
+                "opportunities": [{"id":"O-001","title":"会话记录缺失","status":"proposed",
+                                   "kind":"bug","source":"user","problem":"重新打开后没有过程记录。",
+                                   "createdAt":10,"updatedAt":10}],
+                "proposals": [{"id":"P-001","opportunityId":"O-001","title":"补齐回放","status":"final",
+                               "scenario":"回放漏了一批事件。","createdAt":20,"updatedAt":20}]
+        });
+        let dir_p = dir.join("evolution").join("projects").join("ws-impl");
+        std::fs::create_dir_all(&dir_p).unwrap();
+        std::fs::write(dir_p.join("state.json"), st.to_string()).unwrap();
+        let mut r = RoundRecord {
+            id: "r-impl-1".into(),
+            project_id: "ws-impl".into(),
+            trigger: "implement".into(),
+            started_at: 5,
+            summary: "evo/P-001-1750000000000".into(),
+            ..Default::default()
+        };
+        s.upsert_round(r.clone()).unwrap();
+        let issues = s.issues("ws-impl");
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].stage, "implementing");
+        assert_eq!(issues[0].next_action, "实施中 · evo/P-001-1750000000000");
+        assert_eq!(issues[0].progress.implement, "current");
+
+        // 轮收口后回到「方案就绪」
+        r.finished = true;
+        s.upsert_round(r).unwrap();
+        let issues = s.issues("ws-impl");
+        assert_eq!(issues[0].stage, "planned");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v4 §2.1：四档执行模型池——不传不动、逐档覆盖（空串=跟随会话）、形态非法拒、落盘有 modelPool
+    #[test]
+    fn update_settings_accepts_model_pool() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-m");
+        p.enabled = false; // 不触发 wake（无需真实 host）
+        rt.store.put(p).unwrap();
+        assert_eq!(
+            rt.store.get("ws-m").unwrap().model_pool,
+            ModelPool::default()
+        );
+
+        let host = AgentHost::new(std::env::temp_dir(), Arc::new(|_: Value| {}));
+        let saved = rt
+            .update_settings(
+                &host,
+                "ws-m",
+                None,
+                None,
+                None,
+                None,
+                Some(ModelPool {
+                    strong: "p:a:big".into(),
+                    balanced: "".into(),
+                    fast: " p:a:small ".into(),
+                    review: "p:b:other".into(),
+                }),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.model_pool.strong, "p:a:big");
+        assert!(saved.model_pool.balanced.is_empty(), "空串=跟随会话");
+        assert_eq!(saved.model_pool.fast, "p:a:small", "两端空白被归一");
+        assert_eq!(saved.model_pool.review, "p:b:other");
+        let on_disk: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("evolution/projects/ws-m/project.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk["modelPool"]["strong"], "p:a:big");
+        assert_eq!(on_disk["modelPool"]["balanced"], "");
+
+        // 不传 modelPool = 不动
+        let again = rt
+            .update_settings(
+                &host,
+                "ws-m",
+                None,
+                Some(4),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(again.model_pool.strong, "p:a:big");
+
+        // 形态非法拒（与 model 字段同口径）
+        let err = rt
+            .update_settings(
+                &host,
+                "ws-m",
+                None,
+                None,
+                None,
+                None,
+                Some(ModelPool {
+                    strong: "big".into(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("模型引用格式非法"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v4 §2.2：注入文本——四档全空只给一行；有配置时逐档出 ref（+显示名），空档写「跟随会话」
+    #[test]
+    fn model_pool_text_lines() {
+        let empty = ModelPool::default();
+        assert_eq!(
+            model_pool_text(&empty, &|r| r.to_string()),
+            "【执行模型池】未配置，派工一律跟随本会话模型。"
+        );
+        let pool = ModelPool {
+            strong: "p:a:big".into(),
+            balanced: "p:a:mid".into(),
+            fast: "".into(),
+            review: "p:b:other".into(),
+        };
+        // 显示名来自壳内模型配置；查不到的 ref 回落 ref 本身（不重复括号）
+        let text = model_pool_text(&pool, &|r| {
+            if r == "p:a:big" {
+                "GLM-5.4".to_string()
+            } else {
+                r.to_string()
+            }
+        });
+        assert!(
+            text.starts_with("【执行模型池】派工用 spawn_subagents"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- strong（深推理/助手本人）：p:a:big（GLM-5.4）"),
+            "{text}"
+        );
+        assert!(text.contains("- balanced（常规调查）：p:a:mid\n"), "{text}");
+        assert!(text.contains("- fast（明确编码/整理）：跟随会话"), "{text}");
+        assert!(text.contains("- review（独立评审）：p:b:other"), "{text}");
+        assert!(!text.ends_with('\n'), "尾行不留空行（拼接处自己加）");
     }
 }

@@ -115,6 +115,33 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 模型引用 `p:<供应商ID>:<模型>` → 壳内配置里的显示名（`label` 优先，其次模型 id）。
+/// 引用对该用户不可见/格式不对 → None（调用方回落 ref 本身）
+pub(crate) fn model_label(user_dir: &Path, model_ref: &str) -> Option<String> {
+    let mut parts = model_ref.trim().splitn(3, ':');
+    let tag = parts.next()?;
+    let pid = parts.next()?;
+    let mid = parts.next()?;
+    if tag != "p" || pid.is_empty() || mid.is_empty() {
+        return None;
+    }
+    let store = load(user_dir).ok()?;
+    let model = store
+        .providers
+        .iter()
+        .find(|p| p.id == pid)?
+        .models
+        .iter()
+        .find(|m| m.id == mid)?;
+    Some(
+        model
+            .label
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| model.id.clone()),
+    )
+}
+
 /// 清单文件位置（用户数据根下）
 fn providers_path(user_dir: &Path) -> PathBuf {
     user_dir.join(FILE_NAME)

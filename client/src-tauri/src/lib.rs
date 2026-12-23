@@ -476,6 +476,7 @@ pub fn run() {
             // D57 项目进化（壳侧调度 + 收口 + 决策定夺）
             evolution::evolution_list,
             evolution::evolution_get,
+            evolution::evolution_issues,
             evolution::evolution_enable,
             evolution::evolution_disable,
             evolution::evolution_update_settings,
