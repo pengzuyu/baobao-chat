@@ -44,12 +44,14 @@ pub const ISSUE_RUN_STATES: [&str; 9] = [
     "unknown",
 ];
 
-/// 工作结果（当前成果如何）
-pub const ISSUE_OUTCOMES: [&str; 10] = [
+/// 工作结果（当前成果如何）。`completed` = 执行方报完成即完成（v5.1：相信模型的
+/// 完成判断）；`verified` = 确有独立验证通过——两者是「说法不同」不是「高低之分」
+pub const ISSUE_OUTCOMES: [&str; 11] = [
     "none",
     "confirmed",
     "not_reproduced",
     "no_change_needed",
+    "completed",
     "partial",
     "failed",
     "verify_failed",
@@ -58,8 +60,10 @@ pub const ISSUE_OUTCOMES: [&str; 10] = [
     "unknown",
 ];
 
-/// 只有这两种结果允许把阶段推到「已完成」（工具层校验，防虚报）
-pub const DONE_OUTCOMES: [&str; 2] = ["verified", "no_change_needed"];
+/// 允许把阶段推到「已完成」的结果集（工具层校验）。v5.1 起相信模型的完成判断：
+/// `completed`（执行方报完成）与 `verified`（有独立验证）同等放行——验证是模型可选的
+/// 手段，不是系统强制的必经环节；只拦「做了一半/失败/需要人」这类明显没收口的结果
+pub const DONE_OUTCOMES: [&str; 3] = ["completed", "verified", "no_change_needed"];
 
 /// 阶段中文名（界面与汇报用；引擎与壳同一份措辞）
 pub fn stage_label(stage: &str) -> &'static str {
@@ -102,6 +106,7 @@ pub fn outcome_label(outcome: &str) -> &'static str {
         "confirmed" => "已确认",
         "not_reproduced" => "未复现",
         "no_change_needed" => "无需改动",
+        "completed" => "已完成",
         "partial" => "部分完成",
         "failed" => "执行失败",
         "verify_failed" => "验证失败",
@@ -246,7 +251,7 @@ impl Issue {
         // 已完成必须有过硬的成果（防「自己觉得做完了」）
         if next.stage == "done" && !DONE_OUTCOMES.contains(&next.outcome.as_str()) {
             return Err(format!(
-                "阶段推到「已完成」需要 outcome 为 verified 或 no_change_needed（当前 {}）——先做验收，或先置 verifying",
+                "阶段推到「已完成」需要 outcome 为 completed（执行方报完成）、verified 或 no_change_needed（当前 {}）——partial/failed 要先把活干完或关掉事项",
                 next.outcome
             ));
         }
@@ -587,13 +592,16 @@ mod tests {
     }
 
     #[test]
-    fn done_requires_a_verified_outcome() {
+    fn done_accepts_completed_or_verified_but_refuses_partial() {
         let cur = issue();
         let mut next = cur.clone();
         next.stage = "done".into();
         next.outcome = "partial".into();
         let err = cur.check_transition(&next).unwrap_err();
-        assert!(err.contains("verified"), "{err}");
+        assert!(err.contains("completed"), "{err}");
+        // v5.1：执行方报完成即放行，不要求有独立验证
+        next.outcome = "completed".into();
+        assert!(cur.check_transition(&next).is_ok());
         next.outcome = "verified".into();
         assert!(cur.check_transition(&next).is_ok());
         next.outcome = "no_change_needed".into();

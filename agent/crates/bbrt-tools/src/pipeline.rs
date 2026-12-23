@@ -291,6 +291,11 @@ impl PipelineExecutor {
     }
 
     /// D19 会话项目目录（memory_save 作用域路由用）：日常/未登记 → None（用户级）
+    /// 会话工作区表（测试用它把 worker 会话挂到 worktree 路径上验证目录解析）
+    pub fn session_workspaces_for_test(&self) -> Option<bbrt_session::SessionWorkspaces> {
+        self.config.session_workspaces.clone()
+    }
+
     fn session_ws_path(&self, session_id: &str) -> Option<std::path::PathBuf> {
         self.config
             .session_workspaces
@@ -958,6 +963,31 @@ impl ToolExecutor for PipelineExecutor {
                         &args,
                     ),
                     "project_task_cancel" => builtin::project::task_cancel(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    // v5.1 负责人指挥四件：停止/补充写 directives.jsonl（壳消费），看进展/读成果纯读文件
+                    "project_task_stop" => builtin::project::task_stop(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_task_adjust" => builtin::project::task_adjust(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_worker_recent" => builtin::project::worker_recent(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_task_result" => builtin::project::task_result(
                         self.session_ws_path(&call.session_id).as_deref(),
                         self.config.evolution_dir.as_deref(),
                         self.config.store.as_ref(),

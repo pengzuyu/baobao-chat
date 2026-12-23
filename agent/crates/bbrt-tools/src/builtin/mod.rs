@@ -298,6 +298,11 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     registry.register(project::requirement_add_def());
     registry.register(project::task_create_def());
     registry.register(project::task_cancel_def());
+    // v5.1 负责人指挥四件（停止/补充/看进展/读成果）
+    registry.register(project::task_stop_def());
+    registry.register(project::task_adjust_def());
+    registry.register(project::worker_recent_def());
+    registry.register(project::task_result_def());
     registry.register(project::worker_note_def());
     registry.register(project::task_finish_def());
     // v5 补丁（契约 §11/§14）：到点提醒与项目文档——文档与 evolution_update_doc

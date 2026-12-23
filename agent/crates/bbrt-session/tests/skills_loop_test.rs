@@ -423,6 +423,10 @@ impl ToolExecutor for SceneTools {
             "read_file",
             "write_file",
             "run_command",
+            "grep_files",
+            "glob_files",
+            "list_projects",
+            "session_search",
             "ask_user",
             "spawn_subagents",
             "skill_manage",
@@ -433,6 +437,10 @@ impl ToolExecutor for SceneTools {
             "project_issue_update",
             "project_task_create",
             "project_task_cancel",
+            "project_task_stop",
+            "project_task_adjust",
+            "project_worker_recent",
+            "project_task_result",
             "project_worker_note",
             "project_task_finish",
             "project_followup_set",
@@ -477,20 +485,30 @@ fn scene_tools(scene: bbrt_session::loop_runner::Scene) -> Vec<String> {
 }
 
 #[test]
-fn project_lead_surface_is_project_tools_and_ask_user_only() {
+fn project_lead_surface_is_project_tools_plus_readonly_lookups() {
     let names = scene_tools(bbrt_session::loop_runner::Scene::ProjectLead);
-    // 助手指挥项目管理，不亲自读仓：只剩 project_* 与 ask_user
+    // 助手指挥项目管理；v5.1 加只读信息工具（答「用什么技术栈」/给任务写清背景），写/执行/派发全剔
     for kept in [
         "project_snapshot",
         "project_issue_create",
         "project_issue_update",
         "project_task_create",
+        "project_task_stop",
+        "project_task_adjust",
+        "project_worker_recent",
+        "project_task_result",
         "ask_user",
         // v5 补丁（契约 §11/§14）：到点提醒与项目文档在助手面
         "project_followup_set",
         "project_doc_list",
         "project_doc_get",
         "project_doc_update",
+        // v5.1 只读信息面
+        "read_file",
+        "grep_files",
+        "glob_files",
+        "list_projects",
+        "session_search",
     ] {
         assert!(
             names.contains(&kept.to_string()),
@@ -498,8 +516,8 @@ fn project_lead_surface_is_project_tools_and_ask_user_only() {
         );
     }
     for gone in [
-        "read_file",
         "write_file",
+        "edit_file",
         "run_command",
         "spawn_subagents",
         "skill_manage",
@@ -512,9 +530,21 @@ fn project_lead_surface_is_project_tools_and_ask_user_only() {
         );
     }
     assert!(
-        names
-            .iter()
-            .all(|n| n.starts_with("project_") || n == "ask_user"),
+        names.iter().all(|n| {
+            n.starts_with("project_")
+                || matches!(
+                    n.as_str(),
+                    "ask_user"
+                        | "read_file"
+                        | "grep_files"
+                        | "glob_files"
+                        | "list_projects"
+                        | "session_search"
+                        | "memory_read"
+                        | "progress_update"
+                        | "skill"
+                )
+        }),
         "{names:?}"
     );
 }

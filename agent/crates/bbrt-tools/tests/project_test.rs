@@ -47,6 +47,8 @@ fn fx() -> Fx {
     reg.set("sess-lead", Some(real.clone()));
     // worker 会话：同一项目目录（壳建 worker 会话时会挂同一项目根）
     reg.set("sess-worker", Some(real.clone()));
+    reg.set("sess-w", Some(real.clone()));
+    reg.set("sess-w2", Some(real.clone()));
     reg.set("sess-none", None);
     let mut cfg = ToolsConfig::new(real);
     cfg.policy = Some(ToolPolicy::default());
@@ -163,6 +165,11 @@ fn all_ten_project_tools_are_registered() {
         "project_task_cancel",
         "project_worker_note",
         "project_task_finish",
+        // v5.1 负责人指挥四件：停止/补充写 directives、看进展/读成果纯读
+        "project_task_stop",
+        "project_task_adjust",
+        "project_worker_recent",
+        "project_task_result",
         // v5 补丁（契约 §11/§14）：到点提醒与项目文档四件
         "project_followup_set",
         "project_doc_list",
@@ -174,7 +181,11 @@ fn all_ten_project_tools_are_registered() {
         // 只有纯读的三件是 read_only（worker 子面 explorer 类收紧靠它）
         let read_only = matches!(
             name,
-            "project_snapshot" | "project_doc_list" | "project_doc_get"
+            "project_snapshot"
+                | "project_doc_list"
+                | "project_doc_get"
+                | "project_worker_recent"
+                | "project_task_result"
         );
         assert_eq!(def.read_only, read_only, "{name}");
         assert!(!def.description.is_empty(), "{name}");
@@ -491,70 +502,119 @@ fn task_finish_writes_result_and_marks_the_task() {
     assert_eq!(issues_json(&f)[0]["stage"], "received");
 }
 
-/// v5 M4：实施类任务收口后自动派生一条独立验证任务——「代码写完了」不等于「问题解决了」；
-/// 验证任务依赖实施任务、只读、并把事项推进到 verifying
+/// v5.1：实施任务收口**不再**自动派生验证任务——相信模型的完成判断；助手要验证自己建
 #[test]
-fn implement_finish_derives_a_verify_task() {
+fn implement_finish_does_not_derive_a_verify_task() {
     let f = fx();
     let id = make_issue(&f, "历史会话记录缺失");
     let (ok, out, _) = f.run(
         "project_task_create",
         serde_json::json!({
             "issueId": id, "kind": "implement", "goal": "补齐历史事件回放",
-            "scope": "workspace", "acceptance": "回放不再丢记录"
+            "scope": "workspace"
         }),
     );
     assert!(ok, "{out}");
-    // 助手把事项推进到实施中（真实流程里由 lead 更新）
     let (ok, out, _) = f.run(
         "project_issue_update",
         serde_json::json!({ "id": id, "stage": "implementing", "runState": "running", "nextStep": "实施中" }),
     );
     assert!(ok, "{out}");
     write_claim(&f, "T-001-1", "r-impl", "sess-worker", "running");
+    // outcome=completed：worker 自己判断干完了就是完成，不要求先过一道验证
     let (ok, out, _) = f.run_as(
         "sess-worker",
         "project_task_finish",
         serde_json::json!({
-            "taskId": "T-001-1", "outcome": "verified",
+            "taskId": "T-001-1", "outcome": "completed",
             "summary": "已补齐回放并跑通测试"
         }),
     );
     assert!(ok, "{out}");
-    assert!(out.contains("独立验证任务 T-001-2"), "{out}");
-    let v = task_row(&f, "T-001-2");
-    assert_eq!(v["kind"], "verify");
-    assert_eq!(v["scope"], "readonly");
-    assert_eq!(v["status"], "queued");
-    assert_eq!(v["dependsOn"][0], "T-001-1");
-    // 事项推进到验证中，下一步指向验证任务
-    let issue = &issues_json(&f)[0];
-    assert_eq!(issue["stage"], "verifying");
-    assert_eq!(issue["runState"], "queued");
-    assert!(issue["nextStep"].as_str().unwrap().contains("T-001-2"));
-    assert!(issue["links"]["taskIds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|x| x == "T-001-2"));
+    assert!(out.contains("已完成"), "{out}");
+    assert!(!out.contains("验证任务"), "v5.1 不再自动派验证：{out}");
+    let t = task_row(&f, "T-001-1");
+    assert_eq!(t["status"], "done");
+    assert!(
+        !fs::read_to_string(proj_dir(&f).join("tasks.jsonl")).unwrap().contains("T-001-2"),
+        "不该派生出验证任务"
+    );
+    // 事项阶段不被改写（lead 自己决定下一步）
+    assert_eq!(issues_json(&f)[0]["stage"], "implementing");
 
-    // 只读调查类任务收口不派生验证（避免无意义的验证链）
+    // 事项直接推到 done：completed 放行（以前要 verified）
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "stage": "done", "outcome": "completed" }),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(issues_json(&f)[0]["stage"], "done");
+}
+
+/// v5.1 负责人指挥工具：stop/adjust 写 directives.jsonl（壳消费），recent 读进展，result 读完整成果
+#[test]
+fn lead_control_tools_write_directives_and_read_results() {
+    let f = fx();
+    let id = make_issue(&f, "某缺陷");
     let (ok, out, _) = f.run(
         "project_task_create",
-        serde_json::json!({
-            "issueId": id, "kind": "investigate", "goal": "再查一遍",
-            "scope": "readonly", "acceptance": "结论"
-        }),
+        serde_json::json!({ "issueId": id, "kind": "investigate", "goal": "查", "scope": "readonly" }),
     );
     assert!(ok, "{out}");
-    write_claim(&f, "T-001-3", "r-q", "sess-worker", "running");
+    // 还没被领走 → stop / adjust / recent 都拒
+    for tool in ["project_task_stop", "project_task_adjust", "project_worker_recent"] {
+        let args = serde_json::json!({ "taskId": "T-001-1", "text": "x" });
+        let (ok, out, code) = f.run(tool, args);
+        assert!(!ok && code == Some(8030), "{tool}: {out}");
+    }
+    let (ok, _, code) = f.run("project_task_result", serde_json::json!({ "taskId": "T-001-1" }));
+    assert!(!ok && code == Some(8030));
+    write_claim(&f, "T-001-1", "r-run", "sess-w", "running");
+    let (ok, out, _) = f.run_as("sess-w", "project_worker_note", serde_json::json!({ "text": "已排除存储层" }));
+    assert!(ok, "{out}");
     let (ok, out, _) = f.run_as(
-        "sess-worker",
+        "sess-w",
         "project_task_finish",
-        serde_json::json!({ "taskId": "T-001-3", "outcome": "confirmed", "summary": "确认存在" }),
+        serde_json::json!({ "taskId": "T-001-1", "outcome": "confirmed", "summary": "根因是恢复阶段过滤", "evidence": ["src/a.rs:12"] }),
     );
     assert!(ok, "{out}");
-    assert!(!out.contains("独立验证任务"), "{out}");
+    // recent：能读到 worker 记的进展
+    let (ok, out, _) = f.run("project_worker_recent", serde_json::json!({ "taskId": "T-001-1" }));
+    assert!(ok, "{out}");
+    assert!(out.contains("已排除存储层"), "{out}");
+    // result：完整结论与证据
+    let (ok, out, _) = f.run("project_task_result", serde_json::json!({ "taskId": "T-001-1" }));
+    assert!(ok, "{out}");
+    assert!(out.contains("恢复阶段过滤") && out.contains("src/a.rs:12"), "{out}");
+    // 消费后（.consumed）仍能读
+    fs::rename(
+        proj_dir(&f).join("results").join("T-001-1.json"),
+        proj_dir(&f).join("results").join("T-001-1.json.consumed"),
+    )
+    .unwrap();
+    let (ok, out, _) = f.run("project_task_result", serde_json::json!({ "taskId": "T-001-1" }));
+    assert!(ok && out.contains("恢复阶段过滤"), "{out}");
+    // stop：任务已 done → 拒（只有运行中能停）。壳 tick 消费结果后会把 claim 置 done，这里模拟那一步
+    write_claim(&f, "T-001-1", "r-run", "sess-w", "done");
+    let (ok, _, code) = f.run("project_task_stop", serde_json::json!({ "taskId": "T-001-1" }));
+    assert!(!ok && code == Some(8030));
+    // adjust：已结束 → 仍写指令（壳落 inbox，下次安排带上）
+    let (ok, out, _) = f.run("project_task_adjust", serde_json::json!({ "taskId": "T-001-1", "text": "只看重新打开后" }));
+    assert!(ok, "{out}");
+    let d = fs::read_to_string(proj_dir(&f).join("directives.jsonl")).unwrap();
+    assert!(d.contains("\"kind\":\"adjust\"") && d.contains("只看重新打开后"), "{d}");
+    // 再建一条任务、领走、运行中 → stop 写指令
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({ "issueId": id, "kind": "design", "goal": "方案", "scope": "readonly" }),
+    );
+    assert!(ok, "{out}");
+    write_claim(&f, "T-001-2", "r-run2", "sess-w2", "running");
+    let (ok, out, _) = f.run("project_task_stop", serde_json::json!({ "taskId": "T-001-2", "reason": "方向不对" }));
+    assert!(ok, "{out}");
+    assert!(out.contains("已请求停止"), "{out}");
+    let d = fs::read_to_string(proj_dir(&f).join("directives.jsonl")).unwrap();
+    assert!(d.contains("\"kind\":\"stop\"") && d.contains("T-001-2") && d.contains("方向不对"), "{d}");
 }
 
 #[test]
@@ -815,4 +875,51 @@ fn lead_note_carries_patrol_followup_and_docs() {
     assert!(note.contains("【定时汇报】") && note.contains("project_followup_set"));
     assert!(note.contains("project_doc_update") && note.contains("explicitly asks"));
     assert!(note.contains("≤400 characters"), "{note}");
+}
+
+
+/// v5.1：隔离工作树里的 worker——cwd 是 worktree（不是登记项目），project_* 要顺着 .git 文件
+/// 指回主仓库解析到原项目的状态目录，任务/成果才落得回去（以前落 fallback 键、找不到任务）
+#[test]
+fn worktree_session_resolves_to_the_main_project_state_dir() {
+    let f = fx();
+    let id = make_issue(&f, "某缺陷");
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({ "issueId": id, "kind": "implement", "goal": "改", "scope": "isolated-worktree" }),
+    );
+    assert!(ok, "{out}");
+    // 主仓建一个 worktree（与壳 create_worktree 同形：<root>/<taskId>-<ts>）
+    let main = f.proj.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(main)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["init", "-q"]);
+    run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init"]);
+    let wt_root = f.evo.path().join("worktrees");
+    std::fs::create_dir_all(&wt_root).unwrap();
+    let wt = wt_root.join("T-001-1-1700");
+    run(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "evo/T-001-1-1700", "HEAD"]);
+    assert!(wt.join(".git").is_file(), "worktree 的 .git 应是文件");
+    // worker 会话挂在 worktree 路径上
+    let real_wt = fs::canonicalize(&wt).unwrap();
+    let reg = f.ex.session_workspaces_for_test().expect("装配了 session_workspaces");
+    reg.set("sess-wt", Some(real_wt.clone()));
+    // 从 worktree 会话调 project_snapshot：应能看到主项目的事项（同一个状态目录）
+    let (ok, out, _) = f.run_as("sess-wt", "project_snapshot", serde_json::json!({}));
+    assert!(ok, "{out}");
+    assert!(out.contains(id.as_str()), "worktree 会话要看到原项目的状态目录：{out}");
+    write_claim(&f, "T-001-1", "r-impl", "sess-wt", "running");
+    let (ok, out, _) = f.run_as(
+        "sess-wt",
+        "project_task_finish",
+        serde_json::json!({ "taskId": "T-001-1", "outcome": "completed", "summary": "改完了" }),
+    );
+    assert!(ok, "worktree 里收尾要能找到任务：{out}");
+    assert!(proj_dir(&f).join("results").join("T-001-1.json").exists(), "结果落回原项目");
 }

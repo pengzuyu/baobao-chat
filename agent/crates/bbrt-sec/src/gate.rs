@@ -225,6 +225,10 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "project_requirement_add"
         | "project_task_create"
         | "project_task_cancel"
+        | "project_task_stop"
+        | "project_task_adjust"
+        | "project_worker_recent"
+        | "project_task_result"
         | "project_worker_note"
         | "project_task_finish"
         // v5 补丁（契约 §11/§14）：followups.json 与项目文档同样写在项目状态目录，
@@ -812,6 +816,10 @@ mod tests {
             "project_requirement_add",
             "project_task_create",
             "project_task_cancel",
+            "project_task_stop",
+            "project_task_adjust",
+            "project_worker_recent",
+            "project_task_result",
             "project_worker_note",
             "project_task_finish",
             "project_followup_set",

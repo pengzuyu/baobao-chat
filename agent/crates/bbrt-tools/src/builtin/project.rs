@@ -69,11 +69,13 @@ const TASK_KINDS: &[&str] = &[
 const TASK_SCOPES: &[&str] = &["readonly", "workspace", "isolated-worktree"];
 const PLAN_STATUSES: &[&str] = &["todo", "doing", "done", "dropped"];
 /** worker 可写的任务结果（`done` 判据用 [`TASK_DONE_OUTCOMES`]；cancelled/needs_human
-/// 一律落 failed，原因留在 summary 里） */
+/// 一律落 failed，原因留在 summary 里）。v5.1 新增 `completed`：执行方判断活干完了就是
+/// 完了，不要求先过一道验证；`verified` 仍用于「确实做了验证」的场合 */
 const WORKER_OUTCOMES: &[&str] = &[
     "confirmed",
     "not_reproduced",
     "no_change_needed",
+    "completed",
     "verified",
     "partial",
     "failed",
@@ -81,14 +83,14 @@ const WORKER_OUTCOMES: &[&str] = &[
     "needs_human",
     "cancelled",
 ];
-/// 任务层面「这项活干完了」的结果集（契约 §3/§8）：比事项阶段的收口口径
-/// （[`issue::DONE_OUTCOMES`] 只认 verified / no_change_needed）宽——调查任务确认
-/// 了问题、或确认不存在/无需改动，任务本身就结束了；事项能不能推到 done 仍由
-/// 助手按收口口径决定
+/// 任务层面「这项活干完了」的结果集（契约 §3/§8）：比事项阶段的收口口径宽——调查任务确认
+/// 了问题、或确认不存在/无需改动，任务本身就结束了；事项能不能推到 done 由助手按
+/// [`issue::DONE_OUTCOMES`]（completed / verified / no_change_needed）决定
 const TASK_DONE_OUTCOMES: &[&str] = &[
     "confirmed",
     "not_reproduced",
     "no_change_needed",
+    "completed",
     "verified",
 ];
 
@@ -385,8 +387,9 @@ pub fn issue_update_def() -> ToolDef {
         "改事项的状态与描述。stage 表示做到哪一步（received→investigating→diagnosed→planning\
          →reviewing→ready→implementing→verifying→accepted→done / cancelled），runState 表示\
          现在能不能继续，outcome 表示当前成果。硬规矩：未结束的事项必须有 nextStep；\
-         stage=done 需要 outcome 为 verified 或 no_change_needed；runState=paused 必须给 \
-         pauseReason。不合规会被拒并说明原因。",
+         stage=done 需要 outcome 为 completed（执行方报完成）、verified（有独立验证）或 \
+         no_change_needed；runState=paused 必须给 \
+         pauseReason。不合规会被拒并说明原因。阶段不是必经流程——按事情性质自己决定走哪几步。",
         json!({
             "type": "object",
             "properties": {
@@ -482,21 +485,21 @@ pub fn task_create_def() -> ToolDef {
          后由队列自动领取，你不要等待、不要自己执行——建完就用一句话回执结束回合。\
          kind=investigate（调查定位）/design（方案）/implement（实施）/verify（验证）/\
          review（评审）/research（外部调研）；scope=readonly（只读）/workspace（改工作区，\
-         同事项内与其它写任务互斥）/isolated-worktree（隔离分支实施）。acceptance 写清「什么\
-         样算完成」，worker 只能按它收尾。",
+         同事项内与其它写任务互斥）/isolated-worktree（隔离分支实施）。acceptance 可选：有\
+         明确要求就写（用户原话/约束/交付形态），没有就留空——worker 自己判断怎么算完成。",
         json!({
             "type": "object",
             "properties": {
                 "issueId": { "type": "string", "description": "所属事项编号 I-nnn" },
                 "kind": { "type": "string", "enum": TASK_KINDS },
-                "goal": { "type": "string", "description": "要达成什么（一句话，worker 只看这个和 acceptance）" },
+                "goal": { "type": "string", "description": "要达成什么（一句话，写清背景与交付形态）" },
                 "scope": { "type": "string", "enum": TASK_SCOPES },
-                "acceptance": { "type": "string", "description": "验收标准：给出什么算完成" },
+                "acceptance": { "type": "string", "description": "要求/约束（可选：用户原话、不能动什么、交付成什么样）" },
                 "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置任务号（全部 done 才可领取）" },
                 "priority": { "type": "string", "enum": PRIORITIES },
                 "maxMinutes": { "type": "integer", "description": "时限预算（分钟，缺省 30）" }
             },
-            "required": ["issueId", "kind", "goal", "scope", "acceptance"]
+            "required": ["issueId", "kind", "goal", "scope"]
         }),
         false,
     )
@@ -537,10 +540,11 @@ pub fn task_finish_def() -> ToolDef {
     def(
         "project_task_finish",
         "收尾本任务（每次执行恰好调一次，作为最后一个动作）：写结果并把任务置为完成/失败。\
-         outcome=confirmed（问题确认存在）/not_reproduced（没复现）/no_change_needed（无需改动）\
-         /verified（改完已验证）/partial（做了一部分）/failed（做不下去）/verify_failed（验证\
-         没过）/needs_human（要人定）/cancelled（被叫停）。拿不到结论就如实写 failed 或 \
-         needs_human，别编通过。",
+         outcome=completed（活干完了——你自己判断完成就是完成）/confirmed（问题确认存在）\
+         /not_reproduced（没复现）/no_change_needed（无需改动）/verified（改完且做了验证）\
+         /partial（做了一部分）/failed（做不下去）/verify_failed（验证没过）/needs_human（要人定）\
+         /cancelled（被叫停）。拿不到结论就如实写 failed 或 needs_human，别编通过。\
+         evidence/artifacts/testsPassed 有就写，没有不影响完成。",
         json!({
             "type": "object",
             "properties": {
@@ -885,8 +889,8 @@ pub(crate) fn task_create(
     let scope = str_arg(args, "scope").unwrap_or_else(|| "readonly".into());
     check_enum(&scope, TASK_SCOPES, "scope")?;
     let goal = str_arg(args, "goal").ok_or_else(|| deny(CODE_ARGS, "缺 goal（要达成什么）"))?;
-    let acceptance = str_arg(args, "acceptance")
-        .ok_or_else(|| deny(CODE_ARGS, "缺 acceptance（什么样算完成）"))?;
+    // v5.1：acceptance 可选——相信 worker 自己判断怎么算完成；有明确要求才写
+    let acceptance = str_arg(args, "acceptance").unwrap_or_default();
     let mut issues = issue::read_issues(&dir);
     let i_idx = find_issue(&issues, &issue_id)?;
     let cur = issues[i_idx].clone();
@@ -966,7 +970,7 @@ pub(crate) fn task_cancel(
         return Err(deny(
             CODE_STATE,
             format!(
-                "任务 {task_id} 已是 {}，不能取消（运行中的任务由壳体停止）",
+                "任务 {task_id} 已是 {}，不能取消（运行中的任务用 project_task_stop）",
                 tasks[t_idx].status
             ),
         ));
@@ -1038,6 +1042,230 @@ pub(crate) fn worker_note(
     )))
 }
 
+// ── v5.1 负责人指挥工具（契约 §9 的 RT 面）────────────────────────────────────
+//
+// 停止/补充要动的是另一个会话（worker），那是壳的能力；RT 侧不直接碰别的会话，而是
+// 写一条指令到 `directives.jsonl`，壳 tick（worker 在跑时 5s）消费后调自己的
+// task_stop / task_adjust，文件改名为 .consumed（与 results/ 同一套防重）。查进展与
+// 读成果是纯读文件，直接做。
+
+/// 助手指令文件（RT 写、壳消费）
+fn directives_path(dir: &Path) -> PathBuf {
+    dir.join("directives.jsonl")
+}
+
+fn append_directive(dir: &Path, v: &Value) -> Result<(), ToolBlock> {
+    let line = serde_json::to_string(v).map_err(|e| deny(CODE_STATE, format!("序列化指令失败：{e}")))?;
+    let path = directives_path(dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| deny(CODE_STATE, format!("建目录失败：{e}")))?;
+    }
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| deny(CODE_STATE, format!("打开指令文件失败：{e}")))?;
+    writeln!(f, "{line}").map_err(|e| deny(CODE_STATE, format!("写指令失败：{e}")))
+}
+
+pub fn task_stop_def() -> ToolDef {
+    def(
+        "project_task_stop",
+        "停掉正在运行的任务（用户说先停/方向不对/已不需要）。只对正在执行的任务有效；排队中的用 \
+         project_task_cancel。停止是异步的：写入指令后最多几秒生效，回执说明是否已请求停止。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号" },
+                "reason": { "type": "string", "description": "为什么停（给用户看）" }
+            },
+            "required": ["taskId"]
+        }),
+        false,
+    )
+}
+
+pub(crate) fn task_stop(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId"))?;
+    let reason = str_arg(args, "reason").unwrap_or_default();
+    let claims = read_claims(&dir);
+    let Some(c) = claims.claims.get(&task_id) else {
+        return Err(deny(CODE_STATE, format!("任务 {task_id} 没有领取记录（还没被领走）——排队中的用 project_task_cancel")));
+    };
+    if c.state != "running" {
+        return Err(deny(
+            CODE_STATE,
+            format!("任务 {task_id} 已不在运行（{}）", c.state),
+        ));
+    }
+    append_directive(
+        &dir,
+        &json!({
+            "at": now_ms(), "kind": "stop", "source": "lead",
+            "taskId": task_id, "runId": c.run_id, "sessionId": c.session_id,
+            "reason": reason,
+        }),
+    )?;
+    Ok(ok_output(format!(
+        "已请求停止 {task_id}（run {}）——几秒内生效；生效后会有任务结果回报。{}",
+        c.run_id,
+        if reason.is_empty() { String::new() } else { format!("理由：{reason}") }
+    )))
+}
+
+pub fn task_adjust_def() -> ToolDef {
+    def(
+        "project_task_adjust",
+        "给正在运行的任务补一句话（用户补充要求/改方向/提醒注意什么）。运行中会直接投递给 worker；\
+         已结束则记下、下次安排时带上。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号" },
+                "text": { "type": "string", "description": "补充内容（一句话，直接给 worker 看）" }
+            },
+            "required": ["taskId", "text"]
+        }),
+        false,
+    )
+}
+
+pub(crate) fn task_adjust(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId"))?;
+    let text = str_arg(args, "text")
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| deny(CODE_ARGS, "缺 text（要补充什么）"))?;
+    let claims = read_claims(&dir);
+    let Some(c) = claims.claims.get(&task_id) else {
+        return Err(deny(CODE_STATE, format!("任务 {task_id} 没有领取记录——还没被领走，用 project_requirement_add 挂到事项上")));
+    };
+    append_directive(
+        &dir,
+        &json!({
+            "at": now_ms(), "kind": "adjust", "source": "lead",
+            "taskId": task_id, "runId": c.run_id, "sessionId": c.session_id,
+            "text": text,
+        }),
+    )?;
+    Ok(ok_output(format!(
+        "已投递补充给 {task_id}（{}）：{}",
+        if c.state == "running" { "运行中，几秒内送达" } else { "已结束，记下待下次安排时带上" },
+        text.chars().take(NOTE_CAP).collect::<String>()
+    )))
+}
+
+pub fn worker_recent_def() -> ToolDef {
+    def(
+        "project_worker_recent",
+        "看某个任务最近几条进展（用户问「做到哪了」）。返回 worker 主动记的进展行 + 当前运行态；\
+         为空不代表没在干活，只代表它没记。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号" },
+                "limit": { "type": "integer", "description": "几条（缺省 5）" }
+            },
+            "required": ["taskId"]
+        }),
+        true,
+    )
+}
+
+pub(crate) fn worker_recent(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId"))?;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .clamp(1, 20) as usize;
+    let claims = read_claims(&dir);
+    let Some(c) = claims.claims.get(&task_id) else {
+        return Err(deny(CODE_STATE, format!("任务 {task_id} 还没有领取记录")));
+    };
+    let lines = issue::recent_progress(&dir, &c.run_id, limit);
+    let mut s = format!(
+        "{task_id} · run {} · 态 {} · 执行者 {}",
+        c.run_id, c.state, c.worker
+    );
+    if lines.is_empty() {
+        s.push_str("\n（还没记进展）");
+    } else {
+        for l in &lines {
+            s.push_str(&format!("\n{} {}", l.kind, l.text));
+        }
+    }
+    Ok(ok_output(s))
+}
+
+pub fn task_result_def() -> ToolDef {
+    def(
+        "project_task_result",
+        "读某个任务的完整工作成果（结论/证据/产物/测试数）——任务结果回报里的摘要不够时用这个。\
+         已消费的结果也能读。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号" }
+            },
+            "required": ["taskId"]
+        }),
+        true,
+    )
+}
+
+pub(crate) fn task_result(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId"))?;
+    // 壳消费后会把 <id>.json 改名 <id>.json.consumed——两处都找
+    let p = issue::result_path(&dir, &task_id);
+    let path = if p.exists() {
+        p
+    } else {
+               let c = p.with_extension("json.consumed");
+        if c.exists() {
+            c
+        } else {
+            return Err(deny(CODE_STATE, format!("任务 {task_id} 还没有结果（没做完，或不是本项目的任务）")));
+        }
+    };
+    let raw = fs::read_to_string(&path).map_err(|e| deny(CODE_STATE, format!("读结果失败：{e}")))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| deny(CODE_STATE, format!("结果不是合法 JSON：{e}")))?;
+    Ok(ok_output(serde_json::to_string_pretty(&v).unwrap_or(raw)))
+}
+
 pub(crate) fn task_finish(
     workspace: Option<&Path>,
     evolution_dir: Option<&Path>,
@@ -1098,56 +1326,10 @@ pub(crate) fn task_finish(
         )
         .map_err(|e| deny(CODE_STATE, e))?;
     }
-    // v5 M4：实施类任务收口后**自动派生一条独立验证任务**——「代码写完了」不等于「问题解决
-    // 了」，把验证做成流程的一部分，而不是指望助手每轮都记得补一条（漏一次就虚报完成）。
-    // 事项推到 done 仍需 outcome=verified（见 Issue::check_transition）。
-    let mut verify_id: Option<String> = None;
-    if task.kind == "implement" && passed {
-        let mut issues = issue::read_issues(&dir);
-        if let Some(pos) = issues.iter().position(|i| i.id == task.issue_id) {
-            if !issues[pos].is_terminal() {
-                let fresh = issue::read_tasks(&dir);
-                let vid = next_task_id(&fresh, &task.issue_id);
-                let mut v = Task::new(&vid, &task.issue_id, now);
-                v.kind = "verify".into();
-                v.scope = "readonly".into();
-                v.priority = issues[pos].priority.clone();
-                v.goal = format!(
-                    "独立验证「{}」是否真正解决原问题",
-                    issues[pos].title.chars().take(40).collect::<String>()
-                );
-                v.acceptance = format!(
-                    "按原问题复现路径确认修改后不再出现；检查兼容性与回归；给出 verified 或 verify_failed 与证据。实施方结论：{}",
-                    summary.chars().take(120).collect::<String>()
-                );
-                v.depends_on = vec![task_id.clone()];
-                v.rev = issues[pos].requirement_version;
-                if let Err(e) = issue::append_task(&dir, &v) {
-                    return Err(deny(CODE_STATE, e));
-                }
-                let item = &mut issues[pos];
-                item.links.task_ids.push(vid.clone());
-                if item.run_state != "paused" {
-                    item.run_state = "queued".into();
-                }
-                item.next_step = format!("独立验证中（{vid}）");
-                item.stage = if item.stage == "implementing" {
-                    "verifying".into()
-                } else {
-                    item.stage.clone()
-                };
-                item.updated_at = now;
-                write_issues(&dir, &issues)?;
-                verify_id = Some(vid);
-            }
-        }
-    }
-    let tail = match &verify_id {
-        Some(vid) => format!("\n已自动派生独立验证任务 {vid}（排队中）——验证结论决定事项能不能 done"),
-        None => String::new(),
-    };
+    // v5.1：不再自动派生验证任务——相信模型的完成判断，验证是助手按事情性质自己安排的
+    // 可选手段（project_task_create kind=verify），不是每个实施任务必经的环节
     Ok(ok_output(format!(
-        "{task_id} 已收尾：{}（{}）· 结果已写 results/{task_id}.json\n{}{tail}",
+        "{task_id} 已收尾：{}（{}）· 结果已写 results/{task_id}.json\n{}",
         issue::outcome_label(&outcome),
         task.status,
         summary

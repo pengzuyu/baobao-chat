@@ -1805,13 +1805,30 @@ impl SessionRunner {
                 }
             }
             match &self.scene {
-                // D57 v5 项目助手：只指挥项目管理——project_* 与 ask_user，其余全剔
-                // （无文件/命令/派发工具：助手不亲自读仓、不亲自执行，不靠提示词自觉）
+                // D57 v5 项目助手：以 project_* + ask_user 为主，加上只读信息工具——
+                // 助手要能回答「我们用什么技术栈」「刚才改了啥」这种问题，不能只会看
+                // 项目管理系统；但写/执行/派发全剔：活交给队列，助手保持可响应用户
+                // （职责引导靠场景段，这里只管能力边界）
                 Scene::ProjectLead => {
-                    tool_specs.retain(|s| s.name.starts_with("project_") || s.name == "ask_user")
+                    tool_specs.retain(|s| {
+                        s.name.starts_with("project_")
+                            || s.name == "ask_user"
+                            || matches!(
+                                s.name.as_str(),
+                                "read_file"
+                                    | "grep_files"
+                                    | "glob_files"
+                                    | "list_projects"
+                                    | "session_search"
+                                    | "memory_read"
+                                    | "progress_update"
+                                    | "skill"
+                            )
+                    })
                 }
                 Scene::ProjectWorker => {
-                    // 任务执行者：常规执行工具在面（按任务 scope 收紧是提示词责任），
+                    // 任务执行者：常规执行工具在面（scope=readonly 的任务由壳以 ask 档
+                    // 起会话——写操作必弹卡、无人值守自动拒，是真实权限边界不是提示词）；
                     // 但事项与任务定义是助手的权限，worker 只记进展与收尾；合同文档与
                     // 排期也是助手的事（契约 §14：文档不在 worker 工具面）
                     tool_specs.retain(|s| {
@@ -1823,6 +1840,8 @@ impl SessionRunner {
                                 | "project_issue_split"
                                 | "project_task_create"
                                 | "project_task_cancel"
+                                | "project_task_stop"
+                                | "project_task_adjust"
                                 | "project_followup_set"
                                 | "project_doc_list"
                                 | "project_doc_get"

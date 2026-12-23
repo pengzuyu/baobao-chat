@@ -470,8 +470,48 @@ pub(crate) fn project_dir(
                 .map(|w| w.id)
         })
         .filter(|id| !id.is_empty())
+        // v5.1：隔离工作树里的 worker——cwd 是 worktree（壳代建，不是登记项目），
+        // 按它解不到登记行；顺着 worktree 的 .git 文件指回主仓库再查一次，任务/成果
+        // 才能落回原项目的状态目录（否则落 fallback 键、找不到任务）
+        .or_else(|| {
+            let main = worktree_main_repo(&real)?;
+            store.and_then(|s| {
+                let st = lock_store(s);
+                st.get_workspace_by_path(&main.to_string_lossy())
+                    .ok()
+                    .flatten()
+                    .map(|w| w.id)
+            })
+            .filter(|id| !id.is_empty())
+        })
         .unwrap_or_else(|| fallback_key(&real));
     Ok(root.join("projects").join(id))
+}
+
+/// git worktree 的根目录里 `.git` 是个文件（不是目录），内容 `gitdir: <主仓>/.git/worktrees/<名>`；
+/// 由此指回主仓库根。不是 worktree（.git 是目录 / 文件读不到 / 格式不认）回 None
+fn worktree_main_repo(ws: &Path) -> Option<PathBuf> {
+    let git_file = ws.join(".git");
+    if !git_file.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&git_file).ok()?;
+    let line = raw.lines().next()?.trim();
+    let gitdir = line.strip_prefix("gitdir:")?.trim();
+    let gitdir = Path::new(gitdir);
+    // <主仓>/.git/worktrees/<名> → 砍三层
+    let wt = gitdir.parent()?; // .../.git/worktrees
+    if wt.file_name()?.to_str()? != "worktrees" {
+        return None;
+    }
+    let dot_git = wt.parent()?; // .../.git
+    if dot_git.file_name()?.to_str()? != ".git" {
+        return None;
+    }
+    let main = dot_git.parent()?; // 主仓根
+    // 相对路径形态（老 git）按 worktree 根解析
+    let abs = if main.is_relative() { ws.join(main) } else { main.to_path_buf() };
+    fs::canonicalize(abs).ok()
 }
 
 /// 无 store 时的目录键回落：目录名（ASCII 字母数字与 . _ -，其余折成 '-'，截 32）
