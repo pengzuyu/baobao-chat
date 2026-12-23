@@ -1347,6 +1347,53 @@ func TestGitlabMemberAddedIdempotentKey(t *testing.T) {
 	}
 }
 
+// 定向事件不剔操作者（2026-12-28 用户拍板）：自己把自己加为检视人/受派人就是一次「点名",
+// 照发通知（才有自动分析可起）。过去把操作者从 added 里减掉，事件被抹掉、退化出一条
+// 发给别人的 updated——本人永远收不到。参与者类事件仍剔操作者（见 TestGitlabMergeApproved）。
+func TestGitlabSelfAssignmentStillNotifies(t *testing.T) {
+	now := time.Now
+	// 张三（1234）在自己的 MR 上把自己加为检视人 + 受派人
+	payload := `{"object_kind":"merge_request",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":9004,"iid":45,"title":"修复登录超时","action":"update",
+	    "url":"http://gitlab.corp/team-a/backend/-/merge_requests/45","author_id":1234,
+	    "assignee_ids":[1234],"reviewer_ids":[1234]},
+	  "changes":{"assignees":{"previous":[],"current":[{"id":1234}]},
+	             "reviewers":{"previous":[],"current":[{"id":1234}]}}}`
+	envs, err := NormalizeGitlab([]byte(payload), "http://gitlab.corp", now)
+	if err != nil {
+		t.Fatalf("归一化失败: %v", err)
+	}
+	if len(envs) != 2 {
+		t.Fatalf("应恰好两条（review_requested + assigned），不额外出 updated: %d %+v", len(envs), envs)
+	}
+	got := map[string]bool{}
+	for _, e := range envs {
+		if len(e.Actors) != 1 || e.Actors[0].ExternalID != "1234" {
+			t.Fatalf("收件人应是操作者本人: %s %+v", e.Type, e.Actors)
+		}
+		got[e.Type] = true
+	}
+	if !got[integrationapi.TypeReviewRequested] || !got[integrationapi.TypeAssigned] || got[integrationapi.TypeUpdated] {
+		t.Fatalf("类型集合不符: %+v", got)
+	}
+	// issue 自己指派给自己同样照发
+	issue := `{"object_kind":"issue",
+	  "user":{"id":1234,"username":"zhangsan","name":"张三"},
+	  "project":{"id":88,"path_with_namespace":"team-a/backend","web_url":"http://gitlab.corp/team-a/backend"},
+	  "object_attributes":{"id":5003,"iid":9,"title":"登录页报错","action":"update",
+	    "url":"http://gitlab.corp/team-a/backend/-/issues/9","author_id":1234,"assignee_ids":[1234]},
+	  "changes":{"assignees":{"previous":[],"current":[{"id":1234}]}}}`
+	envs, err = NormalizeGitlab([]byte(issue), "http://gitlab.corp", now)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("issue 应归一化出 1 条: %d %v", len(envs), err)
+	}
+	if envs[0].Type != integrationapi.TypeAssigned || envs[0].Actors[0].ExternalID != "1234" {
+		t.Fatalf("issue 自指派应产 assigned 给本人: %+v", envs[0])
+	}
+}
+
 // MR 通过 → approved 给作者+检视人（操作者不通知自己）
 func TestGitlabMergeApproved(t *testing.T) {
 	payload := `{"object_kind":"merge_request",

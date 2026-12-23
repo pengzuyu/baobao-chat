@@ -3,7 +3,9 @@ package integrationservice
 // GitLab 连接器（D54 §9.3）：原始 payload → 统一信封。
 //
 // 只做三件事：类型翻译、**收件人推导**（reviewer/assignee/被 @ 者）、聚合键设计。
-// 红线 1：actors ⊆ GitLab 自己会通知的人——操作者（user.id）不进 actors。
+// 红线 1：actors ⊆ 上游会通知的人——定向事件（assigned/review_requested）连「自己点名自己」
+// 也算（2026-12-28 用户拍板），参与者类事件（approved/merged/updated/commented）仍剔操作者
+// （否则自己给自己的 MR 评论会自己通知自己）。
 // 红线 2：只取标题/摘要/链接，不搬运正文与 diff。
 import (
 	"encoding/json"
@@ -158,11 +160,17 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 		}
 		var out []integrationapi.Envelope
 
-		// ① 新增检视人 → review_requested（操作者自己不发给自己）
+		// ① 新增检视人 → review_requested
 		// 只有 payload 真给了 changes.reviewers（或初次新建 MR）才算「新增」——否则 approved/merge
 		// 这类动作也带 reviewer_ids 列表，会被误判成刚被加为检视人（实测踩过）
+		//
+		// 定向事件不剔操作者（2026-12-28 用户拍板）：assigned/review_requested 的语义是「点名
+		// 到你」，自己把自己加为检视人/受派人同样是一次点名——过去把操作者从 added 里减掉，
+		// 结果是事件被抹掉、退化出一条发给别人的 updated，本人永远收不到通知与自动分析。
+		// 参与者类事件（approved/merged/closed/updated/commented）仍走 − user.id，避免自己
+		// 通知自己（D54 §9.4 坑 2 的原始动机只适用于那类事件）。
 		_, reviewerChanged := changes["reviewers"]
-		added := minusIDs(oa.ReviewerIDs, idsFromAny(changes["reviewers"].Previous), head.User.ID)
+		added := minusIDs(oa.ReviewerIDs, idsFromAny(changes["reviewers"].Previous))
 		if len(added) > 0 && (reviewerChanged || oa.Action == "open") {
 			out = append(out, mk(
 				fmt.Sprintf("gitlab:mr:%d:%d:review:%s", head.Project.ID, oa.IID, joinIDs(added)),
@@ -172,9 +180,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 				reviewerActors(added), []integrationapi.Link{link}, scope, group))
 		}
 
-		// ② 新增受派人 / 新建 MR 带受派人 → assigned
+		// ② 新增受派人 / 新建 MR 带受派人 → assigned（同上：自己指派给自己也算点名）
 		_, assigneeChanged := changes["assignees"]
-		addedAssignees := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous), head.User.ID)
+		addedAssignees := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous))
 		if len(addedAssignees) > 0 && (assigneeChanged || oa.Action == "open") {
 			out = append(out, mk(
 				fmt.Sprintf("gitlab:mr:%d:%d:assign:%s", head.Project.ID, oa.IID, joinIDs(addedAssignees)),
@@ -447,9 +455,9 @@ func NormalizeGitlab(body []byte, instance string, now func() time.Time) ([]inte
 			unionIDs([]int64{oa.AuthorID}, oa.AssigneeIDs), nil, head.User.ID))
 		var out []integrationapi.Envelope
 
-		// ① 新增受派人 → assigned（同上：只在 changes 真给了受派人变动时判定）
+		// ① 新增受派人 → assigned（同上：只在 changes 真给了受派人变动时判定；自己指派给自己也照发）
 		_, assigneeChanged := changes["assignees"]
-		added := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous), head.User.ID)
+		added := minusIDs(oa.AssigneeIDs, idsFromAny(changes["assignees"].Previous))
 		if len(added) > 0 && (assigneeChanged || oa.Action == "open") {
 			out = append(out, mk(
 				fmt.Sprintf("gitlab:issue:%d:%d:assign:%s", head.Project.ID, oa.IID, joinIDs(added)),
