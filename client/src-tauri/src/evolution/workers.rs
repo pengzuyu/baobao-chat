@@ -344,6 +344,11 @@ pub fn mark_followup_fired(dir: &Path, id: &str) -> Result<(), String> {
         fired.push(id.to_string());
         fired.sort();
     }
+    // F-nnn 单调递增：只留最近 200 条，防止 fired 清单随着长期运行无限增长
+    const FIRED_KEEP: usize = 200;
+    if fired.len() > FIRED_KEEP {
+        fired.drain(..fired.len() - FIRED_KEEP);
+    }
     let raw = serde_json::to_string_pretty(&json!({ "fired": fired }))
         .unwrap_or_else(|_| "{\n  \"fired\": []\n}".into());
     write_atomic(&project_file(dir, FOLLOWUPS_FIRED_FILE), &raw)

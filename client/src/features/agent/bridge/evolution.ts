@@ -60,7 +60,7 @@ export type RoundOutcome =
   | 'report'
   | 'patrol'
   | 'implemented';
-export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck' | 'subagent_report' | 'implement' | 'patrol';
+export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck' | 'subagent_report' | 'implement' | 'patrol' | 'followup';
 
 export interface NextWakeup {
   /** after=相对间隔落成的绝对时间 / at=指定时刻 / on_decision=等决策 */

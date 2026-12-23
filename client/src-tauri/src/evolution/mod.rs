@@ -443,7 +443,13 @@ impl Runtime {
                 continue;
             }
             slots -= 1;
-            match self.wake(host, &ws, "subagent_report", Some(&rep.text)) {
+            // 定时汇报单独一个 trigger：轮记录里能区分「worker 收口」与「到点汇报」
+            let trigger = if rep.followup_id.is_some() {
+                "followup"
+            } else {
+                "subagent_report"
+            };
+            match self.wake(host, &ws, trigger, Some(&rep.text)) {
                 Ok(_) => {
                     // §11：轻回合真起来了才算这条定时汇报已用掉（失败/排队中不标记）
                     if let Some(id) = rep.followup_id.as_deref() {

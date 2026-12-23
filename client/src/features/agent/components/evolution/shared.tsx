@@ -118,6 +118,7 @@ export const TRIGGER_TEXT: Record<RoundTrigger, string> = {
   subagent_report: '后台回报',
   implement: '实施',
   patrol: '巡检',
+  followup: '定时汇报',
 };
 
 export const DECISION_STATUS_META: Record<Decision['status'], { color: string; text: string }> = {
