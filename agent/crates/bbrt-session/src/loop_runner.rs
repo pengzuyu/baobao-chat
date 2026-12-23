@@ -1770,6 +1770,10 @@ impl SessionRunner {
             let allowed_tools: Option<Vec<String>> = None;
             // D35 无人值守：工具面剔除 ask_user（三层保障之二；分支防御在 run_tool）
             let mut tool_specs = deps.tools.tool_specs();
+            // D57 v5：project_* 只对项目会话（lead / worker）开放——其余场景零 schema 开销
+            if !matches!(self.scene, Scene::ProjectLead | Scene::ProjectWorker) {
+                tool_specs.retain(|s| !s.name.starts_with("project_"));
+            }
             if self.unattended {
                 tool_specs.retain(|s| s.name != "ask_user");
             }
@@ -1799,6 +1803,32 @@ impl SessionRunner {
                 _ => {
                     tool_specs.retain(|s| !s.name.starts_with("evolution_"));
                 }
+            }
+            match &self.scene {
+                // D57 v5 项目助手：只指挥项目管理——project_* 与 ask_user，其余全剔
+                // （无文件/命令/派发工具：助手不亲自读仓、不亲自执行，不靠提示词自觉）
+                Scene::ProjectLead => {
+                    tool_specs.retain(|s| s.name.starts_with("project_") || s.name == "ask_user")
+                }
+                Scene::ProjectWorker => {
+                    // 任务执行者：常规执行工具在面（按任务 scope 收紧是提示词责任），
+                    // 但事项与任务定义是助手的权限，worker 只记进展与收尾
+                    tool_specs.retain(|s| {
+                        !matches!(
+                            s.name.as_str(),
+                            "project_issue_create"
+                                | "project_issue_update"
+                                | "project_issue_merge"
+                                | "project_issue_split"
+                                | "project_task_create"
+                                | "project_task_cancel"
+                                | "skill_manage"
+                                | "spawn_subagents"
+                                | "memory_save"
+                        )
+                    })
+                }
+                _ => {}
             }
             let tools_for_req = pick_tools(tool_specs, &allowed_tools);
             // 场景段（2026-11-23 三区块）：基底共用，末尾按 scene 追加；
@@ -3811,6 +3841,8 @@ impl SessionRunner {
             Scene::Task => "task",
             Scene::Evolution => "evolution",
             Scene::EvolutionImplement => "evolution-implement",
+            Scene::ProjectLead => "project-lead",
+            Scene::ProjectWorker => "project-worker",
         }
     }
 
@@ -4565,6 +4597,14 @@ pub enum Scene {
     /// 四段式实施并跑项目门禁——写工具在面（与 Evolution 相反），evolution_* 只留
     /// 只读 context 与收尾件 finish_implement；不合入不 push（场景段在 bbrt-project::scenario）
     EvolutionImplement,
+    /// D57 v5 项目助手（origin=project-lead）：常驻在一个项目上，用户指挥它、它指挥项目
+    /// 管理——只建事项/任务与定优先级，不亲自读代码也不亲自执行（工具面只留 project_* 与
+    /// ask_user）；工作由队列自动领取，后台完成后再叫它（场景段在 bbrt-project::scenario）
+    ProjectLead,
+    /// D57 v5 任务执行者（origin=project-worker）：被队列领到的一项任务，只对自己那项负责
+    /// （常规执行工具在面，project_issue_* 与 task_create/cancel 剔除；收尾调
+    /// project_task_finish，过程中调 project_worker_note）
+    ProjectWorker,
 }
 
 impl Default for Scene {
@@ -4595,6 +4635,8 @@ impl Scene {
             Scene::Task => SCENE_TASK.into(),
             Scene::Evolution => bbrt_project::scenario::evolution_note(),
             Scene::EvolutionImplement => bbrt_project::scenario::evolution_implement_note(),
+            Scene::ProjectLead => bbrt_project::scenario::lead_note(),
+            Scene::ProjectWorker => bbrt_project::scenario::worker_note(),
         }
     }
 }

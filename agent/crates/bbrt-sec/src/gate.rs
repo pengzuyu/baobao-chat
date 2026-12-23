@@ -212,6 +212,22 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "evolution_suggest" => {
             Some(ActionCategory::ReadOnly)
         }
+        // D57 v5 项目运行十件（2026-12-23）：与 evolution_* 同语义——写入目标是本应用
+        // 自己的项目状态目录（{userDir}/evolution/projects/<ws-id>/），不是用户项目
+        // 文件；队列自动领取是无人值守的，FileEdit 档会被自动拒。项目文件的写仍走
+        // write_file / edit_file / run_command 自身的审批链，与本表无关
+        | "project_snapshot"
+        | "project_issue_create"
+        | "project_issue_update"
+        | "project_issue_merge"
+        | "project_issue_split"
+        | "project_requirement_add"
+        | "project_task_create"
+        | "project_task_cancel"
+        | "project_worker_note"
+        | "project_task_finish" => {
+            Some(ActionCategory::ReadOnly)
+        }
         // 用户级凭据三件（D47 §1，2026-12-25）：写/删/列名全部走高危档——三档
         // 确认、仅 once、禁记忆（改凭据是高敏动作，比照危险命令矩阵行 5）；
         // ToolDef.category 同值，工具卡风险级一致
@@ -772,6 +788,39 @@ mod tests {
                 permission_gate(mode, &c, &f.ctx()),
                 Decision::Allow { .. }
             ));
+        }
+    }
+
+    /// D57 v5 项目运行十件归只读档：写入目标是本应用自己的项目状态目录，
+    /// 无人值守的队列自动执行不允许逐次弹卡（漏登记会落兜底任意命令档）
+    #[test]
+    fn project_tools_are_read_only_in_every_mode() {
+        let f = Fixture::new();
+        for tool in [
+            "project_snapshot",
+            "project_issue_create",
+            "project_issue_update",
+            "project_issue_merge",
+            "project_issue_split",
+            "project_requirement_add",
+            "project_task_create",
+            "project_task_cancel",
+            "project_worker_note",
+            "project_task_finish",
+        ] {
+            let args = json!({});
+            let c = call(tool, &args);
+            assert_eq!(
+                classify_action(&c, &f.ctx()),
+                ActionCategory::ReadOnly,
+                "{tool}"
+            );
+            for mode in MODES {
+                assert!(
+                    matches!(permission_gate(mode, &c, &f.ctx()), Decision::Allow { .. }),
+                    "{tool} @ {mode:?} 只读应放行"
+                );
+            }
         }
     }
 

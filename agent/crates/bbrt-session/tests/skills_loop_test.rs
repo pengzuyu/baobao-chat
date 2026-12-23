@@ -389,3 +389,167 @@ fn skill_snapshot_refreshes_only_when_generation_bumps() {
     assert_eq!(system_of(3), s3);
     let _ = std::fs::remove_dir_all(&eco);
 }
+
+// ---------------------------------------------------------------------------
+// D57 v5：项目会话的工具面（lead 只指挥、worker 只做自己那项）
+// ---------------------------------------------------------------------------
+
+/// 混合工具面：项目工具 + 常规执行工具 + 派发/技能/记忆 + evolution_*
+struct SceneTools;
+impl ToolExecutor for SceneTools {
+    fn check(&self, _m: PermissionMode, _c: &ToolInvocation) -> CheckOutcome {
+        CheckOutcome::Allow {
+            source: "matrix".into(),
+        }
+    }
+    fn execute(&self, _m: PermissionMode, _c: &ToolInvocation) -> ToolOutcome {
+        ToolOutcome::Ok {
+            summary: "ok".into(),
+            truncated: false,
+            exit_code: Some(0),
+            duration_ms: 0,
+        }
+    }
+    fn record_grant(
+        &self,
+        _m: PermissionMode,
+        _c: &ToolInvocation,
+        _s: bbrt_sec::memory::GrantScope,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn tool_specs(&self) -> Vec<ToolSpec> {
+        [
+            "read_file",
+            "write_file",
+            "run_command",
+            "ask_user",
+            "spawn_subagents",
+            "skill_manage",
+            "memory_save",
+            "evolution_context",
+            "project_snapshot",
+            "project_issue_create",
+            "project_issue_update",
+            "project_task_create",
+            "project_task_cancel",
+            "project_worker_note",
+            "project_task_finish",
+        ]
+        .into_iter()
+        .map(|n| ToolSpec {
+            name: n.into(),
+            description: "t".into(),
+            input_schema: serde_json::json!({"type":"object"}),
+        })
+        .collect()
+    }
+}
+
+/// 某场景一轮里模型收到的工具名集（首轮）
+fn scene_tools(scene: bbrt_session::loop_runner::Scene) -> Vec<String> {
+    let model = Arc::new(ToolsCaptureModel(Mutex::new(vec![]), AtomicUsize::new(0)));
+    let deps = LoopDeps {
+        model: model.clone(),
+        tools: Arc::new(SceneTools),
+        memory: None,
+        wal: Arc::new(bbrt_session::loop_runner::NoopEventLog),
+        sink: Arc::new(CollectSink(Mutex::new(vec![]))),
+        skills: Arc::new(Mutex::new(SkillIndex::default())),
+        budget: BudgetConfig::default(),
+        hooks: bbrt_session::hooks::HookSys::offline(),
+    };
+    let mut runner = bbrt_session::loop_runner::SessionRunner::new(
+        "s-scene".into(),
+        "/ws".into(),
+        PermissionMode::AutoEdit,
+        None,
+    );
+    runner.scene = scene;
+    runner.run_turn("在吗", &deps, None);
+    let mut seen = model.0.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "模型应被调用");
+    seen.remove(0)
+}
+
+#[test]
+fn project_lead_surface_is_project_tools_and_ask_user_only() {
+    let names = scene_tools(bbrt_session::loop_runner::Scene::ProjectLead);
+    // 助手指挥项目管理，不亲自读仓：只剩 project_* 与 ask_user
+    for kept in [
+        "project_snapshot",
+        "project_issue_create",
+        "project_issue_update",
+        "project_task_create",
+        "ask_user",
+    ] {
+        assert!(
+            names.contains(&kept.to_string()),
+            "{kept} 应在助手面：{names:?}"
+        );
+    }
+    for gone in [
+        "read_file",
+        "write_file",
+        "run_command",
+        "spawn_subagents",
+        "skill_manage",
+        "memory_save",
+        "evolution_context",
+    ] {
+        assert!(
+            !names.contains(&gone.to_string()),
+            "{gone} 不该出现在助手面：{names:?}"
+        );
+    }
+    assert!(
+        names
+            .iter()
+            .all(|n| n.starts_with("project_") || n == "ask_user"),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn project_worker_surface_keeps_execution_but_drops_issue_tools() {
+    let names = scene_tools(bbrt_session::loop_runner::Scene::ProjectWorker);
+    for kept in [
+        "read_file",
+        "write_file",
+        "run_command",
+        "project_snapshot",
+        "project_worker_note",
+        "project_task_finish",
+    ] {
+        assert!(
+            names.contains(&kept.to_string()),
+            "{kept} 应在执行者面：{names:?}"
+        );
+    }
+    for gone in [
+        "project_issue_create",
+        "project_issue_update",
+        "project_task_create",
+        "project_task_cancel",
+        "skill_manage",
+        "spawn_subagents",
+        "memory_save",
+        "evolution_context",
+    ] {
+        assert!(
+            !names.contains(&gone.to_string()),
+            "{gone} 不该出现在执行者面：{names:?}"
+        );
+    }
+}
+
+#[test]
+fn project_tools_are_hidden_from_other_scenes() {
+    let names = scene_tools(bbrt_session::loop_runner::Scene::Task);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.starts_with("project_") || n.starts_with("evolution_")),
+        "普通会话零 schema 开销：{names:?}"
+    );
+}

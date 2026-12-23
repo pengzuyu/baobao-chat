@@ -1,0 +1,953 @@
+//! D57 v5 项目运行工具（`project_*`）：项目助手的读写面 + worker 的进展与收尾面。
+//!
+//! 定位（契约 `out/d57-v5-contract.md` §1/§8）：用户指挥项目助手，助手指挥项目管理——
+//! 助手只创建事项/任务与定优先级，工作由队列自动领取，worker 会话自己领活干。两侧各写
+//! 各的文件：RT 写「是什么/做到哪」（`issues.json` / `tasks.jsonl` / `progress/` /
+//! `results/`），壳写「谁在跑/何时丢」（`claims.json` / `events.jsonl` / `inbox.jsonl`）。
+//!
+//! 目录：`{evolution_dir}/projects/<ws-id>/`（与 v1~v4 同一份，由
+//! [`super::evolution::project_dir`] 解析：会话项目目录 + 工作台登记行 id）。
+//!
+//! 风险档位：全部 ReadOnly 类别（写入目标=本应用自己的项目状态目录，不是用户项目文件；
+//! 队列自动领取属无人值守，FileEdit 档会被自动拒）。`read_only` 只给 `project_snapshot`。
+//! 错误码：8002 参数；8030 状态目录不可用、对象不存在、状态迁移被拒（`check_transition`
+//! 的 Err 文案原样回给模型，模型据此自己纠正）。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use bbrt_project::issue::{
+    self, ClaimsFile, Issue, Plan, PlanStep, ProjectEvent, Task, TaskResult,
+};
+use bbrt_store::Store;
+
+use super::{deny, ok_output, str_arg, ExecOutput, ToolBlock};
+use crate::registry::{RiskLevel, ToolDef};
+
+const CODE_ARGS: u32 = 8002;
+/// 项目状态目录不可用 / 对象不存在 / 状态迁移被拒
+const CODE_STATE: u32 = 8030;
+
+/// worker 一条进展的字数上限（契约 §5）
+const NOTE_CAP: usize = 200;
+/// 快照读多少行事件、展示多少条（契约 §8：最近 10 条）
+const EVENT_LINES: usize = 20;
+const EVENT_SHOW: usize = 10;
+/// 事项 nextStep 里引用的任务目标截断长度
+const NEXT_STEP_GOAL_CAP: usize = 20;
+const TASK_MAX_MINUTES_CAP: u32 = 240;
+
+const ISSUE_KINDS: &[&str] = &[
+    "defect",
+    "improvement",
+    "research",
+    "maintenance",
+    "question",
+];
+const PRIORITIES: &[&str] = &["high", "normal", "low"];
+const TASK_KINDS: &[&str] = &[
+    "investigate",
+    "design",
+    "implement",
+    "verify",
+    "review",
+    "research",
+];
+const TASK_SCOPES: &[&str] = &["readonly", "workspace", "isolated-worktree"];
+const PLAN_STATUSES: &[&str] = &["todo", "doing", "done", "dropped"];
+/** worker 可写的任务结果（`done` 判据用 [`TASK_DONE_OUTCOMES`]；cancelled/needs_human
+/// 一律落 failed，原因留在 summary 里） */
+const WORKER_OUTCOMES: &[&str] = &[
+    "confirmed",
+    "not_reproduced",
+    "no_change_needed",
+    "verified",
+    "partial",
+    "failed",
+    "verify_failed",
+    "needs_human",
+    "cancelled",
+];
+/// 任务层面「这项活干完了」的结果集（契约 §3/§8）：比事项阶段的收口口径
+/// （[`issue::DONE_OUTCOMES`] 只认 verified / no_change_needed）宽——调查任务确认
+/// 了问题、或确认不存在/无需改动，任务本身就结束了；事项能不能推到 done 仍由
+/// 助手按收口口径决定
+const TASK_DONE_OUTCOMES: &[&str] = &[
+    "confirmed",
+    "not_reproduced",
+    "no_change_needed",
+    "verified",
+];
+
+// ── 目录与文件 ──────────────────────────────────────────────────────────────
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// 项目状态目录 `{evolution_dir}/projects/<ws-id>`——与 evolution_* 同一份解析，
+/// 失败文案换成 project_* 口径（调用方看的是自己在用的工具名）
+fn state_dir(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+) -> Result<PathBuf, ToolBlock> {
+    super::evolution::project_dir(workspace, evolution_dir, store)
+        .map_err(|b| deny(b.code, b.message.replacen("evolution_*", "project_*", 1)))
+}
+
+fn write_issues(dir: &Path, issues: &[Issue]) -> Result<(), ToolBlock> {
+    issue::write_json_atomic(&issue::issues_path(dir), &issues).map_err(|e| deny(CODE_STATE, e))
+}
+
+/// claims.json（壳写；缺失/坏文件按空——项目刚建立时本来就没有）
+fn read_claims(dir: &Path) -> ClaimsFile {
+    fs::read_to_string(issue::claims_path(dir))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// events.jsonl 最近 N 行（壳写；坏行跳过）
+fn read_events(dir: &Path, limit: usize) -> Vec<ProjectEvent> {
+    let raw = fs::read_to_string(issue::events_path(dir)).unwrap_or_default();
+    let mut out: Vec<ProjectEvent> = raw
+        .lines()
+        .rev()
+        .take(limit)
+        .filter_map(|l| serde_json::from_str(l.trim()).ok())
+        .collect();
+    out.reverse();
+    out
+}
+
+/// 本会话对应的领取记录 → (runId, taskId)。先按任务号找（worker 收尾时任务可能已被壳
+/// 标 failed/lost），再按会话 id 找（进展登记只有会话没有任务号）
+fn run_of(dir: &Path, session_id: &str, task_id: Option<&str>) -> Option<(String, String)> {
+    let claims = read_claims(dir);
+    if let Some(c) = task_id.and_then(|t| claims.claims.get(t)) {
+        if !c.run_id.is_empty() {
+            return Some((c.run_id.clone(), c.task_id.clone()));
+        }
+    }
+    claims
+        .claims
+        .values()
+        .find(|c| c.session_id == session_id && !c.run_id.is_empty())
+        .map(|c| (c.run_id.clone(), c.task_id.clone()))
+}
+
+// ── 小工具 ──────────────────────────────────────────────────────────────────
+
+fn find_issue(issues: &[Issue], id: &str) -> Result<usize, ToolBlock> {
+    issues.iter().position(|i| i.id == id).ok_or_else(|| {
+        deny(
+            CODE_STATE,
+            format!("事项 {id} 不存在（先用 project_snapshot 看现有事项）"),
+        )
+    })
+}
+
+fn next_issue_id(issues: &[Issue]) -> String {
+    let max = issues
+        .iter()
+        .filter_map(|i| i.id.strip_prefix("I-"))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("I-{:03}", max.saturating_add(1))
+}
+
+/// 事项号后缀（I-001 → 001），任务号 T-<事项号>-<序号> 用它
+fn issue_num(id: &str) -> String {
+    let n = id.trim_start_matches('I').trim_start_matches('-');
+    if n.is_empty() {
+        "0".into()
+    } else {
+        n.to_string()
+    }
+}
+
+fn next_task_id(tasks: &[Task], issue_id: &str) -> String {
+    let prefix = format!("T-{}-", issue_num(issue_id));
+    let max = tasks
+        .iter()
+        .filter_map(|t| t.id.strip_prefix(&prefix))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("{prefix}{}", max.saturating_add(1))
+}
+
+fn str_list(args: &Value, key: &str) -> Option<Vec<String>> {
+    args.get(key).and_then(|v| v.as_array()).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+fn check_enum(value: &str, allowed: &[&str], what: &str) -> Result<(), ToolBlock> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(deny(
+            CODE_ARGS,
+            format!("{what}「{value}」不在允许取值内：{}", allowed.join(" / ")),
+        ))
+    }
+}
+
+/// plan 参数 → 计划步骤（id 缺省 s1..sN、status 缺省 todo）
+fn parse_steps(plan: &Value) -> Result<Vec<PlanStep>, ToolBlock> {
+    let arr = plan
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            deny(
+                CODE_ARGS,
+                "plan 需形如 { steps: [{ id?, title, status? }] }",
+            )
+        })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, s) in arr.iter().enumerate() {
+        let title = s
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| deny(CODE_ARGS, format!("plan.steps[{i}] 缺 title")))?;
+        let id = s
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| format!("s{}", i + 1));
+        let status = s
+            .get("status")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("todo")
+            .to_string();
+        check_enum(&status, PLAN_STATUSES, &format!("plan.steps[{i}].status"))?;
+        out.push(PlanStep {
+            id,
+            title: title.to_string(),
+            status,
+        });
+    }
+    Ok(out)
+}
+
+// ── 工具定义 ────────────────────────────────────────────────────────────────
+
+fn def(name: &str, description: &str, schema: Value, read_only: bool) -> ToolDef {
+    ToolDef {
+        name: name.into(),
+        description: description.into(),
+        input_schema: schema,
+        risk: RiskLevel::Low,
+        category: bbrt_sec::gate::ActionCategory::ReadOnly,
+        read_only,
+    }
+}
+
+pub fn snapshot_def() -> ToolDef {
+    def(
+        "project_snapshot",
+        "读本项目精简快照：事项（编号/优先级/标题/阶段/运行态/结果/下一步）+ 可领取任务 + 最近事件。\
+         每回合开头先调它，不要读整个项目。",
+        json!({ "type": "object", "properties": {} }),
+        true,
+    )
+}
+
+pub fn issue_create_def() -> ToolDef {
+    def(
+        "project_issue_create",
+        "新建事项（自动编号 I-nnn）。用户给的细节逐条写进 requirements，不要改写他的话。",
+        json!({
+            "type": "object",
+            "properties": {
+                "title": { "type": "string", "description": "一句话说清要做什么" },
+                "kind": { "type": "string", "enum": ISSUE_KINDS },
+                "priority": { "type": "string", "enum": PRIORITIES },
+                "summary": { "type": "string", "description": "现状一两句（用户原话要点）" },
+                "requirements": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "用户补充的要求/现象，逐条追加（只增不改）"
+                }
+            },
+            "required": ["title"]
+        }),
+        false,
+    )
+}
+
+pub fn issue_update_def() -> ToolDef {
+    def(
+        "project_issue_update",
+        "改事项的状态与描述。stage 表示做到哪一步（received→investigating→diagnosed→planning\
+         →reviewing→ready→implementing→verifying→accepted→done / cancelled），runState 表示\
+         现在能不能继续，outcome 表示当前成果。硬规矩：未结束的事项必须有 nextStep；\
+         stage=done 需要 outcome 为 verified 或 no_change_needed；runState=paused 必须给 \
+         pauseReason。不合规会被拒并说明原因。",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "事项编号 I-nnn" },
+                "stage": { "type": "string", "description": "工作阶段" },
+                "runState": { "type": "string", "description": "运行状态" },
+                "outcome": { "type": "string", "description": "工作结果" },
+                "priority": { "type": "string", "enum": PRIORITIES },
+                "nextStep": { "type": "string", "description": "下一步是什么（未结束的事项必填）" },
+                "summary": { "type": "string", "description": "现状说明（覆盖写整段）" },
+                "pauseReason": { "type": "string", "description": "runState=paused 时必填" },
+                "plan": {
+                    "type": "object",
+                    "description": "解决计划（整体替换；版本号随之 +1）",
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string", "description": "缺省 s1、s2…" },
+                                    "title": { "type": "string" },
+                                    "status": { "type": "string", "enum": PLAN_STATUSES }
+                                },
+                                "required": ["title"]
+                            }
+                        }
+                    },
+                    "required": ["steps"]
+                }
+            },
+            "required": ["id"]
+        }),
+        false,
+    )
+}
+
+pub fn issue_merge_def() -> ToolDef {
+    def(
+        "project_issue_merge",
+        "把若干事项合并进 target_id：要求、任务号、计划步骤一并并入，源事项置「已取消」并保留\
+         文件记录（不删除、历史可查）。重复的事项合并掉，别留一堆碎片。",
+        json!({
+            "type": "object",
+            "properties": {
+                "source_ids": { "type": "array", "items": { "type": "string" }, "description": "被合并的事项编号" },
+                "target_id": { "type": "string", "description": "保留的事项编号" }
+            },
+            "required": ["source_ids", "target_id"]
+        }),
+        false,
+    )
+}
+
+pub fn issue_split_def() -> ToolDef {
+    def(
+        "project_issue_split",
+        "从事项派生一个新事项（自动编号，复制要求与现状说明，从「已接收」重新开始）。一件事\
+         其实包含两件独立的事时用它拆开。",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "原事项编号 I-nnn" },
+                "title": { "type": "string", "description": "新事项标题（缺省「<原标题>（拆分）」）" }
+            },
+            "required": ["id"]
+        }),
+        false,
+    )
+}
+
+pub fn requirement_add_def() -> ToolDef {
+    def(
+        "project_requirement_add",
+        "给事项追加一条要求（只增不改，版本号 +1），返回新版本号与需要按新要求重跑的排队任务。\
+         用户补一句细节就走这里，不要改写既有要求。",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "description": "事项编号 I-nnn" },
+                "text": { "type": "string", "description": "要求原文（尽量用用户的话）" }
+            },
+            "required": ["id", "text"]
+        }),
+        false,
+    )
+}
+
+pub fn task_create_def() -> ToolDef {
+    def(
+        "project_task_create",
+        "给事项安排一个任务（自动编号 T-<事项号>-<序号>，并在事项上置「排队中」）。任务写好\
+         后由队列自动领取，你不要等待、不要自己执行——建完就用一句话回执结束回合。\
+         kind=investigate（调查定位）/design（方案）/implement（实施）/verify（验证）/\
+         review（评审）/research（外部调研）；scope=readonly（只读）/workspace（改工作区，\
+         同事项内与其它写任务互斥）/isolated-worktree（隔离分支实施）。acceptance 写清「什么\
+         样算完成」，worker 只能按它收尾。",
+        json!({
+            "type": "object",
+            "properties": {
+                "issueId": { "type": "string", "description": "所属事项编号 I-nnn" },
+                "kind": { "type": "string", "enum": TASK_KINDS },
+                "goal": { "type": "string", "description": "要达成什么（一句话，worker 只看这个和 acceptance）" },
+                "scope": { "type": "string", "enum": TASK_SCOPES },
+                "acceptance": { "type": "string", "description": "验收标准：给出什么算完成" },
+                "dependsOn": { "type": "array", "items": { "type": "string" }, "description": "前置任务号（全部 done 才可领取）" },
+                "priority": { "type": "string", "enum": PRIORITIES },
+                "maxMinutes": { "type": "integer", "description": "时限预算（分钟，缺省 30）" }
+            },
+            "required": ["issueId", "kind", "goal", "scope", "acceptance"]
+        }),
+        false,
+    )
+}
+
+pub fn task_cancel_def() -> ToolDef {
+    def(
+        "project_task_cancel",
+        "取消一个还在排队中的任务（已开始/已结束的任务由壳体停止，这里不适用）。取消后该事项\
+         若没有别的可领取任务，运行态回到「待安排」。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号 T-<事项号>-<序号>" },
+                "reason": { "type": "string", "description": "为什么取消（记进事项下一步）" }
+            },
+            "required": ["taskId"]
+        }),
+        false,
+    )
+}
+
+pub fn worker_note_def() -> ToolDef {
+    def(
+        "project_worker_note",
+        "记一条工作进展（≤200 字）：写「确认了什么 / 还差什么」，不写长日志、不贴代码。每完成\
+         一个关键步骤调一次，它会让用户看到你在做什么。只有被领取的任务会话可用。",
+        json!({
+            "type": "object",
+            "properties": { "text": { "type": "string", "description": "一句话进展（≤200 字）" } },
+            "required": ["text"]
+        }),
+        false,
+    )
+}
+
+pub fn task_finish_def() -> ToolDef {
+    def(
+        "project_task_finish",
+        "收尾本任务（每次执行恰好调一次，作为最后一个动作）：写结果并把任务置为完成/失败。\
+         outcome=confirmed（问题确认存在）/not_reproduced（没复现）/no_change_needed（无需改动）\
+         /verified（改完已验证）/partial（做了一部分）/failed（做不下去）/verify_failed（验证\
+         没过）/needs_human（要人定）/cancelled（被叫停）。拿不到结论就如实写 failed 或 \
+         needs_human，别编通过。",
+        json!({
+            "type": "object",
+            "properties": {
+                "taskId": { "type": "string", "description": "任务号" },
+                "outcome": { "type": "string", "enum": WORKER_OUTCOMES },
+                "summary": { "type": "string", "description": "结论（场景与机制，不贴大段代码）" },
+                "evidence": { "type": "array", "items": { "type": "string" }, "description": "证据：path:line、命令与结果、数据" },
+                "artifacts": { "type": "array", "items": { "type": "string" }, "description": "产物路径（文件/分支/提交）" },
+                "testsPassed": { "type": "integer", "description": "通过的测试数（没跑就不填）" }
+            },
+            "required": ["taskId", "outcome", "summary"]
+        }),
+        false,
+    )
+}
+
+// ── 执行体 ──────────────────────────────────────────────────────────────────
+
+pub(crate) fn snapshot(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    _args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let issues = issue::read_issues(&dir);
+    let tasks = issue::read_tasks(&dir);
+    let claims = read_claims(&dir);
+    let events = read_events(&dir, EVENT_LINES);
+    Ok(ok_output(issue::snapshot_text(
+        &issues, &tasks, &claims, &events, EVENT_SHOW,
+    )))
+}
+
+pub(crate) fn issue_create(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let title =
+        str_arg(args, "title").ok_or_else(|| deny(CODE_ARGS, "缺 title（一句话说清要做什么）"))?;
+    let kind = str_arg(args, "kind").unwrap_or_else(|| "defect".into());
+    check_enum(&kind, ISSUE_KINDS, "kind")?;
+    let priority = str_arg(args, "priority").unwrap_or_else(|| "normal".into());
+    check_enum(&priority, PRIORITIES, "priority")?;
+    let mut issues = issue::read_issues(&dir);
+    let now = now_ms();
+    let id = next_issue_id(&issues);
+    let mut item = Issue::new(&id, &title, now);
+    item.kind = kind.clone();
+    item.priority = priority.clone();
+    if let Some(s) = str_arg(args, "summary") {
+        item.summary = s;
+    }
+    for text in str_list(args, "requirements").unwrap_or_default() {
+        item.push_requirement(&text, "user", now);
+    }
+    let next_step = item.next_step.clone();
+    issues.push(item);
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "已建 {id}（{kind} · {priority}）：{title}\n下一步：{next_step}；要动起来就用 project_task_create 建任务"
+    )))
+}
+
+pub(crate) fn issue_update(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let id = str_arg(args, "id").ok_or_else(|| deny(CODE_ARGS, "缺 id（事项编号 I-nnn）"))?;
+    let mut issues = issue::read_issues(&dir);
+    let idx = find_issue(&issues, &id)?;
+    let cur = issues[idx].clone();
+    let now = now_ms();
+    let mut next = cur.clone();
+    if let Some(v) = str_arg(args, "stage") {
+        next.stage = v;
+    }
+    if let Some(v) = str_arg(args, "runState") {
+        next.run_state = v;
+    }
+    if let Some(v) = str_arg(args, "outcome") {
+        next.outcome = v;
+    }
+    if let Some(v) = str_arg(args, "priority") {
+        check_enum(&v, PRIORITIES, "priority")?;
+        next.priority = v;
+    }
+    if let Some(v) = str_arg(args, "nextStep") {
+        next.next_step = v;
+    }
+    if let Some(v) = str_arg(args, "summary") {
+        next.summary = v;
+    }
+    if let Some(v) = str_arg(args, "pauseReason") {
+        next.pause_reason = v;
+    }
+    // 计划整体替换时版本号 +1（契约 §2：改 plan 目标同样推进要求版本）
+    let mut plan_changed = false;
+    if let Some(plan) = args.get("plan").filter(|v| !v.is_null()) {
+        next.plan = Plan {
+            steps: parse_steps(plan)?,
+            updated_at: now,
+        };
+        plan_changed = true;
+    }
+    next.updated_at = now;
+    cur.check_transition(&next)
+        .map_err(|e| deny(CODE_STATE, e))?;
+    if plan_changed {
+        next.requirement_version = next.requirement_version.saturating_add(1);
+    }
+    issues[idx] = next.clone();
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "{id} 已更新：{} · {} · 结果 {} · 下一步：{}\n要求版本 {}",
+        issue::stage_label(&next.stage),
+        issue::run_state_label(&next.run_state),
+        issue::outcome_label(&next.outcome),
+        next.next_step,
+        next.requirement_version,
+    )))
+}
+
+pub(crate) fn issue_merge(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let target_id = str_arg(args, "target_id")
+        .ok_or_else(|| deny(CODE_ARGS, "缺 target_id（保留哪个事项）"))?;
+    let sources = str_list(args, "source_ids")
+        .or_else(|| str_list(args, "sourceIds"))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| deny(CODE_ARGS, "缺 source_ids（要合并掉的事项编号）"))?;
+    let mut issues = issue::read_issues(&dir);
+    let t_idx = find_issue(&issues, &target_id)?;
+    let now = now_ms();
+    let mut merged: Vec<String> = Vec::new();
+    for sid in &sources {
+        if sid == &target_id {
+            return Err(deny(CODE_ARGS, "source_ids 不能包含 target_id"));
+        }
+        let s_idx = find_issue(&issues, sid)?;
+        let src = issues[s_idx].clone();
+        // 要求并入（同文不重复追加）
+        for r in &src.requirements {
+            if !issues[t_idx].requirements.iter().any(|x| x.text == r.text) {
+                issues[t_idx].requirements.push(r.clone());
+            }
+        }
+        // 任务号并入（去重保序；任务自身的 issueId 不变，壳按 id 找人）
+        for t in &src.links.task_ids {
+            if !issues[t_idx].links.task_ids.contains(t) {
+                issues[t_idx].links.task_ids.push(t.clone());
+            }
+        }
+        // 计划步骤并入（id 撞了带源编号后缀）
+        for step in &src.plan.steps {
+            let mut step = step.clone();
+            if issues[t_idx].plan.steps.iter().any(|x| x.id == step.id) {
+                step.id = format!("{}-{}", step.id, issue_num(sid));
+            }
+            issues[t_idx].plan.steps.push(step);
+        }
+        // 源事项：置取消并保留整条记录（不删文件、历史可查）
+        let mut done = src.clone();
+        done.stage = "cancelled".into();
+        done.run_state = "ended".into();
+        done.next_step = format!("已合并到 {target_id}");
+        done.updated_at = now;
+        src.check_transition(&done)
+            .map_err(|e| deny(CODE_STATE, format!("{sid}：{e}")))?;
+        issues[s_idx] = done;
+        merged.push(sid.clone());
+    }
+    let target = &mut issues[t_idx];
+    target.requirement_version = target.requirement_version.saturating_add(1);
+    target.plan.updated_at = now;
+    target.updated_at = now;
+    if target.next_step.trim().is_empty() {
+        target.next_step = "确定处理方式".into();
+    }
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "已把 {} 合并到 {target_id}（要求/任务/计划步骤已并入，源事项置「已取消」保留记录）",
+        merged.join("、")
+    )))
+}
+
+pub(crate) fn issue_split(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let id = str_arg(args, "id").ok_or_else(|| deny(CODE_ARGS, "缺 id（原事项编号 I-nnn）"))?;
+    let mut issues = issue::read_issues(&dir);
+    let idx = find_issue(&issues, &id)?;
+    let src = issues[idx].clone();
+    let now = now_ms();
+    let new_id = next_issue_id(&issues);
+    let title = str_arg(args, "title").unwrap_or_else(|| format!("{}（拆分）", src.title));
+    let mut item = Issue::new(&new_id, &title, now);
+    item.kind = src.kind.clone();
+    item.priority = src.priority.clone();
+    item.summary = src.summary.clone();
+    item.requirements = src.requirements.clone();
+    item.requirement_version = 1u32.saturating_add(item.requirements.len() as u32);
+    // links 只搬机会/提案/决策：任务定义上的 issueId 不变，搬过来会一条任务双挂两事项
+    item.links.opportunity_id = src.links.opportunity_id.clone();
+    item.links.proposal_id = src.links.proposal_id.clone();
+    item.links.decision_ids = src.links.decision_ids.clone();
+    issues.push(item);
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "已从 {id} 拆出 {new_id}：{title}（要求与现状说明已复制，阶段已接收）"
+    )))
+}
+
+pub(crate) fn requirement_add(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let id = str_arg(args, "id").ok_or_else(|| deny(CODE_ARGS, "缺 id（事项编号 I-nnn）"))?;
+    let text = str_arg(args, "text").ok_or_else(|| deny(CODE_ARGS, "缺 text（要求原文）"))?;
+    let mut issues = issue::read_issues(&dir);
+    let idx = find_issue(&issues, &id)?;
+    let now = now_ms();
+    let version = issues[idx].push_requirement(&text, "user", now);
+    let tasks = issue::read_tasks(&dir);
+    let affected: Vec<String> = tasks
+        .iter()
+        .filter(|t| t.issue_id == id && t.is_queued())
+        .map(|t| format!("{}（rev {}）", t.id, t.rev))
+        .collect();
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "{id} 要求已追加（版本 {version}）：{text}\n排队中、将按新要求执行的任务：{}",
+        if affected.is_empty() {
+            "（无）".to_string()
+        } else {
+            affected.join("、")
+        }
+    )))
+}
+
+pub(crate) fn task_create(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let issue_id = str_arg(args, "issueId")
+        .or_else(|| str_arg(args, "issue_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 issueId（所属事项编号 I-nnn）"))?;
+    let kind = str_arg(args, "kind").unwrap_or_else(|| "investigate".into());
+    check_enum(&kind, TASK_KINDS, "kind")?;
+    let scope = str_arg(args, "scope").unwrap_or_else(|| "readonly".into());
+    check_enum(&scope, TASK_SCOPES, "scope")?;
+    let goal = str_arg(args, "goal").ok_or_else(|| deny(CODE_ARGS, "缺 goal（要达成什么）"))?;
+    let acceptance = str_arg(args, "acceptance")
+        .ok_or_else(|| deny(CODE_ARGS, "缺 acceptance（什么样算完成）"))?;
+    let mut issues = issue::read_issues(&dir);
+    let i_idx = find_issue(&issues, &issue_id)?;
+    let cur = issues[i_idx].clone();
+    if cur.is_terminal() {
+        return Err(deny(
+            CODE_STATE,
+            format!(
+                "{issue_id} 已处于终态（{}），不能建任务；要重开请先 project_issue_update stage=received",
+                issue::stage_label(&cur.stage)
+            ),
+        ));
+    }
+    let priority = str_arg(args, "priority").unwrap_or_else(|| cur.priority.clone());
+    check_enum(&priority, PRIORITIES, "priority")?;
+    let max_minutes = args
+        .get("maxMinutes")
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as u32).clamp(1, TASK_MAX_MINUTES_CAP))
+        .unwrap_or(30);
+    let depends = str_list(args, "dependsOn").unwrap_or_default();
+    let tasks = issue::read_tasks(&dir);
+    let now = now_ms();
+    let id = next_task_id(&tasks, &issue_id);
+    let mut task = Task::new(&id, &issue_id, now);
+    task.kind = kind.clone();
+    task.scope = scope.clone();
+    task.goal = goal.clone();
+    task.acceptance = acceptance;
+    task.priority = priority;
+    task.depends_on = depends.clone();
+    task.rev = cur.requirement_version;
+    task.max_minutes = max_minutes;
+    issue::append_task(&dir, &task).map_err(|e| deny(CODE_STATE, e))?;
+    // 写回事项：任务号入 links、运行态置排队中、下一步=当前任务目标
+    let mut item = cur.clone();
+    item.links.task_ids.push(id.clone());
+    if item.run_state != "paused" {
+        item.run_state = "queued".into();
+    }
+    item.next_step = format!(
+        "{}（排队中）",
+        goal.chars().take(NEXT_STEP_GOAL_CAP).collect::<String>()
+    );
+    item.updated_at = now;
+    issues[i_idx] = item;
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "已建任务 {id}（{kind} · {scope} · 版本 {} · ≤{max_minutes} 分钟）：{goal}\n{}",
+        task.rev,
+        if depends.is_empty() {
+            "已进入队列，具体由队列自动领取——回执一句就好，不要等待".to_string()
+        } else {
+            format!("等前置任务 {} 完成后再领取", depends.join("、"))
+        }
+    )))
+}
+
+pub(crate) fn task_cancel(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId（任务号 T-<事项号>-<序号>）"))?;
+    let reason = str_arg(args, "reason").unwrap_or_default();
+    let mut tasks = issue::read_tasks(&dir);
+    let t_idx = tasks.iter().position(|t| t.id == task_id).ok_or_else(|| {
+        deny(
+            CODE_STATE,
+            format!("任务 {task_id} 不存在（先用 project_snapshot 看任务）"),
+        )
+    })?;
+    if !tasks[t_idx].is_queued() {
+        return Err(deny(
+            CODE_STATE,
+            format!(
+                "任务 {task_id} 已是 {}，不能取消（运行中的任务由壳体停止）",
+                tasks[t_idx].status
+            ),
+        ));
+    }
+    let issue_id = tasks[t_idx].issue_id.clone();
+    tasks[t_idx].status = "cancelled".into();
+    issue::append_task(&dir, &tasks[t_idx]).map_err(|e| deny(CODE_STATE, e))?;
+    // 事项没有别的可领取任务 → 运行态回「待安排」
+    let mut idle = false;
+    if !tasks
+        .iter()
+        .any(|t| t.issue_id == issue_id && t.is_queued())
+    {
+        let mut issues = issue::read_issues(&dir);
+        if let Some(i) = issues.iter().position(|i| i.id == issue_id) {
+            issues[i].run_state = "idle".into();
+            if !issues[i].is_terminal() {
+                issues[i].next_step = if reason.is_empty() {
+                    format!("待安排（{task_id} 已取消）")
+                } else {
+                    format!("待安排（{task_id} 已取消：{reason}）")
+                };
+            }
+            issues[i].updated_at = now_ms();
+            write_issues(&dir, &issues)?;
+            idle = true;
+        }
+    }
+    Ok(ok_output(format!(
+        "{task_id} 已取消{}{}",
+        if reason.is_empty() {
+            String::new()
+        } else {
+            format!("（{reason}）")
+        },
+        if idle {
+            format!("；{issue_id} 已无待跑任务，运行态置「待安排」")
+        } else {
+            String::new()
+        }
+    )))
+}
+
+pub(crate) fn worker_note(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    session_id: &str,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let text = str_arg(args, "text").ok_or_else(|| {
+        deny(
+            CODE_ARGS,
+            "缺 text（一句进展：确认了什么 / 还差什么，≤200 字）",
+        )
+    })?;
+    let Some((run_id, task_id)) = run_of(&dir, session_id, None) else {
+        return Err(deny(
+            CODE_STATE,
+            "project_worker_note 只在被领取的任务会话里可用（claims.json 里没有本会话的领取记录）",
+        ));
+    };
+    issue::append_progress(&dir, &run_id, "note", &text, now_ms())
+        .map_err(|e| deny(CODE_STATE, e))?;
+    Ok(ok_output(format!(
+        "已记进展（{task_id} · {run_id}）：{}",
+        text.chars().take(NOTE_CAP).collect::<String>()
+    )))
+}
+
+pub(crate) fn task_finish(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    session_id: &str,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let task_id = str_arg(args, "taskId")
+        .or_else(|| str_arg(args, "task_id"))
+        .ok_or_else(|| deny(CODE_ARGS, "缺 taskId（任务号）"))?;
+    let outcome = str_arg(args, "outcome").ok_or_else(|| deny(CODE_ARGS, "缺 outcome"))?;
+    check_enum(&outcome, WORKER_OUTCOMES, "outcome")?;
+    let summary =
+        str_arg(args, "summary").ok_or_else(|| deny(CODE_ARGS, "缺 summary（结论，别编通过）"))?;
+    let evidence = str_list(args, "evidence").unwrap_or_default();
+    let artifacts = str_list(args, "artifacts").unwrap_or_default();
+    let tests_passed = args
+        .get("testsPassed")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let tasks = issue::read_tasks(&dir);
+    let t_idx = tasks.iter().position(|t| t.id == task_id).ok_or_else(|| {
+        deny(
+            CODE_STATE,
+            format!("任务 {task_id} 不存在（先说清是哪一项任务）"),
+        )
+    })?;
+    let (run_id, _) = run_of(&dir, session_id, Some(&task_id)).unwrap_or_default();
+    let now = now_ms();
+    let passed = TASK_DONE_OUTCOMES.contains(&outcome.as_str());
+    let result = TaskResult {
+        task_id: task_id.clone(),
+        run_id: run_id.clone(),
+        outcome: outcome.clone(),
+        summary: summary.clone(),
+        evidence,
+        artifacts,
+        tests_passed,
+        finished_at: now,
+    };
+    issue::write_json_atomic(&issue::result_path(&dir, &task_id), &result)
+        .map_err(|e| deny(CODE_STATE, e))?;
+    let mut task = tasks[t_idx].clone();
+    task.status = if passed { "done" } else { "failed" }.into();
+    issue::append_task(&dir, &task).map_err(|e| deny(CODE_STATE, e))?;
+    if !run_id.is_empty() {
+        issue::append_progress(
+            &dir,
+            &run_id,
+            "phase",
+            &format!(
+                "收尾：{} — {}",
+                issue::outcome_label(&outcome),
+                summary.chars().take(NOTE_CAP).collect::<String>()
+            ),
+            now,
+        )
+        .map_err(|e| deny(CODE_STATE, e))?;
+    }
+    Ok(ok_output(format!(
+        "{task_id} 已收尾：{}（{}）· 结果已写 results/{task_id}.json\n{}",
+        issue::outcome_label(&outcome),
+        task.status,
+        summary
+    )))
+}

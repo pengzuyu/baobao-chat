@@ -453,6 +453,12 @@ fn dispatch(
                 // D57 v3 §5：壳侧对定稿提案点「采纳并实施」唤醒的实施 worker——
                 // 会话根=项目目录，在隔离 worktree 里实施（Scene::EvolutionImplement）
                 bbrt_session::Scene::EvolutionImplement
+            } else if origin.as_deref() == Some("project-lead") && !workspace.is_empty() {
+                // D57 v5：项目助手（常驻协调者）——只指挥项目管理，不亲自执行
+                bbrt_session::Scene::ProjectLead
+            } else if origin.as_deref() == Some("project-worker") && !workspace.is_empty() {
+                // D57 v5：队列领到的一项任务的执行者
+                bbrt_session::Scene::ProjectWorker
             } else if !workspace.is_empty() {
                 bbrt_session::Scene::Project
             } else if origin.as_deref() == Some("embedded") {

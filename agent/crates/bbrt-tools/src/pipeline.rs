@@ -913,6 +913,71 @@ impl ToolExecutor for PipelineExecutor {
                             &args,
                         )
                     }
+                    // D57 v5 项目运行十件：项目状态目录与 evolution_* 同一份
+                    // （会话工作区 + 工作台登记行 id），写的是应用自己的状态目录
+                    "project_snapshot" => builtin::project::snapshot(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_issue_create" => builtin::project::issue_create(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_issue_update" => builtin::project::issue_update(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_issue_merge" => builtin::project::issue_merge(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_issue_split" => builtin::project::issue_split(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_requirement_add" => builtin::project::requirement_add(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_task_create" => builtin::project::task_create(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    "project_task_cancel" => builtin::project::task_cancel(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
+                    // worker 面两件：runId 由 claims.json 按会话/任务反查（壳写、RT 只读）
+                    "project_worker_note" => builtin::project::worker_note(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &call.session_id,
+                        &args,
+                    ),
+                    "project_task_finish" => builtin::project::task_finish(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &call.session_id,
+                        &args,
+                    ),
                     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
                     "session_search" => builtin::sessions::search(
                         self.config.store.as_ref(),

@@ -24,6 +24,9 @@ pub mod fs;
 pub mod http;
 pub mod memory;
 pub mod plugins;
+/// D57 v5 项目运行：项目助手（lead）与任务执行者（worker）的项目状态读写面
+/// （只在 Scene::ProjectLead / Scene::ProjectWorker 会话进工具面）
+pub mod project;
 pub mod projects;
 pub(crate) mod read_access;
 pub mod search;
@@ -284,6 +287,19 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     // D57 v3 §5：实施轮收尾件（仅 Scene::EvolutionImplement 工具面）
     registry.register(evolution::finish_implement_def());
     registry.register(evolution::suggest_def());
+    // D57 v5 项目运行十件：快照 / 事项增改合拆 / 要求追加 / 任务建撤 / worker 进展与收尾——
+    // 工具面按场景收紧（loop_runner：lead 只留 project_* + ask_user，worker 剔除
+    // project_issue_* 与 task_create/cancel）
+    registry.register(project::snapshot_def());
+    registry.register(project::issue_create_def());
+    registry.register(project::issue_update_def());
+    registry.register(project::issue_merge_def());
+    registry.register(project::issue_split_def());
+    registry.register(project::requirement_add_def());
+    registry.register(project::task_create_def());
+    registry.register(project::task_cancel_def());
+    registry.register(project::worker_note_def());
+    registry.register(project::task_finish_def());
     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（四形态由参数组合推断）
     registry.register(sessions::session_search_def());
     // 子 agent 通用派发入口（loop_runner 拦截，仅注册可发现性；2026-11-26 起由

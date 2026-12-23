@@ -320,6 +320,8 @@ impl SessionManager {
                     crate::loop_runner::Scene::Evolution => "evolution".to_string(),
                     crate::loop_runner::Scene::EvolutionImplement =>
                         "evolution-implement".to_string(),
+                    crate::loop_runner::Scene::ProjectLead => "project-lead".to_string(),
+                    crate::loop_runner::Scene::ProjectWorker => "project-worker".to_string(),
                 }
             ),
         );

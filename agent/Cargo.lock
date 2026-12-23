@@ -118,6 +118,10 @@ dependencies = [
 [[package]]
 name = "bbrt-project"
 version = "0.1.73"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "bbrt-protocol"
@@ -180,6 +184,7 @@ dependencies = [
  "bbrt-context",
  "bbrt-mcp",
  "bbrt-memory",
+ "bbrt-project",
  "bbrt-protocol",
  "bbrt-sec",
  "bbrt-session",

@@ -23,6 +23,8 @@ bbrt-store = { workspace = true }
 bbrt-session = { path = "../bbrt-session" }
 # MCP client（D11 §2.10）：mcp.{server}.{tool} 动态发现与网关工具执行转发
 bbrt-mcp = { workspace = true }
+# D57 v5 项目运行：project_* 工具的数据模型与路径（issue 模块，写盘与状态迁移校验）
+bbrt-project = { workspace = true }
 
 # 测试专用（workspace 未登记，按惯例在 crate 内写具体版本；参见 bbrt-sec）
 [dev-dependencies]
