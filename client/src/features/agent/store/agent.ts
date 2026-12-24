@@ -1494,6 +1494,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set((s) => ({
       streams: { ...s.streams, [sid]: (s.streams[sid] ?? []).slice(0, idx) },
     }));
+    // 窗口重报（2026-12-24）：回退让 runtime 按重放事实重判窗口采信状态，可能回落
+    // 默认 128k；去重表不因回退失效，不主动重报就永远不报（压缩判据缩成 128k）
+    contextWindowSent.delete(sid);
+    syncContextWindow(sid, { modelOverride: get().modelBySession[sid] });
     // 用量对齐（2026-12-03）：回执带剩余 WAL 投影——覆盖最近一次用量与会话累计表，
     // 被删回合的量不再残留；字段缺席=删后无用量行（同步删除本地条目）；
     // mock 桥无回执（整体 undefined）保留现值

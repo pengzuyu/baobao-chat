@@ -2008,6 +2008,8 @@ impl SessionRunner {
                                 "kept_rounds": out.kept_rounds,
                                 "summarized_rounds": out.summarized_rounds,
                                 "pruned_results": out.pruned_results,
+                                // 压后仍越线时被硬裁掉的尾部轮数（2026-12-24）
+                                "dropped_rounds": out.dropped_rounds,
                                 "summary": summary,
                                 "anchor": anchor,
                                 "elapsed_ms": started.elapsed().as_millis() as u64,
@@ -2058,11 +2060,22 @@ impl SessionRunner {
                                 "仍越线"
                             } else if out.degraded {
                                 "已回到线下，摘要器失败走确定性交接"
+                            } else if out.dropped_rounds > 0 || out.pruned_results > 0 {
+                                "已回到线下，强制裁剪尾部"
                             } else {
                                 "已回到线下"
                             },
                             started.elapsed().as_millis()
                         );
+                        if out.dropped_rounds > 0 || out.pruned_results > 0 {
+                            eprintln!(
+                                "[compaction] session={} 压后仍越线，已强裁尾部：丢弃最旧 {} 轮、清理工具结果 {} 条（保留 {} 轮）",
+                                self.session_id,
+                                out.dropped_rounds,
+                                out.pruned_results,
+                                out.kept_rounds
+                            );
+                        }
                     }
                     Ok(None) => {
                         // 没有可压的（尾部即全部历史，或旧区只有上一份摘要）：与

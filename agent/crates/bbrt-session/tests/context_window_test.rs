@@ -101,7 +101,8 @@ fn deps(log: Arc<CaptureLog>) -> LoopDeps {
 
 /// 本套件里 model.window 行的 applied 序列（按发生先后）
 fn applied(log: &CaptureLog) -> Vec<String> {
-    log.0.lock()
+    log.0
+        .lock()
         .unwrap()
         .iter()
         .filter(|(t, _)| t == "model.window")
@@ -200,6 +201,112 @@ fn revived_session_accepts_upstream_window_when_last_response_is_current() {
     mgr.start("s-w4".into(), params(None, Some(switched)))
         .unwrap();
     assert_eq!(applied(&log), vec!["start", "rejected"]);
+}
+
+/// 回退（消息编辑重发）不把窗口打回默认 128k（2026-12-24 真机 sess_319b6cee）：
+/// 回退掉的若是当前模型的第一次响应，采信状态会按重放事实变回「未响应」；此时
+/// 按直达引用解析的窗口仍要重新套用——否则本会话后续各轮都按 128k 默认窗口判
+/// 压缩（真机：1M 模型压缩完估 158913 对 115200 直接 8010）
+#[test]
+fn rollback_reapplies_from_ref_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        bbrt_store::Store::open(&dir.path().join("runtime.db")).unwrap(),
+    ));
+    let wal: Arc<dyn EventLog> = store.clone();
+    let mgr = SessionManager::new(
+        LoopDeps {
+            model: Arc::new(TextModel),
+            tools: Arc::new(NopTools),
+            memory: None,
+            wal,
+            sink: Arc::new(CollectSink::default()),
+            skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+            hooks: bbrt_session::hooks::HookSys::offline(),
+            budget: Default::default(),
+        },
+        Some(store.clone()),
+    );
+    mgr.start("s-rbwf".into(), params(Some("p:3:glm-5.4"), None))
+        .unwrap();
+    mgr.set_context_window("s-rbwf", "glm-5.4", 1_048_576, true);
+    mgr.run_turn("s-rbwf", "第一个问题", None).unwrap();
+    assert_eq!(
+        store_windows(&store, "s-rbwf").last().map(|w| w.0.clone()),
+        Some("live".to_string())
+    );
+
+    // 回退掉这轮（也是当前模型的第一次响应）：直达引用的窗口重新套用
+    mgr.rollback_to_user("s-rbwf", 0, "第一个问题").unwrap();
+    let windows = store_windows(&store, "s-rbwf");
+    assert_eq!(
+        windows.last().map(|w| w.0.clone()),
+        Some("live".to_string()),
+        "回退后应重新套用直达引用窗口: {windows:?}"
+    );
+    assert_eq!(windows.last().unwrap().1, Some(1_048_576));
+}
+
+/// 按上游回报名解析的窗口在回退后仍保守：被回退掉的是当前模型唯一一次响应时
+/// 采信状态无从证实，仍回落默认值（等下一次响应再采信）
+#[test]
+fn rollback_drops_upstream_window_without_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        bbrt_store::Store::open(&dir.path().join("runtime.db")).unwrap(),
+    ));
+    let wal: Arc<dyn EventLog> = store.clone();
+    let mgr = SessionManager::new(
+        LoopDeps {
+            model: Arc::new(TextModel),
+            tools: Arc::new(NopTools),
+            memory: None,
+            wal,
+            sink: Arc::new(CollectSink::default()),
+            skills: Arc::new(Mutex::new(bbrt_session::SkillIndex::default())),
+            hooks: bbrt_session::hooks::HookSys::offline(),
+            budget: Default::default(),
+        },
+        Some(store.clone()),
+    );
+    mgr.start("s-rbup".into(), params(None, None)).unwrap();
+    mgr.run_turn("s-rbup", "第一个问题", None).unwrap();
+    mgr.set_context_window("s-rbup", "glm-5.4", 1_048_576, false);
+    assert_eq!(
+        store_windows(&store, "s-rbup").last().map(|w| w.0.clone()),
+        Some("live".to_string())
+    );
+
+    mgr.rollback_to_user("s-rbup", 0, "第一个问题").unwrap();
+    let windows = store_windows(&store, "s-rbup");
+    assert_eq!(
+        windows.last().map(|w| w.0.clone()),
+        Some("rejected".to_string()),
+        "回退后无响应可证，上游回报名不采: {windows:?}"
+    );
+    // 行里仍记通报原文（供排障），采信与否看 applied
+    assert_eq!(windows.last().unwrap().1, Some(1_048_576));
+}
+
+/// 会话的 model.window 行（按发生先后）：（applied、window）
+fn store_windows(
+    store: &Arc<Mutex<bbrt_store::Store>>,
+    session_id: &str,
+) -> Vec<(String, Option<u64>)> {
+    let store = store.lock().unwrap();
+    store
+        .events_after(session_id, 0, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.type_ == "model.window")
+        .map(|e| {
+            let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
+            (
+                v["applied"].as_str().unwrap_or("").to_string(),
+                v["context_window"].as_u64(),
+            )
+        })
+        .collect()
 }
 
 /// 非法值（0）不当作窗口：采信后回落默认值

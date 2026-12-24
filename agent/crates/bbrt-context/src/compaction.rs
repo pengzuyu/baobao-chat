@@ -252,6 +252,8 @@ pub struct CompactionOutcome {
     pub kept_rounds: usize,
     /// 被清理（截短或去重）的旧工具结果条数
     pub pruned_results: usize,
+    /// 压后仍越线时被硬裁掉的尾部轮数（按轮组丢弃；0=未硬裁）
+    pub dropped_rounds: usize,
     /// true = 摘要器失败，走了确定性交接
     pub degraded: bool,
     /// 退化原因（摘要器失败的原文，或「返回了空摘要」；随压缩提示行透给用户——辅助
@@ -324,6 +326,7 @@ pub fn compact_to(
             summarized_rounds: 0,
             kept_rounds: tail.len(),
             pruned_results,
+            dropped_rounds: 0,
             degraded: false,
             degraded_reason: None,
             freed_tokens: est_before.saturating_sub(pruned_est),
@@ -399,26 +402,46 @@ pub fn compact_to(
     };
 
     let summary = Round::Compaction { body, anchor };
-    let est_after = summary.est_tokens() + tail_est;
+    let summary_est = summary.est_tokens();
     let t_ctx = cfg.t_ctx_tokens();
+    let mut pruned_results = 0usize;
+    let mut dropped_rounds = 0usize;
+    let mut kept: Vec<Round> = tail.to_vec();
+    let mut est_after = summary_est + tail_est;
     // 超限看整个请求：固定部分也在这次请求里
-    let real_after = real(est_after + overhead_est);
-    if real_after > t_ctx {
-        return Err(ContextError::OverLimit {
-            est: real_after,
-            limit: t_ctx,
-        });
+    if real(est_after + overhead_est) > t_ctx {
+        // 最后一档兜底（2026-12-24）：尾部本身塞不进窗口时先对**尾部**动手——
+        // 截短其中的工具结果与调用参数，仍不够再按轮组从最旧整组丢弃——而不是
+        // 把整轮判成 8010。此前「尾部至少留 TAIL_MIN_ROUNDS 轮」在 agent 循环里
+        // 等于「最新一整批工具结果不许动」：一条超大结果（如整篇台账）就能让压缩
+        // 永远压不到线内（真机 sess_319b6cee：压后估算 158913 仍超上限 115200）
+        let allowance = ((t_ctx as f64 / k) as usize).saturating_sub(summary_est + overhead_est);
+        let (squeezed, pruned, dropped) = squeeze_tail(&kept, allowance);
+        let squeezed_est: usize = squeezed.iter().map(Round::est_tokens).sum();
+        pruned_results = pruned;
+        dropped_rounds = dropped;
+        kept = squeezed;
+        est_after = summary_est + squeezed_est;
+        if real(est_after + overhead_est) > t_ctx {
+            // 一组都留不下（固定部分自身或最新一组就超窗口）：仍按超限收口
+            return Err(ContextError::OverLimit {
+                est: real(est_after + overhead_est),
+                limit: t_ctx,
+            });
+        }
     }
 
-    let mut out = Vec::with_capacity(tail.len() + 1);
+    let kept_rounds = kept.len();
+    let mut out = Vec::with_capacity(kept_rounds + 1);
     out.push(summary);
-    out.extend_from_slice(tail);
+    out.extend(kept);
     Ok(Some(CompactionOutcome {
         history: out,
         mode: CompactionMode::Summarize,
         summarized_rounds: fresh.len(),
-        kept_rounds: tail.len(),
-        pruned_results: 0,
+        kept_rounds,
+        pruned_results,
+        dropped_rounds,
         degraded,
         degraded_reason,
         freed_tokens: est_before.saturating_sub(est_after),
@@ -490,6 +513,47 @@ pub fn prune_old_rounds(old: &[Round]) -> (Vec<Round>, usize) {
         }
     }
     (out, pruned)
+}
+
+/// 尾部硬裁：先按 [`prune_old_rounds`] 的口径清理尾部（截短工具结果、压调用参数），
+/// 仍超 `allowance_est` 就按**轮组**从最旧整组丢弃。返回（保留的轮次、被清理的
+/// 工具结果数、丢弃的轮数）。
+///
+/// 轮组 = 一条声明了工具调用的 assistant 连同紧随其后的工具结果（同进同出：少一半
+/// 会让请求出现没有归属的工具消息，严格上游整轮 400）；其余轮次各自成组。**恒保留
+/// 最后一组**——丢掉最新一组等于把刚跑完的这步也扔掉。
+fn squeeze_tail(tail: &[Round], allowance_est: usize) -> (Vec<Round>, usize, usize) {
+    let (mut out, pruned) = prune_old_rounds(tail);
+    let est = |rounds: &[Round]| -> usize { rounds.iter().map(Round::est_tokens).sum() };
+    if est(&out) <= allowance_est || out.is_empty() {
+        return (out, pruned, 0);
+    }
+    // 组起点（升序）
+    let mut starts: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < out.len() {
+        starts.push(i);
+        let declares =
+            matches!(&out[i], Round::Assistant { tool_calls, .. } if !tool_calls.is_empty());
+        i += 1;
+        if declares {
+            while i < out.len() && matches!(out[i], Round::Tool { .. }) {
+                i += 1;
+            }
+        }
+    }
+    let last = *starts.last().unwrap_or(&0);
+    // 最旧的组能丢就丢，直到装得下；一组都装不下时只留最后一组
+    let keep_from = starts
+        .iter()
+        .copied()
+        .find(|&s| est(&out[s..]) <= allowance_est)
+        .unwrap_or(last);
+    let dropped = starts.iter().filter(|&&s| s < keep_from).count();
+    if keep_from > 0 {
+        out.drain(..keep_from);
+    }
+    (out, pruned, dropped)
 }
 
 /// 单条工具结果就地截短；未改动返回 false。
@@ -1403,8 +1467,16 @@ mod tests {
             .expect("应有产物");
         assert_eq!(out.mode, CompactionMode::Summarize);
         assert_eq!(out.kept_rounds, 8);
-        // 固定部分 16 万时整个请求越过 T_ctx：按窗口报超限，不按线
-        match compact_to(&cfg(), 20_000, &h, 160_000, &short_summary(), 1.0, None) {
+        // 固定部分 16 万时整个请求越过 T_ctx：先硬裁尾部（只留最新一组），仍装不下
+        // 才报超限——这里裁完装得下
+        let out = compact_to(&cfg(), 20_000, &h, 160_000, &short_summary(), 1.0, None)
+            .unwrap()
+            .expect("应有产物");
+        assert_eq!(out.mode, CompactionMode::Summarize);
+        assert!(out.dropped_rounds > 0, "应丢掉了最旧的轮组");
+        assert!(out.kept_rounds < 8, "裁到不足 8 轮：{} 轮", out.kept_rounds);
+        // 固定部分自身就超窗口（overhead > T_ctx）：一组都留不下，仍按窗口报超限
+        match compact_to(&cfg(), 20_000, &h, 200_000, &short_summary(), 1.0, None) {
             Err(ContextError::OverLimit { est, limit }) => {
                 assert_eq!(limit, 180_000);
                 assert!(est > 180_000);
@@ -1681,27 +1753,43 @@ mod tests {
     }
 
     #[test]
-    fn 压缩_压缩后仍超限返回over_limit() {
+    fn 压缩_压后仍越线先硬裁尾部_一组都留不下才超限() {
         let c = BudgetConfig {
             window_tokens: 2_000,
         }; // T_ctx 1,800
         let h: Vec<Round> = (0..10).map(|i| user(&format!("t{i:02}"), 1_000)).collect();
-        // 尾部保底 8 轮即 8,000 > 1,800
-        let err = compact(&c, &h, 0, &short_summary(), 1.0, None).unwrap_err();
-        match err {
-            ContextError::OverLimit { est, limit } => {
+        // 尾部保底 8 轮即 8,000 远超 1,800：旧行为直接 8010；现在硬裁到只剩最新一组
+        let out = compact(&c, &h, 0, &short_summary(), 1.0, None)
+            .unwrap()
+            .expect("应有产物");
+        assert_eq!(out.mode, CompactionMode::Summarize);
+        assert_eq!(out.kept_rounds, 1, "只留最新一组");
+        // 最旧 2 轮进了摘要区（summarized），尾部 8 轮里丢掉 7 组
+        assert_eq!(out.dropped_rounds, 7, "尾部最旧 7 组全丢");
+        assert!(!out.degraded, "硬裁不是摘要器失败，不走退化口径");
+        assert_eq!(h.len(), 10, "原历史不被就地改写");
+        match out.history.last() {
+            Some(Round::User { content, .. }) => {
+                assert!(content.ends_with("t09"), "保留的是最新一轮")
+            }
+            other => panic!("尾部应是最新用户轮，实得 {other:?}"),
+        }
+
+        // 一组都装不下（最新一组自己就超过窗口）：仍按窗口报超限
+        let mut big = (0..9)
+            .map(|i| user(&format!("s{i:02}"), 1_000))
+            .collect::<Vec<_>>();
+        big.push(user("t09", 3_000));
+        match compact(&c, &big, 0, &short_summary(), 1.0, None) {
+            Err(ContextError::OverLimit { est, limit }) => {
                 assert_eq!(limit, 1_800);
-                assert!(est >= 8_000, "est={est}");
+                assert!(est >= 3_000, "est={est}");
             }
             other => panic!("应为 OverLimit，实得 {other:?}"),
         }
-        // 校准系数放大后超限：粗估 8,000 × 0.3 = 2,400 仍超 1,800；再小则通过
-        let err = compact(&c, &h, 0, &short_summary(), 0.3, None).unwrap_err();
-        assert!(matches!(err, ContextError::OverLimit { .. }));
-        assert!(compact(&c, &h, 0, &short_summary(), 0.2, None).is_ok());
-        // 固定部分也计入超限：历史 × 0.2 本身不超（上一行），加上固定部分 2,000
-        // （同样乘系数）就越限——摘要有固定开销，只断言越限与上限值
-        match compact(&c, &h, 2_000, &short_summary(), 0.2, None) {
+        // 固定部分自身就超窗口：历史再小也装不下，同样报超限
+        let ok_hist: Vec<Round> = (0..10).map(|i| user(&format!("t{i:02}"), 1_000)).collect();
+        match compact(&c, &ok_hist, 2_000, &short_summary(), 1.0, None) {
             Err(ContextError::OverLimit { est, limit }) => {
                 assert_eq!(limit, 1_800);
                 assert!(est > 1_800, "est={est}");
@@ -1717,6 +1805,94 @@ mod tests {
             }
         );
         assert!(msg.contains("8010"));
+    }
+
+    /// 真机回归（2026-12-24 sess_319b6cee）：一步里读了 11 万 token 的台账（另 8 条
+    /// 小结果同批），尾部「至少 8 轮」把它们全保在尾里——旧行为直接 8010，现在硬裁
+    /// 后必须在窗口内收口
+    #[test]
+    fn 压缩_尾部含超大工具结果时仍在窗口内收口() {
+        let c = BudgetConfig {
+            window_tokens: 128_000,
+        }; // T_ctx 115,200
+        let mut h = vec![say("读台账")];
+        h.push(Round::Assistant {
+            content: String::new(),
+            tool_calls: (0..9)
+                .map(|i| crate::types::ToolCallRecord {
+                    id: format!("c{i}"),
+                    name: "memory_read".into(),
+                    args_digest: "{}".into(),
+                    arguments: "{}".into(),
+                })
+                .collect(),
+            thinking: String::new(),
+        });
+        for i in 0..9 {
+            let summary = if i == 4 {
+                "台".repeat(110_000) // CJK 1 字 1 token：≈11 万
+            } else {
+                format!("ok{i}")
+            };
+            h.push(Round::Tool {
+                call_id: format!("c{i}"),
+                name: "memory_read".into(),
+                summary,
+            });
+        }
+        // 固定部分 3.3 万（系统提示/技能/记忆索引/工具 schema 的量级）
+        let out = compact(&c, &h, 33_000, &short_summary(), 1.0, None)
+            .unwrap()
+            .expect("应有产物");
+        let est: usize = out.history.iter().map(Round::est_tokens).sum();
+        assert!(
+            est + 33_000 <= 115_200,
+            "压后应回到窗口内：历史 {est} + 固定 33000"
+        );
+        assert!(out.pruned_results > 0 || out.dropped_rounds > 0);
+    }
+
+    /// 尾部硬裁时工具轮组同进同出（丢 assistant 不丢它的工具结果会让请求出现无主
+    /// 工具消息，严格上游整轮 400）
+    #[test]
+    fn 压缩_硬裁按轮组成对丢弃() {
+        let c = BudgetConfig {
+            window_tokens: 4_000,
+        }; // T_ctx 3,600
+           // 每轮的体积放在思考里（工具结果太短不会被 prune 动，只能靠丢组）
+        let mut h = Vec::new();
+        for i in 0..6 {
+            h.push(Round::Assistant {
+                content: String::new(),
+                tool_calls: vec![crate::types::ToolCallRecord {
+                    id: format!("c{i}"),
+                    name: "run_command".into(),
+                    args_digest: "{}".into(),
+                    arguments: "{}".into(),
+                }],
+                thinking: "k".repeat(10_000),
+            });
+            h.push(Round::Tool {
+                call_id: format!("c{i}"),
+                name: "run_command".into(),
+                summary: format!("ok{i}"),
+            });
+        }
+        let out = compact(&c, &h, 0, &short_summary(), 1.0, None)
+            .unwrap()
+            .expect("应有产物");
+        assert_eq!(out.mode, CompactionMode::Summarize);
+        assert!(out.dropped_rounds > 0);
+        // 保留区必须仍以工具组开头（不能出现无主工具结果）
+        match out.history.get(1) {
+            Some(Round::Assistant { .. }) => {}
+            other => panic!("裁后尾部应以 assistant 开头，实得 {other:?}"),
+        }
+        assert!(
+            out.history.len() == 3,
+            "只留最后一组（assistant + 工具结果），实得 {}",
+            out.history.len()
+        );
     }
 
     // ---------- compact：取消 / 无可压 ----------

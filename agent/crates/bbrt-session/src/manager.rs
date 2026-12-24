@@ -1123,6 +1123,21 @@ impl SessionManager {
             let rebuilt = crate::recovery::recover(&store, session_id);
             (rebuilt, outcome)
         };
+        // 回退前先取套用表里的窗口通报名（与 start 同一规则用）
+        let host = self
+            .context_windows
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned();
+        let responded = rebuilt.response_under_current_model;
+        // 采信结果先算一次（runner 与 WAL 留痕同一口径）：窗口不直接清空——回退掉的
+        // 若是当前模型的第一次响应（典型：切模型后那轮 401/503 失败、用户回退重发），
+        // 清空后本会话就回落到 128k 默认窗口，而宿主按「同一会话同一值只报一次」不会
+        // 重报——整个会话的压缩/超限判据都缩成 128k（真机 2026-12-24：1M 模型压后
+        // 估 158913 对 115200 报 8010）。有通报名时按 start 的规则重新采信；没有通报名
+        // 且未响应则仍清空
+        let reapply = host.as_ref().map(|h| (h.from_ref || responded, h.window));
         // 内存历史重建（runner 在位=空闲态；下一回合按重建后历史组装请求）。
         // 重建丢内存压缩态（与重启复活同口径：模型上下文从 WAL 全量重建）
         if let Some(runner) = entry.runner.lock().unwrap().as_mut() {
@@ -1130,11 +1145,17 @@ impl SessionManager {
             // 回退后「最近一次响应」可能变回上一个模型的（被回退的那轮是切模型后
             // 唯一一次响应）：窗口采信状态按重放事实重置，免得宿主按旧回报名解析
             // 的窗口被当成当前模型的
-            let responded = rebuilt.response_under_current_model;
             runner.model_responded.store(responded, Ordering::Relaxed);
-            if !responded {
-                *runner.context_window.write().unwrap() = None;
+            match reapply {
+                Some((applied, window)) => {
+                    *runner.context_window.write().unwrap() = if applied { window } else { None }
+                }
+                None if !responded => *runner.context_window.write().unwrap() = None,
+                None => {}
             }
+        }
+        if let (Some(h), Some((applied, _))) = (&host, reapply) {
+            self.log_window(session_id, h, if applied { "live" } else { "rejected" });
         }
         Ok(outcome)
     }
