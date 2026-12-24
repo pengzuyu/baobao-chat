@@ -1,10 +1,10 @@
 /**
  * 全览 Tab = Dashboard（D57 v5 契约 §9；v8 2026-12-30 排版重做）：
  * 页面三栏（左项目卡栏见 EvolutionProjectList / 中与助手对话 / 右项目状态+事项），本组件是
- * 「中 + 右」两栏：
- * - 中栏：与助手对话（定宽 clamp，满高；消息流 = 工作台同款 AgentStreamView + 门控 GateDock
- *   + Composer）。用户口径「对话版面不需要很多，给右边留更多空间」
- * - 右栏（顶部往下）：
+ * 「中 + 右」两栏（中间的分界条可拖：右栏默认 440px，向左拖变宽）:
+ * - 中栏：与助手对话（flex 吃左栏与右栏之间的剩余宽，满高；消息流 = 工作台同款
+ *   AgentStreamView + 门控 GateDock + Composer）。
+ * - 右栏（宽度可拖，默认 440px；顶部往下）：
  *   ① 项目状态卡（evo-status-bar）：运行/休眠/等你定夺/暂停 一句话 + 运行中子 agent 进度 +
  *      「立即唤醒 / 暂停 / 恢复 / 停止本轮 / 修改下次时间」+ 待你定夺 / 待定夺提案计数 +
  *      愿景（可去项目知识里改）+ 巡检建议 + 助手动态
@@ -28,6 +28,7 @@ import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Zap 
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
+import { SplitHandle, useSplitWidth } from '../../../../shared/ui/Splitter';
 import { composerDisabledFor, draftKeyForSession, useAgentStore, type StreamItem } from '../../store/agent';
 import type { AttachmentPayload } from '../../bridge/types';
 import { useEvolutionStore } from '../../store/evolution';
@@ -223,8 +224,9 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
       data-testid="evolution-status-bar"
       style={{ border: '1px solid rgba(127,127,127,0.2)', borderRadius: 12, padding: '10px 14px', marginBottom: 12 }}
     >
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-        <div style={{ flex: 1, minWidth: 0, fontSize: 13 }}>
+      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+        {/* flex-basis 200：右栏拖窄时操作区换行到下一行，不把状态文字挤成竖排 */}
+        <div style={{ flex: '1 1 200px', minWidth: 0, fontSize: 13 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {running ? <StatusDot status={p.status} /> : dot(color)}
             <Typography.Text data-testid="evolution-status-line" strong={running || p.status === 'error'} style={{ flex: 1, minWidth: 0 }}>
@@ -262,7 +264,7 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
             ) : null}
           </Space>
         </div>
-        <Space size={4} style={{ flexShrink: 0 }}>
+        <Space size={4} wrap style={{ flexShrink: 0, marginLeft: 'auto' }}>
           {p.status === 'sleeping' && p.nextWakeup?.mode !== 'on_decision' ? (
             <DatePicker
               showTime
@@ -968,18 +970,20 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
     }
   };
 
+  // 右栏宽度：默认 440（原 flex:1 占满剩余 ≈ 一半），可拖分界条调宽（bbc:split:evolution-right）
+  const rightSplit = useSplitWidth('evolution-right', 440, 300, 760, 'right');
+
   return (
     <div data-testid="evolution-tab-overview" style={{ display: 'flex', height: '100%', minHeight: 0, minWidth: 0 }}>
-      {/* 中栏：与助手对话（定宽窄栏、满高；右边把宽度让给推进面板） */}
+      {/* 中栏：与助手对话（占左栏与右栏之间的全部宽度）；右侧分界条可拖调右栏宽 */}
       <div
         data-testid="evolution-chat-col"
         style={{
-          flex: '0 0 clamp(280px, 26%, 360px)',
+          flex: 1,
           minWidth: 0,
           minHeight: 0,
           display: 'flex',
           flexDirection: 'column',
-          borderRight: '1px solid rgba(127,127,127,0.2)',
           background: 'rgba(127,127,127,0.03)',
         }}
       >
@@ -1000,8 +1004,22 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
         />
       </div>
 
-      {/* 右栏：项目状态卡 + 需要你决定 + 正在推进/最近成果（自己滚） */}
-      <div data-testid="evolution-right-col" style={{ flex: 1, minWidth: 0, minHeight: 0, overflow: 'auto', padding: '12px 16px 20px' }}>
+      {/* 中栏与右栏之间的分界条：拖动调右栏宽（向右拖=变窄，同工作台右坞口径） */}
+      <SplitHandle bind={rightSplit.bind} />
+
+      {/* 右栏：项目状态卡 + 需要你决定 + 正在推进/最近成果（自己滚；宽度可拖） */}
+      <div
+        data-testid="evolution-right-col"
+        ref={rightSplit.paneRef}
+        style={{
+          width: rightSplit.width,
+          flexShrink: 0,
+          minHeight: 0,
+          overflow: 'auto',
+          padding: '12px 16px 20px',
+          borderLeft: '1px solid rgba(127,127,127,0.2)',
+        }}
+      >
         {error ? <Alert type="error" showIcon message={error} closable onClose={() => setError(null)} style={{ marginBottom: 10 }} /> : null}
 
         <ProjectStatusCard

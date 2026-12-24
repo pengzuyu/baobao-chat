@@ -549,7 +549,7 @@ function Harness() {
         { list: rList && [rList.left, rList.right], chat: rChat && [rChat.left, rChat.right], right: rRight && [rRight.left, rRight.right] },
       );
       check('S21b 左项目栏收窄（≤230px）', !!rList && rList.width <= 230, rList?.width);
-      check('S21c 对话栏不占多：窄于右栏', !!rChat && !!rRight && rChat.width < rRight.width, { chat: rChat?.width, right: rRight?.width });
+      check('S21c 右栏默认宽 440（比占满剩余时小一半）', !!rRight && rRight.width <= 480 && rRight.width >= 380, rRight?.width);
       check(
         'S21d 右栏顶部是项目状态卡（下次运行/暂停）；状态卡在推进卡上方',
         !!document.querySelector('[data-testid="evolution-right-col"] [data-testid="evolution-status-bar"]') &&
@@ -557,6 +557,24 @@ function Harness() {
           (rectOf('[data-testid="evolution-status-bar"]')?.bottom ?? 1e9) <= (rectOf('[data-testid="evolution-zone-awaiting"]')?.top ?? 0),
         { status: rectOf('[data-testid="evolution-status-bar"]')?.top, awaiting: rectOf('[data-testid="evolution-zone-awaiting"]')?.top },
       );
+      // S21f 分界条拖动调右栏宽（向右拖=变窄 60px，再拖回原宽）+ localStorage 持久化
+      const dragSplit = (dx: number) => {
+        const h = document.querySelector('[data-testid="split-handle"]') as HTMLElement | null;
+        if (!h) return;
+        const x0 = h.getBoundingClientRect().left + 2;
+        h.dispatchEvent(new PointerEvent('pointerdown', { clientX: x0, pointerId: 1, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new PointerEvent('pointermove', { clientX: x0 + dx, pointerId: 1, bubbles: true }));
+        document.dispatchEvent(new PointerEvent('pointerup', { clientX: x0 + dx, pointerId: 1, bubbles: true }));
+      };
+      const rightW = () => document.querySelector('[data-testid="evolution-right-col"]')?.getBoundingClientRect().width ?? 0;
+      const w0 = rightW();
+      dragSplit(60); // 向右拖 60px → 右栏变窄 60
+      await waitFor(() => Math.abs(rightW() - (w0 - 60)) < 3, 4000);
+      check('S21f 拖分界条调右栏宽（向右拖=变窄 60px）', Math.abs(rightW() - (w0 - 60)) < 3, { before: w0, after: rightW() });
+      check('S21f2 宽度落盘 localStorage（bbc:split:evolution-right）', Number(localStorage.getItem('bbc:split:evolution-right')) === Math.round(w0 - 60), localStorage.getItem('bbc:split:evolution-right'));
+      dragSplit(-60); // 拖回原宽
+      await waitFor(() => Math.abs(rightW() - w0) < 3, 4000);
+      check('S21f3 反向拖动拖回原宽', Math.abs(rightW() - w0) < 3, { w0, now: rightW() });
       const board = document.querySelector('[data-testid="evolution-work-board"]');
       check(
         'S21e 正在推进与最近成果合在一张卡（同卡两个区）',
