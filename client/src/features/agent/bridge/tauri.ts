@@ -103,6 +103,9 @@ interface SessionRow {
   updated_at: number;
   ended_at?: number;
   summary?: string;
+  /** D57 v7：会话来源（project-lead / project-issue / project-evolution）
+   *  —— 隐形会话据此从工作台列表剔除、不弹通知 */
+  origin?: string | null;
 }
 
 /** 宿主推送的原始事件（snake_case；type 为点号协议名） */
@@ -158,6 +161,8 @@ function mapSession(row: SessionRow): AgentSessionMeta {
     updatedAt: row.updated_at,
     endedAt: row.ended_at,
     summary: row.summary,
+    // 必须带上：漏了它前端的 origin 过滤 / 通知抑制全部失效（事项会话会漏进列表）
+    origin: row.origin ?? undefined,
   };
 }
 
