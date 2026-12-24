@@ -269,6 +269,8 @@ impl SessionManager {
                     crate::loop_runner::Scene::Embedded { conv_id, .. } => Some(conv_id.clone()),
                     _ => None,
                 },
+                // 隐形会话标记（011）：事项会话/后台轮靠它不进列表与索引
+                origin: p.scene.origin_mark().map(str::to_string),
             };
             if is_restore {
                 // 状态已更新，跳过插入（行已存在）；恢复路径顺带回填最新归属
@@ -326,6 +328,7 @@ impl SessionManager {
                         "evolution-implement".to_string(),
                     crate::loop_runner::Scene::ProjectLead => "project-lead".to_string(),
                     crate::loop_runner::Scene::ProjectWorker => "project-worker".to_string(),
+                    crate::loop_runner::Scene::Issue { .. } => "project-issue".to_string(),
                 }
             ),
         );
@@ -639,7 +642,8 @@ impl SessionManager {
             return 0;
         };
         store
-            .events_after(session_id, 0, 10_000)
+            .events_tail(session_id, crate::RECOVER_WINDOW)
+            .map(|(events, _)| events)
             .unwrap_or_default()
             .iter()
             .filter(|e| e.type_ == "user.steer")
@@ -1083,9 +1087,12 @@ impl SessionManager {
         self.hub.cancel_session(session_id);
         let (rebuilt, outcome) = {
             let store = store.lock().unwrap();
-            let events = store
-                .events_after(session_id, 0, 10_000)
+            // 尾部窗口（D57 v7 §7.1）："最早一条 user.text" 指可见楼层的首楼，
+            // 与宿主窗口一致（窗口外的不计）。删点就在这一段里算
+            let (window, _truncated) = store
+                .events_tail(session_id, crate::RECOVER_WINDOW)
                 .unwrap_or_default();
+            let events = &window;
             let target = events
                 .iter()
                 .filter(|e| e.type_ == "user.text")

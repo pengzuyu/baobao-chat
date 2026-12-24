@@ -567,6 +567,10 @@ pub struct SessionListItem {
     /// embedded 会话来源聊天 ID（None=非 embedded；「回到聊天」按钮兜底数据源）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conv_id: Option<String>,
+    /// 会话来源标记（011 迁移列；None=用户主动创建）。隐形会话
+    /// （project-evolution / project-issue）由前端按它从列表与通知里剔除
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// 会话级模型直达引用（p:<供应商ID>:<模型>；缺省=本地默认模型——2026-12-06
     /// 模型直连：公司默认档退役，供应商由用户自配）
     #[serde(default, skip_serializing_if = "Option::is_none")]

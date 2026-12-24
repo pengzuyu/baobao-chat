@@ -3891,6 +3891,7 @@ impl SessionRunner {
             Scene::EvolutionImplement => "evolution-implement",
             Scene::ProjectLead => "project-lead",
             Scene::ProjectWorker => "project-worker",
+            Scene::Issue { .. } => "project-issue",
         }
     }
 
@@ -4653,6 +4654,10 @@ pub enum Scene {
     /// （常规执行工具在面，project_issue_* 与 task_create/cancel 剔除；收尾调
     /// project_task_finish，过程中调 project_worker_note）
     ProjectWorker,
+    /// D57 v7 事项会话（origin=project-issue）：一个事项一个会话，多轮跑到完成。
+    /// 会话根=项目目录（执行时在隔离 worktree），全部工具在面、**零拦截**（不弹审批）；
+    /// 每回合收口由判定器回填进度与下一步，下一步在下一轮开跑时作为上下文注入
+    Issue { description: String },
 }
 
 impl Default for Scene {
@@ -4663,6 +4668,17 @@ impl Default for Scene {
 }
 
 impl Scene {
+    /// 会话来源标记（011 迁移落库；NULL=用户主动创建）。隐形会话不进工作台列表、
+    /// 不弹通知、不进 FTS：project-issue（D57 v7 事项会话）/ project-evolution
+    /// （v6 后台轮）
+    pub fn origin_mark(&self) -> Option<&'static str> {
+        match self {
+            Scene::Evolution => Some("project-evolution"),
+            Scene::Issue { .. } => Some("project-issue"),
+            _ => None,
+        }
+    }
+
     /// 场景段渲染（拼在 SYSTEM_PROMPT 末尾）
     pub fn system_note(&self) -> String {
         match self {
@@ -4685,6 +4701,9 @@ impl Scene {
             Scene::EvolutionImplement => bbrt_project::scenario::evolution_implement_note(),
             Scene::ProjectLead => bbrt_project::scenario::lead_note(),
             Scene::ProjectWorker => bbrt_project::scenario::worker_note(),
+            Scene::Issue { description } => {
+                bbrt_project::scenario::issue_note(description)
+            }
         }
     }
 }

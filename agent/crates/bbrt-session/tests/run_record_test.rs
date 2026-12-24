@@ -36,6 +36,7 @@ fn seed_session(store: &Store, id: &str) {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .expect("种子会话失败");
 }

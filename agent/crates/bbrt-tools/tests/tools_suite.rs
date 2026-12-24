@@ -2376,6 +2376,7 @@ fn seed_session(store: &Arc<Mutex<bbrt_store::Store>>, id: &str, form: &str) {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .unwrap();
 }

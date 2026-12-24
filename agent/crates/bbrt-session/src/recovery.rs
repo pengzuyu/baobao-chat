@@ -39,6 +39,9 @@ pub struct ReplayReport {
     /// 采信宿主按上游回报名解析的窗口（复活后首个请求就能按模型真实窗口判
     /// 压缩；切过模型后重启则不采，等新模型的响应回报名）
     pub response_under_current_model: bool,
+    /// 尾部窗口截掉的更早事件条数（2026-12-24 D57 v7 §7.1）：>0 表示本次重放
+    /// 只覆盖最近一段，而不是全会话
+    pub truncated: u32,
 }
 
 impl Default for ReplayReport {
@@ -53,6 +56,7 @@ impl Default for ReplayReport {
             void_permissions: vec![],
             interrupted_runs: 0,
             response_under_current_model: false,
+            truncated: 0,
         }
     }
 }
@@ -63,6 +67,11 @@ pub struct InFlightTool {
     pub call_id: String,
     pub name: String,
 }
+
+/// 恢复重放的尾部窗口（事件条数）——2026-12-24 D57 v7 §7.1：长命会话超过它时
+/// 只回放最近一段（按 turn.start 对齐）而不是开头几句。按实测约 100 事件/回合，
+/// 1 万事件≈100 轮，与压缩后上下文上限同量级
+pub const RECOVER_WINDOW: u32 = 10_000;
 
 /// 重放协议（D11 §9.2）：
 /// 1) 完整性校验（seq 从 1 连续递增；断裂计数）
@@ -77,9 +86,10 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     report.found = true;
     report.final_state = SessionState::Idle;
 
-    let events = store
-        .events_after(session_id, 0, 10_000)
+    let (events, truncated) = store
+        .events_tail_aligned(session_id, RECOVER_WINDOW, "turn.start")
         .unwrap_or_default();
+    report.truncated = truncated;
     // 惰性历史：user.message 记原文；tool.call/tool.result 记摘要；assistant.done
     // 行带 text 原文（D36 起写入），重建时回填——2026-12-02 修复：此前恒空串，
     // revive 后模型看不到自己说过什么/结论是什么，只能靠 session_search/im_history
@@ -1180,6 +1190,7 @@ mod history_tests {
                 ended_at: None,
                 summary: None,
                 conv_id: None,
+                origin: None,
             })
             .unwrap();
         let mut seq = 0;

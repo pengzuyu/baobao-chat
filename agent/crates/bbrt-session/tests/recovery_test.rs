@@ -157,5 +157,6 @@ fn row(id: &str) -> bbrt_store::SessionRow {
         ended_at: None,
         summary: None,
         conv_id: None,
+        origin: None,
     }
 }

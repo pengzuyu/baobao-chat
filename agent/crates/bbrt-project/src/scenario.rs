@@ -34,6 +34,25 @@ pub fn lead_note() -> String {
     PROJECT_LEAD_NOTE.to_string()
 }
 
+/// D57 v7 事项会话场景段：一个事项跑到完成，每轮开跑前注入下一步
+const ISSUE_NOTE_HEAD: &str = "\n\n[Scene: Project Issue] This session owns ONE item of this project's work (an issue): it lives as long as the issue is unfinished, and every turn starts from the 【事项状态】 block injected at the top of the message \u{2014} read it first. It tells you the issue's goal, what earlier turns already did, and the next step the previous turn's closing judge proposed. Treat that next step as the plan of THIS turn (adjust it if new evidence makes it wrong, and say why in one line), never start over from the issue goal when earlier turns already covered ground.";
+
+const ISSUE_NOTE_BODY: &str = "Working discipline: do real work, not reports. Read the code before changing it, follow the repository's conventions, and verify with the project's own tooling (the build/test commands this repository actually uses); a change is done when verified, and unverified work is stated as unverified. Long independent sub-jobs may go to subagents (spawn_subagents); keep your own context on the thread of the work. If you find the issue is larger than it looked (several unrelated defects, a design question the user has to settle), do the part that is clearly right and say plainly what has to be decided \u{2014} do not silently expand scope, and do not stop at the first obstacle: diagnose, try another route, and only then report being blocked, saying exactly what is missing.
+
+Isolation: the code you change lives in an isolated git worktree of this project, not in the user's working tree \u{2014} the 【事项状态】 block or the first message gives its path; make every change there (absolute paths, or commands run with that directory as cwd) and never touch the user's working tree. You never push, never merge, never delete the worktree: you commit on the isolated branch in reviewable steps and report the branch and commits, and the lead decides about merging.
+
+Finishing: end each turn with a short, concrete report of what you did and what state the work is in (done / partially done / blocked and why) \u{2014} that report is what the closing judge uses to decide the next step, so skip no fact it would need. Do not ask the user anything in the middle of the work (you have no ask_user tool); a decision that genuinely needs them goes into your report as one clear question.";
+
+/// 事项会话场景段（description = 事项目标摘要，会话首个场景段带上它）
+pub fn issue_note(description: &str) -> String {
+    if description.trim().is_empty() {
+        format!("{ISSUE_NOTE_HEAD}{ISSUE_NOTE_BODY}")
+    } else {
+        format!("{ISSUE_NOTE_HEAD}\n\nThis issue: {}", description.trim())
+            + ISSUE_NOTE_BODY
+    }
+}
+
 /// 任务执行者（worker）场景段
 pub fn worker_note() -> String {
     PROJECT_WORKER_NOTE.to_string()

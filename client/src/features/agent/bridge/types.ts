@@ -276,6 +276,9 @@ export interface AgentSessionMeta {
   form?: 'embedded' | 'workbench';
   /** embedded 会话来源聊天 ID（「回到聊天」按钮兜底数据源；映射被登出清理后仍可达） */
   convId?: string;
+  /** 会话来源标记（011 迁移列；缺省=用户主动创建）。隐形会话
+   *  （project-evolution / project-issue）不进工作台左栏、不弹通知 */
+  origin?: string;
   status: SessionStatus;
   createdAt: number;
   updatedAt: number;

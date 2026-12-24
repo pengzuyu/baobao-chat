@@ -671,9 +671,10 @@ export const AgentSessionList = memo(function AgentSessionList({
       byPath.set(w.path, { id: w.id, name: w.name, path: w.path, createdAt: w.createdAt, sessions: [] });
     }
     for (const s of sessions) {
-      // 项目进化会话（D57：壳 start_session title="[进化] <name>"）不进工作台列表——
-      // 它们由 /agent/evolution 页的轮次记录展示；只在此处剔除，其余（session_search 等）不动
-      if (s.title.startsWith('[进化]')) continue;
+      // 隐形会话（D57 项目进化/事项会话：origin=project-evolution/project-issue）
+      // 不进工作台列表——由 /agent/evolution 页与事项看板展示；其余链路（session_search
+      // 等）不动。此前按 title 前缀「[进化]」判，改标题即失效且 FTS 无法消费
+      if (s.origin === 'project-evolution' || s.origin === 'project-issue') continue;
       if (!s.workspace) {
         daily.push(s);
         continue;

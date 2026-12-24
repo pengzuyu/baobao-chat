@@ -446,7 +446,7 @@ setFakeInvoke((cmd, args) => {
 
 function SessionHarness() {
   const sessions: AgentSessionMeta[] = [
-    { id: 'a', title: '[进化] Alpha', workspace: '', mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench' },
+    { id: 'a', title: '[进化] Alpha', workspace: '', mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench', origin: 'project-evolution' },
     { id: 'b', title: '正常会话', workspace: '', mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench' },
   ];
   return (

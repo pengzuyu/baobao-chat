@@ -304,6 +304,7 @@ fn req_dispatched_to_handler_reply_carries_reply_to() {
                 slash: None,
                 thinking: None,
                 source: None,
+                bg: Some(false),
             },
         )
         .unwrap(),

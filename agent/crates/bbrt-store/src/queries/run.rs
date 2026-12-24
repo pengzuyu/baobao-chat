@@ -279,7 +279,10 @@ mod tests {
             conn.execute_batch(
                 "ALTER TABLE agent_run ADD COLUMN child_session_ref TEXT NOT NULL DEFAULT '';
                  ALTER TABLE agent_session ADD COLUMN backend TEXT;
-                 ALTER TABLE agent_session DROP COLUMN conv_id;",
+                 ALTER TABLE agent_session DROP COLUMN conv_id;
+                 DROP TRIGGER IF EXISTS agent_event_fts_ai;
+                 DROP TRIGGER IF EXISTS agent_event_fts_tri_ai;
+                 ALTER TABLE agent_session DROP COLUMN origin;",
             )
             .unwrap();
         }
@@ -356,7 +359,10 @@ mod tests {
                         ('agent-x','sess-1','sess-1','','','expert','corp.reviewer@1.0.0','done',0,0,'','',1,1),
                         ('agent-t','sess-1','sess-1','','','team','team:consult','done',0,0,'','',1,1);
                  PRAGMA user_version = 5;
-                 ALTER TABLE agent_session DROP COLUMN conv_id;",
+                 ALTER TABLE agent_session DROP COLUMN conv_id;
+                 DROP TRIGGER IF EXISTS agent_event_fts_ai;
+                 DROP TRIGGER IF EXISTS agent_event_fts_tri_ai;
+                 ALTER TABLE agent_session DROP COLUMN origin;",
             )
             .unwrap();
         }
@@ -423,11 +429,18 @@ mod tests {
             .unwrap();
         drop(store);
 
-        // 版本拨回 9（010 未应用）后重 open，模拟升级路径
+        // 版本拨回 9（010/011 未应用）后重 open，模拟升级路径；
+        // 011 的 origin 列与两个带它的触发器也要拨回，否则重跑撞列名
         let db = dir.path().join("agent").join("runtime.sqlite3");
         {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.pragma_update(None, "user_version", 9).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS agent_event_fts_ai;
+                 DROP TRIGGER IF EXISTS agent_event_fts_tri_ai;
+                 ALTER TABLE agent_session DROP COLUMN origin;",
+            )
+            .unwrap();
         }
         let store2 = crate::Store::open(&db).unwrap();
         let ok = store2
@@ -443,11 +456,17 @@ mod tests {
         assert_eq!(cut.status, "interrupted");
         assert_eq!(store2.runs_of("sess-1").unwrap().len(), 2);
 
-        // 幂等：再拨回 9 重跑一次，不重复插行
+        // 幂等：再拨回 9 重跑一次，不重复插行（origin 同样拨回）
         drop(store2);
         {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.pragma_update(None, "user_version", 9).unwrap();
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS agent_event_fts_ai;
+                 DROP TRIGGER IF EXISTS agent_event_fts_tri_ai;
+                 ALTER TABLE agent_session DROP COLUMN origin;",
+            )
+            .unwrap();
         }
         let store3 = crate::Store::open(&db).unwrap();
         assert_eq!(store3.runs_of("sess-1").unwrap().len(), 2);

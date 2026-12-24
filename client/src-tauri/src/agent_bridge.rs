@@ -65,6 +65,9 @@ pub struct SessionCache {
     pub form: String,
     /// embedded 来源聊天 ID（「回到聊天」按钮兜底；None=非 embedded）
     pub conv_id: Option<String>,
+    /// 会话来源标记（011 迁移列同口径；None=用户主动创建）。隐形会话
+    /// （project-evolution / project-issue）照常进列表行，由前端按它剔除
+    pub origin: Option<String>,
 }
 
 impl SessionCache {
@@ -73,7 +76,7 @@ impl SessionCache {
             "id": self.id, "title": self.title, "workspace": self.workspace,
             "mode": self.mode, "model_override": self.model_override, "status": self.status,
             "created_at": self.created_at, "updated_at": self.updated_at,
-            "form": self.form, "conv_id": self.conv_id,
+            "form": self.form, "conv_id": self.conv_id, "origin": self.origin,
         })
     }
 }
@@ -1419,6 +1422,7 @@ impl AgentHost {
                 "workbench".into()
             },
             conv_id: conv_id.map(str::to_string),
+            origin: origin.map(str::to_string),
         });
         // D50 hooks：stdin bbc_user.name（记录器做身份归属；登出/空=hook 侧回落
         // git config user.name）
@@ -2629,6 +2633,7 @@ mod tests {
                 updated_at: 0,
                 form: "workbench".into(),
                 conv_id: None,
+                origin: None,
             }]),
             token: Mutex::new(None),
             // 并发防重入锁（ensure_running 双检查用；测试不经并发路径，空锁即可）
@@ -2697,6 +2702,7 @@ mod tests {
             updated_at: 0,
             form: "workbench".into(),
             conv_id: None,
+            origin: None,
         }
     }
 

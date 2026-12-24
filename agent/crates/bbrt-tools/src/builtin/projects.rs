@@ -293,6 +293,7 @@ mod tests {
                 ended_at: None,
                 summary: None,
                 conv_id: None,
+                origin: None,
             })
             .unwrap();
     }

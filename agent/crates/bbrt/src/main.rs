@@ -573,6 +573,12 @@ fn dispatch(
             } else if origin.as_deref() == Some("project-worker") && !workspace.is_empty() {
                 // D57 v5：队列领到的一项任务的执行者
                 bbrt_session::Scene::ProjectWorker
+            } else if origin.as_deref() == Some("project-issue") && !workspace.is_empty() {
+                // D57 v7：事项会话（一事项一会话）——description 留给会话首轮
+                // 场景段以外的注入（壳侧 nextStep 每轮开跑前注入），这里空串
+                bbrt_session::Scene::Issue {
+                    description: String::new(),
+                }
             } else if !workspace.is_empty() {
                 bbrt_session::Scene::Project
             } else if origin.as_deref() == Some("embedded") {
@@ -995,9 +1001,12 @@ fn dispatch(
         // 会话历史（工作台打开会话加载聊天记录）：直读 WAL——会话不须在运行态，
         // 历史/结束会话同样可查（与 rename 直落库同口径）
         HostToRuntime::SessionHistory { session_id } => {
-            let events = match store.lock() {
-                Ok(g) => g.events_after(&session_id, 0, 10_000).unwrap_or_default(),
-                Err(_) => vec![],
+            // 尾部窗口（D57 v7 §7.1）：长命会话只回放最近一段，不再固定回开头
+            let (events, _truncated) = match store.lock() {
+                Ok(g) => g
+                    .events_tail(&session_id, bbrt_session::RECOVER_WINDOW)
+                    .unwrap_or_default(),
+                Err(_) => (vec![], 0),
             };
             Some(RuntimeToHost::SessionHistoryResult {
                 items: bbrt_session::recovery::wal_history(&events),
@@ -1187,6 +1196,7 @@ fn dispatch(
                     mode: r.mode,
                     form: r.form,
                     conv_id: r.conv_id,
+                    origin: r.origin,
                     model_override: r.model_override,
                     status: r.status,
                     created_at: r.created_at,

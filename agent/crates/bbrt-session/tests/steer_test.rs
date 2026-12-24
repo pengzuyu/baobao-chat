@@ -665,6 +665,7 @@ fn recovery_projects_steer_rows() {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .unwrap();
     let rows = [
@@ -719,6 +720,7 @@ fn recovery_projects_steer_rows() {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .unwrap();
     let rows2 = [
@@ -803,6 +805,7 @@ fn revived_session_continues_steer_seq_from_wal() {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .unwrap();
         s.append_event(sid, 1, "session.start", "{}").unwrap();

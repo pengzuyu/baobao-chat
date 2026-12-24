@@ -29,6 +29,10 @@ pub struct SessionRow {
     /// IM embedded 会话的来源聊天 ID（007 迁移增列；NULL=非 embedded）。
     /// 场景提示词参数——im_history 工具 conv_id、场景段注入；复活还原用
     pub conv_id: Option<String>,
+    /// 会话来源标记（011 迁移增列；NULL=用户主动创建）。隐形会话靠它判定：
+    /// project-issue（D57 v7 事项会话）/ project-evolution（后台轮）不进列表、
+    /// 不弹通知、不进 FTS
+    pub origin: Option<String>,
     pub share_enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -38,7 +42,7 @@ pub struct SessionRow {
 
 /// SELECT 列清单（顺序与 from_row 一致）
 const COLS: &str = "id, workspace_id, title, form, mode, model_override, status, \
-                    share_enabled, conv_id, created_at, updated_at, ended_at, summary";
+                    share_enabled, conv_id, origin, created_at, updated_at, ended_at, summary";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
     Ok(SessionRow {
@@ -51,10 +55,11 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
         status: row.get(6)?,
         share_enabled: row.get::<_, i64>(7)? != 0,
         conv_id: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
-        ended_at: row.get(11)?,
-        summary: row.get(12)?,
+        origin: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+        ended_at: row.get(12)?,
+        summary: row.get(13)?,
     })
 }
 
@@ -64,8 +69,8 @@ impl Store {
         self.conn.execute(
             "INSERT INTO agent_session
                  (id, workspace_id, title, form, mode, model_override, status,
-                  share_enabled, conv_id, created_at, updated_at, ended_at, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  share_enabled, conv_id, origin, created_at, updated_at, ended_at, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 s.id,
                 s.workspace_id,
@@ -76,6 +81,7 @@ impl Store {
                 s.status,
                 s.share_enabled,
                 s.conv_id,
+                s.origin,
                 s.created_at,
                 s.updated_at,
                 s.ended_at,
@@ -249,7 +255,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, COALESCE(w.path, ''), s.mode, s.model_override, \
                     s.status, s.created_at, s.updated_at, s.ended_at, s.summary, \
-                    s.form, s.conv_id
+                    s.form, s.conv_id, s.origin
              FROM agent_session s
              LEFT JOIN agent_workspace w ON w.id = s.workspace_id
              ORDER BY s.updated_at DESC LIMIT ?1",
@@ -268,6 +274,7 @@ impl Store {
                 summary: row.get(9)?,
                 form: row.get(10)?,
                 conv_id: row.get(11)?,
+                origin: row.get(12)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -397,6 +404,8 @@ pub struct SessionListRow {
     pub form: String,
     /// embedded 会话来源聊天 ID（NULL=非 embedded）
     pub conv_id: Option<String>,
+    /// 会话来源标记（NULL=用户主动创建）；前端按它过滤隐形会话
+    pub origin: Option<String>,
 }
 
 #[cfg(test)]

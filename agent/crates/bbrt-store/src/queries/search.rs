@@ -815,6 +815,15 @@ mod tests {
             .execute_batch("DELETE FROM agent_event_fts; DELETE FROM agent_event_fts_tri;")
             .unwrap();
         store.conn.pragma_update(None, "user_version", 7).unwrap();
+        // 011 的 origin 列与带它的触发器一并拨回（008 的触发器形态里没有 origin）
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS agent_event_fts_ai;
+                 DROP TRIGGER IF EXISTS agent_event_fts_tri_ai;
+                 ALTER TABLE agent_session DROP COLUMN origin;",
+            )
+            .unwrap();
 
         crate::migrate::run(&mut store.conn).unwrap();
 
@@ -823,6 +832,38 @@ mod tests {
         assert_eq!(search(&store, "read_file", ALL, None).len(), 1);
         for t in ["agent_event_fts", "agent_event_fts_tri"] {
             assert_eq!(fts_count(&store, t), 2, "{t} 只应含两类入索引事件");
+        }
+    }
+
+    /// 隐形会话（origin=project-issue/project-evolution）不进 FTS（011 触发器）
+    #[test]
+    fn 隐形会话不入全文索引() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-visible");
+        testutil::seed_session(&store, "sess-issue");
+        testutil::seed_session(&store, "sess-evo");
+        store
+            .conn
+            .execute(
+                "UPDATE agent_session SET origin = ?1 WHERE id = ?2",
+                params!["project-issue", "sess-issue"],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE agent_session SET origin = ?1 WHERE id = ?2",
+                params!["project-evolution", "sess-evo"],
+            )
+            .unwrap();
+        for sid in ["sess-visible", "sess-issue", "sess-evo"] {
+            say(&store, sid, 1, "user.text", r#"{"text":"部署失败定位"}"#);
+        }
+        let hits = search(&store, "部署失败", DIALOG, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].row.session_id, "sess-visible");
+        for t in ["agent_event_fts", "agent_event_fts_tri"] {
+            assert_eq!(fts_count(&store, t), 1, "{t} 只应含可见会话的事件");
         }
     }
 

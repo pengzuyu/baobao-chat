@@ -61,7 +61,7 @@ pub use manager::{
     StartParams, SteerOutcome,
 };
 pub use plugins::PluginInfo;
-pub use recovery::{recover, InFlightTool, ReplayReport};
+pub use recovery::{recover, InFlightTool, ReplayReport, RECOVER_WINDOW};
 pub use skills::{SkillEntry, SkillIndex};
 pub use state::{
     accept_user_message, begin, begin_fanout, complete_round, end, fail_initialization,

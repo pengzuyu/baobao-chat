@@ -2028,15 +2028,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           if (event.state === 'idle' && wasRunning && s.viewingSessionId !== event.sessionId) {
             unreadBySession = { ...s.unreadBySession, [event.sessionId]: Date.now() };
             persistUnread(unreadBySession);
-            // 语音提醒：回合在没在看的会话里干净收口（「agent 停下等你看」同口径）
-            playVoice('done');
-            // 桌面通知（2026-12-28）：窗口在后台时角标看不见，用系统通知触达；点击回该会话
-            void sendEventNotification({
-              title: `${prevSession?.title ?? 'Agent'} · 已回复`,
-              body: '回合已结束，点开查看结果',
-              key: `turn:${event.sessionId}`,
-              target: { path: '/agent', sessionId: event.sessionId },
-            });
+            // 隐形会话（D57 项目进化/事项会话：origin=project-*）不叫人：不语音、
+            // 不桌面通知（v6 口径——巡检/事项推进全程静默，用户零感知）
+            const silent = Boolean(prevSession?.origin?.startsWith('project-'));
+            if (!silent) {
+              // 语音提醒：回合在没在看的会话里干净收口（「agent 停下等你看」同口径）
+              playVoice('done');
+              // 桌面通知（2026-12-28）：窗口在后台时角标看不见，用系统通知触达；点击回该会话
+              void sendEventNotification({
+                title: `${prevSession?.title ?? 'Agent'} · 已回复`,
+                body: '回合已结束，点开查看结果',
+                key: `turn:${event.sessionId}`,
+                target: { path: '/agent', sessionId: event.sessionId },
+              });
+            }
           }
           // 步数收口提示卡（2026-12-01 软化）：直播落流尾——回「继续」接续；
           // 重开回放走 turn.limit WAL 行 → historyToStreamItem 同文案还原

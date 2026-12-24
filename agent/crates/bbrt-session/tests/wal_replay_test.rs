@@ -92,6 +92,7 @@ fn seed_session(store: &Store, dir: &Path, session_id: &str) {
             ended_at: None,
             summary: None,
             conv_id: None,
+            origin: None,
         })
         .unwrap();
 }
