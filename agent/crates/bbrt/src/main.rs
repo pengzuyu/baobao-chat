@@ -726,6 +726,7 @@ fn dispatch(
             let mgr2 = mgr.clone();
             let store2 = store.clone();
             let sid = session_id.clone();
+            let unrestricted2 = Arc::clone(unrestricted_sessions);
             // turn 独立线程：流式事件经共享 stdout 即时外发
             std::thread::spawn(move || {
                 let run = if external {
@@ -739,7 +740,7 @@ fn dispatch(
                     // ended/error/重启清扫后的会话 input 即复活——从库行还原参数、
                     // 重放事件镜像续上下文后再投本轮
                     Err(bbrt_session::ManagerError::NotFound(_)) => {
-                        match revive_session(&store2, &mgr2, &sid) {
+                        match revive_session(&store2, &mgr2, &sid, &unrestricted2) {
                             // 复活后仍按来源定值守（D56）：外部事件命中已结束会话 → 无人值守
                             Ok(true) => match if external {
                                 mgr2.run_turn_mode(&sid, &text, &atts, thinking, false)
@@ -803,7 +804,26 @@ fn dispatch(
             };
             // permission.response 无会话字段：按 BrtSink 登记的 request→session 路由表投递
             if let Some(sid) = sink.route_of(&resp.request_id) {
-                let _ = mgr.respond_permission(&sid, resp);
+                // 2026-12-24：恢复出的未决审批（重启前就挂着的那张卡）——原回合已死，
+                // 补工具结果并续跑；未匹配则走活 runner 通道
+                let allow = resp.decision == bbrt_session::loop_runner::PermissionDecision::Allow;
+                let summary = if allow {
+                    "用户已允许，但应用重启让这次调用没能原地恢复执行——请按原参数重新发起这个调用。".to_string()
+                } else {
+                    "用户拒绝或会话中断".to_string()
+                };
+                let handled = mgr
+                    .answer_restored_gate(
+                        &sid,
+                        "permission",
+                        &resp.request_id,
+                        summary,
+                        if allow { "allow" } else { "deny" },
+                    )
+                    .unwrap_or(false);
+                if !handled {
+                    let _ = mgr.respond_permission(&sid, resp);
+                }
             }
             None // 循环层的 PermissionResolved 镜像事件即回显
         }
@@ -813,13 +833,25 @@ fn dispatch(
             answers,
             free_text,
         } => {
-            let ans = bbrt_session::loop_runner::ClarifyAnswer {
-                question_id: question_id.clone(),
-                answers,
-                free_text,
+            // 2026-12-24：恢复出的未决提问（重启前就挂着的那张卡）——原回合已死，
+            // 把回答补成 ask_user 的工具结果并续跑；未匹配则走活 runner 通道
+            let labels = answers.join("、");
+            let summary = match free_text.as_deref().map(str::trim) {
+                Some(t) if !t.is_empty() => format!("{labels}；补充：{t}"),
+                _ => labels.clone(),
             };
             if let Some(sid) = sink.route_of(&question_id) {
-                let _ = mgr.respond_clarify(&sid, ans);
+                let handled = mgr
+                    .answer_restored_gate(&sid, "clarify", &question_id, format!("用户回答：{summary}"), "answered")
+                    .unwrap_or(false);
+                if !handled {
+                    let ans = bbrt_session::loop_runner::ClarifyAnswer {
+                        question_id: question_id.clone(),
+                        answers,
+                        free_text,
+                    };
+                    let _ = mgr.respond_clarify(&sid, ans);
+                }
             }
             None
         }
@@ -855,7 +887,7 @@ fn dispatch(
                     )
                 }
                 Err(bbrt_session::manager::ManagerError::NotFound(_)) => {
-                    match revive_session(store, mgr, &session_id) {
+                    match revive_session(store, mgr, &session_id, unrestricted_sessions) {
                         Ok(true) => {}
                         Ok(false) => return resume_err(8001, "会话不存在（库中无行）".to_string()),
                         Err(e) => return resume_err(8001, e),
@@ -1028,6 +1060,23 @@ fn dispatch(
         // 会话历史（工作台打开会话加载聊天记录）：直读 WAL——会话不须在运行态，
         // 历史/结束会话同样可查（与 rename 直落库同口径）
         HostToRuntime::SessionHistory { session_id } => {
+            // 2026-12-24：重启后打开会话就能看到未决的提问/审批卡——未装载的会话先看一眼
+            // WAL：有未决门控就复活它（复活时恢复路径会把卡片重发给宿主）；其余照旧只读。
+            // 不无差别复活：看历史是高频只读动作，不能变成“开一个会话就装一个 runner”。
+            if matches!(
+                mgr.can_resume(&session_id),
+                Err(bbrt_session::manager::ManagerError::NotFound(_))
+            ) {
+                let has_gate = match store.lock() {
+                    Ok(g) => bbrt_session::recover(&g, &session_id)
+                        .pending_gate
+                        .is_some(),
+                    Err(_) => false,
+                };
+                if has_gate {
+                    let _ = revive_session(store, mgr, &session_id, unrestricted_sessions);
+                }
+            }
             // 尾部窗口（D57 v7 §7.1）：长命会话只回放最近一段，不再固定回开头
             let (events, _truncated) = match store.lock() {
                 Ok(g) => g
@@ -1354,7 +1403,7 @@ fn dispatch(
                         detail: None,
                     })
                 };
-                match revive_session(store, mgr, sid) {
+                match revive_session(store, mgr, sid, unrestricted_sessions) {
                     Ok(true) => {
                         let _ = mgr.switch_model(Some(sid), model.as_deref(), reason);
                     }
@@ -1745,6 +1794,7 @@ fn revive_session(
     store: &Arc<Mutex<Store>>,
     mgr: &SessionManager,
     session_id: &str,
+    unrestricted_sessions: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 ) -> Result<bool, String> {
     let guard = store.lock().map_err(|e| format!("store 锁中毒: {e}"))?;
     let row = match guard.get_session(session_id).map_err(|e| e.to_string())? {
@@ -1769,17 +1819,32 @@ fn revive_session(
     };
     // 场景还原（2026-11-23）：form+conv_id 还原场景段——runtime 不依赖前端
     // IDB 映射；老数据（form=workbench+空 workspace）落 Task=与改动前行为同
-    let scene = if !ws_path.is_empty() {
-        bbrt_session::Scene::Project
-    } else if row.form == "embedded" {
-        bbrt_session::Scene::Embedded {
-            conv_id: row.conv_id.clone().unwrap_or_default(),
-            // conv_type 不落库（场景文案差异小）：缺省 single，创建路径带真值
-            conv_type: "single".into(),
-        }
-    } else {
-        bbrt_session::Scene::Task
-    };
+    // 2026-12-24：先看 origin（D57 进化会话：project-lead / project-issue /
+    // project-evolution / project-worker）——此前没看它，重启后负责人被还原成
+    // 普通 Project 场景（project_* 全被剔），事项会话丢零拦截。因为落库的 origin
+    // 曾经只有 Evolution/Issue 两种，lead/worker 会话的 NULL origin 由迁移 013 补回。
+    let scene = bbrt_session::Scene::from_origin(row.origin.as_deref().unwrap_or(""), &ws_path)
+        .unwrap_or_else(|| {
+            if !ws_path.is_empty() {
+                bbrt_session::Scene::Project
+            } else if row.form == "embedded" {
+                bbrt_session::Scene::Embedded {
+                    conv_id: row.conv_id.clone().unwrap_or_default(),
+                    // conv_type 不落库（场景文案差异小）：缺省 single，创建路径带真值
+                    conv_type: "single".into(),
+                }
+            } else {
+                bbrt_session::Scene::Task
+            }
+        });
+    // D57 v7 §7.3：事项会话零拦截——session.start 路径在登记，复活路径同样要登记
+    //（此前 revive 后场景变 Project 碰不上这分支，修好场景后把登记补上）
+    if matches!(scene, bbrt_session::Scene::Issue { .. }) {
+        unrestricted_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session_id.to_string());
+    }
     mgr.start(
         session_id.to_string(),
         StartParams {

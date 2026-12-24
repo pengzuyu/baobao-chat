@@ -1,6 +1,7 @@
 //! 崩溃恢复（D11 §9.2 重放协议）：
 //! 事件镜像（agent_event）顺序重放 → 重建状态终态与上下文时间线；
-//! 未决工具调用视为失败回填；未决 permission.request 全部作废。
+//! 未决工具调用视为失败回填；未决提问/审批保留为 pending_gate（2026-12-24 前作废）——
+//! 会话恢复时重发卡片、停在 waiting_*，用户回答后补工具结果续跑。
 //!
 //! 口径：WAL 双写里的 SQLite 侧是唯一重放源（JSONL 侧仅人读镜像，
 //! D11 开放问题 6 已登记单写收敛方向）。
@@ -30,8 +31,9 @@ pub struct ReplayReport {
     /// 未决工具调用（执行中断定失败；recover 内已按「被中断」Tool 轮回填入
     /// history，字段保留供上报/测试断言）
     pub in_flight_tools: Vec<InFlightTool>,
-    /// 恢复期作废的未决审批 id
-    pub void_permissions: Vec<String>,
+    /// 未决门控（等用户回答问题 / 等审批）——2026-12-24：重启不再作废它们，
+    /// 会话恢复时把卡片重发给宿主并停在 waiting_*；用户回答后补上工具结果并续跑
+    pub pending_gate: Option<PendingGate>,
     /// 恢复期置 interrupted 的子 Agent run 条数（D16 §3.2；会话无 run 恒 0）
     pub interrupted_runs: u32,
     /// 最近一次模型响应是否出自当前模型（2026-12-05）：WAL 里最后一条
@@ -53,7 +55,7 @@ impl Default for ReplayReport {
             final_state: SessionState::Idle,
             history: vec![],
             in_flight_tools: vec![],
-            void_permissions: vec![],
+            pending_gate: None,
             interrupted_runs: 0,
             response_under_current_model: false,
             truncated: 0,
@@ -66,6 +68,49 @@ impl Default for ReplayReport {
 pub struct InFlightTool {
     pub call_id: String,
     pub name: String,
+}
+
+/// 未决门控：重启时 WAL 里最后一个 clarify.request / permission.request 没有对应的
+/// resolved 行。载荷来自 2026-12-24 起加宽的 WAL 行（question/options_json 或
+/// tool/args_masked/preview/…）；更早的行只有 id，重建卡片时按缺省值兑。
+#[derive(Debug, Clone, Default)]
+pub struct PendingGate {
+    /// clarify | permission
+    pub kind: String,
+    /// question_id / request_id
+    pub id: String,
+    /// 发起该门控的工具调用 id（回答/批准后补作它的工具结果）
+    pub call_id: String,
+    /// WAL 行原样载荷
+    pub payload: serde_json::Value,
+}
+
+/// 从 WAL 载荷组一个 PendingGate：id 取 id_field（question_id / request_id），
+/// call_id 优先取载荷里的 call_id，旧行没有就剥 id 的前缀（q- / pr-，live 口径
+/// 就是 `format!("{prefix}{call_id}")`）
+fn gate_from(
+    kind: &str,
+    v: serde_json::Value,
+    id_field: &str,
+    id_prefix: &str,
+) -> PendingGate {
+    let id = v
+        .get(id_field)
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let call_id = v
+        .get("call_id")
+        .and_then(|x| x.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.strip_prefix(id_prefix).unwrap_or(&id).to_string());
+    PendingGate {
+        kind: kind.into(),
+        id,
+        call_id,
+        payload: v,
+    }
 }
 
 /// 恢复重放的尾部窗口（事件条数）——2026-12-24 D57 v7 §7.1：长命会话超过它时
@@ -108,7 +153,8 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     // 的残留（受理后崩溃）在 turn.end / 恢复收尾 flush。**绝不**夹在
     // Assistant(tool_calls) 与其 Tool 结果之间（OpenAI 要求 tool 结果紧跟 tool_calls）
     let mut pending_steers: Vec<(u64, String, Vec<bbrt_context::AttachmentRef>)> = Vec::new();
-    let mut pending_permission: Option<String> = None;
+    // 未决门控（clarify / permission）：2026-12-24 起重启后保留——见 PendingGate
+    let mut pending_gate: Option<PendingGate> = None;
     // 本步思考全文（assistant.thinking 行，置于 assistant.done 前）：挂到紧随的
     // assistant 轮（2026-12-05 回传：重启续会话后模型仍带着工具循环里的思考）
     let mut pending_thinking: String = String::new();
@@ -321,28 +367,31 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
             "permission.request" => {
                 report.final_state = SessionState::WaitingPermission;
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) {
-                    pending_permission = Some(
-                        v.get("request_id")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                    );
+                    pending_gate = Some(gate_from("permission", v, "request_id", "pr-"));
                 }
             }
-            "permission.resolved" => {
-                pending_permission = None;
+            // permission.resolved（用户答案）/ auto_denied（无人值守自动拒）都关闭门控
+            "permission.resolved" | "permission.auto_denied" => {
+                pending_gate = None;
                 report.final_state = SessionState::Running;
             }
-            // D20：崩溃时未决提问与审批同口径作废（重放只还原状态，不重挂提问卡）
+            // 2026-12-24：未决提问不再作废（D20 的旧口径）——载荷进 pending_gate，
+            // 会话恢复时重发卡片并停在 waiting_clarify，回答后补工具结果续跑
             "clarify.request" => {
                 report.final_state = SessionState::WaitingClarify;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.payload) {
+                    pending_gate = Some(gate_from("clarify", v, "question_id", "q-"));
+                }
             }
             "clarify.resolved" => {
+                pending_gate = None;
                 report.final_state = SessionState::Running;
             }
             "turn.end" => {
                 in_turn = false;
                 turn_assistant = None;
+                // 门控只能在回合内：回合收口（正常/中断/取消）即不再有未决门控
+                pending_gate = None;
                 // 没等到 assistant.done 的半截思考不跨回合挂到下一轮
                 pending_thinking.clear();
                 if let Some((content, attachments)) = pending_user.take() {
@@ -357,6 +406,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                 report.final_state = SessionState::Idle;
             }
             "session.ended" => {
+                pending_gate = None;
                 report.final_state = SessionState::Ended;
             }
             // 压缩态恢复点（2026-12-06）：带摘要正文的行把内存历史替换成「摘要轮 +
@@ -370,6 +420,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                     open_tools.clear();
                     turn_assistant = None;
                     pending_thinking.clear();
+                    pending_gate = None;
                 }
             }
             _ => {}
@@ -378,9 +429,7 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
 
     // ④ 未决处理
     report.in_flight_tools = open_tools;
-    if let Some(pid) = pending_permission {
-        report.void_permissions.push(pid);
-    }
+    report.pending_gate = pending_gate;
     // 中断的 turn：残留 pending_user 一并入历史（用户输入不丢）
     if in_turn {
         if let Some((content, attachments)) = pending_user.take() {
@@ -389,10 +438,14 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
                 attachments,
             });
         }
-        if matches!(
-            report.final_state,
-            SessionState::Running | SessionState::WaitingPermission | SessionState::WaitingClarify
-        ) {
+        // 未决门控保留 waiting_*（不降级为 Paused）——它等的就是用户，不是错误
+        let gate_pending = report.pending_gate.is_some();
+        if !gate_pending
+            && matches!(
+                report.final_state,
+                SessionState::Running | SessionState::WaitingPermission | SessionState::WaitingClarify
+            )
+        {
             report.final_state =
                 state::pause(SessionState::Running).unwrap_or(SessionState::Paused);
         }
@@ -402,7 +455,16 @@ pub fn recover(store: &Store, session_id: &str) -> ReplayReport {
     // 模型能看到该调用未完成而非凭空缺一条结果；此前 ReplayReport 声称
     // 「由调用方入 history 回填」但全仓无消费者。位置天然在史末（未决=最后一步），
     // 二次 revive 重放同批 WAL 时幂等
+    // 2026-12-24：未决门控那个调用不回填——它没丢，等用户回答/批准后补真实结果
+    let gated_call = report
+        .pending_gate
+        .as_ref()
+        .map(|g| g.call_id.clone())
+        .unwrap_or_default();
     for t in &report.in_flight_tools {
+        if !gated_call.is_empty() && t.call_id == gated_call {
+            continue;
+        }
         report.history.push(Round::Tool {
             call_id: t.call_id.clone(),
             name: t.name.clone(),

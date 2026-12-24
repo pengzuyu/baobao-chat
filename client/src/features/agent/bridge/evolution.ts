@@ -253,6 +253,8 @@ export interface Decision {
   note: string | null;
   opportunityId: string | null;
   proposalId: string | null;
+  /** D57 v7：决策属于哪个事项（负责人用 project_decision_request 建的卡才有） */
+  issueId?: string | null;
   status: DecisionStatus;
   resolution: DecisionResolution | null;
   createdAt: number;

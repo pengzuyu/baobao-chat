@@ -11,7 +11,7 @@ import { useEvolutionStore } from '../../store/evolution';
 import type { Decision } from '../../bridge/evolution';
 import { DECISION_STATUS_META, EvoCard, fmtTime } from './shared';
 
-function DecisionCard({ workspaceId, d }: { workspaceId: string; d: Decision }) {
+export function DecisionCard({ workspaceId, d }: { workspaceId: string; d: Decision }) {
   const decide = useEvolutionStore((s) => s.decide);
   const [choice, setChoice] = useState<number | null>(d.recommendation ?? null);
   const [text, setText] = useState('');

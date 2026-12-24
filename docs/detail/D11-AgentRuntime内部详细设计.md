@@ -559,7 +559,8 @@ function recover(sessionId):
   1) 完整性校验：seq 连续 + 首事件为 session.start + 末态一致；断裂/缺失 → 8012
   2) 重建：状态迁移事件重放 state 机 → 终态；stream/tool 事件重建时间线与上下文（压缩态从 agent_context 恢复）
 > **压缩态恢复（2026-12-06）**：`recover()` 逐行重建历史，遇**带摘要正文**的 `compaction.done` 行时把内存历史替换成「摘要轮 + 尾部」——尾部 = 此行之前已重建出的最后 `kept_rounds` 轮（压缩时原样保留、摘要不覆盖的那段，靠原文续接）。压缩发生在回合第一步时，那条用户消息在 live 历史里算在尾部轮数内、重建流程里还挂在 pending：这里少取一轮，入史后次序与 live 一致。harness 提醒等不入 WAL 的轮次让重建历史略短 → 取到头为止；切点落在工具结果上就前挪到发起它的 assistant。更早的未决工具调用随旧历史作废。没有正文的行（2026-12-03~05 旧行、清理方式）照旧忽略。重启续会话因此保持压缩态，不再全量还原后重压；界面历史仍展示全部原始消息（走 `wal_history` 投影，与此无关）。回退（`session.rollback`）删行后重放：回退点在压缩行之后 → 摘要轮保留；在之前 → 压缩行一并被删，全量重建。
-  3) 未决处理：执行中的工具调用视为失败并回填理由；未决 permission.request 全部作废（重发新 requestId 重问）
+  3) 未决处理（2026-12-24 改口径）：执行中的普通工具调用视为失败并回填理由；**未决的提问/审批不再作废**——WAL 的 `clarify.request` / `permission.request` 行（2026-12-24 起带全文：question/options_json 或 tool/args_masked/preview/…）保留为 `pending_gate`：恢复时把卡片重发给宿主、会话停在 `waiting_clarify` / `waiting_permission`（不降级为 paused），那个门控工具调用也不回填「被中断」。用户作答后 RT 把它补成该工具调用的结果并 `resume_turn` 续跑同一回合；用户不回答直接发新消息→ 门控按 cancelled 收口、历史补工具结果（`[未回答]`）。旧行只有 id 时从 `q-`/`pr-` 前缀剥 call_id。
+  3b) 恢复后的会话身份（2026-12-24）：`revive_session` 按 `agent_session.origin` 还原 Scene（project-lead / project-issue / project-worker / project-evolution，迁移 013 回填 origin 为 NULL 的 `[进化]` 会话）——之前不看 origin，重启后负责人会话被还原成普通 Project 场景（project_* 全被剔）、事项会话丢零拦截。
   4) emit(session.ready, restored=true, replayedEvents=n)
   损坏（8012）→ 会话降级只读快照（UI 供用户新建会话续接，08 §9 / 09 §4.6）
 ```

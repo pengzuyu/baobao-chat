@@ -1507,3 +1507,202 @@ pub(crate) fn doc_update(
         "已更新 {name}（{chars} 字符）——只改了这一份，其余文档没动"
     )))
 }
+
+// ── 决策卡（问用户）────────────────────────────────────────────────────────
+
+/// 决策卡目录：与 evolution_* 同一份 `{state_dir}/decisions`（壳侧「决策」页与
+/// 「需要你决定」都从这读；定夺走 evolution_decide）
+fn decisions_dir(dir: &Path) -> PathBuf {
+    dir.join("decisions")
+}
+
+/// 已有决策卡（坏文件跳过——只为算编号与待定夺数）
+fn read_decisions(dir: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = fs::read_dir(decisions_dir(dir))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                .filter_map(|e| fs::read_to_string(e.path()).ok())
+                .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|d| d["createdAt"].as_i64().unwrap_or(0));
+    out
+}
+
+/// 下一个决策编号 D-nnn（按盘上已有最大号 +1，坏文件不影响）
+fn next_decision_id(dir: &Path) -> String {
+    let max = read_decisions(dir)
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .filter_map(|id| id.strip_prefix("D-"))
+        .filter_map(|n| n.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("D-{:03}", max + 1)
+}
+
+/// 项目预算里的待决策上限（project.json 由壳写；读不到按 6）
+fn pending_decision_cap(dir: &Path) -> u32 {
+    fs::read_to_string(dir.join("project.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v["budget"]["maxPendingDecisions"].as_u64())
+        .map(|v| v as u32)
+        .unwrap_or(6)
+}
+
+/// 建一张决策卡并把事项置「等你决定」（D57 v7 §问人：负责人轮是无人值守，
+/// ask_user 不在面，问用户只能落到这张落盘的卡上——重启后它仍在，定夺会叫醒负责人）
+pub(crate) fn decision_request(
+    workspace: Option<&Path>,
+    evolution_dir: Option<&Path>,
+    store: Option<&Arc<Mutex<Store>>>,
+    args: &Value,
+) -> Result<ExecOutput, ToolBlock> {
+    let dir = state_dir(workspace, evolution_dir, store)?;
+    let issue_id = str_arg(args, "issueId")
+        .ok_or_else(|| deny(CODE_ARGS, "缺 issueId（事项编号 I-nnn）"))?;
+    let title = str_arg(args, "title").ok_or_else(|| deny(CODE_ARGS, "缺 title"))?;
+    let why = str_arg(args, "whyUser")
+        .ok_or_else(|| deny(CODE_ARGS, "缺 whyUser（为什么必须由用户决定）"))?;
+    let options: Vec<Value> = args
+        .get("options")
+        .and_then(|o| o.as_array())
+        .ok_or_else(|| deny(CODE_ARGS, "缺 options"))?
+        .iter()
+        .map(|o| {
+            json!({
+                "label": o.get("label").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                "description": o.get("description").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                "tradeoff": o.get("tradeoff").and_then(|v| v.as_str()).unwrap_or("").trim(),
+            })
+        })
+        .collect();
+    if options.len() < 2
+        || options
+            .iter()
+            .any(|o| o["label"].as_str().unwrap_or("").is_empty())
+    {
+        return Err(deny(CODE_ARGS, "options 至少 2 项且每项须有 label"));
+    }
+    let recommendation = args.get("recommendation").and_then(|v| v.as_u64());
+    if let Some(r) = recommendation {
+        if r as usize >= options.len() {
+            return Err(deny(CODE_ARGS, "recommendation 越界"));
+        }
+    }
+    let severity = str_arg(args, "severity").unwrap_or_else(|| "normal".into());
+    if !matches!(severity.as_str(), "normal" | "high") {
+        return Err(deny(
+            CODE_ARGS,
+            format!("未知 severity「{severity}」（normal|high）"),
+        ));
+    }
+    let mut issues = issue::read_issues(&dir);
+    let idx = find_issue(&issues, &issue_id)?;
+    if issues[idx].is_terminal() {
+        return Err(deny(
+            CODE_STATE,
+            format!(
+                "{issue_id} 已处于终态（{}），不能对它建决策卡；要重开请先 project_issue_update stage=received",
+                issue::stage_label(&issues[idx].stage)
+            ),
+        ));
+    }
+    let pending = read_decisions(&dir)
+        .iter()
+        .filter(|d| d["status"].as_str() == Some("pending"))
+        .count() as u32;
+    let cap = pending_decision_cap(&dir);
+    if severity != "high" && pending >= cap {
+        return Err(deny(
+            CODE_STATE,
+            format!(
+                "待用户定夺的决策已有 {pending} 条（上限 {cap}），先推进别的事项或合并问题；情况紧急可标 severity=high"
+            ),
+        ));
+    }
+    let now = now_ms();
+    let did = next_decision_id(&dir);
+    let card = json!({
+        "id": did,
+        "title": title.chars().take(120).collect::<String>(),
+        "whyUser": why,
+        "options": options,
+        "recommendation": recommendation,
+        "note": str_arg(args, "note").unwrap_or_default(),
+        "opportunityId": "",
+        "proposalId": "",
+        "issueId": issue_id,
+        "status": "pending",
+        "resolution": Value::Null,
+        "createdAt": now,
+        "resolvedAt": Value::Null,
+        "severity": severity,
+        "kind": "other",
+    });
+    let dd = decisions_dir(&dir);
+    fs::create_dir_all(&dd).map_err(|e| deny(CODE_STATE, format!("建决策目录失败: {e}")))?;
+    super::evolution::write_atomic(
+        &dd.join(format!("{did}.json")),
+        &serde_json::to_string_pretty(&card).unwrap_or_default(),
+    )?;
+    // 事项置「等你决定」：不再领取任务；nextStep 指向这张卡（未结束事项必须有下一步）
+    let mut next = issues[idx].clone();
+    next.run_state = "waiting_decision".into();
+    next.next_step = format!("等你定夺 {did}：{title}");
+    next.updated_at = now;
+    issues[idx]
+        .check_transition(&next)
+        .map_err(|e| deny(CODE_STATE, e))?;
+    issues[idx] = next;
+    write_issues(&dir, &issues)?;
+    Ok(ok_output(format!(
+        "已建决策卡 {did}「{title}」（{} 个选项{}{}），事项 {issue_id} 置「等你决定」；用户定夺后壳会叫醒你。别等待——一句话回执结束回合。",
+        options.len(),
+        recommendation
+            .map(|r| format!("，推荐第 {} 项", r + 1))
+            .unwrap_or_default(),
+        if severity == "high" { "，标注紧急" } else { "" },
+    )))
+}
+
+pub fn decision_request_def() -> ToolDef {
+    def(
+        "project_decision_request",
+        "请用户拍板时建一张决策卡：用户会在项目页「需要你决定」看到它并选项作答；写盘\
+         （decisions/D-nnn.json）并把事项置 runState=waiting_decision（该事项不再领取任务），\
+         用户定夺后壳会叫醒你（触发：用户已对决策作出定夺）。硬规矩：options 至少 2 项且\
+         每项须有 label；自主度 confirm 的事项在转折点（方案选型 / 实施前 / 关单前）必须\
+         建卡，不能只在 nextStep 里写「等你拍板」。待决策已到项目上限时先推进别的事项。",
+        json!({
+            "type": "object",
+            "properties": {
+                "issueId": { "type": "string", "description": "所属事项编号 I-nnn" },
+                "title": { "type": "string", "description": "要用户决定什么（一句话，≤120 字）" },
+                "whyUser": { "type": "string", "description": "为什么必须由用户决定（一两句）" },
+                "options": {
+                    "type": "array",
+                    "description": "可选方案（至少 2 项）；每项 label 必填，description/tradeoff 写清是什么与代价",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": "string" },
+                            "description": { "type": "string" },
+                            "tradeoff": { "type": "string" }
+                        },
+                        "required": ["label"]
+                    }
+                },
+                "recommendation": { "type": "integer", "description": "推荐第几项（0 起；可选）" },
+                "note": { "type": "string", "description": "补充说明（可选）" },
+                "severity": { "type": "string", "enum": ["normal", "high"], "description": "normal（默认）| high（紧急，不受待决策上限约束）" }
+            },
+            "required": ["issueId", "title", "whyUser", "options"]
+        }),
+        false,
+    )
+}

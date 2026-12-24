@@ -53,7 +53,7 @@ fn recover_happy_turn_then_idle() {
     assert_eq!(rep.broken, 0);
     assert_eq!(rep.final_state, SessionState::Idle);
     assert!(rep.in_flight_tools.is_empty());
-    assert!(rep.void_permissions.is_empty());
+    assert!(rep.pending_gate.is_none());
     // 历史重建：user + assistant + tool + assistant
     assert_eq!(rep.history.len(), 4);
     assert!(
@@ -101,9 +101,20 @@ fn recover_crash_mid_tool_and_pending_permission() {
     // 未决工具与作废审批
     assert_eq!(rep.in_flight_tools.len(), 1);
     assert_eq!(rep.in_flight_tools[0].name, "run_command");
-    assert_eq!(rep.void_permissions, vec!["pr-c1".to_string()]);
-    // 中断 turn → paused（可续跑）
-    assert_eq!(rep.final_state, SessionState::Paused);
+    // 2026-12-24：未决审批不再作废——保留为 pending_gate（重启后重发卡片，回答后续跑）
+    let gate = rep.pending_gate.as_ref().expect("未决审批应保留为待答门控");
+    assert_eq!(gate.kind, "permission");
+    assert_eq!(gate.id, "pr-c1");
+    assert_eq!(gate.call_id, "c1", "旧行无 call_id → 从 pr- 前缀剥");
+    // 门控那个调用不回填「被中断」：等用户回答/批准后补真实结果
+    assert!(
+        !rep.history
+            .iter()
+            .any(|r| matches!(r, bbrt_context::Round::Tool { call_id, .. } if call_id == "c1")),
+        "未决门控调用不应被回填为被中断工具轮"
+    );
+    // 中断 turn → 门控待答不降级为 paused（它等的就是用户）
+    assert_eq!(rep.final_state, SessionState::WaitingPermission);
     // 用户输入不丢
     assert!(
         matches!(rep.history.first(), Some(bbrt_context::Round::User { content, .. }) if content == "跑个命令")

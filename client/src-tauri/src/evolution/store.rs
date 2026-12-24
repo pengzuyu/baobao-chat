@@ -418,6 +418,9 @@ pub struct Decision {
     pub note: String,
     pub opportunity_id: String,
     pub proposal_id: String,
+    /// D57 v7：这条决策属于哪个事项（负责人用 project_decision_request 建的卡才有）
+    #[serde(default)]
+    pub issue_id: String,
     /// pending|resolved|deferred|obsolete
     pub status: String,
     pub resolution: Option<DecisionResolution>,

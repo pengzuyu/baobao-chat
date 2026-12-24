@@ -226,6 +226,11 @@ pub(crate) fn first_message(
             "【巡检结果】（来自无会话只读预筛）{}\n\n按 autoState 决定：值得做就 project_issue_create(source=patrol) + 一个只读调查任务；不值得就什么都不建、回 [quiet]。不调 evolution_finish_round。",
             user_text.unwrap_or("").trim()
         ),
+        // D57 v7 §问人：用户刚定夺了一张决策卡——把定夺内容原文送进，紧跟一句收口要求
+        "decision" => format!(
+            "{}\n\n请据此推进：把对应事项的 runState 从 waiting_decision 改回来（idle），按定夺更新 nextStep；\n需要干活就 project_task_create 派一条任务（建完一句话回执就结束回合，别等）。{budget}",
+            user_text.unwrap_or("").trim()
+        ),
         "implement" => format!(
             "{}\n本轮 ≤{max_minutes} 分钟。",
             user_text.unwrap_or("")
@@ -1574,6 +1579,27 @@ impl Runtime {
             r.finished = true;
             r.finished_at = Some(now);
             r.reason = interrupt.clone().unwrap_or_default();
+            // D57 v7 §问人：盘上有待用户定夺的决策卡（project_decision_request 建的）→
+            // 不排定时唤醒，改成 waiting_event + on_decision 登记——用户定夺时
+            // evolution_decide 即叫醒（should_wake_on_decision）；否则按上面的时间醒。
+            let pending_ids: Vec<String> = self
+                .store
+                .list_decisions(workspace_id)
+                .iter()
+                .filter(|d| d.status == "pending")
+                .map(|d| d.id.clone())
+                .collect();
+            if !pending_ids.is_empty() {
+                p.status = "waiting_event".into();
+                p.next_wakeup = Some(NextWakeup {
+                    mode: "on_decision".into(),
+                    at: None,
+                    after_seconds: None,
+                    reason: "等你定夺决策".into(),
+                    focus: String::new(),
+                    decision_ids: pending_ids,
+                });
+            }
             p.active_round_id = None;
             p.active_session_id = None;
             p.updated_at = now;
@@ -1973,7 +1999,39 @@ impl Runtime {
                 p.updated_at = now;
                 let _ = self.store.put(p.clone());
             }
-            self.wake(host, workspace_id, "decision", None)?;
+            // D57 v7 §问人：把定夺内容原文送进负责人——否则它只知道「用户定夺了」，
+            // 还得自己去对卡片（project_snapshot 里没有决策卡正文）
+            let picked = d
+                .resolution
+                .as_ref()
+                .and_then(|r| r.option_index)
+                .and_then(|i| d.options.get(i))
+                .map(|o| o.label.clone())
+                .unwrap_or_default();
+            let free = d
+                .resolution
+                .as_ref()
+                .map(|r| r.text.trim().to_string())
+                .unwrap_or_default();
+            let note = d
+                .resolution
+                .as_ref()
+                .map(|r| r.note.trim().to_string())
+                .unwrap_or_default();
+            let mut text = format!("【决策定夺】{}「{}」", d.id, d.title);
+            if !picked.is_empty() {
+                text.push_str(&format!("\n用户选的选项：{picked}"));
+            }
+            if !free.is_empty() {
+                text.push_str(&format!("\n用户自由填写：{free}"));
+            }
+            if !note.is_empty() {
+                text.push_str(&format!("\n用户备注：{note}"));
+            }
+            if !d.issue_id.is_empty() {
+                text.push_str(&format!("\n对应事项：{}", d.issue_id));
+            }
+            self.wake(host, workspace_id, "decision", Some(&text))?;
         }
         Ok((d, wake))
     }
@@ -3866,6 +3924,84 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("模型引用格式非法"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// D57 v7 §问人（2026-12-24）：盘上有待用户定夺的决策卡时，一轮收口不排定时
+    /// 唤醒，改置 waiting_event + on_decision 登记（用户定夺即叫醒）；定夺后
+    /// should_wake_on_decision 命中
+    #[test]
+    fn settle_with_pending_decision_waits_for_user() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-q");
+        p.status = "running".into();
+        p.active_round_id = Some("er-q".into());
+        p.lead_session = true;
+        rt.store.put(p.clone()).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-q".into();
+        r.project_id = "ws-q".into();
+        r.trigger = "chat".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        // 负责人在这一轮建了一张待定夺的决策卡（project_decision_request 落盘的形状）
+        let d = Decision {
+            id: "D-001".into(),
+            title: "渠道数据主体三档选哪个".into(),
+            why_user: "决定谁能看到数据".into(),
+            issue_id: "I-002".into(),
+            status: "pending".into(),
+            created_at: now_ms(),
+            ..Default::default()
+        };
+        rt.store.write_decision("ws-q", &d).unwrap();
+        rt.settle("ws-q");
+        let p = rt.store.get("ws-q").unwrap();
+        assert_eq!(p.status, "waiting_event", "有待定夺决策就不排定时唤醒");
+        let nw = p.next_wakeup.as_ref().expect("应登记 on_decision");
+        assert_eq!(nw.mode, "on_decision");
+        assert!(nw.at.is_none());
+        assert_eq!(nw.decision_ids, vec!["D-001".to_string()]);
+        assert!(should_wake_on_decision(&p, "D-001"));
+        assert!(!should_wake_on_decision(&p, "D-999"));
+        // 没有待定夺决策时照旧定时唤醒（不进入 waiting_event）
+        let mut d2 = d.clone();
+        d2.status = "resolved".into();
+        rt.store.write_decision("ws-q", &d2).unwrap();
+        let mut p = rt.store.get("ws-q").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-q2".into());
+        p.lead_session = true;
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-q2".into();
+        r.project_id = "ws-q".into();
+        r.trigger = "scheduled".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.settle("ws-q");
+        let p = rt.store.get("ws-q").unwrap();
+        assert_eq!(p.status, "sleeping");
+        assert_eq!(p.next_wakeup.as_ref().unwrap().mode, "at");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 定夺唤醒的首条消息要把定夺内容原文送进负责人（不然它只知「用户定夺了」）
+    #[test]
+    fn first_message_decision_carries_verdict() {
+        let m = first_message(
+            "decision",
+            3,
+            Some("【决策定夺】D-001「渠道数据主体」\n用户选的选项：不开启\n对应事项：I-002"),
+            "DB",
+            "",
+            60,
+            6,
+            true,
+            240,
+        );
+        assert!(m.contains("【决策定夺】D-001"), "{m}");
+        assert!(m.contains("用户选的选项：不开启"), "{m}");
+        assert!(m.contains("waiting_decision"), "要告诉它把事项 runState 改回来：{m}");
     }
 
 }

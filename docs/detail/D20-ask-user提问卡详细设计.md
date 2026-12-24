@@ -38,7 +38,7 @@ Agent 在**关键决策点**向用户发起结构化提问（ZCode AskUserQuesti
 | 会话态 | waiting_permission | waiting_clarify |
 | 路由 | request_id→session（BrtSink.pending） | question_id→session（同表） |
 
-**崩溃恢复**：WAL 重放识别 clarify.request/resolved（recovery.rs）；未决提问与审批同口径作废（不重挂提问卡，会话按 interrupted 收口）。
+**崩溃恢复**（2026-12-24 改口径）：WAL 重放识别 clarify.request/resolved（recovery.rs）；未决提问**不再作废**——恢复后重发提问卡、会话停在 waiting_clarify，用户作答后把回答补成 ask_user 的工具结果并续跑同一回合；不回答而直接发新消息则按 cancelled 收口（历史补 `[未回答]` 工具结果）。详见 D11 §9.2 ③。
 
 ## 3. 协议（bbrt-protocol envelope.rs）
 
@@ -55,7 +55,7 @@ Agent 在**关键决策点**向用户发起结构化提问（ZCode AskUserQuesti
 | 状态机 | request_clarify(#6b)/clarify_resolved(#7b) | bbrt-session/src/state.rs |
 | 会话循环 | clarify_tx/rx channel + run_ask_user 拦截（1s 轮询可中断等待）+ SYSTEM_PROMPT 提问规范 | bbrt-session/src/loop_runner.rs |
 | 路由 | manager.respond_clarify + bin bridge 路由登记/映射 + main.rs dispatch arm | manager.rs / bbrt/src/bridge.rs / main.rs |
-| 恢复 | WAL recognize + 未决作废 + 中断 turn 收口含 waiting_clarify | recovery.rs |
+| 恢复 | WAL recognize + 未决提问/审批保留为 pending_gate（重发卡片、作答后续跑） | recovery.rs / manager.rs |
 | 工具 | ask_user_def（Low/ReadOnly，**不进 WORKSPACE_BOUND_TOOLS**——日常会话也可问；无执行体，loop_runner 拦截） | bbrt-tools/src/builtin/ask_user.rs |
 | 壳 | agent_clarify_respond 命令（camelCase fire） | src-tauri/src/agent_commands.rs |
 | 前端事件 | clarifyRequest/clarifyResponse 事件 + normalizeEvent 两 case + respondClarify 桥 | bridge/types.ts + bridge/tauri.ts |

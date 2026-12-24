@@ -527,6 +527,12 @@ function Harness() {
         zoneHas('awaiting', 'D-001') && zoneHas('awaiting', 'S-001') && zoneHas('active', 'O-001') && zoneHas('active', 'P-002') && !!document.querySelector('[data-testid="evolution-issue-priority-D-001"]'),
         { a: document.querySelector('[data-testid="evolution-zone-awaiting"]')?.textContent?.slice(0, 80), b: document.querySelector('[data-testid="evolution-zone-active"]')?.textContent?.slice(0, 80) });
       const stepState = (id: string, k: string) => document.querySelector(`[data-testid="evolution-issue-step-${id}-${k}"]`)?.getAttribute('data-state');
+      // 2026-12-24：待定夺的决策卡直接渲染在「需要你决定」区（选顶即定夺，不再只开在决策页签）
+      check(
+        'S3n 需要你决定区直接出决策卡（带选项）',
+        !!document.querySelector('[data-testid="evolution-zone-awaiting"] [data-testid="evolution-decision-D-001"]') &&
+          document.querySelectorAll('[data-testid="evolution-zone-awaiting"] [data-testid^="evolution-decision-option-"]').length > 0,
+      );
       check('S3j 流水线四态 A：D-001 调研=done、方案=current、实施=todo（v5 按 stage 映射）', stepState('D-001', 'research') === 'done' && stepState('D-001', 'plan') === 'current' && stepState('D-001', 'implement') === 'todo', { r: stepState('D-001', 'research'), p: stepState('D-001', 'plan'), i: stepState('D-001', 'implement') });
       check('S3k 流水线四态 B：P-002 调研·方案=done、实施·验证=todo（方案就绪）', stepState('P-002', 'research') === 'done' && stepState('P-002', 'plan') === 'done' && stepState('P-002', 'implement') === 'todo' && stepState('P-002', 'verify') === 'todo', { r: stepState('P-002', 'research'), p: stepState('P-002', 'plan'), i: stepState('P-002', 'implement'), v: stepState('P-002', 'verify') });
       check('S3l 紧凑行：标题在行内、摘要/下一步不在行内（细节进抽屉）', (document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('热点查询加缓存') && !(document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('P99') && !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'), issueText('evolution-issue-O-001').slice(0, 160));
@@ -567,9 +573,12 @@ function Harness() {
       nav('/agent/evolution/ws-1?tab=decisions');
       await waitFor(() => document.querySelector('[data-testid="evolution-tab-decisions"]') !== null);
       // headless 下点击→渲染可能晚到：轮询重试直到选中（而非固定 sleep）
+      // 2026-12-24：全览的「需要你决定」也渲染决策卡（同一张 D-001 有两份，antd Tabs
+      // 默认不卸载已访问面板）→ 选区锁定在决策页签内查，否则会点到隐藏那一份
+      const decTab = () => document.querySelector('[data-testid="evolution-tab-decisions"]');
       for (let i = 0; i < 10; i++) {
-        (document.querySelector('[data-testid="evolution-decision-option-1"]') as HTMLElement | null)?.click();
-        if (await waitFor(() => document.querySelector('[data-testid="evolution-decision-option-1"]')?.getAttribute('data-picked') === '1', 600)) break;
+        (decTab()?.querySelector('[data-testid="evolution-decision-option-1"]') as HTMLElement | null)?.click();
+        if (await waitFor(() => decTab()?.querySelector('[data-testid="evolution-decision-option-1"]')?.getAttribute('data-picked') === '1', 600)) break;
       }
       const buttons = [...document.querySelectorAll('[data-testid="evolution-tab-decisions"] button')] as HTMLButtonElement[];
       const confirm = buttons.find((b) => b.textContent?.includes('确认决定'));

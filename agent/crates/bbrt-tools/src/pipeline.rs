@@ -1063,6 +1063,14 @@ impl ToolExecutor for PipelineExecutor {
                         self.config.store.as_ref(),
                         &args,
                     ),
+                    // D57 v7 §问人：负责人轮无人值守（ask_user 不在面）——请用户拍板落到
+                    // decisions/D-nnn.json + 事项 runState=waiting_decision（重启后仍在）
+                    "project_decision_request" => builtin::project::decision_request(
+                        self.session_ws_path(&call.session_id).as_deref(),
+                        self.config.evolution_dir.as_deref(),
+                        self.config.store.as_ref(),
+                        &args,
+                    ),
                     // 任务感知工作台：历史对话检索/翻页/通读/最近会话（搜索默认排除当前会话）
                     "session_search" => builtin::sessions::search(
                         self.config.store.as_ref(),

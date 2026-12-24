@@ -923,3 +923,107 @@ fn worktree_session_resolves_to_the_main_project_state_dir() {
     assert!(ok, "worktree 里收尾要能找到任务：{out}");
     assert!(proj_dir(&f).join("results").join("T-001-1.json").exists(), "结果落回原项目");
 }
+
+/// D57 v7 §问人（2026-12-24）：project_decision_request —— 决策卡落盘
+/// （decisions/D-001.json）+ 事项置 runState=waiting_decision + nextStep 指卡 +
+/// 编号递增；终态事项拒建；待决策达项目上限拒建（severity=high 可破）
+#[test]
+fn decision_request_writes_card_and_marks_issue_waiting() {
+    let f = fx();
+    let id = make_issue(&f, "渠道身份能不能用数据源");
+    let (ok, out, _) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id,
+            "title": "渠道数据主体三档选哪个",
+            "whyUser": "决定谁能看到数据，得你拍板",
+            "options": [
+                { "label": "不开启", "description": "默认不给数据面" },
+                { "label": "指定本地用户", "tradeoff": "要配一个服务账号" }
+            ],
+            "recommendation": 0
+        }),
+    );
+    assert!(ok, "{out}");
+    let card: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(proj_dir(&f).join("decisions/D-001.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card["status"], "pending");
+    assert_eq!(card["issueId"], id.as_str());
+    assert_eq!(card["options"].as_array().unwrap().len(), 2);
+    assert_eq!(card["recommendation"], 0);
+    let json = issues_json(&f);
+    let it = json.as_array().unwrap().iter().find(|x| x["id"] == id.as_str()).unwrap();
+    assert_eq!(it["runState"], "waiting_decision");
+    assert!(
+        it["nextStep"].as_str().unwrap().contains("D-001"),
+        "nextStep 应指向决策卡：{}",
+        it["nextStep"]
+    );
+
+    // 编号递增
+    let (ok, out, _) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id, "title": "第二个问题", "whyUser": "也得你定",
+            "options": [{ "label": "A" }, { "label": "B" }]
+        }),
+    );
+    assert!(ok, "{out}");
+    assert!(proj_dir(&f).join("decisions/D-002.json").exists());
+
+    // 参数校验：options 少于 2 项被拒
+    let (ok, out, code) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id, "title": "坏卡", "whyUser": "x",
+            "options": [{ "label": "只有一项" }]
+        }),
+    );
+    assert!(!ok && code == Some(8002), "{out}");
+
+    // 终态事项拒建
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "stage": "done", "outcome": "completed", "nextStep": "完" }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, code) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id, "title": "已完事项还想问", "whyUser": "x",
+            "options": [{ "label": "A" }, { "label": "B" }]
+        }),
+    );
+    assert!(!ok && code == Some(8030), "{out}");
+}
+
+/// 待决策达项目上限（project.json 的 budget.maxPendingDecisions）拒建；
+/// severity=high 不受限
+#[test]
+fn decision_request_caps_pending_but_high_bypasses() {
+    let f = fx();
+    let id = make_issue(&f, "待决策配额");
+    // 先把项目预算的上限设成 1（project.json 由壳写）
+    fs::write(
+        proj_dir(&f).join("project.json"),
+        serde_json::json!({ "budget": { "maxPendingDecisions": 1 } }).to_string(),
+    )
+    .unwrap();
+    let args = |title: &str| {
+        serde_json::json!({
+            "issueId": id, "title": title, "whyUser": "得你定",
+            "options": [{ "label": "A" }, { "label": "B" }]
+        })
+    };
+    let (ok, out, _) = f.run("project_decision_request", args("第一张"));
+    assert!(ok, "{out}");
+    let (ok, out, code) = f.run("project_decision_request", args("第二张"));
+    assert!(!ok && code == Some(8030), "超过上限应被拒：{out}");
+    assert!(out.contains("上限"), "{out}");
+    let mut high = args("紧急问题");
+    high["severity"] = serde_json::json!("high");
+    let (ok, out, _) = f.run("project_decision_request", high);
+    assert!(ok, "severity=high 不受上限约束：{out}");
+}

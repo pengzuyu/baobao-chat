@@ -137,6 +137,11 @@ struct ManagedSession {
     /// 同一把 runner 锁下，与归还前检查互斥）
     steer_q: Arc<SteerQueue>,
     state: Mutex<SessionState>,
+    /// 恢复出的未决门控（2026-12-24）：重启时 WAL 里最后一个未收尾的
+    /// clarify.request / permission.request。Some=这张卡已经重发给前端、会话停在
+    /// waiting_*，但**没有** runner 线程在等（原回合已死）——用户回答后走
+    /// [`SessionManager::answer_restored_gate`] 补工具结果并续跑
+    restored_gate: Mutex<Option<crate::recovery::PendingGate>>,
     /// 工作区路径（手动检查点/恢复时 bin 解析 workspace 用；runner 可能被 turn 线程取走故单独存）
     workspace: String,
 }
@@ -233,12 +238,25 @@ impl SessionManager {
                 Some(std::path::PathBuf::from(&workspace_real))
             },
         );
+        // 2026-12-24：重启后保留未决门控（不再作废）——重放出的 pending_gate 决定
+        // 会话状态、会话行状态与 start 末尾重发的卡片；用户回答后走 answer_restored_gate
+        let restored_gate: Option<crate::recovery::PendingGate> = p
+            .restored
+            .as_ref()
+            .and_then(|r| r.pending_gate.clone());
         if let Some(store) = &self.store {
             let store = store.lock().unwrap();
             // 恢复路径：会话行已存在（首启动时落库），改插为更防唯一键冲突
             let is_restore = p.restored.as_ref().is_some_and(|r| r.found);
             if is_restore {
-                let _ = store.update_session(&session_id, "idle", None);
+                // 2026-12-24：重启后保留未决门控——行状态写 waiting_*（而不是 idle），
+                // 前端会话列表打开就能看到「等你回答 / 待审批」
+                let st = match &restored_gate {
+                    Some(g) if g.kind == "clarify" => "waiting_clarify",
+                    Some(_) => "waiting_permission",
+                    None => "idle",
+                };
+                let _ = store.update_session(&session_id, st, None);
             }
             let row = SessionRow {
                 id: session_id.clone(),
@@ -413,11 +431,24 @@ impl SessionManager {
         if let Some(rep) = &p.restored {
             runner.restore_history(rep.history.clone());
         }
+        // 2026-12-24：未决门控把 runner 摆到 waiting_*（不是 idle）——没人在等这个
+        // 通道，用户答案走 SessionManager::answer_restored_gate
+        if let Some(g) = &restored_gate {
+            runner.set_state(if g.kind == "clarify" {
+                SessionState::WaitingClarify
+            } else {
+                SessionState::WaitingPermission
+            });
+        }
         self.deps.sink.emit(SessionEvent::SessionReady {
             session_id: session_id.clone(),
             restored,
             replayed_events: replayed,
         });
+        // 2026-12-24：未决门控重发——卡片回到前端、会话行仍是「等你回答 / 待审批」
+        if let Some(g) = &restored_gate {
+            emit_restored_gate(&self.deps, &session_id, g);
+        }
         let summary = RestoredSummary {
             restored,
             replayed_events: replayed,
@@ -472,7 +503,12 @@ impl SessionManager {
                 context_window: window_handle,
                 model_responded: responded_handle,
                 steer_q: steer_handle,
-                state: Mutex::new(SessionState::Idle),
+                state: Mutex::new(match &restored_gate {
+                    Some(g) if g.kind == "clarify" => SessionState::WaitingClarify,
+                    Some(_) => SessionState::WaitingPermission,
+                    None => SessionState::Idle,
+                }),
+                restored_gate: Mutex::new(restored_gate),
                 workspace: workspace_real.clone(),
             }),
         );
@@ -703,6 +739,12 @@ impl SessionManager {
             .ok_or_else(|| ManagerError::Busy(session_id.into()))?;
         // D57 v6 §2.2：后台回合标记落在本回合（调用方在起回合前 set_next_turn_bg）
         runner.bg_turn = std::mem::take(&mut *self.next_bg.lock().unwrap());
+        // 2026-12-24：恢复出的未决门控还没被回答、用户就直接发了新消息——把门控
+        // 按 cancelled 收口（卡片撕掉、历史补上那个工具调用的结果），回合照常开跑
+        let stale_gate = entry.restored_gate.lock().unwrap().take();
+        if let Some(g) = stale_gate {
+            runner.cancel_restored_gate(&self.deps, &g);
+        }
         // 后台产物注入（D16 §5：超窗探查/专家的摘要在此回填主上下文，
         // 以 subagent.join/expert.join 轮次参与本轮组装）
         for join in self.hub.drain_joins(session_id) {
@@ -864,6 +906,73 @@ impl SessionManager {
             .ok_or_else(|| ManagerError::NotFound(session_id.into()))?;
         tx.send(answer)
             .map_err(|_| ManagerError::NotFound(session_id.into()))
+    }
+
+    /// 恢复出的未决门控有答案了（2026-12-24）：重启后会话停在 waiting_* 上、
+    /// 没有 runner 线程在等回执——在这里把答案补成那个工具调用的结果，然后
+    /// resume_turn 接着把同一回合跑完（后台线程，同 session.resume 口径）。
+    /// 返回 Ok(true)=已按恢复门控处理；Ok(false)=无匹配的恢复门控（调用方走活 runner 通道）
+    pub fn answer_restored_gate(
+        self: &Arc<Self>,
+        session_id: &str,
+        kind: &str,
+        gate_id: &str,
+        summary: String,
+        decision: &'static str,
+    ) -> Result<bool, ManagerError> {
+        let entry = match self.sessions.lock().unwrap().get(session_id).cloned() {
+            Some(e) => e,
+            None => return Ok(false),
+        };
+        // 只对「恢复出的」门控生效（活 runner 阻塞等待的路径不走这里）
+        let gate = {
+            let mut g = entry.restored_gate.lock().unwrap();
+            match g.as_ref() {
+                Some(x) if x.kind == kind && x.id == gate_id => g.take(),
+                _ => None,
+            }
+        };
+        let Some(gate) = gate else { return Ok(false) };
+        let mut runner = match entry.runner.lock().unwrap().take() {
+            Some(r) => r,
+            None => {
+                *entry.restored_gate.lock().unwrap() = Some(gate);
+                return Err(ManagerError::Busy(session_id.into()));
+            }
+        };
+        let mgr = Arc::clone(self);
+        let sid = session_id.to_string();
+        let entry2 = Arc::clone(&entry);
+        // 工具名：clarify 恒是 ask_user；审批取 WAL 载荷里的 tool
+        let tool_name = if gate.kind == "clarify" {
+            "ask_user".to_string()
+        } else {
+            gate.payload["tool"].as_str().unwrap_or("").to_string()
+        };
+        std::thread::spawn(move || {
+            runner.apply_gate_answer(
+                &mgr.deps,
+                &gate.kind,
+                &gate.id,
+                &gate.call_id,
+                &tool_name,
+                &summary,
+                decision,
+            );
+            match runner.resume_turn(&mgr.deps) {
+                Ok(rep) => {
+                    let _ = mgr.settle_with_steer_continuation(&entry2, runner, rep, false);
+                    if let Some(store) = &mgr.store {
+                        let _ = store.lock().unwrap().touch_session_updated(&sid);
+                    }
+                }
+                Err(_) => {
+                    *entry2.state.lock().unwrap() = runner.state();
+                    *entry2.runner.lock().unwrap() = Some(runner);
+                }
+            }
+        });
+        Ok(true)
     }
 
     /// 后台 run 指令定向路由（P0-2②：run_id 精确命中注册表；未命中报
@@ -1265,4 +1374,50 @@ pub fn register_workspace(
         created_at,
     });
     id
+}
+
+/// 把恢复出的未决门控重新推给宿主（2026-12-24）：前端收到 ClarifyRequest /
+/// PermissionRequest 就重新插卡，会话行保持「等你回答 / 待审批」。载荷取 WAL 行
+/// （2026-12-24 起带全文；更早的行只有 id → 卡片按缺省文案显形）
+fn emit_restored_gate(deps: &LoopDeps, session_id: &str, gate: &crate::recovery::PendingGate) {
+    let v = &gate.payload;
+    if gate.kind == "clarify" {
+        deps.sink.emit(SessionEvent::StateChanged {
+            session_id: session_id.to_string(),
+            state: "waiting_clarify".into(),
+            reason: "clarify.restored".into(),
+        });
+        deps.sink.emit(SessionEvent::ClarifyRequest {
+            session_id: session_id.to_string(),
+            question_id: gate.id.clone(),
+            question: v["question"].as_str().unwrap_or("").to_string(),
+            header: v["header"].as_str().map(str::to_string),
+            options_json: v["options_json"].as_str().unwrap_or("[]").to_string(),
+            multi_select: v["multi_select"].as_bool().unwrap_or(false),
+        });
+    } else {
+        deps.sink.emit(SessionEvent::StateChanged {
+            session_id: session_id.to_string(),
+            state: "waiting_permission".into(),
+            reason: "permission.restored".into(),
+        });
+        deps.sink.emit(SessionEvent::PermissionRequest {
+            session_id: session_id.to_string(),
+            request_id: gate.id.clone(),
+            tool: v["tool"].as_str().unwrap_or("").to_string(),
+            risk: v["risk"].as_str().unwrap_or("high").to_string(),
+            args_masked: v["args_masked"].as_str().unwrap_or("").to_string(),
+            reason: v["reason"].as_str().unwrap_or("").to_string(),
+            preview_kind: v["preview_kind"].as_str().unwrap_or("none").to_string(),
+            preview: v["preview"].as_str().unwrap_or("").to_string(),
+            options: v["options"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
+    }
 }

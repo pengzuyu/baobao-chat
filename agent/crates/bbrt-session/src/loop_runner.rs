@@ -4201,6 +4201,20 @@ impl SessionRunner {
                     reason: "permission.request".into(),
                 });
                 let request_id = format!("pr-{}", call.call_id);
+                // 2026-12-24：WAL 带完整门控载荷（tool/risk/args_masked/reason/preview/options）——
+                // 重启后要能把这张审批卡原样重挂回来（旧行只有 request_id），回答后补工具结果续跑
+                let wal_payload = serde_json::json!({
+                    "request_id": request_id,
+                    "call_id": call.call_id,
+                    "tool": effective_call.name,
+                    "risk": effective_risk,
+                    "args_masked": effective_masked,
+                    "reason": reason,
+                    "preview_kind": preview.kind,
+                    "preview": preview.content,
+                    "options": options,
+                })
+                .to_string();
                 emit(deps, &self.session_id, |id| {
                     SessionEvent::PermissionRequest {
                         session_id: id,
@@ -4234,11 +4248,7 @@ impl SessionRunner {
                     interrupt: None,
                     async_only: true,
                 });
-                deps.wal.append(
-                    &self.session_id,
-                    "permission.request",
-                    &format!("{{\"request_id\":\"{request_id}\"}}"),
-                );
+                deps.wal.append(&self.session_id, "permission.request", &wal_payload);
 
                 // 等待宿主回执：不超时（2026-11-25 用户拍板：审批不会发生过期，
                 // 与 clarify 等待同款口径）；1s 轮询查中断旗（用户「停止」→
@@ -4458,10 +4468,20 @@ impl SessionRunner {
             options_json: options_json.clone(),
             multi_select,
         });
+        // 2026-12-24：WAL 带完整提问载荷——重启后把提问卡原样重挂回来，回答后补工具
+        // 结果续跑（旧行只有 question_id）
         deps.wal.append(
             &self.session_id,
             "clarify.request",
-            &format!("{{\"question_id\":\"{question_id}\"}}"),
+            &serde_json::json!({
+                "question_id": question_id,
+                "call_id": call.call_id,
+                "question": question,
+                "header": header,
+                "options_json": options_json,
+                "multi_select": multi_select,
+            })
+            .to_string(),
         );
         // D50 Notification hooks（matcher clarify_prompt）：同审批即时通知口径
         crate::hook_runner::run_event_hooks(crate::hook_runner::HookEventRun {
@@ -4589,6 +4609,125 @@ impl SessionRunner {
         self.history = rounds;
     }
 
+    /// 恢复后的会话停在未决门控上（2026-12-24）：重启时 WAL 里最后一个
+    /// clarify.request / permission.request 没有 resolved 行——会话恢复后不重开回合，
+    /// 只把状态摆到 waiting_*，等 `apply_gate_answer` 拿到用户答案再续跑
+    pub fn set_state(&mut self, s: SessionState) {
+        self.state = s;
+    }
+
+    /// 恢复出的未决门控有答案了（2026-12-24）：落定写 WAL + 事件 + 把答案补成那个
+    /// 工具调用的结果（Round::Tool），状态回 running；随后调用方 resume_turn 接着跑
+    /// 同一回合（历史末轮已是 Tool，resume 的结构性判定成立）
+    pub fn apply_gate_answer(
+        &mut self,
+        deps: &LoopDeps,
+        kind: &str,
+        gate_id: &str,
+        call_id: &str,
+        tool_name: &str,
+        summary: &str,
+        decision: &str,
+    ) {
+        if kind == "clarify" {
+            emit(deps, &self.session_id, |id| SessionEvent::ClarifyResolved {
+                session_id: id,
+                question_id: gate_id.to_string(),
+                decision: decision.to_string(),
+                answers: summary.to_string(),
+            });
+            deps.wal.append(
+                &self.session_id,
+                "clarify.resolved",
+                &serde_json::json!({ "question_id": gate_id, "decision": decision }).to_string(),
+            );
+            self.state = state::clarify_resolved(self.state).unwrap_or(SessionState::Running);
+        } else {
+            emit(deps, &self.session_id, |id| SessionEvent::PermissionResolved {
+                session_id: id,
+                request_id: gate_id.to_string(),
+                decision: decision.to_string(),
+                scope: "once".into(),
+            });
+            deps.wal.append(
+                &self.session_id,
+                "permission.resolved",
+                &serde_json::json!({ "request_id": gate_id, "decision": decision }).to_string(),
+            );
+            self.state = state::permission_resolved(self.state).unwrap_or(SessionState::Running);
+        }
+        emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+            session_id: id,
+            state: "running".into(),
+            reason: "gate.resolved".into(),
+        });
+        deps.wal.append(
+            &self.session_id,
+            "tool.result",
+            &serde_json::json!({ "call_id": call_id, "ok": decision != "deny", "summary": summary })
+                .to_string(),
+        );
+        self.history.push(Round::Tool {
+            call_id: call_id.to_string(),
+            name: tool_name.to_string(),
+            summary: summary.to_string(),
+        });
+    }
+
+    /// 恢复出的未决门控没被回答、用户直接发了新消息（2026-12-24）：把门控按 cancelled
+    /// 收口——发落定事件（前端撕掉卡片）、WAL 落 resolved 行、历史里补一条工具结果
+    /// （否则历史里挂着一个没结果的 tool_call，严格上游会整轮 400）
+    pub fn cancel_restored_gate(
+        &mut self,
+        deps: &LoopDeps,
+        gate: &crate::recovery::PendingGate,
+    ) {
+        let summary = "[未回答] 用户没有回答这个问题就发了新消息，此调用已作废";
+        let tool_name = if gate.kind == "clarify" {
+            "ask_user".to_string()
+        } else {
+            gate.payload["tool"].as_str().unwrap_or("").to_string()
+        };
+        if gate.kind == "clarify" {
+            emit(deps, &self.session_id, |id| SessionEvent::ClarifyResolved {
+                session_id: id,
+                question_id: gate.id.clone(),
+                decision: "cancelled".into(),
+                answers: String::new(),
+            });
+            deps.wal.append(
+                &self.session_id,
+                "clarify.resolved",
+                &serde_json::json!({ "question_id": gate.id, "decision": "cancelled" }).to_string(),
+            );
+            self.state = state::clarify_resolved(self.state).unwrap_or(SessionState::Running);
+        } else {
+            emit(deps, &self.session_id, |id| SessionEvent::PermissionResolved {
+                session_id: id,
+                request_id: gate.id.clone(),
+                decision: "cancelled".into(),
+                scope: "once".into(),
+            });
+            deps.wal.append(
+                &self.session_id,
+                "permission.resolved",
+                &serde_json::json!({ "request_id": gate.id, "decision": "cancelled" }).to_string(),
+            );
+            self.state = state::permission_resolved(self.state).unwrap_or(SessionState::Running);
+        }
+        deps.wal.append(
+            &self.session_id,
+            "tool.result",
+            &serde_json::json!({ "call_id": gate.call_id, "ok": false, "summary": summary })
+                .to_string(),
+        );
+        self.history.push(Round::Tool {
+            call_id: gate.call_id.clone(),
+            name: tool_name,
+            summary: summary.to_string(),
+        });
+    }
+
     pub fn state(&self) -> SessionState {
         self.state
     }
@@ -4694,11 +4833,34 @@ impl Default for Scene {
 impl Scene {
     /// 会话来源标记（011 迁移落库；NULL=用户主动创建）。隐形会话不进工作台列表、
     /// 不弹通知、不进 FTS：project-issue（D57 v7 事项会话）/ project-evolution
-    /// （v6 后台轮）
+    /// （v6 后台轮）/ project-lead（项目负责人常驻会话）/ project-worker。
+    /// 2026-12-24：lead/worker 此前未落 origin（NULL）——应用重启后 revive 认不回场景，
+    /// 负责人会话被还原成普通 Project 场景（project_* 全被剔、场景段也变了）。
     pub fn origin_mark(&self) -> Option<&'static str> {
         match self {
             Scene::Evolution => Some("project-evolution"),
+            Scene::EvolutionImplement => Some("project-evolution-implement"),
+            Scene::ProjectLead => Some("project-lead"),
+            Scene::ProjectWorker => Some("project-worker"),
             Scene::Issue { .. } => Some("project-issue"),
+            _ => None,
+        }
+    }
+
+    /// 从落库的 origin 还原场景（revive_session 用：应用重启后会话表已空，只能从
+    /// agent_session 行找回它到底是什么会话）。None=不是场景化会话（按 workspace/form 定）。
+    pub fn from_origin(origin: &str, workspace: &str) -> Option<Scene> {
+        if workspace.is_empty() {
+            return None;
+        }
+        match origin {
+            "project-lead" => Some(Scene::ProjectLead),
+            "project-worker" => Some(Scene::ProjectWorker),
+            "project-evolution" => Some(Scene::Evolution),
+            "project-evolution-implement" => Some(Scene::EvolutionImplement),
+            "project-issue" => Some(Scene::Issue {
+                description: String::new(),
+            }),
             _ => None,
         }
     }

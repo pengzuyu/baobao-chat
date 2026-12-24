@@ -339,6 +339,9 @@ pub(crate) fn register_all(registry: &mut ToolRegistry) {
     // v5 补丁（契约 §11/§14）：到点提醒与项目文档——文档与 evolution_update_doc
     // 同一批文件（GOALS/PRINCIPLES/KNOWLEDGE/OVERVIEW.md），不另建一份
     registry.register(project::followup_set_def());
+    // D57 v7 §问人：负责人轮是无人值守（ask_user 不在面），请用户拍板只能走这张
+    // 落盘的决策卡（decisions/D-nnn.json——重启后仍在，定夺会叫醒负责人）
+    registry.register(project::decision_request_def());
     registry.register(project::doc_list_def());
     registry.register(project::doc_get_def());
     registry.register(project::doc_update_def());

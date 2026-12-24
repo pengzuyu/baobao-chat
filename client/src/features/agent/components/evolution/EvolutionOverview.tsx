@@ -54,6 +54,7 @@ import type { PermissionDecision } from '../PermissionCard';
 import type { ClarifySubmit } from '../ClarifyCard';
 import { EvolutionIssueDrawer } from './EvolutionIssueDrawer';
 import { EvolutionOpportunityDrawer } from './EvolutionOpportunityDrawer';
+import { DecisionCard } from './EvolutionDecisions';
 import {
   TERMINAL_STAGES,
   V5_ACTION_TEXT,
@@ -807,6 +808,12 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
 
   // 四区分组（v5：runState/stage 判定；旧壳回落 v4 派生 IssueView，同一个 VM 出口）
   const awaiting = issues.filter((i) => issueZone(i) === 'awaiting');
+  // D57 v7 §问人：负责人用 project_decision_request 建的决策卡（落盘 decisions/*.json，
+  // 重启后仍在）直接放进「需要你决定」——用户在这里就能选选项定夺
+  const pendingDecisions = useMemo(
+    () => detail.decisions.filter((d) => d.status === 'pending'),
+    [detail.decisions],
+  );
   const active = issues.filter((i) => issueZone(i) === 'active');
   const done = issues.filter((i) => issueZone(i) === 'done');
   const ended = issues.filter((i) => issueZone(i) === 'ended');
@@ -1013,11 +1020,14 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
           <BulkBar count={pickedVms.length} busy={busy} onAct={(a) => void runBulk(a)} onClear={() => setPicked([])} />
         ) : null}
 
-        <Card testId="evolution-zone-awaiting" title={`需要你决定（${awaiting.length}）`}>
-          {awaiting.length === 0 ? (
+        <Card testId="evolution-zone-awaiting" title={`需要你决定（${awaiting.length + pendingDecisions.length}）`}>
+          {awaiting.length === 0 && pendingDecisions.length === 0 ? (
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>没有等你拍板的事。</Typography.Text>
           ) : (
             <Space direction="vertical" size={6} style={{ width: '100%' }}>
+              {pendingDecisions.map((d) => (
+                <DecisionCard key={d.id} workspaceId={p.workspaceId} d={d} />
+              ))}
               {awaiting.map(renderIssue)}
             </Space>
           )}
