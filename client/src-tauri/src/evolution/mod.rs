@@ -16,6 +16,7 @@
 
 mod awake;
 mod due;
+mod issue_dispatch;
 mod issues;
 mod judge;
 mod patrol;
@@ -424,6 +425,10 @@ impl Runtime {
         let settled = self.awake.settled();
         // v5 §11：先排到点的定时汇报（与任务结果同一条轻回合通道；本 tick 就能起）
         self.scan_followups(now);
+        // D57 v7 §5.2：先把该开跑的事项卡派出去（建 worktree + 起会话），再处理收口的
+        self.run_issue_dispatch(host);
+        // D57 v7 §4.5：判定改了 nextStep → 下一轮开跑前注入 `[事项状态]` 块
+        self.inject_next_steps(host);
         // D57 v7 §4：事项会话在本 tick 前收口的 → 起判定轮（零会话、一次 chat）
         self.run_pending_judges(host);
         // 已跑的判定轮落了盘 → 校验回填（不合法则兜底一行，卡不动）

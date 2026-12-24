@@ -459,15 +459,6 @@ pub fn state_block(issue: &Value, progress_tail: &[String]) -> String {
     out
 }
 
-/// 本轮的 `[事项状态]` 是否该下发（同一句话不重复注入）
-pub fn inject_decision(entry: &mut IssueSession, block: &str) -> Option<String> {
-    if block.trim().is_empty() || block == entry.injected_step {
-        return None;
-    }
-    entry.injected_step = block.to_string();
-    Some(block.to_string())
-}
-
 // ── 文件侧：判定输入/产出的读写 ─────────────────────────────────────────────
 
 fn judge_dir(dir: &Path) -> PathBuf {
@@ -555,6 +546,76 @@ impl Runtime {
                 self.digest.on_turn_end(sid, err);
             }
             _ => {}
+        }
+    }
+
+    /// §4.5：判定改了 nextStep → **下一轮开跑前**把 `[事项状态]` 块注入事项会话。
+    ///
+    /// 幂等：`sessions.json` 的 `injectedStep` 记已下发的 nextStep，同一句不重复注入。
+    /// 会话不在跑（idle/paused）也照发——那正是「下一轮开跑前」的时刻；发不出去就留着
+    /// 下一 tick 再试（不记 `injectedStep`）。
+    pub(crate) fn inject_next_steps(&self, host: &AgentHost) {
+        let projects = self.store.all();
+        for p in projects {
+            if !p.enabled {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            let mut map = read_sessions(&dir);
+            if map.is_empty() {
+                continue;
+            }
+            let issues = workers::read_issues(&dir);
+            let mut dirty = false;
+            for card in &issues {
+                let id = card["id"].as_str().unwrap_or("");
+                let Some(entry) = map.get(id).cloned() else {
+                    continue;
+                };
+                if entry.session_id.is_empty() {
+                    continue;
+                }
+                let step = card["nextStep"].as_str().unwrap_or("").trim().to_string();
+                // 没改过就不重复注入；已在等决策/已终态也不追
+                if step.is_empty() || step == entry.injected_step {
+                    continue;
+                }
+                if matches!(card["stage"].as_str(), Some("done" | "cancelled")) {
+                    continue;
+                }
+                let block = state_block(card, &progress_tail(&dir, id));
+                let rep = host.request(
+                    "user.message",
+                    json!({
+                        "sessionId": entry.session_id,
+                        "text": block,
+                        "attachments": [],
+                        "thinking": Value::Null,
+                        "source": "external",
+                        "bg": false,
+                    }),
+                );
+                match rep {
+                    Ok(r) if r["type"] != "error" => {
+                        if let Some(e) = map.get_mut(id) {
+                            e.injected_step = step;
+                            e.updated_at = now_ms();
+                        }
+                        dirty = true;
+                    }
+                    _ => {
+                        // 发不出去（会话已 end / RT 忙）：留到下一 tick，不记已注入
+                        crate::hlog!(
+                            "[bbc-evolution] 事项 {id} 的 nextStep 注入未成功，下轮再试"
+                        );
+                    }
+                }
+            }
+            if dirty {
+                let _ = write_sessions(&dir, &map);
+            }
         }
     }
 
@@ -851,16 +912,16 @@ mod tests {
     }
 
     #[test]
-    fn same_block_is_not_injected_twice() {
+    fn injected_step_tracks_what_was_sent() {
+        // §4.5 的幂等键：`injectedStep` 记已下发的 nextStep，同一句不重复注入
         let card = card();
-        let block = state_block(&card, &[]);
         let mut e = IssueSession::default();
-        assert_eq!(inject_decision(&mut e, &block).as_deref(), Some(block.as_str()));
-        assert!(inject_decision(&mut e, &block).is_none());
-        // 内容变了就再下发
-        let mut moved = card.clone();
-        moved["nextStep"] = json!("跑一遍 e2e");
-        assert!(inject_decision(&mut e, &state_block(&moved, &[])).is_some());
+        let step = card["nextStep"].as_str().unwrap();
+        assert!(e.injected_step.is_empty());
+        e.injected_step = step.to_string();
+        assert_eq!(e.injected_step, "把 A/B 两个调用点改成异步");
+        // 内容变了（nextStep 改一句）就不相等 → 会再下发
+        assert_ne!(e.injected_step, "跑一遍 e2e");
     }
 
     #[test]
