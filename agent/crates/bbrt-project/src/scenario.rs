@@ -48,8 +48,10 @@ pub fn issue_note(description: &str) -> String {
     if description.trim().is_empty() {
         format!("{ISSUE_NOTE_HEAD}{ISSUE_NOTE_BODY}")
     } else {
-        format!("{ISSUE_NOTE_HEAD}\n\nThis issue: {}", description.trim())
-            + ISSUE_NOTE_BODY
+        format!(
+            "{ISSUE_NOTE_HEAD}\n\nThis issue: {}{ISSUE_NOTE_BODY}",
+            description.trim()
+        )
     }
 }
 
@@ -111,5 +113,21 @@ mod tests {
         assert!(worker.contains("outcome=completed") && worker.contains("your judgement is what counts"));
         // 执行者拿不到项目工具（按场景收紧）——场景段不能让它去改事项/建任务
         assert!(worker.contains("cannot create tasks"), "{worker}");
+    }
+
+    #[test]
+    fn issue_note_carries_isolation_and_closing_report() {
+        let note = issue_note("修复登录超时");
+        assert!(note.starts_with("\n\n[Scene: Project Issue]"), "{note}");
+        assert!(note.contains("【事项状态】"), "{note}");
+        assert!(note.contains("This issue: 修复登录超时"), "{note}");
+        // 三条硬口径：隔离 worktree、不 push 不合入、无 ask_user 只写报告
+        assert!(note.contains("git worktree"), "{note}");
+        assert!(note.contains("never push"), "{note}");
+        assert!(note.contains("no ask_user tool"), "{note}");
+        // 空描述也成句（壳侧首轮可能还拿不到摘要）
+        let bare = issue_note("");
+        assert!(!bare.contains("This issue:"), "{bare}");
+        assert!(bare.starts_with("\n\n[Scene: Project Issue]"), "{bare}");
     }
 }

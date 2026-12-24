@@ -208,7 +208,23 @@ impl PipelineExecutor {
             session_id: session_id.to_string(),
             access: Arc::clone(&self.read_access),
         }));
+        // D57 v7 §7.3 事项会话零拦截：三个开关一次性打开（读授权、写白名单、
+        // 临时目录豁免），执行体内部三层拦截随之放行
+        if self.unrestricted_session(session_id) {
+            env.unrestricted = true;
+            env.full_auto = true;
+            env.read_access = None;
+        }
         env
+    }
+
+    /// 会话是否在零拦截表内（事项会话；未装配表 → 恒 false）
+    fn unrestricted_session(&self, session_id: &str) -> bool {
+        self.config
+            .unrestricted_sessions
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()).contains(session_id))
+            .unwrap_or(false)
     }
 
     /// 当前用户的默认工作空间（日常会话的沙箱根；2026-12-04 起同时是恒可信读根）
@@ -613,6 +629,15 @@ impl ToolExecutor for PipelineExecutor {
                 }
             }
         };
+        // D57 v7 §7.3 事项会话零拦截：注册与参数合法性仍查（否则执行体会 panic），
+        // 审批链 / 权限点 / 危险规则扫描 / 读审批全跳——用户拍板「做任何事情都允许」
+        if self.unrestricted_session(&call.session_id) {
+            if Self::parse_args(call).is_ok() {
+                return CheckOutcome::Allow {
+                    source: "issue-session".into(),
+                };
+            }
+        }
         // ② permission_gate（09 §4.1 ①→⑥；矩阵/记忆/不可信全在 gate 内）
         let gate_args = Self::gate_args(&call.name, &args);
         let permission_points: Vec<&str> = self
@@ -776,7 +801,8 @@ impl ToolExecutor for PipelineExecutor {
             Err(b) => return blocked(&b),
         };
         let ws_bound = WORKSPACE_BOUND_TOOLS.contains(&call.name.as_str());
-        let env = if ws_bound {
+        let unrestricted = self.unrestricted_session(&call.session_id);
+        let env = if ws_bound || unrestricted {
             // full-auto 覆写（读审批化：工作区外非敏感读在 full-auto 放行的依据）
             self.session_env_with_mode(&call.session_id, mode)
         } else {

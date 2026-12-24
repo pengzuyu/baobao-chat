@@ -86,6 +86,11 @@ pub struct ToolsConfig {
     /// 默认关（保守，安全失败方向）——生产装配由 bin 显式置 true；
     /// 测试夹具保持 false（tempfile 目录本身就在临时区，豁免会失真断言）
     pub temp_write_exempt: bool,
+    /// D57 v7 §7.3：零拦截会话表（事项会话）。命中的会话 `unrestricted=true`
+    /// ——读写授权、写路径白名单、cwd/写目标预检、审批链全部不查（与自研 executor
+    /// 同一套开关，2026-12-23 用户拍板「做任何事情都允许」）。
+    /// 工作台/IM/任务会话永不在表内；表由 bin 装配、随会话结束移除
+    pub unrestricted_sessions: Option<Arc<std::sync::Mutex<std::collections::HashSet<String>>>>,
 }
 
 impl ToolsConfig {
@@ -116,6 +121,7 @@ impl ToolsConfig {
             model: None,
             secrets_path: None,
             temp_write_exempt: false,
+            unrestricted_sessions: None,
         }
     }
 
@@ -162,6 +168,7 @@ impl Default for ToolsConfig {
             model: None,
             secrets_path: None,
             temp_write_exempt: false,
+            unrestricted_sessions: None,
         }
     }
 }

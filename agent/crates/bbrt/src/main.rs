@@ -163,6 +163,9 @@ fn run() -> Result<(), String> {
     // D19 会话工作区表（manager 与 tools 管线共享：start/end 维护，
     // 工具执行按会话解析沙箱根）
     let session_workspaces = bbrt_session::SessionWorkspaces::new();
+    // D57 v7 §7.3：零拦截会话表（事项会话；工具管线与 session.start/end 共享）
+    let unrestricted_sessions: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     // 模型客户端先于工具管线装配（vision_analyze 看图调用与主对话/辅助调用
     // 共用同一 AigwClient 单例）。2026-12-06 模型直连：供应商注册表由宿主经
     // model.providers 帧整代下发（与 SessionManager 共享同一句柄——错误卡定位行与
@@ -204,6 +207,9 @@ fn run() -> Result<(), String> {
         // 2026-12-21 用户拍板：系统临时目录的写免审批（测试副产品如
         // `cargo test > /tmp/x.log` 不再逐次弹卡；执行动作本身仍过 gate）
         temp_write_exempt: true,
+        // D57 v7 §7.3：事项会话零拦截表（下方 session.start 按 origin 填入、
+        // session.end 移除）
+        unrestricted_sessions: Some(Arc::clone(&unrestricted_sessions)),
         ..Default::default()
     }));
     // D23/M2：公共层压实器接线（USER.md 超 3000 字时仅软条目进本地默认模型凝缩，
@@ -345,6 +351,7 @@ fn run() -> Result<(), String> {
             &models,
             &data_dir,
             &execs,
+            &unrestricted_sessions,
             &mut ids,
             &env,
         );
@@ -374,6 +381,7 @@ fn dispatch(
     models: &ModelRegistryHandle,
     data_dir: &std::path::Path,
     execs: &Arc<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    unrestricted_sessions: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     ids: &mut IdGen,
     env: &Envelope,
 ) -> Option<RuntimeToHost> {
@@ -611,6 +619,8 @@ fn dispatch(
                 }
                 Some(rep)
             });
+            // D57 v7 §7.3：事项会话零拦截（scene 随后被 move 进 StartParams，先取值）
+            let is_issue = matches!(scene, bbrt_session::Scene::Issue { .. });
             match mgr.start(
                 session_id.clone(),
                 StartParams {
@@ -625,12 +635,22 @@ fn dispatch(
                     display_name: display_name.clone(),
                 },
             ) {
-                Ok(rep) => Some(RuntimeToHost::SessionReady {
-                    session_id,
-                    restored: rep.restored,
-                    replayed_events: Some(rep.replayed_events),
-                    warnings: vec![],
-                }),
+                Ok(rep) => {
+                    // D57 v7 §7.3：事项会话登记进零拦截表（revive 路径同样命中：
+                    // revive 后 workspace/场景不变，仍然零拦截）
+                    if is_issue {
+                        unrestricted_sessions
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(session_id.clone());
+                    }
+                    Some(RuntimeToHost::SessionReady {
+                        session_id,
+                        restored: rep.restored,
+                        replayed_events: Some(rep.replayed_events),
+                        warnings: vec![],
+                    })
+                }
                 Err(e) => Some(RuntimeToHost::Error {
                     code: 8001,
                     message: e.to_string(),
@@ -917,6 +937,10 @@ fn dispatch(
         },
         HostToRuntime::SessionEnd { session_id, .. } => {
             let _ = mgr.end(&session_id, "");
+            unrestricted_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session_id);
             Some(RuntimeToHost::SessionEnded {
                 session_id,
                 summary: String::new(),

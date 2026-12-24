@@ -1863,6 +1863,27 @@ impl SessionRunner {
                         )
                     })
                 }
+                Scene::Issue { .. } => {
+                    // D57 v7 事项会话：一个事项跑到完成——执行工具全在面（含 spawn/
+                    // skill/memory），只剔两样：ask_user（无人可问，问了没人答；遇到
+                    // 真判断题就停在 needs_you）与事项/任务定义类 project_*（那是
+                    // 助手与用户的权限，实施体不该改事项边界）
+                    tool_specs.retain(|s| {
+                        s.name != "ask_user"
+                            && !matches!(
+                                s.name.as_str(),
+                                "project_issue_create"
+                                    | "project_issue_update"
+                                    | "project_issue_merge"
+                                    | "project_issue_split"
+                                    | "project_task_create"
+                                    | "project_task_cancel"
+                                    | "project_task_stop"
+                                    | "project_task_adjust"
+                                    | "project_followup_set"
+                            )
+                    })
+                }
                 _ => {}
             }
             let tools_for_req = pick_tools(tool_specs, &allowed_tools);
