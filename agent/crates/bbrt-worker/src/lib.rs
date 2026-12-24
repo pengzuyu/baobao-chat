@@ -35,6 +35,9 @@ pub enum ExecMode {
     /// 巡检预筛（D57 v6 §3.4）：只读、只找不做，结束时输出 findings JSON；
     /// 无发现就什么都不留（壳据此零痕迹）
     Probe,
+    /// 事项判定（D57 v7 §4.3）：一次 `chat`、零工具、零 agent loop；
+    /// 输入卡 + 本轮摘要，输出卡的新版本 JSON
+    Judge,
 }
 
 /// 执行规格（壳侧 `exec.start` 一一对应）
@@ -111,6 +114,10 @@ pub fn run(
     emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
 ) -> ExecOutcome {
     let max_steps = spec.max_steps.clamp(MIN_STEPS, MAX_STEPS);
+    // 判定轮：一次 chat、零工具、零 agent loop（不碰 ExecSession、不落 progress）
+    if spec.mode == ExecMode::Judge {
+        return run_judge(&spec, &model, &cancel, &emit);
+    }
     let deadline = Instant::now() + Duration::from_secs(spec.max_minutes.max(1) as u64 * 60);
     let session = ExecSession::new(
         &spec.workspace,
@@ -330,6 +337,73 @@ pub fn run(
 
 fn session_dir(session: &ExecSession) -> PathBuf {
     session.state_dir()
+}
+
+/// D57 v7 §4.3 判定轮：一次 chat、零工具、零 agent loop。
+///
+/// 结果写 `{state}/judge/<runId>.json`（与 `results/` 同级、同一次 rename 语义），
+/// 失败也写（`ok:false` + reason）——壳据此走机械兜底，不靠超时猜。
+/// 不碰 `ExecSession`：判定器不写 progress、不落 results、不建目录里的任何东西。
+fn run_judge(
+    spec: &ExecSpec,
+    model: &AigwClient,
+    cancel: &Arc<AtomicBool>,
+    emit: &Arc<dyn Fn(&str, Value) + Send + Sync>,
+) -> ExecOutcome {
+    // 状态根与会话一致：{evolution}/projects/<ws-id>（判定轮不建它时自己算一个）
+    let session = ExecSession::new(
+        &spec.workspace,
+        spec.evolution_dir.clone(),
+        None,
+        &spec.run_id,
+        None,
+        None,
+    );
+    emit("started", json!({ "taskId": spec.task_id, "judge": true }));
+    let req = ChatRequest {
+        model: spec.model.clone(),
+        messages: vec![
+            message("system", bbrt_project::judge::JUDGE_SYSTEM, vec![], None, None),
+            message("user", &spec.text, vec![], None, None),
+        ],
+        tools: Vec::new(),
+        thinking: ThinkingIntent::Low,
+    };
+    let turn = request_and_read(model, &req, cancel, emit, 1);
+    let (ok, reason, text) = match turn {
+        Ok(t) => (true, String::new(), t.text),
+        Err(e) => (false, e, String::new()),
+    };
+    write_judge(&session, &spec.run_id, ok, &reason, &text);
+    if ok {
+        emit("finish", json!({ "judge": true, "chars": text.chars().count() }));
+        ExecOutcome {
+            finished: true,
+            steps: 1,
+            reason: "judge_done".into(),
+        }
+    } else {
+        emit("error", json!({ "reason": "judge_failed", "detail": reason }));
+        ExecOutcome {
+            finished: false,
+            steps: 1,
+            reason: "judge_failed".into(),
+        }
+    }
+}
+
+/// 判定结果落盘（原子 rename）：`{state}/judge/<runId>.json`
+fn write_judge(session: &ExecSession, run_id: &str, ok: bool, reason: &str, text: &str) {
+    let dir = session.state_dir().join("judge");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let body = json!({ "runId": run_id, "at": now_ms(), "ok": ok, "reason": reason, "text": text });
+    let path = dir.join(format!("{run_id}.json"));
+    let tmp = dir.join(format!("{run_id}.json.tmp"));
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
 }
 
 /// 巡检预筛产出：`{state}/patrol/<runId>.json`（壳轮询消费把它改名 `.consumed`）。

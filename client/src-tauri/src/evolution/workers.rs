@@ -218,6 +218,26 @@ pub fn read_issues(dir: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// `issues.json` 按 id 回填一张卡（**只给判定器回填用**，D57 v7 §4.4）。
+///
+/// RT 仍然拥有这张文件的语义（schema、校验、其它字段）；壳只把已经过
+/// `judge::apply` 五字段白名单校验的那张卡换回去，其余卡原样保留。
+pub fn write_issue(dir: &Path, card: &Value) -> Result<(), String> {
+    let id = card["id"].as_str().unwrap_or("");
+    if id.is_empty() {
+        return Err("事项缺 id".into());
+    }
+    let mut all = read_issues(dir);
+    let Some(slot) = all.iter_mut().find(|i| i["id"].as_str() == Some(id)) else {
+        return Err(format!("事项 {id} 不存在"));
+    };
+    *slot = card.clone();
+    write_atomic(
+        &project_file(dir, ISSUES_FILE),
+        &serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".into()),
+    )
+}
+
 /// issueId → runState（缺失即「事项不存在」，契约 §7 规则 2 直接拒）
 pub fn issue_run_states(dir: &Path) -> HashMap<String, String> {
     read_issues(dir)

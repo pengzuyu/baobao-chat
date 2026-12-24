@@ -17,6 +17,7 @@
 mod awake;
 mod due;
 mod issues;
+mod judge;
 mod patrol;
 mod store;
 pub mod workers;
@@ -37,7 +38,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::agent_bridge::{AgentHost, UserScope};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use store::{SchedulerConfig, DEFAULT_MAX_CONCURRENT};
 
 // ── 常量 ────────────────────────────────────────────────────────────────────
@@ -292,6 +293,10 @@ pub struct Runtime {
     awake: awake::AwakeClock,
     /// D57 v6 §3.4：正在跑的巡检预筛（ws-id），避免同一项目重复起
     probe_running: Mutex<std::collections::HashSet<String>>,
+    /// D57 v7 §4：事项会话的本轮摘要（机械累积，零额外协议）
+    digest: judge::DigestBook,
+    /// D57 v7 §4.3：已起、尚未消费的判定轮（ws-id, issueId, runId）
+    judge_pending: Mutex<Vec<(String, String, String)>>,
 }
 
 impl Runtime {
@@ -319,6 +324,8 @@ impl Runtime {
             worker_cursor: std::sync::atomic::AtomicUsize::new(0),
             awake: awake::AwakeClock::new(),
             probe_running: Mutex::new(std::collections::HashSet::new()),
+            digest: judge::DigestBook::new(),
+            judge_pending: Mutex::new(Vec::new()),
         })
     }
 
@@ -417,6 +424,20 @@ impl Runtime {
         let settled = self.awake.settled();
         // v5 §11：先排到点的定时汇报（与任务结果同一条轻回合通道；本 tick 就能起）
         self.scan_followups(now);
+        // D57 v7 §4：事项会话在本 tick 前收口的 → 起判定轮（零会话、一次 chat）
+        self.run_pending_judges(host);
+        // 已跑的判定轮落了盘 → 校验回填（不合法则兜底一行，卡不动）
+        let dirs: Vec<(String, PathBuf)> = self
+            .store
+            .all()
+            .iter()
+            .filter_map(|p| {
+                self.store
+                    .project_dir_of(&p.workspace_id)
+                    .map(|d| (p.workspace_id.clone(), d))
+            })
+            .collect();
+        self.consume_judges(&dirs);
         let projects = self.store.all();
         // v3 A1：先消化后台回报——项目空闲（非 running）时起轻回合让助手读结论
         let reports: Vec<(String, Value)> =
@@ -1636,6 +1657,14 @@ impl Runtime {
         match ty {
             "session.state" | "session.ended" => {
                 let sid = payload["session_id"].as_str().unwrap_or("");
+                // D57 v7 §4.3：事项会话收口 → 下个 tick 起判定轮（dispatch 没有 host，
+                // 只登记、不在这里发请求）
+                if ty == "session.state" {
+                    let state = payload["state"].as_str().unwrap_or("");
+                    if matches!(state, "idle" | "error" | "ended") {
+                        self.mark_issue_idle(sid, state);
+                    }
+                }
                 let ws = {
                     let m = self.sessions.lock().unwrap();
                     match m.get(sid) {
@@ -1655,6 +1684,9 @@ impl Runtime {
             "subagent.spawn" | "subagent.join" | "subagent.trace" | "tool.call" | "tool.result"
             | "stream.delta" | "stream.done" => {
                 let sid = payload["session_id"].as_str().unwrap_or("");
+                // D57 v7 §4.2：先给事项会话摘要喂一口（命中判定窗口才留，普通会话
+                // 最多留在表里等一个 `forget`，成本是一行 HashMap）
+                self.feed_digest(ty, sid, payload);
                 let ws = {
                     let m = self.sessions.lock().unwrap();
                     match m.get(sid) {

@@ -445,8 +445,11 @@ fn dispatch(
                 model: model_ref.unwrap_or_default(),
                 max_steps: max_steps.unwrap_or(30),
                 max_minutes: max_minutes.unwrap_or(30),
-                // mode 由 runId 约定：`p-` 前缀=巡检预筛（只读、输出 findings）
-                mode: if run_id.starts_with("p-") {
+                // mode 由 runId 约定（不带新字段，v5 契约不变）：
+                // `j-` 前缀=事项判定（一次 chat、零工具）、`p-` 前缀=巡检预筛（只读）
+                mode: if run_id.starts_with("j-") {
+                    bbrt_worker::ExecMode::Judge
+                } else if run_id.starts_with("p-") {
                     bbrt_worker::ExecMode::Probe
                 } else {
                     bbrt_worker::ExecMode::Work
