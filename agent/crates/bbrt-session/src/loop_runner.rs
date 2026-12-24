@@ -1865,15 +1865,18 @@ impl SessionRunner {
                 }
                 Scene::Issue { .. } => {
                     // D57 v7 事项会话：一个事项跑到完成——执行工具全在面（含 spawn/
-                    // skill/memory），只剔两样：ask_user（无人可问，问了没人答；遇到
-                    // 真判断题就停在 needs_you）与事项/任务定义类 project_*（那是
-                    // 助手与用户的权限，实施体不该改事项边界）
+                    // skill/memory），只剔三样：ask_user（无人可问，问了没人答；遇到
+                    // 真判断题就走 evolution_request_decision 停在 waiting_for_decision）、
+                    // 事项边界的创建/合并/拆分（那是助手与用户的权限，实施体不该改事项
+                    // 边界）、以及派任务的 project_task_*（事项会话不派任务）
+                    //
+                    // §5.4：「自己这张卡」的写回在面——`project_issue_update` 改
+                    // stage/nextStep/summary/plan，`project_worker_note` 记进展
                     tool_specs.retain(|s| {
                         s.name != "ask_user"
                             && !matches!(
                                 s.name.as_str(),
                                 "project_issue_create"
-                                    | "project_issue_update"
                                     | "project_issue_merge"
                                     | "project_issue_split"
                                     | "project_task_create"
