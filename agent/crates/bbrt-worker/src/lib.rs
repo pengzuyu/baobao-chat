@@ -283,7 +283,7 @@ fn request_and_read(
             return Err("cancelled".into());
         }
         match model.chat_cancellable(req, cancel.clone()) {
-            Ok(stream) => return read_stream(stream, cancel, emit, step),
+            Ok(stream) => return read_stream(stream, cancel),
             Err(e) => {
                 let retryable = e.is_retryable();
                 if !retryable || attempt >= STEP_RETRIES {
@@ -307,12 +307,7 @@ struct Turn {
     calls: Vec<ToolCallMsg>,
 }
 
-fn read_stream(
-    stream: bbrt_aigw::Stream,
-    cancel: &Arc<AtomicBool>,
-    emit: &Arc<dyn Fn(&str, Value) + Send + Sync>,
-    step: u32,
-) -> Result<Turn, String> {
+fn read_stream(stream: bbrt_aigw::Stream, cancel: &Arc<AtomicBool>) -> Result<Turn, String> {
     let mut turn = Turn::default();
     // index → (id, name, args)
     let mut slots: Vec<(String, String, String)> = Vec::new();
@@ -327,7 +322,6 @@ fn read_stream(
         match ev {
             StreamEvent::TextDelta { text } => {
                 turn.text.push_str(&text);
-                emit("delta", json!({ "step": step, "text": text }));
             }
             StreamEvent::ReasoningDelta { text } => turn.reasoning.push_str(&text),
             StreamEvent::ToolCallBegin { index, id, name } => {
