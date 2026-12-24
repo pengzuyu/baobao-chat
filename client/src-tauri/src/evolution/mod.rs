@@ -14,7 +14,10 @@
 //! `subagent.spawn/join/trace`、`tool.call/result`、`stream.delta` → 累积 agents +
 //! 转发 `evolution://event`（kind=agent_spawned/agent_joined/trace）。
 
+mod awake;
+mod due;
 mod issues;
+mod patrol;
 mod store;
 pub mod workers;
 
@@ -42,6 +45,8 @@ use store::{SchedulerConfig, DEFAULT_MAX_CONCURRENT};
 /// 用户改下次唤醒时间的边界（与 RT finish_round 的 WAKE_MIN/MAX 同口径）
 const WAKE_MIN_MS: i64 = 60_000;
 const WAKE_MAX_MS: i64 = 30 * 86_400 * 1000;
+/// v6 §4.3：连续失败到这个次数就自动 pause（Orca `LOOK_FAILURES_TO_TURN_OFF` 同口径）
+const ERROR_PAUSE_AT: u32 = 10;
 /// 退避：连续 no_action ≥2 次起 ×streak，封顶 7 天
 const BACKOFF_CAP_MS: i64 = 7 * 86_400 * 1000;
 /// 遗留 running / 恢复（resume）：合并补跑 / 安排唤醒的延迟
@@ -130,7 +135,7 @@ fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
 
 /// 轻回合触发（v3 A2）：后台子 agent 回报消化——不计进化轮预算、不要求 finish_round、
 /// 不算 RoundRecord（只在 rounds.jsonl 记 trigger=subagent_report 的轻行）；会话 idle 即收口
-const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup", "chat"];
+const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup", "chat", "checkback", "catchup"];
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
 /// 会话工具面没有 `project_*`，复用会让助手「看不见事项」，所以按未标记处理、丢弃重开一次
@@ -205,9 +210,13 @@ pub(crate) fn first_message(
             user_text.unwrap_or("").trim()
         ),
         // 后台回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
-        "subagent_report" | "followup" => user_text.unwrap_or("").to_string(),
+        // v6：【继续推进】（到期）与【接续】（重启）同样由壳编好，直接送
+        "subagent_report" | "followup" | "checkback" | "catchup" => {
+            user_text.unwrap_or("").to_string()
+        }
         "patrol" => format!(
-            "【巡检】先 project_snapshot 看现状，找这个项目里值得做但还没进事项的事（真实缺陷、明显体验问题、与 GOALS 不符的地方）。发现就用 project_issue_create（source=patrol、priority low 或 normal）记下来，再给一个只读调查任务（project_task_create：kind=investigate、scope=readonly）让队列去核；本轮最多 2 件。没有就只回 [quiet]。不调 evolution_finish_round。巡检间隔 {patrol_every} 分钟。"
+            "【巡检结果】（来自无会话只读预筛）{}\n\n按 autoState 决定：值得做就 project_issue_create(source=patrol) + 一个只读调查任务；不值得就什么都不建、回 [quiet]。不调 evolution_finish_round。",
+            user_text.unwrap_or("").trim()
         ),
         "implement" => format!(
             "{}\n本轮 ≤{max_minutes} 分钟。",
@@ -279,6 +288,10 @@ pub struct Runtime {
     workers_running: std::sync::atomic::AtomicUsize,
     /// v5：多项目领取的轮转起点（每 tick 递增，避免同优先级总是第一个项目先领）
     worker_cursor: std::sync::atomic::AtomicUsize,
+    /// D57 v6 §4.1：清醒时钟（睡眠不计超时）
+    awake: awake::AwakeClock,
+    /// D57 v6 §3.4：正在跑的巡检预筛（ws-id），避免同一项目重复起
+    probe_running: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Runtime {
@@ -304,6 +317,8 @@ impl Runtime {
             pending_worker_reports: Mutex::new(Vec::new()),
             workers_running: std::sync::atomic::AtomicUsize::new(0),
             worker_cursor: std::sync::atomic::AtomicUsize::new(0),
+            awake: awake::AwakeClock::new(),
+            probe_running: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -333,6 +348,9 @@ impl Runtime {
             if p.status != "running" {
                 continue;
             }
+            // D57 v6 §4.2：重启时把这一轮记成「待接续」——醒来第一轮用 trigger=catchup
+            // 告诉负责人「上一轮被打断，接着做」，而不是当作正常轮重开
+            p.catchup_pending = Some(p.active_round_id.clone().unwrap_or_default());
             if let Some(r) = self
                 .store
                 .round_by_id(&p.workspace_id, p.active_round_id.as_deref().unwrap_or(""))
@@ -390,7 +408,13 @@ impl Runtime {
 
     /// tick：唤醒到期 sleeping 项目（经并发闸 + 零模型 precheck）+ 超时看门狗
     pub fn tick(&self, host: &AgentHost) {
+        // D57 v6 §4：两把钟分开用——
+        // `now`（墙钟）= 绝对时刻比较（nextWakeup.at / nextCheckAt / lastPatrolAt / 冷却）；
+        // `awake`（清醒钟）= 时长类判断（claim 心跳/租约/卡住/轮预算），合盖不算
         let now = now_ms();
+        let awake = self.awake.now_ms();
+        // 醒来未稳（dark wake / 刚合盖起来）不起新活：先等 2 分钟
+        let settled = self.awake.settled();
         // v5 §11：先排到点的定时汇报（与任务结果同一条轻回合通道；本 tick 就能起）
         self.scan_followups(now);
         let projects = self.store.all();
@@ -517,7 +541,7 @@ impl Runtime {
                 break;
             };
             queue.remove(0);
-            let Some(p) = self.store.get(&next) else {
+            let Some(mut p) = self.store.get(&next) else {
                 continue;
             };
             if !p.enabled || p.status != "sleeping" {
@@ -528,13 +552,24 @@ impl Runtime {
                 self.skip_round(&p, now);
                 continue;
             }
+            // D57 v6 §4.2：重启后第一轮用 catchup（告诉负责人「上一轮被打断，接着做」）
+            let catchup = p.catchup_pending.take();
             let trigger = if p.initialized_at.is_none() {
                 "init"
+            } else if catchup.is_some() {
+                "catchup"
             } else {
                 "scheduled"
             };
+            let catchup_text = catchup.as_ref().map(|rid| {
+                format!(
+                    "【接续】上一轮（{rid}）在应用重启/合盖时被打断，没跑完。\
+                     先 project_snapshot 看现状（事项、任务、claims），接着把它做完：\
+                     该查的已查过就不重查，该建的任务直接建，但不要从头再来。"
+                )
+            });
             let queued_ms = now - p.next_wakeup.as_ref().and_then(|w| w.at).unwrap_or(now);
-            match self.wake(host, &p.workspace_id, trigger, None) {
+            match self.wake(host, &p.workspace_id, trigger, catchup_text.as_deref()) {
                 Ok(mut r) => {
                     if queued_ms > 0 {
                         r.queued_ms = queued_ms;
@@ -555,30 +590,16 @@ impl Runtime {
                 "[bbc-evolution] tick 唤醒 {woke} 个项目（running {running}/{max_running}）"
             );
         }
-        // v3 D：巡检——sleeping 且距上次巡检 ≥ patrolEveryMinutes（首巡必跑；已巡过且 precheck 判无变化则只推时间）
-        for p in projects
-            .iter()
-            .filter(|p| {
-                p.enabled
-                    && p.status == "sleeping"
-                    && p.initialized_at.is_some()
-                    && now - p.last_patrol_at.unwrap_or(0)
-                        >= p.patrol_every_minutes.max(store::PATROL_MIN_MINUTES) as i64 * 60_000
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            let mut p2 = p.clone();
-            p2.last_patrol_at = Some(now);
-            let _ = self.store.put(p2);
-            if p.last_patrol_at.is_some() && self.cheap_precheck_skip(&p, now, None) {
-                continue;
-            }
-            if slots == 0 {
-                break;
-            }
-            slots -= 1;
-            let _ = self.wake(host, &p.workspace_id, "patrol", None);
+        // v3 D / v6 §3.4：巡检——到点先跑**无会话只读预筛**（executor probe），空则只
+        // 写一行 patrol.quiet：不起会话、不进对话流、不占 lead 上下文
+        if settled {
+            self.start_due_patrols(host, &projects, now);
+        }
+        // v6 §3.4：消费预筛产出——有发现才叫 lead（bg 轮）
+        self.consume_patrols(host, &projects, now);
+        // v6 §3.3：事项到期（显式/停住/卡住）→ 合成一条【继续推进】叫 lead
+        if settled {
+            self.wake_due_cards(host, &projects, now, awake);
         }
         for p in projects
             .iter()
@@ -598,7 +619,13 @@ impl Runtime {
             } else {
                 p.budget.max_minutes_per_round.max(1) as i64 * 60_000
             };
-            if now - started > budget_ms {
+            // v6 §4.2：预算用**清醒时长**——合盖两小时不该把在跑的一轮当超时杀掉
+            let started_awake = if p.round_started_awake > 0 {
+                p.round_started_awake
+            } else {
+                started
+            };
+            if self.awake.now_ms() - started_awake > budget_ms {
                 crate::hlog!(
                     "[bbc-evolution] 项目 {} 本轮超过 {} 分钟预算，中断",
                     p.name,
@@ -616,7 +643,7 @@ impl Runtime {
             }
         }
         // v5：任务队列自动领取 + worker 执行管理（合约 §7；与上面轮调度互不干扰）
-        self.worker_tick(host);
+        self.worker_tick(host, awake, now);
     }
 
     /// v5：把一批任务结果登记成「待助手消化」（下一轮 tick 起轻回合）
@@ -730,6 +757,7 @@ impl Runtime {
             reason: format!("连续第 {} 次", p.precheck_skip_streak),
             session_id: String::new(),
             finished: true,
+            sleep_cut: false,
             next_wakeup: None,
             agents: vec![],
             visible_outcome: false,
@@ -1108,12 +1136,14 @@ impl Runtime {
                     r.outcome = Some("failed".into());
                     r.reason = e.clone();
                     let _ = self.store.upsert_round(r);
-                    p.status = "error".into();
-                    p.resident_session_id = None;
-                    p.next_wakeup = None;
-                    p.updated_at = now;
-                    let _ = self.store.put(p.clone());
-                    self.project_changed(&p);
+                    // v6 §4.3：出错自愈（退避重试，连续 10 次才 pause）
+                    let mut p2 = p.clone();
+                    p2.resident_session_id = None;
+                    p2.active_round_id = None;
+                    p2.active_session_id = None;
+                    self.fail_project(&mut p2, e, now);
+                    let _ = self.store.put(p2.clone());
+                    self.project_changed(&p2);
                 })?,
         };
         // 先落库再发消息：RT 可能在 user.message 回执前就发 session.state
@@ -1134,6 +1164,11 @@ impl Runtime {
         };
         p.next_wakeup = None;
         p.updated_at = now;
+        // v6 §4.2：记下本轮开始时的睡眠计数（收口时比较→ sleep_cut）与清醒时刻（看门狗用）
+        p.round_sleeps = self.awake.sleeps();
+        p.round_started_awake = self.awake.now_ms();
+        p.error_streak = 0;
+        p.next_retry_at = None;
         self.sessions
             .lock()
             .unwrap()
@@ -1160,9 +1195,12 @@ impl Runtime {
             p.patrol_every_minutes.max(1),
         );
         // v5 §5：统一全局模型——首条消息不再注入按任务选模型的清单
+        // D57 v6 §2.2：除用户对话（chat）外一律后台回合——`bg=true` 让 `user.text`
+        // 带标记，历史投影跳过、前端整轮不渲染（用户看不到巡检/到期/回报轮）
+        let bg = trigger != "chat";
         let rep = match host.request(
             "user.message",
-            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null, "source": "external" }),
+            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null, "source": "external", "bg": bg }),
         ) {
             Ok(rep) => rep,
             Err(e) => {
@@ -1174,12 +1212,12 @@ impl Runtime {
                 r2.outcome = Some("failed".into());
                 r2.reason = e.clone();
                 let _ = self.store.upsert_round(r2.clone());
-                p.status = "error".into();
                 p.active_round_id = None;
                 p.active_session_id = None;
                 p.resident_session_id = None;
                 p.updated_at = now_ms();
-                let _ = self.store.put(p);
+                self.fail_project(&mut p, &e, now_ms());
+                let _ = self.store.put(p.clone());
                 self.emit("round_finished", json!({ "projectId": workspace_id, "round": r2 }));
                 self.project_changed(&self.store.get(workspace_id).unwrap_or_default());
                 return Err(e);
@@ -1201,11 +1239,11 @@ impl Runtime {
             r2.outcome = Some("failed".into());
             r2.reason = msg.clone();
             let _ = self.store.upsert_round(r2.clone());
-            p.status = "error".into();
             p.active_round_id = None;
             p.active_session_id = None;
             p.resident_session_id = None;
             p.updated_at = now_ms();
+            self.fail_project(&mut p, &msg, now);
             let _ = self.store.put(p.clone());
             self.emit(
                 "round_finished",
@@ -1215,6 +1253,51 @@ impl Runtime {
             return Err(msg);
         }
         Ok(r)
+    }
+
+    /// D57 v6 §4.3：出错自愈——按错因分类退避重试，连续 10 次才自动 pause。
+    /// 401/403（凭据失效）不重试直接 pause；429 等 15 分钟；其余 5min×连败，封顶 1h。
+    /// 状态从 error 改成 sleeping + nextWakeup（error 曾是死状态，只能人工 enable）
+    fn fail_project(&self, p: &mut store::EvolutionProject, reason: &str, now: i64) {
+        p.error_streak = p.error_streak.saturating_add(1);
+        p.last_error = truncate_chars(reason, 300);
+        let fatal = reason.contains("401")
+            || reason.contains("403")
+            || reason.to_ascii_lowercase().contains("unauthorized")
+            || reason.contains("凭据")
+            || reason.contains("未配置供应商")
+            || reason.contains("8013");
+        if fatal || p.error_streak >= ERROR_PAUSE_AT {
+            p.status = "paused".into();
+            p.next_wakeup = None;
+            p.next_retry_at = None;
+            let msg = if fatal {
+                format!("模型凭据/供应商不可用，已暂停进化：{reason}")
+            } else {
+                format!("连续 {} 次失败，已暂停进化，先看一下日志", p.error_streak)
+            };
+            self.emit(
+                "project_paused",
+                json!({ "projectId": p.workspace_id, "reason": msg }),
+            );
+            crate::hlog!("[bbc-evolution] 项目 {} {msg}", p.name);
+            return;
+        }
+        let backoff_ms = if reason.contains("429") {
+            15 * 60_000
+        } else {
+            (5 * 60_000 * p.error_streak as i64).min(60 * 60_000)
+        };
+        p.status = "sleeping".into();
+        p.next_retry_at = Some(now + backoff_ms);
+        p.next_wakeup = Some(store::NextWakeup {
+            mode: "at".into(),
+            at: Some(now + backoff_ms),
+            after_seconds: Some(backoff_ms / 1000),
+            reason: format!("第 {} 次出错，{} 分钟后重试", p.error_streak, backoff_ms / 60_000),
+            focus: String::new(),
+            decision_ids: vec![],
+        });
     }
 
     /// v2 §2.5：本轮是否有用户可见成果（任一成立）——提案进 final / 决策建卡 / 机会升提案 /
@@ -1290,8 +1373,13 @@ impl Runtime {
         if r.finished {
             return;
         }
+        // 存盘时间戳（round.startedAt / nextWakeup.at）统一用墙钟：与 issues/claims 里的
+        // 更新时间、文件 mtime、界面展示同源；「多久了」类判断用清醒时钟（round_started_awake）
         let now = now_ms();
         let sid = p.active_session_id.clone();
+        // v6 §4.2：本轮是否被合盖截断（开轮后判过睡）——不算失败、不退避，醒后补跑
+        let sleep_cut = self.awake.sleeps() > p.round_sleeps;
+        r.sleep_cut = sleep_cut;
         let interrupt = sid
             .as_ref()
             .and_then(|s| self.interrupt_reason.lock().unwrap().remove(s));
@@ -1337,37 +1425,50 @@ impl Runtime {
             } else {
                 // 完整轮（chat 首次起轮 / scheduled / manual / decision / goal / init）：
                 // 可见成果 → 按基础间隔；无成果 → 连续计数退避（复用 v2 §3.4 的 ×streak 封顶）
-                p.no_visible_outcome_streak = if visible {
-                    0
+                // v6 §4.2：被合盖截断的轮不算失败（不计 streak），醒后 1 分钟补跑一次
+                if sleep_cut {
+                    p.status = "sleeping".into();
+                    p.next_wakeup = Some(NextWakeup {
+                        mode: "at".into(),
+                        at: Some(now + WAKE_MIN_MS),
+                        after_seconds: Some(WAKE_MIN_MS / 1000),
+                        reason: "合盖打断了这一轮，醒来接着做".into(),
+                        focus: String::new(),
+                        decision_ids: vec![],
+                    });
                 } else {
-                    p.no_visible_outcome_streak.saturating_add(1)
-                };
-                let base_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
-                let mut ms = (base_ms * 3).max(WAKE_MIN_MS);
-                if p.no_visible_outcome_streak >= 2 {
-                    ms = ms.saturating_mul(p.no_visible_outcome_streak as i64);
-                }
-                let at = (now + ms).min(now + BACKOFF_CAP_MS);
-                let summary = r.summary.clone();
-                p.last_round = Some(LastRound {
-                    at: now,
-                    outcome: if visible { "progress" } else { "no_action" }.into(),
-                    summary: truncate_chars(&summary, 400),
-                    session_id: sid.clone().unwrap_or_default(),
-                });
-                p.status = "sleeping".into();
-                p.next_wakeup = Some(NextWakeup {
-                    mode: "at".into(),
-                    at: Some(at),
-                    after_seconds: Some(ms / 1000),
-                    reason: if visible {
-                        "有进展，按计划再看".into()
+                    p.no_visible_outcome_streak = if visible {
+                        0
                     } else {
-                        "本轮无可见成果，稍后再看".into()
-                    },
-                    focus: String::new(),
-                    decision_ids: vec![],
-                });
+                        p.no_visible_outcome_streak.saturating_add(1)
+                    };
+                    let base_ms = p.budget.max_minutes_per_round.max(1) as i64 * 60_000;
+                    let mut ms = (base_ms * 3).max(WAKE_MIN_MS);
+                    if p.no_visible_outcome_streak >= 2 {
+                        ms = ms.saturating_mul(p.no_visible_outcome_streak as i64);
+                    }
+                    let at = (now + ms).min(now + BACKOFF_CAP_MS);
+                    let summary = r.summary.clone();
+                    p.last_round = Some(LastRound {
+                        at: now,
+                        outcome: if visible { "progress" } else { "no_action" }.into(),
+                        summary: truncate_chars(&summary, 400),
+                        session_id: sid.clone().unwrap_or_default(),
+                    });
+                    p.status = "sleeping".into();
+                    p.next_wakeup = Some(NextWakeup {
+                        mode: "at".into(),
+                        at: Some(at),
+                        after_seconds: Some(ms / 1000),
+                        reason: if visible {
+                            "有进展，按计划再看".into()
+                        } else {
+                            "本轮无可见成果，稍后再看".into()
+                        },
+                        focus: String::new(),
+                        decision_ids: vec![],
+                    });
+                }
             }
             r.finished = true;
             r.finished_at = Some(now);
@@ -3292,13 +3393,18 @@ mod tests {
         assert!(sched.contains("按计划的自主唤醒"));
         let goal = first_message("goal", 4, None, "DB", "", 60, 6, true, 240);
         assert!(goal.contains("用户更新了项目愿景"));
-        // v3：轻回合首条消息——patrol 只读 + quiet；subagent_report 透传；implement 透传+预算
-        let patrol = first_message("patrol", 5, None, "DB", "", 60, 6, true, 120);
+        // v6：patrol 的输入现在是「预筛 findings」，首条消息只做包装；checkback/catchup 原样透传
+        let patrol = first_message("patrol", 5, Some("【巡检结果】发现 X"), "DB", "", 60, 6, true, 120);
         assert!(
-            patrol.starts_with("【巡检】")
+            patrol.starts_with("【巡检结果】")
+                && patrol.contains("发现 X")
                 && patrol.contains("[quiet]")
-                && patrol.contains("120 分钟")
+                && patrol.contains("source=patrol")
         );
+        let chk = first_message("checkback", 6, Some("【继续推进】I-1 到点"), "DB", "", 60, 6, true, 120);
+        assert!(chk.contains("【继续推进】"));
+        let cup = first_message("catchup", 7, Some("【接续】上一轮被打断"), "DB", "", 60, 6, true, 120);
+        assert!(cup.contains("【接续】"));
         let rep = first_message(
             "subagent_report",
             6,

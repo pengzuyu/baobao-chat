@@ -134,6 +134,14 @@ impl SchedulerConfig {
 }
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
+
+/// 到期叫醒的冷却记录（壳写 project.json；不回写 RT 拥有的 issues.json）
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DueNotice {
+    pub at: i64,
+    pub ids: Vec<String>,
+}
 /// 巡检间隔：默认一天两次；下限 2 小时（再密就是「每分钟巡检」的老毛病）
 pub const PATROL_DEFAULT_MINUTES: u32 = 720;
 pub const PATROL_MIN_MINUTES: u32 = 120;
@@ -210,9 +218,21 @@ pub struct EvolutionProject {
     /// v5：该常驻会话是 ProjectLead 场景（工具面有 project_*）。v4 遗留的 evolution
     /// 会话没有它，复用会导致助手「看不见事项」——未标记即丢弃重开
     pub lead_session: bool,
-    /// v3 D：巡检间隔（分钟，默认 240）与上次巡检时间
+    /// v3 D：巡检间隔（分钟，默认 720）与上次巡检时间
     pub patrol_every_minutes: u32,
     pub last_patrol_at: Option<i64>,
+    /// D57 v6 §3.3：到期叫醒的冷却记录（同一批卡 30 分钟内只叫一次）
+    pub due_notice: Option<DueNotice>,
+    /// D57 v6 §4.3：出错自愈——连续失败次数与下次重试时刻、最后一次错因
+    pub error_streak: u32,
+    pub next_retry_at: Option<i64>,
+    pub last_error: String,
+    /// D57 v6 §4.2：重启时留下的轮 id——醒来（或下个 tick）接着做一次
+    pub catchup_pending: Option<String>,
+    /// D57 v6 §4.2：本轮开始时的睡眠计数（收口时变大 = 本轮被合盖截断）
+    pub round_sleeps: u32,
+    /// 本轮开始时的清醒时刻（轮预算看门狗用：睡眠不计入）
+    pub round_started_awake: i64,
     /// v3 A2：轻回合（后台回报/巡检）开始前的 nextWakeup——settle 时恢复，不被轻回合覆盖
     pub next_wakeup_before_light: Option<NextWakeup>,
     pub attention: Attention,
@@ -282,6 +302,8 @@ pub struct RoundRecord {
     /// v2：本轮模型用量（stream.done usage 累加；子 agent 不计）
     pub tokens_in: u64,
     pub tokens_out: u64,
+    /// D57 v6 §4.2：本轮被睡眠截断（合盖）——不算失败、不退避，醒后合并补跑
+    pub sleep_cut: bool,
 }
 
 // ── state.json（RT 拥有，壳只读；部分反序列化） ─────────────────────────────

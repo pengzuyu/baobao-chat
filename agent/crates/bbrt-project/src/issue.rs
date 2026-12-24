@@ -178,6 +178,13 @@ pub struct Issue {
     pub next_step: String,
     pub pause_reason: String,
     pub summary: String,
+    /// D57 v6 §3.1：下次该推进这张卡的时刻（epoch ms）。负责人自己设（一小时后/
+    /// 明天再看）；null=等结果/等任务，壳按隐式规则兜底
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_at: Option<i64>,
+    /// D57 v6 §3.1 自主度：free（默认，负责人自己定方向自己关单）/ confirm
+    /// （方案选型、实施前、关单前要用户点头）/ hold（用户说先停）。空串亦按 free
+    pub auto_state: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -195,6 +202,7 @@ impl Issue {
             outcome: "none".into(),
             requirement_version: 1,
             next_step: "确定处理方式".into(),
+            auto_state: "free".into(),
             created_at: now,
             updated_at: now,
             ..Default::default()
@@ -204,6 +212,15 @@ impl Issue {
     /// 是否终态（不再领取任务、不再要求下一步）
     pub fn is_terminal(&self) -> bool {
         matches!(self.stage.as_str(), "done" | "cancelled")
+    }
+
+    /// 自主度（空串/未知值一律按 free）：决定这张卡能不能自己走到底
+    pub fn auto_state(&self) -> &str {
+        match self.auto_state.as_str() {
+            "confirm" => "confirm",
+            "hold" => "hold",
+            _ => "free",
+        }
     }
 
     /// 能否领取新任务（契约 §7 规则 2）
@@ -525,7 +542,7 @@ pub fn snapshot_text(
             .values()
             .any(|c| c.state == "running" && tasks.iter().any(|t| t.id == c.task_id && t.issue_id == i.id));
         s.push_str(&format!(
-            "- {} [{}] {} · {}{} · 结果 {}{} · 下一步：{}\n",
+            "- {} [{}] {} · {}{} · 结果 {}{} · 下一步：{}{}{}\n",
             i.id,
             i.priority,
             i.title,
@@ -534,6 +551,16 @@ pub fn snapshot_text(
             outcome_label(&i.outcome),
             if running { "（有任务在跑）" } else { "" },
             i.next_step,
+            // D57 v6 §3.1：自主度与到点（confirm 的卡不能自己关单；nextCheckAt 到点会被叫）
+            if i.auto_state() == "free" {
+                String::new()
+            } else {
+                format!(" · 自主度 {}", i.auto_state())
+            },
+            match i.next_check_at {
+                Some(at) if !i.is_terminal() => format!(" · 到点 {}", at),
+                _ => String::new(),
+            },
         ));
     }
     s.push_str("\n## 任务\n");

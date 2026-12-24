@@ -167,6 +167,9 @@ pub struct SessionManager {
     /// 后台任务中枢（D16 §5：探查/专家超窗与终端后台命令的取消
     /// 路由 + join parking；start 时注入 runner 共享）
     hub: Arc<crate::bg_hub::BgHub>,
+    /// 下一回合是否后台（D57 v6 §2.2）：`user.message` 带 bg=true 时置位，
+    /// run_turn_mode 入口 take 走（只影响紧随的一次回合）
+    next_bg: Mutex<bool>,
     /// D19 会话工作区表（bin 装配时与 tools 管线共享同一实例；start/end 维护）
     pub workspaces: SessionWorkspaces,
     /// 供应商注册表句柄（2026-12-06 模型直连）：bin 装配时与模型客户端共享同一
@@ -184,6 +187,7 @@ impl SessionManager {
             permission_tx: Mutex::new(HashMap::new()),
             clarify_tx: Mutex::new(HashMap::new()),
             hub: Arc::new(crate::bg_hub::BgHub::new()),
+            next_bg: Mutex::new(false),
             workspaces: SessionWorkspaces::new(),
             models: None,
         }
@@ -664,6 +668,12 @@ impl SessionManager {
         self.run_turn_mode(session_id, text, attachments, thinking, true)
     }
 
+    /// 标记下一回合为后台回合（D57 v6 §2.2）：壳在 `user.message` 里带 bg=true 时调。
+    /// 只对紧随的一次 run_turn_* 生效（run 入口 take 走，不会泄漏到下个回合）
+    pub fn set_next_turn_bg(&self, bg: bool) {
+        *self.next_bg.lock().unwrap() = bg;
+    }
+
     /// 回合入口统一实现（D56）：`user_initiated` 决定值守与外部事件可注入性。
     /// pub 供 bin 的复活路径调用（外部事件命中已结束会话时仍按无人值守复活）
     pub fn run_turn_mode(
@@ -687,6 +697,8 @@ impl SessionManager {
             .unwrap()
             .take()
             .ok_or_else(|| ManagerError::Busy(session_id.into()))?;
+        // D57 v6 §2.2：后台回合标记落在本回合（调用方在起回合前 set_next_turn_bg）
+        runner.bg_turn = std::mem::take(&mut *self.next_bg.lock().unwrap());
         // 后台产物注入（D16 §5：超窗探查/专家的摘要在此回填主上下文，
         // 以 subagent.join/expert.join 轮次参与本轮组装）
         for join in self.hub.drain_joins(session_id) {

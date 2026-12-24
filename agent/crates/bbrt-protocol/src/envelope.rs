@@ -966,6 +966,11 @@ pub enum HostToRuntime {
         /// 意图锚点。缺省/`user`=用户输入。来源由宿主按调用入口定，payload 不能自报
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<MessageSource>,
+        /// 后台回合（D57 v6 §2.2，2026-12-23）：true=由调度器而非用户发起（巡检/到期/
+        /// 后台回报/定时汇报/重启补跑）——`user.text` WAL 行带 bg、历史投影跳过、
+        /// 前端整轮不渲染；缺省=false=用户对话
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bg: Option<bool>,
     },
 
     /// 权限确认回执（permission.request 的下行应答）
@@ -1768,6 +1773,11 @@ pub enum RuntimeToHost {
         #[serde(default)]
         payload: Value,
     },
+
+    /// 本回合是否后台（D57 v6 §2.2）：回合开始时上行一次，前端据此整轮不渲染；
+    /// 回合收口（session.state idle/error/ended）失效
+    #[serde(rename = "session.turn.scope", rename_all = "camelCase")]
+    SessionTurnScope { session_id: String, bg: bool },
 }
 
 // ---------------------------------------------------------------------------

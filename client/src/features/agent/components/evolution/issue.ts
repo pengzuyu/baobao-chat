@@ -145,6 +145,9 @@ export interface IssueVM {
   requirements: ProjectRequirement[];
   plan: ProjectPlan | null;
   pauseReason: string;
+  /** v6 §3.1：下次该推进的时刻（null=没安排）与自主度 */
+  nextCheckAt: number | null;
+  autoState: 'free' | 'confirm' | 'hold';
   tasks: ProjectTask[];
   /** claim 运行态（壳合成；v4 回落为空） */
   claims: ProjectClaim[];
@@ -212,6 +215,8 @@ export function vmFromProjectIssue(i: ProjectIssue): IssueVM {
     requirements: i.requirements ?? [],
     plan: i.plan ?? null,
     pauseReason: str(i.pauseReason),
+    nextCheckAt: typeof i.nextCheckAt === 'number' && i.nextCheckAt > 0 ? i.nextCheckAt : null,
+    autoState: i.autoState === 'confirm' || i.autoState === 'hold' ? i.autoState : 'free',
     tasks,
     claims,
     runningTaskId,
@@ -261,6 +266,9 @@ export function vmFromIssueView(v: IssueView): IssueVM {
     requirements: [],
     plan: null,
     pauseReason: '',
+    // 旧视图（v4 回落）没有节拍字段
+    nextCheckAt: null,
+    autoState: 'free',
     tasks: [],
     claims: [],
     runningTaskId: null,

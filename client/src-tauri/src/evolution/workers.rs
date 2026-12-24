@@ -147,7 +147,7 @@ pub struct ProjectEvent {
     pub text: String,
 }
 
-fn event(now: i64, kind: &str, ws_id: &str, text: String) -> ProjectEvent {
+pub(crate) fn event(now: i64, kind: &str, ws_id: &str, text: String) -> ProjectEvent {
     ProjectEvent {
         at: now,
         kind: kind.into(),
@@ -1033,8 +1033,9 @@ impl Runtime {
     }
 
     /// 每个 evolution tick 调一次：心跳 → 消费结果 → 会话对账/判丢 → 领取 → 起 worker
-    pub fn worker_tick(&self, host: &AgentHost) {
-        let now = now_ms();
+    /// `awake`=清醒时钟（claim 心跳/租约/卡住判定）；`wall`=墙钟（事件时间、绝对时刻）
+    pub fn worker_tick(&self, host: &AgentHost, awake: i64, _wall: i64) {
+        let now = awake;
         let mut ctxs: Vec<ProjectCtx> = Vec::new();
         for p in self.store.all() {
             if !p.enabled {

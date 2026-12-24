@@ -19,6 +19,12 @@ pub enum StreamChannel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
+    /// session.turn.scope（D57 v6 §2.2）：本回合是否后台——前端整轮不渲染；
+    /// 只在后台回合发（用户回合不占带宽）
+    TurnScope {
+        session_id: String,
+        bg: bool,
+    },
     /// session.ready（D11 §4：初始化/重放完成）
     SessionReady {
         session_id: String,

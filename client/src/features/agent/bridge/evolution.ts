@@ -60,7 +60,7 @@ export type RoundOutcome =
   | 'report'
   | 'patrol'
   | 'implemented';
-export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck' | 'subagent_report' | 'implement' | 'patrol' | 'followup';
+export type RoundTrigger = 'scheduled' | 'manual' | 'decision' | 'goal' | 'chat' | 'init' | 'precheck' | 'subagent_report' | 'implement' | 'patrol' | 'followup' | 'checkback' | 'catchup';
 
 export interface NextWakeup {
   /** after=相对间隔落成的绝对时间 / at=指定时刻 / on_decision=等决策 */
@@ -151,6 +151,8 @@ export interface RoundRecord {
   tokensOut?: number;
   /** v2：因全局并发上限排队等待的时长 */
   queuedMs?: number;
+  /** v6：本轮被合盖截断（不算失败，醒后补跑） */
+  sleepCut?: boolean;
 }
 
 export interface Opportunity {
@@ -744,6 +746,9 @@ export interface ProjectIssue {
   links?: ProjectIssueLinks | null;
   nextStep?: string;
   pauseReason?: string;
+  /** v6 §3.1：下次该推进的时刻（epoch ms）与自主度 */
+  nextCheckAt?: number | null;
+  autoState?: 'free' | 'confirm' | 'hold' | string;
   summary?: string;
   createdAt?: number;
   updatedAt?: number;

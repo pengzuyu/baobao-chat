@@ -77,6 +77,10 @@ fn risk(s: &str) -> RiskLevel {
 /// SessionEvent → RuntimeToHost（未映射的事件返回 None 静默）
 pub fn map_event(evt: &SessionEvent) -> Option<RuntimeToHost> {
     Some(match evt {
+        SessionEvent::TurnScope { session_id, bg } => RuntimeToHost::SessionTurnScope {
+            session_id: session_id.clone(),
+            bg: *bg,
+        },
         SessionEvent::SubagentSpawned {
             session_id,
             sub_id,

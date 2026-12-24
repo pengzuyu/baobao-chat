@@ -415,6 +415,8 @@ export type AgentEvent =
    *  序号（agent_input 受理为 steer 时回执的 seq）。injected=已在步界注入当前回合；
    *  dropped=停止/出错收口时仍在队列被丢弃（客户端另落「N 条补充指令未处理」系统行） */
   | { type: 'steerEvent'; sessionId: string; state: 'injected' | 'dropped'; seqs: number[] }
+  // D57 v6 §2.2：本回合是否后台（巡检/到期/回报轮）——前端整轮不渲染
+  | { type: 'turnScope'; sessionId: string; bg: boolean }
   /** hook 触发通知（hook.event UNT；D50）：finished=一条 hook 跑完（过程区
    *  「hooks」组一行）；skipped=配置非法（8061）/未信任跳过；notice=message 是
    *  hook 的 systemMessage（顶部一次性提示）。持久走会话历史 hook 行（不经此） */

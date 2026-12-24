@@ -1012,6 +1012,9 @@ let sessionsPullDirty = false;
 /** 本地发起、尚未见到 running 的回合（sendText/sendTextTo 登记，stateChanged
  *  running 消费）：提问行已乐观上屏，回合开始的对账拉历史（整段 WAL）直接跳过 */
 const localTurns = new Set<string>();
+// D57 v6 §2.2：当前处于后台回合的会话（RT `session.turn.scope` 置位，回合收口清除）——
+// 这些会话的流事件一律不落端内（巡检/到期/回报轮用户不该看到）
+const bgTurns = new Set<string>();
 
 /** 拉会话列表补行：合并式——只加本地没有的行（置顶），不动既有行（保留本地乐观态）。
  *  在途又有未知会话事件 → 本轮结束后再补一轮；失败静默（下一个未知会话事件/init
@@ -1854,6 +1857,25 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   // ---- 事件分发（reducer 式；全部经此入口改 streams/sessions/…）----
   handleEvent: (event) => {
+    // D57 v6 §2.2：后台回合（巡检/到期/后台回报/定时汇报/重启补跑）——RT 在回合
+    // 开始上行 session.turn.scope{bg:true}，整轮的事件不落到端内流（用户看不到），
+    // 回合收口（idle/error/ended）时解除。列表/状态勾勾仍走（会话状态要真实）
+    if (event.type === 'turnScope') {
+      if (event.bg) bgTurns.add(event.sessionId);
+      else bgTurns.delete(event.sessionId);
+      return;
+    }
+    if (event.type !== 'stateChanged' && event.sessionId && bgTurns.has(event.sessionId)) {
+      return;
+    }
+    if (event.type === 'stateChanged' && event.sessionId) {
+      const terminal =
+        event.state === 'idle'
+        || event.state === 'error'
+        || event.state === 'ended'
+        || event.state === 'paused';
+      if (terminal) bgTurns.delete(event.sessionId);
+    }
     // stream.delta 走合帧缓冲（50ms 窗口一次 set；见 flushDeltaBuffer 注释）；
     // 其余事件先同步冲刷缓冲保序，再进 reducer
     if (event.type === 'streamDelta') {

@@ -107,6 +107,17 @@ impl ExecSession {
         ]
     }
 
+    /// 巡检预筛的工具面：只读四件 + 命令（写类不进面——边界在工具面，不靠提示词）
+    pub fn probe_tool_defs() -> Vec<ToolDef> {
+        vec![
+            builtin::fs::read_file_def(),
+            builtin::fs::list_dir_def(),
+            builtin::search::glob_files_def(),
+            builtin::search::grep_files_def(),
+            builtin::cmd::run_command_def(),
+        ]
+    }
+
     /// 执行一次工具调用。`cancel` 交给 `run_command` 分片轮询（停止即杀子进程）。
     pub fn execute(
         &self,

@@ -401,6 +401,15 @@ pub fn issue_update_def() -> ToolDef {
                 "nextStep": { "type": "string", "description": "下一步是什么（未结束的事项必填）" },
                 "summary": { "type": "string", "description": "现状说明（覆盖写整段）" },
                 "pauseReason": { "type": "string", "description": "runState=paused 时必填" },
+                "nextCheckAt": {
+                    "type": "integer",
+                    "description": "下次该推进这张卡的时刻（epoch 毫秒）：等 CI/等外部回复/先放一放→设一个绝对时刻；到点壳会叫你（【继续推进】）。不传=不安排"
+                },
+                "autoState": {
+                    "type": "string",
+                    "enum": ["free", "confirm", "hold"],
+                    "description": "自主度：free（默认，自己定方案/自己实施/自己关单）/ confirm（方案选型、实施前、关单前要用户点头）/ hold（用户让先停）"
+                },
                 "plan": {
                     "type": "object",
                     "description": "解决计划（整体替换；版本号随之 +1）",
@@ -717,6 +726,29 @@ pub(crate) fn issue_update(
     }
     if let Some(v) = str_arg(args, "pauseReason") {
         next.pause_reason = v;
+    }
+    // D57 v6 §3.1：到点再看（绝对时刻，毫秒）与自主度
+    if let Some(v) = args.get("nextCheckAt").and_then(|v| v.as_i64()) {
+        if v <= now {
+            return Err(deny(
+                CODE_ARGS,
+                "nextCheckAt 必须是未来时刻（要现在推进就直接改 nextStep/建任务）",
+            ));
+        }
+        next.next_check_at = Some(v);
+    }
+    if let Some(v) = str_arg(args, "autoState") {
+        if !matches!(v.as_str(), "free" | "confirm" | "hold") {
+            return Err(deny(
+                CODE_ARGS,
+                format!("autoState 取 free / confirm / hold（收到 {v}）"),
+            ));
+        }
+        next.auto_state = v;
+    }
+    // 终态卡不再安排「到点再看」
+    if next.is_terminal() {
+        next.next_check_at = None;
     }
     // 计划整体替换时版本号 +1（契约 §2：改 plan 目标同样推进要求版本）
     let mut plan_changed = false;

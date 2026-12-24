@@ -665,6 +665,9 @@ pub struct SessionRunner {
     pub unattended: bool,
     /// 本回合是否由用户消息发起（D56）：决定外部事件能否注入（用户回合不注入）
     pub turn_user_initiated: bool,
+    /// 本回合是后台回合（D57 v6 §2.2）：`user.text` 行带 bg；回合开始时上行
+    /// `session.turn.scope{bg:true}`，前端整轮不渲染、历史投影跳过
+    pub bg_turn: bool,
     /// D50 hooks：SessionStart 注入的会话级上下文（随 system prompt 每步重拼、
     /// 压缩不丢；空=无注入零成本）
     hook_session_context: String,
@@ -1127,6 +1130,7 @@ impl SessionRunner {
             err_tracker: bbrt_memory::ErrorTracker::new(true),
             unattended: false,
             turn_user_initiated: true,
+            bg_turn: false,
             subagent_wait_window: SUBAGENT_WAIT_WINDOW,
             bg_hub: None,
             scene: Scene::default(),
@@ -1379,6 +1383,13 @@ impl SessionRunner {
         if !attachments.is_empty() {
             user_payload["attachments"] =
                 serde_json::to_value(attachments).unwrap_or(serde_json::Value::Null);
+        }
+        // D57 v6 §2.2：后台回合标记（历史投影按它整轮跳过；前端也据此不渲染）
+        if self.bg_turn {
+            user_payload["bg"] = serde_json::Value::Bool(true);
+            emit(deps, &self.session_id, |session_id| {
+                SessionEvent::TurnScope { session_id, bg: true }
+            });
         }
         deps.wal
             .append(&self.session_id, "user.text", &user_payload.to_string());

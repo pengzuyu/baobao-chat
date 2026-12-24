@@ -437,6 +437,12 @@ fn dispatch(
                 model: model_ref.unwrap_or_default(),
                 max_steps: max_steps.unwrap_or(30),
                 max_minutes: max_minutes.unwrap_or(30),
+                // mode 由 runId 约定：`p-` 前缀=巡检预筛（只读、输出 findings）
+                mode: if run_id.starts_with("p-") {
+                    bbrt_worker::ExecMode::Probe
+                } else {
+                    bbrt_worker::ExecMode::Work
+                },
             };
             let client = Arc::clone(model);
             let store_for_exec = Arc::clone(store);
@@ -636,10 +642,14 @@ fn dispatch(
             thinking,
             slash,
             source,
+            bg,
         } => {
             // 来源（D56）：external=外部系统事件——宿主按调用入口定（定时任务/通知自动
             // 分析）；本条消息发起的回合无人值守
             let external = source == Some(bbrt_protocol::MessageSource::External);
+            // D57 v6 §2.2：后台回合（巡检/到期/后台回报/定时汇报/重启补跑）标记，
+            // 只影响紧随的一次回合（`user.text` 带 bg、上行 session.turn.scope）
+            mgr.set_next_turn_bg(bg.unwrap_or(false));
             // 协议 Attachment → 上下文 AttachmentRef（字段同构，纯搬运）
             let atts: Vec<bbrt_context::AttachmentRef> = attachments
                 .iter()

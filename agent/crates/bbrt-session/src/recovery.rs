@@ -521,11 +521,26 @@ fn wal_attachments(payload: &serde_json::Value) -> Vec<bbrt_protocol::Attachment
 pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
     let mut items: Vec<HistoryItem> = Vec::new();
     let mut turn_started_at: Option<i64> = None;
+    // D57 v6 §2.2：在后台回合里——本回合的一切都不进历史投影（用户看不到），
+    // 直到遇到下一条 bg 不为 true 的 user.text
+    let mut in_bg_turn = false;
     for ev in events {
         let payload: serde_json::Value = match serde_json::from_str(&ev.payload) {
             Ok(v) => v,
             Err(_) => continue, // 坏行跳过（历史加载不因单行损坏整体失败）
         };
+        // 回合边界先判：user.text 决定进入/退出后台段；其余行在后台段内直接跳过
+        if ev.type_ == "user.text" {
+            in_bg_turn = payload
+                .get("bg")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if in_bg_turn {
+                continue;
+            }
+        } else if in_bg_turn {
+            continue;
+        }
         let str_field = |key: &str| {
             payload
                 .get(key)
@@ -1003,6 +1018,32 @@ mod history_tests {
             created_at,
             run_id: String::new(),
         }
+    }
+
+    /// D57 v6 §2.2：后台回合（user.text 带 bg:true）整轮不进历史投影，
+    /// 用户对话照常——重开会话看不到巡检/到期轮的痕迹
+    #[test]
+    fn wal_history_skips_bg_turns() {
+        let events = vec![
+            ev(1, "user.text", r#"{"text":"修复登录"}"#),
+            ev(2, "assistant.done", r#"{"text":"好"}"#),
+            ev(3, "user.text", r#"{"text":"【巡检】看看","bg":true}"#),
+            ev(4, "assistant.done", r#"{"text":"[quiet]"}"#),
+            ev(5, "tool.call", r#"{"call_id":"c1","tool":"read_file","args":"{}"}"#),
+            ev(6, "user.text", r#"{"text":"继续"}"#),
+            ev(7, "assistant.done", r#"{"text":"继续做了"}"#),
+        ];
+        let items = wal_history(&events);
+        let texts: Vec<String> = items
+            .iter()
+            .filter_map(|it| match it {
+                HistoryItem::User { text, .. } => Some(format!("u:{text}")),
+                HistoryItem::Assistant { text } => Some(format!("a:{text}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 4, "{texts:?}");
+        assert_eq!(texts, vec!["u:修复登录", "a:好", "u:继续", "a:继续做了"]);
     }
 
     #[test]

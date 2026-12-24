@@ -27,6 +27,16 @@ use bbrt_tools::exec::ExecSession;
 use bbrt_tools::ToolDef;
 use serde_json::{json, Value};
 
+/// 执行模式
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecMode {
+    /// 干活：可写、可跑命令，必须调 project_task_finish 收尾
+    Work,
+    /// 巡检预筛（D57 v6 §3.4）：只读、只找不做，结束时输出 findings JSON；
+    /// 无发现就什么都不留（壳据此零痕迹）
+    Probe,
+}
+
 /// 执行规格（壳侧 `exec.start` 一一对应）
 #[derive(Clone, Debug)]
 pub struct ExecSpec {
@@ -42,6 +52,8 @@ pub struct ExecSpec {
     pub model: String,
     pub max_steps: u32,
     pub max_minutes: u32,
+    /// 执行模式（缺省 Work）
+    pub mode: ExecMode,
 }
 
 /// 执行结束原因（壳不需要区分太细，只用于日志/事件）
@@ -80,6 +92,14 @@ you judge the task done, verified when you actually ran a verification, partial/
 needs_human honestly when that is where it landed. A false pass is worse than an honest gap.
 ";
 
+/// 巡检预筛的系统提示（只读、只找不做、结构化输出）
+const PROBE_SYSTEM: &str = "\
+You are a read-only scout. You are given one project and must find work that is worth doing and \
+is not already tracked. You may read files and run read-only commands; you cannot and must not \
+change anything.\n\nLook for: real defects, obvious experience problems, and places where the code \
+contradicts the project's goals. Ignore style nits. At most 2 findings.\n\nEnd your turn with \
+ONE line of JSON and nothing else after it:\n{\\\"findings\\\":[{\\\"title\\\":\\\"...\\\",\\\"why\\\":\\\"...\\\",\\\"kind\\\":\\\"defect|improvement\\\"}]}\n\nIf nothing is worth doing, output exactly:\n{\\\"findings\\\":[]}\n";
+
 /// 跑一个任务。`emit` 把事件交给 RT 主循环（`exec.event` 上行）。
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -100,15 +120,28 @@ pub fn run(
         secrets_path,
         None,
     );
-    let tools: Vec<ToolSpec> = ExecSession::tool_defs()
-        .iter()
-        .map(to_tool_spec)
-        .collect();
+    let probe = spec.mode == ExecMode::Probe;
+    let tools: Vec<ToolSpec> = if probe {
+        // 巡检只读面：写类不注入（工具面就是边界，不靠提示词）
+        ExecSession::probe_tool_defs()
+            .iter()
+            .map(to_tool_spec)
+            .collect()
+    } else {
+        ExecSession::tool_defs().iter().map(to_tool_spec).collect()
+    };
     let mut messages = vec![
-        message("system", SYSTEM, vec![], None, None),
+        message(
+            "system",
+            if probe { PROBE_SYSTEM } else { SYSTEM },
+            vec![],
+            None,
+            None,
+        ),
         message("user", &spec.text, vec![], None, None),
     ];
     emit("started", json!({ "taskId": spec.task_id, "workspace": spec.workspace }));
+    let mut last_text = String::new();
 
     let mut steps = 0u32;
     let mut nudges = 0u32;
@@ -122,6 +155,15 @@ pub fn run(
             };
         }
         if steps >= max_steps {
+            if probe {
+                write_patrol(&session, &spec.run_id, &last_text);
+                emit("finish", json!({ "steps": steps, "probe": true }));
+                return ExecOutcome {
+                    finished: true,
+                    steps,
+                    reason: "probe_done".into(),
+                };
+            }
             let summary = format!("步数上限 {max_steps} 到，任务未收尾（executor 中止）");
             session.write_fallback_result("partial", &summary, &spec.task_id);
             emit("error", json!({ "reason": "steps_exhausted", "steps": steps }));
@@ -132,6 +174,15 @@ pub fn run(
             };
         }
         if Instant::now() >= deadline {
+            if probe {
+                write_patrol(&session, &spec.run_id, &last_text);
+                emit("finish", json!({ "steps": steps, "probe": true }));
+                return ExecOutcome {
+                    finished: true,
+                    steps,
+                    reason: "probe_done".into(),
+                };
+            }
             let summary = format!(
                 "{} 分钟预算到，任务未收尾（executor 中止）",
                 spec.max_minutes.max(1)
@@ -176,6 +227,7 @@ pub fn run(
             Some(turn.reasoning.clone()),
         ));
         if !turn.text.trim().is_empty() {
+            last_text = turn.text.clone();
             let _ = bbrt_project::issue::append_progress(
                 &session_dir(&session),
                 &spec.run_id,
@@ -186,6 +238,16 @@ pub fn run(
         }
 
         if turn.calls.is_empty() {
+            // 巡检：模型不再调工具就是看完了——解析 findings 落盘（空就什么都不留）
+            if probe {
+                write_patrol(&session, &spec.run_id, &last_text);
+                emit("finish", json!({ "steps": steps, "probe": true }));
+                return ExecOutcome {
+                    finished: true,
+                    steps,
+                    reason: "probe_done".into(),
+                };
+            }
             // 没调工具也没收尾：再给一次机会；两次都不收尾就兜底成 partial
             nudges += 1;
             if nudges > NUDGES {
@@ -268,6 +330,46 @@ pub fn run(
 
 fn session_dir(session: &ExecSession) -> PathBuf {
     session.state_dir()
+}
+
+/// 巡检预筛产出：`{state}/patrol/<runId>.json`（壳轮询消费把它改名 `.consumed`）。
+/// 空 findings 也写（壳据此记一行 patrol.quiet）——写失败就算了，下次巡逻再来
+fn write_patrol(session: &ExecSession, run_id: &str, text: &str) {
+    let dir = session.state_dir().join("patrol");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let findings = extract_findings(text);
+    let body = json!({ "runId": run_id, "at": now_ms(), "findings": findings });
+    let path = dir.join(format!("{run_id}.json"));
+    let tmp = dir.join(format!("{run_id}.json.tmp"));
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// 从模型输出里抠 `{"findings":[...]}`：整段解析优先，其次取首个 `{` 到最后 `}`。
+/// 解不出就当无发现（宁静默不误报）
+fn extract_findings(text: &str) -> Vec<Value> {
+    let parsed = serde_json::from_str::<Value>(text.trim()).ok().or_else(|| {
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        (end > start)
+            .then(|| serde_json::from_str::<Value>(&text[start..=end]).ok())
+            .flatten()
+    });
+    parsed
+        .and_then(|v| v.get("findings").and_then(|f| f.as_array()).cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter(|f| {
+                    f.get("title")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| !t.trim().is_empty())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 /// 一次模型请求 + 读流（瞬时失败按 STEP_RETRIES 重发；确定性错误直接收口）
 fn request_and_read(
@@ -401,6 +503,19 @@ mod tests {
         assert_eq!(3u32.clamp(MIN_STEPS, MAX_STEPS), 3);
         assert_eq!(0u32.clamp(MIN_STEPS, MAX_STEPS), 1);
         assert_eq!(9999u32.clamp(MIN_STEPS, MAX_STEPS), 200);
+    }
+
+    #[test]
+    fn findings_parse_prefers_json_block() {
+        let text = "看了 Makefile 与测试\n[quiet]\n{\"findings\":[{\"title\":\"CI 不跑测试\",\"why\":\"回归靠手工\"}]}\n";
+        let f = extract_findings(text);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0]["title"], "CI 不跑测试");
+        // 空 findings / 垃圾输出 → 无发现（宁可静默不误报）
+        assert!(extract_findings("{\"findings\":[]}").is_empty());
+        assert!(extract_findings("没有 JSON，只有一句话").is_empty());
+        // 没有 title 的条目丢弃
+        assert!(extract_findings("{\"findings\":[{\"why\":\"x\"}]}").is_empty());
     }
 
     #[test]

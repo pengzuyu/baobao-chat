@@ -359,6 +359,17 @@ function StateCluster({ vm }: { vm: IssueVM }) {
           {vm.outcomeText}
         </Tag>
       ) : null}
+      {/* v6 §3.5：自主度与到点（灰字小标，不是提醒 chip） */}
+      {vm.autoState !== 'free' ? (
+        <Tag style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-auto-${vm.id}`}>
+          {vm.autoState === 'confirm' ? '需确认' : '已暂停'}
+        </Tag>
+      ) : null}
+      {vm.nextCheckAt ? (
+        <Typography.Text type="secondary" style={{ fontSize: 11 }} data-testid={`evolution-issue-next-${vm.id}`}>
+          {new Date(vm.nextCheckAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })} 再看
+        </Typography.Text>
+      ) : null}
     </Space>
   );
 }
@@ -513,6 +524,45 @@ function BulkBar({ count, busy, onAct, onClear }: {
           取消选择
         </Button>
       </Space>
+    </div>
+  );
+}
+
+// D57 v6 §3.5：助手动态——后台轮（巡检/到期/回报/汇报/补跑）不进对话流，只在这里
+// 占一行；点开才看（用户「quiet 就不要弄到会话中去」）
+const BG_TRIGGERS = new Set(['patrol', 'checkback', 'subagent_report', 'followup', 'catchup', 'scheduled', 'manual', 'decision', 'goal', 'init']);
+
+function BackgroundActivity({ rounds }: { rounds: RoundRecord[] }) {
+  const [open, setOpen] = useState(false);
+  const bg = rounds.filter((r) => BG_TRIGGERS.has(r.trigger) && r.finished).slice(-12).reverse();
+  if (!bg.length) return null;
+  const label = (r: RoundRecord) => {
+    const t = r.trigger === 'patrol' ? '巡检'
+      : r.trigger === 'checkback' ? '到期'
+      : r.trigger === 'subagent_report' ? '任务回报'
+      : r.trigger === 'followup' ? '定时汇报'
+      : r.trigger === 'catchup' ? '接续'
+      : '自主轮';
+    const outcome = r.outcome === 'patrol' ? '无事'
+      : r.outcome === 'report' ? '汇报'
+      : r.outcome === 'skipped' ? '跳过'
+      : r.outcome === 'failed' ? '失败'
+      : r.visibleOutcome ? '有推进' : '无进展';
+    const at = new Date(r.finishedAt ?? r.startedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    return `${at} · ${t} · ${outcome}${r.sleepCut ? ' · 合盖中断' : ''}`;
+  };
+  return (
+    <div data-testid="evolution-bg-activity" style={{ marginTop: 6 }}>
+      <a onClick={() => setOpen((v) => !v)} style={{ fontSize: 12 }}>
+        助手动态 {bg.length} 条{open ? ' ▾' : ' ▸'}
+      </a>
+      {open ? (
+        <div style={{ marginTop: 4, paddingLeft: 8, fontSize: 12, opacity: 0.75 }}>
+          {bg.map((r) => (
+            <div key={r.id}>{label(r)}</div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -919,6 +969,8 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
           )}
         </Card>
       </div>
+
+      <BackgroundActivity rounds={detail.rounds} />
 
       <ResidentStream
         workspaceId={p.workspaceId}

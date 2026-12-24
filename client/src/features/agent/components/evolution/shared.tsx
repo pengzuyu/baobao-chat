@@ -119,6 +119,8 @@ export const TRIGGER_TEXT: Record<RoundTrigger, string> = {
   implement: '实施',
   patrol: '巡检',
   followup: '定时汇报',
+  checkback: '到期推进',
+  catchup: '重启接续',
 };
 
 export const DECISION_STATUS_META: Record<Decision['status'], { color: string; text: string }> = {

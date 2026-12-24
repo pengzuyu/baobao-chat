@@ -384,6 +384,9 @@ export function normalizeEvent(raw: RawAgentEvent): AgentEvent | null {
         state: str(raw.state) as SessionStatus,
         reason: str(raw.reason) || undefined,
       };
+    // D57 v6 §2.2：后台回合标记（巡检/到期/回报轮）——前端整轮不渲染
+    case 'session.turn.scope':
+      return { type: 'turnScope', sessionId: sid, bg: raw.bg === true };
     // D49 运行中补充指令注入/丢弃（steer.event）：壳已把 sessionId/seqs 归一为
     // snake_case；state 只认 injected/dropped，其它值按 injected（前向兼容不丢通知）
     case 'steer.event':
