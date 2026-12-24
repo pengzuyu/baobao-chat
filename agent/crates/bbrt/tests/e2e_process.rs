@@ -310,6 +310,7 @@ fn e2e_full_runtime_process() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
 
@@ -463,6 +464,7 @@ fn e2e_interrupt_voids_pending_permission_upstream() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
 
@@ -682,6 +684,7 @@ fn e2e_resume_after_auth_rejection_with_fixed_key() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
 
@@ -950,6 +953,7 @@ fn e2e_revive_restores_assistant_context() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
     // 等待顺序对齐 e2e_full_runtime_process：先消费工具轮事件，再等最终收口
@@ -1051,6 +1055,7 @@ fn e2e_revive_restores_assistant_context() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
     // revive 路径证据：session.ready 带 restored=true 且重放行数 > 0
@@ -1424,6 +1429,7 @@ fn e2e_rollback_truncates_history_and_context() {
                 slash: None,
                 thinking: None,
                 source: None,
+                bg: None,
             },
         );
         let done = until(&pump, "stream.done", &mut seen);
@@ -1498,6 +1504,7 @@ fn e2e_rollback_truncates_history_and_context() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
     let done = until(&pump, "stream.done", &mut seen);
@@ -1647,6 +1654,7 @@ fn e2e_history_replays_reasoning_and_tool_arguments() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
     let tc = until(&pump, "tool.call", &mut seen);
@@ -1906,6 +1914,7 @@ fn e2e_unconfigured_reports_8013_then_resume_after_providers() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
 
@@ -2291,6 +2300,7 @@ fn e2e_stale_model_ref_heals_to_default() {
             slash: None,
             thinking: None,
             source: None,
+            bg: None,
         },
     );
 
