@@ -10,6 +10,7 @@ import { Alert, Drawer, Input, Modal, Space, Spin, Tag, Typography } from 'antd'
 import { Check, ChevronDown, ChevronRight, MessageSquarePlus, Send } from 'lucide-react';
 import { MarkdownText } from '../../../../shared/components/MarkdownText';
 import { Button } from '../../../../shared/ui/Button';
+import { useImeGuard } from '../../../../shared/hooks/useImeGuard';
 import { useEvolutionStore } from '../../store/evolution';
 import {
   evolutionReadDoc,
@@ -166,6 +167,8 @@ function CommentsBlock({ workspaceId, p }: { workspaceId: string; p: ProposalMet
   const [error, setError] = useState<string | null>(null);
   const canComment = COMMENTABLE.has(p.status);
   const comments = p.userComments ?? [];
+  // IME 三态守卫（useImeGuard v3）：中文候选确认的 Enter 不发送
+  const { imeEnterDecision, imeCompositionProps } = useImeGuard();
 
   const submit = async () => {
     const t = text.trim();
@@ -201,7 +204,19 @@ function CommentsBlock({ workspaceId, p }: { workspaceId: string; p: ProposalMet
             value={text}
             disabled={busy}
             onChange={(e) => setText(e.target.value)}
-            onPressEnter={() => void submit()}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' || e.shiftKey) return;
+              // IME 三态（useImeGuard v3）：ime=组合中交给输入法；swallow=确认键余波吞掉
+              const d = imeEnterDecision(e.nativeEvent);
+              if (d === 'swallow') {
+                e.preventDefault();
+                return;
+              }
+              if (d !== 'send') return;
+              e.preventDefault();
+              void submit();
+            }}
+            {...imeCompositionProps}
           />
           <Button
             data-testid="evolution-proposal-comment-send"

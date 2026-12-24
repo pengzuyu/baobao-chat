@@ -21,6 +21,7 @@ import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Send
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
+import { useImeGuard } from '../../../../shared/hooks/useImeGuard';
 import { useAgentStore } from '../../store/agent';
 import { useEvolutionStore } from '../../store/evolution';
 import {
@@ -595,6 +596,8 @@ function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend 
   const [height, setHeight] = useState<number>(() => readChatHeight());
   const [text, setText] = useState('');
   const inputRef = useRef<TextAreaRef>(null);
+  // IME 三态守卫（useImeGuard v3）：中文候选确认的 Enter 不发送
+  const { imeEnterDecision, imeCompositionProps } = useImeGuard();
   void workspaceId;
 
   // 常驻会话当普通 agent 会话：首次挂载拉 history（之后直播事件由 store/agent.ts 按 sessionId 落 streams）
@@ -665,12 +668,19 @@ function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend 
           value={text}
           disabled={busy}
           onChange={(e) => setText(e.target.value)}
-          onPressEnter={(e) => {
-            if (!e.shiftKey) {
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' || e.shiftKey) return;
+            // IME 三态（useImeGuard v3）：ime=组合中交给输入法；swallow=确认键余波吞掉不换行
+            const d = imeEnterDecision(e.nativeEvent);
+            if (d === 'swallow') {
               e.preventDefault();
-              void send();
+              return;
             }
+            if (d !== 'send') return;
+            e.preventDefault();
+            void send();
           }}
+          {...imeCompositionProps}
         />
         <Button variant="primary" icon={<Send size={14} />} loading={busy} disabled={!text.trim()} onClick={() => void send()} data-testid="evolution-chat-send">
           发送
