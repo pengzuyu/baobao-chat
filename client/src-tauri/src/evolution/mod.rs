@@ -563,7 +563,7 @@ impl Runtime {
                     && p.status == "sleeping"
                     && p.initialized_at.is_some()
                     && now - p.last_patrol_at.unwrap_or(0)
-                        >= p.patrol_every_minutes.max(1) as i64 * 60_000
+                        >= p.patrol_every_minutes.max(store::PATROL_MIN_MINUTES) as i64 * 60_000
             })
             .cloned()
             .collect::<Vec<_>>()
@@ -926,8 +926,12 @@ impl Runtime {
             p.budget.max_new_opportunities_per_round = o;
         }
         if let Some(m) = patrol_every_minutes {
-            if !(30..=1440).contains(&m) {
-                return Err("巡检间隔须在 30–1440 分钟".into());
+            if !(store::PATROL_MIN_MINUTES..=store::PATROL_MAX_MINUTES).contains(&m) {
+                return Err(format!(
+                    "巡检间隔须在 {}–{} 分钟",
+                    store::PATROL_MIN_MINUTES,
+                    store::PATROL_MAX_MINUTES
+                ));
             }
             p.patrol_every_minutes = m;
         }

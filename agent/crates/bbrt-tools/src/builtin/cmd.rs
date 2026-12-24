@@ -64,7 +64,10 @@ pub(crate) fn prepare_run_spec(
 ) -> Result<RunSpec, ToolBlock> {
     // cwd：默认工作区；显式给出则须在可进出域内（2026-12-15：写域收窄为出生根后，
     // 采纳根/已登记项目仍可进出——「进目录」不是写（读允许），写目标另由 precheck 判）
+    // D57 v6 §5.3：executor 零拦截——cwd 与写目标预检都不查（`cd` 到哪、写哪都行）
     let cwd = match str_arg(args, "cwd") {
+        // D57 v6 §5.3：executor 零拦截——cwd 不查可进出域
+        Some(c) if env.unrestricted => super::resolve_against(&env.workspace, &c),
         Some(c) => {
             let cwd_buf = super::resolve_against(&env.workspace, &c);
             let resolved = bbrt_sec::sandbox::path::read_realpath(&cwd_buf);
@@ -98,7 +101,9 @@ pub(crate) fn prepare_run_spec(
     };
 
     // L2 词法写意图预检（越界 → violation + blocked 8020/8024）
-    precheck_write_targets(env, cmd_text, &cwd)?;
+    if !env.unrestricted {
+        precheck_write_targets(env, cmd_text, &cwd)?;
+    }
 
     // 执行形态：cmd 数组 → 直接 exec（program+args）；
     // 命令字符串 → shell 解释形态（重定向/管道等 shell 语义由对应 shell 解释，
@@ -605,6 +610,7 @@ mod tests {
             secrets_path: Some(secrets.clone()),
             approval_write_roots: Vec::new(),
             temp_write_exempt: false,
+            unrestricted: false,
         };
         let spec = prepare_run_spec(&env, &json!({"command": "echo hi"}), "echo hi").unwrap();
         assert_eq!(
@@ -792,6 +798,7 @@ mod tests {
             secrets_path: None,
             approval_write_roots: Vec::new(),
             temp_write_exempt: false,
+            unrestricted: false,
         }
     }
 

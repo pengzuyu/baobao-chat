@@ -352,6 +352,7 @@ mod tests {
             secrets_path: None,
             approval_write_roots: vec![b.clone()],
             temp_write_exempt: false,
+            unrestricted: false,
         };
         let inside = a.join("a.txt");
         let other = b.join("b.txt");

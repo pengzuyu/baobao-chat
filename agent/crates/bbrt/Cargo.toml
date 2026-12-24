@@ -21,6 +21,8 @@ bbrt-aigw = { workspace = true }
 bbrt-hostapi = { workspace = true }
 bbrt-session = { workspace = true }
 bbrt-tools = { workspace = true }
+# D57 v6 §5：执行侧自研 executor（不挂会话的另一条执行通道）
+bbrt-worker = { workspace = true }
 # MCP client（D11 §2.10）：装配期连接 BBC_RT_MCP_SERVERS 并注入工具注册表
 bbrt-mcp = { workspace = true }
 

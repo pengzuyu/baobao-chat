@@ -576,6 +576,10 @@ fn keys_of(v: &serde_json::Value) -> String {
 /// 相对路径以工作区根为基准解析
 fn validate_write(env: &ExecEnv, path: &str) -> Result<PathBuf, ToolBlock> {
     let path_buf = resolve_against(&env.workspace, path);
+    // D57 v6 §5.3：executor 零拦截——不查写路径（不弹卡、不拒），只把路径归一后交给 fs
+    if env.unrestricted {
+        return Ok(bbrt_sec::sandbox::path::read_realpath(&path_buf));
+    }
     match env.path_policy.validate(&path_buf, PathIntent::Write) {
         Ok(resolved) => Ok(resolved),
         Err(e) => {

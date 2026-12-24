@@ -323,6 +323,8 @@ fn run() -> Result<(), String> {
     }
 
     // 主循环：阻塞读信封 → 分发（REQ 成对回执带 reply_to）
+    let execs: Arc<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
     loop {
         let env = match transport.recv() {
             Ok(Some(e)) => e,
@@ -342,6 +344,7 @@ fn run() -> Result<(), String> {
             &model,
             &models,
             &data_dir,
+            &execs,
             &mut ids,
             &env,
         );
@@ -370,6 +373,7 @@ fn dispatch(
     model: &Arc<AigwClient>,
     models: &ModelRegistryHandle,
     data_dir: &std::path::Path,
+    execs: &Arc<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
     ids: &mut IdGen,
     env: &Envelope,
 ) -> Option<RuntimeToHost> {
@@ -388,6 +392,110 @@ fn dispatch(
     };
     match msg {
         HostToRuntime::Ping => Some(RuntimeToHost::Pong),
+        // D57 v6 §5：执行侧自研 executor（与工作台会话完全无关的另一条通道）。
+        // 不建会话行、不写 WAL、不跑 hooks、不过 gate——一个 runId 一个线程
+        HostToRuntime::ExecStart {
+            run_id,
+            task_id,
+            workspace,
+            text,
+            model: model_ref,
+            max_steps,
+            max_minutes,
+        } => {
+            if workspace.trim().is_empty() {
+                return Some(RuntimeToHost::Error {
+                    code: 8002,
+                    message: "exec.start 缺 workspace（任务目录）".into(),
+                    fatal: false,
+                    session_id: None,
+                    turn: None,
+                    detail: None,
+                });
+            }
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                let mut map = execs.lock().unwrap();
+                if map.contains_key(&run_id) {
+                    return Some(RuntimeToHost::Error {
+                        code: 8002,
+                        message: format!("执行体 {run_id} 已在运行"),
+                        fatal: false,
+                        session_id: None,
+                        turn: None,
+                        detail: None,
+                    });
+                }
+                map.insert(run_id.clone(), cancel.clone());
+            }
+            let spec = bbrt_worker::ExecSpec {
+                run_id: run_id.clone(),
+                task_id,
+                workspace: PathBuf::from(workspace),
+                evolution_dir: Some(data_dir.join("evolution")),
+                text,
+                model: model_ref.unwrap_or_default(),
+                max_steps: max_steps.unwrap_or(30),
+                max_minutes: max_minutes.unwrap_or(30),
+            };
+            let client = Arc::clone(model);
+            let store_for_exec = Arc::clone(store);
+            let secrets = Some(data_dir.join("eco/secrets.env"));
+            let running = Arc::clone(execs);
+            let rid_thread = run_id.clone();
+            let rid_emit = run_id.clone();
+            let spawn = std::thread::Builder::new()
+                .name(format!("bbrt-exec-{run_id}"))
+                .spawn(move || {
+                    let emit: Arc<dyn Fn(&str, serde_json::Value) + Send + Sync> =
+                        Arc::new(move |kind: &str, payload: serde_json::Value| {
+                            let msg = RuntimeToHost::ExecEvent {
+                                run_id: rid_emit.clone(),
+                                kind: kind.to_string(),
+                                payload,
+                            };
+                            send_unseq(&msg);
+                        });
+                    let out = bbrt_worker::run(
+                        spec,
+                        client,
+                        Some(store_for_exec),
+                        secrets,
+                        cancel,
+                        emit,
+                    );
+                    eprintln!(
+                        "[exec] {} 结束：finished={} steps={} reason={}",
+                        rid_thread, out.finished, out.steps, out.reason
+                    );
+                    running.lock().unwrap().remove(&rid_thread);
+                });
+            if let Err(e) = spawn {
+                execs.lock().unwrap().remove(&run_id);
+                return Some(RuntimeToHost::Error {
+                    code: 8014,
+                    message: format!("执行体线程起不来：{e}"),
+                    fatal: false,
+                    session_id: None,
+                    turn: None,
+                    detail: None,
+                });
+            }
+            Some(RuntimeToHost::ExecStarted { run_id })
+        }
+        HostToRuntime::ExecCancel { run_id } => {
+            let ok = match execs.lock().unwrap().get(&run_id) {
+                Some(flag) => {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }
+                None => false,
+            };
+            Some(RuntimeToHost::ExecCancelled { run_id, ok })
+        }
+        HostToRuntime::ExecList => Some(RuntimeToHost::ExecListResult {
+            runs: execs.lock().unwrap().keys().cloned().collect(),
+        }),
         // 宿主发放/续签 agent 票（NTF；D38 票据代——整代覆盖落地，公司域 MCP 通道
         // 自动切换；模型通道不走票，2026-12-06）。
         // 票到齐后同口径热重建注册表（后台线程，模式同 McpConfig 分支）——RT 启动期
@@ -1545,6 +1653,15 @@ fn write_env(env: &Envelope) {
 
 fn send(ids: &mut IdGen, msg: &RuntimeToHost) {
     if let Ok(env) = Envelope::wrap(1, format!("r-{}", ids.next_id()), msg) {
+        write_env(&env);
+    }
+}
+
+/// 无序号上行（后台线程用：主循环的 IdGen 不共享，自带单调 id）
+fn send_unseq(msg: &RuntimeToHost) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(env) = Envelope::wrap(1, format!("r-bg-{n}"), msg) {
         write_env(&env);
     }
 }

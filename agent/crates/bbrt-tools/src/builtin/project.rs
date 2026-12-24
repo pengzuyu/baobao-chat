@@ -105,7 +105,7 @@ fn now_ms() -> i64 {
 
 /// 项目状态目录 `{evolution_dir}/projects/<ws-id>`——与 evolution_* 同一份解析，
 /// 失败文案换成 project_* 口径（调用方看的是自己在用的工具名）
-fn state_dir(
+pub(crate) fn state_dir(
     workspace: Option<&Path>,
     evolution_dir: Option<&Path>,
     store: Option<&Arc<Mutex<Store>>>,
@@ -1271,6 +1271,8 @@ pub(crate) fn task_finish(
     evolution_dir: Option<&Path>,
     store: Option<&Arc<Mutex<Store>>>,
     session_id: &str,
+    // executor 直接给 runId（无会话可反查）；会话路径传 None
+    run_id_hint: Option<&str>,
     args: &Value,
 ) -> Result<ExecOutput, ToolBlock> {
     let dir = state_dir(workspace, evolution_dir, store)?;
@@ -1294,7 +1296,10 @@ pub(crate) fn task_finish(
             format!("任务 {task_id} 不存在（先说清是哪一项任务）"),
         )
     })?;
-    let (run_id, _) = run_of(&dir, session_id, Some(&task_id)).unwrap_or_default();
+    let (run_id, _) = run_id_hint
+        .map(|r| (r.to_string(), task_id.clone()))
+        .or_else(|| run_of(&dir, session_id, Some(&task_id)))
+        .unwrap_or_default();
     let now = now_ms();
     let passed = TASK_DONE_OUTCOMES.contains(&outcome.as_str());
     let result = TaskResult {

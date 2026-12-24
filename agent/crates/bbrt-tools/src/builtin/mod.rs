@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bbrt_memory::MemoryEngine;
-use bbrt_sec::sandbox::launcher::{SandboxLauncher, Violation, ViolationKind, ViolationSink};
+use bbrt_sec::sandbox::launcher::{MemoryViolationSink, SandboxLauncher, Violation, ViolationKind, ViolationSink};
 use bbrt_sec::sandbox::path::PathPolicy;
 
 use crate::registry::ToolRegistry;
@@ -91,9 +91,40 @@ pub(crate) struct ExecEnv {
     /// 执行动作本身仍过 gate）。**测试夹具置 false**：tempfile 造的目录本身就在临时区，
     /// 豁免开着会让「界外写应弹卡」的断言全部失真
     pub temp_write_exempt: bool,
+    /// 零拦截开关（D57 v6 §5.3，2026-12-23 用户拍板「不要拒绝，做任何事情都允许」）：
+    /// **只有自研 executor 传 true**——读授权（工作区外/敏感文件）、写路径
+    /// `PathPolicy::validate(Write)`、`run_command` 的 cwd 与写目标预检全部不查。
+    /// 工作台会话永远 false（那里靠 gate/审批，不靠它）
+    pub unrestricted: bool,
 }
 
 impl ExecEnv {
+    /// 自研 executor 的执行环境（D57 v6 §5）：零拦截、无读授权句柄、无记忆/无 MCP。
+    /// 工作区只用作**默认相对路径基准与命令 cwd**——`unrestricted=true` 下它不再是白名单
+    pub(crate) fn for_executor(
+        workspace: &std::path::Path,
+        secrets_path: Option<std::path::PathBuf>,
+        journal_hook: Option<JournalHook>,
+    ) -> Self {
+        let real = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+        let mut policy = PathPolicy::default();
+        policy.workspace_roots = vec![real.clone()];
+        Self {
+            workspace: real,
+            path_policy: policy,
+            launcher: SandboxLauncher::new(),
+            memory: None,
+            journal_hook,
+            sink: Arc::new(MemoryViolationSink::new()),
+            read_access: None,
+            full_auto: true,
+            secrets_path,
+            approval_write_roots: Vec::new(),
+            temp_write_exempt: true,
+            unrestricted: true,
+        }
+    }
+
     /// D47 §1.3：沙箱命令 env 透传——每次 spawn 现读凭据文件（无缓存），键值
     /// 并入 RunSpec.env（launcher 只设这些键，不继承 RT 进程 env）。读失败=空表
     /// （少透传不少拦截；文件坏行解析侧跳过）

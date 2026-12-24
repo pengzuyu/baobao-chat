@@ -67,8 +67,8 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
   const [model, setModel] = useState(project.model ?? '');
   const [externalResearch, setExternalResearch] = useState(project.scope?.externalResearch ?? false);
   const [sessionHistory, setSessionHistory] = useState(project.scope?.sessionHistory ?? true);
-  // v3 巡检间隔（分钟）：project.patrolEveryMinutes 缺省（旧壳）按契约默认 240 展示；只在改动时随保存下发
-  const [patrolMinutes, setPatrolMinutes] = useState<number>(project.patrolEveryMinutes ?? 240);
+  // v3 巡检间隔（分钟）：缺省按 D57 v6 默认 720（一天两次）展示；只在改动时随保存下发
+  const [patrolMinutes, setPatrolMinutes] = useState<number>(project.patrolEveryMinutes ?? 720);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
@@ -98,7 +98,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
       setModel(next.model);
       setExternalResearch(next.externalResearch);
       setSessionHistory(next.sessionHistory);
-      setPatrolMinutes(project.patrolEveryMinutes ?? 240);
+      setPatrolMinutes(project.patrolEveryMinutes ?? 720);
     }
     setBaseline(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -107,7 +107,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
   const dirty =
     tendency !== baseline.tendency || mode !== baseline.mode || model !== baseline.model ||
     externalResearch !== baseline.externalResearch || sessionHistory !== baseline.sessionHistory;
-  const patrolDirty = patrolMinutes !== (project.patrolEveryMinutes ?? 240);
+  const patrolDirty = patrolMinutes !== (project.patrolEveryMinutes ?? 720);
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -203,13 +203,13 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
             <Space size={8} data-testid="evolution-patrol-interval">
               <Typography.Text style={{ fontSize: 13 }}>巡检间隔（分钟）</Typography.Text>
               <InputNumber
-                min={15}
+                min={120}
                 max={14 * 24 * 60}
-                step={30}
+                step={60}
                 size="small"
                 value={patrolMinutes}
                 disabled={busy}
-                onChange={(v) => setPatrolMinutes(typeof v === 'number' && v > 0 ? v : 240)}
+                onChange={(v) => setPatrolMinutes(typeof v === 'number' && v > 0 ? v : 720)}
               />
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>负责人只读扫一遍项目、产出建议；无事沉默</Typography.Text>
             </Space>

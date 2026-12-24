@@ -1,0 +1,12 @@
+[package]
+name = "bbrt-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+bbrt-aigw = { workspace = true }
+bbrt-tools = { workspace = true }
+bbrt-project = { workspace = true }
+bbrt-store = { workspace = true }

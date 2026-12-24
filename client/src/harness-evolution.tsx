@@ -67,7 +67,7 @@ const P_ENABLED = {
   lastRound: { at: NOW - 3_600_000, outcome: 'researched', summary: '读了模块 A，发现两处可优化', sessionId: 's1' },
   noActionStreak: 0, activeRoundId: 'er-2', activeSessionId: null,
   // v3：常驻助手会话（dashboard 底部对话流投影它）+ 巡检间隔
-  residentSessionId: 's-res', patrolEveryMinutes: 240,
+  residentSessionId: 's-res', patrolEveryMinutes: 720,
   attention: { pendingDecisions: 2, finalProposals: 1 },
   cost7d: { rounds: 2, tokensIn: 12345, tokensOut: 678, queuedMs: 0 },
   funnel: { opportunities: 1, confirmed: 0, proposals: 1, final: 0, decided: 0 },
@@ -734,10 +734,10 @@ function Harness() {
       const u2 = callsOf('evolution_update_settings')[0];
       check('S12g 取消勾选保存传 null（恢复按倾向）', u2 !== undefined && (u2.args.input as Record<string, unknown>)?.maxNewOpportunitiesPerRound === null, u2?.args.input);
 
-      // S12h v3 巡检间隔：默认 240 → 改 120 → 保存带 patrolEveryMinutes=120（其余未改不下发）
+      // S12h v3 巡检间隔：默认 720 → 改 120（下限）→ 保存带 patrolEveryMinutes=120（其余未改不下发）
       await waitFor(() => (document.querySelector('[data-testid="evolution-patrol-interval"] .ant-input-number-input') as HTMLInputElement | null)?.disabled === false, 8000);
       const patrolInput = document.querySelector('[data-testid="evolution-patrol-interval"] .ant-input-number-input') as HTMLInputElement | null;
-      check('S12h1 巡检间隔默认 240', patrolInput?.value === '240', patrolInput?.value);
+      check('S12h1 巡检间隔默认 720', patrolInput?.value === '720', patrolInput?.value);
       if (patrolInput) {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
         setter.call(patrolInput, '120');

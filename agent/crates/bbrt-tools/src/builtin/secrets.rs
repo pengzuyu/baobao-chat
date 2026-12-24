@@ -189,6 +189,7 @@ mod tests {
             secrets_path: path,
             approval_write_roots: Vec::new(),
             temp_write_exempt: false,
+            unrestricted: false,
         };
         (env, ws)
     }

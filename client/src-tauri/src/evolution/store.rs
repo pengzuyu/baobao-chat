@@ -134,6 +134,10 @@ impl SchedulerConfig {
 }
 
 pub const DEFAULT_MAX_CONCURRENT: u32 = 2;
+/// 巡检间隔：默认一天两次；下限 2 小时（再密就是「每分钟巡检」的老毛病）
+pub const PATROL_DEFAULT_MINUTES: u32 = 720;
+pub const PATROL_MIN_MINUTES: u32 = 120;
+pub const PATROL_MAX_MINUTES: u32 = 1440;
 /// v5：worker 并发缺省值（契约 §7 规则 5）
 pub const DEFAULT_MAX_WORKERS: u32 = 3;
 
@@ -227,7 +231,7 @@ impl EvolutionProject {
             mode: "auto-edit".into(),
             scope: Scope::standard(),
             budget: Budget::standard(),
-            patrol_every_minutes: 240,
+            patrol_every_minutes: PATROL_DEFAULT_MINUTES,
             created_at: now,
             updated_at: now,
             ..Default::default()
@@ -464,8 +468,25 @@ impl Store {
             }
             let dir = entry.path();
             if let Ok(raw) = fs::read_to_string(dir.join("project.json")) {
-                if let Ok(p) = serde_json::from_str::<EvolutionProject>(&raw) {
+                if let Ok(mut p) = serde_json::from_str::<EvolutionProject>(&raw) {
                     if !p.workspace_id.is_empty() {
+                        // 2026-12-23 止血：盘上存量 `patrolEveryMinutes < 120`（含 0——
+                        // 曾被 tick 的 `.max(1)` 当成「每分钟巡检」）在加载时愈合为默认值，
+                        // 否则一恢复项目就每分钟烧一轮模型
+                        if p.patrol_every_minutes < PATROL_MIN_MINUTES {
+                            crate::hlog!(
+                                "[bbc-evolution] 项目 {} 巡检间隔 {} 分钟越界（<{}），已愈合为 {}",
+                                p.workspace_id,
+                                p.patrol_every_minutes,
+                                PATROL_MIN_MINUTES,
+                                PATROL_DEFAULT_MINUTES
+                            );
+                            p.patrol_every_minutes = PATROL_DEFAULT_MINUTES;
+                            let _ = write_atomic(
+                                &dir.join("project.json"),
+                                &serde_json::to_string_pretty(&p).unwrap_or_default(),
+                            );
+                        }
                         let id = p.workspace_id.clone();
                         projects.insert(id.clone(), p);
                         rounds.insert(id, Self::read_rounds(&dir));

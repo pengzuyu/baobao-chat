@@ -45,16 +45,10 @@ pub const MAX_WORKERS_CAP: u32 = 6;
 /// 已 failed 的 claim 在该窗口内不再重领（给 RT 对账/改派留时间，避免每 tick 重拉）
 pub const FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
 /// 领取保护窗（契约 §15）：`leasedAt` 距今小于此值的 claim 不判「会话不存在/已结束」——
-/// worker 会话从 `start_session` 到出现在 `session.list` 快照之间有窗口，否则刚领就判丢
+/// worker 执行体从 `exec.start` 到出现在 `exec.list` 快照之间有窗口，否则刚领就判丢
 pub const LEASE_GRACE_MS: i64 = 5_000;
-/// worker 会话权限档：固定 auto-edit（永不 full-auto，用户/项目档不影响 worker）
-pub const WORKER_MODE: &str = "auto-edit";
-/// scope=readonly 的任务用 ask 档：写操作必弹卡、无人值守自动拒（v5.1 真实只读边界）
-pub const READONLY_WORKER_MODE: &str = "ask";
-/// worker 会话场景来源（RT 侧 Scene::ProjectWorker）
-pub const WORKER_ORIGIN: &str = "project-worker";
-/// 会话标题里任务目标的前缀长度
-const TITLE_GOAL_CHARS: usize = 30;
+/// worker 执行体步数上限（D57 v6 §5：executor 自己的预算，与任务 maxMinutes 并列）
+pub const WORKER_MAX_STEPS: u32 = 30;
 /// `project_worker_recent` 缺省条数（契约 §9）
 pub const RECENT_DEFAULT: usize = 5;
 
@@ -537,14 +531,14 @@ fn per_project_quota(max: u32, active_projects: usize) -> u32 {
     (max as usize / active_projects).max(1) as u32
 }
 
-/// 续租：活着的 claim 推进 heartbeatAt，返回推进条数
+/// 续租：活着的 claim（执行体还在 `exec.list` 里）推进 heartbeatAt，返回推进条数
 pub fn advance_heartbeats(claims: &mut Claims, alive: &HashSet<String>, now: i64) -> usize {
     let mut n = 0;
     for c in claims.claims.values_mut() {
-        if c.state != "running" || c.session_id.is_empty() {
+        if c.state != "running" || c.run_id.is_empty() {
             continue;
         }
-        if !alive.contains(&c.session_id) {
+        if !alive.contains(&c.run_id) {
             continue;
         }
         c.heartbeat_at = now;
@@ -602,16 +596,16 @@ pub fn sweep_lost(claims: &mut Claims, tasks: &[Task], ws_id: &str, now: i64) ->
     out
 }
 
-/// 会话不存在 / 已结束但没写结果 → 与租约超时同一处置（契约 §7/§15）。
+/// 执行体不在 `exec.list` 里但没写结果 → 与租约超时同一处置（契约 §7/§15）。
 ///
-/// §15 启动对账：`sessionId` 不在本次 `session.list` 快照里（RT 重启后 worker 会话必然
-/// 消失）直接按 lost 处理，不等 60s TTL；两者是**同一条规则**，不分开写。
-/// 刚领取的 claim（`leasedAt` 距今 < `LEASE_GRACE_MS`）跳过——worker 会话从
-/// `start_session` 到出现在快照之间有窗口。
+/// §15 启动对账：`runId` 不在本次 `exec.list` 快照里（RT 重启后执行体必然消失）
+/// 直接按 lost 处理，不等 60s TTL；两者是**同一条规则**，不分开写。
+/// 刚领取的 claim（`leasedAt` 距今 < `LEASE_GRACE_MS`）跳过——执行体从
+/// `exec.start` 到出现在快照之间有窗口。
 pub fn close_ended_or_missing(
     claims: &mut Claims,
     tasks: &[Task],
-    statuses: &HashMap<String, String>,
+    running: &HashSet<String>,
     ws_id: &str,
     now: i64,
 ) -> Vec<ProjectEvent> {
@@ -620,11 +614,10 @@ pub fn close_ended_or_missing(
         if c.state != "running" || now - c.leased_at < LEASE_GRACE_MS {
             continue;
         }
-        let reason = match statuses.get(&c.session_id) {
-            Some(st) if is_alive(st) => continue,
-            Some(_) => "worker 会话已结束但没写结果",
-            None => "worker 会话不存在（可能应用重启）",
-        };
+        if running.contains(&c.run_id) {
+            continue;
+        }
+        let reason = "执行体已结束但没写结果（或随应用重启消失）";
         let tid = c.task_id.clone();
         let task = tasks.iter().find(|t| t.id == tid);
         out.push(settle_lost(c, task, ws_id, now, reason));
@@ -735,17 +728,18 @@ pub fn consume_results_in(
     out
 }
 
-/// 助手指令消费需要的两个宿主动作（生产=AgentHost；测试用内存桩），与具体宿主解耦
+/// 助手指令消费需要的宿主动作（生产=AgentHost；测试用内存桩），与具体宿主解耦
 pub trait DirectiveSink {
-    /// 中断 worker 会话（事件回执，不等结果）
-    fn interrupt(&self, session_id: &str, reason: &str);
-    /// 给运行中的 worker 投一句话；回 true=送达
+    /// 停一个执行体（D57 v6 §5：exec.cancel；事件回执，不等结果）
+    fn stop_exec(&self, run_id: &str, reason: &str);
+    /// 给运行中的 worker 投一句话；回 true=送达（执行体无会话，一律走 inbox）
     fn steer(&self, session_id: &str, text: &str) -> bool;
 }
 
 impl DirectiveSink for AgentHost {
-    fn interrupt(&self, session_id: &str, reason: &str) {
-        let _ = self.fire("session.interrupt", json!({ "sessionId": session_id, "reason": reason }));
+    fn stop_exec(&self, run_id: &str, reason: &str) {
+        let _ = self.request("exec.cancel", json!({ "runId": run_id }));
+        let _ = reason;
     }
     fn steer(&self, session_id: &str, text: &str) -> bool {
         self.request(
@@ -789,9 +783,10 @@ pub fn consume_directives_in(
                 if c.state != "running" {
                     continue;
                 }
-                let (sid, run_id) = (c.session_id.clone(), c.run_id.clone());
-                if !sid.is_empty() {
-                    sink.interrupt(&sid, "负责人停止任务");
+                let (_sid, run_id) = (c.session_id.clone(), c.run_id.clone());
+                // D57 v6 §5：执行侧无会话——停靠 exec.cancel（执行体自己杀子进程/收口）
+                if !run_id.is_empty() {
+                    sink.stop_exec(&run_id, "负责人停止任务");
                 }
                 if let Some(c) = claims.claims.get_mut(task_id) {
                     c.state = "cancelled".into();
@@ -879,22 +874,18 @@ pub fn lease(claims: &mut Claims, task: &Task, worker_no: u32, now: i64) -> Clai
 
 // ── 会话状态 ────────────────────────────────────────────────────────────────
 
-/// 会话 id → status（`session.state` 归一后的值：starting/running/idle/waiting_*/ended/error）
-fn session_statuses(host: &AgentHost) -> HashMap<String, String> {
-    host.list_sessions()
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["id"].as_str()?.to_string(),
-                r["status"].as_str().unwrap_or("").to_string(),
-            ))
+/// 正在跑的执行体（`exec.list`）：壳据此判 claim 死活。
+/// 2026-12-23 D57 v6 §5：判活从 `session.list` 改到 `exec.list`——执行侧已不建会话
+fn running_execs(host: &AgentHost) -> HashSet<String> {
+    host.request("exec.list", json!({}))
+        .ok()
+        .and_then(|r| r["runs"].as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
         })
-        .collect()
-}
-
-/// 会话还活着（还在跑或等审批）；idle/ended/error/查不到都算已结束
-fn is_alive(status: &str) -> bool {
-    !matches!(status, "" | "idle" | "ended" | "error")
+        .unwrap_or_default()
 }
 
 // ── 任务书（契约 §8：worker 首条消息） ──────────────────────────────────────
@@ -1068,12 +1059,8 @@ impl Runtime {
         if ctxs.is_empty() {
             return;
         }
-        let statuses = session_statuses(host);
-        let alive: HashSet<String> = statuses
-            .iter()
-            .filter(|(_, st)| is_alive(st))
-            .map(|(id, _)| id.clone())
-            .collect();
+        // D57 v6 §5：判活改看执行体（`exec.list`）——执行侧不再建会话
+        let alive = running_execs(host);
         let max = self.max_workers();
         let mut running_global: u32 = 0;
 
@@ -1097,7 +1084,7 @@ impl Runtime {
             events.extend(close_ended_or_missing(
                 &mut ctx.claims,
                 &ctx.tasks,
-                &statuses,
+                &alive,
                 &ctx.p.workspace_id,
                 now,
             ));
@@ -1135,7 +1122,7 @@ impl Runtime {
                 .claims
                 .claims
                 .values()
-                .filter(|c| c.state == "running" && alive.contains(&c.session_id))
+                .filter(|c| c.state == "running" && alive.contains(&c.run_id))
                 .count() as u32;
         }
 
@@ -1174,10 +1161,7 @@ impl Runtime {
                 let claim = lease(&mut ctx.claims, &task, running_global + 1, now);
                 dirty = true;
                 match self.spawn_worker(host, &ctx.p, &ctx.dir, &task, &claim.run_id) {
-                    Ok(sid) => {
-                        if let Some(c) = ctx.claims.claims.get_mut(&task.id) {
-                            c.session_id = sid.clone();
-                        }
+                    Ok(_) => {
                         let ev = task_event(
                             now,
                             "task.leased",
@@ -1307,55 +1291,34 @@ impl Runtime {
             Some(w) => w.path.to_string_lossy().into_owned(),
             None => p.workspace_path.trim().to_string(),
         };
-        let title = format!(
-            "[任务] {}",
-            truncate_chars(task.goal.trim(), TITLE_GOAL_CHARS)
-        );
-        // v5.1：scope=readonly 的任务以 ask 档起会话——写操作必弹卡、无人值守自动拒，
-        // 是真实权限边界；之前全走 auto-edit，只读只是提示词里的一句话
-        let mode = if task.scope == "readonly" {
-            READONLY_WORKER_MODE
-        } else {
-            WORKER_MODE
-        };
-        let sid = host.start_session(
-            &workspace,
-            mode,
-            p.model.as_deref(),
-            Some(&title),
-            Some(WORKER_ORIGIN),
-            None,
-            None,
-        )?;
         let issue = read_issues(dir)
             .into_iter()
             .find(|i| i["id"].as_str() == Some(task.issue_id.as_str()));
         let text = worker_message(p, task, issue.as_ref(), run_id, wt.as_ref());
+        // D57 v6 §5：执行侧自研 executor——**不起工作台会话**（不建 agent_session 行、
+        // 不进会话列表、不跑 hooks、无审批卡），而是一个独立的执行线程
         let rep = match host.request(
-            "user.message",
-            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
+            "exec.start",
+            json!({
+                "runId": run_id,
+                "taskId": task.id,
+                "workspace": workspace,
+                "text": text,
+                "model": p.model,
+                "maxSteps": WORKER_MAX_STEPS,
+                "maxMinutes": task.max_minutes.max(1),
+            }),
         ) {
             Ok(v) => v,
-            Err(e) => {
-                let _ = host.fire(
-                    "session.end",
-                    json!({ "sessionId": sid, "reason": "normal" }),
-                );
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
         if rep["type"] == "error" {
-            let msg = format!(
-                "消息被拒：{}",
+            return Err(format!(
+                "执行体未起来：{}",
                 rep["message"].as_str().unwrap_or("runtime error")
-            );
-            let _ = host.fire(
-                "session.end",
-                json!({ "sessionId": sid, "reason": "normal" }),
-            );
-            return Err(msg);
+            ));
         }
-        Ok(sid)
+        Ok(run_id.to_string())
     }
 
     // ── 壳命令的后端（契约 §9） ─────────────────────────────────────────────
@@ -1465,7 +1428,7 @@ impl Runtime {
         Ok(json!({ "issues": out }))
     }
 
-    /// 立即停止某任务的 worker（interrupt 会话 + claim 置 cancelled + events）
+    /// 立即停止某任务的执行体（exec.cancel + claim 置 cancelled + events）
     pub fn task_stop(&self, host: &AgentHost, ws_id: &str, task_id: &str) -> Result<Value, String> {
         let dir = self.ctx_dir(ws_id)?;
         let mut claims = read_claims(&dir);
@@ -1476,12 +1439,9 @@ impl Runtime {
         if claim.state != "running" {
             return Err(format!("任务 {task_id} 当前不在运行（{}）", claim.state));
         }
-        if !claim.session_id.is_empty() {
-            // session.interrupt 是事件回执，不走 REQ→RES
-            let _ = host.fire(
-                "session.interrupt",
-                json!({ "sessionId": claim.session_id, "reason": "用户停止任务" }),
-            );
+        // D57 v6 §5：停靠 exec.cancel（取消旗→run_command 杀子进程、模型流可中断）
+        if !claim.run_id.is_empty() {
+            let _ = host.request("exec.cancel", json!({ "runId": claim.run_id }));
         }
         if let Some(c) = claims.claims.get_mut(task_id) {
             c.state = "cancelled".into();
@@ -1526,15 +1486,10 @@ impl Runtime {
         let now = now_ms();
         let claims = read_claims(&dir);
         let claim = claims.claims.get(task_id).cloned();
-        let alive_session = claim
-            .as_ref()
-            .filter(|c| c.state == "running" && !c.session_id.is_empty())
-            .map(|c| c.session_id.clone())
-            .filter(|sid| {
-                session_statuses(host)
-                    .get(sid)
-                    .is_some_and(|st| is_alive(st))
-            });
+        // D57 v6 §5：执行体没有会话，也就没有运行中 steer 通道——补充指令一律落
+        // inbox（下一轮由负责人重新建任务时带上；运行中的这一轮不打断）
+        let alive_session: Option<String> = None;
+        let _ = claim;
         if let Some(sid) = alive_session {
             let msg = format!("【项目补充指令 · {task_id}】{text}");
             let rep = host.request(
@@ -2052,7 +2007,7 @@ mod tests {
         let evs = close_ended_or_missing(
             &mut c3,
             std::slice::from_ref(&ro),
-            &HashMap::new(),
+            &HashSet::new(),
             "ws-a",
             now,
         );
@@ -2128,8 +2083,8 @@ mod tests {
         steer_ok: bool,
     }
     impl DirectiveSink for SinkStub {
-        fn interrupt(&self, session_id: &str, _reason: &str) {
-            self.interrupted.lock().unwrap().push(session_id.to_string());
+        fn stop_exec(&self, run_id: &str, _reason: &str) {
+            self.interrupted.lock().unwrap().push(run_id.to_string());
         }
         fn steer(&self, session_id: &str, text: &str) -> bool {
             self.steered.lock().unwrap().push((session_id.to_string(), text.to_string()));
@@ -2163,7 +2118,7 @@ mod tests {
         assert_eq!(evs[0].kind, "task.failed");
         assert_eq!(claims.claims.get("T-1-1").unwrap().state, "cancelled");
         assert_eq!(claims.claims.get("T-1-3").unwrap().state, "done", "已完成的 stop 不生效");
-        assert_eq!(*sink.interrupted.lock().unwrap(), vec!["sess_x".to_string()]);
+        assert_eq!(*sink.interrupted.lock().unwrap(), vec!["r-a".to_string()]);
         let st = sink.steered.lock().unwrap().clone();
         assert_eq!(st.len(), 1);
         assert!(st[0].1.contains("只看重新打开后"));
@@ -2188,17 +2143,14 @@ mod tests {
         assert!(inbox.contains("补一句") && inbox.contains("\"source\":\"lead\""), "{inbox}");
     }
 
-    /// 心跳只推活着的会话；死会话保持原时刻（供 sweep 判丢）
+    /// 心跳只推活着的执行体；已消失的保持原时刻（供 sweep 判丢）
     #[test]
     fn heartbeat_advances_only_alive_sessions() {
         let mut claims = claims_with(vec![
             running_claim("T-1-1", "r-aaaa", 1, 100),
             running_claim("T-1-2", "r-bbbb", 1, 100),
         ]);
-        if let Some(c) = claims.claims.get_mut("T-1-2") {
-            c.session_id = "sess_dead".into();
-        }
-        let alive: HashSet<String> = ["sess_x".to_string()].into_iter().collect();
+        let alive: HashSet<String> = ["r-aaaa".to_string()].into_iter().collect();
         assert_eq!(advance_heartbeats(&mut claims, &alive, 5_000), 1);
         assert_eq!(claims.claims.get("T-1-1").unwrap().heartbeat_at, 5_000);
         assert_eq!(claims.claims.get("T-1-2").unwrap().heartbeat_at, 100);
@@ -2473,14 +2425,14 @@ mod tests {
             running_claim("T-1-1", "r-aaaa", 1, now - 30_000),
             running_claim("T-1-2", "r-bbbb", 1, now - 30_000),
         ]);
-        // 两条会话都不在 session.list 快照里（RT 重启后 worker 会话必然消失）
+        // 两条执行体都不在 exec.list 快照里（RT 重启后执行体必然消失）
         let evs =
-            close_ended_or_missing(&mut claims, &[ro.clone(), wr], &HashMap::new(), "ws-a", now);
+            close_ended_or_missing(&mut claims, &[ro.clone(), wr], &HashSet::new(), "ws-a", now);
         assert_eq!(evs.len(), 2);
         assert_eq!(claims.claims["T-1-1"].state, "lost");
         assert_eq!(claims.claims["T-1-2"].state, "failed");
         assert!(claims.claims["T-1-1"].error.is_empty());
-        assert!(claims.claims["T-1-2"].error.contains("不存在"));
+        assert!(claims.claims["T-1-2"].error.contains("没写结果"));
         assert!(evs.iter().any(|e| e.kind == "task.lost"));
         assert!(evs.iter().any(|e| e.kind == "task.failed"));
         // lost 不挡重排（规则 4 只看 running）
@@ -2498,12 +2450,12 @@ mod tests {
             close_ended_or_missing(
                 &mut claims,
                 std::slice::from_ref(&t),
-                &HashMap::new(),
+                &HashSet::new(),
                 "ws-a",
                 now
             )
             .is_empty(),
-            "刚领取的 claim（会话还没出现在快照）不能判丢"
+            "刚领取的 claim（执行体还没出现在快照）不能判丢"
         );
         assert_eq!(claims.claims["T-1-1"].state, "running");
         // 过保护窗仍未出现 → 写类 failed
@@ -2511,15 +2463,16 @@ mod tests {
         let evs = close_ended_or_missing(
             &mut claims,
             std::slice::from_ref(&t),
-            &HashMap::new(),
+            &HashSet::new(),
             "ws-a",
             later,
         );
         assert_eq!(evs.len(), 1);
         assert_eq!(claims.claims["T-1-1"].state, "failed");
-        // 会话活着（running/waiting_*）：不动
+        // 执行体活着（在 exec.list 里）：不动
         let mut alive = claims_with(vec![running_claim("T-2-1", "r-cccc", 1, now - 30_000)]);
-        let st = states(&[("sess_x", "waiting_permission")]);
+        let mut st = HashSet::new();
+        st.insert("r-cccc".to_string());
         assert!(close_ended_or_missing(
             &mut alive,
             &[task("T-2-1", "I-2", "workspace")],
@@ -2529,16 +2482,15 @@ mod tests {
         )
         .is_empty());
         assert_eq!(alive.claims["T-2-1"].state, "running");
-        // 会话存在但已 idle（跑完没写结果）：同一套处置
-        let st_idle = states(&[("sess_x", "idle")]);
+        // 执行体跑完消失但没写结果：同一套处置
         let evs = close_ended_or_missing(
             &mut alive,
             &[task("T-2-1", "I-2", "workspace")],
-            &st_idle,
+            &HashSet::new(),
             "ws-a",
             now,
         );
         assert_eq!(evs.len(), 1);
-        assert!(evs[0].text.contains("已结束"));
+        assert!(evs[0].text.contains("没写结果"));
     }
 }

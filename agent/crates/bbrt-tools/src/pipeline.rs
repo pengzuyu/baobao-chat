@@ -116,6 +116,8 @@ impl PipelineExecutor {
             approval_write_roots: Vec::new(),
             // 系统临时目录写免审批（2026-12-21）：由装配层显式开启（ToolsConfig）
             temp_write_exempt: config.temp_write_exempt,
+            // 工作台会话永远零拦截=false（审批靠 gate；只有自研 executor 传 true）
+            unrestricted: false,
         };
         // MCP 来源注入（连接期发现 → register_mcp_tools；D26 OQ-3 收口：构造
         // 与 reload_mcp 热重建共用同一注册函数）
@@ -451,7 +453,7 @@ fn user_cancel_summary(r: &ExitResult) -> String {
 /// run_command 可取消同步执行（子 agent 路径：tools.execute 直达这里）：
 /// DetachedCommand 分片轮询（100ms）——超时口径对齐同步 launcher
 /// （DEFAULT_TIMEOUT_SECS→8023）、资源超限→8022、用户停止→8002 提前收口
-fn run_command_cancellable(
+pub(crate) fn run_command_cancellable(
     env: &ExecEnv,
     args: &Value,
     call: &ToolInvocation,
@@ -1006,6 +1008,7 @@ impl ToolExecutor for PipelineExecutor {
                         self.config.evolution_dir.as_deref(),
                         self.config.store.as_ref(),
                         &call.session_id,
+                        None,
                         &args,
                     ),
                     // v5 补丁（契约 §11/§14）：到点提醒（壳读 followups.json 起

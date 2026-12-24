@@ -541,6 +541,18 @@ pub(crate) fn alt_base_url(base: &str) -> Option<String> {
     })
 }
 
+impl AigwClient {
+    /// 可取消的单次流式请求（D57 v6 executor 用）：**不内置重试**——重试策略归
+    /// 调用方（它要看得到失败次数与原因），只把取消旗交给传输层，流读期间置位即断。
+    pub fn chat_cancellable(
+        &self,
+        req: &ChatRequest,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Stream, AigwError> {
+        self.send(req, Some(&cancel), None)
+    }
+}
+
 impl ChatClient for AigwClient {
     fn chat(&self, req: &ChatRequest) -> Result<Stream, AigwError> {
         let mut retries_used = 0u32;

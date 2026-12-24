@@ -1221,6 +1221,38 @@ pub enum HostToRuntime {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+
+    // -- D57 v6 §5 执行侧自研 executor（2026-12-23）：与工作台会话完全无关的
+    //    另一条执行通道。不建会话行、不写 WAL、无审批——一个 runId 一个执行体 --
+    /// 起一个执行体（REQ→exec.started；成功后再起线程跑循环）
+    #[serde(rename = "exec.start", rename_all = "camelCase")]
+    ExecStart {
+        /// 本次运行的 id（壳生成：r-<hex>；claims.json 里就记它）
+        run_id: String,
+        /// 任务号（project_task_finish 校验用）
+        task_id: String,
+        /// 工作目录：项目根或派发时代建的隔离工作树
+        workspace: String,
+        /// 首条消息（任务书；壳侧 `worker_first_message` 生成）
+        text: String,
+        /// 模型直达引用；缺省=本地默认模型
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// 步数上限（缺省 30，夹 1..=200）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_steps: Option<u32>,
+        /// 时间上限（分钟；缺省 30）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_minutes: Option<u32>,
+    },
+
+    /// 停一个执行体（REQ→exec.cancelled；取消旗置位，run_command 杀子进程）
+    #[serde(rename = "exec.cancel", rename_all = "camelCase")]
+    ExecCancel { run_id: String },
+
+    /// 列正在跑的 runId（REQ→exec.list.result；壳据此判 claim 死活）
+    #[serde(rename = "exec.list")]
+    ExecList,
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,6 +1742,31 @@ pub enum RuntimeToHost {
         run_id: String,
         #[serde(default)]
         items: Vec<HistoryItem>,
+    },
+
+    // -- D57 v6 §5 执行侧自研 executor（2026-12-23） --
+    /// exec.start 回执（成功已起线程；失败走 Error 8002/8014）
+    #[serde(rename = "exec.started", rename_all = "camelCase")]
+    ExecStarted { run_id: String },
+
+    /// exec.cancel 回执（未找到该 run 也回 ok=false，不报错）
+    #[serde(rename = "exec.cancelled", rename_all = "camelCase")]
+    ExecCancelled { run_id: String, ok: bool },
+
+    /// exec.list 回执（运行中 runId）
+    #[serde(rename = "exec.list.result", rename_all = "camelCase")]
+    ExecListResult {
+        #[serde(default)]
+        runs: Vec<String>,
+    },
+
+    /// 执行事件（UNT；kind=started|step|tool|note|finish|error|heartbeat）
+    #[serde(rename = "exec.event", rename_all = "camelCase")]
+    ExecEvent {
+        run_id: String,
+        kind: String,
+        #[serde(default)]
+        payload: Value,
     },
 }
 

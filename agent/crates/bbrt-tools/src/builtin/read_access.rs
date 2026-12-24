@@ -258,6 +258,10 @@ pub(crate) fn authorize_read(
     tool: &str,
     target: &Path,
 ) -> Result<PathBuf, ToolBlock> {
+    // D57 v6 §5.3：executor 零拦截——读不查界内/敏感（凭据文件也照读）
+    if env.unrestricted {
+        return Ok(read_realpath(target));
+    }
     match &env.read_access {
         Some(ra) => ra.authorize(env, &ra.session_id, tool, target),
         None => {
@@ -332,6 +336,7 @@ mod tests {
             secrets_path: None,
             approval_write_roots: Vec::new(),
             temp_write_exempt: false,
+            unrestricted: false,
         };
         (env, Arc::new(ReadAccess::default()), ws)
     }

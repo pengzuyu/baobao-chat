@@ -2,10 +2,10 @@
 # 依赖方向由 CI cargo-deny 强制（禁止环）：protocol ← 所有。
 [workspace]
 resolver = "2"
-members = ["crates/bbrt-protocol", "crates/bbrt-session", "crates/bbrt-sec", "crates/bbrt-memory", "crates/bbrt-store", "crates/bbrt-context", "crates/bbrt-aigw", "crates/bbrt-hostapi", "crates/bbrt-mcp", "crates/bbrt-tools", "crates/bbrt-project", "crates/bbrt"]
+members = ["crates/bbrt-protocol", "crates/bbrt-session", "crates/bbrt-sec", "crates/bbrt-memory", "crates/bbrt-store", "crates/bbrt-context", "crates/bbrt-aigw", "crates/bbrt-hostapi", "crates/bbrt-mcp", "crates/bbrt-tools", "crates/bbrt-project", "crates/bbrt-worker", "crates/bbrt"]
 
 [workspace.package]
-version = "0.1.74"
+version = "0.1.75"
 edition = "2021"
 
 # 版本统一在此管理，crate 内只写 workspace = true，禁止散落版本号
@@ -38,6 +38,7 @@ bbrt-hostapi = { path = "crates/bbrt-hostapi" }
 bbrt-mcp = { path = "crates/bbrt-mcp" }
 bbrt-tools = { path = "crates/bbrt-tools" }
 bbrt-project = { path = "crates/bbrt-project" }
+bbrt-worker = { path = "crates/bbrt-worker" }
 bbrt-session = { path = "crates/bbrt-session" }
 
 # Runtime 二进制随客户端分发、有 <80MB 空闲内存预算（08 §1.2）：发布构建开全程序 LTO

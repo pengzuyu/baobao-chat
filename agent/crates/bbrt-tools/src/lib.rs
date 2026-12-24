@@ -19,6 +19,7 @@
 
 pub mod builtin;
 pub mod config;
+pub mod exec;
 pub mod pipeline;
 pub mod registry;
 pub mod whitelist;
