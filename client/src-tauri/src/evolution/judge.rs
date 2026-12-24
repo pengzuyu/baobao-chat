@@ -523,12 +523,9 @@ impl Runtime {
             }
             "tool.result" => {
                 let name = p["name"].as_str().unwrap_or("");
-                let ok = p["ok"].as_bool().unwrap_or_else(|| {
-                    p["error"]
-                        .as_str()
-                        .map(|e| e.is_empty())
-                        .unwrap_or(true)
-                });
+                let ok = p["ok"]
+                    .as_bool()
+                    .unwrap_or_else(|| p["error"].as_str().map(|e| e.is_empty()).unwrap_or(true));
                 let excerpt = p["result"]
                     .as_str()
                     .or_else(|| p["output"].as_str())
@@ -538,7 +535,10 @@ impl Runtime {
             }
             "stream.delta" => {
                 let ch = p["channel"].as_str().unwrap_or("text");
-                let d = p["text"].as_str().or_else(|| p["delta"].as_str()).unwrap_or("");
+                let d = p["text"]
+                    .as_str()
+                    .or_else(|| p["delta"].as_str())
+                    .unwrap_or("");
                 self.digest.on_delta(sid, ch, d);
             }
             "stream.done" => {
@@ -607,9 +607,7 @@ impl Runtime {
                     }
                     _ => {
                         // 发不出去（会话已 end / RT 忙）：留到下一 tick，不记已注入
-                        crate::hlog!(
-                            "[bbc-evolution] 事项 {id} 的 nextStep 注入未成功，下轮再试"
-                        );
+                        crate::hlog!("[bbc-evolution] 事项 {id} 的 nextStep 注入未成功，下轮再试");
                     }
                 }
             }
@@ -718,17 +716,21 @@ impl Runtime {
         );
         match rep {
             Ok(v) if v["type"] != "error" => {
-                self.judge_pending
-                    .lock()
-                    .unwrap()
-                    .push((ws_id.to_string(), entry.issue_id.clone(), run_id.clone()));
+                self.judge_pending.lock().unwrap().push((
+                    ws_id.to_string(),
+                    entry.issue_id.clone(),
+                    run_id.clone(),
+                ));
                 let mut e = entry.clone();
                 e.last_judge_at = Some(now);
                 e.updated_at = now;
                 let mut map = sessions;
                 map.insert(e.issue_id.clone(), e);
                 let _ = write_sessions(dir, &map);
-                crate::hlog!("[bbc-evolution] 事项 {} 判定轮已起（{run_id}）", entry.issue_id);
+                crate::hlog!(
+                    "[bbc-evolution] 事项 {} 判定轮已起（{run_id}）",
+                    entry.issue_id
+                );
             }
             other => crate::hlog!(
                 "[bbc-evolution] 事项 {} 判定轮起不来：{:?}",
@@ -773,7 +775,9 @@ impl Runtime {
                 }
             };
             let issues = workers::read_issues(dir);
-            let Some(issue) = issues.iter().find(|i| i["id"].as_str() == Some(issue_id.as_str()))
+            let Some(issue) = issues
+                .iter()
+                .find(|i| i["id"].as_str() == Some(issue_id.as_str()))
             else {
                 continue;
             };

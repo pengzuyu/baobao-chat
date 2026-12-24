@@ -131,6 +131,8 @@ export interface IssueVM {
   progress: IssueProgress;
   summary: string;
   nextStep: string;
+  /** D57 v7：事项会话 id（空=还没派发，不出「看过程」入口） */
+  sessionId: string;
   refs: {
     opportunityId?: string;
     proposalId?: string;
@@ -205,6 +207,7 @@ export function vmFromProjectIssue(i: ProjectIssue): IssueVM {
     progress: pipelineOfStage(stage),
     summary: str(i.summary),
     nextStep: str(i.nextStep),
+    sessionId: str(i.sessionId),
     refs: {
       opportunityId: i.links?.opportunityId ?? undefined,
       proposalId: i.links?.proposalId ?? undefined,
@@ -253,6 +256,7 @@ export function vmFromIssueView(v: IssueView): IssueVM {
     },
     summary: v.summary,
     nextStep: v.nextAction,
+    sessionId: '',
     refs: {
       opportunityId: v.refs?.opportunityId,
       proposalId: v.refs?.proposalId,

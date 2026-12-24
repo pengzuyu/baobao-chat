@@ -54,7 +54,13 @@ const BACKOFF_CAP_MS: i64 = 7 * 86_400 * 1000;
 /// 遗留 running / 恢复（resume）：合并补跑 / 安排唤醒的延迟
 const STALE_RUNNING_MS: i64 = 60_000;
 const RESUME_DELAY_MS: i64 = 5 * 60_000;
-const TICK_MAX_MS: u64 = 60_000;
+/// 空闲兜底上限：没有执行体在跑、也没有任何待办时，最多睡这么久再看一眼。
+/// 用户口径（24h 跑、慢一点没关系）：60s → 5min——空转一次只是读几个小 JSON、
+/// 比时间戳，没必要每分钟醒；一天做不了几个决策，节拍本来就在小时级。
+const TICK_IDLE_MAX_MS: u64 = 300_000;
+/// 有待办（排队任务 / 待派事项 / 待消费回报 / 待跑判定 / 巡检预筛在跑）时的上限：
+/// 比空闲紧一档，让「建完任务 → 开跑」「worker 收口 → 助手接手」不至于等满 5 分钟
+const TICK_BUSY_MAX_MS: u64 = 30_000;
 /// settle 无 roundEnd 的文案
 const NO_FINISH_SUMMARY: &str = "负责人未调用 evolution_finish_round（可能超时/中断）";
 const TIMEOUT_REASON: &str = "超过本轮时间预算，已中断";
@@ -298,6 +304,9 @@ pub struct Runtime {
     digest: judge::DigestBook,
     /// D57 v7 §4.3：已起、尚未消费的判定轮（ws-id, issueId, runId）
     judge_pending: Mutex<Vec<(String, String, String)>>,
+    /// 上一个 tick 是否留下待办（排队任务/待派事项/待消化回报/待跑判定/预筛在跑）：
+    /// 有则 tick 收紧到 TICK_BUSY_MAX_MS，没有才允许睡满 TICK_IDLE_MAX_MS
+    pending_work: std::sync::atomic::AtomicBool,
 }
 
 impl Runtime {
@@ -327,6 +336,7 @@ impl Runtime {
             probe_running: Mutex::new(std::collections::HashSet::new()),
             digest: judge::DigestBook::new(),
             judge_pending: Mutex::new(Vec::new()),
+            pending_work: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -408,9 +418,17 @@ impl Runtime {
             .filter(|p| p.status == "sleeping" && p.enabled)
             .filter_map(|p| p.next_wakeup.as_ref().and_then(|w| w.at))
             .min();
+        let cap = if self
+            .pending_work
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            TICK_BUSY_MAX_MS
+        } else {
+            TICK_IDLE_MAX_MS
+        };
         match next {
-            Some(ms) => (ms - now).clamp(1_000, TICK_MAX_MS as i64) as u64,
-            None => TICK_MAX_MS,
+            Some(ms) => (ms - now).clamp(1_000, cap as i64) as u64,
+            None => cap,
         }
     }
 
@@ -426,7 +444,7 @@ impl Runtime {
         // v5 §11：先排到点的定时汇报（与任务结果同一条轻回合通道；本 tick 就能起）
         self.scan_followups(now);
         // D57 v7 §5.2：先把该开跑的事项卡派出去（建 worktree + 起会话），再处理收口的
-        self.run_issue_dispatch(host);
+        let mut pending = self.run_issue_dispatch(host);
         // D57 v7 §4.5：判定改了 nextStep → 下一轮开跑前注入 `[事项状态]` 块
         self.inject_next_steps(host);
         // D57 v7 §4：事项会话在本 tick 前收口的 → 起判定轮（零会话、一次 chat）
@@ -669,7 +687,15 @@ impl Runtime {
             }
         }
         // v5：任务队列自动领取 + worker 执行管理（合约 §7；与上面轮调度互不干扰）
-        self.worker_tick(host, awake, now);
+        let queued = self.worker_tick(host, awake, now);
+        pending = pending
+            || queued
+            || !self.pending_reports.lock().unwrap().is_empty()
+            || !self.pending_worker_reports.lock().unwrap().is_empty()
+            || !self.judge_pending.lock().unwrap().is_empty()
+            || !self.probe_running.lock().unwrap().is_empty();
+        self.pending_work
+            .store(pending, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// v5：把一批任务结果登记成「待助手消化」（下一轮 tick 起轻回合）
@@ -1659,6 +1685,25 @@ impl Runtime {
     /// RT 事件旁路（lib.rs emit 闭包；仅 activeSessionId 匹配）
     pub fn dispatch(&self, payload: &Value) {
         let ty = payload["type"].as_str().unwrap_or("");
+        // 项目工具改动了队列/事项（建任务、建事项、改卡、加要求、停任务、约汇报）→
+        // 立刻叫醒调度线程，不等兜底周期（空闲期最长 5 分钟）
+        if ty == "tool.result" {
+            let name = payload["name"].as_str().unwrap_or("");
+            if matches!(
+                name,
+                "project_task_create"
+                    | "project_task_cancel"
+                    | "project_task_stop"
+                    | "project_issue_create"
+                    | "project_issue_update"
+                    | "project_issue_merge"
+                    | "project_issue_split"
+                    | "project_requirement_add"
+                    | "project_followup_set"
+            ) {
+                self.store.notify();
+            }
+        }
         match ty {
             "session.state" | "session.ended" => {
                 let sid = payload["session_id"].as_str().unwrap_or("");
@@ -2976,6 +3021,19 @@ mod tests {
         let r = rt.store.round_by_id("ws-v", "er-v4").unwrap();
         assert_eq!(r.new_opportunities, 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// v8：tick 间隔两档——彻底空闲睡满 5 分钟，有待办收紧到 30 秒
+    #[test]
+    fn wait_ms_idles_5min_and_tightens_to_30s_with_pending_work() {
+        let rt = Runtime::new_for_test();
+        assert_eq!(rt.wait_ms(), TICK_IDLE_MAX_MS);
+        rt.pending_work
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rt.wait_ms(), TICK_BUSY_MAX_MS);
+        rt.pending_work
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(rt.wait_ms(), TICK_IDLE_MAX_MS);
     }
 
     /// v2 §3.1：并发闸——max=1 时第二个到期项目进 queue 不起；project_tree_changed 只看顶层+一层

@@ -1054,7 +1054,7 @@ impl Runtime {
 
     /// 每个 evolution tick 调一次：心跳 → 消费结果 → 会话对账/判丢 → 领取 → 起 worker
     /// `awake`=清醒时钟（claim 心跳/租约/卡住判定）；`wall`=墙钟（事件时间、绝对时刻）
-    pub fn worker_tick(&self, host: &AgentHost, awake: i64, _wall: i64) {
+    pub fn worker_tick(&self, host: &AgentHost, awake: i64, _wall: i64) -> bool {
         let now = awake;
         let mut ctxs: Vec<ProjectCtx> = Vec::new();
         for p in self.store.all() {
@@ -1078,7 +1078,7 @@ impl Runtime {
             });
         }
         if ctxs.is_empty() {
-            return;
+            return false;
         }
         // D57 v6 §5：判活改看执行体（`exec.list`）——执行侧不再建会话
         let alive = running_execs(host);
@@ -1148,6 +1148,9 @@ impl Runtime {
         }
 
         // pass 2：领取（受全局并发约束）
+        // 有任务暂时领不到（并发满/依赖未满足/失败冷却中）时回传 true，
+        // 让 tick 保持 30s 节奏，而不是睡满空闲上限
+        let mut pending = false;
         // 公平：每轮从轮转起点开始遍历项目，且单项目每 tick 领取不超过
         // max(1, 全局上限 / 活跃项目数)——否则任务多的项目会把槽位一次占满，
         // 别的项目饿死（多项目都用同一个模型配额，饿死的观感是「这个项目不动」）
@@ -1231,6 +1234,9 @@ impl Runtime {
                     crate::hlog!("[bbc-evolution] 写 claims.json 失败：{e}");
                 }
             }
+            if pick_task(&ctx.tasks, &issue_states, &ctx.claims, now).is_some() {
+                pending = true;
+            }
         }
         // v5：在跑的 worker 数（>0 时 tick 收紧到 5s）
         let active = ctxs
@@ -1239,6 +1245,7 @@ impl Runtime {
             .filter(|c| c.state == "running" && alive.contains(&c.session_id))
             .count();
         self.set_workers_running(active);
+        pending
     }
 
     /// §11：到点的定时汇报 → 与任务结果同一条轻回合通道（项目暂停/未启用不起、不标记，
@@ -1408,6 +1415,8 @@ impl Runtime {
         let tasks = read_tasks(&dir);
         let claims = read_claims(&dir);
         let mut out: Vec<Value> = Vec::new();
+        // 事项会话映射（一个项目一份，循环外读一次）
+        let sess = super::judge::read_sessions(&dir);
         for issue in read_issues(&dir) {
             let iid = issue["id"].as_str().unwrap_or("").to_string();
             let mut rows: Vec<Value> = Vec::new();
@@ -1443,6 +1452,16 @@ impl Runtime {
                 m.insert("tasks".into(), json!(rows));
                 m.insert("claims".into(), json!(claim_rows));
                 m.insert("running".into(), Value::Object(running));
+                // D57 v7 §8：事项会话 id（`sessions.json` 壳拥有）——前端据此出
+                // 「看过程」入口。事项会话不在左栏（origin=project-issue），
+                // 不给这个口子用户就拿不到过程。
+                m.insert(
+                    "sessionId".into(),
+                    match sess.get(&iid) {
+                        Some(e) if !e.session_id.is_empty() => json!(e.session_id),
+                        _ => Value::Null,
+                    },
+                );
             }
             out.push(obj);
         }

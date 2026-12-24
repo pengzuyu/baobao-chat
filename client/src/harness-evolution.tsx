@@ -246,6 +246,8 @@ type V5Issue = {
   links: Record<string, unknown>;
   tasks: { id: string; issueId: string; kind: string; goal: string; status: string }[];
   claims: { taskId: string; runId: string; state: string; worker?: string }[];
+  /** D57 v7：事项会话 id（null=还没派发） */
+  sessionId?: string | null;
   createdAt: number;
   updatedAt: number;
 };
@@ -265,6 +267,7 @@ function projectIssuesFor(): V5Issue[] {
         updatedAt: NOW,
       },
       links: { decisionIds: ['D-001'], opportunityId: 'O-001' },
+      sessionId: 'sess-issue-D001',
       tasks: [], claims: [], createdAt: NOW, updatedAt: NOW + 3,
     },
     {
@@ -1143,6 +1146,9 @@ function Harness() {
       await waitFor(() => document.querySelector('[data-testid="evolution-zone-awaiting"]') !== null, 8000);
       await waitFor(() => !!document.querySelector('[data-testid="evolution-issue-run-D-001"]'), 8000);
       check('S17a 正常态：事项带 runState 三维标（project_issues 数据源）', !!document.querySelector('[data-testid="evolution-issue-run-D-001"]'));
+      // D57 v7：事项会话不在左栏 → 有 sessionId 的事项才出「看过程」入口（S20 段）
+      check('S20a 已派发事项出「看过程」（sessionId 在位）', !!document.querySelector('[data-testid="evolution-issue-process-D-001"]'));
+      check('S20b 未派发事项不出「看过程」', !document.querySelector('[data-testid="evolution-issue-process-O-001"]'));
       projectIssuesFail = true;
       emit('evolution://event', { kind: 'round_finished', projectId: 'ws-1' });
       await waitFor(() => !document.querySelector('[data-testid="evolution-issue-run-D-001"]'), 12000);

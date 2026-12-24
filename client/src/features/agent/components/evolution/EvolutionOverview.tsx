@@ -17,7 +17,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Checkbox, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
 import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { Check, ChevronDown, ChevronRight, Pause, Play, Power, Send, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Send, Zap } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
 import { useAgentStore } from '../../store/agent';
@@ -412,6 +413,7 @@ function IssueCard({ workspaceId, vm, busy, selectable, selected, onToggleSelect
   onV5: (a: IssueV5Action) => void;
 }) {
   const { token } = theme.useToken();
+  const navigate = useNavigate();
   const lines = useRecentProgress(workspaceId, vm.runningTaskId);
   return (
     <div
@@ -450,7 +452,19 @@ function IssueCard({ workspaceId, vm, busy, selectable, selected, onToggleSelect
         <Typography.Text style={{ fontSize: 12, color: token.colorTextSecondary, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: vm.nextStep }} data-testid={`evolution-issue-next-${vm.id}`}>
           {vm.nextStep || '—'}
         </Typography.Text>
-        <div style={{ flexShrink: 0 }}>
+        <div style={{ flexShrink: 0, display: 'flex', gap: 4, alignItems: 'center' }}>
+          {/* D57 v7：事项会话不进左栏（origin=project-issue），这是它的唯一入口 */}
+          {vm.sessionId ? (
+            <Button
+              size="small"
+              variant="secondary"
+              data-testid={`evolution-issue-process-${vm.id}`}
+              onClick={() => navigate(`/agent/s/${vm.sessionId}`)}
+            >
+              <MonitorPlay size={13} style={{ marginRight: 4 }} />
+              看过程
+            </Button>
+          ) : null}
           <IssueActionBar vm={vm} busy={busy} onAction={onAction} onV5={onV5} />
         </div>
       </div>

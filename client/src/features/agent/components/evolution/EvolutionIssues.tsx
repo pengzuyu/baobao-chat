@@ -11,7 +11,8 @@
 
 import { useMemo, useState } from 'react';
 import { Alert, Input, Modal, Segmented, Space, Switch, Tag, Typography, message, theme } from 'antd';
-import { Search } from 'lucide-react';
+import { MonitorPlay, Search } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { Button } from '../../../../shared/ui/Button';
 import {
   projectIssueClose,
@@ -81,6 +82,7 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
   onOpenProposal: (id: string) => void;
 }) {
   const { token } = theme.useToken();
+  const navigate = useNavigate();
   const [stage, setStage] = useState<StageFilter>('all');
   const [priority, setPriority] = useState<PriorityFilter>('all');
   const [keyword, setKeyword] = useState('');
@@ -195,6 +197,21 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
             {vm.outcomeText ? <Tag color={vm.outcomeColor} style={{ marginInlineEnd: 0, fontSize: 11 }}>{vm.outcomeText}</Tag> : null}
           </Space>
           <RowActions vm={vm} busy={busy} onAct={(a) => void sendDirective(vm, a)} />
+          {/* D57 v7：事项会话不进左栏，列表行给一个直达「看过程」的口子 */}
+          {vm.sessionId ? (
+            <Button
+              size="small"
+              variant="secondary"
+              data-testid={`evolution-all-process-${vm.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                navigate(`/agent/s/${vm.sessionId}`);
+              }}
+            >
+              <MonitorPlay size={13} style={{ marginRight: 4 }} />
+              看过程
+            </Button>
+          ) : null}
         </div>
         <div style={{ display: 'flex', gap: 8, marginTop: 4, alignItems: 'baseline' }}>
           <Typography.Text style={{ fontSize: 12, color: token.colorTextSecondary, flex: 1, minWidth: 0 }} ellipsis={{ tooltip: vm.nextStep }} data-testid={`evolution-all-next-${vm.id}`}>

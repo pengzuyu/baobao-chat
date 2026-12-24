@@ -8,7 +8,8 @@
 
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Alert, Drawer, Space, Spin, Tag, Typography } from 'antd';
-import { CheckSquare, CircleDashed, RefreshCw, Square } from 'lucide-react';
+import { CheckSquare, CircleDashed, MonitorPlay, RefreshCw, Square } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { Button } from '../../../../shared/ui/Button';
 import {
   projectWorkerRecent,
@@ -49,6 +50,7 @@ export function EvolutionIssueDrawer({ workspaceId, issue, busy, onClose, onActi
   onOpenProposal: (proposalId: string) => void;
   onOpenTab: () => void;
 }) {
+  const navigate = useNavigate();
   const [lines, setLines] = useState<ProjectProgressLine[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,6 +93,18 @@ export function EvolutionIssueDrawer({ workspaceId, issue, busy, onClose, onActi
             <span>{issue.title}</span>
             <Tag style={{ marginInlineEnd: 0 }}>{issue.id}</Tag>
             <Tag color={issue.stageColor} style={{ marginInlineEnd: 0 }}>{issue.stageText}</Tag>
+            {/* D57 v7：事项会话不在左栏（origin=project-issue），这里是它的唯一入口 */}
+            {issue.sessionId ? (
+              <Button
+                size="small"
+                variant="secondary"
+                data-testid={`evolution-issue-process-${issue.id}`}
+                onClick={() => navigate(`/agent/s/${issue.sessionId}`)}
+              >
+                <MonitorPlay size={13} style={{ marginRight: 4 }} />
+                看过程
+              </Button>
+            ) : null}
           </Space>
         ) : ''
       }

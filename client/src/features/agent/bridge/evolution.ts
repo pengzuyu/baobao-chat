@@ -754,6 +754,8 @@ export interface ProjectIssue {
   updatedAt?: number;
   tasks?: ProjectTask[];
   claims?: ProjectClaim[];
+  /** D57 v7 §5.2：事项会话 id（null=还没派发）——「看过程」入口用 */
+  sessionId?: string | null;
 }
 
 /** 精简快照（契约 §8/§9：前端轮询/刷新用） */

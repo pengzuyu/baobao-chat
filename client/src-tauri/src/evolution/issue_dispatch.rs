@@ -18,10 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::judge::{self, write_sessions, IssueSession};
+use super::now_ms;
 use super::workers::{read_issues, write_issue};
 use super::Runtime;
 use crate::agent_bridge::AgentHost;
-use super::now_ms;
 
 /// 同一事项两次派发之间的冷却（避免建会话失败后每 tick 重试）
 const DISPATCH_COOLDOWN_MS: i64 = 60_000;
@@ -55,8 +55,10 @@ fn should_dispatch(issue: &Value, entry: Option<&IssueSession>, now: i64) -> boo
 
 impl Runtime {
     /// tick 入口：逐项目把该开跑的事项卡派出去（幂等，失败下一轮再来）
-    pub(crate) fn run_issue_dispatch(&self, host: &AgentHost) {
+    pub(crate) fn run_issue_dispatch(&self, host: &AgentHost) -> bool {
         let projects = self.store.all();
+        // 有卡该开跑（本轮没派成也算）就回传 true，让 tick 保持 30s 节奏而不是睡满空闲上限
+        let mut pending = false;
         for p in projects {
             if !p.enabled || p.workspace_path.trim().is_empty() {
                 continue;
@@ -85,6 +87,8 @@ impl Runtime {
                         continue;
                     }
                 }
+                // 本 tick 有卡该开跑：即便派发失败（已记冷却）也让 tick 收紧一档
+                pending = true;
                 if let Err(e) = self.dispatch_issue(host, &p, &dir, card) {
                     crate::hlog!(
                         "[bbc-evolution] 事项 {} 派发失败：{e}",
@@ -101,6 +105,7 @@ impl Runtime {
                 }
             }
         }
+        pending
     }
 
     /// 单个事项：建/复用 worktree → 起会话 → 落映射 → 置 running → 发首条消息
@@ -243,7 +248,13 @@ fn issue_body(card: &Value) -> String {
 fn safe_segment(raw: &str) -> String {
     let s: String = raw
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     if s.is_empty() {
         "issue".into()
@@ -311,8 +322,16 @@ mod tests {
         assert!(should_dispatch(&card("idle", "received"), None, now));
         assert!(should_dispatch(&card("unknown", "implementing"), None, now));
         // 已在跑 / 等决策 / 停了 / 终态，都不派
-        assert!(!should_dispatch(&card("running", "implementing"), None, now));
-        assert!(!should_dispatch(&card("waiting_decision", "implementing"), None, now));
+        assert!(!should_dispatch(
+            &card("running", "implementing"),
+            None,
+            now
+        ));
+        assert!(!should_dispatch(
+            &card("waiting_decision", "implementing"),
+            None,
+            now
+        ));
         assert!(!should_dispatch(&card("paused", "implementing"), None, now));
         assert!(!should_dispatch(&card("idle", "done"), None, now));
         assert!(!should_dispatch(&card("idle", "cancelled"), None, now));
