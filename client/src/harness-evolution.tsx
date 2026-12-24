@@ -529,8 +529,33 @@ function Harness() {
       const stepState = (id: string, k: string) => document.querySelector(`[data-testid="evolution-issue-step-${id}-${k}"]`)?.getAttribute('data-state');
       check('S3j 流水线四态 A：D-001 调研=done、方案=current、实施=todo（v5 按 stage 映射）', stepState('D-001', 'research') === 'done' && stepState('D-001', 'plan') === 'current' && stepState('D-001', 'implement') === 'todo', { r: stepState('D-001', 'research'), p: stepState('D-001', 'plan'), i: stepState('D-001', 'implement') });
       check('S3k 流水线四态 B：P-002 调研·方案=done、实施·验证=todo（方案就绪）', stepState('P-002', 'research') === 'done' && stepState('P-002', 'plan') === 'done' && stepState('P-002', 'implement') === 'todo' && stepState('P-002', 'verify') === 'todo', { r: stepState('P-002', 'research'), p: stepState('P-002', 'plan'), i: stepState('P-002', 'implement'), v: stepState('P-002', 'verify') });
-      check('S3l 事项卡：标题 + 一句话现状 + 下一步动作', (document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('热点查询加缓存') && (document.querySelector('[data-testid="evolution-issue-summary-O-001"]')?.textContent ?? '').includes('P99') && (document.querySelector('[data-testid="evolution-issue-next-O-001"]')?.textContent ?? '').includes('技术分析调查中'));
+      check('S3l 紧凑行：标题在行内、摘要/下一步不在行内（细节进抽屉）', (document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('热点查询加缓存') && !(document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '').includes('P99') && !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'), issueText('evolution-issue-O-001').slice(0, 160));
+      check('S3l2 行内优先级标：普通事项也显（中）', issueText('evolution-issue-priority-O-001').includes('中'), issueText('evolution-issue-priority-O-001'));
       check('S3m 最近成果默认折叠', !!document.querySelector('[data-testid="evolution-done-hint"]') && !document.querySelector('[data-testid="evolution-done-toggle"]')?.textContent?.includes('收起'));
+      // v8 排版：三栏（左项目卡栏 / 中与助手对话 / 右项目状态+事项），正在推进与最近成果合并一张卡
+      const rectOf = (sel: string) => document.querySelector(sel)?.getBoundingClientRect() ?? null;
+      const rList = rectOf('[data-testid="evolution-project-list"]');
+      const rChat = rectOf('[data-testid="evolution-chat-col"]');
+      const rRight = rectOf('[data-testid="evolution-right-col"]');
+      check(
+        'S21a 三栏顺序：左项目栏 → 中对话 → 右事项',
+        !!rList && !!rChat && !!rRight && rList.right <= rChat.left + 1 && rChat.right <= rRight.left + 1 && rChat.width > 0 && rRight.width > 0,
+        { list: rList && [rList.left, rList.right], chat: rChat && [rChat.left, rChat.right], right: rRight && [rRight.left, rRight.right] },
+      );
+      check('S21b 左项目栏收窄（≤230px）', !!rList && rList.width <= 230, rList?.width);
+      check('S21c 对话栏不占多：窄于右栏', !!rChat && !!rRight && rChat.width < rRight.width, { chat: rChat?.width, right: rRight?.width });
+      check(
+        'S21d 右栏顶部是项目状态卡（下次运行/暂停）；状态卡在推进卡上方',
+        !!document.querySelector('[data-testid="evolution-right-col"] [data-testid="evolution-status-bar"]') &&
+          (rectOf('[data-testid="evolution-status-bar"]')?.top ?? 1e9) < (rectOf('[data-testid="evolution-zone-active"]')?.top ?? 0) &&
+          (rectOf('[data-testid="evolution-status-bar"]')?.bottom ?? 1e9) <= (rectOf('[data-testid="evolution-zone-awaiting"]')?.top ?? 0),
+        { status: rectOf('[data-testid="evolution-status-bar"]')?.top, awaiting: rectOf('[data-testid="evolution-zone-awaiting"]')?.top },
+      );
+      const board = document.querySelector('[data-testid="evolution-work-board"]');
+      check(
+        'S21e 正在推进与最近成果合在一张卡（同卡两个区）',
+        !!board && !!board.querySelector('[data-testid="evolution-zone-active"]') && !!board.querySelector('[data-testid="evolution-zone-done"]') && !!board.querySelector('[data-testid="evolution-issue-O-001"]'),
+      );
       check('S3g 页签无「计划」（并入全览）', ![...document.querySelectorAll('.ant-tabs-tab')].some((t) => t.textContent?.trim() === '计划'));
       (document.querySelector('[data-testid="evolution-status-pending"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-tab-decisions"]') !== null, 4000);
@@ -767,7 +792,7 @@ function Harness() {
       const barText = document.querySelector('[data-testid="evolution-status-bar"]')?.textContent ?? '';
       check('S13a3 状态条右侧「立即唤醒」「暂停」', barText.includes('立即唤醒') && barText.includes('暂停'), barText.slice(-80));
       const issueCard = document.querySelector('[data-testid="evolution-issue-O-001"]')?.textContent ?? '';
-      check('S13b 事项卡：标题 + problem 首句 + 展开入口', issueCard.includes('热点查询加缓存') && issueCard.includes('热点查询每次都打到数据库') && !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'), issueCard);
+      check('S13b 事项行：标题 + 详情入口（点开抽屉），行内不摆 problem 正文', issueCard.includes('热点查询加缓存') && !issueCard.includes('热点查询每次都打到数据库') && !!document.querySelector('[data-testid="evolution-issue-open-O-001"]'), issueCard.slice(0, 160));
 
       // S16 v5（契约 §2/§5/§9）：三维状态 / nextStep / 最近进展 / 指令钮 / 详情抽屉
       await waitFor(() => !!document.querySelector('[data-testid="evolution-issue-run-I-002"]'), 8000);
@@ -778,17 +803,25 @@ function Harness() {
       );
       const stateI2 = issueText('evolution-issue-state-I-002');
       check('S16b 三维状态 B：I-002「实施中 · 已暂停 · 部分完成」', stateI2.includes('实施中') && stateI2.includes('已暂停') && stateI2.includes('部分完成'), stateI2);
-      check('S16c nextStep 显示在卡上', issueText('evolution-issue-next-O-001').includes('技术分析调查中'), issueText('evolution-issue-next-O-001'));
-      await waitFor(() => document.querySelectorAll('[data-testid^="evolution-issue-progress-O-001-"]').length >= 5, 8000);
-      const cardLines = document.querySelectorAll('[data-testid^="evolution-issue-progress-O-001-"]');
-      check('S16d 事项卡最近进展 5 条（project_worker_recent）', cardLines.length === 5 && (cardLines[0]?.textContent ?? '').includes('已确认历史数据中存在对应记录'), { n: cardLines.length, first: cardLines[0]?.textContent });
+      check('S16c 列表行不摆 nextStep/现状（细节在抽屉里），行内留进度流水线', !issueText('evolution-issue-O-001').includes('技术分析调查中') && !issueText('evolution-issue-O-001').includes('P99') && !!document.querySelector('[data-testid="evolution-issue-pipeline-O-001"]'), issueText('evolution-issue-O-001').slice(0, 160));
+      check('S16d 列表行不拉最近进展（project_worker_recent 只在抽屉）', document.querySelectorAll('[data-testid^="evolution-issue-progress-O-001-"]').length === 0, document.querySelectorAll('[data-testid^="evolution-issue-progress-O-001-"]').length);
+      // v8：指令钮在详情抽屉底部（列表行只留优先级/状态/进度）；先验已暂停事项 I-002 的「恢复」
+      await openIssueDetail('I-002');
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-resume-I-002"]') !== null, 6000);
       check(
-        'S16e 按状态出钮：运行中=暂停/停止任务/补充要求，已暂停=恢复',
+        'S16e 抽屉动作条按状态出钮：已暂停=恢复（无暂停）',
+        !!document.querySelector('[data-testid="evolution-issue-resume-I-002"]') && !document.querySelector('[data-testid="evolution-issue-pause-I-002"]'),
+      );
+      (document.querySelector('.ant-drawer-close') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-drawer"]') === null, SLOW_MS);
+      // 运行中事项 O-001：暂停 / 停止任务 / 补充要求
+      await openIssueDetail('O-001');
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-pause-O-001"]') !== null, 6000);
+      check(
+        'S16e2 抽屉动作条：运行中=暂停/停止任务/补充要求',
         !!document.querySelector('[data-testid="evolution-issue-pause-O-001"]') &&
           !!document.querySelector('[data-testid="evolution-issue-stop-O-001"]') &&
-          !!document.querySelector('[data-testid="evolution-issue-adjust-O-001"]') &&
-          !!document.querySelector('[data-testid="evolution-issue-resume-I-002"]') &&
-          !document.querySelector('[data-testid="evolution-issue-pause-I-002"]'),
+          !!document.querySelector('[data-testid="evolution-issue-adjust-O-001"]'),
       );
       resetCalls();
       (document.querySelector('[data-testid="evolution-issue-pause-O-001"]') as HTMLElement | null)?.click();
@@ -1054,13 +1087,17 @@ function Harness() {
       emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: P_ENABLED });
       await waitFor(() => (document.querySelector('[data-testid="evolution-status-line"]')?.textContent ?? '').includes('下次'), 6000);
 
-      // S14 v3 采纳并实施：计划卡「采纳并实施」→ evolution_implement → implemented 态
-      check('S14a 待定夺提案卡出「采纳并实施」（shaping 的不出）', !!document.querySelector('[data-testid="evolution-implement-P-002"]') && !document.querySelector('[data-testid="evolution-implement-P-001"]'));
+      // S14 v3 采纳并实施（v8：动作钮在事项详情抽屉底部，列表行只留优先级/状态/进度）→ evolution_implement
+      await openIssueDetail('P-002');
+      await waitFor(() => document.querySelector('[data-testid="evolution-implement-P-002"]') !== null, 6000);
+      check('S14a 待定夺提案对应事项：抽屉底部出「采纳并实施」（shaping 的不出）', !!document.querySelector('[data-testid="evolution-implement-P-002"]') && !document.querySelector('[data-testid="evolution-implement-P-001"]'));
       resetCalls();
       (document.querySelector('[data-testid="evolution-implement-P-002"]') as HTMLElement | null)?.click();
       await waitFor(() => callsOf('evolution_implement').length >= 1, 4000);
       const im = callsOf('evolution_implement')[0];
       check('S14b evolution_implement 参数=契约', im?.args.workspaceId === 'ws-1' && im?.args.proposalId === 'P-002', im?.args);
+      (document.querySelector('.ant-drawer-close') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-drawer"]') === null, SLOW_MS);
       // v4：实施完成后事项转 done，落进默认折叠的「最近成果」——展开后再看实施信息
       await waitFor(() => document.querySelector('[data-testid="evolution-done-toggle"]') !== null, 6000);
       (document.querySelector('[data-testid="evolution-done-toggle"]') as HTMLElement | null)?.click();
@@ -1162,7 +1199,7 @@ function Harness() {
         document.querySelector('[data-testid="evolution-zone-awaiting"]')?.textContent?.slice(0, 120),
       );
       check(
-        'S17c 回落视图不出 v5 指令钮/runState 标（v4 壳不接 project_* 命令）',
+        'S17c 回落视图不出 v5 指令钮/runState 标（抽屉底部也不出暂停）',
         !document.querySelector('[data-testid="evolution-issue-run-I-002"]') && !document.querySelector('[data-testid="evolution-issue-pause-D-001"]'),
       );
 

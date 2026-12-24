@@ -1341,3 +1341,55 @@ body.bbc-col-resizing {
   width: 1px;
   background: var(--bbc-gray-3);
 }
+
+/* ─── D57 v8 2026-12-30：项目进化全览三栏排版 ───
+   页面主体 = 左项目卡栏（EvolutionProjectList）/ 中与助手对话 / 右项目状态+事项，
+   全览页签里再分「中对话（定宽 clamp）/ 右事项（flex:1，自己滚）」。
+   为此 Tabs 要撑满剩余高度：tab 条固定在顶，pane 高度 100% 各自滚（同 .agent-dock-tabs
+   的口径）；非全览页签用 .evolution-pane-scroll 自己滚，全览 pane 不滚（右栏内部滚）。 */
+.evolution-tabs {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.evolution-tabs > .ant-tabs-nav {
+  margin: 0;
+  padding: 6px 16px 0;
+  flex-shrink: 0;
+}
+.evolution-tabs > .ant-tabs-content-holder {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.evolution-tabs > .ant-tabs-content-holder > .ant-tabs-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.evolution-tabs .ant-tabs-tabpane {
+  height: 100%;
+  min-height: 0;
+}
+.evolution-pane-scroll {
+  height: 100%;
+  overflow: auto;
+  padding: 12px 20px 20px;
+}
+/* 左栏项目卡：hover 抬一档底色（选中态走内联 token 色） */
+.evo-project-card {
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.evo-project-card:hover {
+  background: rgba(127, 127, 127, 0.08);
+}
+/* 事项紧凑行：hover 提示可点（点标题开详情抽屉） */
+.evo-issue-row {
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.evo-issue-row:hover {
+  border-color: rgba(127, 127, 127, 0.4) !important;
+  background: rgba(127, 127, 127, 0.05);
+}

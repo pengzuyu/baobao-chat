@@ -6,7 +6,7 @@
  * - 非 Tauri（浏览器 dev）显示空态提示
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Alert, Tabs, Typography, message } from 'antd';
 import { Orbit } from 'lucide-react';
@@ -105,23 +105,28 @@ export function EvolutionPage() {
   const pendingCount = currentOfUrl?.decisions.filter((d) => d.status === 'pending').length ?? 0;
   const finalCount = currentOfUrl?.state.proposals.filter((x) => x.status === 'final').length ?? 0;
 
+  // 非页签态（不可用/未选项目/未开启/读取中/失败）也是整块区域：自带内边距与滚动
+  const plain = (node: ReactNode) => (
+    <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '12px 20px 20px' }}>{node}</div>
+  );
+
   const body = () => {
     if (!available) {
-      return (
+      return plain(
         <Alert
           type="info"
           showIcon
           message="项目进化仅在桌面端应用内可用"
           description="浏览器预览不启动本地调度器与负责人会话；请使用 Tauri 桌面端。"
           style={{ maxWidth: 640, margin: '40px auto' }}
-        />
+        />,
       );
     }
     if (listError) {
-      return <Alert type="error" showIcon message={listError} style={{ maxWidth: 640, margin: '40px auto' }} />;
+      return plain(<Alert type="error" showIcon message={listError} style={{ maxWidth: 640, margin: '40px auto' }} />);
     }
     if (!workspaceId) {
-      return (
+      return plain(
         <div style={{ maxWidth: 640, margin: '60px auto', textAlign: 'center' }}>
           <Orbit size={36} style={{ opacity: 0.4 }} />
           <Typography.Title level={5} style={{ marginTop: 12 }}>
@@ -131,14 +136,14 @@ export function EvolutionPage() {
             项目来自工作台左栏登记的项目；开启后负责人会先通读项目建立认知，然后按你设定的倾向自主推进——
             需要你拍板的事会汇总成决策，不会在你没看的地方乱改代码。
           </Typography.Paragraph>
-        </div>
+        </div>,
       );
     }
     // 列表视图（evolution_list 含未开启项目）先于详情：未开启项目的 evolution_get 会报
     // 「项目未开启进化」，开启引导卡只能从列表视图渲染
     const listed = projects.find((x) => x.workspaceId === workspaceId);
     if (listed && (listed.status === 'disabled' || !listed.enabled)) {
-      return (
+      return plain(
         <EvolutionEnableForm
           project={listed}
           onEnabled={() => {
@@ -147,15 +152,15 @@ export function EvolutionPage() {
             void select(listed.workspaceId);
             setTab('overview');
           }}
-        />
+        />,
       );
     }
     if (loading && !currentOfUrl) {
-      return <div style={{ padding: 40 }}><Typography.Text type="secondary">读取项目…</Typography.Text></div>;
+      return plain(<div style={{ padding: 40 }}><Typography.Text type="secondary">读取项目…</Typography.Text></div>);
     }
     if (!currentOfUrl) {
       if (listed) {
-        return (
+        return plain(
           <div style={{ padding: 24 }}>
             <Alert
               type="warning"
@@ -164,15 +169,18 @@ export function EvolutionPage() {
               description="可能磁盘上的进化目录尚未建立，或该项目已被关闭进化；点「重试」再读一次。"
               action={<a onClick={() => void select(workspaceId)}>重试</a>}
             />
-          </div>
+          </div>,
         );
       }
       if (loading && !listed && projects.length === 0) {
-        return <div style={{ padding: 40 }}><Typography.Text type="secondary">读取项目列表…</Typography.Text></div>;
+        return plain(<div style={{ padding: 40 }}><Typography.Text type="secondary">读取项目列表…</Typography.Text></div>);
       }
-      return <Alert type="warning" showIcon message="项目不存在或已被移除" style={{ margin: 24 }} />;
+      return plain(<Alert type="warning" showIcon message="项目不存在或已被移除" style={{ margin: 24 }} />);
     }
     const current = currentOfUrl;
+
+    // 非全览页签都是「满高容器 + 自己滚」：.evolution-pane-scroll（global.css）
+    const sc = (node: ReactNode) => <div className="evolution-pane-scroll">{node}</div>;
 
     const items = [
       {
@@ -214,7 +222,7 @@ export function EvolutionPage() {
       {
         key: 'proposals',
         label: `提案${finalCount ? ` · ${finalCount}` : ''}`,
-        children: (
+        children: sc(
           <EvolutionProposals
             detail={current}
             openProposalId={proposalParam}
@@ -224,17 +232,18 @@ export function EvolutionPage() {
               setSearchParams(next);
               window.dispatchEvent(new CustomEvent('evolution:prefill', { detail: prefill }));
             }}
-          />
+          />,
         ),
       },
-      { key: 'decisions', label: `决策${pendingCount ? ` · ${pendingCount}` : ''}`, children: <EvolutionDecisions detail={current} /> },
-      { key: 'agents', label: 'Agent 团队', children: <EvolutionAgents detail={current} /> },
-      { key: 'rounds', label: '进化记录', children: <EvolutionRounds detail={current} /> },
-      { key: 'knowledge', label: '项目知识', children: <EvolutionKnowledge detail={current} /> },
-      { key: 'settings', label: '设置', children: <EvolutionSettings detail={current} onChanged={() => void reload()} /> },
+      { key: 'decisions', label: `决策${pendingCount ? ` · ${pendingCount}` : ''}`, children: sc(<EvolutionDecisions detail={current} />) },
+      { key: 'agents', label: 'Agent 团队', children: sc(<EvolutionAgents detail={current} />) },
+      { key: 'rounds', label: '进化记录', children: sc(<EvolutionRounds detail={current} />) },
+      { key: 'knowledge', label: '项目知识', children: sc(<EvolutionKnowledge detail={current} />) },
+      { key: 'settings', label: '设置', children: sc(<EvolutionSettings detail={current} onChanged={() => void reload()} />) },
     ];
     return (
       <Tabs
+        className="evolution-tabs"
         activeKey={tab}
         onChange={(k) => setTab(k as TabKey)}
         items={items}
@@ -250,10 +259,12 @@ export function EvolutionPage() {
       {available ? (
         <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
           <EvolutionProjectList currentId={workspaceId ?? currentId} onSelect={onSelect} />
-          <div style={{ flex: 1, minWidth: 0, overflow: 'auto', padding: '12px 20px 20px' }}>{body()}</div>
+          {/* 右侧主体：撑满高度（全览页签里是「中对话 / 右事项」两栏，各自滚）；
+              其它页签用 .evolution-pane-scroll 自己滚 */}
+          <div style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{body()}</div>
         </div>
       ) : (
-        <div style={{ flex: 1, overflow: 'auto' }}>{body()}</div>
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>{body()}</div>
       )}
     </div>
   );

@@ -1,48 +1,74 @@
 /**
- * 左栏项目列表（D57）：按 store.projects 渲染，底部「未开启」分组；搜索框按名称/路径过滤。
+ * 左栏项目列表（D57；v8 2026-12-30 改卡片式并收窄）：每个项目一张卡，卡片上就是
+ * 这个项目的整体状态——状态点 + 名称 + 状态（运行中/休眠/已暂停/等你决策）+
+ * 下次唤醒相对时间 + 待你定夺 / 待定夺提案两个计数徽标。底部仍是「未开启」分组。
+ * - 卡片只做导航：点一下切到该项目（全览三栏跟着换）；搜索框按名称/路径过滤
+ * - 宽度 208（原 260）：用户口径「左边项目栏缩小一点」，把宽度让给右边的推进面板
  */
 
 import { useMemo, useState } from 'react';
-import { Input, Typography } from 'antd';
+import { Input, Tag, Typography, theme } from 'antd';
 import { Search } from 'lucide-react';
 import { useEvolutionStore } from '../../store/evolution';
 import type { EvolutionProjectView } from '../../bridge/evolution';
-import { StatusDot, nextText } from './shared';
+import { STATUS_META, StatusDot, nextText } from './shared';
 
 function Row({ p, active, onClick }: { p: EvolutionProjectView; active: boolean; onClick: () => void }) {
+  const { token } = theme.useToken();
   const pending = p.attention?.pendingDecisions ?? 0;
+  const finalProposals = p.attention?.finalProposals ?? 0;
+  const st = STATUS_META[p.status] ?? { color: 'default', text: p.status };
   return (
     <div
       role="button"
       tabIndex={0}
       data-testid={`evolution-project-row-${p.workspaceId}`}
+      data-active={active ? '1' : '0'}
       onClick={onClick}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') onClick();
       }}
+      title={`${p.name}\n${p.workspacePath}`}
+      className="evo-project-card"
       style={{
         padding: '8px 10px',
-        borderRadius: 8,
+        marginBottom: 6,
+        borderRadius: 10,
         cursor: 'pointer',
-        background: active ? 'rgba(127,127,127,0.12)' : undefined,
-        display: 'flex',
-        gap: 8,
-        alignItems: 'flex-start',
+        border: `1px solid ${active ? token.colorPrimaryBorder : 'rgba(127,127,127,0.18)'}`,
+        background: active ? token.colorPrimaryBg : token.colorBgContainer,
       }}
     >
-      <div style={{ paddingTop: 6 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
         <StatusDot status={p.status} />
-      </div>
-      <div style={{ minWidth: 0, flex: 1 }}>
-        <Typography.Text strong ellipsis style={{ display: 'block', fontSize: 13 }} title={p.name}>
+        <Typography.Text strong ellipsis style={{ flex: 1, minWidth: 0, fontSize: 13 }}>
           {p.name}
         </Typography.Text>
-        <Typography.Text type="secondary" style={{ fontSize: 11, display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={p.workspacePath}>
-          {p.status === 'disabled'
-            ? '未开启'
-            : `${p.activeRoundId ? '1 个 Agent · ' : ''}${pending} 待决策 · ${nextText(p)}`}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4, minWidth: 0 }}>
+        <Typography.Text
+          type="secondary"
+          ellipsis
+          style={{ flex: 1, minWidth: 0, fontSize: 11, lineHeight: '16px' }}
+          data-testid={`evolution-project-sub-${p.workspaceId}`}
+        >
+          {p.status === 'disabled' ? '未开启 · 点开可开启进化' : `${st.text} · ${nextText(p)}`}
         </Typography.Text>
       </div>
+      {pending || finalProposals ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 5, flexWrap: 'wrap' }}>
+          {pending ? (
+            <Tag color="orange" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px' }} data-testid={`evolution-project-pending-${p.workspaceId}`}>
+              待定夺 {pending}
+            </Tag>
+          ) : null}
+          {finalProposals ? (
+            <Tag color="purple" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px' }} data-testid={`evolution-project-final-${p.workspaceId}`}>
+              提案 {finalProposals}
+            </Tag>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -65,9 +91,9 @@ export function EvolutionProjectList({ currentId, onSelect }: { currentId?: stri
   return (
     <div
       data-testid="evolution-project-list"
-      style={{ width: 260, flexShrink: 0, borderRight: '1px solid rgba(127,127,127,0.2)', display: 'flex', flexDirection: 'column', minHeight: 0 }}
+      style={{ width: 208, flexShrink: 0, borderRight: '1px solid rgba(127,127,127,0.2)', display: 'flex', flexDirection: 'column', minHeight: 0 }}
     >
-      <div style={{ padding: '10px 10px 6px' }}>
+      <div style={{ padding: '10px 8px 6px' }}>
         <Input
           allowClear
           size="small"
@@ -77,7 +103,7 @@ export function EvolutionProjectList({ currentId, onSelect }: { currentId?: stri
           onChange={(e) => setQ(e.target.value)}
         />
       </div>
-      <div style={{ flex: 1, overflow: 'auto', padding: '0 6px' }}>
+      <div style={{ flex: 1, overflow: 'auto', padding: '0 8px 10px' }}>
         {enabled.length === 0 && disabled.length === 0 ? (
           <Typography.Text type="secondary" style={{ display: 'block', padding: 12, fontSize: 12 }}>
             {projects.length === 0 ? '工作台还没有登记项目' : '没有匹配的项目'}
@@ -88,7 +114,7 @@ export function EvolutionProjectList({ currentId, onSelect }: { currentId?: stri
         ))}
         {disabled.length ? (
           <>
-            <Typography.Text type="secondary" style={{ display: 'block', padding: '10px 10px 4px', fontSize: 11 }}>
+            <Typography.Text type="secondary" style={{ display: 'block', padding: '8px 2px 6px', fontSize: 11 }}>
               未开启（{disabled.length}）
             </Typography.Text>
             {disabled.map((p) => (
