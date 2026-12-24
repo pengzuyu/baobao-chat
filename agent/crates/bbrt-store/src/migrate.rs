@@ -19,7 +19,8 @@ use crate::StoreError;
 /// 007 会话场景列；008 会话全文索引（双 FTS5 表 + 触发器 + 存量回填）；
 /// 009 agent_run.kind 放开为开放词表（去枚举 CHECK，词表改 Rust 单源）；
 /// 010 从 WAL 回填 009 之前因 CHECK 拒写而缺失的 run 行；
-/// 011 会话来源列 origin + 按标题前缀回填 + FTS 触发器排除隐形会话。
+/// 011 会话来源列 origin + 按标题前缀回填 + FTS 触发器排除隐形会话；
+/// 012 隐形会话按 `project-*` 前缀排除（011 漏了 project-lead 助手会话）。
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_model_override.sql"),
@@ -32,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/009_agent_run_kind_open.sql"),
     include_str!("migrations/010_agent_run_backfill.sql"),
     include_str!("migrations/011_session_origin.sql"),
+    include_str!("migrations/012_invisible_session_fts.sql"),
 ];
 
 /// 执行所有未应用的迁移。

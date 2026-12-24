@@ -95,10 +95,16 @@ impl Store {
     }
 
     /// 全量项目列表（D19 workspace.list；last_opened_at 倒序=最近打开在前）。
+    ///
+    /// D57 v7：排除事项会话的隔离工作树（`…/evolution/wt/<issueId>`）。它们由壳在派发
+    /// 事项时自动建并当 workspace 用，不属于用户自己登记的项目；不过滤的话左栏会凭空
+    /// 多出叫 `I-005` 的空项目。
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, path, name, is_repo, trusted, extra_dirs, last_opened_at, created_at
-             FROM agent_workspace ORDER BY last_opened_at DESC",
+             FROM agent_workspace
+             WHERE path NOT LIKE '%/evolution/wt/%'
+             ORDER BY last_opened_at DESC",
         )?;
         let rows = stmt.query_map([], from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -205,6 +211,30 @@ mod tests {
             .map(|w| w.id)
             .collect();
         assert_eq!(ids, ["ws-2", "ws-3", "ws-1"]);
+    }
+
+    /// D57 v7：事项会话的隔离工作树不当作项目出现在列表里。
+    #[test]
+    fn list_workspaces_hides_issue_worktrees() {
+        let (_dir, store) = testutil::open_store();
+        store
+            .upsert_workspace(&ws("ws-1", "/repo/a", false, 1000))
+            .unwrap();
+        store
+            .upsert_workspace(&ws(
+                "ws-wt",
+                "/Users/x/.baobaochat/u-1/evolution/wt/I-005",
+                false,
+                3000,
+            ))
+            .unwrap();
+        let ids: Vec<String> = store
+            .list_workspaces()
+            .unwrap()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(ids, ["ws-1"], "事项 worktree 不该出现在项目列表里");
     }
 
     /// D19 移除登记：删行 + 解除会话关联（会话行保留、workspace_id 置 NULL）。

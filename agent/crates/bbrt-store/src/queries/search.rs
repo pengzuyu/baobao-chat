@@ -842,6 +842,7 @@ mod tests {
         testutil::seed_session(&store, "sess-visible");
         testutil::seed_session(&store, "sess-issue");
         testutil::seed_session(&store, "sess-evo");
+        testutil::seed_session(&store, "sess-lead");
         store
             .conn
             .execute(
@@ -856,7 +857,15 @@ mod tests {
                 params!["project-evolution", "sess-evo"],
             )
             .unwrap();
-        for sid in ["sess-visible", "sess-issue", "sess-evo"] {
+        // 进化的「助手」会话是 project-lead（011 漏了这一种，012 改成按前缀排）
+        store
+            .conn
+            .execute(
+                "UPDATE agent_session SET origin = ?1 WHERE id = ?2",
+                params!["project-lead", "sess-lead"],
+            )
+            .unwrap();
+        for sid in ["sess-visible", "sess-issue", "sess-evo", "sess-lead"] {
             say(&store, sid, 1, "user.text", r#"{"text":"部署失败定位"}"#);
         }
         let hits = search(&store, "部署失败", DIALOG, None);

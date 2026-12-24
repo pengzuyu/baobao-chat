@@ -25,6 +25,9 @@ use crate::agent_bridge::AgentHost;
 
 /// 同一事项两次派发之间的冷却（避免建会话失败后每 tick 重试）
 const DISPATCH_COOLDOWN_MS: i64 = 60_000;
+/// 事项会话登记「还算活着」的窗口：窗口内不重派（回合间的 idle 不算会话结束）。
+/// 超窗则视为会话已消失（用户删了 / 壳重启丢了），重新派一条。
+const SESSION_ALIVE_WINDOW_MS: i64 = 30 * 60_000;
 
 fn wt_root(user_dir: &Path) -> PathBuf {
     user_dir.join("evolution").join("wt")
@@ -49,6 +52,12 @@ fn should_dispatch(issue: &Value, entry: Option<&IssueSession>, now: i64) -> boo
         if now - e.updated_at < DISPATCH_COOLDOWN_MS {
             return false;
         }
+        // 已经有事项会话：不重开一个，交给 nextStep 注入继续推进。
+        // 只有「会话没建起来（sessionId 空）」或「登记很久没动过（会话大概率没了）」
+        // 才重派——否则卡一旦回到 idle（回合间就是 idle），每个冷却周期都会多开一条会话。
+        if !e.session_id.is_empty() && now - e.updated_at < SESSION_ALIVE_WINDOW_MS {
+            return false;
+        }
     }
     true
 }
@@ -61,6 +70,10 @@ impl Runtime {
         let mut pending = false;
         for p in projects {
             if !p.enabled || p.workspace_path.trim().is_empty() {
+                continue;
+            }
+            // 用户把项目暂停了就不该自作主张派事项会话（status=paused 是“先停”的信号）
+            if p.status == "paused" {
                 continue;
             }
             let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
@@ -343,22 +356,55 @@ mod tests {
 
     #[test]
     fn cooldown_blocks_immediate_retry() {
-        let now = 1_000_000;
-        let e = IssueSession {
-            session_id: "s1".into(),
+        let now = 1_000_000_000;
+        // 派发失败（没拿到 sessionId）→ 冷却后重试
+        let no_sess = IssueSession {
+            session_id: String::new(),
             updated_at: now - 1_000,
             created_at: now - 1_000,
             ..Default::default()
         };
-        assert!(!should_dispatch(&card("idle", "received"), Some(&e), now));
-        // 冷却过了就再试
+        assert!(!should_dispatch(
+            &card("idle", "received"),
+            Some(&no_sess),
+            now
+        ));
         let old = IssueSession {
-            session_id: "s1".into(),
+            session_id: String::new(),
             updated_at: now - DISPATCH_COOLDOWN_MS - 1,
             created_at: now - DISPATCH_COOLDOWN_MS - 1,
             ..Default::default()
         };
         assert!(should_dispatch(&card("idle", "received"), Some(&old), now));
+    }
+
+    /// 已经有事项会话时不能重开：回合间的 idle 不是「会话结束」。
+    #[test]
+    fn existing_session_is_not_redispatched() {
+        let now = 1_000_000_000;
+        let live = IssueSession {
+            session_id: "sess-1".into(),
+            updated_at: now - 10 * 60_000,
+            created_at: now - 10 * 60_000,
+            ..Default::default()
+        };
+        assert!(!should_dispatch(
+            &card("idle", "received"),
+            Some(&live),
+            now
+        ));
+        // 登记超过窗口（会话大概率没了）→ 重新派一条
+        let stale = IssueSession {
+            session_id: "sess-1".into(),
+            updated_at: now - SESSION_ALIVE_WINDOW_MS - 1,
+            created_at: now - SESSION_ALIVE_WINDOW_MS - 1,
+            ..Default::default()
+        };
+        assert!(should_dispatch(
+            &card("idle", "received"),
+            Some(&stale),
+            now
+        ));
     }
 
     #[test]

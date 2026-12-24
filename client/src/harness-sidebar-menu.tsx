@@ -98,6 +98,10 @@ const BASE_SESSIONS: AgentSessionMeta[] = [
   // =不即时换位）——30s 节流到期前位置不动、updatedAt 已刷新，节流后应上浮到列表首行
   sess({ id: 'sess-fb1', title: '这是只出现在会话里的兜底项目（未登记）', workspace: '/code/fallback-proj', updatedAt: NOW - 8 * H }),
   sess({ id: 'sess-x1a', title: 'hi', workspace: '/code/xiaohailing-aiops', updatedAt: NOW - 3 * 24 * H }),
+  // D57 v7：项目进化的助手会话（origin=project-lead）与事项会话（project-issue）
+  // 都不该出现在工作台列表里——它们只在「项目进化」页展示
+  sess({ id: 'sess-evo1', title: '[进化] phebs', workspace: '/code/phebs', origin: 'project-lead', updatedAt: NOW - 60_000 }),
+  sess({ id: 'sess-iss1', title: '[事项] worker 不写结果', workspace: '/code/phebs', origin: 'project-issue', updatedAt: NOW - 90_000 }),
   // S13 徽标断言用：phebs 组内深处（「加载更多」之后）挂 running——展开态的
   // phebs 也应出「1 运行中」徽标（可见性缺口在折叠计数之外还有加载更多）
   ...Array.from({ length: 5 }, (_, i) =>
@@ -169,6 +173,12 @@ async function runAll(remount: () => void) {
   const grips = projRows.map((r) => !!r.querySelector('[data-testid="agent-project-grip"]'));
   const gripVis = projRows.map(
     (r) => getComputedStyle(r.querySelector('[data-testid="agent-project-grip"]') as HTMLElement).visibility,
+  );
+  // S1b（D57 v7）：项目进化的助手会话（project-lead）与事项会话（project-issue）
+  // 不进工作台列表——它们只属于「项目进化」页
+  const rowText = [...dom.sessionRows()].map((r) => r.textContent ?? '').join('\n');
+  log(
+    `S1b 隐形会话不进列表：「[进化]」${ok(!rowText.includes('[进化]'))} · 「[事项]」${ok(!rowText.includes('[事项]'))}`,
   );
   log(
     `S1 结构：项目行 ${projRows.length === 4 ? '✅' : '❌'}(${projRows.length}) · +在⋯前 ${ok(orderOk)}（+@${plusIdx.join(',')} ⋯@${dotsIdx.join(',')}） · 把手=登记行visible/兜底hidden ${ok(grips[0] && grips[1] && grips[2] && grips[3] && gripVis[0] === 'visible' && gripVis[1] === 'visible' && gripVis[2] === 'visible' && gripVis[3] === 'hidden')} · 字母块退役 ${ok(monos.length === 0)} · 会话行⋯ ${ok(rows.every((r) => r.querySelector('button[title^="会话操作"]')))} · 旧悬停钮退役 ${ok(!document.querySelector('button[title="重命名"]') && !document.querySelector('button[title^="删除会话"]'))} · 会话12px ${ok(rows[0] && getComputedStyle(rows[0]).fontSize === '12px')}`,

@@ -2224,7 +2224,18 @@ fn truncate_chars(s: &str, n: usize) -> String {
 
 // ── 调度线程 ────────────────────────────────────────────────────────────────
 
-/// `bbc-evolution` 线程：`loop { tick; rx.recv_timeout(wait) }`（无单实例锁）
+/// 等待期间采样清醒时钟的最长间隔。必须明显小于 `awake::SLEEP_GAP_MS`（60s），
+/// 否则每次等待都会被当成「进程没在跑」扣掉（见 [`start`] 注释）。
+const AWAKE_SAMPLE_SLICE: Duration = Duration::from_secs(20);
+
+/// `bbc-evolution` 线程：`loop { tick; 等待(wait) }`（无单实例锁）
+///
+/// 等待不能一把睡满：`AwakeClock::now_ms()` 只在被调用时采样，两次采样间隔超过
+/// `SLEEP_GAP_MS`（60s）就判定为「睡眠/App Nap 停摆」并把这段从清醒时长里扣掉。
+/// 空闲时等待上限是 `TICK_IDLE_MAX_MS`（5 分钟）——直接 `recv_timeout(5min)` 会让
+/// **每一次**采样都把整整 5 分钟当睡眠扣掉，清醒时钟于是几乎冻结：claim 心跳超时、
+/// 本轮预算、`settled()` 全部失效（表现为任务卡在 running 永不判丢、到期卡片不推进、
+/// 巡检被跳过）。所以这里分片等待，每片先采一次时钟。
 pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
     let (tx, rx) = mpsc::channel::<()>();
     rt.store.set_wake(tx);
@@ -2234,9 +2245,21 @@ pub fn start(rt: Arc<Runtime>, host: Arc<AgentHost>) -> bool {
         .spawn(move || loop {
             engine.tick(&host);
             let wait = engine.wait_ms();
-            match rx.recv_timeout(Duration::from_millis(wait)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let deadline = std::time::Instant::now() + Duration::from_millis(wait);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(left.min(AWAKE_SAMPLE_SLICE)) {
+                    // 被敲门（工具结果/用户操作）→ 立刻回去跑 tick
+                    Ok(()) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // 采样一次，让清醒时钟知道进程一直在跑
+                        engine.awake.now_ms();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
             }
         });
     if let Err(e) = spawned {

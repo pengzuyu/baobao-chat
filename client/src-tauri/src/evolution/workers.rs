@@ -251,6 +251,67 @@ pub fn issue_run_states(dir: &Path) -> HashMap<String, String> {
         .collect()
 }
 
+/// D57 v7：把事项的 `runState` 与任务/领取记录对齐（返回是否有改动）。
+///
+/// 之前只有「建任务 → queued」与「取消任务 → idle」两个写点，于是任务跑起来不变成
+/// running、跑完也不归位，卡片会永远显示「排队中」——用户看到的就是「什么也没在做」。
+/// 只派生下面四个“机械态”：running（有执行体）/ queued（有待领任务）/ idle（都没了，
+/// 还有下一步可做）/ ended（终态）；`paused`、`waiting_decision`、`blocked` 是有人
+/// 显式拍的，一律不碰。
+pub fn sync_issue_run_states(dir: &Path, tasks: &[Task], claims: &Claims) -> bool {
+    let mut issues = read_issues(dir);
+    if issues.is_empty() {
+        return false;
+    }
+    let now = now_ms();
+    let mut changed = false;
+    for card in issues.iter_mut() {
+        let Some(id) = card["id"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let cur = card["runState"].as_str().unwrap_or("");
+        if matches!(cur, "paused" | "waiting_decision" | "blocked" | "waiting_dependency") {
+            continue;
+        }
+        let stage = card["stage"].as_str().unwrap_or("");
+        let terminal = matches!(stage, "done" | "cancelled");
+        let mine: Vec<&Task> = tasks.iter().filter(|t| t.issue_id == id).collect();
+        let running = mine.iter().any(|t| {
+            claims
+                .claims
+                .get(&t.id)
+                .is_some_and(|c| c.state == "running")
+        });
+        let queued = mine.iter().any(|t| {
+            t.status == "queued"
+                && !claims
+                    .claims
+                    .get(&t.id)
+                    .is_some_and(|c| c.state == "running")
+        });
+        let next = if terminal {
+            "ended"
+        } else if running {
+            "running"
+        } else if queued {
+            "queued"
+        } else {
+            "idle"
+        };
+        if cur == next {
+            continue;
+        }
+        card["runState"] = json!(next);
+        card["updatedAt"] = json!(now);
+        changed = true;
+    }
+    if changed {
+        let raw = serde_json::to_string_pretty(&Value::Array(issues)).unwrap_or_else(|_| "[]".into());
+        let _ = write_atomic(&project_file(dir, ISSUES_FILE), &raw);
+    }
+    changed
+}
+
 pub fn read_claims(dir: &Path) -> Claims {
     fs::read_to_string(project_file(dir, CLAIMS_FILE))
         .ok()
@@ -1234,15 +1295,26 @@ impl Runtime {
                     crate::hlog!("[bbc-evolution] 写 claims.json 失败：{e}");
                 }
             }
-            if pick_task(&ctx.tasks, &issue_states, &ctx.claims, now).is_some() {
+            // D57 v7：卡片运行态跟着任务/领取记录对齐（running/queued/idle/ended）
+            sync_issue_run_states(&ctx.dir, &ctx.tasks, &ctx.claims);
+            // D57 v7：有待领取的任务、或有执行体在跑，都要把 tick 收紧——
+            // 否则执行体卡住时，要到下一个空闲周期（5 分钟）才会被发现。
+            let running_here = ctx
+                .claims
+                .claims
+                .values()
+                .any(|c| c.state == "running");
+            if running_here || pick_task(&ctx.tasks, &issue_states, &ctx.claims, now).is_some() {
                 pending = true;
             }
         }
-        // v5：在跑的 worker 数（>0 时 tick 收紧到 5s）
+        // v5：在跑的执行体数（>0 时 tick 收紧到 5s）。
+        // D57 v6 起执行体不建会话，认的是 runId 不是 sessionId——沿旧字段这里恒为 0，
+        // “有 worker 时 5s”从未生效。
         let active = ctxs
             .iter()
             .flat_map(|c| c.claims.claims.values())
-            .filter(|c| c.state == "running" && alive.contains(&c.session_id))
+            .filter(|c| c.state == "running" && alive.contains(&c.run_id))
             .count();
         self.set_workers_running(active);
         pending
@@ -1811,6 +1883,62 @@ mod tests {
             c.claims.insert(it.task_id.clone(), it);
         }
         c
+    }
+
+    /// D57 v7：卡片运行态跟着任务/领取记录走——不能永远停在「排队中」。
+    #[test]
+    fn syncs_card_run_state_with_claims() {
+        let dir = std::env::temp_dir().join(format!("bbc-rs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let card = |id: &str, run: &str| {
+            json!({"id": id, "title": "x", "stage": "investigating", "runState": run, "updatedAt": 1})
+        };
+        let write = |cards: Vec<Value>| {
+            let raw = serde_json::to_string_pretty(&Value::Array(cards)).unwrap();
+            std::fs::write(project_file(&dir, ISSUES_FILE), raw).unwrap();
+        };
+        let get = |id: &str| {
+            read_issues(&dir)
+                .into_iter()
+                .find(|i| i["id"] == json!(id))
+                .and_then(|i| i["runState"].as_str().map(str::to_string))
+                .unwrap()
+        };
+
+        let mut t1 = task("T-1-1", "I-1", "workspace");
+        t1.status = "queued".into();
+
+        // 1) 建了任务还没领 → queued
+        write(vec![card("I-1", "idle")]);
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default()));
+        assert_eq!(get("I-1"), "queued");
+
+        // 2) 被领取并在跑 → running（这个转之前不存在，卡片会永远写“排队中”）
+        let claims = claims_with(vec![running_claim("T-1-1", "r-1", 1, 2_000)]);
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &claims));
+        assert_eq!(get("I-1"), "running");
+        // 值没变就不写盘（不制造无意义的 updatedAt 变动）
+        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims));
+
+        // 3) 任务收口、且没别的任务 → 回 idle
+        let mut done = t1.clone();
+        done.status = "done".into();
+        let mut done_claims = claims.clone();
+        done_claims.claims.get_mut("T-1-1").unwrap().state = "done".into();
+        assert!(sync_issue_run_states(&dir, &[done.clone()], &done_claims));
+        assert_eq!(get("I-1"), "idle");
+
+        // 4) 有人显式拍的态（等决策/暂停）不被覆盖
+        write(vec![card("I-1", "waiting_decision")]);
+        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims));
+        assert_eq!(get("I-1"), "waiting_decision");
+
+        // 5) 终态 → ended
+        write(vec![json!({"id": "I-1", "stage": "done", "runState": "queued", "updatedAt": 1})]);
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default()));
+        assert_eq!(get("I-1"), "ended");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn states(pairs: &[(&str, &str)]) -> HashMap<String, String> {
