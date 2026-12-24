@@ -357,7 +357,8 @@ const PROGRESS_LINES = [
 
 /** v3 常驻会话（s-res）的 WAL 历史：dashboard 底部对话流渲染它 */
 const RESIDENT_HISTORY = [
-  { kind: 'user', text: '先看 O-001 的缓存方案', ts: NOW - 600_000 },
+  // 旧版对话轮首条消息的模板包裹：显示层应剥掉模板，只留用户原文
+  { kind: 'user', text: '【用户对项目负责人说】先看 O-001 的缓存方案\n\n先 project_snapshot 对齐现状再行动；按消息类型处理：问答直接答。本轮 ≤60 分钟；待决策 ≥6 时不要再建决策（用户注意力有限）。', ts: NOW - 600_000 },
   { kind: 'assistant', text: '已派调查 agent 看**缓存层**。', ts: NOW - 599_000 },
 ];
 const P002_IMPLEMENTED = {
@@ -1021,20 +1022,23 @@ function Harness() {
       emit('agent://event', { type: 'stream.done', session_id: 's-res', finish_reason: 'stop', usage: { in: 10, out: 5 } });
       await waitFor(() => (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('缓存命中率 62%'), 4000);
       check('S13e3 直播 stream.delta 落进对话流', (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('缓存命中率 62%'));
-      const chatTa = document.querySelector('[data-testid="evolution-chat-textarea"]') as HTMLTextAreaElement | null;
+      const chatTa = document.querySelector('[data-testid="evolution-chat-input"] textarea') as HTMLTextAreaElement | null;
       if (chatTa) {
         const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
         setter.call(chatTa, '先看测试结果再定');
         chatTa.dispatchEvent(new Event('input', { bubbles: true }));
       }
       await sleep(100);
-      const sendBtn = document.querySelector('[data-testid="evolution-chat-send"]') as HTMLButtonElement | null;
-      check('S13e4 输入后发送钮可用', !!sendBtn && sendBtn.disabled === false, sendBtn?.disabled);
+      const sendBtn = document.querySelector('[data-testid="evolution-chat-input"] [data-testid="agent-composer-send"]') as HTMLButtonElement | null;
+      check('S13e4 输入后发送钮可用（工作台 Composer）', !!sendBtn && sendBtn.disabled === false, sendBtn?.disabled);
       resetCalls();
       sendBtn?.click();
       await waitFor(() => callsOf('evolution_chat').length >= 1, 4000);
       const chat3 = callsOf('evolution_chat')[0];
       check('S13e5 输入框 → evolution_chat(ws-1, text)', chat3?.args.workspaceId === 'ws-1' && chat3?.args.text === '先看测试结果再定', chat3?.args);
+      await waitFor(() => (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('先看测试结果再定'), 4000);
+      check('S13e6 发出后用户消息立刻上进（乐观上屏）', (document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('先看测试结果再定'));
+      check('S13e7 旧模板包裹已剥掉（历史只显示用户原文）', !(document.querySelector('[data-testid="evolution-resident-stream-body"]')?.textContent ?? '').includes('用户对项目负责人说'));
       // 状态条：运行中「负责人 · 第 N 步 · 工具」（trace 主负责人 c1 run_command）；等你定夺「D-001」
       projectOverride = { status: 'running', activeRoundId: 'er-2' };
       emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, status: 'running', activeRoundId: 'er-2' } });

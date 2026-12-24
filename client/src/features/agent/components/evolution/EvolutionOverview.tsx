@@ -16,13 +16,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Alert, Checkbox, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
-import type { TextAreaRef } from 'antd/es/input/TextArea';
-import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Send, Zap } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Zap } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
 import { Button } from '../../../../shared/ui/Button';
-import { useImeGuard } from '../../../../shared/hooks/useImeGuard';
-import { useAgentStore } from '../../store/agent';
+import { composerDisabledFor, draftKeyForSession, useAgentStore, type StreamItem } from '../../store/agent';
+import type { AttachmentPayload } from '../../bridge/types';
 import { useEvolutionStore } from '../../store/evolution';
 import {
   projectIssueClose,
@@ -42,6 +41,10 @@ import {
   type TraceItem,
 } from '../../bridge/evolution';
 import { AgentStreamView } from '../stream/AgentStreamView';
+import { Composer } from '../Composer';
+import { GateDock, type GateItem } from '../GateDock';
+import type { PermissionDecision } from '../PermissionCard';
+import type { ClarifySubmit } from '../ClarifyCard';
 import { EvolutionIssueDrawer } from './EvolutionIssueDrawer';
 import { EvolutionOpportunityDrawer } from './EvolutionOpportunityDrawer';
 import { IssueActionBar } from './IssueActionBar';
@@ -54,7 +57,7 @@ import {
   type IssueVM,
   type IssueV5Action,
 } from './issue';
-import { EvoCard as Card, ImplementInfo, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText } from './shared';
+import { EvoCard as Card, ImplementInfo, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText, stripLeadTemplate } from './shared';
 
 export type OverviewTab = 'proposals' | 'decisions' | 'knowledge';
 
@@ -583,27 +586,71 @@ function BackgroundActivity({ rounds }: { rounds: RoundRecord[] }) {
 }
 
 // ───────────────────────── 底部：常驻会话对话流 ─────────────────────────
+// 用户口径（2026-12-30）：「助手也就跟现在 agent 工作台这里的会话一样的样式和结果」——
+// 消息流 = 工作台同款 AgentStreamView + 门控 GateDock（未决审批/提问占位；门控期间不渲染
+// 输入区，停止入口在对话框标题栏）；输入区 = 工作台 Composer（附件/粘贴/拖拽、草稿按会话
+// 键、斜杠命令、停止、IME 守卫）。
 
-function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend }: {
+/** 无流时的稳定空引用（AgentStreamView memo 不因新数组重渲） */
+const EMPTY_STREAM: StreamItem[] = [];
+
+/** 回合活跃态（与工作台 AgentWorkbenchPage.TURN_ACTIVE_STATUSES 同口径） */
+const RESIDENT_ACTIVE_STATUSES = new Set<string>(['running', 'waiting_permission', 'waiting_clarify', 'subagent_fanout']);
+
+function ResidentStream({ workspaceId, residentSessionId, running, onSend, onStop }: {
   workspaceId: string;
   residentSessionId: string | null | undefined;
   running: boolean;
-  busy: boolean;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, attachments: AttachmentPayload[]) => Promise<boolean>;
+  onStop: () => void;
 }) {
-  const items = useAgentStore((s) => (residentSessionId ? s.streams[residentSessionId] : undefined)) ?? [];
+  const rawItems = useAgentStore((s) => (residentSessionId ? s.streams[residentSessionId] : undefined)) ?? EMPTY_STREAM;
   const loadHistoryIfEmpty = useAgentStore((s) => s.loadHistoryIfEmpty);
+  const liveStatus = useAgentStore((s) => (residentSessionId ? s.sessions.find((x) => x.id === residentSessionId)?.status : undefined));
   const [height, setHeight] = useState<number>(() => readChatHeight());
-  const [text, setText] = useState('');
-  const inputRef = useRef<TextAreaRef>(null);
-  // IME 三态守卫（useImeGuard v3）：中文候选确认的 Enter 不发送
-  const { imeEnterDecision, imeCompositionProps } = useImeGuard();
-  void workspaceId;
+
+  // 旧版对话轮首条消息套过一层模板（见 stripLeadTemplate）——历史回放显示用户真正说的话
+  const items = useMemo(
+    () =>
+      rawItems.some((it) => it.kind === 'user' && it.text.startsWith('【用户对项目负责人说】'))
+        ? rawItems.map((it) => (it.kind === 'user' ? { ...it, text: stripLeadTemplate(it.text) } : it))
+        : rawItems,
+    [rawItems],
+  );
+  // 会话状态：事件驱动的直播态优先，没有就按项目详情兜底（running 时作补充指令形态）
+  const status = liveStatus ?? (running ? 'running' : 'idle');
+  const turnActive = RESIDENT_ACTIVE_STATUSES.has(status);
+  const composerState = composerDisabledFor(status);
+  const pendingGates = useMemo<GateItem[]>(
+    () => items.filter((it): it is GateItem => (it.kind === 'permission' && it.outcome === null) || (it.kind === 'clarify' && it.answer === null)),
+    [items],
+  );
+  const gatesPending = pendingGates.length > 0;
+  const handleRespond = useCallback((d: PermissionDecision) => {
+    useAgentStore.getState().respondPermission(d.requestId, d.decision, d.scope, d.editedArgs);
+  }, []);
+  const handleClarify = useCallback((questionId: string, s: ClarifySubmit) => {
+    useAgentStore.getState().respondClarify(questionId, s.answers, s.freeText || undefined);
+  }, []);
+  // 常驻会话尚未建立时没有会话键：草稿键用项目兜底
+  const draftKey = draftKeyForSession(residentSessionId ?? `evolution:${workspaceId}`);
 
   // 常驻会话当普通 agent 会话：首次挂载拉 history（之后直播事件由 store/agent.ts 按 sessionId 落 streams）
   useEffect(() => {
     if (residentSessionId) void loadHistoryIfEmpty(residentSessionId);
   }, [residentSessionId, loadHistoryIfEmpty]);
+
+  // 吸底跟随（工作台同款口径）：本就在底部才跟新输出走；上滚看历史时不被拉回
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const onBodyScroll = useCallback(() => {
+    const el = bodyRef.current;
+    if (el) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  }, []);
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [items]);
 
   // 拖高（指针事件；落 localStorage）
   const dragRef = useRef<{ y0: number; h0: number } | null>(null);
@@ -626,27 +673,33 @@ function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend 
     }
   }, [height]);
 
-  const send = async () => {
-    const t = text.trim();
-    if (!t) return;
-    setText('');
-    await onSend(t);
-  };
-
   return (
     <div data-testid="evolution-resident-stream" style={{ display: 'flex', flexDirection: 'column', marginTop: 4 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>与负责人对话（常驻会话{residentSessionId ? '' : '尚未建立：首次唤醒后出现'}）</Typography.Text>
       </div>
+      {/* 消息区 + 门控对话框：定高盒（container-type:size 给 GateDock 的 cqh 限高当参照，
+          与工作台同口径）；流在上、门控占位在下 */}
       <div
-        data-testid="evolution-resident-stream-body"
-        style={{ height, overflow: 'auto', border: '1px solid rgba(127,127,127,0.2)', borderRadius: 10, padding: '8px 12px', background: 'rgba(127,127,127,0.04)' }}
+        style={{
+          height,
+          display: 'flex',
+          flexDirection: 'column',
+          border: '1px solid rgba(127,127,127,0.2)',
+          borderRadius: 10,
+          background: 'rgba(127,127,127,0.04)',
+          containerType: 'size',
+          overflow: 'hidden',
+        }}
       >
-        {residentSessionId ? (
-          <AgentStreamView items={items} onRespond={() => undefined} active={running} sessionId={residentSessionId} />
-        ) : (
-          <Typography.Text type="secondary" style={{ fontSize: 13, display: 'block', padding: 12 }}>还没有对话记录。</Typography.Text>
-        )}
+        <div data-testid="evolution-resident-stream-body" ref={bodyRef} onScroll={onBodyScroll} style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '8px 12px' }}>
+          {residentSessionId ? (
+            <AgentStreamView items={items} onRespond={handleRespond} active={turnActive} sessionId={residentSessionId} />
+          ) : (
+            <Typography.Text type="secondary" style={{ fontSize: 13, display: 'block', padding: 12 }}>还没有对话记录。</Typography.Text>
+          )}
+        </div>
+        <GateDock items={pendingGates} onRespond={handleRespond} onClarify={handleClarify} onStop={onStop} />
       </div>
       <div
         data-testid="evolution-chat-resize"
@@ -658,33 +711,23 @@ function ResidentStream({ workspaceId, residentSessionId, running, busy, onSend 
       >
         <span style={{ width: 36, height: 2, borderRadius: 1, background: 'rgba(127,127,127,0.35)' }} />
       </div>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }} data-testid="evolution-chat-input">
-        <Input.TextArea
-          ref={inputRef}
-          data-testid="evolution-chat-textarea"
-          rows={2}
-          autoSize={{ minRows: 1, maxRows: 5 }}
-          placeholder={running ? '对负责人说…（运行中：作为补充指令注入本轮）' : '对负责人说…'}
-          value={text}
-          disabled={busy}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key !== 'Enter' || e.shiftKey) return;
-            // IME 三态（useImeGuard v3）：ime=组合中交给输入法；swallow=确认键余波吞掉不换行
-            const d = imeEnterDecision(e.nativeEvent);
-            if (d === 'swallow') {
-              e.preventDefault();
-              return;
-            }
-            if (d !== 'send') return;
-            e.preventDefault();
-            void send();
-          }}
-          {...imeCompositionProps}
-        />
-        <Button variant="primary" icon={<Send size={14} />} loading={busy} disabled={!text.trim()} onClick={() => void send()} data-testid="evolution-chat-send">
-          发送
-        </Button>
+      <div data-testid="evolution-chat-input">
+        {/* 门控期间输入区整条不渲染（工作台同款：高度让给对话框，停止入口在标题栏） */}
+        {gatesPending ? null : (
+          <Composer
+            draftKey={draftKey}
+            disabled={composerState.disabled}
+            disabledHint={composerState.hint}
+            canStop={turnActive}
+            steer={composerState.steer}
+            onSend={(text, attachments) => {
+              // 发送即强制吸底（工作台口径：新消息一定拉到最底）
+              stickRef.current = true;
+              return onSend(text, attachments);
+            }}
+            onStop={onStop}
+          />
+        )}
       </div>
     </div>
   );
@@ -1000,15 +1043,16 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
         workspaceId={p.workspaceId}
         residentSessionId={p.residentSessionId}
         running={running}
-        busy={busy}
-        onSend={async (t) => {
-          setBusy(true);
+        onSend={async (t, attachments) => {
           try {
-            await chat(p.workspaceId, t);
-          } finally {
-            setBusy(false);
+            await chat(p.workspaceId, t, attachments);
+            return true;
+          } catch (e) {
+            message.error(`发送失败：${e instanceof Error ? e.message : String(e)}`);
+            return false;
           }
         }}
+        onStop={() => void run(() => cancelRound(p.workspaceId))()}
       />
 
       <EvolutionOpportunityDrawer

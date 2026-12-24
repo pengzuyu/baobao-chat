@@ -9,9 +9,10 @@
 
 import { create } from 'zustand';
 import { message } from 'antd';
+import type { AttachmentPayload } from '../bridge/types';
+import { useAgentStore } from './agent';
 import {
   evolutionCancelRound,
-  evolutionChat,
   evolutionComment,
   evolutionDecide,
   evolutionDisable,
@@ -81,7 +82,7 @@ export interface EvolutionState {
   comment: (workspaceId: string, proposalId: string, text: string) => Promise<void>;
   /** v2「方向不对」：rejected + 必填理由 */
   rejectProposal: (workspaceId: string, proposalId: string, reason: string) => Promise<void>;
-  chat: (workspaceId: string, text: string) => Promise<RoundRecord | null>;
+  chat: (workspaceId: string, text: string, attachments?: AttachmentPayload[]) => Promise<void>;
   cancelRound: (workspaceId: string) => Promise<void>;
   /** v3：final 提案「采纳并实施」→ 实施轮（trigger=implement） */
   implement: (workspaceId: string, proposalId: string) => Promise<RoundRecord | null>;
@@ -358,16 +359,17 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
       applyProposal(workspaceId, await evolutionRejectProposal(workspaceId, proposalId, reason));
     },
 
-    chat: async (workspaceId, text) => {
+    chat: async (workspaceId, text, attachments) => {
+      // 与工作台会话同款发送链路（乐观上屏/受理回写/被拒撤回在 agent store）：目标会话=
+      // 当前详情的常驻会话；受理形态由壳定（turn/steer/queued）。失败外抛（调用方提示/还原草稿）
+      const d = get().current;
+      const sid = d && d.project.workspaceId === workspaceId ? d.project.residentSessionId : undefined;
       try {
-        const round = await evolutionChat(workspaceId, text);
+        await useAgentStore.getState().sendEvolutionChat(workspaceId, sid, text, attachments);
+      } finally {
         // 壳会发 round_started/project_changed，这里只兜底重拉列表
         void get().loadList();
         if (get().currentId === workspaceId) refreshThrottled();
-        return round;
-      } catch (e) {
-        message.error(`发送失败：${errMsg(e)}`);
-        return null;
       }
     },
 

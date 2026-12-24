@@ -213,10 +213,10 @@ pub(crate) fn first_message(
             "【项目接手】你是「{name}」项目的负责人。先 project_snapshot 看现状（可能已有事项）；再 project_doc_list / project_doc_get 看已有的目标/原则/知识（没有就当空白）。然后把这个项目摸清：用 project_task_create 建一条只读调查任务（kind=research、scope=readonly，目标=通读项目建立认知：结构、模块、依赖、测试、近期提交，并把结论写成 overview 文档），让队列去跑；同时用 project_doc_update 把用户愿景写进 goals（用户愿景：{}）。两件事做完用一句话回执并结束回合——不要自己读仓、不要等调查结果（结果回来会叫你）。{budget}",
             if vision.trim().is_empty() { "（未填写）" } else { vision.trim() }
         ),
-        "chat" => format!(
-            "【用户对项目负责人说】{}\n\n先 project_snapshot 对齐现状再行动；按消息类型处理：问答直接答、指令直接改状态、线索建事项并派调查、补充挂到事项；只有明确要求研究/实施才建大任务。启动了后台工作就用一句话说清启动了什么然后结束回合。{budget}",
-            user_text.unwrap_or("").trim()
-        ),
+        // 用户对话轮：首条消息就是用户原文（对话流里显示的就是用户真正说的话）；
+        // 「怎么处理每类消息」的纪律已在 lead 场景段（PROJECT_LEAD_NOTE）里，不再往
+        // 用户消息上套一层说明
+        "chat" => user_text.unwrap_or("").trim().to_string(),
         // 后台回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
         // v6：【继续推进】（到期）与【接续】（重启）同样由壳编好，直接送
         "subagent_report" | "followup" | "checkback" | "catchup" => {
@@ -273,6 +273,15 @@ fn report_text(ev: &Value) -> String {
 
 // ── 运行时 ──────────────────────────────────────────────────────────────────
 
+/// 后台轮运行期间用户发来的对话（对话流里后台轮整轮不显示，steer 进去用户看不到）——
+/// 排队等本项目空闲后由 tick 起一个 chat 轮（用户自己的消息 + 回答才是对话流的内容）
+#[derive(Clone)]
+pub(crate) struct PendingChat {
+    workspace_id: String,
+    text: String,
+    attachments: Vec<Value>,
+}
+
 /// 事件出口（生产=AppHandle.emit("evolution://event")；单测=空实现）
 type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -292,6 +301,8 @@ pub struct Runtime {
     pending_reports: Mutex<Vec<(String, Value)>>,
     /// v5：待消化的轻回合（任务结果 / 定时汇报；项目空闲时 tick 里起）
     pending_worker_reports: Mutex<Vec<workers::PendingWorkerReport>>,
+    /// 后台轮运行中发来的用户对话（项目空闲后 tick 起 chat 轮）
+    pending_chats: Mutex<Vec<PendingChat>>,
     /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
     workers_running: std::sync::atomic::AtomicUsize,
     /// v5：多项目领取的轮转起点（每 tick 递增，避免同优先级总是第一个项目先领）
@@ -330,6 +341,7 @@ impl Runtime {
             doc_snapshot: Mutex::new(HashMap::new()),
             pending_reports: Mutex::new(Vec::new()),
             pending_worker_reports: Mutex::new(Vec::new()),
+            pending_chats: Mutex::new(Vec::new()),
             workers_running: std::sync::atomic::AtomicUsize::new(0),
             worker_cursor: std::sync::atomic::AtomicUsize::new(0),
             awake: awake::AwakeClock::new(),
@@ -532,6 +544,30 @@ impl Runtime {
             .lock()
             .unwrap()
             .extend(still_worker);
+        // 用户对话排队：后台轮运行中发来的对话（不能 steer 进 bg 回合，对话流不显示）——
+        // 本项目空闲（非 running/paused）后起一个 chat 轮
+        let chats = std::mem::take(&mut *self.pending_chats.lock().unwrap());
+        let mut still_chats = Vec::new();
+        for c in chats {
+            let Some(p) = self.store.get(&c.workspace_id) else {
+                continue;
+            };
+            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
+                still_chats.push(c);
+                continue;
+            }
+            slots -= 1;
+            if let Err(e) = self.wake_with_attachments(
+                host,
+                &c.workspace_id,
+                "chat",
+                Some(&c.text),
+                c.attachments.clone(),
+            ) {
+                crate::hlog!("[bbc-evolution] 项目 {} 排队对话起轮失败：{e}", p.name);
+            }
+        }
+        self.pending_chats.lock().unwrap().extend(still_chats);
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -692,6 +728,7 @@ impl Runtime {
             || queued
             || !self.pending_reports.lock().unwrap().is_empty()
             || !self.pending_worker_reports.lock().unwrap().is_empty()
+            || !self.pending_chats.lock().unwrap().is_empty()
             || !self.judge_pending.lock().unwrap().is_empty()
             || !self.probe_running.lock().unwrap().is_empty();
         self.pending_work
@@ -1131,6 +1168,18 @@ impl Runtime {
         trigger: &str,
         user_text: Option<&str>,
     ) -> Result<RoundRecord, String> {
+        self.wake_with_attachments(host, workspace_id, trigger, user_text, Vec::new())
+    }
+
+    /// 带附件的唤醒（用户对话轮：附件随首条消息送出）
+    pub fn wake_with_attachments(
+        &self,
+        host: &AgentHost,
+        workspace_id: &str,
+        trigger: &str,
+        user_text: Option<&str>,
+        attachments: Vec<Value>,
+    ) -> Result<RoundRecord, String> {
         let mut p = self
             .store
             .get(workspace_id)
@@ -1252,7 +1301,7 @@ impl Runtime {
         let bg = trigger != "chat";
         let rep = match host.request(
             "user.message",
-            json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null, "source": "external", "bg": bg }),
+            json!({ "sessionId": sid, "text": text, "attachments": attachments, "thinking": Value::Null, "source": "external", "bg": bg }),
         ) {
             Ok(rep) => rep,
             Err(e) => {
@@ -1929,10 +1978,18 @@ impl Runtime {
         Ok((d, wake))
     }
 
-    /// 与负责人对话：running → steer 注入（user 来源）；否则起新一轮（trigger=chat）
-    pub fn chat(&self, host: &AgentHost, workspace_id: &str, text: &str) -> Result<Value, String> {
+    /// 与负责人对话：空闲 → 起新一轮（trigger=chat）；运行中且本轮就是 chat 轮 → steer
+    /// 注入；运行中的是后台轮（巡检/回报/到期/…）→ 排队等本轮收口后由 tick 起 chat 轮
+    /// （bg 回合对话流整轮不显示，steer 进去用户看不到自己的消息也看不到回答）
+    pub fn chat(
+        &self,
+        host: &AgentHost,
+        workspace_id: &str,
+        text: &str,
+        attachments: Vec<Value>,
+    ) -> Result<Value, String> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return Err("消息不能为空".into());
         }
         let p = self
@@ -1940,26 +1997,41 @@ impl Runtime {
             .get(workspace_id)
             .ok_or_else(|| "项目未开启进化".to_string())?;
         if p.status == "running" {
-            if let Some(sid) = p.active_session_id.clone() {
-                let rep = host.request(
-                    "user.message",
-                    json!({ "sessionId": sid, "text": text, "attachments": [], "thinking": Value::Null }),
-                )?;
-                if rep["type"] == "error" {
-                    return Err(format!(
-                        "消息被拒：{}",
-                        rep["message"].as_str().unwrap_or("runtime error")
-                    ));
+            // 活动轮的 trigger：chat=对话流里的轮（可见，可 steer）；其余都是后台轮
+            let trigger = p
+                .active_round_id
+                .as_deref()
+                .and_then(|rid| self.store.round_by_id(workspace_id, rid))
+                .map(|r| r.trigger);
+            if matches!(trigger.as_deref(), Some("chat") | None) {
+                if let Some(sid) = p.active_session_id.clone() {
+                    let rep = host.request(
+                        "user.message",
+                        json!({ "sessionId": sid, "text": text, "attachments": attachments, "thinking": Value::Null }),
+                    )?;
+                    if rep["type"] == "error" {
+                        return Err(format!(
+                            "消息被拒：{}",
+                            rep["message"].as_str().unwrap_or("runtime error")
+                        ));
+                    }
+                    return Ok(
+                        json!({ "round": self.store.round_by_id(workspace_id, p.active_round_id.as_deref().unwrap_or("")), "steered": true }),
+                    );
                 }
-                return Ok(
-                    json!({ "round": self.store.round_by_id(workspace_id, p.active_round_id.as_deref().unwrap_or("")), "steered": true }),
-                );
             }
+            self.pending_chats.lock().unwrap().push(PendingChat {
+                workspace_id: workspace_id.to_string(),
+                text: text.to_string(),
+                attachments,
+            });
+            self.store.notify();
+            return Ok(json!({ "round": Value::Null, "steered": false, "queued": true }));
         }
         if !p.enabled {
             return Err("项目已关闭进化，请先开启".into());
         }
-        let r = self.wake(host, workspace_id, "chat", Some(text))?;
+        let r = self.wake_with_attachments(host, workspace_id, "chat", Some(text), attachments)?;
         Ok(json!({ "round": r, "steered": false }))
     }
 
@@ -2618,10 +2690,52 @@ pub fn evolution_set_proposal_status(
 pub fn evolution_chat(
     rt: tauri::State<'_, Arc<Runtime>>,
     host: tauri::State<'_, Arc<AgentHost>>,
+    assets: tauri::State<'_, Arc<crate::asset_grants::AssetGrants>>,
+    app: AppHandle,
     workspace_id: String,
     text: String,
+    attachments: Option<Value>,
 ) -> Result<Value, String> {
-    rt.chat(&host, &workspace_id, &text)
+    let list: Vec<Value> = attachments
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    // 附件校验同 agent_input：路径存在且是普通文件；每条消息 ≤20 个（只传本机路径引用）
+    const MAX_ATTACHMENTS: usize = 20;
+    if list.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "附件过多：{} 个（上限 {MAX_ATTACHMENTS} 个）",
+            list.len()
+        ));
+    }
+    let mut image_paths: Vec<String> = Vec::new();
+    for a in &list {
+        let path = a["path"].as_str().unwrap_or_default();
+        let meta = std::fs::metadata(path).map_err(|_| format!("附件不存在：{path}"))?;
+        if !meta.is_file() {
+            return Err(format!("附件不是普通文件：{path}"));
+        }
+        if a["kind"].as_str() == Some("image") {
+            image_paths.push(path.to_string());
+        }
+    }
+    let res = rt.chat(&host, &workspace_id, &text, list)?;
+    // 图片显示授权登记（与 agent_input 同口径：气泡缩略图/重启后历史回放）
+    if !image_paths.is_empty() {
+        let sid = res["round"]["sessionId"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                rt.store
+                    .get(&workspace_id)
+                    .and_then(|p| p.resident_session_id)
+            })
+            .unwrap_or_default();
+        if !sid.is_empty() {
+            assets.grant_session(&sid, &image_paths);
+            crate::asset_grants::allow_scope(&app, &image_paths);
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command(async)]
@@ -3505,8 +3619,8 @@ mod tests {
             true,
             240,
         );
-        assert!(chat.contains("【用户对项目负责人说】请关注性能"));
-        assert!(chat.contains("一句话说清"), "v3：chat 分档+回合纪律");
+        // 用户对话轮：首条消息=用户原文（对话流展示的就是用户说的话；纪律在 lead 场景段）
+        assert_eq!(chat, "请关注性能");
         let sched = first_message("scheduled", 3, None, "DB", "", 60, 6, true, 240);
         assert!(sched.contains("按计划的自主唤醒"));
         let goal = first_message("goal", 4, None, "DB", "", 60, 6, true, 240);

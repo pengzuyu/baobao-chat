@@ -297,3 +297,16 @@ export function fmtTokens(n: number | null | undefined): string {
   const w = n / 10_000;
   return `${w >= 100 ? Math.round(w) : w.toFixed(1)} 万`;
 }
+
+/** 旧版用户对话轮首条消息的模板包裹：壳曾把用户原文包成
+ *  「【用户对项目负责人说】{原文}\n\n先 project_snapshot …本轮 ≤N 分钟；待决策 ≥M 时…」。
+ *  2026-12-30 起首条消息直接送用户原文（纪律在 lead 场景段），历史回放把旧包裹剥掉，
+ *  只显示用户当时真正说的话 */
+const LEAD_WRAP_HEAD = '【用户对项目负责人说】';
+const LEAD_WRAP_TAIL = '\n\n先 project_snapshot 对齐现状再行动';
+export function stripLeadTemplate(text: string): string {
+  if (!text.startsWith(LEAD_WRAP_HEAD)) return text;
+  const rest = text.slice(LEAD_WRAP_HEAD.length);
+  const at = rest.indexOf(LEAD_WRAP_TAIL);
+  return (at >= 0 ? rest.slice(0, at) : rest).trim();
+}

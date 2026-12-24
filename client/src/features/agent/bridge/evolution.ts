@@ -8,6 +8,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isTauriAvailable } from './tauri';
+import type { AttachmentPayload } from './types';
 
 export type EvolutionStatus =
   | 'disabled'
@@ -602,10 +603,25 @@ export async function evolutionImplement(workspaceId: string, proposalId: string
   return res.round;
 }
 
-export async function evolutionChat(workspaceId: string, text: string): Promise<RoundRecord> {
-  // running 中走 steer 注入：round 可能为 null（无活动轮时壳仍注入），steered=true
-  const res = await invoke<{ round: RoundRecord | null; steered?: boolean }>('evolution_chat', { workspaceId, text });
-  return res.round ?? { id: '', projectId: workspaceId, trigger: 'chat', startedAt: Date.now(), finishedAt: null, outcome: null, summary: '', reason: '', sessionId: null, finished: false, nextWakeup: null, agents: [] };
+/** 用户对话受理结果：turn=起了新 chat 轮；steer=注入运行中的 chat 轮（不打断）；
+ *  queued=后台轮运行中，排队等它收口后起 chat 轮（对话流里后台轮整轮不显示） */
+export interface EvolutionChatResult {
+  mode: 'turn' | 'steer' | 'queued';
+  round: RoundRecord | null;
+}
+
+export async function evolutionChat(
+  workspaceId: string,
+  text: string,
+  attachments?: AttachmentPayload[],
+): Promise<EvolutionChatResult> {
+  const res = await invoke<{ round: RoundRecord | null; steered?: boolean; queued?: boolean }>('evolution_chat', {
+    workspaceId,
+    text,
+    attachments: attachments && attachments.length ? attachments : null,
+  });
+  const mode = res.queued ? 'queued' : res.steered ? 'steer' : 'turn';
+  return { mode, round: res.round ?? null };
 }
 
 /** v3 巡检建议定夺：adopt=壳代发 chat「先做建议：{title}」并标 adopted；ignore 标 ignored。回执形状以壳为准，缺省靠刷新 */

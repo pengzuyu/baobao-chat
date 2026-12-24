@@ -9,6 +9,7 @@
 import { create } from 'zustand';
 import { message } from 'antd';
 import { getAgentBridge } from '../bridge';
+import { evolutionChat } from '../bridge/evolution';
 import { reportAgentTask, sendEventNotification, workbenchVisible } from '../bridge/notify';
 import { playVoice } from '../../../shared/voice/playVoice';
 import type {
@@ -347,6 +348,15 @@ interface AgentState {
   sendTextTo: (sessionId: string, text: string, attachments?: AttachmentPayload[], localQId?: string) => Promise<'turn' | 'steer' | undefined>;
   /** 工作台发送；返回受理形态同 sendTextTo（D49） */
   sendText: (text: string, attachments?: AttachmentPayload[]) => Promise<'turn' | 'steer' | undefined>;
+  /** 项目进化对话发送（D57）：走壳 evolution_chat（空闲起 chat 轮 / chat 轮运行中 steer /
+   *  后台轮运行中排队）。与工作台 sendText 同款乐观上屏 + 受理回写 + 被拒撤回；
+   *  sid 为空（常驻会话尚未建立）不乐观上屏，回合起来后由历史回填显示 */
+  sendEvolutionChat: (
+    workspaceId: string,
+    sessionId: string | null | undefined,
+    text: string,
+    attachments?: AttachmentPayload[],
+  ) => Promise<'turn' | 'steer' | 'queued' | undefined>;
   /** 外部系统事件投递（D56 通知自动分析）：source=external——RT 侧回合无人值守、运行中
    *  以外部事件前缀注入。**不乐观上屏用户气泡**（外部事件不是用户发言，由 RT 的
    *  user.steer/回合投影渲染）。返回完整受理结果（steer 带 seq，通知卡按它追踪状态） */
@@ -1447,6 +1457,52 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     }
     settleSteerRow(sid, optimisticKey, res);
     if (wasFirst) void get().deriveTitleIfPlaceholder(sid, splitQuoteBlock(text).question);
+    return res.mode;
+  },
+
+  sendEvolutionChat: async (workspaceId, sid, text, attachments) => {
+    if (!text.trim() && !(attachments ?? []).length) return;
+    if (!sid) {
+      // 常驻会话尚未建立（项目还没跑过任何一轮）：没有可乐观上屏的流，等回合起来回填
+      const res = await evolutionChat(workspaceId, text, attachments);
+      return res.mode;
+    }
+    // 乐观上屏（同 sendText）；回合活跃期预判为补充行（D49 steer；以壳回执为准）
+    const optimisticKey = nextKey('u');
+    const steer = isSteerStatus(get().sessions.find((m) => m.id === sid)?.status);
+    set((s) => ({
+      streams: { ...s.streams, [sid]: [...(s.streams[sid] ?? []), { kind: 'user', key: optimisticKey, text, ts: Date.now(), origin: 'workbench', attachments, ...(steer ? { steer: STEER_PENDING } : {}) }] },
+      sessions: touchSession(s.sessions, sid, {}),
+    }));
+    localTurns.add(sid);
+    let res: Awaited<ReturnType<typeof evolutionChat>>;
+    try {
+      res = await evolutionChat(workspaceId, text, attachments);
+    } catch (err) {
+      localTurns.delete(sid);
+      withdrawRejectedMessage(sid, optimisticKey, err);
+      throw err;
+    }
+    // 受理回写乐观行：steer=补充行；turn/queued=普通行（后台轮收口后起的 chat 轮在
+    // WAL 里的 user 行由历史回填按行数对账——行已在流里不会重复）
+    set((s) => {
+      const list = s.streams[sid];
+      const idx = list ? list.findIndex((it) => it.key === optimisticKey) : -1;
+      if (!list || idx < 0) return s;
+      const it = list[idx];
+      if (it.kind !== 'user') return s;
+      const next = [...list];
+      if (res.mode === 'steer') {
+        next[idx] = { ...it, steer: it.steer ?? { seq: -1 } };
+      } else if (it.steer) {
+        const plain = { ...it };
+        delete plain.steer;
+        next[idx] = plain;
+      } else return s;
+      return { streams: { ...s.streams, [sid]: next } };
+    });
+    // 补充不触发 running：登记不消费会误跳过后面的提问行对账
+    if (res.mode === 'steer') localTurns.delete(sid);
     return res.mode;
   },
 
