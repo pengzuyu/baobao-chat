@@ -641,11 +641,17 @@ impl AgentHost {
             .iter()
             .map(|s| s.to_row())
             .collect();
-        // 持久列表（camelCase → snake_case 归一供 FE mapSession）
+        // 持久列表（camelCase → snake_case 归一供 FE mapSession）。
+        // limit 从 200 提到 1000（2026-12-25 真机「任务会话只剩两个」）：项目进化的事项
+        // 会话 / 负责人会话同样落 agent_session 并和用户会话抢这个窗口——v7 §12 第④条
+        // 预警的挤占已发生（149 条 project-issue + 8 条 project-lead 把最近 200 槽占掉
+        // 157 个，无工作目录的「任务」会话 25 条只剩 2 条在窗口内）。隐形行由前端按
+        // origin 过滤（project-lead/project-evolution 等、未登记父项目的事项会话），
+        // 这里只需把窗口放大到能盖住历史会话。
         let durable: Vec<Value> = self
             .ensure_running()
             .ok()
-            .and_then(|_| self.request("session.list", json!({ "limit": 200 })).ok())
+            .and_then(|_| self.request("session.list", json!({ "limit": 1000 })).ok())
             .and_then(|rep| rep["items"].as_array().cloned())
             .map(|items| items.iter().map(camel_to_snake_session).collect())
             .unwrap_or_default();
