@@ -451,7 +451,7 @@ impl Store {
     /// 最近会话（updated_at 倒序）+ 首条提问预览 + 事件数
     pub fn recent_sessions(&self, limit: u32) -> Result<Vec<SessionBrief>, StoreError> {
         let mut out = Vec::new();
-        for row in self.list_sessions_with_workspace(limit)? {
+        for row in self.list_sessions_with_workspace(limit, 0)? {
             // CAST：text 字段非字符串时也落成文本；坏 payload 经 json_valid 短路为 NULL
             let preview: Option<String> = self
                 .conn

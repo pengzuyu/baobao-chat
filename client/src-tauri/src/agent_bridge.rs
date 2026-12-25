@@ -641,20 +641,12 @@ impl AgentHost {
             .iter()
             .map(|s| s.to_row())
             .collect();
-        // 持久列表（camelCase → snake_case 归一供 FE mapSession）。
-        // limit 从 200 提到 1000（2026-12-25 真机「任务会话只剩两个」）：项目进化的事项
-        // 会话 / 负责人会话同样落 agent_session 并和用户会话抢这个窗口——v7 §12 第④条
-        // 预警的挤占已发生（149 条 project-issue + 8 条 project-lead 把最近 200 槽占掉
-        // 157 个，无工作目录的「任务」会话 25 条只剩 2 条在窗口内）。隐形行由前端按
-        // origin 过滤（project-lead/project-evolution 等、未登记父项目的事项会话），
-        // 这里只需把窗口放大到能盖住历史会话。
+        // 持久列表（camelCase → snake_case 归一供 FE mapSession）
         let durable: Vec<Value> = self
-            .ensure_running()
-            .ok()
-            .and_then(|_| self.request("session.list", json!({ "limit": 1000 })).ok())
-            .and_then(|rep| rep["items"].as_array().cloned())
-            .map(|items| items.iter().map(camel_to_snake_session).collect())
-            .unwrap_or_default();
+            .list_all_sessions_raw()
+            .iter()
+            .map(camel_to_snake_session)
+            .collect();
         // 缓存行优先；持久行只补缓存没有的（历史会话）
         let cache_ids: Vec<String> = cache_rows
             .iter()
@@ -667,6 +659,45 @@ impl AgentHost {
                 .map_or(true, |id| !cache_ids.contains(&id.to_string()))
         }));
         rows.sort_by(|a, b| b["updated_at"].as_i64().cmp(&a["updated_at"].as_i64()));
+        rows
+    }
+
+    /// RT 持久会话行全量（`session.list` 分页取到不足一页为止；camelCase 原样）。
+    /// 2026-12-25 真机「任务会话只剩两个」：项目进化的事项会话 / 负责人会话同样落
+    /// agent_session 并和用户会话抢窗口——一次性 `limit=200` 截断时 149 条
+    /// project-issue + 8 条 project-lead 占了 200 槽的 157 个，无工作目录的 25 条
+    /// 「任务」会话只剩 2 条落在窗口内（第 3 新的排 203 名）。隐形行由前端按 origin
+    /// 过滤，这里负责把持久会话全部取回来，不再有截断窗口。
+    /// RT 不可用/请求失败返回空（调用方回落纯缓存）。
+    pub fn list_all_sessions_raw(&self) -> Vec<Value> {
+        const PAGE: u32 = 200;
+        let mut rows: Vec<Value> = Vec::new();
+        if self.ensure_running().is_err() {
+            return rows;
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut offset: u32 = 0;
+        loop {
+            let Ok(rep) = self.request("session.list", json!({ "limit": PAGE, "offset": offset }))
+            else {
+                break;
+            };
+            let items = rep["items"].as_array().cloned().unwrap_or_default();
+            let got = items.len() as u32;
+            for r in items {
+                // 翻页期间有会话在更新时 updated_at 漂移，同一行可能被给两次
+                let dup = r["id"]
+                    .as_str()
+                    .map_or(false, |id| !seen.insert(id.to_string()));
+                if !dup {
+                    rows.push(r);
+                }
+            }
+            if got < PAGE {
+                break;
+            }
+            offset += got;
+        }
         rows
     }
 

@@ -247,10 +247,13 @@ impl Store {
     /// form/conv_id（2026-12-01 贯通）：左栏日常/任务二分权威源——此前前端只靠
     /// IndexedDB embedded 映射二分，登出 localClearAll 清库后映射恒空，日常会话
     /// 全部落错「任务」区（库列随 u-{uid} 目录存活，登出无损）。
-    /// updated_at 倒序，limit 截断。
+    /// updated_at 倒序，limit 截断，offset 分页（2026-12-25：壳按页取全量——只用
+    /// limit 时进化内部会话（project-lead/project-issue）也占窗口，会把用户历史
+    /// 会话挤出列表）。
     pub fn list_sessions_with_workspace(
         &self,
         limit: u32,
+        offset: u32,
     ) -> Result<Vec<SessionListRow>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, COALESCE(w.path, ''), s.mode, s.model_override, \
@@ -258,9 +261,9 @@ impl Store {
                     s.form, s.conv_id, s.origin
              FROM agent_session s
              LEFT JOIN agent_workspace w ON w.id = s.workspace_id
-             ORDER BY s.updated_at DESC LIMIT ?1",
+             ORDER BY s.updated_at DESC LIMIT ?1 OFFSET ?2",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
             Ok(SessionListRow {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -777,7 +780,7 @@ mod tests {
         daily.updated_at = 1000;
         store.insert_session(&daily).unwrap();
 
-        let rows = store.list_sessions_with_workspace(10).unwrap();
+        let rows = store.list_sessions_with_workspace(10, 0).unwrap();
         assert_eq!(rows.len(), 2);
         // updated_at 倒序：proj 在前
         assert_eq!(rows[0].id, "sess-proj");
@@ -789,10 +792,10 @@ mod tests {
         store
             .set_session_workspace("sess-daily", Some("ws-1"))
             .unwrap();
-        let again = store.list_sessions_with_workspace(10).unwrap();
+        let again = store.list_sessions_with_workspace(10, 0).unwrap();
         assert!(again.iter().all(|r| r.workspace == "/repo/proj"));
         store.set_session_workspace("sess-daily", None).unwrap();
-        let back = store.list_sessions_with_workspace(10).unwrap();
+        let back = store.list_sessions_with_workspace(10, 0).unwrap();
         assert_eq!(
             back.iter()
                 .find(|r| r.id == "sess-daily")
@@ -800,5 +803,34 @@ mod tests {
                 .workspace,
             ""
         );
+    }
+
+    /// 2026-12-25：`session.list` 分页（limit+offset）——壳按页取全量，旧实现只用
+    /// limit 截断时进化内部会话会把用户历史会话挤出列表。
+    #[test]
+    fn list_sessions_with_workspace_pages_by_offset() {
+        let (_dir, store) = testutil::open_store();
+        for (id, updated) in [("sess-a", 3000), ("sess-b", 2000), ("sess-c", 1000)] {
+            let mut s = testutil::sample_session(id);
+            s.updated_at = updated;
+            store.insert_session(&s).unwrap();
+        }
+        // 第一页：最近 2 条
+        let p1 = store.list_sessions_with_workspace(2, 0).unwrap();
+        assert_eq!(
+            p1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["sess-a", "sess-b"]
+        );
+        // 第二页：剩余 1 条（不足一页=到底）
+        let p2 = store.list_sessions_with_workspace(2, 2).unwrap();
+        assert_eq!(
+            p2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["sess-c"]
+        );
+        // 越界偏移：空
+        assert!(store
+            .list_sessions_with_workspace(2, 99)
+            .unwrap()
+            .is_empty());
     }
 }

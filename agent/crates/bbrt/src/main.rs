@@ -1257,12 +1257,15 @@ fn dispatch(
                 .unwrap_or(false);
             Some(RuntimeToHost::WorkspaceForgot { ok })
         }
-        HostToRuntime::SessionList { limit } => {
+        HostToRuntime::SessionList { limit, offset } => {
             // D19 持久会话列表（宿主重启恢复数据源；活跃状态由宿主缓存叠加）
             let items = store
                 .lock()
                 .ok()
-                .and_then(|s| s.list_sessions_with_workspace(limit.unwrap_or(50)).ok())
+                .and_then(|s| {
+                    s.list_sessions_with_workspace(limit.unwrap_or(50), offset.unwrap_or(0))
+                        .ok()
+                })
                 .unwrap_or_default()
                 .into_iter()
                 .map(|r| bbrt_protocol::SessionListItem {

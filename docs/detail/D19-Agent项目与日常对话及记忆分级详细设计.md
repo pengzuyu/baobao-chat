@@ -68,7 +68,7 @@
 | 宿主→RT REQ | `workspace.register` | `{path, name?}` → `workspace.registered{item}`（realpath upsert） |
 | 宿主→RT REQ | `workspace.list` | → `workspace.listed{items[]}`（last_opened_at 倒序） |
 | 宿主→RT REQ | `workspace.forget` | `{id}` → `workspace.forgot{ok}`（解除会话关联+删行） |
-| 宿主→RT REQ | `session.list` | `{limit?}` → `session.listed{items[]}`（agent_session JOIN agent_workspace：id/title/workspace/mode/modelPolicy/modelOverride/status/时间戳/summary；**宿主重启恢复会话列表的数据源**） |
+| 宿主→RT REQ | `session.list` | `{limit?, offset?}` → `session.listed{items[]}`（agent_session JOIN agent_workspace：id/title/workspace/mode/modelPolicy/modelOverride/status/时间戳/summary；**宿主重启恢复会话列表的数据源**；`offset` 2026-12-25 加：壳按页取全量——只用 `limit` 时进化内部会话也占窗口，会把用户历史会话挤出列表） |
 | 宿主→RT REQ | `memory.list` 增参 | `scope?:"user"|"project"` + `workspacePath?`（缺省=user 旧口径兼容；project 无路径=全部分区合并带 workspaceName） |
 | 宿主→RT REQ | `memory.delete` 增参 | 同上两参 |
 | RT→宿主 UNT | `memory.saved` 增字段 | `scope?`+`workspaceName?`（optional 兼容） |

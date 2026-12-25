@@ -1293,7 +1293,10 @@ fn e2e_model_switch_on_unloaded_session_revives() {
     send_msg(
         &mut stdin3,
         "o-2",
-        &HostToRuntime::SessionList { limit: None },
+        &HostToRuntime::SessionList {
+            limit: None,
+            offset: None,
+        },
     );
     let listed = until(&pump3, "session.listed", &mut seen3);
     let row = listed
@@ -2353,7 +2356,10 @@ fn e2e_stale_model_ref_heals_to_default() {
     send_msg(
         &mut stdin,
         "h-4",
-        &HostToRuntime::SessionList { limit: None },
+        &HostToRuntime::SessionList {
+            limit: None,
+            offset: None,
+        },
     );
     let listed = until(&pump, "session.listed", &mut seen);
     let row = listed

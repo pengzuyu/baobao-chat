@@ -1229,6 +1229,11 @@ pub enum HostToRuntime {
     SessionList {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
+        /// 分页偏移（2026-12-25）：壳按页取全量——只给 limit 时按全量 updated_at
+        /// 截断，项目进化的内部会话（project-lead/project-issue）同样占窗口，会把
+        /// 用户历史会话挤出列表；缺省 0（旧调用方一次取一页，行为不变）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
     },
 
     // -- D57 v6 §5 执行侧自研 executor（2026-12-23）：与工作台会话完全无关的

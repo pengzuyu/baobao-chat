@@ -244,7 +244,9 @@ impl Runtime {
         self.live_session_ids(host).contains(sid)
     }
 
-    /// RT 侧活会话 id 集合（`session.list` 一次拉取；status=ended 的不算）
+    /// RT 侧活会话 id 集合（`session.list` 分页取全量；status=ended 的不算）。
+    /// 2026-12-25 改走 `list_all_sessions_raw`：此前 `limit=500` 一次拉，会话总数
+    /// 涨过 500 后老的事项会话会掉出窗口→被判「不在了」→ 同一事项重开第二条会话
     fn live_session_ids(&self, host: &AgentHost) -> std::collections::HashSet<String> {
         let mut set: std::collections::HashSet<String> = self
             .sessions
@@ -253,14 +255,12 @@ impl Runtime {
             .keys()
             .cloned()
             .collect();
-        if let Ok(rep) = host.request("session.list", json!({ "limit": 500 })) {
-            for it in rep["items"].as_array().into_iter().flatten() {
-                let id = it["id"].as_str().unwrap_or("");
-                if id.is_empty() || it["status"].as_str() == Some("ended") {
-                    continue;
-                }
-                set.insert(id.to_string());
+        for it in host.list_all_sessions_raw() {
+            let id = it["id"].as_str().unwrap_or("");
+            if id.is_empty() || it["status"].as_str() == Some("ended") {
+                continue;
             }
+            set.insert(id.to_string());
         }
         set
     }

@@ -1670,7 +1670,10 @@ fn golden_d19_workspace_and_session_list_messages() {
         json!({"type":"workspace.forget","id":"ws-1"}),
     );
     golden(
-        &HostToRuntime::SessionList { limit: Some(50) },
+        &HostToRuntime::SessionList {
+            limit: Some(50),
+            offset: None,
+        },
         json!({"type":"session.list","limit":50}),
     );
     golden(
