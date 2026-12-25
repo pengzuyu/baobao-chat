@@ -85,6 +85,9 @@ impl Runtime {
             }
             let map = judge::read_sessions(&dir);
             let now = now_ms();
+            // 会话活着的判据：内存缓存 + RT 持久会话列表（应用重启后缓存清空，
+            // 只看缓存会把同一个事项重新开一条会话——事项必须始终只有一条会话）
+            let mut alive: Option<std::collections::HashSet<String>> = None;
             for card in &issues {
                 let id = card["id"].as_str().unwrap_or("");
                 if id.is_empty() {
@@ -94,10 +97,13 @@ impl Runtime {
                 if !should_dispatch(card, entry.as_ref(), now) {
                     continue;
                 }
-                // 有 sid 但会话还活着（上次没刷新过时间戳）→ 按活会话算，不动
+                // 有 sid 且那个会话还在（哪怕超了时间窗）→ 不重开、不打扰，交给 nextStep 注入
                 if let Some(e) = entry.as_ref() {
-                    if self.session_alive(&e.session_id) {
-                        continue;
+                    if !e.session_id.is_empty() {
+                        let live = alive.get_or_insert_with(|| self.live_session_ids(host));
+                        if live.contains(&e.session_id) {
+                            continue;
+                        }
                     }
                 }
                 // 本 tick 有卡该开跑：即便派发失败（已记冷却）也让 tick 收紧一档
@@ -121,7 +127,7 @@ impl Runtime {
         pending
     }
 
-    /// 单个事项：建/复用 worktree → 起会话 → 落映射 → 置 running → 发首条消息
+    /// 单个事项：建/复用 worktree → 起会话（已有会话就沿用，不重开）→ 落映射 → 置 running → 发首条消息
     fn dispatch_issue(
         &self,
         host: &AgentHost,
@@ -148,31 +154,38 @@ impl Runtime {
             let wt = create_worktree_named(&project_root, &root, &safe_segment(id), &branch, ts)?;
             wt
         };
-        let session_title = format!("[事项] {title}");
-        let sid = host.start_session(
-            &workspace.to_string_lossy(),
-            &p.mode,
-            p.model.as_deref(),
-            Some(&session_title),
-            Some("project-issue"),
-            None,
-            None,
-        )?;
+        // 单个事项永远只有一条会话：sessions.json 里已登记且那个会话还在 → 沿用它，
+        // 不再 session.start 新建一条
+        let prev = judge::read_sessions(dir).get(id).cloned();
+        let (sid, reused) = match prev.as_ref().map(|e| e.session_id.clone()).filter(|s| !s.is_empty()) {
+            Some(sid) if self.session_exists(host, &sid) => (sid, true),
+            _ => {
+                let session_title = format!("[事项] {title}");
+                let sid = host.start_session(
+                    &workspace.to_string_lossy(),
+                    &p.mode,
+                    p.model.as_deref(),
+                    Some(&session_title),
+                    Some("project-issue"),
+                    None,
+                    None,
+                )?;
+                (sid, false)
+            }
+        };
         // 先落映射再发消息：RT 可能在回执前就发 session.state
         let mut map = judge::read_sessions(dir);
         let now = now_ms();
-        map.insert(
-            id.to_string(),
-            IssueSession {
-                issue_id: id.to_string(),
-                session_id: sid.clone(),
-                workspace: workspace.to_string_lossy().into_owned(),
-                branch: branch.clone(),
-                created_at: now,
-                updated_at: now,
-                ..Default::default()
-            },
-        );
+        let mut entry = prev.clone().unwrap_or_default();
+        entry.issue_id = id.to_string();
+        entry.session_id = sid.clone();
+        entry.workspace = workspace.to_string_lossy().into_owned();
+        entry.branch = branch.clone();
+        entry.updated_at = now;
+        if entry.created_at == 0 {
+            entry.created_at = now;
+        }
+        map.insert(id.to_string(), entry);
         write_sessions(dir, &map)?;
         // 卡置 running（不碰 stage——阶段由会话自己推进）
         let mut next = card.clone();
@@ -203,18 +216,53 @@ impl Runtime {
                 rep["message"].as_str().unwrap_or("runtime error")
             ));
         }
-        crate::hlog!("[bbc-evolution] 事项 {id} 已派发：{sid}");
+        // 时间线：派发/沿用记一条（用户能在事项抽屉里看清「什么时候起的会话」）
+        let mut ev = super::workers::event(
+            now,
+            "issue.dispatched",
+            &p.workspace_id,
+            if reused {
+                format!("沿用事项会话 {sid}（继续推进）")
+            } else {
+                format!("派发事项会话 {sid}")
+            },
+        );
+        ev.issue_id = Some(id.to_string());
+        super::workers::append_event(dir, &ev);
+        crate::hlog!(
+            "[bbc-evolution] 事项 {id} {}",
+            if reused { format!("沿用会话 {sid}") } else { format!("已派发：{sid}") }
+        );
         Ok(())
     }
 
-    /// 会话是否还活着（`session.list` 里能查到且不在终态）
-    fn session_alive(&self, sid: &str) -> bool {
-        self.sessions
+    /// 会话是否还在 RT 的会话列表里（内存缓存 + 持久列表）
+    fn session_exists(&self, host: &AgentHost, sid: &str) -> bool {
+        if self.sessions.lock().unwrap().contains_key(sid) {
+            return true;
+        }
+        self.live_session_ids(host).contains(sid)
+    }
+
+    /// RT 侧活会话 id 集合（`session.list` 一次拉取；status=ended 的不算）
+    fn live_session_ids(&self, host: &AgentHost) -> std::collections::HashSet<String> {
+        let mut set: std::collections::HashSet<String> = self
+            .sessions
             .lock()
             .unwrap()
-            .get(sid)
-            .map(|_| true)
-            .unwrap_or(false)
+            .keys()
+            .cloned()
+            .collect();
+        if let Ok(rep) = host.request("session.list", json!({ "limit": 500 })) {
+            for it in rep["items"].as_array().into_iter().flatten() {
+                let id = it["id"].as_str().unwrap_or("");
+                if id.is_empty() || it["status"].as_str() == Some("ended") {
+                    continue;
+                }
+                set.insert(id.to_string());
+            }
+        }
+        set
     }
 }
 

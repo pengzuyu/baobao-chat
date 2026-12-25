@@ -104,8 +104,12 @@ interface SessionRow {
   ended_at?: number;
   summary?: string;
   /** D57 v7：会话来源（project-lead / project-issue / project-evolution）
-   *  —— 隐形会话据此从工作台列表剔除、不弹通知 */
+   *  —— project-lead/project-evolution 隐形（不进工作台列表、不弹通知）；
+   *  project-issue=事项会话，带 issue_id/parent_workspace 进工作台（归到所属项目） */
   origin?: string | null;
+  /** D57：事项会话对应的项目号（I-001）与所属项目目录 */
+  issue_id?: string | null;
+  parent_workspace?: string | null;
 }
 
 /** 宿主推送的原始事件（snake_case；type 为点号协议名） */
@@ -163,6 +167,9 @@ function mapSession(row: SessionRow): AgentSessionMeta {
     summary: row.summary,
     // 必须带上：漏了它前端的 origin 过滤 / 通知抑制全部失效（事项会话会漏进列表）
     origin: row.origin ?? undefined,
+    // D57：事项会话归到所属项目（issue_id / parent_workspace 由壳 session_list 富化）
+    issueId: row.issue_id ?? undefined,
+    parentWorkspace: row.parent_workspace ?? undefined,
   };
 }
 

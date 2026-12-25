@@ -56,6 +56,8 @@ const TASKS_FILE: &str = "tasks.jsonl";
 const ISSUES_FILE: &str = "issues.json";
 const CLAIMS_FILE: &str = "claims.json";
 const EVENTS_FILE: &str = "events.jsonl";
+/// RT 写的事项时间线（状态流转/要求/任务/决策；壳只读）
+const TIMELINE_FILE: &str = "timeline.jsonl";
 const INBOX_FILE: &str = "inbox.jsonl";
 const PROGRESS_DIR: &str = "progress";
 const RESULTS_DIR: &str = "results";
@@ -723,6 +725,8 @@ pub fn consume_results_in(
     let Ok(entries) = fs::read_dir(&rdir) else {
         return Vec::new();
     };
+    // 事件按事项归属：results 里只有 taskId，得从 tasks.jsonl 反查 issueId
+    let tasks = read_tasks(dir);
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -796,7 +800,11 @@ pub fn consume_results_in(
                 at: now,
                 kind: if failed { "task.failed" } else { "task.done" }.into(),
                 ws_id: ws_id.into(),
-                issue_id: None,
+                issue_id: tasks
+                    .iter()
+                    .find(|t| t.id == task_id)
+                    .map(|t| t.issue_id.clone())
+                    .filter(|s| !s.is_empty()),
                 task_id: Some(task_id.clone()),
                 run_id: Some(run_id.clone()).filter(|r| !r.is_empty()),
                 text,
@@ -1540,6 +1548,41 @@ impl Runtime {
         Ok(json!({ "issues": out }))
     }
 
+    /// 事项会话 → (事项号, 所属项目 workspace 路径)：工作台左栏把事项会话归到项目下面
+    /// （事项会话跑在隔离 worktree `evolution/wt/<issueId>`，不归到父项目就会报成「I-003 项目」）
+    pub fn issue_session_map(&self) -> HashMap<String, (String, String)> {
+        let mut out: HashMap<String, (String, String)> = HashMap::new();
+        for p in self.store.all() {
+            if p.workspace_path.trim().is_empty() {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            for (issue_id, e) in super::judge::read_sessions(&dir) {
+                if !e.session_id.is_empty() {
+                    out.insert(e.session_id, (issue_id, p.workspace_path.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// 事项时间线（前端抽屉「事件流转」）：合并三个源 ——
+    /// ① RT 的 `timeline.jsonl`（创建/状态流转/补充要求/任务/决策）
+    /// ② 壳的 `events.jsonl`（任务领取·收尾·判丢、用户指令；按 issueId 或该事项的任务号归属）
+    /// ③ `progress/<issueId>.jsonl`（判定轮进展）
+    /// 按时间升序，返回最近 `limit` 条；每条正文截到 400 字（events 里的 worker 结论很长）
+    pub fn project_issue_timeline(
+        &self,
+        ws_id: &str,
+        issue_id: &str,
+        limit: usize,
+    ) -> Result<Value, String> {
+        let dir = self.ctx_dir(ws_id)?;
+        Ok(issue_timeline(&dir, issue_id, limit))
+    }
+
     /// 立即停止某任务的执行体（exec.cancel + claim 置 cancelled + events）
     pub fn task_stop(&self, host: &AgentHost, ws_id: &str, task_id: &str) -> Result<Value, String> {
         let dir = self.ctx_dir(ws_id)?;
@@ -1649,73 +1692,266 @@ impl Runtime {
         }))
     }
 
-    /// 事项指令（暂停/恢复/关闭/重开）：壳**不写** issues.json（RT 拥有），
-    /// 只写 inbox 指令 + events，并唤醒常驻协调者
+    /// 事项指令（暂停/恢复/关闭/重开/改优先级/补充要求）：壳**直接写** issues.json
+    /// （用户指令要立即生效，不再等负责人起一个回合；负责人下一轮读盘就看到新状态），
+    /// 再补一条 events（时间线）+ inbox 记录。
+    ///
+    /// `value`：pause=暂停原因（可空）；priority=high|normal|low；requirement=要求原文。
     pub fn issue_directive(
         &self,
         host: &AgentHost,
         ws_id: &str,
         issue_id: &str,
         action: &str,
-        note: &str,
+        value: &str,
     ) -> Result<Value, String> {
-        let p = self
-            .store
-            .get(ws_id)
-            .ok_or_else(|| "项目未开启进化".to_string())?;
         let dir = self.ctx_dir(ws_id)?;
         let now = now_ms();
-        let note = note.trim();
-        let label = match action {
-            "pause" => "暂停",
-            "resume" => "恢复",
-            "close" => "关闭",
-            "reopen" => "重开",
-            other => other,
+        let value = value.trim();
+        let issues = read_issues(&dir);
+        let Some(card) = issues.iter().find(|i| i["id"].as_str() == Some(issue_id)) else {
+            return Err(format!("事项 {issue_id} 不存在"));
         };
-        let kind = match action {
-            "resume" | "reopen" => "issue.resumed",
-            _ => "issue.paused",
-        };
-        let text = if note.is_empty() {
-            format!("用户{label}了事项 {issue_id}")
-        } else {
-            format!("用户{label}了事项 {issue_id}：{note}")
-        };
+        let (next, kind, text) = apply_issue_directive(card, action, value, now)?;
+        write_issue(&dir, &next)?;
         append_inbox(
             &dir,
             &json!({
                 "at": now, "kind": "directive", "source": "user",
-                "issueId": issue_id, "action": action, "note": note, "text": text,
+                "issueId": issue_id, "action": action, "note": value, "text": text,
             }),
         );
         let mut ev = event(now, kind, ws_id, text.clone());
         ev.issue_id = Some(issue_id.to_string());
         append_event(&dir, &ev);
-        // 唤醒常驻协调者：由 RT 落盘 issues.json（壳没有写权限）
-        let mut woken = false;
-        if let Some(sid) = p
-            .resident_session_id
-            .as_ref()
-            .filter(|s| !s.is_empty())
-            .cloned()
-        {
-            let msg = format!(
-                "【项目指令】{text}\n请更新事项 {issue_id} 的 stage/runState/pauseReason，并在 project_snapshot 里核对结果。"
-            );
-            match host.request(
-                "user.message",
-                json!({ "sessionId": sid, "text": msg, "attachments": [], "thinking": Value::Null }),
-            ) {
-                Ok(rep) if rep["type"] != "error" => woken = true,
-                Ok(_) => {}
-                Err(e) => {
-                    crate::hlog!("[bbc-evolution] 事项指令唤醒协调者失败：{e}");
+        // 补充要求：事项会话是这个事项的对话，直接送进去（它当下就能反应）；
+        // 发不出去（还没派发会话 / 会话忙）也不影响要求已落盘，下一轮注入照旧
+        let mut delivered = false;
+        if action == "requirement" {
+            let map = super::judge::read_sessions(&dir);
+            if let Some(sid) = map
+                .get(issue_id)
+                .map(|e| e.session_id.clone())
+                .filter(|s| !s.is_empty())
+            {
+                let msg = format!("{}\n【用户补充要求】{value}", super::judge::state_block(&next, &[]));
+                match host.request(
+                    "user.message",
+                    json!({
+                        "sessionId": sid, "text": msg, "attachments": [],
+                        "thinking": Value::Null, "source": "external", "bg": false,
+                    }),
+                ) {
+                    Ok(rep) if rep["type"] != "error" => delivered = true,
+                    _ => crate::hlog!("[bbc-evolution] 补充要求投递事项会话 {sid} 失败（已落盘，下轮注入）"),
                 }
             }
         }
-        Ok(json!({ "ok": true, "woken": woken, "event": ev }))
+        Ok(json!({
+            "ok": true, "issueId": issue_id, "kind": kind, "text": text,
+            "delivered": delivered, "event": ev,
+        }))
     }
+}
+
+/// 事项时间线合并（纯函数，便于单测）：RT 的 `timeline.jsonl` + 壳的 `events.jsonl`
+/// + `progress/<issueId>.jsonl`（判定进展），按时间升序取最近 `limit` 条。
+pub fn issue_timeline(dir: &Path, issue_id: &str, limit: usize) -> Value {
+    let cap = |s: &str, n: usize| -> String {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else {
+            format!("{}…", s.chars().take(n).collect::<String>())
+        }
+    };
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    // ① RT 时间线（事项状态流转/要求/任务/决策）
+    for v in read_jsonl_tail(&project_file(dir, TIMELINE_FILE), 1000) {
+        if v["issueId"].as_str() != Some(issue_id) {
+            continue;
+        }
+        rows.push((
+            v["at"].as_i64().unwrap_or(0),
+            json!({
+                "at": v["at"],
+                "kind": v["kind"],
+                "text": v["text"],
+                "taskId": v.get("taskId").cloned().unwrap_or(Value::Null),
+                "runId": v.get("runId").cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
+    // ② 壳事件（issueId 直命中；历史行只有 taskId 时按该事项的任务号补认）
+    let task_ids: HashSet<String> = read_tasks(dir)
+        .into_iter()
+        .filter(|t| t.issue_id == issue_id)
+        .map(|t| t.id)
+        .collect();
+    for v in read_jsonl_tail(&project_file(dir, EVENTS_FILE), 4000) {
+        let by_issue = v["issueId"].as_str() == Some(issue_id);
+        let by_task = v["taskId"]
+            .as_str()
+            .is_some_and(|t| task_ids.contains(t));
+        if !by_issue && !by_task {
+            continue;
+        }
+        if v["kind"].as_str() == Some("patrol.quiet") {
+            continue;
+        }
+        rows.push((
+            v["at"].as_i64().unwrap_or(0),
+            json!({
+                "at": v["at"],
+                "kind": v["kind"],
+                "text": cap(v["text"].as_str().unwrap_or(""), 400),
+                "taskId": v.get("taskId").cloned().unwrap_or(Value::Null),
+                "runId": v.get("runId").cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
+    // ③ 判定进展（progress/<issueId>.jsonl）
+    let ppath = dir.join(PROGRESS_DIR).join(format!("{issue_id}.jsonl"));
+    for v in read_jsonl_tail(&ppath, 400) {
+        rows.push((
+            v["at"].as_i64().unwrap_or(0),
+            json!({
+                "at": v["at"],
+                "kind": "judge",
+                "text": cap(v["text"].as_str().unwrap_or(""), 400),
+            }),
+        ));
+    }
+    // 同一毫秒内保持插入顺序（stable sort）
+    rows.sort_by_key(|(at, _)| *at);
+    let total = rows.len();
+    let keep = limit.max(1);
+    let start = total.saturating_sub(keep);
+    let events: Vec<Value> = rows[start..].iter().map(|(_, v)| v.clone()).collect();
+    json!({ "events": events, "total": total })
+}
+
+/// 优先级中文名（事件文案用）
+fn priority_cn(p: &str) -> &'static str {
+    match p {
+        "high" => "高",
+        "low" => "低",
+        _ => "中",
+    }
+}
+
+/// 用户指令 → 事项卡的新状态 + 事件类型 + 事件文案（纯函数，便于单测）。
+///
+/// 校验口径与 RT 的 `Issue::check_transition` 同源：未结束的事项必须有下一步；
+/// 终态只能靠 reopen 回去（reopen 恒回到 received）；paused 必须带原因。
+pub fn apply_issue_directive(
+    card: &Value,
+    action: &str,
+    value: &str,
+    now: i64,
+) -> Result<(Value, &'static str, String), String> {
+    let id = card["id"].as_str().unwrap_or("");
+    let value = value.trim();
+    let stage = card["stage"].as_str().unwrap_or("");
+    let terminal = matches!(stage, "done" | "cancelled");
+    let mut next = card.clone();
+    let (kind, text): (&'static str, String) = match action {
+        "pause" => {
+            if terminal {
+                return Err("事项已结束（已完成/已关闭），不能暂停；要重开请点「重新打开」".into());
+            }
+            let reason = if value.is_empty() {
+                "用户让先放着（先不做）"
+            } else {
+                value
+            };
+            next["runState"] = json!("paused");
+            next["autoState"] = json!("hold");
+            next["pauseReason"] = json!(reason);
+            (
+                "issue.paused",
+                format!("用户让先停一下（{id}）：{reason}"),
+            )
+        }
+        "resume" => {
+            if terminal {
+                return Err("事项已结束，不能恢复；要重开请点「重新打开」".into());
+            }
+            next["runState"] = json!("idle");
+            next["autoState"] = json!("free");
+            next["pauseReason"] = json!("");
+            ("issue.resumed", format!("用户恢复了事项 {id}"))
+        }
+        "close" => {
+            if stage == "cancelled" {
+                return Err(format!("事项 {id} 已经关闭"));
+            }
+            next["stage"] = json!("cancelled");
+            next["runState"] = json!("ended");
+            if let Some(o) = next.as_object_mut() {
+                o.remove("nextCheckAt");
+            }
+            (
+                "issue.closed",
+                if value.is_empty() {
+                    format!("用户关闭了事项 {id}")
+                } else {
+                    format!("用户关闭了事项 {id}：{value}")
+                },
+            )
+        }
+        "reopen" => {
+            next["stage"] = json!("received");
+            next["runState"] = json!("idle");
+            next["outcome"] = json!("none");
+            next["autoState"] = json!("free");
+            next["pauseReason"] = json!("");
+            if let Some(o) = next.as_object_mut() {
+                o.remove("nextCheckAt");
+            }
+            (
+                "issue.reopened",
+                format!("用户重新打开了事项 {id}"),
+            )
+        }
+        "priority" => {
+            if !matches!(value, "high" | "normal" | "low") {
+                return Err("优先级只能是 high / normal / low".into());
+            }
+            let old = card["priority"].as_str().unwrap_or("normal");
+            next["priority"] = json!(value);
+            (
+                "issue.priority",
+                format!(
+                    "用户把优先级改为 {}（原 {}）",
+                    priority_cn(value),
+                    priority_cn(old)
+                ),
+            )
+        }
+        "requirement" => {
+            if value.is_empty() {
+                return Err("补充要求不能为空".into());
+            }
+            let mut reqs = card["requirements"].as_array().cloned().unwrap_or_default();
+            reqs.push(json!({"at": now, "text": value, "source": "user", "consumed": false}));
+            next["requirements"] = json!(reqs);
+            let ver = card["requirementVersion"].as_u64().unwrap_or(0) + 1;
+            next["requirementVersion"] = json!(ver);
+            (
+                "requirement.added",
+                format!("用户补充要求：{}", truncate_chars(value, 160)),
+            )
+        }
+        other => return Err(format!("未知事项指令 {other}")),
+    };
+    // 未结束的事项必须有下一步（与 RT check_transition 同口径）
+    if !matches!(next["stage"].as_str(), Some("done" | "cancelled"))
+        && next["nextStep"].as_str().unwrap_or("").trim().is_empty()
+    {
+        next["nextStep"] = json!("等用户决定下一步");
+    }
+    next["updatedAt"] = json!(now);
+    Ok((next, kind, text))
 }
 
 // ── Tauri 命令（契约 §9；参数 camelCase） ───────────────────────────────────
@@ -1734,6 +1970,16 @@ pub fn project_issues(
     workspace_id: String,
 ) -> Result<Value, String> {
     rt.project_issues(&workspace_id)
+}
+
+#[tauri::command(async)]
+pub fn project_issue_timeline(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    workspace_id: String,
+    issue_id: String,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    rt.project_issue_timeline(&workspace_id, &issue_id, limit.unwrap_or(200))
 }
 
 #[tauri::command(async)]
@@ -1833,6 +2079,30 @@ pub fn project_issue_reopen(
         "reopen",
         &note.unwrap_or_default(),
     )
+}
+
+/// 改优先级（壳直写 issues.json，立即生效）
+#[tauri::command(async)]
+pub fn project_issue_priority(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    priority: String,
+) -> Result<Value, String> {
+    rt.issue_directive(&host, &workspace_id, &issue_id, "priority", &priority)
+}
+
+/// 给事项补一条要求（壳直写 issues.json + 送进事项会话）
+#[tauri::command(async)]
+pub fn project_issue_requirement(
+    rt: tauri::State<'_, Arc<Runtime>>,
+    host: tauri::State<'_, Arc<AgentHost>>,
+    workspace_id: String,
+    issue_id: String,
+    text: String,
+) -> Result<Value, String> {
+    rt.issue_directive(&host, &workspace_id, &issue_id, "requirement", &text)
 }
 
 // ── 单测 ────────────────────────────────────────────────────────────────────
@@ -2660,5 +2930,168 @@ mod tests {
         );
         assert_eq!(evs.len(), 1);
         assert!(evs[0].text.contains("没写结果"));
+    }
+
+    // ── 事项指令直写（2026-12-31）：暂停/恢复/关闭/重开/优先级/补充要求 ──────────
+
+    fn card_for(id: &str) -> Value {
+        json!({
+            "id": id, "title": "登录超时", "kind": "defect", "source": "user",
+            "priority": "normal", "stage": "investigating", "runState": "running",
+            "outcome": "none", "requirements": [{"at": 1, "text": "旧要求", "source": "user"}],
+            "requirementVersion": 1, "nextStep": "查配置", "summary": "s",
+            "autoState": "free", "pauseReason": "", "updatedAt": 1,
+        })
+    }
+
+    #[test]
+    fn directive_pause_sets_hold_and_reason() {
+        let (next, kind, text) = apply_issue_directive(&card_for("I-1"), "pause", "", 100).unwrap();
+        assert_eq!(kind, "issue.paused");
+        assert_eq!(next["runState"], "paused");
+        assert_eq!(next["autoState"], "hold");
+        assert!(!next["pauseReason"].as_str().unwrap().is_empty());
+        assert!(text.contains("I-1"));
+        // 带原因就用原因
+        let (next, _, text) = apply_issue_directive(&card_for("I-1"), "pause", "先等评审", 100).unwrap();
+        assert_eq!(next["pauseReason"], "先等评审");
+        assert!(text.contains("先等评审"));
+        // 终态不能暂停
+        let mut done = card_for("I-1");
+        done["stage"] = json!("done");
+        assert!(apply_issue_directive(&done, "pause", "", 100).is_err());
+    }
+
+    #[test]
+    fn directive_resume_clears_hold_and_reason() {
+        let mut paused = card_for("I-1");
+        paused["runState"] = json!("paused");
+        paused["autoState"] = json!("hold");
+        paused["pauseReason"] = json!("先放着");
+        let (next, kind, _) = apply_issue_directive(&paused, "resume", "", 100).unwrap();
+        assert_eq!(kind, "issue.resumed");
+        assert_eq!(next["runState"], "idle");
+        assert_eq!(next["autoState"], "free");
+        assert_eq!(next["pauseReason"], "");
+    }
+
+    #[test]
+    fn directive_close_and_reopen_roundtrip() {
+        let (closed, kind, text) = apply_issue_directive(&card_for("I-1"), "close", "不做了", 100).unwrap();
+        assert_eq!(kind, "issue.closed");
+        assert_eq!(closed["stage"], "cancelled");
+        assert_eq!(closed["runState"], "ended");
+        assert!(text.contains("不做了"));
+        assert!(closed.get("nextCheckAt").is_none());
+        // 重复关闭被拒
+        assert!(apply_issue_directive(&closed, "close", "", 100).is_err());
+        // 已关闭不能暂停 / 恢复
+        assert!(apply_issue_directive(&closed, "pause", "", 100).is_err());
+        assert!(apply_issue_directive(&closed, "resume", "", 100).is_err());
+        // 重开回到 received / idle / free / outcome=none
+        let (re, kind, _) = apply_issue_directive(&closed, "reopen", "", 100).unwrap();
+        assert_eq!(kind, "issue.reopened");
+        assert_eq!(re["stage"], "received");
+        assert_eq!(re["runState"], "idle");
+        assert_eq!(re["autoState"], "free");
+        assert_eq!(re["outcome"], "none");
+    }
+
+    #[test]
+    fn directive_priority_and_requirement() {
+        let (next, kind, text) = apply_issue_directive(&card_for("I-1"), "priority", "high", 100).unwrap();
+        assert_eq!(kind, "issue.priority");
+        assert_eq!(next["priority"], "high");
+        assert!(text.contains("高"));
+        assert!(apply_issue_directive(&card_for("I-1"), "priority", "urgent", 100).is_err());
+
+        let (next, kind, text) =
+            apply_issue_directive(&card_for("I-1"), "requirement", "改成可配置", 100).unwrap();
+        assert_eq!(kind, "requirement.added");
+        let reqs = next["requirements"].as_array().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1]["text"], "改成可配置");
+        assert_eq!(reqs[1]["source"], "user");
+        assert_eq!(next["requirementVersion"], 2);
+        assert!(text.contains("改成可配置"));
+        assert!(apply_issue_directive(&card_for("I-1"), "requirement", "  ", 100).is_err());
+        assert!(apply_issue_directive(&card_for("I-1"), "whatever", "", 100).is_err());
+        // 非终态 nextStep 空 → 补一句（与 RT check_transition 同口径）
+        let mut blank = card_for("I-1");
+        blank["nextStep"] = json!("");
+        let (next, _, _) = apply_issue_directive(&blank, "priority", "low", 100).unwrap();
+        assert!(!next["nextStep"].as_str().unwrap().is_empty());
+    }
+
+    /// 时间线合并三源：RT timeline.jsonl、壳 events.jsonl（含只有 taskId 的历史行）、
+    /// 判定进展；与别的事项无关的事件滤掉
+    #[test]
+    fn issue_timeline_merges_three_sources_in_order() {
+        let dir = tmpdir();
+        let write = |name: &str, lines: Vec<Value>| {
+            let body: Vec<String> = lines.iter().map(|v| v.to_string()).collect();
+            std::fs::write(dir.join(name), body.join("\n") + "\n").unwrap();
+        };
+        write(
+            "timeline.jsonl",
+            vec![
+                json!({"at": 10, "issueId": "I-1", "kind": "issue.created", "text": "创建事项"}),
+                json!({"at": 50, "issueId": "I-1", "kind": "issue.updated", "text": "阶段：调查中 → 已定位"}),
+                json!({"at": 15, "issueId": "I-2", "kind": "issue.created", "text": "别的事项"}),
+            ],
+        );
+        std::fs::write(
+            dir.join("tasks.jsonl"),
+            format!("{}\n", json!({"id": "T-1-1", "issueId": "I-1"})),
+        )
+        .unwrap();
+        write(
+            "events.jsonl",
+            vec![
+                json!({"at": 20, "kind": "issue.dispatched", "wsId": "ws", "issueId": "I-1", "text": "派发事项会话 sess_1"}),
+                // 历史行只有 taskId（没有 issueId）→ 按任务号归属
+                json!({"at": 30, "kind": "task.done", "wsId": "ws", "taskId": "T-1-1", "text": "T-1-1 收尾"}),
+                json!({"at": 25, "kind": "patrol.quiet", "wsId": "ws", "text": "巡检 · 无事"}),
+                json!({"at": 40, "kind": "task.done", "wsId": "ws", "issueId": "I-2", "taskId": "T-2-1", "text": "别的事"}),
+            ],
+        );
+        std::fs::create_dir_all(dir.join("progress")).unwrap();
+        std::fs::write(
+            dir.join("progress/I-1.jsonl"),
+            format!("{}\n", json!({"at": 45, "source": "judge", "text": "判定：阶段 已定位"})),
+        )
+        .unwrap();
+        let out = issue_timeline(&dir, "I-1", 100);
+        let evs = out["events"].as_array().unwrap();
+        let ats: Vec<i64> = evs.iter().map(|e| e["at"].as_i64().unwrap()).collect();
+        assert_eq!(ats, vec![10, 20, 30, 45, 50], "{evs:?}");
+        let kinds: Vec<&str> = evs.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            vec!["issue.created", "issue.dispatched", "task.done", "judge", "issue.updated"]
+        );
+        // limit 只留最近的
+        let out = issue_timeline(&dir, "I-1", 2);
+        let evs = out["events"].as_array().unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1]["kind"], "issue.updated");
+        // 超长正文被截断（events 里的 worker 结论可能几百字）
+        let long = "长".repeat(600);
+        write(
+            "events.jsonl",
+            vec![json!({"at": 9, "kind": "task.done", "issueId": "I-1", "text": long})],
+        );
+        let out = issue_timeline(&dir, "I-1", 100);
+        let t = out["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "task.done")
+            .unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(t.chars().count() <= 401, "{}", t.chars().count());
+        assert!(t.ends_with('…'));
     }
 }

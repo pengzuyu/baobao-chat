@@ -35,7 +35,40 @@ export const STAGE_META: Record<ProjectStage, { text: string; color: string }> =
   accepted: { text: '已确认', color: 'green' },
   done: { text: '已完成', color: 'green' },
   cancelled: { text: '已关闭', color: 'default' },
+  paused: { text: '已暂停', color: 'gold' },
 };
+
+/** 阶段流转六大步（事项抽屉头部 stepper）：把 11 个 stage 归并成一条一眼能看懂的路径 */
+export const ISSUE_PHASES: { key: string; label: string; stages: string[] }[] = [
+  { key: 'receive', label: '接收', stages: ['received'] },
+  { key: 'investigate', label: '调查', stages: ['investigating', 'diagnosed'] },
+  { key: 'plan', label: '方案', stages: ['planning', 'reviewing', 'ready'] },
+  { key: 'implement', label: '实施', stages: ['implementing'] },
+  { key: 'verify', label: '验证', stages: ['verifying'] },
+  { key: 'done', label: '完成', stages: ['accepted', 'done'] },
+];
+
+/** stage → 所在大步步号（-1=不在主流程上：cancelled / paused / awaiting_user） */
+export function phaseIndexOf(stage: string): number {
+  return ISSUE_PHASES.findIndex((p) => p.stages.includes(stage));
+}
+
+/** 当前卡在等什么 / 下一步会发生什么（事项抽屉顶部一行人话） */
+export function nextHint(vm: IssueVM): string {
+  if (vm.stage === 'cancelled') return '已关闭——要接着做就点「重新打开」';
+  if (vm.stage === 'done' || vm.stage === 'accepted') return '这件事已经结束了';
+  if (vm.runState === 'waiting_decision') return '等你决定——你的定夺会叫醒负责人继续推进';
+  if (vm.runState === 'paused') return vm.pauseReason ? `已暂停：${vm.pauseReason}` : '已暂停——点「恢复」让它接着干';
+  if (vm.runState === 'running') return '事项会话正在处理——点右上角「打开会话」看它当下在干什么';
+  if (vm.runState === 'queued') return '有任务在排队，等执行体领取';
+  if (vm.runState === 'blocked') return '受阻——等负责人重新安排';
+  if (vm.runState === 'waiting_dependency') return '等前置任务完成';
+  if (vm.runState === 'ended') return '这一轮已结束';
+  if (vm.nextCheckAt) {
+    return `等负责人到点推进（${new Date(vm.nextCheckAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })} 再看）`;
+  }
+  return '等负责人安排下一步';
+}
 
 export const RUN_STATE_META: Record<ProjectRunState, { text: string; color: string }> = {
   idle: { text: '空闲', color: 'default' },
@@ -83,10 +116,12 @@ const STAGE_PIPELINE: Record<ProjectStage, { done: number; current: number }> = 
   accepted: { done: 4, current: -1 },
   done: { done: 4, current: -1 },
   cancelled: { done: 0, current: -1 },
+  // paused 不是流程上的一步：四格保持虚线的「不适用」由 pipelineOfStage 单独处理
+  paused: { done: 0, current: -1 },
 };
 
 export function pipelineOfStage(stage: string): IssueProgress {
-  if (stage === 'cancelled') return { research: 'none', plan: 'none', implement: 'none', verify: 'none' };
+  if (stage === 'cancelled' || stage === 'paused') return { research: 'none', plan: 'none', implement: 'none', verify: 'none' };
   const { done, current } = STAGE_PIPELINE[stage as ProjectStage] ?? { done: 0, current: 0 };
   const out: IssueProgress = { research: 'todo', plan: 'todo', implement: 'todo', verify: 'todo' };
   STEP_KEYS.forEach((k, i) => {
@@ -96,16 +131,17 @@ export function pipelineOfStage(stage: string): IssueProgress {
   return out;
 }
 
-/** v5 项目指令（壳只发 directive 给 lead 会话，落盘由 RT 做） */
-export type IssueV5Action = 'pause' | 'resume' | 'close' | 'reopen' | 'stop_task' | 'adjust';
+/** v5 项目指令（壳直写 issues.json，立即生效 + 记一条时间线） */
+export type IssueV5Action = 'pause' | 'resume' | 'close' | 'reopen' | 'stop_task' | 'adjust' | 'requirement';
 
 export const V5_ACTION_TEXT: Record<IssueV5Action, string> = {
-  pause: '暂停',
+  pause: '先不做',
   resume: '恢复',
   close: '关闭',
   reopen: '重新打开',
   stop_task: '停止任务',
-  adjust: '补充要求',
+  adjust: '补充给执行者',
+  requirement: '补充要求',
 };
 
 /** 批量调整（M5）：三个批量指令 = 对每个选中项各调一次对应的 project_issue_* */
@@ -292,7 +328,7 @@ export function issueZone(vm: IssueVM): 'awaiting' | 'active' | 'done' | 'ended'
   return 'active';
 }
 
-/** 按状态出指令钮：已关闭只剩「重新打开」；已暂停/等决定出「恢复」；其余出「暂停/关闭」 */
+/** 按状态出指令钮：已关闭只剩「重新打开」；已暂停/等决定出「恢复」；其余出「先不做/关闭/补充要求」 */
 export function v5ActionsOf(vm: IssueVM): IssueV5Action[] {
   if (!vm.v5) return [];
   if (vm.stage === 'cancelled') return ['reopen'];
@@ -302,7 +338,8 @@ export function v5ActionsOf(vm: IssueVM): IssueV5Action[] {
   else out.push('pause');
   out.push('close');
   if (vm.runningTaskId) out.push('stop_task');
-  if (vm.taskId) out.push('adjust');
+  if (vm.runningTaskId) out.push('adjust');
+  out.push('requirement');
   return out;
 }
 

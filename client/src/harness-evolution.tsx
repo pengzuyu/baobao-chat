@@ -22,7 +22,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { EvolutionPage } from './features/agent/pages/EvolutionPage';
 import { AgentSessionList } from './features/agent/components/AgentSessionList';
-import type { AgentSessionMeta } from './features/agent/bridge/types';
+import type { AgentSessionMeta, AgentWorkspaceInfo } from './features/agent/bridge/types';
 import { ConfigProvider } from 'antd';
 import { antdThemeFrom, cssVarsFrom } from './shared/ui/themeConstants';
 import { useEvolutionStore } from './features/agent/store/evolution';
@@ -355,6 +355,23 @@ const PROGRESS_LINES = [
   { at: NOW - 300_000, kind: 'note', text: '开始排查恢复链路的阶段过滤' },
 ];
 
+/** 事项事件流转（project_issue_timeline）：按事项号给一份时间线 */
+const TIMELINE_BY_ISSUE: Record<string, { at: number; kind: string; text: string }[]> = {
+  'O-001': [
+    { at: NOW - 600_000, kind: 'issue.created', text: '创建事项（来源 agent · 中 优先）：热点查询加缓存' },
+    { at: NOW - 500_000, kind: 'issue.dispatched', text: '派发事项会话 sess-issue-O001' },
+    { at: NOW - 420_000, kind: 'task.created', text: '安排任务 T-001-1（investigate · readonly · 限 30 分钟）：确认问题是否存在并定位发生环节' },
+    { at: NOW - 300_000, kind: 'task.leased', text: 'w-1 领取 T-001-1（r-7a1）' },
+    { at: NOW - 240_000, kind: 'issue.updated', text: '阶段：已接收 → 调查中；下一步：技术分析调查中' },
+  ],
+  'I-002': [
+    { at: NOW - 3_600_000, kind: 'issue.paused', text: '用户让先停一下（I-002）：改动范围等你确认' },
+  ],
+  'D-001': [
+    { at: NOW - 120_000, kind: 'decision.requested', text: '需要你决定 D-001：缓存层用 Caffeine 还是手写？' },
+  ],
+};
+
 /** v3 常驻会话（s-res）的 WAL 历史：dashboard 底部对话流渲染它 */
 const RESIDENT_HISTORY = [
   // 旧版对话轮首条消息的模板包裹：显示层应剥掉模板，只留用户原文
@@ -389,6 +406,11 @@ setFakeInvoke((cmd, args) => {
       return Promise.resolve({ issues: projectIssuesFor(), tasks: [], claims: [], decisions: [], events: [] });
     case 'project_worker_recent':
       return Promise.resolve({ lines: String(args.taskId) === 'T-001-1' ? PROGRESS_LINES : [] });
+    case 'project_issue_timeline':
+      return Promise.resolve({ events: TIMELINE_BY_ISSUE[String(args.issueId)] ?? [] });
+    case 'project_issue_priority':
+    case 'project_issue_requirement':
+      return Promise.resolve({ ok: true });
     case 'project_issue_pause':
     case 'project_issue_resume':
     case 'project_issue_close':
@@ -452,12 +474,26 @@ function SessionHarness() {
   const sessions: AgentSessionMeta[] = [
     { id: 'a', title: '[进化] Alpha', workspace: '', mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench', origin: 'project-lead' },
     { id: 'b', title: '正常会话', workspace: '', mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench' },
+    // D57（2026-12-31）：事项会话进工作台——工作树在 evolution/wt/I-002，壳富化 parentWorkspace 归到 Alpha 项目下
+    {
+      id: 'c', title: '[事项] 列表滚动位置偶尔丢失', workspace: '/Users/x/.baobaochat/u-1/evolution/wt/I-002',
+      mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench',
+      origin: 'project-issue', issueId: 'I-002', parentWorkspace: '/p/alpha',
+    },
+    // 老壳没富化 parentWorkspace 的事项会话 → 保持隐形（不冒出以 issueId 命名的项目）
+    {
+      id: 'd', title: '[事项] 老壳行', workspace: '/Users/x/.baobaochat/u-1/evolution/wt/I-009',
+      mode: 'auto-edit', status: 'idle', createdAt: NOW, updatedAt: NOW, form: 'workbench', origin: 'project-issue',
+    },
+  ];
+  const workspaces: AgentWorkspaceInfo[] = [
+    { id: 'ws-1', path: '/p/alpha', name: 'Alpha', isRepo: true, trusted: true, lastOpenedAt: NOW, createdAt: NOW },
   ];
   return (
     <div data-testid="session-list-host">
       <AgentSessionList
         sessions={sessions}
-        workspaces={[]}
+        workspaces={workspaces}
         activeId={null}
         createError={null}
         onSelect={() => {}}
@@ -905,6 +941,71 @@ function Harness() {
       (document.querySelector('[data-testid="evolution-issue-progress-refresh"]') as HTMLElement | null)?.click();
       await waitFor(() => callsOf('project_worker_recent').length > recentBefore, 5000);
       check('S16n 刷新钮重拉进展', callsOf('project_worker_recent').length > recentBefore, { before: recentBefore, after: callsOf('project_worker_recent').length });
+      // S16p 阶段流转 stepper：O-001 在「调查」步（接收=done、调查=current、完成=todo）
+      check(
+        'S16p 阶段流转 stepper：接收=done、调查=current',
+        document.querySelector('[data-testid="evolution-issue-phase-receive"]')?.getAttribute('data-state') === 'done' &&
+          document.querySelector('[data-testid="evolution-issue-phase-investigate"]')?.getAttribute('data-state') === 'current' &&
+          document.querySelector('[data-testid="evolution-issue-phase-done"]')?.getAttribute('data-state') === 'todo',
+        document.querySelector('[data-testid="evolution-issue-phases"]')?.textContent,
+      );
+      // S16q 事件流转时间线：5 条、升序、带中文标签
+      await waitFor(() => document.querySelectorAll('[data-testid^="evolution-issue-timeline-item-"]').length >= 5, 8000);
+      const tlItems = [...document.querySelectorAll('[data-testid^="evolution-issue-timeline-item-"]')];
+      check(
+        'S16q 事件流转时间线：5 条升序 + 中文标签',
+        tlItems.length === 5 &&
+          tlItems[0]?.getAttribute('data-kind') === 'issue.created' &&
+          tlItems[4]?.getAttribute('data-kind') === 'issue.updated' &&
+          (tlItems[0]?.textContent ?? '').includes('创建') &&
+          (tlItems[4]?.textContent ?? '').includes('阶段：已接收 → 调查中'),
+        tlItems.map((e) => e.getAttribute('data-kind')),
+      );
+      // S16r 改优先级（高/中/低 三段）→ project_issue_priority(ws-1, O-001, high)
+      resetCalls();
+      const prioBox = document.querySelector('[data-testid="evolution-issue-priority-pick-O-001"]');
+      const prioInput = prioBox?.querySelectorAll('.ant-segmented-item-input')[0] as HTMLInputElement | undefined;
+      (prioBox?.querySelectorAll('.ant-segmented-item')[0] as HTMLElement | undefined)?.click();
+      await waitFor(() => callsOf('project_issue_priority').length >= 1, 3000);
+      if (callsOf('project_issue_priority').length === 0) prioInput?.click(); // 兜底：直接点 input
+      await waitFor(() => callsOf('project_issue_priority').length >= 1, 5000);
+      const prioCall = callsOf('project_issue_priority')[0];
+      check(
+        'S16r 改优先级 → project_issue_priority(ws-1, O-001, high)',
+        prioCall?.args.workspaceId === 'ws-1' && prioCall?.args.issueId === 'O-001' && prioCall?.args.priority === 'high',
+        {
+          found: !!prioBox, n: prioBox?.querySelectorAll('.ant-segmented-item-input').length,
+          disabled: prioBox?.querySelector('.ant-segmented-disabled') !== null,
+          inputDisabled: prioInput?.disabled, call: prioCall?.args,
+          text: prioBox?.textContent,
+        },
+      );
+      // S16s 补充要求弹框 → project_issue_requirement
+      resetCalls();
+      await waitFor(
+        () => (document.querySelector('[data-testid="evolution-issue-requirement-O-001"]') as HTMLButtonElement | null)?.disabled === false,
+        6000,
+      );
+      (document.querySelector('[data-testid="evolution-issue-requirement-O-001"]') as HTMLElement | null)?.click();
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-req-input"]') !== null, 5000);
+      check('S16s 补充要求弹输入框', !!document.querySelector('[data-testid="evolution-issue-req-input"]'));
+      const reqBox = document.querySelector('[data-testid="evolution-issue-req-input"]') as HTMLTextAreaElement | null;
+      if (reqBox) {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(reqBox, '超时时间改成可配置默认 5 秒');
+        reqBox.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await sleep(100);
+      resetCalls();
+      (document.querySelector('[data-testid="evolution-issue-req-ok"]') as HTMLElement | null)?.click();
+      await waitFor(() => callsOf('project_issue_requirement').length >= 1, 5000);
+      const reqCall = callsOf('project_issue_requirement')[0];
+      check(
+        'S16t 补充要求 → project_issue_requirement(ws-1, O-001, 文本)',
+        reqCall?.args.workspaceId === 'ws-1' && reqCall?.args.issueId === 'O-001' && reqCall?.args.text === '超时时间改成可配置默认 5 秒',
+        reqCall?.args,
+      );
+      await waitFor(() => document.querySelector('[data-testid="evolution-issue-req-input"]') === null, 5000);
       // 下钻：事项 → 机会抽屉（v4 对象继续可挂）
       (document.querySelector('[data-testid="evolution-issue-link-opportunity"]') as HTMLElement | null)?.click();
       await waitFor(() => document.querySelector('[data-testid="evolution-opp-problem"]') !== null, 12000);
@@ -1180,7 +1281,7 @@ function Harness() {
       (document.querySelector('[data-testid="evolution-bulk-check-I-002"]') as HTMLElement | null)?.click();
       await waitFor(() => (document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '').includes('已选 2 项'), 4000);
       const bulkText = document.querySelector('[data-testid="evolution-bulk-bar"]')?.textContent ?? '';
-      check('S18c 选中 2 项出工具条与计数（暂停/恢复/关闭/取消选择）', bulkText.includes('已选 2 项') && bulkText.includes('暂停') && bulkText.includes('恢复') && bulkText.includes('关闭') && bulkText.includes('取消选择'), bulkText);
+      check('S18c 选中 2 项出工具条与计数（先不做/恢复/关闭/取消选择）', bulkText.includes('已选 2 项') && bulkText.includes('先不做') && bulkText.includes('恢复') && bulkText.includes('关闭') && bulkText.includes('取消选择'), bulkText);
       // 批量暂停 = 逐项调 project_issue_pause
       resetCalls();
       (document.querySelector('[data-testid="evolution-bulk-pause"]') as HTMLElement | null)?.click();
@@ -1260,6 +1361,17 @@ function Harness() {
 setTimeout(() => {
   const t = document.querySelector('[data-testid="session-list-host"]')?.textContent ?? '';
   check('S8 会话列表剔除 [进化] 会话、保留正常会话', !t.includes('[进化]') && t.includes('正常会话'), t.slice(0, 200));
+  // D57：事项会话进工作台——带「事项 I-002」徽标、归在所属项目 Alpha 下面
+  const tag = document.querySelector('[data-testid="session-issue-tag-c"]');
+  check('S8b 事项会话进工作台并带「事项 I-002」徽标', !!tag && (tag.textContent ?? '').includes('I-002'), tag?.textContent);
+  const sub = tag?.closest('.ant-menu-submenu');
+  check(
+    'S8c 事项会话归到所属项目 Alpha 下面',
+    !!sub && (sub.textContent ?? '').includes('Alpha') && (sub.textContent ?? '').includes('[事项] 列表滚动位置偶尔丢失'),
+    sub?.textContent?.slice(0, 120),
+  );
+  const titles = [...document.querySelectorAll('[data-testid="session-list-host"] .ant-menu-submenu-title')].map((e) => e.textContent ?? '');
+  check('S8d 不凭空冒出以 issueId 命名的项目（老壳行保持隐形）', !titles.some((x) => x.includes('I-002') || x.includes('I-009')) && !t.includes('老壳行'), titles);
 }, 2500);
 
 createRoot(document.getElementById('root')!).render(

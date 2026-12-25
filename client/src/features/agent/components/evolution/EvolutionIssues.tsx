@@ -17,7 +17,9 @@ import { Button } from '../../../../shared/ui/Button';
 import {
   projectIssueClose,
   projectIssuePause,
+  projectIssuePriority,
   projectIssueReopen,
+  projectIssueRequirement,
   projectIssueResume,
   projectTaskAdjust,
   projectTaskStop,
@@ -46,10 +48,10 @@ const PRIORITY_OPTIONS: { label: string; value: PriorityFilter }[] = [
   { label: '低', value: 'low' },
 ];
 
-/** 行尾只出这四条项目指令（停止任务/补充要求走详情抽屉） */
+/** 行尾只出这四条项目指令（停止任务/补充要求/优先级走详情抽屉） */
 const ROW_ACTIONS: IssueV5Action[] = ['pause', 'resume', 'close', 'reopen'];
 
-const ACTION_TEXT: Record<string, string> = { pause: '暂停', resume: '恢复', close: '关闭', reopen: '重新打开' };
+const ACTION_TEXT: Record<string, string> = V5_ACTION_TEXT;
 
 function RowActions({ vm, busy, onAct }: { vm: IssueVM; busy: boolean; onAct: (a: IssueV5Action) => void }) {
   const actions = v5ActionsOf(vm).filter((a) => ROW_ACTIONS.includes(a));
@@ -150,6 +152,34 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
       await onReload();
     } catch (e) {
       setAdjustError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 改优先级（壳直写 issues.json，立即生效 + 记一条时间线） */
+  const changePriority = async (vm: IssueVM, priority: 'high' | 'normal' | 'low') => {
+    setBusy(true);
+    setError(null);
+    try {
+      await projectIssuePriority(workspaceId, vm.id, priority);
+      message.success(`已把 ${vm.id} 的优先级改为${priority === 'high' ? '高' : priority === 'low' ? '低' : '中'}`);
+      await onReload();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 补充要求（写进要求列表 + 送进事项会话）；失败往上抛给抽屉弹框展示 */
+  const addRequirement = async (vm: IssueVM, text: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await projectIssueRequirement(workspaceId, vm.id, text);
+      message.success(`已给 ${vm.id} 补上要求`);
+      await onReload();
     } finally {
       setBusy(false);
     }
@@ -281,6 +311,8 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
           setOpenId(null);
           void sendDirective(openIssue, a);
         }}
+        onPriority={(p) => (openIssue ? changePriority(openIssue, p) : undefined)}
+        onRequirement={(text) => (openIssue ? addRequirement(openIssue, text) : Promise.resolve())}
         onOpenOpportunity={() => onOpenTab('decisions')}
         onOpenProposal={(id) => onOpenProposal(id)}
         onOpenTab={() => onOpenTab('decisions')}

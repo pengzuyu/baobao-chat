@@ -276,9 +276,14 @@ export interface AgentSessionMeta {
   form?: 'embedded' | 'workbench';
   /** embedded 会话来源聊天 ID（「回到聊天」按钮兜底数据源；映射被登出清理后仍可达） */
   convId?: string;
-  /** 会话来源标记（011 迁移列；缺省=用户主动创建）。隐形会话
-   *  （project-evolution / project-issue）不进工作台左栏、不弹通知 */
+  /** 会话来源标记（011 迁移列；缺省=用户主动创建）。
+   *  project-lead / project-evolution 是隐形会话（不进工作台左栏、不弹通知）；
+   *  project-issue=事项会话，进工作台列表但归到所属项目下面（见 parentWorkspace/issueId） */
   origin?: string;
+  /** D57：事项会话对应的项目号（I-001）；仅 origin=project-issue 行有 */
+  issueId?: string;
+  /** D57：事项会话归属的项目目录（工作树在 evolution/wt/<issueId>，左栏归组用） */
+  parentWorkspace?: string;
   status: SessionStatus;
   createdAt: number;
   updatedAt: number;

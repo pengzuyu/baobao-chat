@@ -1027,3 +1027,83 @@ fn decision_request_caps_pending_but_high_bypasses() {
     let (ok, out, _) = f.run("project_decision_request", high);
     assert!(ok, "severity=high 不受上限约束：{out}");
 }
+
+/// 事项时间线（timeline.jsonl）：建事项 / 状态流转 / 补充要求 / 建取消任务 / 决策卡
+/// 各落一条可读记录，按事项号归属（前端抽屉「事件流转」的数据源）
+#[test]
+fn timeline_records_key_issue_transitions() {
+    let f = fx();
+    let id = make_issue(&f, "登录超时");
+    // 状态流转：阶段 + 优先级 + 下一步一起改 → 一条合并记录
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({
+            "id": id, "stage": "investigating", "runState": "running",
+            "priority": "low", "nextStep": "查超时配置在哪"
+        }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = f.run(
+        "project_requirement_add",
+        serde_json::json!({ "id": id, "text": "改成可配置" }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({
+            "issueId": id, "kind": "investigate", "goal": "定位超时来源", "scope": "readonly"
+        }),
+    );
+    assert!(ok, "{out}");
+    let task_id = task_row(&f, "T-001-1")["id"].as_str().unwrap().to_string();
+    let (ok, out, _) = f.run(
+        "project_task_cancel",
+        serde_json::json!({ "taskId": task_id, "reason": "换个思路" }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id, "title": "用哪种缓存", "whyUser": "取舍得你定",
+            "options": [{ "label": "A" }, { "label": "B" }]
+        }),
+    );
+    assert!(ok, "{out}");
+
+    let tl = jsonl(&f, "timeline.jsonl");
+    let for_issue: Vec<&serde_json::Value> = tl.iter().filter(|e| e["issueId"] == id).collect();
+    let kinds: Vec<&str> = for_issue
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "issue.created",
+            "issue.updated",
+            "requirement.added",
+            "task.created",
+            "task.cancelled",
+            "decision.requested"
+        ],
+        "{tl:?}"
+    );
+    // 状态流转那条把三维变化写成人话
+    let upd = for_issue[1]["text"].as_str().unwrap();
+    assert!(upd.contains("阶段：已接收 → 调查中"), "{upd}");
+    assert!(upd.contains("运行状态：待安排 → 运行中"), "{upd}");
+    assert!(upd.contains("优先级：高 → 低"), "{upd}");
+    assert!(upd.contains("下一步：查超时配置在哪"), "{upd}");
+    assert!(for_issue[2]["text"].as_str().unwrap().contains("改成可配置"));
+    assert!(for_issue[3]["text"].as_str().unwrap().contains("定位超时来源"));
+    assert!(for_issue[4]["text"].as_str().unwrap().contains("换个思路"));
+    assert!(for_issue[5]["text"].as_str().unwrap().contains("用哪种缓存"));
+    // 无变化的一次更新不刷时间线
+    let before = jsonl(&f, "timeline.jsonl").len();
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "summary": "只是改了现状描述" }),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(jsonl(&f, "timeline.jsonl").len(), before, "仅改 summary 不该记时间线");
+}

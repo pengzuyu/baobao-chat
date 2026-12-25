@@ -6,7 +6,7 @@
 
 import { Space, Tooltip } from 'antd';
 import type { ReactNode } from 'react';
-import { MessageSquarePlus, Pause, Play, Power, RotateCcw, Square } from 'lucide-react';
+import { MessageSquare, MessageSquarePlus, Pause, Play, Power, RotateCcw, Square } from 'lucide-react';
 import { Button } from '../../../../shared/ui/Button';
 import type { IssueAction } from '../../bridge/evolution';
 import { V5_ACTION_TEXT, type IssueVM, type IssueV5Action, v5ActionsOf } from './issue';
@@ -17,14 +17,17 @@ const V5_ICONS: Record<IssueV5Action, ReactNode> = {
   close: <Power size={13} />,
   reopen: <RotateCcw size={13} />,
   stop_task: <Square size={12} />,
-  adjust: <MessageSquarePlus size={13} />,
+  adjust: <MessageSquare size={13} />,
+  requirement: <MessageSquarePlus size={13} />,
 };
 
 const V5_HINTS: Partial<Record<IssueV5Action, string>> = {
-  pause: '让负责人停手，改由你决定何时继续',
+  pause: '先不做：让它停着，直到你点「恢复」',
+  resume: '让它接着干（负责人 / 事项会话重新推进）',
   close: '不再推进这件事（可重新打开）',
-  stop_task: '立即中断正在跑的 worker 会话',
-  adjust: '补充要求会作为指令投递给正在干活的 worker',
+  stop_task: '立即中断正在跑的执行体',
+  adjust: '正在跑的执行体投一句补充指令',
+  requirement: '给这张事项补一条要求（写进要求列表并送进事项会话）',
 };
 
 export function IssueActionBar({ vm, busy, onAction, onV5 }: {

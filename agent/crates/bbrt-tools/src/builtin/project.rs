@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use bbrt_project::issue::{
-    self, ClaimsFile, Issue, Plan, PlanStep, ProjectEvent, Task, TaskResult,
+    self, ClaimsFile, Issue, IssueEvent, Plan, PlanStep, ProjectEvent, Task, TaskResult,
 };
 use bbrt_store::Store;
 
@@ -116,6 +116,31 @@ pub(crate) fn state_dir(
 
 fn write_issues(dir: &Path, issues: &[Issue]) -> Result<(), ToolBlock> {
     issue::write_json_atomic(&issue::issues_path(dir), &issues).map_err(|e| deny(CODE_STATE, e))
+}
+
+/// 写一条事项时间线（best-effort：时间线写不进去不影响主操作本身）
+fn timeline(dir: &Path, issue_id: &str, kind: &str, text: String) {
+    if issue_id.is_empty() {
+        return;
+    }
+    let ev = IssueEvent {
+        at: now_ms(),
+        issue_id: issue_id.to_string(),
+        kind: kind.to_string(),
+        text,
+        ..Default::default()
+    };
+    let _ = issue::append_timeline(dir, &ev);
+}
+
+/// 时间线正文截断（单条太长会把时间线撑得没法读）
+fn timeline_cap(text: &str, cap: usize) -> String {
+    let t = text.trim();
+    if t.chars().count() <= cap {
+        t.to_string()
+    } else {
+        format!("{}…", t.chars().take(cap).collect::<String>())
+    }
 }
 
 /// claims.json（壳写；缺失/坏文件按空——项目刚建立时本来就没有）
@@ -676,7 +701,7 @@ pub(crate) fn issue_create(
     let id = next_issue_id(&issues);
     let mut item = Issue::new(&id, &title, now);
     item.kind = kind.clone();
-    item.source = source;
+    item.source = source.clone();
     item.priority = priority.clone();
     if let Some(s) = str_arg(args, "summary") {
         item.summary = s;
@@ -687,6 +712,12 @@ pub(crate) fn issue_create(
     let next_step = item.next_step.clone();
     issues.push(item);
     write_issues(&dir, &issues)?;
+    timeline(
+        &dir,
+        &id,
+        "issue.created",
+        format!("创建事项（来源 {source} · {priority} 优先）：{title}"),
+    );
     Ok(ok_output(format!(
         "已建 {id}（{kind} · {priority}）：{title}\n下一步：{next_step}；要动起来就用 project_task_create 建任务"
     )))
@@ -765,8 +796,50 @@ pub(crate) fn issue_update(
     if plan_changed {
         next.requirement_version = next.requirement_version.saturating_add(1);
     }
+    // 时间线：把三维状态 / 优先级 / 计划 / 下一步的变化拍成一条可读的流转记录
+    let mut changes: Vec<String> = Vec::new();
+    if cur.stage != next.stage {
+        changes.push(format!(
+            "阶段：{} → {}",
+            issue::stage_label(&cur.stage),
+            issue::stage_label(&next.stage)
+        ));
+    }
+    if cur.run_state != next.run_state {
+        changes.push(format!(
+            "运行状态：{} → {}",
+            issue::run_state_label(&cur.run_state),
+            issue::run_state_label(&next.run_state)
+        ));
+    }
+    if cur.outcome != next.outcome {
+        changes.push(format!(
+            "结果：{} → {}",
+            issue::outcome_label(&cur.outcome),
+            issue::outcome_label(&next.outcome)
+        ));
+    }
+    if cur.priority != next.priority {
+        changes.push(format!(
+            "优先级：{} → {}",
+            issue::priority_label(&cur.priority),
+            issue::priority_label(&next.priority)
+        ));
+    }
+    if cur.auto_state() != next.auto_state() {
+        changes.push(format!("自主度：{} → {}", cur.auto_state(), next.auto_state()));
+    }
+    if plan_changed {
+        changes.push(format!("计划更新（{} 步）", next.plan.steps.len()));
+    }
+    if cur.next_step != next.next_step {
+        changes.push(format!("下一步：{}", timeline_cap(&next.next_step, 120)));
+    }
     issues[idx] = next.clone();
     write_issues(&dir, &issues)?;
+    if !changes.is_empty() {
+        timeline(&dir, &id, "issue.updated", changes.join("；"));
+    }
     Ok(ok_output(format!(
         "{id} 已更新：{} · {} · 结果 {} · 下一步：{}\n要求版本 {}",
         issue::stage_label(&next.stage),
@@ -839,6 +912,15 @@ pub(crate) fn issue_merge(
         target.next_step = "确定处理方式".into();
     }
     write_issues(&dir, &issues)?;
+    timeline(
+        &dir,
+        &target_id,
+        "issue.merged",
+        format!("合并了 {}", merged.join("、")),
+    );
+    for sid in &merged {
+        timeline(&dir, sid, "issue.merged", format!("已合并到 {target_id}"));
+    }
     Ok(ok_output(format!(
         "已把 {} 合并到 {target_id}（要求/任务/计划步骤已并入，源事项置「已取消」保留记录）",
         merged.join("、")
@@ -871,6 +953,8 @@ pub(crate) fn issue_split(
     item.links.decision_ids = src.links.decision_ids.clone();
     issues.push(item);
     write_issues(&dir, &issues)?;
+    timeline(&dir, &id, "issue.split", format!("拆出 {new_id}：{title}"));
+    timeline(&dir, &new_id, "issue.created", format!("从 {id} 拆出：{title}"));
     Ok(ok_output(format!(
         "已从 {id} 拆出 {new_id}：{title}（要求与现状说明已复制，阶段已接收）"
     )))
@@ -896,6 +980,12 @@ pub(crate) fn requirement_add(
         .map(|t| format!("{}（rev {}）", t.id, t.rev))
         .collect();
     write_issues(&dir, &issues)?;
+    timeline(
+        &dir,
+        &id,
+        "requirement.added",
+        format!("补充要求：{}", timeline_cap(&text, 160)),
+    );
     Ok(ok_output(format!(
         "{id} 要求已追加（版本 {version}）：{text}\n排队中、将按新要求执行的任务：{}",
         if affected.is_empty() {
@@ -969,6 +1059,15 @@ pub(crate) fn task_create(
     item.updated_at = now;
     issues[i_idx] = item;
     write_issues(&dir, &issues)?;
+    timeline(
+        &dir,
+        &issue_id,
+        "task.created",
+        format!(
+            "安排任务 {id}（{kind} · {scope} · 限 {max_minutes} 分钟）：{}",
+            timeline_cap(&goal, 120)
+        ),
+    );
     Ok(ok_output(format!(
         "已建任务 {id}（{kind} · {scope} · 版本 {} · ≤{max_minutes} 分钟）：{goal}\n{}",
         task.rev,
@@ -1031,6 +1130,16 @@ pub(crate) fn task_cancel(
             idle = true;
         }
     }
+    timeline(
+        &dir,
+        &issue_id,
+        "task.cancelled",
+        if reason.is_empty() {
+            format!("取消任务 {task_id}")
+        } else {
+            format!("取消任务 {task_id}：{}", timeline_cap(&reason, 120))
+        },
+    );
     Ok(ok_output(format!(
         "{task_id} 已取消{}{}",
         if reason.is_empty() {
@@ -1660,6 +1769,12 @@ pub(crate) fn decision_request(
         .map_err(|e| deny(CODE_STATE, e))?;
     issues[idx] = next;
     write_issues(&dir, &issues)?;
+    timeline(
+        &dir,
+        &issue_id,
+        "decision.requested",
+        format!("需要你决定 {did}：{}", timeline_cap(&title, 120)),
+    );
     Ok(ok_output(format!(
         "已建决策卡 {did}「{title}」（{} 个选项{}{}），事项 {issue_id} 置「等你决定」；用户定夺后壳会叫醒你。别等待——一句话回执结束回合。",
         options.len(),

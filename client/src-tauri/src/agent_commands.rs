@@ -17,9 +17,30 @@ use crate::file_open;
 type Host<'a> = State<'a, Arc<AgentHost>>;
 
 /// 会话列表（宿主缓存镜像；协议无查询消息）
+/// D57：事项会话（origin=project-issue）额外带 `issue_id` 与 `parent_workspace`
+/// （事项会话跑在隔离 worktree 里，前端靠这两个字段把它归到所属项目并打「事项」徽标）
 #[tauri::command(async)]
-pub fn session_list(host: Host) -> Result<Value, String> {
-    Ok(json!({ "items": host.list_sessions() }))
+pub fn session_list(
+    host: Host,
+    evo: State<'_, Arc<crate::evolution::Runtime>>,
+) -> Result<Value, String> {
+    let mut rows = host.list_sessions();
+    let map = evo.issue_session_map();
+    if !map.is_empty() {
+        for r in rows.iter_mut() {
+            if r["origin"].as_str() != Some("project-issue") {
+                continue;
+            }
+            let Some(sid) = r["id"].as_str().and_then(|s| map.get(s)) else {
+                continue;
+            };
+            if let Some(o) = r.as_object_mut() {
+                o.insert("issue_id".into(), json!(sid.0));
+                o.insert("parent_workspace".into(), json!(sid.1));
+            }
+        }
+    }
+    Ok(json!({ "items": rows }))
 }
 
 /// 会话历史（RT session.history 直读 WAL 透传：user/assistant 原文+工具摘要；

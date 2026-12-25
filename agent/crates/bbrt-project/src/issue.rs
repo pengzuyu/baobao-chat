@@ -99,6 +99,15 @@ pub fn run_state_label(state: &str) -> &'static str {
     }
 }
 
+/// 优先级中文名（界面与时间线用）
+pub fn priority_label(priority: &str) -> &'static str {
+    match priority {
+        "high" => "高",
+        "low" => "低",
+        _ => "中",
+    }
+}
+
 /// 结果中文名
 pub fn outcome_label(outcome: &str) -> &'static str {
     match outcome {
@@ -409,6 +418,22 @@ pub struct ProjectEvent {
     pub text: String,
 }
 
+/// 事项时间线条目（RT 写 `timeline.jsonl`，一行一条；壳读它 + 自己的 events.jsonl 合并展示）
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IssueEvent {
+    pub at: i64,
+    pub issue_id: String,
+    /// issue.created | issue.updated | requirement.added | task.created | task.cancelled
+    /// | issue.merged | issue.split | decision.requested
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub run_id: String,
+}
+
 // ── 目录与文件（契约 §1） ────────────────────────────────────────────────────
 
 pub fn issues_path(dir: &Path) -> PathBuf {
@@ -509,6 +534,27 @@ pub fn append_progress(dir: &Path, run_id: &str, kind: &str, text: &str, now: i6
         .open(&path)
         .map_err(|e| format!("打开进展文件失败：{e}"))?;
     writeln!(f, "{line}").map_err(|e| format!("写进展失败：{e}"))?;
+    Ok(())
+}
+
+/// 事项时间线（`timeline.jsonl`，RT 拥有，只追加不改写）
+pub fn timeline_path(dir: &Path) -> PathBuf {
+    dir.join("timeline.jsonl")
+}
+
+/// 追加一条事项时间线（best-effort：写不进去不影响主操作）
+pub fn append_timeline(dir: &Path, ev: &IssueEvent) -> Result<(), String> {
+    if let Some(parent) = timeline_path(dir).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let line = serde_json::to_string(ev).map_err(|e| format!("序列化失败：{e}"))?;
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(timeline_path(dir))
+        .map_err(|e| format!("打开 timeline.jsonl 失败：{e}"))?;
+    writeln!(f, "{line}").map_err(|e| format!("写 timeline.jsonl 失败：{e}"))?;
     Ok(())
 }
 

@@ -660,7 +660,8 @@ export type ProjectStage =
   | 'verifying'
   | 'accepted'
   | 'done'
-  | 'cancelled';
+  | 'cancelled'
+  | 'paused';
 /** 运行状态（契约 §2.2） */
 export type ProjectRunState =
   | 'idle'
@@ -849,6 +850,50 @@ export const projectIssueClose = (workspaceId: string, issueId: string, note?: s
   projectIssueDirective(workspaceId, issueId, 'close', note);
 export const projectIssueReopen = (workspaceId: string, issueId: string, note?: string) =>
   projectIssueDirective(workspaceId, issueId, 'reopen', note);
+
+/** 改优先级（壳直写 issues.json，立即生效 + 记一条时间线） */
+export async function projectIssuePriority(
+  workspaceId: string,
+  issueId: string,
+  priority: 'high' | 'normal' | 'low',
+): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke('project_issue_priority', { workspaceId, issueId, priority });
+}
+
+/** 给事项补一条要求（壳直写 issues.json + 送进事项会话） */
+export async function projectIssueRequirement(workspaceId: string, issueId: string, text: string): Promise<void> {
+  if (!isTauriAvailable()) return;
+  await invoke('project_issue_requirement', { workspaceId, issueId, text });
+}
+
+/** 事项时间线条目（壳 project_issue_timeline 合并 RT 时间线 + 壳事件 + 判定进展） */
+export interface IssueTimelineEvent {
+  at: number;
+  /** issue.created / issue.updated / requirement.added / task.created / task.leased /
+   *  task.done / task.failed / task.lost / task.cancelled / issue.dispatched /
+   *  issue.paused / issue.resumed / issue.closed / issue.reopened / issue.priority /
+   *  decision.requested / issue.merged / issue.split / judge */
+  kind: string;
+  text: string;
+  taskId?: string | null;
+  runId?: string | null;
+}
+
+/** 读一个事项的事件流转（升序，最多 limit 条；壳侧已截断正文） */
+export async function projectIssueTimeline(
+  workspaceId: string,
+  issueId: string,
+  limit = 200,
+): Promise<IssueTimelineEvent[]> {
+  if (!isTauriAvailable()) return [];
+  const res = await invoke<{ events?: IssueTimelineEvent[] }>('project_issue_timeline', {
+    workspaceId,
+    issueId,
+    limit,
+  });
+  return res?.events ?? [];
+}
 
 /** evolution://event 订阅；非 Tauri 返回 noop 取消函数 */
 export function onEvolutionEvent(cb: (ev: EvolutionEvent) => void): () => void {

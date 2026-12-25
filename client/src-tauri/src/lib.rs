@@ -497,6 +497,7 @@ pub fn run() {
             evolution::evolution_cancel_round,
             evolution::workers::project_snapshot,
             evolution::workers::project_issues,
+            evolution::workers::project_issue_timeline,
             evolution::workers::project_task_stop,
             evolution::workers::project_task_adjust,
             evolution::workers::project_worker_recent,
@@ -504,6 +505,8 @@ pub fn run() {
             evolution::workers::project_issue_resume,
             evolution::workers::project_issue_close,
             evolution::workers::project_issue_reopen,
+            evolution::workers::project_issue_priority,
+            evolution::workers::project_issue_requirement,
             // 截图（2026-12-09）：start 供主窗按钮/菜单手动唤起；finish/cancel 由覆盖窗调
             screenshot::shot_start,
             screenshot::shot_info,

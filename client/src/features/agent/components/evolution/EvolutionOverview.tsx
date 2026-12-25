@@ -35,7 +35,9 @@ import { useEvolutionStore } from '../../store/evolution';
 import {
   projectIssueClose,
   projectIssuePause,
+  projectIssuePriority,
   projectIssueReopen,
+  projectIssueRequirement,
   projectIssueResume,
   projectTaskAdjust,
   projectTaskStop,
@@ -501,7 +503,7 @@ function BulkBar({ count, busy, onAct, onClear }: {
       <div style={{ flex: 1 }} />
       <Space size={4} wrap>
         <Button size="small" variant="secondary" icon={<Pause size={13} />} disabled={busy} onClick={() => onAct('pause')} data-testid="evolution-bulk-pause">
-          暂停
+          先不做
         </Button>
         <Button size="small" variant="secondary" icon={<Play size={13} />} disabled={busy} onClick={() => onAct('resume')} data-testid="evolution-bulk-resume">
           恢复
@@ -895,6 +897,34 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
     }
   };
 
+  /** 改优先级（壳直写 issues.json，立即生效 + 记一条时间线） */
+  const setIssuePriority = async (i: IssueVM, priority: 'high' | 'normal' | 'low') => {
+    setBusy(true);
+    setError(null);
+    try {
+      await projectIssuePriority(p.workspaceId, i.id, priority);
+      message.success(`已把 ${i.id} 的优先级改为${priority === 'high' ? '高' : priority === 'low' ? '低' : '中'}`);
+      await onReloadIssues();
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 补充要求（写进要求列表 + 送进事项会话）；失败往上抛给抽屉弹框展示 */
+  const addIssueRequirement = async (i: IssueVM, text: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await projectIssueRequirement(p.workspaceId, i.id, text);
+      message.success(`已给 ${i.id} 补上要求`);
+      await onReloadIssues();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   /** M5 批量调整：逐个调已有的 project_issue_* 指令（不新增命令），失败逐项提示，完成后清选并重拉 */
   const runBulk = async (a: BulkAction) => {
     const ids = pickedVms.map((i) => i.id);
@@ -1084,6 +1114,8 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
         onClose={() => setDetailId(null)}
         onAction={(a) => (detailVM ? onIssueAction(detailVM)(a) : undefined)}
         onV5={(a) => (detailVM ? void onV5Action(detailVM)(a) : undefined)}
+        onPriority={(pr) => (detailVM ? setIssuePriority(detailVM, pr) : undefined)}
+        onRequirement={(text) => (detailVM ? addIssueRequirement(detailVM, text) : Promise.resolve())}
         onOpenOpportunity={(id) => {
           setDetailId(null);
           setOppId(id);

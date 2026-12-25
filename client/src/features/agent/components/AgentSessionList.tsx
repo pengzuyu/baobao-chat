@@ -448,7 +448,7 @@ function SessionRowLabel({
         fontSize: 12,
         color: active ? token.colorPrimary : token.colorTextSecondary,
       }}
-      title={`${s.title}${statusText ? ` · ${statusText}` : ''}${showUnread ? ' · 有新回复' : ''} · ${s.workspace ? displayPath(s.workspace) : origin}`}
+      title={`${s.title}${statusText ? ` · ${statusText}` : ''}${showUnread ? ' · 有新回复' : ''} · ${(s.parentWorkspace || s.workspace) ? displayPath(s.parentWorkspace || s.workspace) : origin}`}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -467,6 +467,17 @@ function SessionRowLabel({
         <span title="来自聊天会话（IM @Agent）" style={{ color: token.colorPrimary, display: 'inline-flex', flexShrink: 0 }}>
           <Bot size={11} aria-hidden />
         </span>
+      ) : null}
+      {/* 事项会话（D57）：归在所属项目下，打一个「事项 I-001」小标——点开就是该事项的对话 */}
+      {s.origin === 'project-issue' ? (
+        <Tag
+          color="purple"
+          style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}
+          title="项目进化 · 事项对话（该事项唯一的会话）"
+          data-testid={`session-issue-tag-${s.id}`}
+        >
+          事项{s.issueId ? ` ${s.issueId}` : ''}
+        </Tag>
       ) : null}
       <MarqueeTitle text={s.title} />
       {statusText ? (
@@ -671,22 +682,27 @@ export const AgentSessionList = memo(function AgentSessionList({
       byPath.set(w.path, { id: w.id, name: w.name, path: w.path, createdAt: w.createdAt, sessions: [] });
     }
     for (const s of sessions) {
-      // 隐形会话（D57 项目进化/事项会话）不进工作台列表——由 /agent/evolution 页与
-      // 事项看板展示；其余链路（session_search 等）不动。
+      // 隐形会话（D57 项目进化负责人会话）：不进工作台列表——由 /agent/evolution 页展示。
       //
-      // 一律按 `project-` 前缀判：进化的助手会话是 project-lead（wake 时传的
-      // origin），事项会话是 project-issue，旧的存量回填是 project-evolution——
-      // 逐个列举漏一个就把进化对话泄到工作台列表里。
-      if (s.origin?.startsWith('project-')) continue;
-      if (!s.workspace) {
+      // 事项会话（origin=project-issue）**要**进列表（2026-12-31 用户要求：单个事项就
+      // 是该事项的会话，在工作台展示）：它跑在隔离 worktree（…/evolution/wt/<issueId>），
+      // 靠壳 session_list 富化的 parentWorkspace 归到所属项目下面 + 打「事项 I-xxx」徽标。
+      // 老壳没有这两个字段时保持隐形（否则会凭空冒出一个以 issueId 命名的项目）。
+      const origin = s.origin ?? '';
+      const isIssueSession = origin === 'project-issue';
+      if (origin.startsWith('project-') && !isIssueSession) continue;
+      if (isIssueSession && !s.parentWorkspace) continue;
+      if (!s.workspace && !s.parentWorkspace) {
         daily.push(s);
         continue;
       }
+      // 事项会话归组路径 = 所属项目目录；其余 = 会话自己的工作目录
+      const groupPath = (isIssueSession ? s.parentWorkspace : undefined) || s.workspace;
       // 兜底组名按 / 与 \ 双切（Windows 反斜杠路径 split('/') 切不开，
       // 整条绝对路径会被当组名显示——2026-11-23 用户报修「同项目出现两个」的伴生症状）
-      const group = byPath.get(s.workspace) ?? { name: s.workspace.split(/[\\/]/).filter(Boolean).pop() ?? '项目', path: s.workspace, sessions: [] };
+      const group = byPath.get(groupPath) ?? { name: groupPath.split(/[\\/]/).filter(Boolean).pop() ?? '项目', path: groupPath, sessions: [] };
       group.sessions.push(s);
-      byPath.set(s.workspace, group);
+      byPath.set(groupPath, group);
     }
     const order = readProjectOrder();
     const regGroups = sortProjects(
