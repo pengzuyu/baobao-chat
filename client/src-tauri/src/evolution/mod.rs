@@ -192,6 +192,42 @@ pub(crate) fn should_wake_on_decision(p: &EvolutionProject, decision_id: &str) -
         })
 }
 
+/// 定夺唤醒的首条消息：把定夺内容原文送进负责人——否则它只知道「用户定夺了」，
+/// 还得自己去对卡片（project_snapshot 里没有决策卡正文）
+fn decision_wake_text(d: &Decision) -> String {
+    let picked = d
+        .resolution
+        .as_ref()
+        .and_then(|r| r.option_index)
+        .and_then(|i| d.options.get(i))
+        .map(|o| o.label.clone())
+        .unwrap_or_default();
+    let free = d
+        .resolution
+        .as_ref()
+        .map(|r| r.text.trim().to_string())
+        .unwrap_or_default();
+    let note = d
+        .resolution
+        .as_ref()
+        .map(|r| r.note.trim().to_string())
+        .unwrap_or_default();
+    let mut text = format!("【决策定夺】{}「{}」", d.id, d.title);
+    if !picked.is_empty() {
+        text.push_str(&format!("\n用户选的选项：{picked}"));
+    }
+    if !free.is_empty() {
+        text.push_str(&format!("\n用户自由填写：{free}"));
+    }
+    if !note.is_empty() {
+        text.push_str(&format!("\n用户备注：{note}"));
+    }
+    if !d.issue_id.is_empty() {
+        text.push_str(&format!("\n对应事项：{}", d.issue_id));
+    }
+    text
+}
+
 /// wake 首条消息（契约 §5：init/normal/chat 三形态 + 预算行）
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn first_message(
@@ -287,6 +323,15 @@ pub(crate) struct PendingChat {
     attachments: Vec<Value>,
 }
 
+/// 定夺到达时项目正跑着别的轮（连续定夺多张卡时很常见：前一张卡的 decision 轮
+/// 还没收口）——此刻 wake 起不来，定夺内容若丢弃，事项会永远停在 waiting_decision。
+/// 先排队，等轮收口后由 tick 起 decision 轮（同 PendingChat 口径）
+#[derive(Clone)]
+pub(crate) struct PendingDecisionWake {
+    workspace_id: String,
+    text: String,
+}
+
 /// 事件出口（生产=AppHandle.emit("evolution://event")；单测=空实现）
 type EventSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -308,6 +353,8 @@ pub struct Runtime {
     pending_worker_reports: Mutex<Vec<workers::PendingWorkerReport>>,
     /// 后台轮运行中发来的用户对话（项目空闲后 tick 起 chat 轮）
     pending_chats: Mutex<Vec<PendingChat>>,
+    /// 未能当场叫醒的定夺（项目正跑着别的轮）——项目空闲后 tick 起 decision 轮
+    pending_decision_wakes: Mutex<Vec<PendingDecisionWake>>,
     /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
     workers_running: std::sync::atomic::AtomicUsize,
     /// v5：多项目领取的轮转起点（每 tick 递增，避免同优先级总是第一个项目先领）
@@ -347,6 +394,7 @@ impl Runtime {
             pending_reports: Mutex::new(Vec::new()),
             pending_worker_reports: Mutex::new(Vec::new()),
             pending_chats: Mutex::new(Vec::new()),
+            pending_decision_wakes: Mutex::new(Vec::new()),
             workers_running: std::sync::atomic::AtomicUsize::new(0),
             worker_cursor: std::sync::atomic::AtomicUsize::new(0),
             awake: awake::AwakeClock::new(),
@@ -573,6 +621,26 @@ impl Runtime {
             }
         }
         self.pending_chats.lock().unwrap().extend(still_chats);
+        // 定夺排队：定夺到达时项目正跑着别的轮（wake 当场起不来）→ 本项目空闲后起 decision 轮
+        let dec_wakes = std::mem::take(&mut *self.pending_decision_wakes.lock().unwrap());
+        let mut still_dec = Vec::new();
+        for dw in dec_wakes {
+            let Some(p) = self.store.get(&dw.workspace_id) else {
+                continue;
+            };
+            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
+                still_dec.push(dw);
+                continue;
+            }
+            slots -= 1;
+            if let Err(e) = self.wake(host, &dw.workspace_id, "decision", Some(&dw.text)) {
+                crate::hlog!("[bbc-evolution] 项目 {} 排队定夺起轮失败：{e}", p.name);
+            }
+        }
+        self.pending_decision_wakes
+            .lock()
+            .unwrap()
+            .extend(still_dec);
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -734,6 +802,7 @@ impl Runtime {
             || !self.pending_reports.lock().unwrap().is_empty()
             || !self.pending_worker_reports.lock().unwrap().is_empty()
             || !self.pending_chats.lock().unwrap().is_empty()
+            || !self.pending_decision_wakes.lock().unwrap().is_empty()
             || !self.judge_pending.lock().unwrap().is_empty()
             || !self.probe_running.lock().unwrap().is_empty();
         self.pending_work
@@ -1991,6 +2060,9 @@ impl Runtime {
             let _ = self.store.put(p.clone());
             self.project_changed(&p);
         }
+        // D57 v7 §问人：把定夺内容原文送进负责人
+        let text = decision_wake_text(&d);
+        let mut woke = false;
         if wake {
             // 清掉登记（多 id 只触发一次）
             if let Some(mut p) = self.store.get(workspace_id) {
@@ -1999,41 +2071,41 @@ impl Runtime {
                 p.updated_at = now;
                 let _ = self.store.put(p.clone());
             }
-            // D57 v7 §问人：把定夺内容原文送进负责人——否则它只知道「用户定夺了」，
-            // 还得自己去对卡片（project_snapshot 里没有决策卡正文）
-            let picked = d
-                .resolution
-                .as_ref()
-                .and_then(|r| r.option_index)
-                .and_then(|i| d.options.get(i))
-                .map(|o| o.label.clone())
-                .unwrap_or_default();
-            let free = d
-                .resolution
-                .as_ref()
-                .map(|r| r.text.trim().to_string())
-                .unwrap_or_default();
-            let note = d
-                .resolution
-                .as_ref()
-                .map(|r| r.note.trim().to_string())
-                .unwrap_or_default();
-            let mut text = format!("【决策定夺】{}「{}」", d.id, d.title);
-            if !picked.is_empty() {
-                text.push_str(&format!("\n用户选的选项：{picked}"));
+            match self.wake(host, workspace_id, "decision", Some(&text)) {
+                Ok(_) => woke = true,
+                Err(e) => {
+                    // 起轮失败（如另一轮刚起）：排队补起，别把定夺丢掉
+                    crate::hlog!(
+                        "[bbc-evolution] 决策 {} 定夺后起轮失败（{e}），排队补起",
+                        d.id
+                    );
+                    self.queue_decision_wake(workspace_id, text);
+                }
             }
-            if !free.is_empty() {
-                text.push_str(&format!("\n用户自由填写：{free}"));
-            }
-            if !note.is_empty() {
-                text.push_str(&format!("\n用户备注：{note}"));
-            }
-            if !d.issue_id.is_empty() {
-                text.push_str(&format!("\n对应事项：{}", d.issue_id));
-            }
-            self.wake(host, workspace_id, "decision", Some(&text))?;
+        } else if self
+            .store
+            .get(workspace_id)
+            .is_some_and(|p| p.enabled && p.status != "paused")
+        {
+            // 定夺到达时项目正跑着别的轮（连续定夺多张卡时很常见：前一张卡的
+            // decision 轮还没收口）——should_wake_on_decision 要求 waiting_event，
+            // 此刻判 false；就此丢弃的话事项会永远停在 waiting_decision。
+            // 先排队，等轮收口后由 tick 起 decision 轮。
+            self.queue_decision_wake(workspace_id, text);
         }
-        Ok((d, wake))
+        Ok((d, woke))
+    }
+
+    /// 定夺未能当场叫醒（项目正跑着别的轮）→ 排队，tick 等本项目空闲后起 decision 轮
+    fn queue_decision_wake(&self, workspace_id: &str, text: String) {
+        self.pending_decision_wakes
+            .lock()
+            .unwrap()
+            .push(PendingDecisionWake {
+                workspace_id: workspace_id.to_string(),
+                text,
+            });
+        self.store.notify();
     }
 
     /// 与负责人对话：空闲 → 起新一轮（trigger=chat）；运行中且本轮就是 chat 轮 → steer
@@ -4002,6 +4074,66 @@ mod tests {
         assert!(m.contains("【决策定夺】D-001"), "{m}");
         assert!(m.contains("用户选的选项：不开启"), "{m}");
         assert!(m.contains("waiting_decision"), "要告诉它把事项 runState 改回来：{m}");
+    }
+
+    /// 2026-12-25 真机事故（D-005）：连续定夺多张卡，前一张的 decision 轮还在跑，
+    /// 后一张定夺到达 → should_wake_on_decision 要求 waiting_event、此刻是 running 判
+    /// false → 定夺内容丢失，对应事项永远停在 waiting_decision（界面「需要你决定」里
+    /// 只剩一行没有选项的旧 nextStep）。修：当场起不了轮就排队，轮收口后 tick 补起。
+    #[test]
+    fn decide_while_round_running_queues_the_wake() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-r");
+        p.status = "running".into();
+        p.active_round_id = Some("er-r".into());
+        rt.store.put(p).unwrap();
+        let d = Decision {
+            id: "D-001".into(),
+            title: "21 笔未推送提交要 push 还是出镜像进 Docker 验收？".into(),
+            why_user: "对外可见的动作".into(),
+            issue_id: "I-051".into(),
+            options: vec![
+                store::DecisionOption { label: "A push + 出镜像".into(), ..Default::default() },
+                store::DecisionOption { label: "B 暂不推".into(), ..Default::default() },
+            ],
+            status: "pending".into(),
+            created_at: now_ms(),
+            ..Default::default()
+        };
+        rt.store.write_decision("ws-r", &d).unwrap();
+        let host = AgentHost::new(std::env::temp_dir(), Arc::new(|_: Value| {}));
+        let (got, woke) = rt
+            .decide(&host, "ws-r", "D-001", "resolve", Some(0), None, None)
+            .unwrap();
+        assert_eq!(got.status, "resolved");
+        assert!(!woke, "轮在跑，当场叫不醒");
+        {
+            let q = rt.pending_decision_wakes.lock().unwrap();
+            assert_eq!(q.len(), 1, "定夺不能丢：应排队");
+            assert_eq!(q[0].workspace_id, "ws-r");
+            assert!(q[0].text.contains("【决策定夺】D-001"), "{}", q[0].text);
+            assert!(q[0].text.contains("用户选的选项：A push + 出镜像"), "{}", q[0].text);
+            assert!(q[0].text.contains("对应事项：I-051"), "{}", q[0].text);
+        }
+        // 暂停的项目不排队（用户停了就不叫醒）
+        let mut p = rt.store.get("ws-r").unwrap();
+        p.status = "paused".into();
+        rt.store.put(p).unwrap();
+        let d2 = Decision {
+            id: "D-002".into(),
+            status: "pending".into(),
+            ..d.clone()
+        };
+        rt.store.write_decision("ws-r", &d2).unwrap();
+        assert!(rt
+            .decide(&host, "ws-r", "D-002", "resolve", Some(0), None, None)
+            .is_ok());
+        assert_eq!(
+            rt.pending_decision_wakes.lock().unwrap().len(),
+            1,
+            "暂停的项目不再排队"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
 }

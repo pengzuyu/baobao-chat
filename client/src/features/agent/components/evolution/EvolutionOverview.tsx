@@ -818,6 +818,10 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
     () => detail.decisions.filter((d) => d.status === 'pending'),
     [detail.decisions],
   );
+  // 已挂待定夺决策卡的事项不再重复出事项行：选项在决策卡上，而事项行的 nextStep 只写
+  // 「等你定夺 D-xxx」、行上没有任何可点的选项——两行一起出同一件事显两遍、计数也翻倍
+  const cardIssueIds = new Set(pendingDecisions.map((d) => d.issueId ?? '').filter((x) => x !== ''));
+  const awaitingRows = awaiting.filter((i) => !cardIssueIds.has(i.id));
   const active = issues.filter((i) => issueZone(i) === 'active');
   const done = issues.filter((i) => issueZone(i) === 'done');
   const ended = issues.filter((i) => issueZone(i) === 'ended');
@@ -1068,15 +1072,15 @@ export function EvolutionOverview({ detail, issues, onReloadIssues, onOpenTab, o
           <BulkBar count={pickedVms.length} busy={busy} onAct={(a) => void runBulk(a)} onClear={() => setPicked([])} />
         ) : null}
 
-        <Card testId="evolution-zone-awaiting" title={`需要你决定（${awaiting.length + pendingDecisions.length}）`}>
-          {awaiting.length === 0 && pendingDecisions.length === 0 ? (
+        <Card testId="evolution-zone-awaiting" title={`需要你决定（${awaitingRows.length + pendingDecisions.length}）`}>
+          {awaitingRows.length === 0 && pendingDecisions.length === 0 ? (
             <Typography.Text type="secondary" style={{ fontSize: 13 }}>没有等你拍板的事。</Typography.Text>
           ) : (
             <Space direction="vertical" size={6} style={{ width: '100%' }}>
               {pendingDecisions.map((d) => (
                 <DecisionCard key={d.id} workspaceId={p.workspaceId} d={d} />
               ))}
-              {awaiting.map(renderIssue)}
+              {awaitingRows.map(renderIssue)}
             </Space>
           )}
         </Card>
