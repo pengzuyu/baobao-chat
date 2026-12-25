@@ -172,9 +172,6 @@ pub struct SessionManager {
     /// 后台任务中枢（D16 §5：探查/专家超窗与终端后台命令的取消
     /// 路由 + join parking；start 时注入 runner 共享）
     hub: Arc<crate::bg_hub::BgHub>,
-    /// 下一回合是否后台（D57 v6 §2.2）：`user.message` 带 bg=true 时置位，
-    /// run_turn_mode 入口 take 走（只影响紧随的一次回合）
-    next_bg: Mutex<bool>,
     /// D19 会话工作区表（bin 装配时与 tools 管线共享同一实例；start/end 维护）
     pub workspaces: SessionWorkspaces,
     /// 供应商注册表句柄（2026-12-06 模型直连）：bin 装配时与模型客户端共享同一
@@ -192,7 +189,6 @@ impl SessionManager {
             permission_tx: Mutex::new(HashMap::new()),
             clarify_tx: Mutex::new(HashMap::new()),
             hub: Arc::new(crate::bg_hub::BgHub::new()),
-            next_bg: Mutex::new(false),
             workspaces: SessionWorkspaces::new(),
             models: None,
         }
@@ -611,7 +607,7 @@ impl SessionManager {
         text: &str,
         thinking: Option<bbrt_protocol::ThinkingLevel>,
     ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
-        self.run_turn_mode(session_id, text, &[], thinking, false)
+        self.run_turn_mode(session_id, text, &[], thinking, false, false)
     }
 
     /// 运行中补充指令受理（D49 §3.1；bin 在 `user.message` 分支、`slash` 为空时先调）。
@@ -705,17 +701,16 @@ impl SessionManager {
         attachments: &[bbrt_context::AttachmentRef],
         thinking: Option<bbrt_protocol::ThinkingLevel>,
     ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
-        self.run_turn_mode(session_id, text, attachments, thinking, true)
+        self.run_turn_mode(session_id, text, attachments, thinking, true, false)
     }
 
-    /// 标记下一回合为后台回合（D57 v6 §2.2）：壳在 `user.message` 里带 bg=true 时调。
-    /// 只对紧随的一次 run_turn_* 生效（run 入口 take 走，不会泄漏到下个回合）
-    pub fn set_next_turn_bg(&self, bg: bool) {
-        *self.next_bg.lock().unwrap() = bg;
-    }
-
-    /// 回合入口统一实现（D56）：`user_initiated` 决定值守与外部事件可注入性。
-    /// pub 供 bin 的复活路径调用（外部事件命中已结束会话时仍按无人值守复活）
+    /// 回合入口统一实现（D56）：`user_initiated` 决定值守与外部事件可注入性；
+    /// `bg` 是本回合自己的后台标记（D57 v6 §2.2）。
+    ///
+    /// 2026-12-25：bg 从 manager 级共享槽改成逐回合参数——原来 `next_bg` 是**整个
+    /// manager 一个 bool**，两个会话的回合同时在起时（实例：事项会话派发 + 负责人
+    /// 接续轮同一毫秒起动）会互相顶掉对方的标记：bg 的接了 false（后台消息漏进
+    /// 对话流）、非 bg 的接了 true（看过程缺那一轮）。
     pub fn run_turn_mode(
         &self,
         session_id: &str,
@@ -723,6 +718,7 @@ impl SessionManager {
         attachments: &[bbrt_context::AttachmentRef],
         thinking: Option<bbrt_protocol::ThinkingLevel>,
         user_initiated: bool,
+        bg: bool,
     ) -> Result<crate::loop_runner::TurnReport, ManagerError> {
         let entry = self
             .sessions
@@ -737,8 +733,8 @@ impl SessionManager {
             .unwrap()
             .take()
             .ok_or_else(|| ManagerError::Busy(session_id.into()))?;
-        // D57 v6 §2.2：后台回合标记落在本回合（调用方在起回合前 set_next_turn_bg）
-        runner.bg_turn = std::mem::take(&mut *self.next_bg.lock().unwrap());
+        // D57 v6 §2.2：后台回合标记落在本回合（调用方按本条消息的 bg 传进来）
+        runner.bg_turn = bg;
         // 2026-12-24：恢复出的未决门控还没被回答、用户就直接发了新消息——把门控
         // 按 cancelled 收口（卡片撕掉、历史补上那个工具调用的结果），回合照常开跑
         let stale_gate = entry.restored_gate.lock().unwrap().take();

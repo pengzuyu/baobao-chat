@@ -737,6 +737,11 @@ impl Runtime {
             }
             // D57 v6 §4.2：重启后第一轮用 catchup（告诉负责人「上一轮被打断，接着做」）
             let catchup = p.catchup_pending.take();
+            if catchup.is_some() {
+                // 清掉要落盘：take() 发生在本地副本上，不写回的话下个 tick 又从盘里读到
+                // catchupPending，一轮收口后又起一轮接续（实测 45 秒内连起 4 轮）
+                let _ = self.store.put(p.clone());
+            }
             let trigger = if p.initialized_at.is_none() {
                 "init"
             } else if catchup.is_some() {
@@ -1407,7 +1412,7 @@ impl Runtime {
             p.lead_session = true;
         }
         // v3 A2：轻回合保留原 nextWakeup（settle 时恢复）
-        p.next_wakeup_before_light = if LIGHT_TRIGGERS.contains(&trigger) {
+        p.next_wakeup_before_light = if LIGHT_TRIGGERS.contains(&trigger) && trigger != "catchup" {
             p.next_wakeup.take()
         } else {
             None
@@ -1664,7 +1669,7 @@ impl Runtime {
             if r.trigger == "init" && p.initialized_at.is_none() {
                 p.initialized_at = Some(now);
             }
-            if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) {
+            if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) && r.trigger != "catchup" {
                 r.outcome = Some(if r.trigger == "patrol" { "patrol" } else { "report" }.into());
                 r.visible_outcome = true;
                 let restore = p
@@ -1772,7 +1777,9 @@ impl Runtime {
             return;
         }
         // v3 A2：轻回合（后台回报/巡检）——不要求 finish_round、不计退避、保留原 nextWakeup
-        if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) {
+        // 2026-12-25：catchup 不算轻回合——它的“原 nextWakeup”是重启时那条补跑定时（已过期），
+        // 恢复它就等于立即又到期 → 接续轮收口后马上再起一轮。接续轮按完整轮排下次唤醒。
+        if LIGHT_TRIGGERS.contains(&r.trigger.as_str()) && r.trigger != "catchup" {
             let outcome = if r.trigger == "patrol" {
                 "patrol"
             } else {
@@ -4284,6 +4291,45 @@ mod tests {
             rt.pending_decision_wakes.lock().unwrap().len(),
             1,
             "暂停的项目不再排队"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2026-12-25 真机事故：重启接续轮（trigger=catchup）收口后不能把重启时那条
+    /// 「合并补跑」定时（已过期）原样恢复——否则立刻又到期，接续轮一轮接一轮
+    /// （实测 45 秒内连起 4 轮【接续】）。接续轮按完整轮排下次唤醒。
+    #[test]
+    fn catchup_round_settle_schedules_fresh_wakeup() {
+        let (rt, dir) = rt_with_dir();
+        let past = now_ms() - 60_000;
+        let mut p = project("ws-c");
+        p.status = "running".into();
+        p.active_round_id = Some("er-c".into());
+        p.lead_session = true;
+        p.next_wakeup_before_light = Some(NextWakeup {
+            mode: "at".into(),
+            at: Some(past),
+            after_seconds: None,
+            reason: "应用重启/切换账号时上一轮未收口，合并补跑".into(),
+            focus: String::new(),
+            decision_ids: vec![],
+        });
+        rt.store.put(p).unwrap();
+        let mut r = RoundRecord::default();
+        r.id = "er-c".into();
+        r.project_id = "ws-c".into();
+        r.trigger = "catchup".into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.settle("ws-c");
+        let p = rt.store.get("ws-c").unwrap();
+        assert_eq!(p.status, "sleeping");
+        let nw = p.next_wakeup.expect("接续轮收口要按完整轮排下次唤醒");
+        assert_eq!(nw.mode, "at");
+        assert!(
+            nw.at.unwrap() > now_ms() + 60_000,
+            "不能恢复过期的那条补跑定时：{:?}",
+            nw.at
         );
         let _ = std::fs::remove_dir_all(dir);
     }

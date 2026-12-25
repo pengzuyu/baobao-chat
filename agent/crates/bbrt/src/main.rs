@@ -678,7 +678,7 @@ fn dispatch(
             let external = source == Some(bbrt_protocol::MessageSource::External);
             // D57 v6 §2.2：后台回合（巡检/到期/后台回报/定时汇报/重启补跑）标记，
             // 只影响紧随的一次回合（`user.text` 带 bg、上行 session.turn.scope）
-            mgr.set_next_turn_bg(bg.unwrap_or(false));
+            let bg_turn = bg.unwrap_or(false);
             // 协议 Attachment → 上下文 AttachmentRef（字段同构，纯搬运）
             let atts: Vec<bbrt_context::AttachmentRef> = attachments
                 .iter()
@@ -730,7 +730,7 @@ fn dispatch(
             // turn 独立线程：流式事件经共享 stdout 即时外发
             std::thread::spawn(move || {
                 let run = if external {
-                    mgr2.run_turn_mode(&sid, &text, &atts, thinking, false)
+                    mgr2.run_turn_mode(&sid, &text, &atts, thinking, false, bg_turn)
                 } else {
                     mgr2.run_turn_with(&sid, &text, &atts, thinking)
                 };
@@ -743,7 +743,7 @@ fn dispatch(
                         match revive_session(&store2, &mgr2, &sid, &unrestricted2) {
                             // 复活后仍按来源定值守（D56）：外部事件命中已结束会话 → 无人值守
                             Ok(true) => match if external {
-                                mgr2.run_turn_mode(&sid, &text, &atts, thinking, false)
+                                mgr2.run_turn_mode(&sid, &text, &atts, thinking, false, bg_turn)
                             } else {
                                 mgr2.run_turn_with(&sid, &text, &atts, thinking)
                             } {
