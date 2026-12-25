@@ -55,6 +55,8 @@ export function phaseIndexOf(stage: string): number {
 
 /** 当前卡在等什么 / 下一步会发生什么（事项抽屉顶部一行人话） */
 export function nextHint(vm: IssueVM): string {
+  // D57 v8 §4.1：正在评估——会话停了但正在看这一轮干了什么，不是活停了
+  if (vm.judging) return '正在评估这一轮的进度与下一步（很快出结论）';
   if (vm.stage === 'cancelled') return '已关闭——要接着做就点「重新打开」';
   if (vm.stage === 'done' || vm.stage === 'accepted') return '这件事已经结束了';
   if (vm.runState === 'waiting_decision') return '等你决定——你的定夺会叫醒负责人继续推进';
@@ -169,6 +171,8 @@ export interface IssueVM {
   nextStep: string;
   /** D57 v7：事项会话 id（空=还没派发，不出「看过程」入口） */
   sessionId: string;
+  /** D57 v8 §4.1：正在评估（会话已收口等判定 / 判定轮已起）——事项行出「评估中…」 */
+  judging: boolean;
   refs: {
     opportunityId?: string;
     proposalId?: string;
@@ -244,6 +248,7 @@ export function vmFromProjectIssue(i: ProjectIssue): IssueVM {
     summary: str(i.summary),
     nextStep: str(i.nextStep),
     sessionId: str(i.sessionId),
+    judging: i.judging === true,
     refs: {
       opportunityId: i.links?.opportunityId ?? undefined,
       proposalId: i.links?.proposalId ?? undefined,
@@ -293,6 +298,7 @@ export function vmFromIssueView(v: IssueView): IssueVM {
     summary: v.summary,
     nextStep: v.nextAction,
     sessionId: '',
+    judging: false,
     refs: {
       opportunityId: v.refs?.opportunityId,
       proposalId: v.refs?.proposalId,

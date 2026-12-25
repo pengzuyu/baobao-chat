@@ -775,6 +775,8 @@ export interface ProjectIssue {
   claims?: ProjectClaim[];
   /** D57 v7 §5.2：事项会话 id（null=还没派发）——「看过程」入口用 */
   sessionId?: string | null;
+  /** D57 v8 §4.1：正在评估（会话已收口等判定 / 判定轮已起）——事项行出「评估中…」 */
+  judging?: boolean;
 }
 
 /** 精简快照（契约 §8/§9：前端轮询/刷新用） */

@@ -248,6 +248,8 @@ type V5Issue = {
   claims: { taskId: string; runId: string; state: string; worker?: string }[];
   /** D57 v7：事项会话 id（null=还没派发） */
   sessionId?: string | null;
+  /** D57 v8 §4.1：正在评估（事项行出「评估中…」） */
+  judging?: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -330,6 +332,8 @@ function projectIssuesFor(): V5Issue[] {
       plan: { steps: [{ id: 's1', title: '定位滚动恢复链路', status: 'done' }], updatedAt: NOW },
       links: {},
       tasks: [], claims: [], createdAt: NOW - 7_200_000, updatedAt: NOW - 3_600_000,
+      // D57 v8 §4.1 夹具：I-002 正在评估（事项会话停了但判定在跑）——事项行出「评估中…」
+      judging: true,
     },
   ];
   // 已采纳/已忽略的建议不再出事项（契约 §1.1）
@@ -1318,6 +1322,9 @@ function Harness() {
       // D57 v7：事项会话不在左栏 → 有 sessionId 的事项才出「看过程」入口（S20 段）
       check('S20a 已派发事项出「看过程」（sessionId 在位）', !!document.querySelector('[data-testid="evolution-issue-process-D-001"]'));
       check('S20b 未派发事项不出「看过程」', !document.querySelector('[data-testid="evolution-issue-process-O-001"]'));
+      // D57 v8 §4.1：正在评估的事项出「评估中…」（会话停了但判定在跑）
+      check('S20c 正在评估的事项出「评估中…」标', (document.querySelector('[data-testid="evolution-issue-judging-I-002"]')?.textContent ?? '').includes('评估中'));
+      check('S20d 未在评估的事项不出「评估中」标', !document.querySelector('[data-testid="evolution-issue-judging-D-001"]'));
       projectIssuesFail = true;
       emit('evolution://event', { kind: 'round_finished', projectId: 'ws-1' });
       await waitFor(() => !document.querySelector('[data-testid="evolution-issue-run-D-001"]'), 12000);

@@ -1542,6 +1542,13 @@ impl Runtime {
                         _ => Value::Null,
                     },
                 );
+                // D57 v8 §4.1（可见性）：正在评估（事项会话已收口等判定 / 判定轮已起）——
+                // 前端事项行据此出「评估中…」，不然用户只看到会话停了、卡面不动
+                let sid = sess
+                    .get(&iid)
+                    .map(|e| e.session_id.clone())
+                    .unwrap_or_default();
+                m.insert("judging".into(), json!(self.is_judging(ws_id, &iid, &sid)));
             }
             out.push(obj);
         }

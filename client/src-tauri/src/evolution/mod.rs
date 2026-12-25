@@ -19,6 +19,7 @@ mod due;
 mod issue_dispatch;
 mod issues;
 mod judge;
+mod notify;
 mod patrol;
 mod store;
 pub mod workers;
@@ -143,7 +144,18 @@ fn last_opened_of(workspace_id: &str, workspaces: &[Value]) -> Option<i64> {
 
 /// 轻回合触发（v3 A2）：后台子 agent 回报消化——不计进化轮预算、不要求 finish_round、
 /// 不算 RoundRecord（只在 rounds.jsonl 记 trigger=subagent_report 的轻行）；会话 idle 即收口
-const LIGHT_TRIGGERS: &[&str] = &["subagent_report", "patrol", "followup", "chat", "checkback", "catchup"];
+const LIGHT_TRIGGERS: &[&str] = &[
+    "subagent_report",
+    "patrol",
+    "followup",
+    "chat",
+    "checkback",
+    "catchup",
+    // D57 v8 §4：事项动态（收尾/卡住/连败）——轻回合，但**可见**（不进 bg）
+    "issue_done",
+    "issue_blocked",
+    "issue_failed",
+];
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
 /// 会话工具面没有 `project_*`，复用会让助手「看不见事项」，所以按未标记处理、丢弃重开一次
@@ -253,11 +265,17 @@ pub(crate) fn first_message(
         // 「怎么处理每类消息」的纪律已在 lead 场景段（PROJECT_LEAD_NOTE）里，不再往
         // 用户消息上套一层说明
         "chat" => user_text.unwrap_or("").trim().to_string(),
-        // 后台回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
+        // 背景回报与定时汇报：壳已把首条消息编排好（【任务结果】/【定时汇报】前缀），原样送
         // v6：【继续推进】（到期）与【接续】（重启）同样由壳编好，直接送
         "subagent_report" | "followup" | "checkback" | "catchup" => {
             user_text.unwrap_or("").to_string()
         }
+        // D57 v8 §4：事项动态——对话流里就像用户发的一条消息；尾巴一句告诉负责人
+        // 这是系统发的、由它决定要不要跟用户说话（不是用户的话）
+        "issue_done" | "issue_blocked" | "issue_failed" => format!(
+            "{}\n\n（这是系统在事项收尾/卡住时发的动态通知，不是用户发的话：按情况决定要不要跟用户说一句、派下一步、建决策卡，或什么都不做；不调 evolution_finish_round。）",
+            user_text.unwrap_or("").trim()
+        ),
         "patrol" => format!(
             "【巡检结果】（来自无会话只读预筛）{}\n\n按 autoState 决定：值得做就 project_issue_create(source=patrol) + 一个只读调查任务；不值得就什么都不建、回 [quiet]。不调 evolution_finish_round。",
             user_text.unwrap_or("").trim()
@@ -366,7 +384,7 @@ pub struct Runtime {
     /// D57 v7 §4：事项会话的本轮摘要（机械累积，零额外协议）
     digest: judge::DigestBook,
     /// D57 v7 §4.3：已起、尚未消费的判定轮（ws-id, issueId, runId）
-    judge_pending: Mutex<Vec<(String, String, String)>>,
+    judge_pending: Mutex<Vec<(String, String, String, i64)>>,
     /// 上一个 tick 是否留下待办（排队任务/待派事项/待消化回报/待跑判定/预筛在跑）：
     /// 有则 tick 收紧到 TICK_BUSY_MAX_MS，没有才允许睡满 TICK_IDLE_MAX_MS
     pending_work: std::sync::atomic::AtomicBool,
@@ -428,6 +446,16 @@ impl Runtime {
     fn close_stale_running(&self) {
         let now = now_ms();
         for mut p in self.store.all() {
+            // D57 v8 §3：处理中的事项动态退回待发（那一轮已随进程断掉，不丢、不重排）
+            if let Some(dir) = self.store.project_dir_of(&p.workspace_id) {
+                let n = notify::reset_processing(&dir, now);
+                if n > 0 {
+                    crate::hlog!(
+                        "[bbc-evolution] 项目 {} 退回 {n} 条未收口的事项动态",
+                        p.name
+                    );
+                }
+            }
             if p.status != "running" {
                 continue;
             }
@@ -641,6 +669,8 @@ impl Runtime {
             .lock()
             .unwrap()
             .extend(still_dec);
+        // D57 v8 §2/§4：事项收尾/卡住 → 队列里待发的「事项动态」→ 一条可见用户消息发给负责人
+        self.pump_notices(host, &mut slots);
         let running = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -804,7 +834,8 @@ impl Runtime {
             || !self.pending_chats.lock().unwrap().is_empty()
             || !self.pending_decision_wakes.lock().unwrap().is_empty()
             || !self.judge_pending.lock().unwrap().is_empty()
-            || !self.probe_running.lock().unwrap().is_empty();
+            || !self.probe_running.lock().unwrap().is_empty()
+            || self.any_notice_pending();
         self.pending_work
             .store(pending, std::sync::atomic::Ordering::Relaxed);
     }
@@ -825,6 +856,50 @@ impl Runtime {
     pub(crate) fn set_workers_running(&self, n: usize) {
         self.workers_running
             .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// D57 v8 §2/§4：把队列里待发的「事项动态」发出去——一条可见用户消息（上对话流）
+    /// 发给负责人，它那一轮自己决定说不说、派不派、建不建卡。
+    /// 按项目串行：项目在跑/暂停就等；全局受 slots（maxConcurrentRunning）约束。
+    /// 同一个项目一个 tick 最多发一条。
+    pub(crate) fn pump_notices(&self, host: &AgentHost, slots: &mut u32) {
+        if *slots == 0 {
+            return;
+        }
+        let now = now_ms();
+        for p in self.store.all() {
+            if *slots == 0 {
+                break;
+            }
+            if !p.enabled || p.status == "running" || p.status == "paused" {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            let Some(item) = notify::next_pending(&dir, now) else {
+                continue;
+            };
+            *slots -= 1;
+            match self.wake(host, &p.workspace_id, &item.kind, Some(&item.text)) {
+                Ok(r) => notify::mark_processing(&dir, &item.id, &r.id, now),
+                Err(e) => {
+                    crate::hlog!("[bbc-evolution] 项目 {} 事项动态起轮失败：{e}", p.name);
+                    notify::retry_failed_by_id(&dir, &item.id, &e, now);
+                }
+            }
+        }
+    }
+
+    /// D57 v8：还有待发的事项动态吗（tick 的 pending_work 判据）
+    fn any_notice_pending(&self) -> bool {
+        self.store.all().iter().any(|p| {
+            p.enabled
+                && self
+                    .store
+                    .project_dir_of(&p.workspace_id)
+                    .is_some_and(|d| notify::has_pending(&d))
+        })
     }
 
     fn set_queue(&self, queue: Vec<String>) {
@@ -1372,7 +1447,8 @@ impl Runtime {
         // v5 §5：统一全局模型——首条消息不再注入按任务选模型的清单
         // D57 v6 §2.2：除用户对话（chat）外一律后台回合——`bg=true` 让 `user.text`
         // 带标记，历史投影跳过、前端整轮不渲染（用户看不到巡检/到期/回报轮）
-        let bg = trigger != "chat";
+        // D57 v6 §2.2：除用户对话（chat）与事项动态（v8 §4：那条消息就得让用户看见）外一律后台回合
+        let bg = trigger != "chat" && !notify::NOTICE_TRIGGERS.contains(&trigger);
         let rep = match host.request(
             "user.message",
             json!({ "sessionId": sid, "text": text, "attachments": attachments, "thinking": Value::Null, "source": "external", "bg": bg }),
@@ -1677,6 +1753,15 @@ impl Runtime {
             }
             let _ = self.store.put(p.clone());
             let _ = self.store.upsert_round(r.clone());
+            // D57 v8 §3：事项动态那一轮收口了——正常完成 → done；被中断/超时 → 退回重试
+            if notify::NOTICE_TRIGGERS.contains(&r.trigger.as_str()) {
+                if let Some(dir) = self.store.project_dir_of(workspace_id) {
+                    match interrupt.as_deref() {
+                        Some(why) => notify::retry_failed_by_round(&dir, &r.id, why, now),
+                        None => notify::done_by_round(&dir, &r.id, now),
+                    }
+                }
+            }
             self.doc_snapshot.lock().unwrap().remove(workspace_id);
             self.emit(
                 "round_finished",
@@ -3499,6 +3584,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// D57 v8 §3：事项动态那一轮收口——正常完成 → done；被中断（超时）→ 退回重试（不丢）
+    #[test]
+    fn settle_issue_notice_round_marks_done_or_retries() {
+        let (rt, dir) = rt_with_dir();
+        let pdir = dir.join("evolution/projects/ws-n");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let mut p = project("ws-n");
+        p.lead_session = true;
+        p.status = "running".into();
+        p.active_round_id = Some("er-n1".into());
+        p.active_session_id = Some("sess-n".into());
+        rt.store.put(p).unwrap();
+        let n =
+            notify::enqueue(&pdir, notify::KIND_DONE, "I-007", "【事项动态】x", now_ms()).unwrap();
+        let _ = notify::next_pending(&pdir, now_ms()).unwrap();
+        notify::mark_processing(&pdir, &n.id, "er-n1", now_ms());
+        let mut r = RoundRecord::default();
+        r.id = "er-n1".into();
+        r.project_id = "ws-n".into();
+        r.trigger = notify::KIND_DONE.into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        write_state(&dir, "ws-n", r#"{"roundEnd":null}"#);
+        rt.settle("ws-n");
+        let got = notify::read(&pdir)
+            .into_iter()
+            .find(|x| x.id == n.id)
+            .unwrap();
+        assert_eq!(got.state, "done", "正常收口 → done");
+        assert_eq!(got.round_id, "er-n1");
+
+        // 被超时中断 → 退回 pending（attempts+1），下个 tick 再发
+        let mut p = rt.store.get("ws-n").unwrap();
+        p.status = "running".into();
+        p.active_round_id = Some("er-n2".into());
+        p.active_session_id = Some("sess-n".into());
+        rt.store.put(p).unwrap();
+        let m = notify::enqueue(
+            &pdir,
+            notify::KIND_BLOCKED,
+            "I-008",
+            "【事项动态】y",
+            now_ms(),
+        )
+        .unwrap();
+        let _ = notify::next_pending(&pdir, now_ms()).unwrap();
+        notify::mark_processing(&pdir, &m.id, "er-n2", now_ms());
+        let mut r = RoundRecord::default();
+        r.id = "er-n2".into();
+        r.project_id = "ws-n".into();
+        r.trigger = notify::KIND_BLOCKED.into();
+        r.started_at = now_ms() - 10;
+        rt.store.upsert_round(r).unwrap();
+        rt.interrupt_reason
+            .lock()
+            .unwrap()
+            .insert("sess-n".into(), TIMEOUT_REASON.into());
+        rt.settle("ws-n");
+        let got = notify::read(&pdir)
+            .into_iter()
+            .find(|x| x.id == m.id)
+            .unwrap();
+        assert_eq!(got.state, "pending", "被中断不标 done");
+        assert_eq!(got.attempts, 1);
+        assert!(got.note.contains("中断"), "{}", got.note);
+        let _ = std::fs::remove_dir_all(dir);
+    }
     /// v5.1 核心修复：lead 场景没有 evolution_finish_round——chat / scheduled 轮 state.json
     /// 无 roundEnd 时**不能再标 blocked 一小时重试**。chat 保留原唤醒；scheduled 按可见成果
     /// （本轮 issues.json 有动过）定下次唤醒；init 落 initializedAt

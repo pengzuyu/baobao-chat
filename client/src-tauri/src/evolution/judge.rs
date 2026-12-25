@@ -27,10 +27,12 @@ use serde_json::{json, Value};
 
 use crate::agent_bridge::AgentHost;
 
-use super::{new_id, now_ms, workers, Runtime};
+use super::{new_id, notify, now_ms, workers, Runtime};
 
 /// 判定轮的步数与时长预算（一次 chat，超了就兜底）
 const JUDGE_MINUTES: u32 = 5;
+/// 判定轮出门的最长宽限：超了还没落盘就当丢了（写一行兜底，不再等）
+const JUDGE_TIMEOUT_MS: i64 = (JUDGE_MINUTES as i64 + 2) * 60_000;
 /// 同一事项两次判定之间的静默期（避免收口抖动连判）
 const JUDGE_COOLDOWN_MS: i64 = 5_000;
 /// 一个回合里最多记多少条工具（判定器看不到更远的过去）
@@ -225,6 +227,11 @@ impl DigestBook {
     /// 取一批待判定的会话（tick 消费）
     pub fn take_idle(&self) -> Vec<String> {
         std::mem::take(&mut *self.idle.lock().unwrap())
+    }
+
+    /// 这个会话是否已收口、正等着起判定轮（前端「评估中」状态用）
+    pub fn is_idle(&self, sid: &str) -> bool {
+        self.idle.lock().unwrap().iter().any(|s| s == sid)
     }
 }
 
@@ -441,7 +448,7 @@ pub fn fallback_progress(reason: &str) -> String {
 
 // ── §4.5 nextStep 注入（`[事项状态]` 前缀） ────────────────────────────────
 
-fn stage_cn(stage: &str) -> &'static str {
+pub(crate) fn stage_cn(stage: &str) -> &'static str {
     match stage {
         "received" => "待接收",
         "clarifying" => "澄清中",
@@ -508,6 +515,21 @@ fn progress_tail(dir: &Path, issue_id: &str) -> Vec<String> {
         .collect();
     out.reverse();
     out
+}
+
+/// 判定「连续没给出结论」的条数（`progress/<id>.jsonl` 尾部连续的兜底行）
+fn fallback_streak(dir: &Path, issue_id: &str) -> usize {
+    let path = progress_dir(dir).join(format!("{issue_id}.jsonl"));
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    raw.lines()
+        .rev()
+        .take_while(|l| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .and_then(|v| v["text"].as_str().map(|t| t.starts_with("判定未给出结论")))
+                .unwrap_or(false)
+        })
+        .count()
 }
 
 /// 追加一行进展（RT 的 `progress/<issueId>.jsonl` 同目录；壳只在判定回填时写）
@@ -652,6 +674,31 @@ impl Runtime {
             return;
         }
         self.digest.mark_idle(sid);
+        // D57 v8 §4.1（可见性）：进入「评估中」——推一次项目变更，前端重新拉事项
+        // （否则用户只看到会话停了、卡面不动，以为活停了）
+        if let Some(dir) = self.store.user_dir() {
+            if let Some((_, ws)) = project_dir_of_session(&dir, sid) {
+                if let Some(p) = self.store.get(&ws) {
+                    self.project_changed(&p);
+                }
+            }
+        }
+    }
+
+    /// D57 v8 §4.1（可见性）：这个事项现在在「评估中」吗——
+    /// ①事项会话已收口、等判定轮（排队中）；②判定轮已起、还没回填。
+    /// 前端据此在事项行上出「评估中…」状态（不然用户以为停了）。
+    pub(crate) fn is_judging(&self, ws_id: &str, issue_id: &str, session_id: &str) -> bool {
+        if self
+            .judge_pending
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(w, i, _, _)| w == ws_id && i == issue_id)
+        {
+            return true;
+        }
+        !session_id.is_empty() && self.digest.is_idle(session_id)
     }
 
     /// tick 入口：处理所有待判定的事项会话
@@ -731,6 +778,7 @@ impl Runtime {
                     ws_id.to_string(),
                     entry.issue_id.clone(),
                     run_id.clone(),
+                    now,
                 ));
                 let mut e = entry.clone();
                 e.last_judge_at = Some(now);
@@ -742,6 +790,10 @@ impl Runtime {
                     "[bbc-evolution] 事项 {} 判定轮已起（{run_id}）",
                     entry.issue_id
                 );
+                // D57 v8 §4.1：判定轮已起——推一次项目变更，前端出「评估中」
+                if let Some(p) = self.store.get(ws_id) {
+                    self.project_changed(&p);
+                }
             }
             other => crate::hlog!(
                 "[bbc-evolution] 事项 {} 判定轮起不来：{:?}",
@@ -753,20 +805,29 @@ impl Runtime {
 
     /// 消费判定产出：校验 → 回填卡 → 写一行进展；不合法整条丢弃 + 兜底行（§4.4）
     pub(crate) fn consume_judges(&self, projects: &[(String, PathBuf)]) {
-        let pending: Vec<(String, String, String)> =
+        let pending: Vec<(String, String, String, i64)> =
             std::mem::take(&mut *self.judge_pending.lock().unwrap());
         if pending.is_empty() {
             return;
         }
         let mut still = Vec::new();
-        for (ws_id, issue_id, run_id) in pending {
+        let mut touched: Vec<String> = Vec::new();
+        for (ws_id, issue_id, run_id, started) in pending {
             let Some((_, dir)) = projects.iter().find(|(w, _)| *w == ws_id) else {
                 continue;
             };
+            if !touched.iter().any(|w| w == &ws_id) {
+                touched.push(ws_id.clone());
+            }
             let path = judge_dir(dir).join(format!("{run_id}.json"));
             let Ok(raw) = std::fs::read_to_string(&path) else {
-                // 还没落盘：留到下一 tick（判定轮可能还在跑）
-                still.push((ws_id, issue_id, run_id));
+                // 还没落盘：留到下一 tick（判定轮可能还在跑）；超过预算还没产出就丢弃
+                // 并写一行兜底——不然「评估中」会永远挂着，pending 槽位也被占死
+                if now_ms() - started > JUDGE_TIMEOUT_MS {
+                    append_progress(dir, &issue_id, &fallback_progress("判定轮超时未产出"));
+                } else {
+                    still.push((ws_id, issue_id, run_id, started));
+                }
                 continue;
             };
             let out: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -774,22 +835,37 @@ impl Runtime {
             let ok = out["ok"].as_bool().unwrap_or(false);
             let text = out["text"].as_str().unwrap_or("");
             let reason = out["reason"].as_str().unwrap_or("").to_string();
+            let issues = workers::read_issues(dir);
+            let card = issues
+                .iter()
+                .find(|i| i["id"].as_str() == Some(issue_id.as_str()))
+                .cloned();
+            // §4.4 兑底：只追一行进展卡不动；v8 §2 ③ 连败两次 → 叫负责人换路线
+            let fallback = |why: &str| {
+                append_progress(dir, &issue_id, &fallback_progress(why));
+                if let Some(card) = card.as_ref() {
+                    if fallback_streak(dir, &issue_id) == 2 {
+                        let msg = notify::notice_text(notify::KIND_FAILED, card, "", why);
+                        if let Err(e) =
+                            notify::enqueue(dir, notify::KIND_FAILED, &issue_id, &msg, now_ms())
+                        {
+                            crate::hlog!("[bbc-evolution] 事项 {issue_id} 动态入队失败：{e}");
+                        }
+                    }
+                }
+            };
             if !ok {
-                append_progress(dir, &issue_id, &fallback_progress(&reason));
+                fallback(&reason);
                 continue;
             }
             let verdict = match parse_verdict(text) {
                 Ok(v) => v,
                 Err(e) => {
-                    append_progress(dir, &issue_id, &fallback_progress(&e));
+                    fallback(&e);
                     continue;
                 }
             };
-            let issues = workers::read_issues(dir);
-            let Some(issue) = issues
-                .iter()
-                .find(|i| i["id"].as_str() == Some(issue_id.as_str()))
-            else {
+            let Some(issue) = card.as_ref() else {
                 continue;
             };
             // 校验不过就整条丢弃（不写半截）
@@ -807,15 +883,33 @@ impl Runtime {
                                 verdict.progress.clone()
                             };
                             append_progress(dir, &issue_id, &line);
+                            // v8 §2 ①②：刚收尾 / 刚卡住 → 入队一条「事项动态」（常规推进不入队）
+                            if let Some(kind) = notify::entered_kind(issue, &next) {
+                                let from = issue["stage"].as_str().unwrap_or("");
+                                let msg = notify::notice_text(kind, &next, from, "");
+                                if let Err(e) =
+                                    notify::enqueue(dir, kind, &issue_id, &msg, now_ms())
+                                {
+                                    crate::hlog!(
+                                        "[bbc-evolution] 事项 {issue_id} 动态入队失败：{e}"
+                                    );
+                                }
+                            }
                         }
-                        Err(e) => append_progress(dir, &issue_id, &fallback_progress(&e)),
+                        Err(e) => fallback(&e),
                     };
                 }
-                Err(e) => append_progress(dir, &issue_id, &fallback_progress(&e)),
+                Err(e) => fallback(&e),
             }
         }
         if !still.is_empty() {
             self.judge_pending.lock().unwrap().extend(still);
+        }
+        // D57 v8 §4.1（可见性）：回填完推一次项目变更——前端把「评估中」收回、卡面刷新
+        for ws in touched {
+            if let Some(p) = self.store.get(&ws) {
+                self.project_changed(&p);
+            }
         }
     }
 }
