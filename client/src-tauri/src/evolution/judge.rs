@@ -89,6 +89,30 @@ pub fn session_of<'a>(
     map.values().find(|s| s.session_id == sid)
 }
 
+/// 由会话 id 找到它所属的项目目录（返回 (项目状态目录, ws-id)）。
+///
+/// 项目状态目录在 `{user_dir}/evolution/projects/<ws-id>`
+/// （[`EvolutionProject::project_dir`]）——**不能直接 read_dir(user_dir)**：它下面只有
+/// `evolution/`、`workspace/` 等，没有 project.json。2026-12-25 查实：旧实现就写了
+/// read_dir(user_dir) → 永远找不到任何项目 → `start_judge` 从未被调过，事项会话干完的
+/// 活一直回填不到卡上（卡停在负责人上一次写的「待用户拍板」，judge/ 目录从未出现过）。
+pub fn project_dir_of_session(user_dir: &Path, sid: &str) -> Option<(PathBuf, String)> {
+    let root = user_dir.join("evolution").join("projects");
+    let entries = std::fs::read_dir(&root).ok()?;
+    for e in entries.flatten() {
+        let pdir = e.path();
+        if !pdir.join("project.json").exists() {
+            continue;
+        }
+        let map = read_sessions(&pdir);
+        if session_of(&map, sid).is_some() {
+            let ws = e.file_name().to_string_lossy().into_owned();
+            return Some((pdir, ws));
+        }
+    }
+    None
+}
+
 // ── 本轮摘要（机械累积，零额外协议） ────────────────────────────────────────
 
 /// 一个回合的工具调用（call/result 配对后成形）
@@ -636,21 +660,8 @@ impl Runtime {
             let Some(dir) = self.store.user_dir() else {
                 continue;
             };
-            // 按 ws 分：sessions.json 每个项目一份，逐项目查这个 sid
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for e in entries.flatten() {
-                let pdir = e.path();
-                if !pdir.join("project.json").exists() {
-                    continue;
-                }
-                let map = read_sessions(&pdir);
-                if session_of(&map, &sid).is_some() {
-                    let ws = e.file_name().to_string_lossy().into_owned();
-                    self.start_judge(host, &pdir, &ws, &sid);
-                    break;
-                }
+            if let Some((pdir, ws)) = project_dir_of_session(&dir, &sid) {
+                self.start_judge(host, &pdir, &ws, &sid);
             }
         }
     }
@@ -949,5 +960,34 @@ mod tests {
         assert_eq!(back["I-007"].last_judge_at, Some(3));
         assert_eq!(session_of(&back, "sess_1").unwrap().issue_id, "I-007");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-25：事项会话收口后找项目目录必须走 `{user_dir}/evolution/projects/<ws-id>`——
+    /// 旧实现直接 read_dir(user_dir) 找不到任何项目，判定器从未起过（卡一直停在旧文字）。
+    /// 本用例锁住目录层级（写一个不存在的层级就红）
+    #[test]
+    fn project_dir_of_session_looks_under_evolution_projects() {
+        let root = std::env::temp_dir().join(format!("bbc-judge-pd-{}", new_id("t")));
+        let pdir = root.join("evolution/projects/ws-9");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("project.json"), "{}").unwrap();
+        let mut map = HashMap::new();
+        map.insert(
+            "I-009".to_string(),
+            IssueSession {
+                issue_id: "I-009".into(),
+                session_id: "sess_9".into(),
+                created_at: 1,
+                ..Default::default()
+            },
+        );
+        write_sessions(&pdir, &map).unwrap();
+        // 顶层的 evolution 目录本身带 project.json 时也不该误认（旧实现就是这个症状）
+        std::fs::write(root.join("evolution/project.json"), "{}").unwrap();
+        let got = project_dir_of_session(&root, "sess_9").expect("应找到 ws-9");
+        assert_eq!(got.1, "ws-9");
+        assert_eq!(got.0, pdir);
+        assert!(project_dir_of_session(&root, "sess-unknown").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

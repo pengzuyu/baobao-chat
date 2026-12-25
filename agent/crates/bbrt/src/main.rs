@@ -1821,9 +1821,26 @@ fn revive_session(
     // IDB 映射；老数据（form=workbench+空 workspace）落 Task=与改动前行为同
     // 2026-12-24：先看 origin（D57 进化会话：project-lead / project-issue /
     // project-evolution / project-worker）——此前没看它，重启后负责人被还原成
-    // 普通 Project 场景（project_* 全被剔），事项会话丢零拦截。因为落库的 origin
-    // 曾经只有 Evolution/Issue 两种，lead/worker 会话的 NULL origin 由迁移 013 补回。
-    let scene = bbrt_session::Scene::from_origin(row.origin.as_deref().unwrap_or(""), &ws_path)
+    // 普通 Project 场景（project_* 全被剔），事项会话丢零拦截。
+    // 2026-12-25：origin 还可能为 NULL（011/013 的 LIKE 写法是 T-SQL 语法、SQLite 不支持
+    // `[..]` 字符类 → 回填 0 行；014 修正回填）——再按壳侧的固定标题前缀兜一层
+    // （`[进化] …` 负责人 / `[事项] …` 事项会话），不靠 DB 一定填对。
+    let origin = row.origin.as_deref().unwrap_or("");
+    let scene = bbrt_session::Scene::from_origin(origin, &ws_path)
+        .or_else(|| {
+            if ws_path.is_empty() {
+                return None;
+            }
+            if row.title.starts_with("[进化]") {
+                Some(bbrt_session::Scene::ProjectLead)
+            } else if row.title.starts_with("[事项]") {
+                Some(bbrt_session::Scene::Issue {
+                    description: String::new(),
+                })
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| {
             if !ws_path.is_empty() {
                 bbrt_session::Scene::Project

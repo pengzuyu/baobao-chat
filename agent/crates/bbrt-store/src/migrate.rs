@@ -22,7 +22,8 @@ use crate::StoreError;
 /// 011 会话来源列 origin + 按标题前缀回填 + FTS 触发器排除隐形会话；
 /// 012 隐形会话按 `project-*` 前缀排除（011 漏了 project-lead 助手会话）；
 /// 013 负责人会话补 origin='project-lead'（origin_mark 此前不落 lead，重启 revive
-/// 认不回场景）。
+/// 认不回场景）；
+/// 014 修正 011/013 的 LIKE 写法（SQLite LIKE 不支持 `[..]` 字符类，两条都空跑）。
 const MIGRATIONS: &[&str] = &[
     include_str!("migrations/001_init.sql"),
     include_str!("migrations/002_model_override.sql"),
@@ -37,6 +38,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/011_session_origin.sql"),
     include_str!("migrations/012_invisible_session_fts.sql"),
     include_str!("migrations/013_project_lead_origin.sql"),
+    include_str!("migrations/014_session_origin_backfill_fix.sql"),
 ];
 
 /// 执行所有未应用的迁移。
@@ -125,5 +127,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 1);
+    }
+
+    /// 014：`[进化] …` 标题（origin NULL）的会话回填成 project-lead。
+    /// 011/013 的 `LIKE '[[]进化]%'` 在 SQLite 里是字面量匹配（不支持 `[..]` 字符类）→
+    /// 永远 0 行；本用例把版本拨回 13 重跑迁移锁住这条回填（再写错字面量就转红）
+    #[test]
+    fn migration_014_backfills_legacy_evolution_session_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("runtime.sqlite3")).unwrap();
+        let mut lead = crate::testutil::sample_session("sess-lead-old");
+        lead.title = "[进化] demo".into();
+        store.insert_session(&lead).unwrap();
+        let mut issue = crate::testutil::sample_session("sess-issue-old");
+        issue.title = "[事项] 老的 I-001".into();
+        store.insert_session(&issue).unwrap();
+        let mut normal = crate::testutil::sample_session("sess-normal");
+        normal.title = "普通会话".into();
+        store.insert_session(&normal).unwrap();
+        store.conn.pragma_update(None, "user_version", 13).unwrap();
+        crate::migrate::run(&mut store.conn).unwrap();
+        let origin_of = |id: &str| -> Option<String> {
+            store
+                .conn
+                .query_row(
+                    "SELECT origin FROM agent_session WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(origin_of("sess-lead-old").as_deref(), Some("project-lead"));
+        assert_eq!(origin_of("sess-issue-old").as_deref(), Some("project-issue"));
+        assert_eq!(origin_of("sess-normal"), None, "普通会话不能被误标");
+        let v: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, crate::migrate::MIGRATIONS.len() as i64);
     }
 }
