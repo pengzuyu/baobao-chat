@@ -172,6 +172,13 @@ pub fn run(
                     reason: "probe_done".into(),
                 };
             }
+            // 2026-12-28：撞上限前给一次「只收尾」机会——只给 project_task_finish 一个工具、
+            // 让模型把已有结论写成结果；没调成再走原兵库（只读任务实测常撞上限白跑）
+            if let Some(out) =
+                try_finish_up(&spec, &session, &model, &messages, &cancel, &emit, steps)
+            {
+                return out;
+            }
             let summary = format!("步数上限 {max_steps} 到，任务未收尾（executor 中止）");
             session.write_fallback_result("partial", &summary, &spec.task_id);
             emit("error", json!({ "reason": "steps_exhausted", "steps": steps }));
@@ -338,6 +345,70 @@ pub fn run(
 
 fn session_dir(session: &ExecSession) -> PathBuf {
     session.state_dir()
+}
+
+/// 2026-12-28：步数耗尽前的「只收尾」尝试——只给 project_task_finish 一个工具，
+/// 一次低思考量的模型调用；模型调了收尾工具就算 finished，否则 None（走原兵库）。
+#[allow(clippy::too_many_arguments)]
+fn try_finish_up(
+    spec: &ExecSpec,
+    session: &ExecSession,
+    model: &Arc<AigwClient>,
+    messages: &[ChatMessage],
+    cancel: &Arc<AtomicBool>,
+    emit: &Arc<dyn Fn(&str, Value) + Send + Sync>,
+    steps: u32,
+) -> Option<ExecOutcome> {
+    let finish_tool: Vec<ToolSpec> = ExecSession::tool_defs()
+        .iter()
+        .filter(|d| d.name == "project_task_finish")
+        .map(to_tool_spec)
+        .collect();
+    if finish_tool.is_empty() {
+        return None;
+    }
+    let mut msgs: Vec<ChatMessage> = messages.to_vec();
+    msgs.push(message(
+        "user",
+        "步数上限到了：不要再做别的。现在只调用一次 project_task_finish 收尾——outcome 与 \
+         summary 写清已完成的结论与证据（没做完就如实写 partial）。",
+        vec![],
+        None,
+        None,
+    ));
+    let req = ChatRequest {
+        model: spec.model.clone(),
+        messages: msgs,
+        tools: finish_tool,
+        thinking: ThinkingIntent::Low,
+    };
+    let turn = request_and_read(model, &req, cancel, emit, steps + 1).ok()?;
+    for call in &turn.calls {
+        if call.name != "project_task_finish" {
+            continue;
+        }
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+        let result = session.execute(&call.name, &args, Some(cancel));
+        emit(
+            "tool",
+            json!({
+                "step": steps + 1,
+                "tool": call.name,
+                "ok": result.ok,
+                "summary": head(&result.summary, 300),
+            }),
+        );
+        emit(
+            "finish",
+            json!({ "step": steps + 1, "outcome": args.get("outcome"), "ok": result.ok }),
+        );
+        return Some(ExecOutcome {
+            finished: result.ok,
+            steps,
+            reason: "finished".into(),
+        });
+    }
+    None
 }
 
 /// D57 v7 §4.3 判定轮：一次 chat、零工具、零 agent loop。

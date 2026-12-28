@@ -34,7 +34,7 @@ use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
@@ -159,13 +159,24 @@ const LIGHT_TRIGGERS: &[&str] = &[
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
 /// 会话工具面没有 `project_*`，复用会让助手「看不见事项」，所以按未标记处理、丢弃重开一次
+///
+/// 2026-12-28：**两个会话**——用户对话（chat 轮 + 事项动态可见轮）用 residentSessionId
+/// （「与助手对话」读的就是它）；其余后台轮用独立的 bgSessionId。这样后台回报/巡检/
+/// 到期轮不会再占住用户对话会话与轮次槽位
+pub(crate) fn is_chat_session_trigger(trigger: &str) -> bool {
+    trigger == "chat" || notify::NOTICE_TRIGGERS.contains(&trigger)
+}
+
 fn reusable_resident(p: &EvolutionProject, trigger: &str) -> Option<String> {
     if trigger == "implement" || p.status == "error" || !p.lead_session {
         return None;
     }
-    p.resident_session_id
-        .clone()
-        .filter(|s| !s.is_empty())
+    let sid = if is_chat_session_trigger(trigger) {
+        &p.resident_session_id
+    } else {
+        &p.bg_session_id
+    };
+    sid.clone().filter(|s| !s.is_empty())
 }
 
 /// 把 RT `finish_round` 给的唤醒意图落成绝对时间（契约 §5）。
@@ -333,12 +344,16 @@ fn report_text(ev: &Value) -> String {
 // ── 运行时 ──────────────────────────────────────────────────────────────────
 
 /// 后台轮运行期间用户发来的对话（对话流里后台轮整轮不显示，steer 进去用户看不到）——
-/// 排队等本项目空闲后由 tick 起一个 chat 轮（用户自己的消息 + 回答才是对话流的内容）
-#[derive(Clone)]
+/// 排队等本项目空闲后由 tick 起一个 chat 轮（用户自己的消息 + 回答才是对话流的内容）。
+/// 2026-12-28：落盘 `{project_dir}/pending-chats.json`（进程退出/重启不丢）
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub(crate) struct PendingChat {
-    workspace_id: String,
-    text: String,
-    attachments: Vec<Value>,
+    pub workspace_id: String,
+    pub text: String,
+    pub attachments: Vec<Value>,
+    /// 入队时刻（ms；落盘去重与保序用）
+    pub at: i64,
 }
 
 /// 定夺到达时项目正跑着别的轮（连续定夺多张卡时很常见：前一张卡的 decision 轮
@@ -371,6 +386,9 @@ pub struct Runtime {
     pending_worker_reports: Mutex<Vec<workers::PendingWorkerReport>>,
     /// 后台轮运行中发来的用户对话（项目空闲后 tick 起 chat 轮）
     pending_chats: Mutex<Vec<PendingChat>>,
+    /// 2026-12-28：worker 任务结果待判定（ws, issueId, 结果文本）——tick 走判定轮消化，
+    /// 不再每条任务结果都叫醒 lead 起一个轻回合
+    pending_task_judges: Mutex<Vec<(String, String, String)>>,
     /// 未能当场叫醒的定夺（项目正跑着别的轮）——项目空闲后 tick 起 decision 轮
     pending_decision_wakes: Mutex<Vec<PendingDecisionWake>>,
     /// v5：当前正在跑的 worker 数（>0 时 tick 间隔收紧到 5s——任务收口后助手要尽快接手）
@@ -412,6 +430,7 @@ impl Runtime {
             pending_reports: Mutex::new(Vec::new()),
             pending_worker_reports: Mutex::new(Vec::new()),
             pending_chats: Mutex::new(Vec::new()),
+            pending_task_judges: Mutex::new(Vec::new()),
             pending_decision_wakes: Mutex::new(Vec::new()),
             workers_running: std::sync::atomic::AtomicUsize::new(0),
             worker_cursor: std::sync::atomic::AtomicUsize::new(0),
@@ -435,9 +454,12 @@ impl Runtime {
         let dir = scope.data_dir.clone();
         self.sessions.lock().unwrap().clear();
         self.interrupt_reason.lock().unwrap().clear();
+        self.pending_chats.lock().unwrap().clear();
+        self.pending_task_judges.lock().unwrap().clear();
         self.store.rebind(dir);
         if !scope.uid.is_empty() {
             self.close_stale_running();
+            self.load_pending_chats();
         }
     }
 
@@ -555,10 +577,6 @@ impl Runtime {
             .collect();
         self.consume_judges(&dirs);
         let projects = self.store.all();
-        // v3 A1：先消化后台回报——项目空闲（非 running）时起轻回合让助手读结论
-        let reports: Vec<(String, Value)> =
-            std::mem::take(&mut *self.pending_reports.lock().unwrap());
-        let mut still_pending = Vec::new();
         let running_now = projects
             .iter()
             .filter(|p| p.enabled && p.status == "running")
@@ -572,6 +590,42 @@ impl Runtime {
             .unwrap_or(DEFAULT_MAX_CONCURRENT)
             .max(1)
             .saturating_sub(running_now);
+        // 2026-12-28：**用户对话优先**——排在后台回报/任务结果之前拿槽位。此前回报在前，
+        // 一条接一条的任务收尾轮番插队，用户的补充消息能被驳住十几分钟（I-067 实证）。
+        // 同时：排队落盘 `pending-chats.json`（进程退出/重启不丢）
+        let chats = std::mem::take(&mut *self.pending_chats.lock().unwrap());
+        let mut still_chats = Vec::new();
+        let mut touched_chats: Vec<String> = Vec::new();
+        for c in chats {
+            if !touched_chats.iter().any(|w| w == &c.workspace_id) {
+                touched_chats.push(c.workspace_id.clone());
+            }
+            let Some(p) = self.store.get(&c.workspace_id) else {
+                continue;
+            };
+            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
+                still_chats.push(c);
+                continue;
+            }
+            slots -= 1;
+            if let Err(e) = self.wake_with_attachments(
+                host,
+                &c.workspace_id,
+                "chat",
+                Some(&c.text),
+                c.attachments.clone(),
+            ) {
+                crate::hlog!("[bbc-evolution] 项目 {} 排队对话起轮失败：{e}", p.name);
+            }
+        }
+        self.pending_chats.lock().unwrap().extend(still_chats);
+        for ws in &touched_chats {
+            self.persist_pending_chats(ws);
+        }
+        // v3 A1：再消化后台回报——项目空闲（非 running）时起轻回合让助手读结论
+        let reports: Vec<(String, Value)> =
+            std::mem::take(&mut *self.pending_reports.lock().unwrap());
+        let mut still_pending = Vec::new();
         for (ws, ev) in reports {
             let Some(p) = self.store.get(&ws) else {
                 continue;
@@ -625,30 +679,6 @@ impl Runtime {
             .lock()
             .unwrap()
             .extend(still_worker);
-        // 用户对话排队：后台轮运行中发来的对话（不能 steer 进 bg 回合，对话流不显示）——
-        // 本项目空闲（非 running/paused）后起一个 chat 轮
-        let chats = std::mem::take(&mut *self.pending_chats.lock().unwrap());
-        let mut still_chats = Vec::new();
-        for c in chats {
-            let Some(p) = self.store.get(&c.workspace_id) else {
-                continue;
-            };
-            if !p.enabled || p.status == "running" || p.status == "paused" || slots == 0 {
-                still_chats.push(c);
-                continue;
-            }
-            slots -= 1;
-            if let Err(e) = self.wake_with_attachments(
-                host,
-                &c.workspace_id,
-                "chat",
-                Some(&c.text),
-                c.attachments.clone(),
-            ) {
-                crate::hlog!("[bbc-evolution] 项目 {} 排队对话起轮失败：{e}", p.name);
-            }
-        }
-        self.pending_chats.lock().unwrap().extend(still_chats);
         // 定夺排队：定夺到达时项目正跑着别的轮（wake 当场起不来）→ 本项目空闲后起 decision 轮
         let dec_wakes = std::mem::take(&mut *self.pending_decision_wakes.lock().unwrap());
         let mut still_dec = Vec::new();
@@ -837,6 +867,7 @@ impl Runtime {
             || !self.pending_reports.lock().unwrap().is_empty()
             || !self.pending_worker_reports.lock().unwrap().is_empty()
             || !self.pending_chats.lock().unwrap().is_empty()
+            || !self.pending_task_judges.lock().unwrap().is_empty()
             || !self.pending_decision_wakes.lock().unwrap().is_empty()
             || !self.judge_pending.lock().unwrap().is_empty()
             || !self.probe_running.lock().unwrap().is_empty()
@@ -855,6 +886,75 @@ impl Runtime {
                 text,
                 followup_id: None,
             });
+    }
+
+    /// 2026-12-28：worker 任务结果 → 待判定（tick 里 `start_task_judge` 消化：零工具一次 chat）
+    pub(crate) fn queue_task_judge(&self, ws_id: &str, issue_id: &str, text: &str) {
+        self.pending_task_judges.lock().unwrap().push((
+            ws_id.to_string(),
+            issue_id.to_string(),
+            text.to_string(),
+        ));
+        self.store.notify();
+    }
+
+    /// 把某项目的待发用户对话写回磁盘（`pending-chats.json`；空队列就删文件）
+    fn persist_pending_chats(&self, ws_id: &str) {
+        let Some(dir) = self.store.project_dir_of(ws_id) else {
+            return;
+        };
+        let items: Vec<PendingChat> = self
+            .pending_chats
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.workspace_id == ws_id)
+            .cloned()
+            .collect();
+        let path = dir.join("pending-chats.json");
+        if items.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let Ok(raw) = serde_json::to_string_pretty(&items) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, raw).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// 登录/切用户后把落盘的待发对话读回来（重启不丢；同条去重）
+    fn load_pending_chats(&self) {
+        let mut loaded: Vec<PendingChat> = Vec::new();
+        for p in self.store.all() {
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            let Ok(raw) = std::fs::read_to_string(dir.join("pending-chats.json")) else {
+                continue;
+            };
+            let Ok(items) = serde_json::from_str::<Vec<PendingChat>>(&raw) else {
+                continue;
+            };
+            for mut c in items {
+                c.workspace_id = p.workspace_id.clone();
+                loaded.push(c);
+            }
+        }
+        if loaded.is_empty() {
+            return;
+        }
+        let mut q = self.pending_chats.lock().unwrap();
+        for c in loaded {
+            if !q
+                .iter()
+                .any(|x| x.workspace_id == c.workspace_id && x.at == c.at && x.text == c.text)
+            {
+                q.push(c);
+            }
+        }
     }
 
     /// v5：worker 在跑数量（供 tick 间隔与调试查看）
@@ -1367,13 +1467,20 @@ impl Runtime {
         // 否则新建；值守按回合（D56）：首条 user.message 带 source=external；origin=evolution
         // 让 RT 判定 Scene::Evolution（工具面剔除写工具）
         let reused = reusable_resident(&p, trigger);
+        // 2026-12-28（P2-9）：后台会话用模型池的「快档」（配了才用）；用户对话会话跟随 p.model
+        let session_model: Option<String> =
+            if !is_chat_session_trigger(trigger) && !p.model_pool.fast.trim().is_empty() {
+                Some(p.model_pool.fast.trim().to_string())
+            } else {
+                p.model.clone()
+            };
         let sid = match reused {
             Some(sid) => sid,
             None => host
                 .start_session(
                     &p.workspace_path,
                     &p.mode,
-                    p.model.as_deref(),
+                    session_model.as_deref(),
                     Some(&title),
                     Some(match trigger {
                         "implement" => "evolution-implement",
@@ -1394,6 +1501,7 @@ impl Runtime {
                     // v6 §4.3：出错自愈（退避重试，连续 10 次才 pause）
                     let mut p2 = p.clone();
                     p2.resident_session_id = None;
+                    p2.bg_session_id = None;
                     p2.active_round_id = None;
                     p2.active_session_id = None;
                     self.fail_project(&mut p2, e, now);
@@ -1406,8 +1514,14 @@ impl Runtime {
         p.active_round_id = Some(round.id.clone());
         p.active_session_id = Some(sid.clone());
         // v3 A1：常驻会话只记协调者的；实施轮是独立会话（工具面不同），不覆盖
+        // 2026-12-28：拆成两个会话——用户对话（chat + 事项动态可见轮）记 residentSessionId，
+        // 其余后台轮记 bgSessionId（不再和用户对话抢同一个会话/轮次槽）
         if trigger != "implement" {
-            p.resident_session_id = Some(sid.clone());
+            if is_chat_session_trigger(trigger) {
+                p.resident_session_id = Some(sid.clone());
+            } else {
+                p.bg_session_id = Some(sid.clone());
+            }
             // v5：记下这是 lead 场景的会话（复用时据此判断能不能用）
             p.lead_session = true;
         }
@@ -1471,6 +1585,7 @@ impl Runtime {
                 p.active_round_id = None;
                 p.active_session_id = None;
                 p.resident_session_id = None;
+                p.bg_session_id = None;
                 p.updated_at = now_ms();
                 self.fail_project(&mut p, &e, now_ms());
                 let _ = self.store.put(p.clone());
@@ -1498,6 +1613,7 @@ impl Runtime {
             p.active_round_id = None;
             p.active_session_id = None;
             p.resident_session_id = None;
+            p.bg_session_id = None;
             p.updated_at = now_ms();
             self.fail_project(&mut p, &msg, now);
             let _ = self.store.put(p.clone());
@@ -2154,6 +2270,36 @@ impl Runtime {
         }
         // D57 v7 §问人：把定夺内容原文送进负责人
         let text = decision_wake_text(&d);
+        // 2026-12-28（P2-8）：定夺直送——决策卡挂在事项上、该事项又有事项会话时，把定夺原文
+        // 直接送进事项会话（它自己改自己的卡），不再绕经负责人起一轮 decision relay
+        if self.send_decision_to_issue_session(host, workspace_id, &d.issue_id, &text) {
+            // 项目等在 on_decision 上、且已无待定夺决策 → 回到 sleeping（不然永远 waiting_event）
+            if let Some(mut p) = self.store.get(workspace_id) {
+                let still_pending = self
+                    .store
+                    .list_decisions(workspace_id)
+                    .iter()
+                    .any(|x| x.status == "pending");
+                if p.status == "waiting_event"
+                    && p.next_wakeup.as_ref().is_some_and(|w| w.mode == "on_decision")
+                    && !still_pending
+                {
+                    p.status = "sleeping".into();
+                    p.next_wakeup = Some(NextWakeup {
+                        mode: "at".into(),
+                        at: Some(now + 3_600_000),
+                        after_seconds: Some(3600),
+                        reason: "已定夺，等执行侧推进再看".into(),
+                        focus: String::new(),
+                        decision_ids: vec![],
+                    });
+                    p.updated_at = now;
+                    let _ = self.store.put(p.clone());
+                    self.project_changed(&p);
+                }
+            }
+            return Ok((d, false));
+        }
         let mut woke = false;
         if wake {
             // 清掉登记（多 id 只触发一次）
@@ -2198,6 +2344,61 @@ impl Runtime {
                 text,
             });
         self.store.notify();
+    }
+
+    /// 2026-12-28（P2-8）：把定夺原文直送事项会话（该决策有关联事项、且该事项有会话）。
+    /// 成功返回 true（调用方随即返回，不再叫醒 lead）。
+    fn send_decision_to_issue_session(
+        &self,
+        host: &AgentHost,
+        workspace_id: &str,
+        issue_id: &str,
+        text: &str,
+    ) -> bool {
+        if issue_id.trim().is_empty() {
+            return false;
+        }
+        let Some(dir) = self.store.project_dir_of(workspace_id) else {
+            return false;
+        };
+        let sessions = judge::read_sessions(&dir);
+        let Some(entry) = sessions.get(issue_id) else {
+            return false;
+        };
+        if entry.session_id.is_empty() {
+            return false;
+        }
+        let msg = format!(
+            "{text}\n\n（你之前提的这张决策卡已被用户定夺：据此推进该事项，把 runState 从 waiting_decision 改回来并更新 nextStep。）"
+        );
+        let rep = host.request(
+            "user.message",
+            json!({
+                "sessionId": entry.session_id,
+                "text": msg,
+                "attachments": [],
+                "thinking": Value::Null,
+                "source": "external",
+                "bg": false,
+            }),
+        );
+        match rep {
+            Ok(r) if r["type"] != "error" => {
+                // 事项卡：waiting_decision → idle（不然卡在等人态，派发/到期都不看它）
+                if let Some(mut card) = workers::read_issues(&dir)
+                    .into_iter()
+                    .find(|i| i["id"].as_str() == Some(issue_id))
+                {
+                    if card["runState"].as_str() == Some("waiting_decision") {
+                        card["runState"] = json!("idle");
+                        card["updatedAt"] = json!(now_ms());
+                        let _ = workers::write_issue(&dir, &card);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// 与负责人对话：空闲 → 起新一轮（trigger=chat）；运行中且本轮就是 chat 轮 → steer
@@ -2246,7 +2447,9 @@ impl Runtime {
                 workspace_id: workspace_id.to_string(),
                 text: text.to_string(),
                 attachments,
+                at: now_ms(),
             });
+            self.persist_pending_chats(workspace_id);
             self.store.notify();
             return Ok(json!({ "round": Value::Null, "steered": false, "queued": true }));
         }
@@ -3806,6 +4009,45 @@ mod tests {
         (rt, dir)
     }
 
+    /// 2026-12-28：用户对话排队落盘 pending-chats.json——进程退出/重启不丢，
+    /// 同一用户重登后回灌；不同用户不串
+    #[test]
+    fn pending_chats_persist_and_reload() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-q");
+        p.status = "running".into();
+        p.active_round_id = Some("er-1".into());
+        rt.store.put(p).unwrap();
+        rt.pending_chats.lock().unwrap().push(PendingChat {
+            workspace_id: "ws-q".into(),
+            text: "补充：这个也修一下".into(),
+            attachments: vec![],
+            at: 123,
+        });
+        rt.persist_pending_chats("ws-q");
+        let path = dir
+            .join("evolution/projects/ws-q/pending-chats.json");
+        assert!(path.exists());
+        // 模拟重启：新 Runtime 读盘回灌
+        let rt2 = Runtime::new_for_test();
+        rt2.store.rebind(Some(dir.clone()));
+        rt2.load_pending_chats();
+        {
+            let q = rt2.pending_chats.lock().unwrap();
+            assert_eq!(q.len(), 1);
+            assert_eq!(q[0].text, "补充：这个也修一下");
+            assert_eq!(q[0].workspace_id, "ws-q");
+        }
+        // 同一条再加载一次不重复
+        rt2.load_pending_chats();
+        assert_eq!(rt2.pending_chats.lock().unwrap().len(), 1);
+        // 队列空 → 文件删掉
+        rt2.pending_chats.lock().unwrap().clear();
+        rt2.persist_pending_chats("ws-q");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// 事件旁路字段口径锁定（2026-12-21 集成复核发现）：dispatch 收到的是
     /// agent_bridge::normalize_event 归一后的 **snake_case** 载荷（sub_id/task_digest），
     /// 不是协议 camelCase——首版按 camelCase 读，run_id 恒空、join 匹配不到 agent
@@ -4006,16 +4248,20 @@ mod tests {
 
     /// v5：常驻会话只有 lead 场景才能复用——v4 遗留会话（lead_session=false）要丢弃重开，
     /// 否则助手拿到的会话没有 project_* 工具面（「看不见事项」这种故障很难查）
+    /// 2026-12-28：拆成两个会话——chat/事项动态用 resident，其余后台轮用 bg
     #[test]
     fn only_lead_scene_resident_session_is_reused() {
         let mut p = project("ws-lead");
-        p.resident_session_id = Some("sess-lead".into());
+        p.resident_session_id = Some("sess-chat".into());
+        p.bg_session_id = Some("sess-bg".into());
         p.lead_session = true;
+        assert_eq!(reusable_resident(&p, "chat").as_deref(), Some("sess-chat"));
         assert_eq!(
-            reusable_resident(&p, "scheduled").as_deref(),
-            Some("sess-lead")
+            reusable_resident(&p, "issue_done").as_deref(),
+            Some("sess-chat")
         );
-        assert_eq!(reusable_resident(&p, "followup").as_deref(), Some("sess-lead"));
+        assert_eq!(reusable_resident(&p, "scheduled").as_deref(), Some("sess-bg"));
+        assert_eq!(reusable_resident(&p, "followup").as_deref(), Some("sess-bg"));
         // 实施轮永远是独立会话
         assert!(reusable_resident(&p, "implement").is_none());
         // 出错状态不复用（避免把坏会话带下去）
@@ -4026,8 +4272,12 @@ mod tests {
         p.lead_session = false;
         assert!(reusable_resident(&p, "scheduled").is_none());
         p.lead_session = true;
-        p.resident_session_id = Some(String::new());
+        p.bg_session_id = Some(String::new());
         assert!(reusable_resident(&p, "scheduled").is_none());
+        // 各建各的：没建过的那种会话不复用（互不串）
+        p.bg_session_id = None;
+        assert!(reusable_resident(&p, "scheduled").is_none());
+        assert_eq!(reusable_resident(&p, "chat").as_deref(), Some("sess-chat"));
     }
 
     /// v4 §1：实施轮在跑时，那条提案的事项卡应显示「实施中」而不是仍停「方案就绪」

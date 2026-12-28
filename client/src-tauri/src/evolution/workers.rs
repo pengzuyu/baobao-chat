@@ -42,13 +42,13 @@ pub const CLAIM_TTL_MS: i64 = 60_000;
 pub const REQUEUE_MAX_ATTEMPT: u32 = 2;
 /// 壳侧并发封顶（`maxWorkers` 再大也压到这里）
 pub const MAX_WORKERS_CAP: u32 = 6;
-/// 已 failed 的 claim 在该窗口内不再重领（给 RT 对账/改派留时间，避免每 tick 重拉）
-pub const FAILED_COOLDOWN_MS: i64 = 10 * 60_000;
 /// 领取保护窗（契约 §15）：`leasedAt` 距今小于此值的 claim 不判「会话不存在/已结束」——
 /// worker 执行体从 `exec.start` 到出现在 `exec.list` 快照之间有窗口，否则刚领就判丢
 pub const LEASE_GRACE_MS: i64 = 5_000;
-/// worker 执行体步数上限（D57 v6 §5：executor 自己的预算，与任务 maxMinutes 并列）
-pub const WORKER_MAX_STEPS: u32 = 30;
+/// worker 执行体步数上限（D57 v6 §5：executor 自己的预算，与任务 maxMinutes 并列）。
+/// 2026-12-28：30 → 60——只读自查类任务实测 30 步几乎必撞上限（T-067-2 连撞四次 partial），
+/// 撞了还要重新排队再撞，任务永远完不成、上层还得自己接手干
+pub const WORKER_MAX_STEPS: u32 = 60;
 /// `project_worker_recent` 缺省条数（契约 §9）
 pub const RECENT_DEFAULT: usize = 5;
 
@@ -286,10 +286,9 @@ pub fn sync_issue_run_states(dir: &Path, tasks: &[Task], claims: &Claims) -> boo
         });
         let queued = mine.iter().any(|t| {
             t.status == "queued"
-                && !claims
-                    .claims
-                    .get(&t.id)
-                    .is_some_and(|c| c.state == "running")
+                && !claims.claims.get(&t.id).is_some_and(|c| {
+                    matches!(c.state.as_str(), "running" | "failed" | "cancelled")
+                })
         });
         let next = if terminal {
             "ended"
@@ -312,6 +311,49 @@ pub fn sync_issue_run_states(dir: &Path, tasks: &[Task], claims: &Claims) -> boo
         let _ = write_atomic(&project_file(dir, ISSUES_FILE), &raw);
     }
     changed
+}
+
+/// 2026-12-28（单通道）：该事项已有事项会话（sessions.json 有 sessionId）→ 它上面
+/// 残留的 worker 任务作废（claim 置 cancelled + 写一条 task.cancelled），不再被领取。
+/// 同一件事两条通道会重复干活（I-067 实证：事项会话 169 步自查 + 两条 worker 任务做
+/// 同一件事）。正在跑的不打断；已完/已停的跳过。
+fn retire_session_issue_tasks(
+    ws_id: &str,
+    tasks: &[Task],
+    claims: &mut Claims,
+    session_issues: &std::collections::HashSet<String>,
+    now: i64,
+) -> Vec<ProjectEvent> {
+    let mut out = Vec::new();
+    for t in tasks {
+        if t.status != "queued" || t.issue_id.is_empty() || !session_issues.contains(&t.issue_id) {
+            continue;
+        }
+        let prev = claims.claims.get(&t.id).map(|c| c.state.clone()).unwrap_or_default();
+        if matches!(prev.as_str(), "running" | "done" | "failed" | "cancelled") {
+            continue;
+        }
+        let c = claims.claims.entry(t.id.clone()).or_insert_with(|| Claim {
+            task_id: t.id.clone(),
+            state: "cancelled".into(),
+            ..Default::default()
+        });
+        c.state = "cancelled".into();
+        c.ended_at = Some(now);
+        c.error = "事项已由事项会话推进，任务作废（不再领取）".into();
+        out.push(task_event(
+            now,
+            "task.cancelled",
+            ws_id,
+            t,
+            &c.run_id.clone(),
+            format!(
+                "{} 作废：事项 {} 已由事项会话推进（一事项一通道）",
+                t.id, t.issue_id
+            ),
+        ));
+    }
+    out
 }
 
 pub fn read_claims(dir: &Path) -> Claims {
@@ -543,11 +585,12 @@ fn priority_rank(priority: &str) -> u8 {
     }
 }
 
-/// 该 issue 的 runState 是否允许领取（契约 §7 规则 2）
+/// 该 issue 的 runState 是否允许领取（契约 §7 规则 2）。
+/// `session` 是壳侧哨兵：该事项由事项会话推进（有 sessions.json 映射），worker 任务不领
 fn issue_claimable(run_state: &str) -> bool {
     !matches!(
         run_state,
-        "paused" | "cancelled" | "ended" | "waiting_decision"
+        "paused" | "cancelled" | "ended" | "waiting_decision" | "session"
     )
 }
 
@@ -562,11 +605,16 @@ fn requeuable(claim: &Claim, task_scope: &str) -> bool {
 ///
 /// 另加壳侧防抖（不改变上面六条语义）：`state=failed` 且 `endedAt` 在
 /// `FAILED_COOLDOWN_MS` 内的任务不重领——否则失败的 worker 会每 tick 被重新拉起。
+///
+/// 2026-12-28：上面那条是 v5 的防线（只冷却 10 分钟）。实测「failed 任务每 10 分钟复活」：
+/// 失败的只读任务 tasks.jsonl 里 status 仍是 queued，冷却一过又被领走、又失败、又产一条
+/// 回报，把项目拖成无限循环。改为 **failed 即终态**：不再自动重领；要重试由负责人/判定器
+/// 建新任务。
 pub fn pick_task(
     tasks: &[Task],
     issue_states: &HashMap<String, String>,
     claims: &Claims,
-    now: i64,
+    _now: i64,
 ) -> Option<Task> {
     let done: HashSet<&str> = tasks
         .iter()
@@ -596,9 +644,11 @@ pub fn pick_task(
         .filter(|t| t.depends_on.iter().all(|d| done.contains(d.as_str())))
         .filter(|t| !running.contains(t.id.as_str()))
         .filter(|t| !busy_issue.contains(t.issue_id.as_str()))
-        .filter(|t| match claims.claims.get(&t.id) {
-            Some(c) if c.state == "failed" => now - c.ended_at.unwrap_or(0) > FAILED_COOLDOWN_MS,
-            _ => true,
+        .filter(|t| {
+            !matches!(
+                claims.claims.get(&t.id),
+                Some(c) if matches!(c.state.as_str(), "failed" | "cancelled")
+            )
         })
         .collect();
     candidates.sort_by_key(|t| (priority_rank(&t.priority), t.created_at, t.id.clone()));
@@ -1158,8 +1208,26 @@ impl Runtime {
         for ctx in ctxs.iter_mut() {
             let before = ctx.claims.clone();
             advance_heartbeats(&mut ctx.claims, &alive, now);
-            let mut events =
-                consume_results_in(&ctx.dir, &mut ctx.claims, &ctx.p.workspace_id, now);
+            // 2026-12-28（单通道）：事项已有事项会话 → 它上面残留的 worker 任务先作废
+            let session_issues: std::collections::HashSet<String> =
+                super::judge::read_sessions(&ctx.dir)
+                    .into_iter()
+                    .filter(|(_, e)| !e.session_id.is_empty())
+                    .map(|(id, _)| id)
+                    .collect();
+            let mut events = retire_session_issue_tasks(
+                &ctx.p.workspace_id,
+                &ctx.tasks,
+                &mut ctx.claims,
+                &session_issues,
+                now,
+            );
+            events.extend(consume_results_in(
+                &ctx.dir,
+                &mut ctx.claims,
+                &ctx.p.workspace_id,
+                now,
+            ));
             // v5.1：消费助手指令（stop/adjust）——在结果之后：worker 刚收口的结果先落
             // done，同 tick 的 stop 看到 state≠running 就不执行，不会把已完成的任务标成取消
             events.extend(consume_directives_in(
@@ -1184,17 +1252,23 @@ impl Runtime {
                 &ctx.p.workspace_id,
                 now,
             ));
-            // v5 §7：收口/失败/判丢要有人接手——攒成一条轻回合回报（任务完成后
-            // 无人推进事项，事项就会永远停在「调查中」，这正是 v4 的老毛病）
+            // v5 §7 / 2026-12-28：收口/失败/判丢的处理——属事项的任务结果交给**判定器**消化
+            //（零工具一次 chat，回填卡 + nextStep），不再把每条任务结果都丢给 lead 起一个
+            // 带全量上下文的轻回合；只有没有事项归属的任务才回落到 lead 回报
+            let issues_now = read_issues(&ctx.dir);
             let mut report: Vec<String> = Vec::new();
             for e in &events {
                 append_event(&ctx.dir, e);
                 if matches!(e.kind.as_str(), "task.done" | "task.failed" | "task.lost") {
-                    report.push(format!(
-                        "- {} {}",
-                        e.task_id.clone().unwrap_or_default(),
-                        e.text
-                    ));
+                    let task_id = e.task_id.clone().unwrap_or_default();
+                    let issue_id = e.issue_id.clone().unwrap_or_default();
+                    let known = !issue_id.is_empty()
+                        && issues_now.iter().any(|i| i["id"].as_str() == Some(issue_id.as_str()));
+                    if known {
+                        self.queue_task_judge(&ctx.p.workspace_id, &issue_id, &e.text);
+                    } else {
+                        report.push(format!("- {task_id} {}", e.text));
+                    }
                 }
             }
             if !report.is_empty() {
@@ -1241,7 +1315,15 @@ impl Runtime {
             if ctx.p.status == "paused" {
                 continue;
             }
-            let issue_states = issue_run_states(&ctx.dir);
+            let mut issue_states = issue_run_states(&ctx.dir);
+            // 2026-12-28（单通道）：已有事项会话的事项不再由 worker 任务推进——
+            // 同一件事两条通道会重复干活（I-067 实证：事项会话 169 步自查 + 两条
+            // worker 任务做同一件事）。这里用不可领取态哨兵盖掉，pick_task 自然跳过
+            for (iid, entry) in super::judge::read_sessions(&ctx.dir) {
+                if !entry.session_id.is_empty() {
+                    issue_states.insert(iid, "session".into());
+                }
+            }
             let mut dirty = false;
             let mut leased_here: u32 = 0;
             loop {
@@ -2331,7 +2413,7 @@ mod tests {
         assert!(pick_task(&[done], &iss, &claims, 2_000).is_none());
     }
 
-    /// 规则 4：该 task 已有 running claim 不重复领；failed 冷却后才可重领
+    /// 规则 4：该 task 已有 running claim 不重复领；failed 之后永不再领（2026-12-28 改）
     #[test]
     fn pick_rejects_task_with_running_claim() {
         let t = task("T-1-1", "I-1", "workspace");
@@ -2344,15 +2426,59 @@ mod tests {
             c.state = "done".into();
         }
         assert!(pick_task(std::slice::from_ref(&t), &iss, &done_claim, 2_000).is_some());
-        // failed：冷却窗口内不领，过窗可领
+        // failed：不再自动重领（2026-12-28：failed 即终态，冷却复活是实测的无限循环源头）
         let mut failed = claims.clone();
         if let Some(c) = failed.claims.get_mut("T-1-1") {
             c.state = "failed".into();
             c.ended_at = Some(2_000);
         }
         assert!(pick_task(std::slice::from_ref(&t), &iss, &failed, 2_000).is_none());
-        let later = 2_000 + FAILED_COOLDOWN_MS + 1;
-        assert!(pick_task(std::slice::from_ref(&t), &iss, &failed, later).is_some());
+        let later = 2_000 + 24 * 3_600_000;
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &failed, later).is_none());
+    }
+
+    /// 2026-12-28（单通道）：issue_run_states 里盖哨兵值 `session`（事项由事项会话推进）→ 不领
+    #[test]
+    fn pick_skips_issue_managed_by_session() {
+        let t = task("T-1-1", "I-1", "workspace");
+        let iss = states(&[("I-1", "session")]);
+        assert!(pick_task(std::slice::from_ref(&t), &iss, &Claims::default(), 2_000).is_none());
+    }
+
+    /// 2026-12-28（单通道）：事项已有事项会话 → 残留 worker 任务作废（claim=cancelled），
+    /// 正在跑的不打断；作废后不再被领取
+    #[test]
+    fn retire_session_issue_tasks_cancels_only_idle_ones() {
+        let a = task("T-1-1", "I-1", "workspace");
+        let b = task("T-2-1", "I-2", "readonly");
+        let mut claims = claims_with(vec![running_claim("T-2-1", "r-bb", 1, 1_000)]);
+        claims.claims.insert(
+            "T-1-1".into(),
+            Claim {
+                task_id: "T-1-1".into(),
+                state: "lost".into(),
+                ..Default::default()
+            },
+        );
+        let mut session_issues = std::collections::HashSet::new();
+        session_issues.insert("I-1".to_string());
+        session_issues.insert("I-2".to_string());
+        let evs = retire_session_issue_tasks(
+            "ws-a",
+            &[a.clone(), b.clone()],
+            &mut claims,
+            &session_issues,
+            2_000,
+        );
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "task.cancelled");
+        assert_eq!(claims.claims["T-1-1"].state, "cancelled");
+        assert_eq!(claims.claims["T-2-1"].state, "running", "在跑的不打断");
+        let iss = states(&[("I-1", "running"), ("I-2", "running")]);
+        assert!(pick_task(std::slice::from_ref(&a), &iss, &claims, 2_000).is_none());
+        // 再跑一次无新事件（幂等）
+        let evs2 = retire_session_issue_tasks("ws-a", &[a, b], &mut claims, &session_issues, 3_000);
+        assert!(evs2.is_empty());
     }
 
     /// 规则 6：同事项已有非只读任务在跑 → 该事项别的任务一律不领（写冲突互斥）

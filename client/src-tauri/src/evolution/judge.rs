@@ -701,7 +701,7 @@ impl Runtime {
         !session_id.is_empty() && self.digest.is_idle(session_id)
     }
 
-    /// tick 入口：处理所有待判定的事项会话
+    /// tick 入口：处理所有待判定的事项会话 + 待判的 worker 任务结果
     pub(crate) fn run_pending_judges(&self, host: &AgentHost) {
         for sid in self.digest.take_idle() {
             let Some(dir) = self.store.user_dir() else {
@@ -710,6 +710,87 @@ impl Runtime {
             if let Some((pdir, ws)) = project_dir_of_session(&dir, &sid) {
                 self.start_judge(host, &pdir, &ws, &sid);
             }
+        }
+        // 2026-12-28：worker 任务结果 → 判定轮直接消化（不再把每条结果丢给 lead 起轻回合）
+        let items = std::mem::take(&mut *self.pending_task_judges.lock().unwrap());
+        for (ws, issue_id, text) in items {
+            self.start_task_judge(host, &ws, &issue_id, &text);
+        }
+    }
+
+    /// 2026-12-28：任务结果 → 判定器（零工具一次 chat，输入=卡 + 任务结果文本）。
+    /// 与 [`Self::start_judge`] 共用 `judge_pending` / `consume_judges` 回填链路——
+    /// 回填成功后的「收尾/卡住入队」「nextStep 注入」全部照旧。
+    pub(crate) fn start_task_judge(
+        &self,
+        host: &AgentHost,
+        ws_id: &str,
+        issue_id: &str,
+        text: &str,
+    ) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Some(dir) = self.store.project_dir_of(ws_id) else {
+            return;
+        };
+        if self.judge_pending.lock().unwrap().len() >= MAX_PENDING_JUDGES {
+            crate::hlog!(
+                "[bbc-evolution] 判定轮排队已满，任务结果本次不判（{ws_id} {issue_id}）"
+            );
+            return;
+        }
+        let issues = workers::read_issues(&dir);
+        let Some(issue) = issues.iter().find(|i| i["id"].as_str() == Some(issue_id)) else {
+            return;
+        };
+        if is_terminal(issue["stage"].as_str().unwrap_or("")) {
+            return;
+        }
+        let live = Live {
+            final_text: text.to_string(),
+            ..Default::default()
+        };
+        let input = judge_input(issue, &live, &progress_tail(&dir, issue_id));
+        let workspace = {
+            let p = self.store.get(ws_id);
+            match p {
+                Some(p) if !p.workspace_path.trim().is_empty() => p.workspace_path,
+                _ => return,
+            }
+        };
+        let now = now_ms();
+        let run_id = new_id("j");
+        let rep = host.request(
+            "exec.start",
+            json!({
+                "runId": run_id,
+                "taskId": format!("judge-{issue_id}"),
+                "workspace": workspace,
+                "text": input.to_string(),
+                "maxSteps": 1,
+                "maxMinutes": JUDGE_MINUTES,
+            }),
+        );
+        match rep {
+            Ok(v) if v["type"] != "error" => {
+                self.judge_pending.lock().unwrap().push((
+                    ws_id.to_string(),
+                    issue_id.to_string(),
+                    run_id.clone(),
+                    now,
+                ));
+                crate::hlog!(
+                    "[bbc-evolution] 事项 {issue_id} 任务结果判定轮已起（{run_id}）"
+                );
+                if let Some(p) = self.store.get(ws_id) {
+                    self.project_changed(&p);
+                }
+            }
+            other => crate::hlog!(
+                "[bbc-evolution] 事项 {issue_id} 任务结果判定轮起不来：{:?}",
+                other
+            ),
         }
     }
 

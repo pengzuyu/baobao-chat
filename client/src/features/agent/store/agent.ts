@@ -67,6 +67,10 @@ export type StreamItem =
        *  过程区按序渲染），也不参与回合打点（turnDoneAt/llmCalls 打最后一个非补充
        *  user）。seq=RT 受理序号（受理回执前 -1）；state=注入/丢弃通知到达后回填 */
       steer?: { seq: number; state?: 'injected' | 'dropped' };
+      /** 2026-12-28（D57）：项目进化对话的「已收到、排队中」标记——后台轮运行中发到
+       *  evolution_chat 的消息由壳排队（等本轮收口后起 chat 轮），壳回执 queued；
+       *  会话转入 running 时清掉（气泡上「排队中」pill 随之消失） */
+      queued?: boolean;
     }
   | { kind: 'agentText'; key: string; text: string; streaming: boolean }
   | { kind: 'reasoning'; key: string; text: string; streaming: boolean }
@@ -1502,8 +1506,9 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       withdrawRejectedMessage(sid, optimisticKey, err);
       throw err;
     }
-    // 受理回写乐观行：steer=补充行；turn/queued=普通行（后台轮收口后起的 chat 轮在
-    // WAL 里的 user 行由历史回填按行数对账——行已在流里不会重复）
+    // 受理回写乐观行：steer=补充行；queued=排队（气泡出「排队中」pil）；turn=普通行
+    //（后台轮收口后起的 chat 轮在 WAL 里的 user 行由历史回填按行数对账——行已在流里
+    // 不会重复）
     set((s) => {
       const list = s.streams[sid];
       const idx = list ? list.findIndex((it) => it.key === optimisticKey) : -1;
@@ -1513,11 +1518,12 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const next = [...list];
       if (res.mode === 'steer') {
         next[idx] = { ...it, steer: it.steer ?? { seq: -1 } };
-      } else if (it.steer) {
+      } else {
         const plain = { ...it };
         delete plain.steer;
+        if (res.mode === 'queued') plain.queued = true;
         next[idx] = plain;
-      } else return s;
+      }
       return { streams: { ...s.streams, [sid]: next } };
     });
     // 补充不触发 running：登记不消费会误跳过后面的提问行对账
@@ -2095,6 +2101,17 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           // 流尾是裸 user 条目不打（revive：ended 会话发消息先镜像 idle 再 running，
           // 此时回合尚未开始）。覆盖式打最后一个 user（终值=最后收口时刻）
           const terminal = event.state === 'idle' || event.state === 'error' || event.state === 'ended' || event.state === 'paused';
+          // 2026-12-28：会话转入 running → 刚排队（queued）的用户消息已经被起轮受理，
+          // 气泡上的「排队中」标随之消掉
+          if (event.state === 'running') {
+            const curRunning = s.streams[event.sessionId];
+            if (curRunning?.some((it) => it.kind === 'user' && it.queued)) {
+              const next = curRunning.map((it) =>
+                it.kind === 'user' && it.queued ? { ...it, queued: false } : it,
+              );
+              return { sessions, streams: { ...s.streams, [event.sessionId]: next } };
+            }
+          }
           if (!terminal) return { sessions };
           // 未读登记（2026-12-02）：回合在用户没在看的会话里收口（干净收口/步数耗尽/截断
           // 均是「agent 停下等你看」；error/ended/paused 另有红/灰点与文字，不在此列）

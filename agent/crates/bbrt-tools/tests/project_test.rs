@@ -397,6 +397,36 @@ fn task_create_writes_back_links_and_run_state() {
 }
 
 #[test]
+fn task_create_refuses_when_issue_has_session() {
+    // 2026-12-28（一事项一通道）：事项已有事项会话（sessions.json 有 sessionId）→ 不再派 worker 任务
+    let f = fx();
+    let id = make_issue(&f, "某缺陷");
+    fs::write(
+        proj_dir(&f).join("sessions.json"),
+        serde_json::json!([{ "issueId": id, "sessionId": "sess-issue-1" }]).to_string(),
+    )
+    .unwrap();
+    let (ok, out, code) = f.run(
+        "project_task_create",
+        serde_json::json!({ "issueId": id, "kind": "investigate", "goal": "确认问题", "scope": "readonly" }),
+    );
+    assert!(!ok, "{out}");
+    assert_eq!(code, Some(8030), "{out}");
+    assert!(out.contains("已有事项会话"), "{out}");
+    // 空 sessionId（登记了但尚未建起来）不拦
+    fs::write(
+        proj_dir(&f).join("sessions.json"),
+        serde_json::json!([{ "issueId": id, "sessionId": "" }]).to_string(),
+    )
+    .unwrap();
+    let (ok, out, _) = f.run(
+        "project_task_create",
+        serde_json::json!({ "issueId": id, "kind": "investigate", "goal": "确认问题", "scope": "readonly" }),
+    );
+    assert!(ok, "{out}");
+}
+
+#[test]
 fn task_cancel_returns_the_issue_to_idle() {
     let f = fx();
     let id = make_issue(&f, "某缺陷");

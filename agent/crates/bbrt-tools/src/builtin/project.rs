@@ -1025,6 +1025,29 @@ pub(crate) fn task_create(
             ),
         ));
     }
+    // 2026-12-28（一事项一通道）：该事项已有事项会话在推进→不再给它派 worker 任务；
+    // 同一件事两条通道会重复干活（I-067 实证：事项会话 169 步自查 + 两条 worker 任务
+    // 做同一件事）。改卡/改 nextStep 用 project_issue_update（下轮自动注入给那个会话）
+    let has_session = std::fs::read_to_string(dir.join("sessions.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .any(|s| {
+            s["issueId"].as_str() == Some(issue_id.as_str())
+                && s["sessionId"].as_str().is_some_and(|x| !x.is_empty())
+        });
+    if has_session {
+        return Err(deny(
+            CODE_STATE,
+            format!(
+                "{issue_id} 已有事项会话在推进（一事项一会话）：不要给它建 worker 任务。\
+                 要推进就用 project_issue_update 改 stage/outcome/nextStep（下一轮自动注入给那个会话），\
+                 要补充要求用 project_requirement_add。"
+            ),
+        ));
+    }
     let priority = str_arg(args, "priority").unwrap_or_else(|| cur.priority.clone());
     check_enum(&priority, PRIORITIES, "priority")?;
     let max_minutes = args

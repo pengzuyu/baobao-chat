@@ -214,7 +214,11 @@ pub struct EvolutionProject {
     pub active_round_id: Option<String>,
     pub active_session_id: Option<String>,
     /// v3 A1：常驻会话 id——跨轮复用（上下文累积、压缩照常），只在关闭/暂停/换用户/出错时销毁
+    /// 2026-12-28：它是**用户对话**（chat 轮 + 事项动态可见轮）的会话，「与助手对话」读它
     pub resident_session_id: Option<String>,
+    /// 2026-12-28：负责人后台轮（回报/巡检/到期/定夺/接续…）独立会话——不再和用户对话共用
+    /// 一个会话/一个轮次槽，用户消息不被后台轮挡住
+    pub bg_session_id: Option<String>,
     /// v5：该常驻会话是 ProjectLead 场景（工具面有 project_*）。v4 遗留的 evolution
     /// 会话没有它，复用会导致助手「看不见事项」——未标记即丢弃重开
     pub lead_session: bool,
@@ -607,27 +611,26 @@ impl Store {
             .and_then(|v| v.iter().find(|r| r.id == round_id).cloned())
     }
 
-    /// upsert 按 id（活动 round 累积 agents 时反复调用）；每项目保 200 条、整体重写
+    /// upsert 按 id（活动 round 累积 agents 时反复调用）；每项目保 200 条、整体重写。
+    /// 2026-12-28：整段（改内存 + 写盘）持有 rounds 锁——先改内存再锁外写盘时，
+    /// 两个线程交错写入会把先写的 finished 覆盖成旧的（checkback 轮挂死实证）
     pub fn upsert_round(&self, r: RoundRecord) -> Result<(), String> {
-        let dir = self.user_dir.read().unwrap();
+        let dir = self.user_dir.read().unwrap().clone();
         let wid = r.project_id.clone();
-        let to_write: Vec<RoundRecord> = {
-            let mut map = self.rounds.lock().unwrap();
-            let v = map.entry(wid.clone()).or_default();
-            match v.iter_mut().find(|x| x.id == r.id) {
-                Some(slot) => *slot = r,
-                None => v.push(r),
-            }
-            if v.len() > ROUNDS_KEEP_PER_PROJECT {
-                let cut = v.len() - ROUNDS_KEEP_PER_PROJECT;
-                v.drain(0..cut);
-            }
-            v.clone()
-        };
+        let mut map = self.rounds.lock().unwrap();
+        let v = map.entry(wid.clone()).or_default();
+        match v.iter_mut().find(|x| x.id == r.id) {
+            Some(slot) => *slot = r,
+            None => v.push(r),
+        }
+        if v.len() > ROUNDS_KEEP_PER_PROJECT {
+            let cut = v.len() - ROUNDS_KEEP_PER_PROJECT;
+            v.drain(0..cut);
+        }
         let Some(user_dir) = dir.as_ref() else {
             return Ok(()); // 未登录：内存可写，无落盘目标
         };
-        Self::write_rounds(&EvolutionProject::project_dir(user_dir, &wid), &to_write)
+        Self::write_rounds(&EvolutionProject::project_dir(user_dir, &wid), v)
     }
 
     /// 调度线程登记/唤醒（与 schedule::Store 同口径）

@@ -43,6 +43,17 @@ pub fn due_cards(issues: &[Value], tasks: &[Value], claims: &Value, now: i64, aw
             .and_then(|c| c["heartbeatAt"].as_i64())
     };
     let mut out: Vec<DueCard> = Vec::new();
+    // 2026-12-28：failed/cancelled 的任务已判死不再被领（拾取侧永久排除）——它
+    // tasks.jsonl 里仍是 queued，不能再当作「有人在排队」把停住判定压掉
+    let failed_claim = |task_id: &str| -> bool {
+        matches!(
+            claims
+                .get("claims")
+                .and_then(|c| c.get(task_id))
+                .and_then(|c| c["state"].as_str()),
+            Some("failed" | "cancelled")
+        )
+    };
     for i in issues {
         let stage = i["stage"].as_str().unwrap_or("");
         if matches!(stage, "done" | "cancelled") {
@@ -52,6 +63,10 @@ pub fn due_cards(issues: &[Value], tasks: &[Value], claims: &Value, now: i64, aw
         if id.is_empty() {
             continue;
         }
+        // 2026-12-28（到期收窄）：先不做（autoState=hold）的卡不叫 lead
+        if i["autoState"].as_str() == Some("hold") {
+            continue;
+        }
         let title = i["title"].as_str().unwrap_or("").to_string();
         let run_state = i["runState"].as_str().unwrap_or("");
         let updated = i["updatedAt"].as_i64().unwrap_or(0);
@@ -59,7 +74,9 @@ pub fn due_cards(issues: &[Value], tasks: &[Value], claims: &Value, now: i64, aw
             .iter()
             .filter(|t| t["issueId"].as_str() == Some(id.as_str()))
             .collect();
-        let has_queued = my_tasks.iter().any(|t| t["status"].as_str() == Some("queued"));
+        let has_queued = my_tasks.iter().any(|t| {
+            t["status"].as_str() == Some("queued") && !t["id"].as_str().is_some_and(failed_claim)
+        });
         let my_running: Vec<&str> = my_tasks
             .iter()
             .filter_map(|t| t["id"].as_str())
@@ -90,12 +107,14 @@ pub fn due_cards(issues: &[Value], tasks: &[Value], claims: &Value, now: i64, aw
             }
             continue;
         }
-        // ③ 停住（不在跑、不在排队、没人动）
+        // ③ 停住（不在跑、不在排队、没人动）——显式预约了 nextCheckAt 的不算停住
+        //（那是 lead 自己安排的「到点再看」，不用反复叫人）
+        let parked = i["nextCheckAt"].is_i64();
         let idling = !matches!(
             run_state,
             "running" | "queued" | "paused" | "waiting_decision" | "blocked"
         );
-        if idling && !has_queued && updated > 0 && now - updated > STALE_MS {
+        if idling && !has_queued && !parked && updated > 0 && now - updated > STALE_MS {
             let hrs = (now - updated) / 3_600_000;
             out.push(DueCard {
                 id,
@@ -202,5 +221,18 @@ mod tests {
         // 心跳新鲜：在正常干活，不打扰
         let fresh = json!({ "claims": { "T-1": { "taskId": "T-1", "state": "running", "heartbeatAt": now } } });
         assert!(due_cards(&[issue("I-1", "implementing", "running", now)], &tasks, &fresh, now, now).is_empty());
+    }
+
+    /// 2026-12-28（到期收窄）：autoState=hold、或已显式预约了 nextCheckAt（未到点）的卡
+    /// 不算停住——先不做 / 到点再看，不该反复叫人
+    #[test]
+    fn hold_and_parked_cards_are_not_due() {
+        let now = 100 * 3_600_000;
+        let mut hold = issue("I-1", "investigating", "idle", now - 10 * STALE_MS);
+        hold["autoState"] = json!("hold");
+        assert!(due_cards(&[hold], &[], &json!({}), now, now).is_empty());
+        let mut parked = issue("I-2", "investigating", "idle", now - 10 * STALE_MS);
+        parked["nextCheckAt"] = json!(now + 86_400_000);
+        assert!(due_cards(&[parked], &[], &json!({}), now, now).is_empty());
     }
 }

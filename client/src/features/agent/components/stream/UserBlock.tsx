@@ -134,6 +134,27 @@ export const UserBlock = memo(function UserBlock({
             ) : null}
           </div>
         ) : null}
+        {item?.queued ? (
+          <span
+            data-testid="agent-user-queued-pill"
+            title="后台轮还在跑：消息已收到，等当前轮收口后立刻起一轮回答"
+            style={{
+              position: 'absolute',
+              right: -4,
+              top: -9,
+              padding: '0 7px',
+              borderRadius: 999,
+              fontSize: 11,
+              lineHeight: '16px',
+              whiteSpace: 'nowrap',
+              background: token.colorBgContainer,
+              color: token.colorWarning,
+              border: `1px solid ${token.colorWarningBorder}`,
+            }}
+          >
+            已收到 · 排队中
+          </span>
+        ) : null}
         <div
           data-bbc-bubble
           style={{
