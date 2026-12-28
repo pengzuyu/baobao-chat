@@ -4,8 +4,9 @@
  * App 路由/认证/WS）。
  *
  * 交互（对齐微信/QQ 截图习惯）：
- * - 主窗侧（utils/screenshot）收到全局快捷键 → invoke shot_start：主窗先隐、抓屏落
- *   临时 PNG、开本窗；本窗挂载后 invoke shot_info 取图路径与屏参（不再调 shot_start
+ * - 主窗侧（utils/screenshot）收到全局快捷键 → invoke shot_start：按「截图时隐藏本应用」
+ *   偏好决定是否把主窗从画面里剧掉（默认不剧，能截到本应用界面）、抓屏落临时 PNG、开本窗；
+ *   本窗挂载后 invoke shot_info 取图路径与屏参（不再调 shot_start
  *   ——那会把自己关掉），图片经 asset 协议读（大图不走 IPC base64）；
  * - 拖拽选区（十字光标 + 尺寸角标）；选完后：拖选区内部=移动整块，拖 8 个把手=缩放，
  *   拖外面=重新选区；Esc：有标注先撤最后一步，否则退回重选，再按退出截图

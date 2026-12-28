@@ -518,7 +518,9 @@ pub fn run() {
             screenshot::shot_cancel,
             screenshot::shot_get_hotkey,
             screenshot::shot_set_hotkey,
-            screenshot::shot_reset_hotkey
+            screenshot::shot_reset_hotkey,
+            screenshot::shot_get_hide_app,
+            screenshot::shot_set_hide_app
         ])
         .on_window_event(|window, event| match event {
             // 主窗关闭=隐藏到托盘（托盘就绪才拦截，D01 §3）：Agent 会话/定时任务照常跑，

@@ -36,7 +36,7 @@ import { downloadUrl, getDownloadTicket } from '../api/files';
 import { MAX_SEND_FILE_BYTES } from '../utils/sendAttachment';
 import { parseRichPasteHtml } from '../utils/richClipboard';
 import { isTauriHost } from '../utils/fileDownload';
-import { SHOT_IMAGE_EVENT, shotImageName, startScreenshot, type ShotImagePayload } from '../utils/screenshot';
+import { SHOT_IMAGE_EVENT, displayShotHotkey, getShotHotkey, shotImageName, startScreenshot, type ShotImagePayload } from '../utils/screenshot';
 import type { ContentSeg, Message, RichSendPlan } from '../model/types';
 import { useRichEditor } from './useRichEditor';
 import { EmojiPicker } from './EmojiPicker';
@@ -174,6 +174,11 @@ export function MessageInput({
   const [mentionIdx, setMentionIdx] = useState(0);
   /** 斜杠命令面板（2026-11-11：/ 开头且未断词时开启） */
   const [slashOpen, setSlashOpen] = useState(false);
+  /** 截图钮 tooltip 显示的当前键位（挂载时读一次；设置页改键后回到本页重挂即刷新） */
+  const [shotHotkey, setShotHotkey] = useState('');
+  useEffect(() => {
+    void getShotHotkey().then(setShotHotkey);
+  }, []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const lastTypingAt = useRef(0);
   /** 混排编辑器（两模式同款，2026-12-01 追拍「机器人对话模式图文混排与普通对话
@@ -833,7 +838,7 @@ export function MessageInput({
         {/* 截图（2026-12-11 各大 IM 同款入口）：只在桌面壳显示——纯浏览器没有系统能力。
             与 ⌃⌥A / Ctrl+Alt+A 全局快捷键同一链路（startScreenshot），完成品插回本输入框 */}
         {isTauriHost() ? (
-          <Tooltip title="截图（快捷键见设置 → 快捷键）">
+          <Tooltip title={shotHotkey ? `截图（${displayShotHotkey(shotHotkey)}）` : '截图'}>
             <Button
               variant="text"
               size="small"

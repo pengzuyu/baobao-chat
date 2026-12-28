@@ -7,7 +7,8 @@
  *   剪贴板——WKWebView 读自家刚写的 PNG 不稳）→ 这里先写一份**事件总线**：当前会话
  *   输入框（MessageInput，useEffect 订阅）直接插卡；没有输入框在挂（不在聊天页）则
  *   toast「已复制到剪贴板」——用户粘贴即可（剪贴板已有成品）。
- * - 快捷键偏好：shot_get_hotkey / shot_set_hotkey（设置页用），本文件不持久化。
+ * - 快捷键偏好：shot_get_hotkey / shot_set_hotkey / shot_get_hide_app / shot_set_hide_app
+ *   （设置页用），本文件不持久化；displayShotHotkey 给设置页与输入框截图钮 tooltip 共用。
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -102,7 +103,33 @@ export function bindScreenshotEvents(): () => void {
   };
 }
 
-/** 当前截图快捷键（设置页） */
+export const isMacHost =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+
+/** 壳侧键位串（Ctrl+Alt+A）→ 展示用符号（mac ⌃⌥A / win Ctrl+Alt+A）；设置页与输入框截图钮 tooltip 共用 */
+export function displayShotHotkey(h: string): string {
+  if (!isMacHost) return h;
+  return h
+    .split('+')
+    .map((k) => {
+      switch (k) {
+        case 'Ctrl':
+          return '⌃';
+        case 'Alt':
+          return '⌥';
+        case 'Shift':
+          return '⇧';
+        case 'Super':
+        case 'Command':
+          return '⌘';
+        default:
+          return k.replace(/^Key/, '');
+      }
+    })
+    .join('');
+}
+
+/** 当前截图快捷键（设置页 / 输入框截图钮 tooltip） */
 export async function getShotHotkey(): Promise<string> {
   if (!isTauriHost()) return '';
   return invoke<string>('shot_get_hotkey');
@@ -124,6 +151,23 @@ export async function resetShotHotkey(): Promise<string | null> {
   if (!isTauriHost()) return '当前环境不支持';
   try {
     await invoke<string>('shot_reset_hotkey');
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** 「截图时隐藏本应用」开关（设置页）：开=截图画面不含本窗口（截不到自身）；关=可截本应用界面 */
+export async function getShotHideApp(): Promise<boolean> {
+  if (!isTauriHost()) return false;
+  return invoke<boolean>('shot_get_hide_app');
+}
+
+/** 改「截图时隐藏本应用」（设置页）；下一次截图即生效。返回壳侧报错文案 */
+export async function setShotHideApp(hide: boolean): Promise<string | null> {
+  if (!isTauriHost()) return '当前环境不支持';
+  try {
+    await invoke<boolean>('shot_set_hide_app', { hide });
     return null;
   } catch (e) {
     return e instanceof Error ? e.message : String(e);

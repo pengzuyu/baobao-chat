@@ -9,38 +9,22 @@
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { Card, Flex, Table, Typography, message } from 'antd';
+import { Card, Flex, Switch, Table, Tooltip, Typography, message } from 'antd';
 import { RotateCcw } from 'lucide-react';
 import { isTauriHost } from '../../im/utils/fileDownload';
-import { getShotHotkey, resetShotHotkey, setShotHotkey } from '../../im/utils/screenshot';
+import {
+  displayShotHotkey,
+  getShotHideApp,
+  getShotHotkey,
+  isMacHost,
+  resetShotHotkey,
+  setShotHideApp,
+  setShotHotkey,
+} from '../../im/utils/screenshot';
 
-const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-const MOD = isMac ? '⌘' : 'Ctrl';
+const MOD = isMacHost ? '⌘' : 'Ctrl';
 /** 与壳侧 DEFAULT_HOTKEY 对应的展示串（重置钮判断「是否已自定义」用） */
 const DEFAULT_HOTKEY = 'Ctrl+Alt+A';
-
-/** 壳侧键位串（Ctrl+Alt+A）→ 展示用符号（mac ⌃⌥A / win Ctrl+Alt+A） */
-function displayHotkey(h: string): string {
-  if (!isMac) return h;
-  return h
-    .split('+')
-    .map((k) => {
-      switch (k) {
-        case 'Ctrl':
-          return '⌃';
-        case 'Alt':
-          return '⌥';
-        case 'Shift':
-          return '⇧';
-        case 'Super':
-        case 'Command':
-          return '⌘';
-        default:
-          return k.replace(/^Key/, '');
-      }
-    })
-    .join('');
-}
 
 /** 键盘事件 → 壳侧键位串（修饰键在前、主键末尾；与 global-hotcut 的 serde 名对齐） */
 function hotkeyFromEvent(e: React.KeyboardEvent): string | null {
@@ -88,7 +72,7 @@ function HotkeyRecorder() {
       return;
     }
     setHotkey(next);
-    message.success(`截图快捷键已设为 ${displayHotkey(next)}`);
+    message.success(`截图快捷键已设为 ${displayShotHotkey(next)}`);
   };
 
   const onReset = async () => {
@@ -98,7 +82,7 @@ function HotkeyRecorder() {
       return;
     }
     setHotkey(DEFAULT_HOTKEY);
-    message.success(`截图快捷键已重置为 ${displayHotkey(DEFAULT_HOTKEY)}`);
+    message.success(`截图快捷键已重置为 ${displayShotHotkey(DEFAULT_HOTKEY)}`);
   };
 
   const style: React.CSSProperties = {
@@ -145,7 +129,7 @@ function HotkeyRecorder() {
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>按下新的快捷键…（Esc 取消）</Typography.Text>
         ) : (
           <>
-            <Typography.Text keyboard>{displayHotkey(hotkey || '…')}</Typography.Text>
+            <Typography.Text keyboard>{displayShotHotkey(hotkey || '…')}</Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>点击修改</Typography.Text>
           </>
         )}
@@ -166,6 +150,51 @@ function HotkeyRecorder() {
   );
 }
 
+/** 「截图时隐藏本应用」开关：开=截图画面里没有本窗口（截不到自身界面）；关=可截本应用界面（默认） */
+function HideAppSwitch() {
+  const [hide, setHide] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    if (!isTauriHost()) return;
+    void getShotHideApp().then((v) => {
+      setHide(v);
+      setLoaded(true);
+    });
+  }, []);
+
+  const onChange = async (next: boolean) => {
+    const err = await setShotHideApp(next);
+    if (err) {
+      message.warning(err);
+      return;
+    }
+    setHide(next);
+    message.success(next ? '截图时将隐藏本应用（画面里没有它）' : '截图时将保留本应用窗口（可以截到它）');
+  };
+
+  return (
+    <Tooltip
+      title={
+        hide
+          ? '截图画面里没有 BaobaoChat 窗口，截不到自身界面'
+          : '截图画面保留 BaobaoChat 窗口，可以截取本应用界面（微信 / 系统截图同款）'
+      }
+    >
+      <Flex align="center" gap={6}>
+        <Switch
+          size="small"
+          data-testid="shot-hide-app"
+          aria-label="截图时隐藏本应用"
+          checked={hide}
+          disabled={isTauriHost() && !loaded}
+          onChange={(v) => void onChange(v)}
+        />
+        <Typography.Text style={{ fontSize: 12 }}>截图时隐藏本应用</Typography.Text>
+      </Flex>
+    </Tooltip>
+  );
+}
+
 /** D01 §9 权威总表（已生效子集；⌥↑↓ 切会话未实现暂不列） */
 const SHORTCUTS: Array<{ keys: string; label: string; scope: string; custom?: ReactNode }> = [
   { keys: `${MOD} + K`, label: '全局搜索（跨消息/知识库/联系人）', scope: '全局' },
@@ -174,7 +203,17 @@ const SHORTCUTS: Array<{ keys: string; label: string; scope: string; custom?: Re
   { keys: `Esc`, label: '逐层关闭浮层（弹窗→抽屉→搜索）', scope: '全局' },
   { keys: `${MOD} + ⇧ + .`, label: 'Agent 紧急停止（全局生效）', scope: '全局' },
   { keys: `${MOD} + ⇧ + D`, label: '开发者面板（全局开关）', scope: '全局' },
-  { keys: `截图键`, label: '截图（选区/形状/文字标注，双击完成进剪贴板并插入输入框；Esc 退出）', scope: '全局', custom: <HotkeyRecorder /> },
+  {
+    keys: `截图键`,
+    label: '截图（选区/形状/文字标注，双击完成进剪贴板并插入输入框；Esc 退出）',
+    scope: '全局',
+    custom: (
+      <Flex align="center" gap={16} wrap="wrap">
+        <HotkeyRecorder />
+        <HideAppSwitch />
+      </Flex>
+    ),
+  },
   { keys: `Enter / ⇧+Enter`, label: '发送 / 换行（会话输入框）', scope: '输入框' },
 ];
 

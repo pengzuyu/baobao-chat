@@ -5,10 +5,12 @@
 //! - **全局快捷键**（tauri-plugin-global-shortcut）：应用在后台也要能唤醒。键位存
 //!   `{appData}/shortcut.json`，默认 `Ctrl+Alt+A`（用户拍板；避开微信 ⌥⌘A、QQ ⌃⌘A）。
 //!   同一组合全系统只能一个进程注册成功——注册失败不阻断启动，只告警；设置页可改键。
-//! - **`shot_start`**：主窗从屏幕采集中**排除但不隐藏**（Windows
-//!   SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) / macOS NSWindowSharingNone；失败回落
-//!   hide→抓屏→show）→ 抓鼠标所在显示器全屏像素 → 临时目录存 PNG（覆盖窗显示用；像素本体
-//!   留内存供合成）→ 建覆盖窗（透明、置顶、全屏、无装饰、铺该屏）→ 信息存进会话；
+//! - **`shot_start`**：按「截图时隐藏本应用」偏好（同文件 `hideApp`，默认关）决定主窗去留——
+//!   关：主窗原样留在画面里，截图能截到本应用界面（微信/QQ/系统截图同款）；开：主窗从屏幕
+//!   采集中**排除但不隐藏**（Windows SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) /
+//!   macOS NSWindowSharingNone；失败回落 hide→抓屏→show）→ 抓鼠标所在显示器全屏像素 →
+//!   临时目录存 PNG（覆盖窗显示用；像素本体留内存供合成）→ 建覆盖窗（透明、置顶、全屏、
+//!   无装饰、铺该屏）→ 信息存进会话；
 //!   覆盖窗挂载后 `shot_info` 取图路径与屏参开始交互。
 //! - **`shot_finish`**：前端只交回选区（CSS 像素）与**标注层**（透明 PNG，只含矢量标注、
 //!   不含底图），成品由壳侧合成：内存里的原截图按 scale 裁切 → 叠标注层 → 写系统剪贴板
@@ -50,12 +52,32 @@ pub const SHOT_ROUTE: &str = "index.html#/__shot";
 /// 默认截图快捷键（用户拍板 2026-12-09）：避开微信 ⌥⌘A / QQ ⌃⌘A
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+A";
 
-/// 快捷键持久化 `{appData}/shortcut.json`
+/// 截图偏好持久化 `{appData}/shortcut.json`（单文件多键：`screenshot`=键位，
+/// `hideApp`=截图时是否把主窗从画面里剔掉；各键读写互不抹除）
 fn pref_path(app: &AppHandle) -> std::path::PathBuf {
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| std::env::temp_dir())
         .join("shortcut.json")
+}
+
+/// 读整个偏好文件（无文件/坏 JSON/根不是对象 → 空对象，各键回落默认）
+fn load_prefs(path: &std::path::Path) -> serde_json::Value {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// 改一个键写回，其它键原样保留
+fn save_pref(path: &std::path::Path, key: &str, value: serde_json::Value) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    let mut prefs = load_prefs(path);
+    prefs[key] = value;
+    std::fs::write(path, prefs.to_string()).map_err(|e| format!("写入截图偏好失败：{e}"))
 }
 
 /// 读已保存键位（无文件/解析失败回落默认）
@@ -64,24 +86,32 @@ pub fn load_hotkey(app: &AppHandle) -> String {
 }
 
 fn load_hotkey_from(path: &std::path::Path) -> String {
-    let saved = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("screenshot")
-                .and_then(|x| x.as_str())
-                .map(String::from)
-        });
-    saved.unwrap_or_else(|| DEFAULT_HOTKEY.to_string())
+    load_prefs(path)
+        .get("screenshot")
+        .and_then(|x| x.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| DEFAULT_HOTKEY.to_string())
 }
 
 fn save_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let p = pref_path(app);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
-    }
-    let json = serde_json::json!({ "screenshot": hotkey });
-    std::fs::write(p, json.to_string()).map_err(|e| format!("写入快捷键配置失败：{e}"))
+    save_pref(&pref_path(app), "screenshot", serde_json::json!(hotkey))
+}
+
+/// 「截图时隐藏本应用」：默认关——截图能截到本应用界面（微信/QQ/系统截图同款；用户
+/// 报修「有时候就需要截图我们自身的 app」）；开=主窗从画面里剔掉（截不到自身）
+pub fn load_hide_app(app: &AppHandle) -> bool {
+    load_hide_app_from(&pref_path(app))
+}
+
+fn load_hide_app_from(path: &std::path::Path) -> bool {
+    load_prefs(path)
+        .get("hideApp")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false)
+}
+
+fn save_hide_app(app: &AppHandle, hide: bool) -> Result<(), String> {
+    save_pref(&pref_path(app), "hideApp", serde_json::json!(hide))
 }
 
 /// 解析键位串（`Ctrl+Alt+A` 形式；接受 Code/Modifiers 的名称：Ctrl/Shift/Alt/Super/
@@ -138,8 +168,8 @@ fn with_session<R>(f: impl FnOnce(&mut Option<serde_json::Value>) -> R) -> R {
 }
 
 /// 抓鼠标所在显示器 → 临时 PNG → 开覆盖窗；连按快捷键时先关旧窗再重开（不叠窗）。
-/// 主窗先隐（微信/QQ 同款：否则自己会出现在截图里），覆盖窗关掉时再 show 回来
-/// （见 shot_cancel / shot_finish 的 close_overlay）。async 命令：抓屏 50-200ms 不占主线程
+/// 主窗默认留在画面里（能截到本应用界面）；「截图时隐藏本应用」开着才从采集中排除。
+/// async 命令：抓屏 50-200ms 不占主线程
 #[tauri::command(async)]
 pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
     let main_win = app.get_webview_window("main");
@@ -161,25 +191,30 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
         }
     }
     FULL_IMG.lock().unwrap_or_else(|p| p.into_inner()).take();
-    // 主窗从屏幕采集中排除（不隐藏）：抓到的画面没有它，窗口本身全程可见、位置焦点不动。
-    // 上一版 hide→抓屏→show：show 回来在真机不是立即可见（「应用在截图开始就隐藏、左键
-    // 拖动后才显示回来」2026-12-28 两端报修）。排除失败（Win10 2004 以下不支持
-    // WDA_EXCLUDEFROMCAPTURE）才回落 hide，抓完 show 回来（覆盖窗 always_on_top 盖在它上面；
-    // 一直隐着本应用会被系统切到后台，覆盖窗拿不到键盘焦点——主窗本就隐在托盘时另说，
-    // 见 MAIN_WAS_VISIBLE）
-    let excluded = match &main_win {
-        Some(main) => match set_excluded_from_capture(main, true) {
-            Ok(()) => true,
-            Err(e) => {
-                crate::hlog!("[bbc-shot] 主窗排除采集失败（{e}），回落隐藏窗口");
-                let _ = main.hide();
-                false
+    // 「截图时隐藏本应用」默认关：主窗不动，抓到的画面里有它——用户能截本应用界面（微信/
+    // QQ/系统截图同款）。开着才把主窗从屏幕采集中排除（不隐藏）：抓到的画面没有它，窗口
+    // 本身全程可见、位置焦点不动。不用 hide→抓屏→show：show 回来在真机不是立即可见
+    // （「应用在截图开始就隐藏、左键拖动后才显示回来」两端报修）。排除失败（Win10 2004 以下
+    // 不支持 WDA_EXCLUDEFROMCAPTURE）才回落 hide，抓完 show 回来（覆盖窗 always_on_top 盖在
+    // 它上面；一直隐着本应用会被系统切到后台，覆盖窗拿不到键盘焦点——主窗本就隐在托盘时
+    // 另说，见 MAIN_WAS_VISIBLE）
+    let hide_app = load_hide_app(&app);
+    let mut excluded = false;
+    if hide_app {
+        if let Some(main) = &main_win {
+            match set_excluded_from_capture(main, true) {
+                Ok(()) => excluded = true,
+                Err(e) => {
+                    crate::hlog!("[bbc-shot] 主窗排除采集失败（{e}），回落隐藏窗口");
+                    let _ = main.hide();
+                }
             }
-        },
-        None => false,
-    };
-    // 给合成器时间应用排除标记/撤下窗口（macOS/Windows 都实测需要；少了会拍到残影）
-    std::thread::sleep(std::time::Duration::from_millis(if excluded { 120 } else { 180 }));
+        }
+        // 给合成器时间应用排除标记/撤下窗口（macOS/Windows 都实测需要；少了会拍到残影）；
+        // 主窗不动时不用等，直接抓
+        let settle_ms = if excluded { 120 } else { 180 };
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+    }
     // 抓鼠标所在屏（多屏各屏独立）。两平台 xcap 口径不同：
     // - macOS：x/y/width/height 是 CGDisplayBounds 的**逻辑点**，capture_image 出**物理**像素
     //   （Retina 2×）——显示器矩形原样就是逻辑坐标，只有图像尺寸要除 scale；
@@ -217,23 +252,25 @@ pub fn shot_start(app: AppHandle) -> Result<serde_json::Value, String> {
             break;
         }
     }
-    // 抓屏（主窗此刻是隐着的）
+    // 抓屏（主窗按偏好：已被排除采集，或原样在画面里）
     let captured = capture_screen(picked);
-    // 抓完立即恢复主窗：保持本应用在前台，覆盖窗才能拿到键盘焦点（Esc/双击）
-    if let Some(main) = &main_win {
-        if excluded {
-            if let Err(e) = set_excluded_from_capture(main, false) {
-                crate::hlog!(
-                    "[bbc-shot] 主窗恢复采集失败（{e}）：本窗口在其它录屏/截图软件里将持续不可见，重启应用可恢复"
-                );
+    // 抓完立即恢复主窗（只在剔过它时）：保持本应用在前台，覆盖窗才能拿到键盘焦点（Esc/双击）
+    if hide_app {
+        if let Some(main) = &main_win {
+            if excluded {
+                if let Err(e) = set_excluded_from_capture(main, false) {
+                    crate::hlog!(
+                        "[bbc-shot] 主窗恢复采集失败（{e}）：本窗口在其它录屏/截图软件里将持续不可见，重启应用可恢复"
+                    );
+                }
+            } else if main_was_visible() {
+                let _ = main.show();
             }
-        } else if main_was_visible() {
-            let _ = main.show();
         }
     }
     match captured {
         Ok(info) => {
-            // 开覆盖窗（always_on_top，盖在刚 show 回来的主窗上面）；失败只报错，主窗已在
+            // 开覆盖窗（always_on_top，盖在主窗上面）；失败只报错，主窗状态已复原
             open_overlay(&app, info)
         }
         Err(e) => Err(e),
@@ -669,6 +706,19 @@ pub fn shot_reset_hotkey(app: AppHandle) -> Result<String, String> {
     }
 }
 
+/// 读「截图时隐藏本应用」（设置页）
+#[tauri::command]
+pub fn shot_get_hide_app(app: AppHandle) -> bool {
+    load_hide_app(&app)
+}
+
+/// 改「截图时隐藏本应用」（设置页）；下一次 shot_start 读文件即生效，无需重启
+#[tauri::command]
+pub fn shot_set_hide_app(app: AppHandle, hide: bool) -> Result<bool, String> {
+    save_hide_app(&app, hide)?;
+    Ok(hide)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +769,34 @@ mod tests {
         // 坏 JSON → 回落默认（不因一行坏配置丢键位）
         std::fs::write(&p, "{not json").unwrap();
         assert_eq!(load_hotkey_from(&p), DEFAULT_HOTKEY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 「截图时隐藏本应用」与键位同文件：各改各的键互不抹除；缺键/坏 JSON/根不是对象都回落
+    /// 默认（关=截图能截到本应用）
+    #[test]
+    fn 隐藏本应用开关与键位同文件互不抹除() {
+        let dir = std::env::temp_dir().join(format!("bbc-shot-pref-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("shortcut.json");
+        // 无文件 → 默认关
+        assert!(!load_hide_app_from(&p));
+        save_pref(&p, "hideApp", serde_json::json!(true)).unwrap();
+        assert!(load_hide_app_from(&p));
+        // 改键位不抹开关；改开关不抹键位
+        save_pref(&p, "screenshot", serde_json::json!("Alt+Shift+KeyQ")).unwrap();
+        assert!(load_hide_app_from(&p), "改键位不能抹掉开关");
+        assert_eq!(load_hotkey_from(&p), "Alt+Shift+KeyQ");
+        save_pref(&p, "hideApp", serde_json::json!(false)).unwrap();
+        assert!(!load_hide_app_from(&p));
+        assert_eq!(load_hotkey_from(&p), "Alt+Shift+KeyQ", "改开关不能抹掉键位");
+        // 坏 JSON / 根不是对象 → 回落默认，且下一次写入整体重置为对象
+        std::fs::write(&p, "[1,2]").unwrap();
+        assert!(!load_hide_app_from(&p));
+        assert_eq!(load_hotkey_from(&p), DEFAULT_HOTKEY);
+        save_pref(&p, "hideApp", serde_json::json!(true)).unwrap();
+        assert!(load_hide_app_from(&p));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
