@@ -235,6 +235,12 @@ bbrt-mcp/src/
 └─ policy.rs         # 租户策略缓存（mcp.{server}.* 通配禁用）；断连/未注册 → 注册表标灰，调用拒绝 8002
 ```
 
+> **2026-12-31 修订（用户报「MCP 短暂不可用 / 新装 phebs 未 SSO 登录就整片不可用」）**：
+> 工具面不再以「当下连得上」为装配门槛——`McpClient` 记工具目录缓存（内存 + `{dataDir}/eco/mcp/catalog.json`），
+> 发现成功就刷新；断连 / 发现失败时 `list_tools` 回落目录，工具仍留在模型工具面。补连巡查成功即
+> `reload_mcp` 自愈（此前连上不重建注册表）；`mcp.test` 探测成功也清退避 + 热重建。调用/未注册报错
+> 带最近一次连接失败原因与可行动提示（401/403 → 需先统一身份登录 SSO；超时/不可达 → 自动重连）。
+
 依赖：protocol、hostapi（OBO 令牌）；被 tools 依赖（网关工具执行转发）。**不依赖 session**——连接生命周期与宿主进程一致，非会话级。
 
 **实现顺序（当前排期）**：checkpoint 接线（§4 预留消息落地）→ **bbrt-mcp（本节）** → 技能注入（tools.reload+技能索引）→ 探查子 Agent fanout（§7）→ 专家装配器（D14）。公司域工具（kb_query/doc_*/im_send/file_upload）的供给迁移随本 crate 落地，`builtin/corp.rs` 直连 REST 路线废止（09 篇 §3.1 注记）。

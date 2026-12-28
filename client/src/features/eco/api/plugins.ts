@@ -792,6 +792,32 @@ export async function uninstallPlugin(
   if (serverRecorded) await uninstallOnServer(pluginId);
 }
 
+// ---- 插件 MCP 连通性探测（2026-12-31）----
+
+/** 单个 server 的探测结果（壳 plugin_mcp_probe） */
+export interface PluginMcpProbeServer {
+  name: string;
+  ok: boolean;
+  /** 成功时发现的工具数 */
+  tools: number;
+  error: string | null;
+  /** 401/403 类：需先在该服务完成统一身份登录（SSO） */
+  authRequired: boolean;
+  hint: string;
+  /** authRequired 时从服务地址推出的登录入口（scheme://host:port/） */
+  loginUrl: string | null;
+}
+
+/**
+ * 探测该插件当前装配的 MCP server 连通性（只观测，不改连接/装配）。
+ * 安装/启用后与详情抽屉用：失败带真实原因与可行动指引（如需先 SSO 登录）。
+ */
+export async function probePluginMcp(pluginId: string): Promise<PluginMcpProbeServer[]> {
+  if (!isTauriAvailable()) return [];
+  const r = await invoke<{ servers?: PluginMcpProbeServer[] }>('plugin_mcp_probe', { pluginId });
+  return r?.servers ?? [];
+}
+
 // ---- 本地态（壳 command 包装）----
 
 /** D50 hooks 设置面：单条 hook 的枚举项（id 与 Runtime 推导同源） */

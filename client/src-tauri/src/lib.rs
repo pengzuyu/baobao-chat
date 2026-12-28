@@ -445,6 +445,7 @@ pub fn run() {
             plugin_commands::hooks_set_disabled,
             plugin_commands::plugin_write_config,
             plugin_commands::plugin_commands_list,
+            plugin_commands::plugin_mcp_probe,
             plugin_http::plugin_http_request,
             plugin_ui::plugin_dev_mount,
             plugin_ui::plugin_dev_unmount,

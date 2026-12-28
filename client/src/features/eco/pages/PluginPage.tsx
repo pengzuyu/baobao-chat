@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
-  Alert, Badge, Card, Checkbox, Drawer, Flex, Input, List, Modal, message, Select, Space, Switch, Tabs, Tag, Typography, Upload,
+  Alert, Badge, Card, Checkbox, Drawer, Flex, Input, List, Modal, message, Select, Space, Spin, Switch, Tabs, Tag, Typography, Upload,
 } from 'antd';
 import type { UploadFile } from 'antd';
 import { 
@@ -45,9 +45,9 @@ import { SkeletonList } from '../../../shared/ui/Skeleton';
 import { MarkdownText } from '../../../shared/components/MarkdownText';
 import {
   fetchLocalPlugins, fetchLocalState, fetchMyPlugins, fetchPluginCatalog, fetchPluginDetail,
-  devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, setPluginEnabled,
+  devMountPlugin, devUnmountPlugin, InstallCancelled, installPlugin, isTauriAvailable, localToEntry, probePluginMcp, setPluginEnabled,
   uninstallOnServer, uninstallPlugin, uploadMyPlugin,
-  type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginMcpServer, type PluginPackageSummary, type PluginVersion,
+  type CatalogQuery, type LocalPlugin, type PluginEntry, type PluginLocalState, type PluginMcpProbeServer, type PluginMcpServer, type PluginPackageSummary, type PluginVersion,
 } from '../api/plugins';
 import { AgentSubNav } from '../../agent/components/AgentSubNav';
 import { pathsToFiles } from '../../../shared/attachments';
@@ -240,7 +240,7 @@ function confirmInstall(e: PluginEntry, s: PluginPackageSummary): Promise<void> 
 /** 成功提示按包内事实说生效时机（此前固定写「进行中会话下轮生效」，对技能不成立） */
 function installDoneMessage(e: PluginEntry, s: PluginPackageSummary | null, wasInstalled: boolean): string {
   const parts: string[] = [];
-  if (s?.counts.mcpServers) parts.push('工具面下一轮对话可用');
+  if (s?.counts.mcpServers) parts.push('工具已装配，下一轮对话可用（服务未连通的会单独提示）');
   if (s?.counts.skills) parts.push('技能目录已刷新，进行中的会话下一步即可见');
   if (s?.counts.commands) parts.push('斜杠命令重新进入工作台后可用');
   if (s?.views.length) parts.push('视图已可用（左栏 / 工作台右坞）');
@@ -275,6 +275,10 @@ export function PluginPage() {
   // 详情抽屉
   const [detail, setDetail] = useState<{ plugin: PluginEntry; versions: PluginVersion[] } | null>(null);
   const [local, setLocal] = useState<PluginLocalState | null>(null);
+  // 装完/启用后的 MCP 连通性告警（未连通的 server，带原因与登录入口）
+  const [mcpProbe, setMcpProbe] = useState<{ pluginId: string; name: string; servers: PluginMcpProbeServer[] } | null>(null);
+  // 详情抽屉内的 MCP 连通性探测态（逐 server 状态 + 重试）
+  const [detailProbe, setDetailProbe] = useState<{ pluginId: string; loading: boolean; servers: PluginMcpProbeServer[]; error?: string } | null>(null);
   // 本机安装目录全量（对账用；local 是抽屉当前这一个）
   const [localPlugins, setLocalPlugins] = useState<LocalPlugin[]>([]);
   // 服务端安装记录是否加载成功（失败时无从判断某条是否「仅本机」，不贴标签）
@@ -283,6 +287,40 @@ export function PluginPage() {
   const [configModalFor, setConfigModalFor] = useState<PluginEntry | null>(null);
   const searchTimer = useRef<number | null>(null);
   const queryClient = useQueryClient();
+
+  // 装完/启用后探测该插件 MCP 连通性：有未连通的就出页顶告警（带原因与 SSO 登录入口）；
+  // 全连通/无 MCP 则清告警。只观测不阻断安装
+  const probeMcp = useCallback((pluginId: string, pluginName: string) => {
+    void probePluginMcp(pluginId)
+      .then((servers) => {
+        const failed = servers.filter((s) => !s.ok);
+        setMcpProbe(failed.length ? { pluginId, name: pluginName, servers: failed } : null);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // 详情抽屉：逐 server 探测状态（含已连通）；loading 态给抽屉显示
+  const runDetailProbe = useCallback((pluginId: string) => {
+    setDetailProbe({ pluginId, loading: true, servers: [] });
+    void probePluginMcp(pluginId)
+      .then((servers) => {
+        setDetailProbe((prev) =>
+          prev && prev.pluginId === pluginId ? { pluginId, loading: false, servers } : prev,
+        );
+      })
+      .catch((e) => {
+        setDetailProbe((prev) =>
+          prev && prev.pluginId === pluginId
+            ? {
+                pluginId,
+                loading: false,
+                servers: [],
+                error: e instanceof Error ? e.message : String(e),
+              }
+            : prev,
+        );
+      });
+  }, []);
 
   // keepMsg：调用方刚 setNotice 的场景（上传成功）跳过清空——reload 同步
   // setNotice('') 会在渲染前把提示吃掉（2026-11-25 真机反馈修复）
@@ -312,12 +350,20 @@ export function PluginPage() {
   }, [q, category, component, tab, queryClient]);
   useEffect(reload, [reload]);
 
-  // 详情打开时拉本地态（启禁开关对照 + 配置草稿回填）
+  // 详情打开时拉本地态（启禁开关对照 + 配置草稿回填；有 MCP 的同时探连通性）
   useEffect(() => {
-    if (!detail) return;
-    fetchLocalState(detail.plugin.plugin_id)
-      .then((s) => setLocal(s))
+    if (!detail) {
+      setDetailProbe(null);
+      return;
+    }
+    const pid = detail.plugin.plugin_id;
+    fetchLocalState(pid)
+      .then((s) => {
+        setLocal(s);
+        if (s?.activeVersion && (s.mcpServers ?? []).length) runDetailProbe(pid);
+      })
       .catch(() => setLocal(null));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [detail]);
 
   // 本机对账：服务端安装记录与本机安装目录各是一份真相——Agent 装配只认本机
@@ -381,6 +427,9 @@ export function PluginPage() {
         // 直接弹配置框，省一次「装完没反应」的困惑
         if (rep?.activated === false) {
           setConfigModalFor(e);
+        } else {
+          // 2026-12-31：MCP 当下连不上（如 phebs 要先 SSO 登录）→ 页顶明确提示
+          probeMcp(e.plugin_id, e.name);
         }
       })
       .catch((err) => {
@@ -550,6 +599,8 @@ export function PluginPage() {
       .then(() => {
         setLocal((prev) => (prev ? { ...prev, enabled } : prev));
         setNotice(`${e.name} 已${enabled ? '启用' : '禁用'}（即时生效）`);
+        if (enabled) probeMcp(e.plugin_id, e.name);
+        else setMcpProbe((p) => (p?.pluginId === e.plugin_id ? null : p));
       })
       .catch((err) => setError(`操作失败：${err instanceof Error ? err.message : '未知错误'}`))
       .finally(() => setBusyId(null));
@@ -718,6 +769,34 @@ export function PluginPage() {
 
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 8 }} /> : null}
       {notice ? <Alert type="success" showIcon message={notice} style={{ marginBottom: 8 }} /> : null}
+      {mcpProbe ? (
+        <Alert
+          type="warning"
+          showIcon
+          data-testid="bbc-plugin-mcp-warning"
+          style={{ marginBottom: 8 }}
+          message={`「${mcpProbe.name}」的 MCP 服务未连通：${mcpProbe.servers.map((s) => s.name).join('、')}`}
+          description={
+            <div>
+              {mcpProbe.servers.map((s) => (
+                <div key={s.name} style={{ fontSize: 12 }}>
+                  {s.name}：{s.hint}
+                  {s.error ? `（${s.error}）` : ''}
+                  {s.loginUrl ? (
+                    <>
+                      {' '}—— 请先在浏览器打开{' '}
+                      <Typography.Text code copyable style={{ fontSize: 12 }}>
+                        {s.loginUrl}
+                      </Typography.Text>{' '}
+                      用统一身份登录一次，之后会自动生效
+                    </>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          }
+        />
+      ) : null}
 
       {shown === null ? (
         <SkeletonList count={4} />
@@ -1065,6 +1144,68 @@ export function PluginPage() {
               </div>
             ) : null}
 
+            {/* MCP 连通性（2026-12-31）：装完不能直接用（如 phebs 需先 SSO 登录）
+                就在这里说清楚——逐个 server 状态 + 原因 + 可重试 */}
+            {local && localInstalled && (local.mcpServers ?? []).length ? (
+              <div data-testid="bbc-plugin-detail-mcp-status">
+                <Typography.Text strong>MCP 连通性</Typography.Text>
+                <div style={{ marginTop: 8 }}>
+                  {detailProbe?.pluginId === detail.plugin.plugin_id ? (
+                    detailProbe.loading ? (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <Spin size="small" style={{ marginInlineEnd: 6 }} />
+                        正在检测 MCP 连通性…
+                      </Typography.Text>
+                    ) : detailProbe.error ? (
+                      <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                        检测失败：{detailProbe.error}
+                      </Typography.Text>
+                    ) : (
+                      detailProbe.servers.map((s) => (
+                        <div key={s.name} style={{ fontSize: 13, padding: '2px 0' }}>
+                          <Typography.Text>{s.name}</Typography.Text>
+                          <Tag
+                            color={s.ok ? 'success' : 'warning'}
+                            style={{ marginInlineStart: 8 }}
+                          >
+                            {s.ok ? `已连通 · ${s.tools} 个工具` : '未连通'}
+                          </Tag>
+                          {!s.ok ? (
+                            <span style={{ fontSize: 12 }}>{s.hint}</span>
+                          ) : null}
+                          {!s.ok && s.error ? (
+                            <Typography.Text
+                              type="secondary"
+                              style={{ fontSize: 12, display: 'block' }}
+                            >
+                              {s.error}
+                            </Typography.Text>
+                          ) : null}
+                          {!s.ok && s.loginUrl ? (
+                            <Typography.Text style={{ fontSize: 12, display: 'block' }}>
+                              需要先登录：请用浏览器打开{' '}
+                              <Typography.Text code copyable style={{ fontSize: 12 }}>
+                                {s.loginUrl}
+                              </Typography.Text>{' '}
+                              完成统一身份登录（SSO）一次，之后会自动重连生效
+                            </Typography.Text>
+                          ) : null}
+                        </div>
+                      ))
+                    )
+                  ) : null}
+                  <Button
+                    variant="text"
+                    size="small"
+                    style={{ marginTop: 4 }}
+                    onClick={() => runDetailProbe(detail.plugin.plugin_id)}
+                  >
+                    <RefreshCw size={12} /> 重新检测
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+
             {/* MCP 认证摘要（2026-12-27）：认证方式在配置弹窗里按 server 逐个选，
                 这里只读展示当前生效值（作者声明只作默认，用户选择优先） */}
             {local && localInstalled && (local.mcpServers ?? []).some((sv) => sv.kind === 'http') ? (
@@ -1205,10 +1346,14 @@ export function PluginPage() {
           // 卡片配置状态（localPlugins）与抽屉身份开关态都要跟着刷新
           void fetchLocalPlugins().then(setLocalPlugins);
           if (detail) {
-            fetchLocalState(detail.plugin.plugin_id)
+            const pid = detail.plugin.plugin_id;
+            fetchLocalState(pid)
               .then((s) => setLocal(s))
               .catch(() => {});
+            // 填完配置后（如自填请求头/切换认证）重新探连通性
+            runDetailProbe(pid);
           }
+          if (configModalFor) probeMcp(configModalFor.plugin_id, configModalFor.name);
         }}
       />
       </div>

@@ -1631,6 +1631,131 @@ fn yaml_str(s: &str) -> String {
     out
 }
 
+// ── 插件 MCP 连通性探测（2026-12-31）─────────────────────────────
+//
+// 用户报：新装 phebs 后 MCP 连不上（要先在 phebs 做一次 SSO 登录），界面毫无
+// 提示、「装完工具面下一轮可用」还说反了。安装/启用后与详情抽屉调这里，按
+// 当前装配快照逐个经 RT `mcp.test` 走生产链路探一遍，失败带原因+可行动指引。
+
+/// 单 server 探测等待上限（RT 侧单次握手超时 30s；>20s 归「暂时不可达」不阻断其它）
+const MCP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 从 server url 取站点根（SSO 登录入口）：scheme://host[:port]/
+fn url_origin(url: &str) -> Option<String> {
+    let idx = url.find("://")?;
+    let scheme = &url[..idx];
+    let rest = &url[idx + 3..];
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}/"))
+}
+
+/// 探测失败原因 → (是否需统一身份登录, 给用户的指引)
+fn mcp_probe_hint(error: &str) -> (bool, String) {
+    let lower = error.to_ascii_lowercase();
+    let auth = lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden");
+    if auth {
+        (true, "需要先完成该服务的统一身份登录（SSO）".into())
+    } else if lower.contains("超时")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("refused")
+        || lower.contains("unreachable")
+        || lower.contains("连接失败")
+        || lower.contains("读取失败")
+    {
+        (false, "服务暂时不可达（Runtime 会自动重连）".into())
+    } else {
+        (
+            false,
+            "连接失败（Runtime 会自动重试；仍失败请检查插件配置或服务是否可用）".into(),
+        )
+    }
+}
+
+fn render_probe(
+    name: &str,
+    ok: bool,
+    tools: usize,
+    error: Option<String>,
+    url: Option<&str>,
+) -> Value {
+    let (auth_required, hint) = match &error {
+        Some(e) if !ok => mcp_probe_hint(e),
+        _ => (false, String::new()),
+    };
+    let login_url = if auth_required {
+        url.and_then(url_origin)
+    } else {
+        None
+    };
+    json!({
+        "name": name,
+        "ok": ok,
+        "tools": tools,
+        "error": error,
+        "authRequired": auth_required,
+        "hint": hint,
+        "loginUrl": login_url,
+    })
+}
+
+/// 插件 MCP 连通性探测：取当前装配快照里该插件的 server wire，逐个经 RT
+/// `mcp.test` 走生产链路（OBO 票/headers/secrets 同口径）。并发探测（每 server
+/// 一线程），只观测：不改现有连接/装配。返回 { servers: [{name, ok, tools,
+/// error, authRequired, hint, loginUrl}] }
+#[tauri::command(async)]
+pub fn plugin_mcp_probe(host: Host, plugin_id: String) -> Result<Value, String> {
+    let mine: Vec<Value> = host
+        .mcp_servers_snapshot()
+        .into_iter()
+        .filter(|w| w["meta"]["pluginId"].as_str() == Some(plugin_id.as_str()))
+        .collect();
+    if mine.is_empty() {
+        return Ok(json!({ "servers": [] }));
+    }
+    let host_arc: Arc<AgentHost> = host.inner().clone();
+    let results: Vec<Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = mine
+            .into_iter()
+            .map(|w| {
+                let host = Arc::clone(&host_arc);
+                scope.spawn(move || {
+                    let name = w["name"].as_str().unwrap_or("").to_string();
+                    let url = w["transport"]["baseUrl"].as_str().map(str::to_string);
+                    match host.request_with_timeout(
+                        "mcp.test",
+                        json!({ "server": w }),
+                        MCP_PROBE_TIMEOUT,
+                    ) {
+                        Ok(v) => {
+                            let ok = v["ok"].as_bool().unwrap_or(false);
+                            let tools = v["tools"].as_array().map(|a| a.len()).unwrap_or(0);
+                            let error = v["error"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            render_probe(&name, ok, tools, error, url.as_deref())
+                        }
+                        Err(e) => render_probe(&name, false, 0, Some(e), url.as_deref()),
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+    Ok(json!({ "servers": results }))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2526,5 +2651,33 @@ mod hooks_skeleton_tests {
         ensure_hooks_skeleton(&dir).unwrap();
         let again = std::fs::read_to_string(&p).unwrap();
         assert!(again.contains("Stop"), "用户配置不得被骨架覆盖: {again}");
+    }
+}
+
+#[cfg(test)]
+mod mcp_probe_tests {
+    use super::{mcp_probe_hint, url_origin};
+
+    #[test]
+    fn url_origin_keeps_scheme_host_port() {
+        assert_eq!(
+            url_origin("http://172.16.105.109:30700/api/mcp").as_deref(),
+            Some("http://172.16.105.109:30700/")
+        );
+        assert_eq!(
+            url_origin("https://phebs.example.com/mcp").as_deref(),
+            Some("https://phebs.example.com/")
+        );
+        assert_eq!(url_origin("not-a-url"), None);
+    }
+
+    #[test]
+    fn probe_hint_classifies_auth_and_unreachable() {
+        let (auth, hint) = mcp_probe_hint("连接失败: MCP 网关 HTTP 401: unauthorized");
+        assert!(auth);
+        assert!(hint.contains("SSO"));
+        let (auth, hint) = mcp_probe_hint("Runtime 响应超时: mcp.test");
+        assert!(!auth);
+        assert!(hint.contains("不可达"));
     }
 }

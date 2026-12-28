@@ -149,6 +149,10 @@ struct Shared {
     /// 统一身份受众集合（D38 批5）：最近一次装配的全部 (audience, scope)——
     /// 批量换票请求源；装配重推时更新（没装就没受众，票根本不存在）
     audiences: Mutex<Vec<(String, Vec<String>)>>,
+    /// 最近一次装配下发的 MCP server wire 全量（push_mcp_assembly 存这里）——
+    /// 插件 MCP 连通性探测（plugin_mcp_probe）直接取用，不重算装配（重算会轮换
+    /// 本地工具面 token，把已下发的 local server 打失效）
+    assembled_servers: Mutex<Vec<Value>>,
     /// 页面车道（D45 决策 11）的票：audience（= 插件清单的 ui.api.baseUrl）→ (票, exp)。
     /// 单独一批换、不并入 MCP 那一批（一批失败只影响页面，不连坐 MCP）；只在换票时
     /// 落这里，不下发给 RT。plugin_ticket_lock 让并发的首请求只换一次
@@ -443,6 +447,7 @@ impl AgentHost {
                 spawn_lock: Mutex::new(()),
                 halted: AtomicBool::new(false),
                 audiences: Mutex::new(Vec::new()),
+                assembled_servers: Mutex::new(Vec::new()),
                 plugin_tickets: Mutex::new(HashMap::new()),
                 plugin_ticket_lock: Mutex::new(()),
             }),
@@ -1013,6 +1018,11 @@ impl AgentHost {
         *self.shared.audiences.lock().unwrap() = auds;
     }
 
+    /// 最近一次装配的 MCP server wire 快照（插件 MCP 连通性探测用）
+    pub fn mcp_servers_snapshot(&self) -> Vec<Value> {
+        self.shared.assembled_servers.lock().unwrap().clone()
+    }
+
     /// 登录/刷新换票前的受众重算：只读盘（插件/个人 MCP 清单），不碰 RT。
     /// 根因（真机 2026-12-03 phebs 多人 401 + 端到端复现）：set_access_token 的
     /// 换票走 fire()，fire 第一行 ensure_running 会拉起 RT 并在 push_mcp_assembly_inner
@@ -1051,6 +1061,8 @@ impl AgentHost {
         let servers = self.assemble_with_local()?;
         // 受众集合随装配更新（D38 §3.1：没装就没受众；卸载/禁用即消失）
         self.store_audiences(&servers);
+        // 装配快照（连通性探测用）
+        *self.shared.assembled_servers.lock().unwrap() = servers.clone();
         // 票据先于装配下发（D38 §3.2 触发点 2/4）：RT 的 OboToken 分支收到票即
         // 后台热重建注册表（corp 启动期无票降级，票到齐的重发现是其工具面唯一
         // 可靠时点）；若 mcp.config 先发，RT 重发现跑在换票前，corp 仍无票白跑。
@@ -1350,7 +1362,7 @@ impl AgentHost {
 
     /// 指定回执等待上限的 REQ（运行时侧耗时可控且可能超过 REQ_TIMEOUT 的请求用，
     /// 如 model.probe）
-    fn request_with_timeout(
+    pub fn request_with_timeout(
         &self,
         msg_type: &str,
         payload: Value,
@@ -2684,6 +2696,7 @@ mod tests {
             halted: AtomicBool::new(false),
             // D38 批5：统一身份受众集合（测试缺省空——无受众即无票）
             audiences: Mutex::new(Vec::new()),
+            assembled_servers: Mutex::new(Vec::new()),
             plugin_tickets: Mutex::new(HashMap::new()),
             plugin_ticket_lock: Mutex::new(()),
         });

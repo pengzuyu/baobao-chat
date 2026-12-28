@@ -22,6 +22,7 @@ pub mod policy;
 pub mod transport;
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, SystemTime};
@@ -73,6 +74,8 @@ pub struct McpServerInfo {
     pub transport: String,
     /// 连接表在册=已连接（懒补连前/降级=false）
     pub connected: bool,
+    /// 最近一次连接失败原因（连通即清；断连期间给模型/用户看的真实原因）
+    pub last_error: Option<String>,
     /// 来源元数据（None=env 兜底启动）
     pub meta: Option<ServerMeta>,
 }
@@ -120,6 +123,14 @@ pub struct McpClient {
     connecting: Mutex<HashSet<String>>,
     /// 连接失败退避表（server 名 → 下次允许重试的时间）
     backoff: Mutex<HashMap<String, RetryState>>,
+    /// 工具目录缓存（server → 最近一次成功发现的工具清单）。断连/短暂不可用/
+    /// 尚未完成登录授权时仍按它把工具装配进模型工具面（2026-12-31 优化：
+    /// 此前「此刻连不上」就把整片工具消失，用户与模型都无从得知）
+    catalog: Mutex<HashMap<String, Vec<ToolEntry>>>,
+    /// 工具目录落盘路径（None=不落盘；单测/嵌入态）——RT 重启后目录仍在
+    catalog_path: Option<PathBuf>,
+    /// 各 server 最近一次连接失败原因（成功即清；断连文案/自省面用）
+    last_err: Mutex<HashMap<String, String>>,
 }
 
 impl McpClient {
@@ -132,9 +143,22 @@ impl McpClient {
         tokens: TokenProvider,
         secrets: SecretProvider,
     ) -> (Self, ConnectResults) {
+        Self::connect_with_catalog(configs, tokens, secrets, None)
+    }
+
+    /// 带工具目录落盘的连接入口（bin 装配用：`{dataDir}/eco/mcp/catalog.json`）。
+    /// 目录缓存让「MCP 当下连不上」不再把工具从模型工具面整片抹掉：断连期间
+    /// `list_tools` 回落最近一次成功发现的清单；落盘使 RT 重启后仍保留。
+    pub fn connect_with_catalog(
+        configs: &[McpServerConfig],
+        tokens: TokenProvider,
+        secrets: SecretProvider,
+        catalog_path: Option<PathBuf>,
+    ) -> (Self, ConnectResults) {
         let mut conns = HashMap::new();
         let mut active = HashMap::new();
         let mut results = vec![];
+        let mut last_err = HashMap::new();
         for cfg in configs {
             match McpConnection::connect(cfg, tokens.clone(), secrets.clone()) {
                 Ok(c) => {
@@ -142,21 +166,35 @@ impl McpClient {
                     conns.insert(cfg.name.clone(), c);
                     results.push((cfg.name.clone(), Ok(())));
                 }
-                Err(e) => results.push((cfg.name.clone(), Err(e))),
+                Err(e) => {
+                    last_err.insert(cfg.name.clone(), e.to_string());
+                    results.push((cfg.name.clone(), Err(e)));
+                }
             }
         }
-        (
-            Self {
-                conns: Mutex::new(conns),
-                active: Mutex::new(active),
-                tokens,
-                secrets,
-                configs: Mutex::new(configs.to_vec()),
-                connecting: Mutex::new(HashSet::new()),
-                backoff: Mutex::new(HashMap::new()),
-            },
-            results,
-        )
+        // 目录只保留仍在配置表里的 server（卸载/禁用的插件下次启动不复活工具）
+        let mut catalog = match &catalog_path {
+            Some(p) => load_catalog(p),
+            None => HashMap::new(),
+        };
+        let before = catalog.len();
+        catalog.retain(|name, _| configs.iter().any(|c| &c.name == name));
+        let client = Self {
+            conns: Mutex::new(conns),
+            active: Mutex::new(active),
+            tokens,
+            secrets,
+            configs: Mutex::new(configs.to_vec()),
+            connecting: Mutex::new(HashSet::new()),
+            backoff: Mutex::new(HashMap::new()),
+            catalog: Mutex::new(catalog),
+            catalog_path,
+            last_err: Mutex::new(last_err),
+        };
+        if client.catalog.lock().map(|c| c.len()).unwrap_or(before) != before {
+            client.persist_catalog();
+        }
+        (client, results)
     }
 
     /// 全量重配（D22 §5.3：宿主 mcp.config 下发后调用）：
@@ -166,23 +204,49 @@ impl McpClient {
     /// - 新增 server **不立即连接**——走既有懒补连（下次 list_tools/call 入口），
     ///   失败降级语义与启动路径一致。
     pub fn reconfigure(&self, configs: Vec<McpServerConfig>) {
-        let mut conns = match self.conns.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut active = match self.active.lock() {
-            Ok(a) => a,
-            Err(_) => return,
-        };
-        conns.retain(|name, _| {
-            match active.get(name) {
-                Some(cur) => configs.iter().any(|c| c == cur), // 未变保留；变了/被移除 → 断开
-                None => false,
-            }
-        });
-        active.retain(|name, cur| configs.iter().any(|c| c == cur && &c.name == name));
+        let names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
+        {
+            let mut conns = match self.conns.lock() {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut active = match self.active.lock() {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            conns.retain(|name, _| {
+                match active.get(name) {
+                    Some(cur) => configs.iter().any(|c| c == cur), // 未变保留；变了/被移除 → 断开
+                    None => false,
+                }
+            });
+            active.retain(|name, cur| configs.iter().any(|c| c == cur && &c.name == name));
+        }
         if let Ok(mut c) = self.configs.lock() {
             *c = configs;
+        }
+        // 装配重推是用户驱动事件（装/卸/启禁插件、登录）：清退避让新 server 与刚
+        // 拿到票的 server 立即重试，不等退避阶梯；目录/错误表只保留仍在配置表的 server
+        if let Ok(mut b) = self.backoff.lock() {
+            b.clear();
+        }
+        let before = self.catalog.lock().map(|c| c.len()).unwrap_or(0);
+        if let Ok(mut cat) = self.catalog.lock() {
+            cat.retain(|name, _| names.iter().any(|n| n == name));
+        }
+        if let Ok(mut le) = self.last_err.lock() {
+            le.retain(|name, _| names.iter().any(|n| n == name));
+        }
+        let after = self.catalog.lock().map(|c| c.len()).unwrap_or(before);
+        if after != before {
+            self.persist_catalog();
+        }
+    }
+
+    /// 清连接失败退避（票据换新后立即重试：此前即使票到齐也要等退避到期）
+    pub fn reset_backoff(&self) {
+        if let Ok(mut b) = self.backoff.lock() {
+            b.clear();
         }
     }
 
@@ -244,6 +308,9 @@ impl McpClient {
                 if let Ok(mut m) = self.backoff.lock() {
                     m.remove(&cfg.name);
                 }
+                if let Ok(mut le) = self.last_err.lock() {
+                    le.remove(&cfg.name);
+                }
                 // 两张表分别取放（不嵌套）——与 reconfigure 的 conns→active
                 // 顺序不成环
                 if let Ok(mut a) = self.active.lock() {
@@ -258,6 +325,9 @@ impl McpClient {
                 // 失败原因进 stderr（宿主汇入 bbrt.log）——此前静默 continue，
                 // server 为什么断连日志里一片空白，真机排障只能靠猜
                 eprintln!("[bbrt] MCP server '{}' 懒补连失败: {e}", cfg.name);
+                if let Ok(mut le) = self.last_err.lock() {
+                    le.insert(cfg.name.clone(), e.to_string());
+                }
                 self.note_fail(&cfg.name);
                 Some(Err(e))
             }
@@ -320,27 +390,69 @@ impl McpClient {
     }
 
     /// 聚合发现全部工具（policy 过滤后；供 bbrt-tools 注册表注入）。
-    /// 入口先补连——连接在锁外做（见 [`Self::connect_missing`]），
-    /// 本函数自身只聚合已连 server（不持锁握手）。
+    ///
+    /// 2026-12-31 优化：发现成功→刷新工具目录缓存（内存+落盘）；本轮连不上 /
+    /// 发现失败的 server **回落最近一次成功的目录**，不再把工具从模型工具面
+    /// 整片抹掉——「短暂不可用 / 还没登录授权」期间模型仍能看到工具并调用，
+    /// 拿到带原因与指引的错误。入口仍先补连（连接在锁外做，见 [`Self::connect_missing`]）。
     pub fn list_tools(&self, policy: &PolicyFilter) -> Vec<ToolEntry> {
         self.connect_missing();
-        let mut all = vec![];
+        let mut fresh: Vec<(String, Vec<ToolEntry>)> = vec![];
+        let mut live_ok: HashSet<String> = HashSet::new();
         if let Ok(mut conns) = self.conns.lock() {
             for (name, conn) in conns.iter_mut() {
                 if policy.disabled(name) {
                     continue;
                 }
-                if let Ok(tools) = conn.list_tools() {
-                    all.extend(tools);
+                match conn.list_tools() {
+                    Ok(tools) => {
+                        live_ok.insert(name.clone());
+                        fresh.push((name.clone(), tools));
+                    }
+                    Err(e) => {
+                        eprintln!("[bbrt] MCP server '{name}' 工具发现失败（回落缓存目录）: {e}")
+                    }
                 }
             }
+        }
+        let configs = self.configs.lock().map(|c| c.clone()).unwrap_or_default();
+        let mut catalog = match self.catalog.lock() {
+            Ok(c) => c,
+            Err(p) => p.into_inner(),
+        };
+        let mut changed = false;
+        for (name, tools) in fresh {
+            if catalog.get(&name) != Some(&tools) {
+                catalog.insert(name, tools);
+                changed = true;
+            }
+        }
+        let mut all: Vec<ToolEntry> = vec![];
+        for name in &live_ok {
+            if let Some(tools) = catalog.get(name) {
+                all.extend(tools.iter().cloned());
+            }
+        }
+        // 配置表里有、本轮没拿到 live 工具的 server（断连 / 发现失败）：回落目录缓存
+        for cfg in &configs {
+            if policy.disabled(&cfg.name) || live_ok.contains(&cfg.name) {
+                continue;
+            }
+            if let Some(tools) = catalog.get(&cfg.name) {
+                all.extend(tools.iter().cloned());
+            }
+        }
+        drop(catalog);
+        if changed {
+            self.persist_catalog();
         }
         policy.filter_tools(all)
     }
 
     /// server 清单快照（list_plugins 自省面；D26 OQ-3 同批）：配置表 × 连接态
     /// 求交，纯内存零网络——工具清单不在此列（模型 tools 数组已可见全量工具，
-    /// 再发现一轮是无谓的调用期 roundtrip）。降级/未连 server 照列（connected=false）
+    /// 再发现一轮是无谓的调用期 roundtrip）。降级/未连 server 照列（connected=false），
+    /// 并带最近一次连接失败原因（last_error；连通时 None）
     pub fn inventory(&self) -> Vec<McpServerInfo> {
         let configs = match self.configs.lock() {
             Ok(c) => c.clone(),
@@ -350,18 +462,68 @@ impl McpClient {
             Ok(c) => c,
             Err(_) => return vec![],
         };
+        let errs = self.last_err.lock().ok();
         configs
             .iter()
-            .map(|cfg| McpServerInfo {
-                name: cfg.name.clone(),
-                transport: match cfg.transport {
-                    TransportConfig::Stdio { .. } => "stdio".into(),
-                    TransportConfig::Http { .. } => "http".into(),
-                },
-                connected: conns.contains_key(&cfg.name),
-                meta: cfg.meta.clone(),
+            .map(|cfg| {
+                let connected = conns.contains_key(&cfg.name);
+                McpServerInfo {
+                    name: cfg.name.clone(),
+                    transport: match cfg.transport {
+                        TransportConfig::Stdio { .. } => "stdio".into(),
+                        TransportConfig::Http { .. } => "http".into(),
+                    },
+                    connected,
+                    last_error: if connected {
+                        None
+                    } else {
+                        errs.as_ref().and_then(|m| m.get(&cfg.name).cloned())
+                    },
+                    meta: cfg.meta.clone(),
+                }
             })
             .collect()
+    }
+
+    /// 工具目录缓存落盘（目标=构造时的 catalog_path；失败只告警不阻断）
+    fn persist_catalog(&self) {
+        let Some(path) = &self.catalog_path else {
+            return;
+        };
+        let catalog = match self.catalog.lock() {
+            Ok(c) => c.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[bbrt] MCP 工具目录目录创建失败: {e}");
+                return;
+            }
+        }
+        match serde_json::to_string(&catalog) {
+            Ok(body) => {
+                if let Err(e) = std::fs::write(path, body) {
+                    eprintln!("[bbrt] MCP 工具目录写入失败（{:?}）: {e}", path);
+                }
+            }
+            Err(e) => eprintln!("[bbrt] MCP 工具目录序列化失败: {e}"),
+        }
+    }
+
+    /// 断连时的调用报错：带最近一次连接失败原因 + 可行动提示
+    fn unavailable_message(&self, server: &str) -> String {
+        let err = self
+            .last_err
+            .lock()
+            .ok()
+            .and_then(|m| m.get(server).cloned());
+        match err {
+            Some(e) => format!(
+                "MCP server {server} 当前未连通（{e}）——{}",
+                connect_error_hint(&e)
+            ),
+            None => format!("MCP server {server} 当前未连通（尚未连接）——{}", RETRY_HINT),
+        }
     }
 
     /// 受控调用（full_name = mcp.{server}.{tool}；OBO 从 tokens 现取注入 _meta）
@@ -408,9 +570,9 @@ impl McpClient {
                 self.ensure_connected(server);
                 let audience = self.audience_of(server);
                 let mut conns = self.lock_conns(cancel)?;
-                let conn = conns.get_mut(server).ok_or_else(|| {
-                    McpError::Call(format!("MCP server 未连接: {server}（标灰）"))
-                })?;
+                let conn = conns
+                    .get_mut(server)
+                    .ok_or_else(|| McpError::Call(self.unavailable_message(server)))?;
                 let obo = audience
                     .as_deref()
                     .and_then(|a| (self.tokens)(a))
@@ -454,4 +616,41 @@ impl McpClient {
 /// 默认空令牌提供者（无票环境的本地 server 用；D38：按受众查恒 None）
 pub fn no_token() -> TokenProvider {
     Arc::new(|_: &str| None)
+}
+
+/// 断连报错的通用重试指引
+const RETRY_HINT: &str = "系统会自动重试连接（约每 30 秒一次，失败会逐级退避）；若长时间未恢复，请检查该服务是否可用或插件配置是否正确";
+
+/// 连接失败原因 → 给模型/用户的可行动提示（2026-12-31）：MCP 断连不再只报「标灰」，
+/// 分清「要登录/授权（401/403）」与「暂时不可达」两类，模型能如实转告用户该做什么
+pub fn connect_error_hint(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    let auth = lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || err.contains("查票未命中");
+    if auth {
+        "该服务要求统一身份登录（SSO）：请先在浏览器打开该服务地址完成一次统一身份登录，之后会自动重连生效"
+    } else if lower.contains("超时")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("refused")
+        || lower.contains("unreachable")
+        || lower.contains("连接失败")
+        || lower.contains("写入失败")
+        || lower.contains("读取失败")
+    {
+        "服务暂时不可达，系统会自动重试连接（约每 30 秒一次，失败会逐级退避）"
+    } else {
+        RETRY_HINT
+    }
+}
+
+/// 工具目录文件读取（损坏/缺失 → 空目录，不阻断启动）
+fn load_catalog(path: &Path) -> HashMap<String, Vec<ToolEntry>> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }

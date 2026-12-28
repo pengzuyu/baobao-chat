@@ -252,16 +252,15 @@ fn render(
             let mut parts: Vec<String> = mine
                 .iter()
                 .map(|s| {
-                    format!(
-                        "{} ({}, {})",
-                        s.name,
-                        s.transport,
-                        if s.connected {
-                            "connected"
-                        } else {
-                            "disconnected"
+                    let state = if s.connected {
+                        "connected".to_string()
+                    } else {
+                        match &s.last_error {
+                            Some(e) => format!("disconnected — {e}"),
+                            None => "disconnected".to_string(),
                         }
-                    )
+                    };
+                    format!("{} ({}, {state})", s.name, s.transport)
                 })
                 .collect();
             parts.extend(unloaded.into_iter().map(|n| {
@@ -299,9 +298,12 @@ fn render(
                 origin,
                 s.transport,
                 if s.connected {
-                    "connected"
+                    "connected".to_string()
                 } else {
-                    "disconnected"
+                    match &s.last_error {
+                        Some(e) => format!("disconnected — {e}"),
+                        None => "disconnected".to_string(),
+                    }
                 }
             ));
         }
@@ -363,6 +365,7 @@ mod tests {
             name: name.into(),
             transport: "http".into(),
             connected,
+            last_error: None,
             meta,
         }
     }

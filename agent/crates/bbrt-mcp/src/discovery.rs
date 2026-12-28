@@ -9,9 +9,11 @@
 //! 默认"中"，治理属性仍以 09 篇 §3.1 表为权威源）。
 
 use bbrt_protocol::RiskLevel;
+use serde::{Deserialize, Serialize};
 
-/// 发现到的工具条目（供 bbrt-tools 注册表注入：ToolDef 的 mcp 来源）
-#[derive(Debug, Clone, PartialEq)]
+/// 发现到的工具条目（供 bbrt-tools 注册表注入：ToolDef 的 mcp 来源）。
+/// serde 用于工具目录落盘（断连期间按最近一次成功发现的清单装配工具面）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolEntry {
     /// 全名 mcp.{server}.{tool}
     pub full_name: String,

@@ -136,8 +136,14 @@ fn run() -> Result<(), String> {
     let mcp_secrets = bbrt_mcp::secret_provider_from_path(
         std::env::var_os("BBC_RT_SECRETS_PATH").map(PathBuf::from),
     );
-    let (mcp_client, mcp_results) =
-        bbrt_mcp::McpClient::connect(&mcp_configs, mcp_tokens, mcp_secrets);
+    let (mcp_client, mcp_results) = bbrt_mcp::McpClient::connect_with_catalog(
+        &mcp_configs,
+        mcp_tokens,
+        mcp_secrets,
+        // 2026-12-31：工具目录缓存落盘——断连/未登录期间仍按目录把工具装配进
+        // 模型工具面（RT 重启后也在）
+        Some(data_dir.join("eco/mcp/catalog.json")),
+    );
     let mcp_client = Arc::new(mcp_client); // dispatch（mcp.config 重配）与工具管线共享
     for (name, r) in &mcp_results {
         if let Err(e) = r {
@@ -316,14 +322,21 @@ fn run() -> Result<(), String> {
     // MCP 补连巡查（2026-12-15）：令牌到位/网络恢复/退避到期后自愈，不必等
     // 下一次装配推送（装插件、登录、mcp.config 都是稀疏事件）。30s 一轮，
     // 退避与在飞去重都在 client 内部——失败不会刷屏、不会重复拉起子进程；
-    // 本线程只负责「尝一次」，连接全程不持表锁，不拖累主循环
+    // 本线程只负责「尝一次」，连接全程不持表锁，不拖累主循环。
+    // 2026-12-31：补连成功即重建工具注册表——此前连上后工具面不回来
+    // （要等下一次 mcp.config / obo 续签才顺带刷新）
     {
         let mcp_watch = Arc::clone(&mcp_client);
+        let tools_watch = Arc::clone(&tools);
         std::thread::Builder::new()
             .name("mcp-connect-watch".into())
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(30));
-                mcp_watch.connect_missing();
+                let results = mcp_watch.connect_missing();
+                if results.iter().any(|(_, r)| r.is_ok()) {
+                    eprintln!("[bbrt] MCP server 恢复连通 → 重建工具注册表");
+                    tools_watch.reload_mcp();
+                }
             })
             .ok();
     }
@@ -534,6 +547,8 @@ fn dispatch(
                         .collect(),
                 );
             }
+            // 票换新后立即重试（先前失败可能只是没票→401，退避不该拦住止血）
+            mcp.reset_backoff();
             let tools_bg = Arc::clone(tools);
             std::thread::Builder::new()
                 .name("mcp-registry-reload-obo".into())
@@ -1509,7 +1524,8 @@ fn dispatch(
                     error,
                 })
             };
-            match bbrt_mcp::McpConnection::connect(
+            let mut ok_connected = false;
+            let result = match bbrt_mcp::McpConnection::connect(
                 &cfg,
                 tokens,
                 bbrt_mcp::secret_provider_from_path(
@@ -1517,16 +1533,30 @@ fn dispatch(
                 ),
             ) {
                 Ok(mut conn) => match conn.list_tools() {
-                    Ok(tools) => mk(
-                        true,
-                        // server 侧原工具名（短名；全名= mcp.{name}.{tool} 可推导）
-                        tools.into_iter().map(|t| t.name).collect(),
-                        None,
-                    ),
+                    Ok(tools) => {
+                        ok_connected = true;
+                        mk(
+                            true,
+                            // server 侧原工具名（短名；全名= mcp.{name}.{tool} 可推导）
+                            tools.into_iter().map(|t| t.name).collect(),
+                            None,
+                        )
+                    }
                     Err(e) => mk(false, vec![], Some(format!("工具发现失败: {e}"))),
                 },
                 Err(e) => mk(false, vec![], Some(format!("连接失败: {e}"))),
+            };
+            // 2026-12-31：探测成功（用户刚登录完 / 服务恢复）→ 清退避并热重建
+            // 注册表——让「重新检测」真的能拉回工具面，不等 30s 巡查 + 退避阶梯
+            if ok_connected {
+                mcp.reset_backoff();
+                let tools_bg = Arc::clone(tools);
+                std::thread::Builder::new()
+                    .name("mcp-registry-reload-probe".into())
+                    .spawn(move || tools_bg.reload_mcp())
+                    .ok();
             }
+            result
         }
         _ => None, // 其余 REQ 阶段二；NTF 误投忽略
     }

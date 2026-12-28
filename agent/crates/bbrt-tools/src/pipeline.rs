@@ -1261,22 +1261,31 @@ impl ToolExecutor for PipelineExecutor {
 // 辅助
 // ---------------------------------------------------------------------------
 
-/// 未注册工具报错文案（2026-12-02 断连静默降级修复）：`mcp.{server}.*` 前缀时
-/// 点名 server 状态——在配置表但断连 → 报「当前断连」；不在配置表 → 报「未
-/// 配置」。模型拿到真实原因可向用户如实转告，不再对不存在的工具名做自由发挥。
+/// 未注册工具报错文案（2026-12-02 断连静默降级修复；2026-12-31 补原因与指引）：
+/// `mcp.{server}.*` 前缀时点名 server 状态——在配置表但未连通 → 报「当前断连
+/// （最近一次连接失败原因）——可行动提示」；已连通但服务端没这个工具 → 点明；
+/// 不在配置表 → 报「未配置」。模型拿到真实原因可向用户如实转告。
 /// 其余工具名维持原文案
 fn unregistered_msg(mcp: Option<&std::sync::Arc<bbrt_mcp::McpClient>>, name: &str) -> String {
     if let Some(server) = name
         .strip_prefix("mcp.")
         .and_then(|rest| rest.split('.').next())
     {
-        let in_cfg = mcp
-            .map(|c| c.inventory().iter().any(|s| s.name == server))
-            .unwrap_or(false);
-        return if in_cfg {
-            format!("工具 {name} 未注册（8002）：MCP server {server} 当前断连，其工具暂不可用")
-        } else {
-            format!("工具 {name} 未注册（8002）：MCP server {server} 未配置（未安装或已卸载）")
+        let info = mcp.and_then(|c| c.inventory().into_iter().find(|s| s.name == server));
+        return match info {
+            Some(info) if !info.connected => {
+                let why = info
+                    .last_error
+                    .unwrap_or_else(|| "尚未连接".to_string());
+                format!(
+                    "工具 {name} 未注册（8002）：MCP server {server} 当前断连（{why}）——{}",
+                    bbrt_mcp::connect_error_hint(&why)
+                )
+            }
+            Some(_) => format!(
+                "工具 {name} 未注册（8002）：MCP server {server} 已连通，但服务端没有这个工具（插件/服务端工具清单可能已变化）"
+            ),
+            None => format!("工具 {name} 未注册（8002）：MCP server {server} 未配置（未安装或已卸载）"),
         };
     }
     format!("工具 {name} 未注册（8002）")
