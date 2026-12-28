@@ -114,11 +114,7 @@ pub fn run(
     emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
 ) -> ExecOutcome {
     let max_steps = spec.max_steps.clamp(MIN_STEPS, MAX_STEPS);
-    // 判定轮：一次 chat、零工具、零 agent loop（不碰 ExecSession、不落 progress）
-    if spec.mode == ExecMode::Judge {
-        return run_judge(&spec, &model, &cancel, &emit);
-    }
-    let deadline = Instant::now() + Duration::from_secs(spec.max_minutes.max(1) as u64 * 60);
+    // 状态会话只建这一份（store 必带：不带会退回 fallback_key 目录，判定产壳读不到）
     let session = ExecSession::new(
         &spec.workspace,
         spec.evolution_dir.clone(),
@@ -127,6 +123,11 @@ pub fn run(
         secrets_path,
         None,
     );
+    // 判定轮：一次 chat、零工具、零 agent loop（不碰 ExecSession、不落 progress）
+    if spec.mode == ExecMode::Judge {
+        return run_judge(&spec, &session, &model, &cancel, &emit);
+    }
+    let deadline = Instant::now() + Duration::from_secs(spec.max_minutes.max(1) as u64 * 60);
     let probe = spec.mode == ExecMode::Probe;
     let tools: Vec<ToolSpec> = if probe {
         // 巡检只读面：写类不注入（工具面就是边界，不靠提示词）
@@ -346,19 +347,11 @@ fn session_dir(session: &ExecSession) -> PathBuf {
 /// 不碰 `ExecSession`：判定器不写 progress、不落 results、不建目录里的任何东西。
 fn run_judge(
     spec: &ExecSpec,
+    session: &ExecSession,
     model: &AigwClient,
     cancel: &Arc<AtomicBool>,
     emit: &Arc<dyn Fn(&str, Value) + Send + Sync>,
 ) -> ExecOutcome {
-    // 状态根与会话一致：{evolution}/projects/<ws-id>（判定轮不建它时自己算一个）
-    let session = ExecSession::new(
-        &spec.workspace,
-        spec.evolution_dir.clone(),
-        None,
-        &spec.run_id,
-        None,
-        None,
-    );
     emit("started", json!({ "taskId": spec.task_id, "judge": true }));
     let req = ChatRequest {
         model: spec.model.clone(),
@@ -374,7 +367,7 @@ fn run_judge(
         Ok(t) => (true, String::new(), t.text),
         Err(e) => (false, e, String::new()),
     };
-    write_judge(&session, &spec.run_id, ok, &reason, &text);
+    write_judge(session, &spec.run_id, ok, &reason, &text);
     if ok {
         emit("finish", json!({ "judge": true, "chars": text.chars().count() }));
         ExecOutcome {
