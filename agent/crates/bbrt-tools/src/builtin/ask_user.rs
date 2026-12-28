@@ -18,7 +18,10 @@ pub fn ask_user_def() -> ToolDef {
                       selection): use only at key points that shape substantial downstream work \
                       — choosing between approaches, confirming destructive operations, or \
                       resolving genuinely ambiguous intent; one question at a time, 2-4 \
-                      options; decide on your own whenever reasonable"
+                      options. Reserve it for decisions where the user's answer changes what \
+                      you do next — not for choices with a conventional default or facts you \
+                      could verify yourself: pick the obvious option, say so, and proceed. If you \
+                      recommend one option, put it first and mark it (Recommended)"
             .into(),
         input_schema: json!({
             "type": "object",
