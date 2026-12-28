@@ -17,6 +17,6 @@ pub use event::EventRow;
 pub use grant::GrantRow;
 pub use run::RunRow;
 pub use search::{EventHit, EventWindow, SessionBrief, SessionMeta};
-pub use session::{SessionListRow, SessionRow};
+pub use session::{SessionListRow, SessionRow, SessionStorageRow};
 pub use violation::ViolationRow;
 pub use workspace::Workspace;

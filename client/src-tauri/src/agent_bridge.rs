@@ -1566,6 +1566,32 @@ impl AgentHost {
         Ok(())
     }
 
+    /// 会话存储占用统计（2026-12-28「会话清理」推荐）：session.storage REQ →
+    /// session.storage.result。逐会话事件条数 + payload 字节（壳侧清理面板据此
+    /// 挑候选、排序与估释放量；点开面板才拉，不进会话列表常驻）
+    pub fn session_storage(&self) -> Result<Value, String> {
+        let rep = self.request("session.storage", json!({}))?;
+        if rep["type"] == "error" {
+            let msg = rep["message"].as_str().unwrap_or("runtime error");
+            return Err(format!("读取会话占用失败：{msg}"));
+        }
+        Ok(rep)
+    }
+
+    /// 回收库空闲页（2026-12-28「会话清理」）：store.vacuum REQ → store.vacuum.result。
+    /// 会话删除后调用，VACUUM 同步阻塞、耗时随库大小增长——独立给 120s 上限
+    pub fn vacuum_store(&self) -> Result<Value, String> {
+        let scope = self.request_scope()?;
+        self.ensure_running()?;
+        self.check_scope(&scope)?;
+        let rep = self.request_with_timeout("store.vacuum", json!({}), Duration::from_secs(120))?;
+        if rep["type"] == "error" {
+            let msg = rep["message"].as_str().unwrap_or("runtime error");
+            return Err(format!("整理数据库失败：{msg}"));
+        }
+        Ok(rep)
+    }
+
     /// 权限模式切换：本地会话行即时更新（UI 一致性）+ session.set_mode 下发
     /// runtime（补协议缺口——此前只本地记录，门控恒按 session.start 时的模式，
     /// 中途切档不生效）。mode 先校验，非法值不落本地也不下发

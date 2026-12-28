@@ -646,6 +646,52 @@ pub fn agent_delete_session(
     Ok(json!({ "ok": true }))
 }
 
+/// 会话存储占用统计（2026-12-28「会话清理」推荐）：RT session.storage 透传——
+/// 逐会话事件条数 + payload 字节，前端清理面板据此挑候选、排序与估释放量
+#[tauri::command(async)]
+pub fn session_storage(host: Host) -> Result<Value, String> {
+    let rep = host.session_storage()?;
+    Ok(json!({ "items": rep["items"].clone() }))
+}
+
+/// 会话清理（2026-12-28「会话清理」推荐）：批量删除 + 回收库空闲空间。
+/// 逐个走 host.delete_session（RT session.delete：回合进行中的会话失败并原样列出，
+/// 其余照删）；有删成功即跑一次 VACUUM 回收磁盘页（失败只记日志，不阻断删除回执）。
+/// 返回 { deleted: [sid], failed: [{id, message}], vacuum: {beforeBytes, afterBytes} | null }
+#[tauri::command(async)]
+pub fn session_cleanup_delete(
+    host: Host,
+    assets: State<'_, Arc<crate::asset_grants::AssetGrants>>,
+    session_ids: Vec<String>,
+) -> Result<Value, String> {
+    let mut deleted: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+    for sid in &session_ids {
+        match host.delete_session(sid) {
+            Ok(()) => {
+                let _ = assets.revoke_session(sid);
+                deleted.push(sid.clone());
+            }
+            Err(e) => failed.push(json!({ "id": sid, "message": e })),
+        }
+    }
+    let vacuum = if deleted.is_empty() {
+        Value::Null
+    } else {
+        match host.vacuum_store() {
+            Ok(rep) => json!({
+                "beforeBytes": rep["beforeBytes"].clone(),
+                "afterBytes": rep["afterBytes"].clone(),
+            }),
+            Err(e) => {
+                crate::hlog!("[bbc-host] 会话清理后整理数据库失败（删除已完成）: {e}");
+                Value::Null
+            }
+        }
+    };
+    Ok(json!({ "deleted": deleted, "failed": failed, "vacuum": vacuum }))
+}
+
 /// 紧急停止：杀 Runtime 进程组（D09 §4.6；killed/cancelled 由宿主拼装）
 #[tauri::command(async)]
 pub fn agent_emergency_stop(host: Host) -> Result<Value, String> {

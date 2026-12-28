@@ -52,7 +52,8 @@ import type {AgentBridge,
   RiskLevel,
   RunInfo,
   SessionStatus,
-  TurnUsage, TurnEndInfo, UsageTotals, RollbackUsage, SendResult} from './types';
+  TurnUsage, TurnEndInfo, UsageTotals, RollbackUsage, SendResult,
+  SessionStorageItem, SessionCleanupResult} from './types';
 
 /** wire usage（snake_case）→ TurnUsage（D36：cached_tokens/model 可选，缺省=未知） */
 function mapTurnUsage(raw: { in?: number; out?: number; cached_tokens?: number; model?: string } | undefined): TurnUsage | undefined {
@@ -281,6 +282,15 @@ export class TauriAgentBridge implements AgentBridge {
 
   async deleteSession(sessionId: string): Promise<void> {
     await invoke('agent_delete_session', { sessionId });
+  }
+
+  async sessionStorage(): Promise<SessionStorageItem[]> {
+    const rep = await invoke<{ items: SessionStorageItem[] }>('session_storage', {});
+    return rep.items ?? [];
+  }
+
+  async cleanupSessions(sessionIds: string[]): Promise<SessionCleanupResult> {
+    return await invoke<SessionCleanupResult>('session_cleanup_delete', { sessionIds });
   }
 
   async endSession(sessionId: string): Promise<void> {

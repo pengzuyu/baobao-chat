@@ -213,6 +213,45 @@ impl Store {
         }
     }
 
+    /// 每会话存储占用（2026-12-28「会话清理」推荐）：事件条数 + payload 字节。
+    /// LEFT JOIN 保证无事件的空会话同样出行（0/0）——空会话本身也是清理候选。
+    /// 只算 agent_event 正文（不含 FTS/索引开销，供排序与释放估算）
+    pub fn session_storage_stats(&self) -> Result<Vec<SessionStorageRow>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, COUNT(e.id), COALESCE(SUM(length(e.payload)), 0) \
+             FROM agent_session s LEFT JOIN agent_event e ON e.session_id = s.id \
+             GROUP BY s.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SessionStorageRow {
+                id: r.get(0)?,
+                events: r.get::<_, i64>(1)? as u32,
+                bytes: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 回收空闲页（「会话清理」删完会话后调用）：VACUUM 重建库文件 + 截断 WAL，
+    /// 返回（前, 后）字节（page_count × page_size）。同步阻塞，耗时随库大小增长
+    /// （数百 MB 约数秒）——调用方是用户显式触发的清理命令
+    pub fn vacuum(&self) -> Result<(i64, i64), StoreError> {
+        let size = || -> Result<i64, StoreError> {
+            let page_count: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page_size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            Ok(page_count * page_size)
+        };
+        let before = size()?;
+        self.conn.execute("VACUUM", [])?;
+        // WAL 模式下 VACUUM 的重写先进 WAL——截断后主库文件才真正变小
+        // （忙/有读者时 SQLite 回一行 busy 状态而非报错，忽略即可）
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        let after = size()?;
+        Ok((before, after))
+    }
+
     /// 启动清扫（2026-11-10 内嵌卡真机事故）：进程刚起=一切进行中状态都是
     /// 上个进程的遗物（running/waiting_*/paused/starting → error；
     /// 另含已退役的 waiting_review/delegating——存量库残留行仍须收口）。
@@ -411,9 +450,56 @@ pub struct SessionListRow {
     pub origin: Option<String>,
 }
 
+/// 会话存储占用行（「会话清理」推荐用，2026-12-28）：事件条数 + payload 字节
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStorageRow {
+    pub id: String,
+    /// 会话事件条数（agent_event 行数；空会话 0）
+    pub events: u32,
+    /// 事件 payload 字节合计（不含 FTS/索引开销）
+    pub bytes: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use crate::testutil;
+
+    /// 会话存储占用（2026-12-28「会话清理」）：逐会话统计事件条数与 payload 字节；
+    /// 空会话也在册（0/0）；VACUUM 回收删掉会话后的空闲页（库文件变小）且不伤邻居行
+    #[test]
+    fn session_storage_stats_and_vacuum_reclaims_pages() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-st1");
+        testutil::seed_session(&store, "sess-st2"); // 空会话：不出事件也要出行
+        let blob = "x".repeat(2048);
+        let payload = format!(r#"{{"text":"{blob}"}}"#);
+        for seq in 1..=24 {
+            store
+                .append_event("sess-st1", seq, "user.text", &payload)
+                .unwrap();
+        }
+
+        let stats = store.session_storage_stats().unwrap();
+        let st1 = stats.iter().find(|r| r.id == "sess-st1").expect("sess-st1 应出行");
+        assert_eq!(st1.events, 24);
+        assert_eq!(st1.bytes as usize, payload.len() * 24);
+        let st2 = stats.iter().find(|r| r.id == "sess-st2").expect("空会话也应出行");
+        assert_eq!((st2.events, st2.bytes), (0, 0));
+
+        // 删掉带数据的会话 → VACUUM 回收空闲页（前后字节差 > 0）
+        store.delete_session("sess-st1").unwrap();
+        let (before, after) = store.vacuum().unwrap();
+        assert!(
+            after < before,
+            "VACUUM 应让库文件变小（before={before} after={after}）"
+        );
+        // 邻居会话行仍在，占用统计回到只有一行
+        assert!(store.get_session("sess-st2").unwrap().is_some());
+        let stats = store.session_storage_stats().unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].id, "sess-st2");
+    }
 
     /// 会话整体删除（2026-11-24 session.delete）：子表（事件 WAL）随删——外键
     /// NO ACTION 下验证清除顺序不撞 FK；邻居会话行不受波及；再删幂等（不存在

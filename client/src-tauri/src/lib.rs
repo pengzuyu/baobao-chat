@@ -385,6 +385,8 @@ pub fn run() {
             agent_commands::agent_rename,
             agent_commands::agent_stop,
             agent_commands::agent_delete_session,
+            agent_commands::session_storage,
+            agent_commands::session_cleanup_delete,
             agent_commands::agent_emergency_stop,
             agent_commands::agent_approve,
             agent_commands::agent_reject,

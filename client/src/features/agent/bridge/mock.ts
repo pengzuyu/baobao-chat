@@ -26,6 +26,8 @@ import type {
   PermissionMode,
   PermissionPreview,
   SendResult,
+  SessionCleanupResult,
+  SessionStorageItem,
 } from './types';
 import { DEFAULT_PERMISSION_MODE } from './types';
 
@@ -381,6 +383,25 @@ export class MockAgentBridge implements AgentBridge {
     await delay(120);
     const i = this.sessions.findIndex((s) => s.id === sessionId);
     if (i >= 0) this.sessions.splice(i, 1);
+  }
+
+  async sessionStorage(): Promise<SessionStorageItem[]> {
+    await delay(60);
+    // mock 无 WAL：按会话数给一组确定性占位（真实链路 RT 统计 agent_event）
+    return this.sessions.map((s, i) => ({ id: s.id, events: 8 + i, bytes: 16 * 1024 + i * 1024 }));
+  }
+
+  async cleanupSessions(sessionIds: string[]): Promise<SessionCleanupResult> {
+    await delay(150);
+    const deleted: string[] = [];
+    for (const id of sessionIds) {
+      const i = this.sessions.findIndex((s) => s.id === id);
+      if (i >= 0) {
+        this.sessions.splice(i, 1);
+        deleted.push(id);
+      }
+    }
+    return { deleted, failed: [], vacuum: deleted.length > 0 ? { beforeBytes: 1024 * 1024, afterBytes: 1024 * 512 } : null };
   }
 
   async endSession(sessionId: string): Promise<void> {

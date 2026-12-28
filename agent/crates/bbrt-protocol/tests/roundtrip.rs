@@ -160,6 +160,9 @@ fn all_host_to_runtime() -> Vec<HostToRuntime> {
             api_key: "sk-ds-test-0000000".into(),
             profile: "deepseek".into(),
         },
+        // 2026-12-28「会话清理」：占用统计 + 回收空闲页
+        HostToRuntime::SessionStorage,
+        HostToRuntime::StoreVacuum,
     ]
 }
 
@@ -435,6 +438,18 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
             suggested_base_url: None,
             profile: "zhipu".into(),
         },
+        // 2026-12-28「会话清理」：占用统计回执 + 回收空闲页回执
+        RuntimeToHost::SessionStorageResult {
+            items: vec![bbrt_protocol::SessionStorageItem {
+                id: "sess-1".into(),
+                events: 12,
+                bytes: 4_096,
+            }],
+        },
+        RuntimeToHost::StoreVacuumResult {
+            before_bytes: 456_982_528,
+            after_bytes: 295_297_024,
+        },
     ]
 }
 
@@ -464,8 +479,8 @@ fn roundtrip_all_host_to_runtime() {
     let all = all_host_to_runtime();
     assert_eq!(
         all.len(),
-        22,
-        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback + 2026-12-05 model.context_window + 2026-12-06 model.providers/model.probe（委派 delegate.* 已随委派域退役，run.cancel 取代）"
+        24,
+        "D11 §4 宿主→RT 15 类型 + D15 追加 3 类型 + model.switch + 双向 ping/pong + D20 clarify.response + session.set_mode + 2026-12-03 session.rollback + 2026-12-05 model.context_window + 2026-12-06 model.providers/model.probe（委派 delegate.* 已随委派域退役，run.cancel 取代）+ 2026-12-28 session.storage/store.vacuum"
     );
     for msg in &all {
         roundtrip(msg);
@@ -477,8 +492,8 @@ fn roundtrip_all_runtime_to_host() {
     let all = all_runtime_to_host();
     assert_eq!(
         all.len(),
-        39,
-        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result + 2026-12-12 subagent.trace reasoning + D49 steer.accepted/steer.event"
+        41,
+        "D11 §4 RT→宿主 21 类型 + 双向 ping/pong + 2026-11-11 interrupted/renamed + D20 clarify.request/状态样本 + D23 memory.forget.result + 2026-12-02 permission.response/clarify.response 落定镜像 + 2026-12-03 session.rollback.result + 2026-12-06 model.probe.result + 2026-12-12 subagent.trace reasoning + D49 steer.accepted/steer.event + 2026-12-28 session.storage.result/store.vacuum.result"
     );
     for msg in &all {
         roundtrip(msg);
@@ -1743,6 +1758,33 @@ fn golden_d19_workspace_and_session_list_messages() {
                       "mode":"auto-edit","form":"embedded","convId":"1001","status":"idle",
                       "createdAt":1780000000000i64,"updatedAt":1790000000000i64}]
         }),
+    );
+}
+
+#[test]
+fn golden_session_cleanup_messages() {
+    // 2026-12-28「会话清理」：占用统计 + 回收空闲页（线格式锁定）
+    golden(
+        &HostToRuntime::SessionStorage,
+        json!({"type":"session.storage"}),
+    );
+    golden(&HostToRuntime::StoreVacuum, json!({"type":"store.vacuum"}));
+    golden(
+        &RuntimeToHost::SessionStorageResult {
+            items: vec![bbrt_protocol::SessionStorageItem {
+                id: "sess-1".into(),
+                events: 12,
+                bytes: 4_096,
+            }],
+        },
+        json!({"type":"session.storage.result","items":[{"id":"sess-1","events":12,"bytes":4096}]}),
+    );
+    golden(
+        &RuntimeToHost::StoreVacuumResult {
+            before_bytes: 100,
+            after_bytes: 40,
+        },
+        json!({"type":"store.vacuum.result","beforeBytes":100,"afterBytes":40}),
     );
 }
 

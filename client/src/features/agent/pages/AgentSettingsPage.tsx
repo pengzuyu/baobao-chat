@@ -19,10 +19,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Card, List, Menu, Space, Typography, theme } from 'antd';
 import type { MenuProps } from 'antd';
-import { Bot, Cloud, PlugZap, Workflow, Wrench, Zap } from 'lucide-react';
+import { Bot, Cloud, PlugZap, Trash2, Workflow, Wrench, Zap } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import { ModelProvidersCard } from '../components/ModelProvidersCard';
 import { CloudBackupCard } from '../components/CloudBackupCard';
+import { SessionCleanupCard } from '../components/SessionCleanupCard';
 import { ExtAgentCard } from '../components/ExtAgentCard';
 import { ModelContextCard } from '../components/ModelContextCard';
 import { AgentSubNav } from '../components/AgentSubNav';
@@ -50,6 +51,7 @@ const SECTIONS = [
   { key: 'context', label: '模型上下文', icon: Wrench },
   { key: 'ext', label: '外部 Agent 接入', icon: PlugZap },
   { key: 'backup', label: '云备份', icon: Cloud },
+  { key: 'cleanup', label: '会话清理', icon: Trash2 },
   { key: 'hooks', label: 'Hooks（生命周期挂钩）', icon: Workflow },
   { key: 'panic', label: '紧急停止', icon: Zap },
 ] as const;
@@ -156,6 +158,9 @@ export function AgentSettingsPage() {
             </div>
             <div ref={(el) => { sectionRefs.current['backup'] = el; }}>
               <CloudBackupCard />
+            </div>
+            <div ref={(el) => { sectionRefs.current['cleanup'] = el; }}>
+              <SessionCleanupCard />
             </div>
             <div ref={(el) => { sectionRefs.current['hooks'] = el; }}>
               <HooksSection />

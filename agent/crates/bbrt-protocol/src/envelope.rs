@@ -584,6 +584,17 @@ pub struct SessionListItem {
     pub summary: Option<String>,
 }
 
+/// 会话存储占用行（2026-12-28「会话清理」推荐；session.storage.result 项）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStorageItem {
+    pub id: String,
+    /// 会话事件条数（agent_event 行数；空会话 0）
+    pub events: u32,
+    /// 事件 payload 字节合计（不含 FTS/索引开销）
+    pub bytes: i64,
+}
+
 /// 回合终止信息（2026-12-02 回合生命周期：错误事件若导致回合终止，随 error NTF 与
 /// turn.error WAL 行携带——直播与重开回放同源，错误卡据此升级为「回合级收尾卡」：
 /// 说明为何停、完成了多少、自动重试了几次、能否原样重发续跑）。非回合级错误
@@ -1236,6 +1247,17 @@ pub enum HostToRuntime {
         offset: Option<u32>,
     },
 
+    /// 会话存储占用统计（2026-12-28「会话清理」推荐；REQ→session.storage.result）：
+    /// 逐会话事件条数 + payload 字节，壳侧「会话清理」面板据此挑候选与排优先级
+    #[serde(rename = "session.storage")]
+    SessionStorage,
+
+    /// 回收库空闲页（2026-12-28「会话清理」；REQ→store.vacuum.result）：会话删除后
+    /// 调 VACUUM 重建库文件 + 截断 WAL，回收删掉的事件占用的磁盘空间（同步阻塞，
+    /// 数百 MB 库约数秒）
+    #[serde(rename = "store.vacuum")]
+    StoreVacuum,
+
     // -- D57 v6 §5 执行侧自研 executor（2026-12-23）：与工作台会话完全无关的
     //    另一条执行通道。不建会话行、不写 WAL、无审批——一个 runId 一个执行体 --
     /// 起一个执行体（REQ→exec.started；成功后再起线程跑循环）
@@ -1666,6 +1688,14 @@ pub enum RuntimeToHost {
     /// session.list 回执（D19；updated_at 倒序）
     #[serde(rename = "session.listed", rename_all = "camelCase")]
     SessionListed { items: Vec<SessionListItem> },
+
+    /// session.storage 回执（2026-12-28「会话清理」）：逐会话事件条数 + payload 字节
+    #[serde(rename = "session.storage.result", rename_all = "camelCase")]
+    SessionStorageResult { items: Vec<SessionStorageItem> },
+
+    /// store.vacuum 回执（2026-12-28「会话清理」）：VACUUM 前后库文件字节
+    #[serde(rename = "store.vacuum.result", rename_all = "camelCase")]
+    StoreVacuumResult { before_bytes: i64, after_bytes: i64 },
 
     /// session.interrupt 回执（2026-11-11；置旗即回，实际中断以 session.state 上行为准）
     #[serde(rename = "session.interrupted", rename_all = "camelCase")]

@@ -27,7 +27,7 @@ import type {
   TurnUsage,
 } from '../bridge/types';
 import { DEFAULT_PERMISSION_MODE, isBlockedStatus, parseErrorDetail, parseToolArgs } from '../bridge/types';
-import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage, SendResult } from '../bridge/types';
+import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage, SendResult, SessionCleanupResult } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
 import { DEFAULT_MODEL_KEY, isModelPrefStale, readModelPref, resolveRememberedModel, writeModelPref, modelLabelOfRef } from '../utils/modelPref';
@@ -341,6 +341,10 @@ interface AgentState {
   /** 删除会话（2026-11-24 agent_delete_session）：RT 整体清除 + 本地会话行/
    *  流/模型表/右坞 tab 全清；activeSessionId 命中删除对象置 null（页面导航离开） */
   deleteSession: (sessionId: string) => Promise<void>;
+  /** 会话清理（2026-12-28「会话清理」推荐）：批量删除 + 回收磁盘（bridge.cleanupSessions
+   *  → 壳 session_cleanup_delete：RT 逐个 session.delete + VACUUM）。删成功的项按
+   *  deleteSession 同口径清本地状态；失败项（回合进行中）原样返回给调用方展示 */
+  cleanupSessions: (sessionIds: string[]) => Promise<SessionCleanupResult>;
   /** 定向发送（D18：embedded 会话由 im 侧显式指定 sessionId，不依赖 activeSessionId；
    *  首条用户消息自动派生标题（占位判定 + renameSession 落库））。
    *  返回受理形态（D49 steer）：steer=回合活跃期按补充指令受理（IM 本地提问气泡
@@ -1151,6 +1155,37 @@ async function backfillTurnUserLine(sid: string): Promise<void> {
   });
 }
 
+/** 本地会话状态清理（2026-12-28 抽出：deleteSession / cleanupSessions 共用）：
+ *  把 ids 从会话表、各会话索引表、流、右坞 tab、草稿、未读与活动会话里摘掉 */
+function pruneSessionsLocal(s: AgentState, ids: Set<string>): Partial<AgentState> {
+  // key 缺省=sid（各会话索引表）；草稿表键带前缀，单独清
+  const prune = <T extends Record<string, unknown>>(rec: T): T => {
+    const next = { ...rec };
+    for (const id of ids) delete next[id];
+    return next;
+  };
+  const drafts = { ...s.drafts };
+  for (const id of ids) delete drafts[draftKeyForSession(id)];
+  return {
+    sessions: s.sessions.filter((x) => !ids.has(x.id)),
+    streams: prune(s.streams),
+    modelBySession: prune(s.modelBySession),
+    usageBySession: prune(s.usageBySession),
+    usageTotalsBySession: prune(s.usageTotalsBySession),
+    runsBySession: prune(s.runsBySession),
+    historyLoadedBySession: prune(s.historyLoadedBySession),
+    dockActiveBySession: prune(s.dockActiveBySession),
+    unreadBySession: prune(s.unreadBySession),
+    // 只清归属这些会话的 tab；插件视图不属于任何会话，留着（D45 §5.3）
+    dockTabs: s.dockTabs.filter((t) => t.type === 'plugin' || !t.sessionId || !ids.has(t.sessionId)),
+    // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
+    drafts,
+    // 消息编辑态指向被删会话时一并清（2026-12-03）
+    editTarget: s.editTarget && ids.has(s.editTarget.sessionId) ? null : s.editTarget,
+    activeSessionId: s.activeSessionId && ids.has(s.activeSessionId) ? null : s.activeSessionId,
+  };
+}
+
 export const useAgentStore = create<AgentState>((set, get) => ({
   bridgeKind: bridge.kind,
   ready: false,
@@ -1353,34 +1388,18 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   deleteSession: async (sid) => {
     await bridge.deleteSession(sid);
-    set((s) => {
-      // key 缺省=sid（各会话索引表）；草稿表键带前缀，由调用方传入
-      const prune = <T extends Record<string, unknown>>(rec: T, key: string = sid): T => {
-        const next = { ...rec };
-        delete next[key];
-        return next;
-      };
-      return {
-        sessions: s.sessions.filter((x) => x.id !== sid),
-        streams: prune(s.streams),
-        modelBySession: prune(s.modelBySession),
-        usageBySession: prune(s.usageBySession),
-        usageTotalsBySession: prune(s.usageTotalsBySession),
-        runsBySession: prune(s.runsBySession),
-        historyLoadedBySession: prune(s.historyLoadedBySession),
-        dockActiveBySession: prune(s.dockActiveBySession),
-        unreadBySession: prune(s.unreadBySession),
-        // 只清归属本会话的 tab；插件视图不属于任何会话，留着（D45 §5.3）
-        dockTabs: s.dockTabs.filter((t) => t.type === 'plugin' || t.sessionId !== sid),
-        // 未发出的输入草稿随会话一并清（键前缀 session:；新建页草稿不动）
-        drafts: prune(s.drafts, draftKeyForSession(sid)),
-        // 消息编辑态指向被删会话时一并清（2026-12-03）
-        editTarget: s.editTarget?.sessionId === sid ? null : s.editTarget,
-        activeSessionId: s.activeSessionId === sid ? null : s.activeSessionId,
-      };
-    });
+    set((s) => pruneSessionsLocal(s, new Set([sid])));
     // 未读表落盘在 set 外（prune 结果只在 store 内；无该条时写回同内容，无害）
     persistUnread(useAgentStore.getState().unreadBySession);
+  },
+
+  cleanupSessions: async (sids) => {
+    const res = await bridge.cleanupSessions(sids);
+    if (res.deleted.length > 0) {
+      set((s) => pruneSessionsLocal(s, new Set(res.deleted)));
+      persistUnread(useAgentStore.getState().unreadBySession);
+    }
+    return res;
   },
 
   startSession: async (mode, model) => {

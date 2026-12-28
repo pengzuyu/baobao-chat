@@ -1301,6 +1301,46 @@ fn dispatch(
                 .collect();
             Some(RuntimeToHost::SessionListed { items })
         }
+        // 会话存储占用统计（2026-12-28「会话清理」推荐）：逐会话事件条数 + payload 字节
+        HostToRuntime::SessionStorage => {
+            let items = store
+                .lock()
+                .ok()
+                .and_then(|s| s.session_storage_stats().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| bbrt_protocol::SessionStorageItem {
+                    id: r.id,
+                    events: r.events,
+                    bytes: r.bytes,
+                })
+                .collect();
+            Some(RuntimeToHost::SessionStorageResult { items })
+        }
+        // 回收库空闲页（2026-12-28「会话清理」）：删完会话后 VACUUM + 截断 WAL。
+        // 同步阻塞（数百 MB 库约数秒）——用户显式触发的清理命令才会到这儿
+        HostToRuntime::StoreVacuum => match store.lock().map(|s| s.vacuum()) {
+            Ok(Ok((before_bytes, after_bytes))) => Some(RuntimeToHost::StoreVacuumResult {
+                before_bytes,
+                after_bytes,
+            }),
+            Ok(Err(e)) => Some(RuntimeToHost::Error {
+                code: 9001,
+                message: format!("整理数据库失败: {e}"),
+                fatal: false,
+                session_id: None,
+                turn: None,
+                detail: None,
+            }),
+            Err(_) => Some(RuntimeToHost::Error {
+                code: 9001,
+                message: "store 锁中毒".into(),
+                fatal: false,
+                session_id: None,
+                turn: None,
+                detail: None,
+            }),
+        },
         // 供应商清单整代下发（NTF 无回执；2026-12-06 模型直连）。⚠本 match 末尾有
         // 通配臂——漏接的 NTF 会被静默忽略，表现为「尚未配置模型供应商」8013。
         // 帧内容含密钥，不打日志；只记条数

@@ -23,7 +23,7 @@ use rusqlite::Connection;
 pub use fts::{plan_query, LikeQuery, SearchPlan, SearchSort};
 pub use queries::{
     ContextRow, EventHit, EventRow, EventWindow, GrantRow, RunRow, SessionBrief, SessionListRow,
-    SessionMeta, SessionRow, ViolationRow, Workspace,
+    SessionMeta, SessionRow, SessionStorageRow, ViolationRow, Workspace,
 };
 
 /// 存储层错误。

@@ -291,6 +291,25 @@ export interface AgentSessionMeta {
   summary?: string;
 }
 
+/** 会话存储占用行（session_storage→RT session.storage；2026-12-28「会话清理」推荐） */
+export interface SessionStorageItem {
+  id: string;
+  /** 会话事件条数（agent_event 行数；空会话 0） */
+  events: number;
+  /** 事件 payload 字节合计（不含 FTS/索引开销） */
+  bytes: number;
+}
+
+/** 会话清理回执（session_cleanup_delete）：批量删除 + 回收库空闲页 */
+export interface SessionCleanupResult {
+  /** 已删除的会话 id */
+  deleted: string[];
+  /** 删除失败（如回合进行中）：逐条原因 */
+  failed: { id: string; message: string }[];
+  /** VACUUM 前后库文件字节（null=没删掉任何会话或整理失败） */
+  vacuum: { beforeBytes: number; afterBytes: number } | null;
+}
+
 /** 子 Agent run 行（D16 §3.1 agent_run 投影；runs.list 数据源） */
 export interface RunInfo {
   id: string;
@@ -595,6 +614,12 @@ export interface AgentBridge {
   /** 删除会话（agent_delete_session→RT session.delete：回合运行中拒绝 8002；
    *  整体清除运行态+持久层——聊天历史/运行记录/上下文等不可恢复，宿主缓存行同步移除） */
   deleteSession(sessionId: string): Promise<void>;
+  /** 会话存储占用统计（session_storage→RT session.storage；2026-12-28「会话清理」）：
+   *  逐会话事件条数 + payload 字节——清理面板挑候选/排序/估释放量的数据源（点开面板才拉） */
+  sessionStorage(): Promise<SessionStorageItem[]>;
+  /** 会话清理（session_cleanup_delete；2026-12-28）：批量删除 + 回收磁盘（逐个走
+   *  session.delete，有删成功即跑一次 VACUUM）；回合进行中的会话删不掉，列在 failed */
+  cleanupSessions(sessionIds: string[]): Promise<SessionCleanupResult>;
   /** 结束会话（agent_stop，reason=user） */
   endSession(sessionId: string): Promise<void>;
   /** 会话历史（session.history 直读 WAL：打开会话加载聊天记录；空=无历史；
