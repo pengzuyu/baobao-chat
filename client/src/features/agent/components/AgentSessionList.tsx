@@ -162,8 +162,9 @@ function MenuLabel({ icon, label, action }: { icon: ReactNode; label: string; ac
 }
 
 /** 「N 待处理」汇总徽标（2026-12-10 用户报修「某个会话进入需要审批/需要选择没在
- *  会话列表展示」）：挂在项目行（折叠时）/分区头/列表头——被折叠或「加载更多」
- *  收起的阻塞会话在列表上不可见，靠这枚计数兜住「哪个会话正阻塞」。warning 色
+ *  会话列表展示」）：挂在项目行/分区头/列表头——项目行计数=该项目下全部阻塞会话
+ *  （2026-12-31 起折叠/展开同一口径；此前展开态只数「加载更多」收起的，与运行
+ *  徽标同款可见性兜底），分区头/列表头=该区全部。warning 色
  *  实底（与行内状态 chip 同色系，但实底更醒目——折叠态下它是唯一信号）；
  *  count=0 不渲染；onClick 缺省=纯展示（列表头的计数与分区头重复时无动作） */
 function BlockedBadge({ count, onClick, title }: { count: number; onClick?: () => void; title?: string }) {
@@ -1132,28 +1133,29 @@ export const AgentSessionList = memo(function AgentSessionList({
                     >
                       {g.name}
                     </span>
-                    {/* 折叠时项目下的活跃会话不可见——行右出徽标兜住（2026-12-19）：
-                        阻塞=「N 待处理」warning，运行=「N 运行中」主色；展开后行内
-                        呼吸点/chip 自解释，但「加载更多」收起的运行会话仍不可见——
-                        visibleCut 内仍活跃才出徽标（点击直达该行） */}
+                    {/* 项目行活动徽标（2026-12-19 起）：阻塞=「N 待处理」warning，运行=
+                        「N 运行中」主色，计数=该项目下全部活跃会话（折叠/展开同一口径）。
+                        此前展开态只数「加载更多」收起的那部分——2026-12-31 用户报修
+                        「6 个会话在跑、展开后只显 1 运行中」：5 行呼吸点 + 「1 运行中」
+                        读起来像只跑了 1 个。点击直达优先不可见的那条（全可见则选第一条） */}
                     {(() => {
+                      const blocked = blockedOf(g.sessions);
+                      const running = runningOf(g.sessions);
                       const cut = isOpen(g) ? limitOf(projKey(g.path)) : 0;
-                      const hidden = g.sessions.slice(cut);
-                      const blocked = blockedOf(hidden);
-                      const running = runningOf(hidden);
+                      const firstHidden = (list: AgentSessionMeta[]) => list.find((s) => g.sessions.indexOf(s) >= cut) ?? list[0];
                       return (
                         <>
                           {blocked.length > 0 ? (
                             <BlockedBadge
                               count={blocked.length}
-                              onClick={() => openBlockedInProject(g, blocked[0])}
+                              onClick={() => openBlockedInProject(g, firstHidden(blocked))}
                               title={`${blocked.map((s) => `${s.title}（${blockedStatusText(s.status)}）`).join('\n')}`}
                             />
                           ) : null}
                           {running.length > 0 ? (
                             <RunBadge
                               count={running.length}
-                              onClick={() => goActiveInProject(g, running[0])}
+                              onClick={() => goActiveInProject(g, firstHidden(running))}
                               title={`${running.map((s) => `${s.title}（运行中）`).join('\n')}`}
                             />
                           ) : null}

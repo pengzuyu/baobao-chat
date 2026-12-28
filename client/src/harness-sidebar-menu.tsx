@@ -322,10 +322,12 @@ async function runAll(remount: () => void) {
 
   // S12 阻塞会话汇总（2026-12-10「某会话进入需要审批/选择没在会话列表展示」）：
   // 数据=phebs 项目 sess-p2a(waiting_permission) + 任务区第 7 条 sess-t7(waiting_clarify，
-  // 初始被「加载更多」收起)。①列表头总数 2 ②phebs 展开=项目行无徽标 ③折叠 phebs→
-  // 项目行出徽标，点徽标=展开+选中 sess-p2a ④任务区头出徽标，点徽标=放开到第 7 条并
-  // 选中 sess-t7 ⑤running/子任务并行不计入。先重挂列表（key 递增）清掉 S11 留下的
-  // 展开量与折叠态
+  // 初始被「加载更多」收起)。①列表头总数 2 ②phebs 展开=项目行出「1 待处理」
+  // （2026-12-31 改口径：项目行计数=该项目全部阻塞会话，与运行徽标同步；此前展开
+  // 态不出） ③折叠 phebs→徽标不变，点徽标=展开+选中 sess-p2a（徽标仍在：阻塞未解）
+  // ④任务区头出徽标（与 phebs 行徽标同文案，按位置区分：任务区头在 phebs 行之后），
+  // 点徽标=放开到第 7 条并选中 sess-t7 ⑤running/子任务并行不计入。先重挂列表
+  // （key 递增）清掉 S11 留下的展开量与折叠态
   await apply('all');
   remount();
   await sleep(500);
@@ -334,7 +336,7 @@ async function runAll(remount: () => void) {
   const badges0 = badge();
   const headText0 = badges0.map((b) => b.textContent).join('|');
   const phebsRow0 = dom.projectRows().find((r) => r.textContent?.includes('phebs'));
-  const phebsBadge0 = phebsRow0 ? badge(phebsRow0).length : -1;
+  const phebsBadge0 = phebsRow0 ? badge(phebsRow0).map((b) => b.textContent).join('') : '';
   // 折叠 phebs（点 SubMenu 标题）
   const phebsTitle = phebsRow0?.closest('.ant-menu-submenu-title') as HTMLElement | null;
   phebsTitle?.click();
@@ -344,26 +346,30 @@ async function runAll(remount: () => void) {
   const phebsBadgeText = phebsBadge1[0]?.textContent ?? '';
   phebsBadge1[0]?.click();
   await sleep(500);
-  const phebsReopened = !!dom.projectRows().find((r) => r.textContent?.includes('phebs')) && !badge(dom.projectRows().find((r) => r.textContent?.includes('phebs'))!).length;
+  const phebsRow2 = dom.projectRows().find((r) => r.textContent?.includes('phebs'));
+  const phebsReopened = !!phebsRow2 && !!dom.sessionRows().find((r) => r.textContent?.includes('OIDC'));
+  const phebsBadgeAfter = phebsRow2 ? badge(phebsRow2)[0]?.textContent ?? '' : '';
   const selAfterProject = calls.select[calls.select.length - 1];
-  // 任务区头徽标（列表头是总数「2 待处理」；日常区无阻塞不出——唯一的「1 待处理」即任务区头）
-  const taskHeadBadge = badge().find((b) => b.textContent === '1 待处理');
+  // 任务区头徽标：与 phebs 行徽标同文案「1 待处理」，按文档序取 phebs 行之后的那枚
+  const taskHeadBadge = badge().filter((b) => b.textContent === '1 待处理')[1];
   const t7VisibleBefore = !!dom.sessionRows().find((r) => r.textContent?.includes('任务会话 7'));
   taskHeadBadge?.click();
   await sleep(500);
   const t7VisibleAfter = !!dom.sessionRows().find((r) => r.textContent?.includes('任务会话 7'));
   const selAfterTask = calls.select[calls.select.length - 1];
   log(
-    `S12 阻塞汇总：列表头「2 待处理」 ${ok(headText0.startsWith('2 待处理'))} · phebs 展开无阻塞徽标 ${ok(phebsBadge0 === 0)} · 折叠后出徽标 ${ok(phebsBadgeText === '1 待处理')} · 点徽标展开+选中 ${ok(phebsReopened && selAfterProject === 'sess-p2a')} · 任务区头徽标 ${ok(!!taskHeadBadge)} · 点击放开第 7 条 ${ok(!t7VisibleBefore && t7VisibleAfter)} +选中 ${ok(selAfterTask === 'sess-t7')} ｜ badges=${headText0} sel=${selAfterProject},${selAfterTask}`,
+    `S12 阻塞汇总：列表头「2 待处理」 ${ok(headText0.startsWith('2 待处理'))} · phebs 展开出「1 待处理」 ${ok(phebsBadge0 === '1 待处理')} · 折叠后仍「1 待处理」 ${ok(phebsBadgeText === '1 待处理')} · 点徽标展开+选中 ${ok(phebsReopened && selAfterProject === 'sess-p2a')}（阻塞未解徽标留 ${ok(phebsBadgeAfter === '1 待处理')}） · 任务区头徽标 ${ok(!!taskHeadBadge)} · 点击放开第 7 条 ${ok(!t7VisibleBefore && t7VisibleAfter)} +选中 ${ok(selAfterTask === 'sess-t7')} ｜ badges=${headText0} sel=${selAfterProject},${selAfterTask}`,
   );
 
   // S13 项目活动徽标（2026-12-19「折叠了不知道哪个项目中有运行的会话」）：
   // 数据=phebs 组内 sess-p2b(running, updatedAt NOW-7H，第 8 条=「加载更多」之后，
   // 初始限 5 条不可见) + baobap 组 sess-p1a(running，组内第 1=展开可见)。
-  // ①列表头「1 运行中」主色徽标 ②baobap 展开=行内呼吸点自解释、无运行徽标
-  // ③baobap 折叠→「1 运行中」徽标，与阻塞徽标并排可辨 ④phebs 展开（sess-p2b
-  // 被「加载更多」收起）→ 仍出「1 运行中」 ⑤点 phebs 徽标=放开加载更多、
-  // sess-p2b 行可见且选中 ⑥运行徽标不混入阻塞计数（列表头两徽标并存）
+  // ①列表头「1 运行中」主色徽标 ②baobap 展开=行内呼吸点 + 「1 运行中」徽标并存
+  // （2026-12-31 改口径：项目行计数=该项目全部运行会话，不再只数看不见的——
+  // 用户报修「6 个在跑展开只显 1 运行中」） ③baobap 折叠→「1 运行中」徽标，
+  // 与阻塞徽标并排可辨 ④phebs 展开（sess-p2b 被「加载更多」收起）→ 仍出
+  // 「1 运行中」 ⑤点 phebs 徽标=放开加载更多、sess-p2b 行可见且选中（直达
+  // 优先不可见的那条） ⑥运行徽标不混入阻塞计数（列表头两徽标并存）
   await apply('all');
   remount();
   await sleep(500);
@@ -372,6 +378,8 @@ async function runAll(remount: () => void) {
   const runHead = runBadge().find((b) => b.textContent?.includes('运行中'));
   log(`S13a 全局运行徽标：列表头「1 运行中」 ${ok(runHead?.textContent === '1 运行中')} ｜ ${(runBadge().map((b) => b.textContent)).join(',')}`);
   const baoRow = dom.projectRows().find((r) => r.textContent?.includes('baobap-chat-plugin'));
+  const baoRunBadge0 = baoRow ? (baoRow.querySelector('[data-testid="agent-run-badge"]') as HTMLElement | null) : null;
+  log(`S13a2 baobap 展开（p1a 可见）：仍出「1 运行中」 ${ok(baoRunBadge0?.textContent === '1 运行中')} ｜ ${baoRunBadge0?.textContent ?? '无'}`);
   const baoTitle = baoRow?.closest('.ant-menu-submenu-title') as HTMLElement | null;
   baoTitle?.click(); // 折叠 baobap（组内 p1a 运行中原本可见）
   await sleep(500);
