@@ -64,17 +64,23 @@ helm upgrade --install bbc deploy/helm/bbc -n baobao-chat --create-namespace \
 kubectl -n baobao-chat rollout status deploy/bbc-app --timeout=300s
 ```
 
-## 步骤 6：冒烟 + 首管理员
+## 步骤 6：冒烟 + 首管理员## 步骤 6：冒烟 + 首超管（2026-12-31：管理员是身份不是账号，无共享 admin 号）
 
 ```sh
 curl http://<NODE_IP>:30808/healthz          # 200
 curl http://<NODE_IP>:30808/readyz           # 200（PG ping 通）
 curl http://<NODE_IP>:30808/api/v1/setup/status   # 空库=未初始化态
 
-# 首管理员（空库只能走 setup；桌面客户端连本环境即进向导，或直接）：
+# 一次性初始化凭证：app pod 启动日志里打印（或用 values.config.setupToken / BBC_SETUP_TOKEN 指定）
+kubectl -n baobao-chat logs deploy/bbc-app | grep -A2 "一次性初始化凭证"
+
+# 首超管 = 负责人的个人账号（空库只能走 setup；客户端连本环境即进向导，或直接）：
 curl -X POST http://<NODE_IP>:30808/api/v1/setup/bootstrap \
   -H 'Content-Type: application/json' \
-  -d '{"employee_no":"admin","display_name":"平台管理员","password":"<密码>"}'
+  -d '{"token":"<初始化凭证>","employee_no":"<你的工号>","display_name":"<你的姓名>","password":"<强密码>"}'
+
+# 已有用户的环境：部署配置指定超管（values.config.superAdminUids / BBC_SUPER_ADMIN_UIDS）
+# 或运维恢复通道：kubectl -n baobao-chat exec deploy/bbc-app -- bbc-server admin grant --uid <uid>
 ```
 
 ## 客户端指向

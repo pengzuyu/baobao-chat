@@ -36,6 +36,8 @@ export interface AdminUser {
   scopes: string[];
   /** 角色引用（服务端恒非 null 空数组；mock/旧响应兜 ?? []） */
   roles?: AdminUserRoleRef[];
+  /** 平台超级管理员（受保护身份，2026-12-31；非超管不下发） */
+  super_admin?: boolean;
 }
 
 /** 分页壳（cursor 翻页；next_cursor 空=到底） */

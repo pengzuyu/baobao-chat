@@ -21,6 +21,9 @@ data:
   BBC_OIDC_ISSUER: {{ .Values.config.oidcIssuer | default "" | quote }}
   # 对外可达基址（2026-12-01）：im_history 附件票据绝对化（Agent 直接下载）；空=Local 票据保持相对路径
   BBC_PUBLIC_BASE_URL: {{ .Values.config.publicBaseUrl | default "" | quote }}
+  # 平台超级管理员（2026-12-31：管理员是身份不是账号）——uid 逗号分隔 / 空库期初始化一次性凭证
+  BBC_SUPER_ADMIN_UIDS: {{ .Values.config.superAdminUids | default "" | quote }}
+  BBC_SETUP_TOKEN: {{ .Values.config.setupToken | default "" | quote }}
   BBC_REDIS_ADDR: {{ .Values.externalServices.redis.address | quote }}
   BBC_S3_ENDPOINT: {{ .Values.externalServices.s3.endpoint | quote }}
   BBC_S3_PUBLIC_ENDPOINT: {{ .Values.externalServices.s3.publicEndpoint | default "" | quote }}

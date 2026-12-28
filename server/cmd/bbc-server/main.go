@@ -99,11 +99,18 @@ func main() {
 			runMigrate()
 			return
 		case "admin":
-			if len(os.Args) > 2 && os.Args[2] == "bootstrap" {
-				runAdminBootstrap(os.Args[3:])
-				return
+			if len(os.Args) > 2 {
+				switch os.Args[2] {
+				case "bootstrap":
+					runAdminBootstrap(os.Args[3:])
+					return
+				case "grant":
+					runAdminGrant(os.Args[3:])
+					return
+				}
 			}
-			log.Fatal("用法: bbc-server admin bootstrap --admin-password <强密码> [--empno admin]")
+			log.Fatal("用法: bbc-server admin bootstrap --empno <工号> --admin-password <强密码> [--name <姓名>] | " +
+				"bbc-server admin grant --uid <uid> | --empno <工号>")
 		default:
 			log.Printf("忽略未识别参数 %q（--enable 拆分部署留待阶段三，当前单体全量启动）", os.Args[1])
 		}
@@ -163,8 +170,20 @@ func main() {
 	}
 	seedBuiltinRoles(roleStore)
 	backfillMemberRole(orgRepo, roleStore) // 存量账号补挂普通成员（无角色=无权限点，见函数注释）
+	// 平台超级管理员名单（BBC_SUPER_ADMIN_UIDS，uid 逗号分隔）：启动对账 + 登录对账，
+	// 有效权限点补 admin 通配（管理员是受保护身份不是角色；2026-12-31 拍板）
+	superAdminUids := superAdminConfig{uids: parseSuperAdminUIDS(envOr("BBC_SUPER_ADMIN_UIDS", ""))}
+	// 超管配置启动对账（幂等；配置内已建户的授予、移出配置的解除；无人超管只提示不 fallback）
+	reconcileSuperAdminsAtStartup(context.Background(), orgRepo, superAdminUids)
 	scopesOf := func(ctx context.Context, tenantID int64, userID string) ([]string, error) {
-		return roleStore.PermissionPointsOf(ctx, tenantID, userID)
+		perms, err := roleStore.PermissionPointsOf(ctx, tenantID, userID)
+		if err != nil {
+			return nil, err
+		}
+		if superAdminUids.ensureFor(ctx, orgRepo, tenantID, userID) {
+			perms = append(perms, "admin")
+		}
+		return perms, nil
 	}
 	orgMod := org.NewModule(orgRepo)
 	orgDeptScope := orgMod.DeptScopeAPI()
@@ -220,6 +239,10 @@ func main() {
 			// 自助注销（2026-12-19 批3）：开关/冷静期直读配置；标记/断链经闭包
 			o.SelfCancelEnabled = func() bool { return cfg.SelfCancelEnabled }
 			o.SelfCancelCooldown = cfg.SelfCancelCooldown
+			// 平台唯一启用中的超管不可自助注销（2026-12-31 最后超管守卫）
+			o.SelfCancelGuard = func(ctx context.Context, tenantID int64, userID string) error {
+				return guardLastSuperAdminCancel(ctx, orgRepo, tenantID, userID)
+			}
 			o.SelfCancelMarkPending = orgRepo.SetPendingCancel
 			o.SelfCancelBreakLinks = func(ctx context.Context, userID string) {
 				if selfCancelBreakLinks != nil {
@@ -473,10 +496,17 @@ func main() {
 	mux.HandleFunc("GET /api/v1/auth/users", handleAuthUserSearch(orgMod.DirectoryAPI()))
 
 	// setup 初始化向导（16 篇 §2.2 Web 化主通道）：空租户免认证引导首个管理员；
-	// 建户即关（租户内有任何用户 → bootstrap 永久 1014）。CLI bootstrap 降级为兜底
+	// 建户即关（租户内有任何用户 → bootstrap 永久 1014）。CLI bootstrap 降级为兜底。
+	// 2026-12-31：空库期需要一次性初始化凭证（日志打印/BBC_SETUP_TOKEN），
+	// 建的是「个人账号 + 平台超级管理员」（不再有默认 admin 共享号）。
 	setupGate := newSetupGate(pgPool)
+	var setupCred *setupCredential
+	if n, cerr := orgRepo.CountUsers(context.Background(), bbcpg.DefaultTenantID); cerr == nil && n == 0 {
+		setupCred = loadSetupCredential(os.Getenv)
+		setupCred.logBanner()
+	}
 	mux.HandleFunc("GET /api/v1/setup/status", handleSetupStatus(orgRepo))
-	mux.HandleFunc("POST /api/v1/setup/bootstrap", handleSetupBootstrap(orgRepo, roleStore, setupGate, cfg.MailDomain))
+	mux.HandleFunc("POST /api/v1/setup/bootstrap", handleSetupBootstrap(orgRepo, setupGate, setupCred, cfg.MailDomain))
 
 	// 公开配置快照（2026-11-26 邮箱后缀部署侧单源化）：预登录可读的最小部署期配置——
 	// 目前仅邮箱统一后缀。唯一权威源=cfg.MailDomain（helm config.mailDomain / compose
@@ -1024,6 +1054,16 @@ func main() {
 		OnUserStateChange: userState.Invalidate,
 		ScopesOf:          scopesOf,
 		AdminAccounts:     adminAccounts,
+		// 平台超级管理员（2026-12-31）：超管身份落库/总览/守卫与交接口令二次验证
+		ListSuperAdmins: func(ctx context.Context, tenantID int64) ([]orgapi.User, error) {
+			return orgRepo.ListSuperAdmins(ctx, tenantID)
+		},
+		CountActiveSuperAdmins: orgRepo.CountActiveSuperAdmins,
+		SetSuperAdmin:          orgRepo.SetSuperAdmin,
+		VerifyPassword: func(ctx context.Context, userID, password string) bool {
+			u, uerr := orgRepo.GetUser(ctx, userID)
+			return uerr == nil && u != nil && authservice.VerifyPassword(u.PasswordHash, password)
+		},
 		NotifyUser: func(tenantID int64, userID string, event string, payload map[string]any) {
 			hub.PushToUser(userID, gateway.NewPush(event, payload)) // perm.changed 单播（14 篇 §3.2）
 		},
@@ -1302,6 +1342,14 @@ func main() {
 	mux.Handle("GET /api/v1/admin/users/{id}/grants", requirePerm("admin:role:assign")(handleAdminListGrants(adminSvc)))
 	mux.Handle("POST /api/v1/admin/users/{id}/grants", requirePerm("admin:role:assign")(handleAdminGrantRole(adminSvc)))
 	mux.Handle("DELETE /api/v1/admin/grants/{gid}", requirePerm("admin:role:assign")(handleAdminRevokeRole(adminSvc)))
+	// 平台超级管理员与管理员管理（2026-12-31：管理员是身份不是账号）——
+	// 超管管理只对超管开放（requireSuperAdmin；非超管即使持 admin:* 也看不到/动不了）
+	requireSuperAdmin := adminGuard(func(ctx context.Context, uid string) bool {
+		return adminSvc.IsSuperAdmin(ctx, httpx.TenantID(ctx), uid)
+	}, "仅平台超级管理员可操作")
+	// 总览对任何管理员可读（无超管时页面顶部告警 + 恢复指引；变更操作均只开放给超管）
+	mux.Handle("GET /api/v1/admin/admins", requireAnyAdmin(handleAdminAdmins(adminSvc)))
+	mux.Handle("POST /api/v1/admin/super-admins/transfer", requireSuperAdmin(handleSuperAdminTransfer(adminSvc)))
 	// 平台公告（PAD-15）
 	mux.Handle("GET /api/v1/admin/notices", requirePerm("admin:notice:publish")(handleAdminListNotices(adminSvc)))
 	mux.Handle("POST /api/v1/admin/notices", requirePerm("admin:notice:publish")(handleAdminPublishNotice(adminSvc)))
@@ -1768,8 +1816,10 @@ func handleRefresh(svc authapi.AuthService) http.HandlerFunc {
 // 时间差，内部部署（compose/helm 内网）可接受——与 CLI bootstrap 同口径。
 
 type setupBootstrapReq struct {
-	EmployeeNo  string `json:"employee_no"`  // 缺省 admin
-	DisplayName string `json:"display_name"` // 缺省"平台管理员"
+	// Token 首次初始化一次性凭证（服务端日志打印/ BBC_SETUP_TOKEN；空库期有效）
+	Token       string `json:"token"`
+	EmployeeNo  string `json:"employee_no"`  // 必填（个人登录账号，不再默认 admin）
+	DisplayName string `json:"display_name"` // 必填（真名）
 	Password    string `json:"password"`
 }
 
@@ -1833,29 +1883,17 @@ func (g *setupGate) Lock(ctx context.Context) (func(), error) {
 	}, nil
 }
 
-// handleSetupBootstrap 建首个管理员（仅空租户可用）。与 CLI bootstrap 同链路：
-// 建户 → 挂内置「管理员」角色；前端成功后自动走 /auth/login 进系统。
+// handleSetupBootstrap 建首位平台超级管理员（仅空租户 + 一次性初始化凭证可用）。
+// 2026-12-31 拍板「管理员是身份不是账号」：建的是负责人的个人账号（工号/姓名必填，
+// 不再默认 admin/平台管理员），身份直接落 users.is_super_admin（来源 init）——
+// 不挂角色（超管有效权限点由 main.scopesOf 补 admin 通配）。前端成功后自动走 /auth/login。
 // 并发互斥：setupGate（进程内 + advisory lock）包住"空检查→建户"全程；
-// 同工号另有 UK(tenant,empno) 兜底
-func handleSetupBootstrap(orgs orgrepo.Repo, roles adminrepo.RoleRepo, gate *setupGate, mailDomain string) http.HandlerFunc {
+// 同工号另有 UK(tenant,empno) 兜底。
+func handleSetupBootstrap(orgs orgrepo.Repo, gate *setupGate, cred *setupCredential, mailDomain string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req setupBootstrapReq
 		if err := decodeJSON(r, &req); err != nil {
 			httpx.Fail(w, r, err)
-			return
-		}
-		if req.EmployeeNo == "" {
-			req.EmployeeNo = "admin"
-		}
-		if req.DisplayName == "" {
-			req.DisplayName = "平台管理员"
-		}
-		if len(req.EmployeeNo) > 64 || len(req.DisplayName) > 64 {
-			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "工号/姓名 ≤64 字"))
-			return
-		}
-		if len(req.Password) < 8 {
-			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "口令至少 8 位"))
 			return
 		}
 		ctx := r.Context()
@@ -1874,6 +1912,25 @@ func handleSetupBootstrap(orgs orgrepo.Repo, roles adminrepo.RoleRepo, gate *set
 			httpx.Fail(w, r, errx.New(errx.CodeAuthSetupDone, "系统已初始化，引导已关闭"))
 			return
 		}
+		// 一次性初始化凭证（空库期唯一入口：证明操作者是部署者，而不是先到的人）
+		if cred == nil || !cred.verify(req.Token) {
+			httpx.Fail(w, r, errx.New(errx.CodeAuthSetupTokenInvalid, "初始化凭证无效（凭证见服务端启动日志，或用环境变量 BBC_SETUP_TOKEN 指定）"))
+			return
+		}
+		req.EmployeeNo = strings.TrimSpace(req.EmployeeNo)
+		req.DisplayName = strings.TrimSpace(req.DisplayName)
+		if req.EmployeeNo == "" || req.DisplayName == "" {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "请填写姓名与个人登录账号（用自己的工号，不再建共享 admin 号）"))
+			return
+		}
+		if len(req.EmployeeNo) > 64 || len(req.DisplayName) > 64 {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "工号/姓名 ≤64 字"))
+			return
+		}
+		if len(req.Password) < 8 {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "口令至少 8 位"))
+			return
+		}
 		hash, err := authservice.HashPassword(req.Password)
 		if err != nil {
 			httpx.Fail(w, r, err)
@@ -1888,7 +1945,11 @@ func handleSetupBootstrap(orgs orgrepo.Repo, roles adminrepo.RoleRepo, gate *set
 			httpx.Fail(w, r, err)
 			return
 		}
-		grantAdminRole(ctx, roles, created.ID) // uid=UUIDv7 串
+		// 首位平台超级管理员（来源 init；受保护身份，不挂角色）
+		if err := orgs.SetSuperAdmin(ctx, bbcpg.DefaultTenantID, created.ID, true, orgapi.SuperAdminSourceInit); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
 		httpx.OK(w, r, map[string]any{"uid": created.ID, "employee_no": req.EmployeeNo})
 	}
 }
@@ -3205,18 +3266,25 @@ func runMigrate() {
 	log.Printf("migrate: 迁移完成（注册表 %d 个版本，已应用项幂等跳过）", len(migrations.List))
 }
 
-// runAdminBootstrap 内置平台管理员引导（16 篇 §2.2；init/01-init.sh 与 helm NOTES
-// 引用的命令）。口令仅经 flag/环境注入，不落盘不落日志；幂等：工号已存在则拒绝
-// 重复建户、不重置口令（重置走管理端）。RBAC 阶段二：建户后自动授予内置
-// 「管理员」角色——登录即得 admin:* 全集，无需配置白名单；BBC_ADMIN_ACCOUNTS
-// 降级为应急通道（角色链路失效时救砖用）。
+// runAdminBootstrap 兜底通道建首位平台超级管理员（16 篇 §2.2；init/01-init.sh 与 helm
+// NOTES 引用的命令；主通道是客户端 /setup 初始化向导）。
+// 2026-12-31 拍板「管理员是身份不是账号」：
+//   - --empno 必填（不再默认 admin 共享号）；--name 缺省用 empno；
+//   - 建户后直接落 is_super_admin（来源 cli）——不挂角色（超管有效权限点由 scopesOf 补 admin 通配）；
+//   - 口令仅经 flag/环境注入，不落盘不落日志；幂等：工号已存在则拒绝重复建户、不重置口令。
 func runAdminBootstrap(args []string) {
 	fs := flag.NewFlagSet("admin bootstrap", flag.ContinueOnError)
 	password := fs.String("admin-password", os.Getenv("BBC_ADMIN_BOOTSTRAP_PASSWORD"),
 		"管理员口令（优先经 KMS 注入；兜底读 BBC_ADMIN_BOOTSTRAP_PASSWORD）")
-	empno := fs.String("empno", "admin", "管理员工号")
-	if err := fs.Parse(args); err != nil || *password == "" {
-		log.Fatal("用法: bbc-server admin bootstrap --admin-password <强密码> [--empno admin]")
+	empno := fs.String("empno", "", "首位超级管理员的个人工号（必填，不再默认 admin）")
+	name := fs.String("name", "", "姓名（缺省用工号）")
+	if err := fs.Parse(args); err != nil || *password == "" || strings.TrimSpace(*empno) == "" {
+		log.Fatal("用法: bbc-server admin bootstrap --empno <工号> --admin-password <强密码> [--name <姓名>]")
+	}
+	*empno = strings.TrimSpace(*empno)
+	*name = strings.TrimSpace(*name)
+	if *name == "" {
+		*name = *empno
 	}
 	cfg := config.Load()
 	if cfg.DBDSN == "" {
@@ -3234,7 +3302,7 @@ func runAdminBootstrap(args []string) {
 	ctx := context.Background()
 	if u, err := repo.GetUserByLogin(ctx, 1, *empno); err == nil && u != nil {
 		log.Fatalf("admin bootstrap: 工号 %s 已存在（uid=%s）——不重复建户、不重置口令；"+
-			"如需重置请走管理端", *empno, u.ID)
+			"要让该账号成为超级管理员请用 bbc-server admin grant --empno %s；重置口令请走管理端", *empno, u.ID, *empno)
 	}
 	hash, err := authservice.HashPassword(*password)
 	if err != nil {
@@ -3242,30 +3310,73 @@ func runAdminBootstrap(args []string) {
 	}
 	created, err := repo.CreateUser(ctx, orgapi.User{
 		TenantID: 1, Type: orgapi.UserTypeHuman, EmployeeNo: *empno,
-		DisplayName: "平台管理员", Email: *empno + "@" + cfg.MailDomain,
+		DisplayName: *name, Email: *empno + "@" + cfg.MailDomain,
 		PasswordHash: hash, Status: orgapi.UserStatusActive,
 	})
 	if err != nil {
 		log.Fatalf("admin bootstrap: 建户失败: %v", err)
 	}
-	// 鸡生蛋收口：自动挂「管理员」内置角色（先幂等种子再按名查找授权）
-	roleStore := adminrepo.NewPostgresRoles(pool)
-	seedBuiltinRoles(roleStore)
-	grantAdminRole(ctx, roleStore, created.ID)
-	log.Printf("admin bootstrap: 管理员就绪（uid=%s 工号=%s 租户=1，已授予内置「管理员」角色）。"+
-		"BBC_ADMIN_ACCOUNTS 白名单仅为应急通道，默认无需配置", created.ID, *empno)
+	if err := repo.SetSuperAdmin(ctx, 1, created.ID, true, orgapi.SuperAdminSourceCLI); err != nil {
+		log.Fatalf("admin bootstrap: 超管身份落库失败: %v", err)
+	}
+	log.Printf("admin bootstrap: 平台超级管理员就绪（uid=%s 工号=%s 姓名=%s，来源=cli）。"+
+		"日常管理请用个人账号登录（管理→管理员管理），不需要共享 admin 号；"+
+		"BBC_ADMIN_ACCOUNTS 白名单仅为应急通道，默认无需配置", created.ID, *empno, *name)
+}
+
+// runAdminGrant 运维恢复通道：把已有启用中的账号提为平台超级管理员（幂等；不建户、
+// 不碰口令）。用于唯一超管离职/丢口令后的恢复，也用于存量系统从共享 admin 账号
+// 迁到个人账号（授权后自己在管理端接管，再禁用旧 admin）。
+// 用法：bbc-server admin grant --uid <uid> | --empno <工号>（二选一）。
+func runAdminGrant(args []string) {
+	fs := flag.NewFlagSet("admin grant", flag.ContinueOnError)
+	uid := fs.String("uid", "", "目标用户 uid（UUIDv7 串，推荐）")
+	empno := fs.String("empno", "", "目标用户工号（与 --uid 二选一）")
+	if err := fs.Parse(args); err != nil || (*uid == "" && *empno == "") || (*uid != "" && *empno != "") {
+		log.Fatal("用法: bbc-server admin grant --uid <uid> | --empno <工号>（二选一）")
+	}
+	cfg := config.Load()
+	if cfg.DBDSN == "" {
+		log.Fatal("admin grant: 需设置 BBC_DB_DSN（超管身份持久化于 PG）")
+	}
+	pool, err := bbcpg.New(context.Background(), cfg.DBDSN)
+	if err != nil {
+		log.Fatalf("admin grant: PG 连接失败: %v", err)
+	}
+	defer pool.Close()
+	if err := bbcpg.Migrate(context.Background(), pool); err != nil {
+		log.Fatalf("admin grant: 迁移失败: %v", err)
+	}
+	repo := orgrepo.NewPostgres(pool)
+	ctx := context.Background()
+	var u *orgapi.User
+	if *uid != "" {
+		u, err = repo.GetUser(ctx, strings.TrimSpace(*uid))
+	} else {
+		u, err = repo.GetUserByLogin(ctx, 1, strings.TrimSpace(*empno))
+	}
+	if err != nil || u == nil {
+		log.Fatalf("admin grant: 未找到目标用户（--uid 看登录返回体 uid / --empno 用登录工号）: %v", err)
+	}
+	if u.Status != orgapi.UserStatusActive {
+		log.Fatalf("admin grant: 用户当前未启用（status=%d）——请先在管理端启用/恢复后再提权", u.Status)
+	}
+	if u.IsSuperAdmin {
+		log.Printf("admin grant: %s（uid=%s）已是超级管理员（来源=%s），无需重复授予", u.EmployeeNo, u.ID, u.SuperAdminSource)
+		return
+	}
+	if err := repo.SetSuperAdmin(ctx, u.TenantID, u.ID, true, orgapi.SuperAdminSourceCLI); err != nil {
+		log.Fatalf("admin grant: 超管身份落库失败: %v", err)
+	}
+	log.Printf("admin grant: 已授予平台超级管理员（uid=%s 工号=%s 姓名=%s，来源=cli 运维恢复）",
+		u.ID, u.EmployeeNo, u.DisplayName)
 }
 
 // 内置角色名（seedBuiltinRoles 种子与默认授权同源；改名需两处同步）
 const (
-	builtinRoleAdmin  = "管理员"
+	builtinRoleAdmin  = adminservice.DefaultAdminRoleName
 	builtinRoleMember = "普通成员"
 )
-
-// grantAdminRole 给用户挂内置「管理员」角色（/setup 向导与 bootstrap 首超管；幂等）
-func grantAdminRole(ctx context.Context, store adminrepo.RoleRepo, userID string) {
-	grantBuiltinRole(ctx, store, userID, builtinRoleAdmin)
-}
 
 // grantBuiltinRole 按名给用户挂内置角色（幂等：重复授权静默；找不到角色/读取失败只告警，
 // 不阻断建号或启动——降级走管理端手动授权）。角色链路的一切默认授权都走这里，

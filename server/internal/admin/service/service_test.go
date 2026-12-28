@@ -659,12 +659,12 @@ func TestCreateUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 角色取 fixture 实际分配的 ID（内存仓储 nextID 分配，勿写死）
-	roleList, err := svc.ListRoles(ctx, 1)
-	if err != nil || len(roleList) == 0 {
-		t.Fatalf("fixture 应内置角色: %v", err)
+	// 角色取非管理员级（含 admin 通配的角色只允许超管授/收），经 CreateRole 建一条业务角色
+	role, err := svc.CreateRole(ctx, 1, "op", "运营", "业务角色", []string{"admin:user:manage"})
+	if err != nil {
+		t.Fatalf("建业务角色失败: %v", err)
 	}
-	u, err := svc.CreateUser(ctx, 1, "", adminapi.CreateUserReq{DisplayName: "王五", DeptID: dept.ID, RoleID: roleList[0].ID})
+	u, err := svc.CreateUser(ctx, 1, "", adminapi.CreateUserReq{DisplayName: "王五", DeptID: dept.ID, RoleID: role.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,8 +683,8 @@ func TestCreateUser(t *testing.T) {
 		t.Fatalf("应挂技术部并标主部门: %+v err=%v", depts, err)
 	}
 	grants, err := svc.ListUserGrants(ctx, 1, u.ID)
-	if err != nil || len(grants) != 1 || grants[0].RoleID != roleList[0].ID {
-		t.Fatalf("应授予内置角色: %+v err=%v", grants, err)
+	if err != nil || len(grants) != 1 || grants[0].RoleID != role.ID {
+		t.Fatalf("应授予指定角色: %+v err=%v", grants, err)
 	}
 	// 显式工号撞号
 	if _, err := svc.CreateUser(ctx, 1, "", adminapi.CreateUserReq{EmployeeNo: "wangwu", DisplayName: "王五2"}); err == nil {

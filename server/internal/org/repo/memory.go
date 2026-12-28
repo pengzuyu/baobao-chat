@@ -51,6 +51,10 @@ type Repo interface {
 	ExpirePendingCancels(ctx context.Context) ([]string, error)
 	// SetPassword 改密+清首登标志（D11；hash 由 auth 域闭包生成）
 	SetPassword(ctx context.Context, tenantID int64, userID string, passwordHash string) error
+	// ── 平台超级管理员身份（orgapi.SuperAdminStore；2026-12-31）──
+	SetSuperAdmin(ctx context.Context, tenantID int64, userID string, on bool, source string) error
+	ListSuperAdmins(ctx context.Context, tenantID int64) ([]orgapi.User, error)
+	CountActiveSuperAdmins(ctx context.Context, tenantID int64) (int64, error)
 
 	// ── user_dept 最小读写（03 §5；写侧管理面随 PAD-07 交接阶段二——
 	// 本组方法供 ACL dept 展开/resource_acl 判定链接线）──
@@ -75,7 +79,7 @@ type Memory struct {
 	deptSeq int64
 
 	udMu      sync.RWMutex
-	userDept  map[udKey]bool  // (userID,deptID) → isPrimary 由另一 map 承载
+	userDept  map[udKey]bool   // (userID,deptID) → isPrimary 由另一 map 承载
 	udPrimary map[string]int64 // userID → primary deptID
 }
 
@@ -497,4 +501,48 @@ func (m *Memory) SetPassword(_ context.Context, _ int64, userID string, password
 	u.PasswordHash = passwordHash
 	u.MustChangePassword = false
 	return nil
+}
+
+// SetSuperAdmin 设置/解除平台超级管理员身份（source: init|config|cli|transfer；off 落空）
+func (m *Memory) SetSuperAdmin(_ context.Context, tenantID int64, userID string, on bool, source string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u, ok := m.byID[userID]
+	if !ok || (tenantID != 0 && u.TenantID != tenantID) {
+		return orgapi.ErrUserNotFound
+	}
+	u.IsSuperAdmin = on
+	if on {
+		u.SuperAdminSource = source
+	} else {
+		u.SuperAdminSource = ""
+	}
+	return nil
+}
+
+// ListSuperAdmins 当前超级管理员行（含禁用/注销态；id 升序）
+func (m *Memory) ListSuperAdmins(_ context.Context, tenantID int64) ([]orgapi.User, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []orgapi.User{}
+	for _, u := range m.byID {
+		if u.TenantID == tenantID && u.IsSuperAdmin {
+			out = append(out, *u)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// CountActiveSuperAdmins 启用中的超级管理员数（最后超管守卫基准）
+func (m *Memory) CountActiveSuperAdmins(_ context.Context, tenantID int64) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var n int64
+	for _, u := range m.byID {
+		if u.TenantID == tenantID && u.IsSuperAdmin && u.Status == orgapi.UserStatusActive {
+			n++
+		}
+	}
+	return n, nil
 }

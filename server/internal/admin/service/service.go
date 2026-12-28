@@ -64,6 +64,16 @@ type Options struct {
 	// 授权/收回/角色权限变更后发 perm.changed，端侧重拉权限摘要即时收窄导航（03 篇 §4）。
 	NotifyUser func(tenantID int64, userID string, event string, payload map[string]any)
 
+	// ── 平台超级管理员（2026-12-31：管理员是身份不是账号）──
+	// ListSuperAdmins 当前超管行（main 注 orgRepo.ListSuperAdmins；nil=未装配 → 总览空）
+	ListSuperAdmins func(ctx context.Context, tenantID int64) ([]orgapi.User, error)
+	// CountActiveSuperAdmins 启用中超管数（最后超管守卫基准；main 注 orgRepo；nil=不拦）
+	CountActiveSuperAdmins func(ctx context.Context, tenantID int64) (int64, error)
+	// SetSuperAdmin 超管身份落库（main 注 orgRepo.SetSuperAdmin；nil=交接拒绝）
+	SetSuperAdmin func(ctx context.Context, tenantID int64, userID string, on bool, source string) error
+	// VerifyPassword 当前用户口令二次验证（超管交接用；main 注 auth 域哈希校验；nil=拒）
+	VerifyPassword func(ctx context.Context, userID, password string) bool
+
 	// BroadcastNotice 公告广播闭包（PAD-15；main 注入=message 域 BroadcastNotice
 	// + org 活跃用户清单；nil=仅存档不广播——联调形态）
 	BroadcastNotice func(ctx context.Context, tenantID int64, title, digest string) int
@@ -112,15 +122,22 @@ func (o *Options) fillDefaults() {
 // seedBuiltinRoles，默认授权在本文件 grantDefaultRole）
 const DefaultMemberRoleName = "普通成员"
 
+// DefaultAdminRoleName 内置「管理员」角色名（种子在 main.go seedBuiltinRoles；授受此角色
+// 须为超管——含 admin 通配的角色不开放给普通管理员互授，防管理员自提/互提）
+const DefaultAdminRoleName = "管理员"
+
+// wildcardAdminPerm 管理员级通配权限点（角色权限含它 = 管理员级角色，只有超管可授/收）
+const wildcardAdminPerm = "admin"
+
 // Service 实现 adminapi.AdminService
 type Service struct {
-	users   orgapi.UserAdminReader // org 域（列表/计数/状态）+ UserReader（名称/判定）
-	same    orgapi.UserReader
-	store   adminrepo.Repo
-	roles   adminrepo.RoleRepo   // 角色管理（PAD-08；nil=未装配）
-	notices adminrepo.NoticeRepo // 平台公告（PAD-15；nil=未装配）
+	users        orgapi.UserAdminReader // org 域（列表/计数/状态）+ UserReader（名称/判定）
+	same         orgapi.UserReader
+	store        adminrepo.Repo
+	roles        adminrepo.RoleRepo       // 角色管理（PAD-08；nil=未装配）
+	notices      adminrepo.NoticeRepo     // 平台公告（PAD-15；nil=未装配）
 	toolPolicies adminrepo.ToolPolicyRepo // Agent 工具策略（D7；nil=未装配→快照恒 default）
-	opts    Options
+	opts         Options
 
 	agentKill   bool // Agent 平台总闸（PAD-14；内存态——持久化随策略域阶段二，登记）
 	agentKillMu sync.Mutex
@@ -221,6 +238,156 @@ func (s *Service) MyPermPoints(ctx context.Context, tenantID int64, userID strin
 	return s.effectiveScopesOf(ctx, u), nil
 }
 
+/* ── 平台超级管理员（2026-12-31 拍板：管理员是身份不是账号） ── */
+
+// IsSuperAdmin 是否平台超管（requireSuperAdmin 守卫消费）
+func (s *Service) IsSuperAdmin(ctx context.Context, tenantID int64, userID string) bool {
+	u, err := s.same.GetUser(ctx, userID)
+	return err == nil && u != nil && u.TenantID == tenantID && u.IsSuperAdmin
+}
+
+// AdminsOverview 管理员总览：超管（来源可追溯）+ 持有内置「管理员」角色的授权行。
+// 未装配超管闭包时只返回普通管理员（单测/降级形态）。
+func (s *Service) AdminsOverview(ctx context.Context, tenantID int64) (*adminapi.AdminsOverview, error) {
+	out := &adminapi.AdminsOverview{SuperAdmins: []adminapi.SuperAdminDTO{}, Admins: []adminapi.AdminEntryDTO{}}
+	if s.opts.ListSuperAdmins != nil {
+		if users, err := s.opts.ListSuperAdmins(ctx, tenantID); err == nil {
+			for _, u := range users {
+				out.SuperAdmins = append(out.SuperAdmins, adminapi.SuperAdminDTO{
+					UserID: u.ID, EmployeeNo: u.EmployeeNo, DisplayName: u.DisplayName,
+					Source: u.SuperAdminSource, Status: u.Status,
+					ConfigLocked: u.SuperAdminSource == orgapi.SuperAdminSourceConfig,
+				})
+			}
+		}
+	}
+	if s.roles != nil {
+		if roleID, ok := s.builtinRoleID(ctx, tenantID, DefaultAdminRoleName); ok {
+			if ids, err := s.roles.UserIDsOfRole(ctx, tenantID, roleID); err == nil {
+				for _, uid := range ids {
+					u, uerr := s.same.GetUser(ctx, uid)
+					if uerr != nil || u == nil {
+						continue
+					}
+					grants, gerr := s.roles.ListUserRoles(ctx, tenantID, uid)
+					if gerr != nil {
+						continue
+					}
+					for _, g := range grants {
+						if g.RoleID != roleID {
+							continue
+						}
+						out.Admins = append(out.Admins, adminapi.AdminEntryDTO{
+							UserID: uid, EmployeeNo: u.EmployeeNo, DisplayName: u.DisplayName,
+							GrantID: strconv.FormatInt(g.ID, 10), RoleID: strconv.FormatInt(g.RoleID, 10), RoleName: g.RoleName,
+						})
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// builtinRoleID 按名取角色 id（管理员级角色定位）
+func (s *Service) builtinRoleID(ctx context.Context, tenantID int64, name string) (int64, bool) {
+	if s.roles == nil {
+		return 0, false
+	}
+	roles, err := s.roles.ListRoles(ctx, tenantID)
+	if err != nil {
+		return 0, false
+	}
+	for _, r := range roles {
+		if r.Name == name {
+			return r.ID, true
+		}
+	}
+	return 0, false
+}
+
+// hasWildcardAdmin 角色是否管理员级（权限含 admin 通配）——管理员级角色只允许超管授/收
+func hasWildcardAdmin(permissions []string) bool {
+	for _, p := range permissions {
+		if p == wildcardAdminPerm {
+			return true
+		}
+	}
+	return false
+}
+
+// guardAdminRoleAssign 管理员级角色（含 admin 通配）的授/收须超管操作（防管理员互授/自提）
+func (s *Service) guardAdminRoleAssign(ctx context.Context, tenantID int64, operatorID string, role adminrepo.Role, verb string) error {
+	if !hasWildcardAdmin(role.Permissions) {
+		return nil
+	}
+	if operatorID != "" {
+		if op, err := s.same.GetUser(ctx, operatorID); err == nil && op != nil && op.TenantID == tenantID && op.IsSuperAdmin {
+			return nil
+		}
+	}
+	return errx.New(errx.CodePermPointDenied, "仅超级管理员可"+verb+"管理员级角色（含 admin 权限点）")
+}
+
+// guardLastSuperAdmin 最后一个启用中的超管不可被禁用/删除（防锁死；无超管可回归 CLI 恢复）
+func (s *Service) guardLastSuperAdmin(ctx context.Context, tenantID int64, target *orgapi.User, action string) error {
+	if target == nil || !target.IsSuperAdmin || target.Status != orgapi.UserStatusActive || s.opts.CountActiveSuperAdmins == nil {
+		return nil
+	}
+	n, err := s.opts.CountActiveSuperAdmins(ctx, tenantID)
+	if err != nil {
+		return s.internal("超管计数失败")
+	}
+	if n <= 1 {
+		return errx.New(errx.CodeBadRequest, "该用户是平台唯一启用的超级管理员，不可"+action+"；请先完成超管交接")
+	}
+	return nil
+}
+
+// TransferSuperAdmin 超管交接：口令二次验证 → 原子转移（原超管降为普通成员，目标成为
+// 新超管，来源=transfer）。配置指定的超管（config）后台不可转移——由部署配置调整。
+func (s *Service) TransferSuperAdmin(ctx context.Context, tenantID int64, operatorID, toUserID, password string) error {
+	if s.opts.SetSuperAdmin == nil {
+		return s.internal("超管身份通道未装配")
+	}
+	op, err := s.same.GetUser(ctx, operatorID)
+	if err != nil || op == nil || op.TenantID != tenantID || !op.IsSuperAdmin {
+		return errx.New(errx.CodePermPointDenied, "仅超级管理员可交接超管身份")
+	}
+	if op.SuperAdminSource == orgapi.SuperAdminSourceConfig {
+		return errx.New(errx.CodeBadRequest, "当前超管由部署配置指定（BBC_SUPER_ADMIN_UIDS），请在部署配置中调整")
+	}
+	if toUserID == "" || toUserID == operatorID {
+		return errx.New(errx.CodeBadRequest, "请选择另一位启用中的成员作为新超级管理员")
+	}
+	if password == "" {
+		return errx.New(errx.CodeBadRequest, "请输入当前账号口令以确认交接")
+	}
+	if s.opts.VerifyPassword == nil || !s.opts.VerifyPassword(ctx, operatorID, password) {
+		return errx.New(errx.CodeAuthPasswordWrong, "口令错误")
+	}
+	to, err := s.same.GetUser(ctx, toUserID)
+	if err != nil || to == nil || to.TenantID != tenantID {
+		return errx.New(errx.CodeBadRequest, "目标成员不存在")
+	}
+	if to.Status != orgapi.UserStatusActive {
+		return errx.New(errx.CodeBadRequest, "仅启用中的成员可接任超级管理员")
+	}
+	prevSource := op.SuperAdminSource
+	if err := s.opts.SetSuperAdmin(ctx, tenantID, operatorID, false, ""); err != nil {
+		return s.internal("超管交接失败")
+	}
+	if err := s.opts.SetSuperAdmin(ctx, tenantID, toUserID, true, orgapi.SuperAdminSourceTransfer); err != nil {
+		_ = s.opts.SetSuperAdmin(ctx, tenantID, operatorID, true, prevSource) // best-effort 回滚
+		return s.internal("超管交接失败")
+	}
+	s.notifyPermChanged(tenantID, operatorID)
+	s.notifyPermChanged(tenantID, toUserID)
+	_ = s.audit(ctx, tenantID, operatorID, "superadmin.transfer", "user:"+toUserID,
+		map[string]any{"from_user_id": operatorID, "to_user_id": toUserID, "to_employee_no": to.EmployeeNo})
+	return nil
+}
+
 // ── 仪表盘 ──
 
 // Dashboard 六指标聚合 + 近 7 日 AI tokens 趋势（指标源缺失时该指标为 0——
@@ -278,7 +445,7 @@ func (s *Service) ListUsers(ctx context.Context, tenantID int64, keyword string,
 	page := &adminapi.UserPage{Items: make([]adminapi.AdminUser, 0, len(users)), HasMore: hasMore}
 	for _, u := range users {
 		au := toAdminUser(u)
-		au.Scopes = s.effectiveScopesOf(ctx, &u) // RBAC 聚合口径（管理端不再恒空）
+		au.Scopes = s.effectiveScopesOf(ctx, &u)      // RBAC 聚合口径（管理端不再恒空）
 		au.Roles = s.rolesOfUser(ctx, tenantID, u.ID) // 角色列展示（2026-11-18）
 		page.Items = append(page.Items, au)
 		page.NextCursor = u.ID // uuid 串直通（时间有序，翻页语义不变）
@@ -303,6 +470,11 @@ func (s *Service) SetUserStatus(ctx context.Context, tenantID int64, operatorID,
 		return nil, errx.New(errx.CodeNotFound, "用户不存在")
 	}
 	already := u.Status == status
+	if !already && status == orgapi.UserStatusDisabled {
+		if err := s.guardLastSuperAdmin(ctx, tenantID, u, "禁用"); err != nil {
+			return nil, err
+		}
+	}
 	if !already {
 		if err := s.users.SetUserStatus(ctx, targetUserID, status); err != nil {
 			return nil, errx.From(err)
@@ -364,6 +536,9 @@ func (s *Service) DeleteUser(ctx context.Context, tenantID int64, operatorID, ta
 		after := *u
 		out := toAdminUser(after)
 		return &out, nil // 幂等：已终态
+	}
+	if err := s.guardLastSuperAdmin(ctx, tenantID, u, "删除"); err != nil {
+		return nil, err
 	}
 	// 前置 1：禁用满 N 天
 	hold := time.Duration(s.opts.DeleteHoldDays) * 24 * time.Hour
@@ -514,10 +689,10 @@ func defaultAgentPolicy() map[string]any {
 func (s *Service) AgentPolicy(ctx context.Context, tenantID int64) (*adminapi.AgentPolicySnapshot, error) {
 	policy := defaultAgentPolicy()
 	snap := &adminapi.AgentPolicySnapshot{
-		Version: 1,
+		Version:   1,
 		UpdatedAt: s.opts.Now().UTC().Format(time.RFC3339),
-		Source:  "default",
-		Policy:  policy,
+		Source:    "default",
+		Policy:    policy,
 	}
 	if s.toolPolicies == nil {
 		return snap, nil
@@ -764,6 +939,7 @@ func toAdminUser(u orgapi.User) adminapi.AdminUser {
 	out := adminapi.AdminUser{
 		ID: u.ID, EmployeeNo: u.EmployeeNo,
 		DisplayName: u.DisplayName, Email: u.Email, Status: u.Status, Scopes: nonNilScopes(u.Scopes),
+		SuperAdmin: u.IsSuperAdmin,
 	}
 	if !u.DisabledAt.IsZero() && u.DisabledAt.After(time.Unix(0, 0)) {
 		out.DisabledAt = u.DisabledAt.UTC().Format(time.RFC3339)
@@ -936,6 +1112,9 @@ func (s *Service) GrantRole(ctx context.Context, tenantID int64, operatorID, use
 		for _, r := range roles {
 			if r.ID == roleID {
 				found = true
+				if gerr := s.guardAdminRoleAssign(ctx, tenantID, operatorID, r, "授予"); gerr != nil {
+					return gerr
+				}
 				break
 			}
 		}
@@ -984,6 +1163,17 @@ func (s *Service) RevokeRole(ctx context.Context, tenantID int64, operatorID str
 	g, err := s.roles.GetUserRole(ctx, tenantID, grantID) // 先定位受影响用户（删除后不可查）
 	if err != nil {
 		return errx.New(errx.CodeBadRequest, "授权记录不存在")
+	}
+	// 管理员级角色（含 admin 通配）的收回同须超管（与授予对称）
+	if roles, rerr := s.roles.ListRoles(ctx, tenantID); rerr == nil {
+		for _, r := range roles {
+			if r.ID == g.RoleID {
+				if gerr := s.guardAdminRoleAssign(ctx, tenantID, operatorID, r, "收回"); gerr != nil {
+					return gerr
+				}
+				break
+			}
+		}
 	}
 	if err := s.roles.DeleteUserRole(ctx, tenantID, grantID); err != nil {
 		return errx.New(errx.CodeBadRequest, "授权记录不存在")
@@ -1131,8 +1321,8 @@ func (s *Service) BatchImportUsers(ctx context.Context, tenantID int64, operator
 				TenantID: tenantID, Type: orgapi.UserTypeHuman, EmployeeNo: empno,
 				DisplayName: row.Name, Email: email,
 				PasswordHash: hash, Status: orgapi.UserStatusActive,
-				Scopes: []string{"im:message:send"}, // 新用户基础权限（角色化随 RBAC 收口）
-				MustChangePassword: true,            // D11：初始口令=工号+!BBC，首登强制改密
+				Scopes:             []string{"im:message:send"}, // 新用户基础权限（角色化随 RBAC 收口）
+				MustChangePassword: true,                        // D11：初始口令=工号+!BBC，首登强制改密
 			})
 			if cerr != nil {
 				row.Reason = "创建失败：" + cerr.Error()
@@ -1247,7 +1437,7 @@ func (s *Service) CreateUser(ctx context.Context, tenantID int64, operatorID str
 		TenantID: tenantID, Type: orgapi.UserTypeHuman, EmployeeNo: empno,
 		DisplayName: name, Email: strings.TrimSpace(req.Email),
 		PasswordHash: hash, Status: orgapi.UserStatusActive,
-		Scopes:            []string{"im:message:send"}, // 与导入同口径（角色化随 RBAC 收口）
+		Scopes:             []string{"im:message:send"}, // 与导入同口径（角色化随 RBAC 收口）
 		MustChangePassword: true,
 	})
 	if cerr != nil {

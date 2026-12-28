@@ -60,6 +60,9 @@ x-bbc-env: &bbc-env
   BBC_BRAND_NAME: ${BBC_BRAND_NAME:-BaobaoChat}
   BBC_DEEP_LINK_SCHEME: ${BBC_DEEP_LINK_SCHEME:-bbc}
   BBC_MAIL_DOMAIN: ${BBC_MAIL_DOMAIN:-bbc.io}   # 邮箱统一后缀（首超管+单建/导入/注册+mail 懒开户；唯一权威源——前端经 /config/public 运行时取；2026-11-26 brand.json mail_domain 字段退役）
+  # 平台超级管理员（2026-12-31）：uid 逗号分隔 / 空库期初始化一次性凭证
+  BBC_SUPER_ADMIN_UIDS: ${BBC_SUPER_ADMIN_UIDS:-}
+  BBC_SETUP_TOKEN: ${BBC_SETUP_TOKEN:-}
   BBC_UPDATER_PUBKEY: ${BBC_UPDATER_PUBKEY:-}   # updater minisign 公钥（register 验签；与 tauri.conf.json pubkey 同值）
 
 services:

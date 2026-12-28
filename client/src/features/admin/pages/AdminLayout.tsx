@@ -14,6 +14,7 @@ import {
   BookOpen,
   Bot,
   CalendarDays,
+  Crown,
   Download,
   Gauge,
   KeyRound,
@@ -35,6 +36,7 @@ const TABS = [
   // 2026-11-12 用户裁决：用户+组织合并为「组织用户」通讯录页（组织树上直接开人）
   { to: '/admin/org', icon: Network, label: '组织用户' },
   { to: '/admin/roles', icon: UserCog, label: '角色' },
+  { to: '/admin/admins', icon: Crown, label: '管理员管理' },
   { to: '/admin/notices', icon: Megaphone, label: '公告' },
   { to: '/admin/calendar', icon: CalendarDays, label: '工作日日历' },
   { to: '/admin/agent', icon: Bot, label: 'Agent' },

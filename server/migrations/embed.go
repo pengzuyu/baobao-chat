@@ -78,6 +78,9 @@ var integrationSourceNameSQL string
 //go:embed 0020_integration_pref_actions.sql
 var integrationPrefActionsSQL string
 
+//go:embed 0021_super_admin.sql
+var superAdminSQL string
+
 // List 全量迁移（顺序 = 切片序 = 版本序）；新增迁移向后追加，禁止插入/修改已发布项。
 var List = []Migration{
 	{Version: 1, Name: "0001_init", Probe: "public.users", SQL: baselineSQL},
@@ -100,4 +103,5 @@ var List = []Migration{
 	{Version: 18, Name: "0018_integration_pref_source", Probe: "", SQL: integrationPrefSourceSQL},
 	{Version: 19, Name: "0019_integration_source_name", Probe: "", SQL: integrationSourceNameSQL},   // 连接显示名 + 唯一键换 name
 	{Version: 20, Name: "0020_integration_pref_actions", Probe: "", SQL: integrationPrefActionsSQL}, // D55 type_states 布尔→ignore|notify|analyze（仅翻 boolean 值，重放安全）
+	{Version: 21, Name: "0021_super_admin", Probe: "", SQL: superAdminSQL},                          // 平台超级管理员身份（users.is_super_admin + source，幂等）
 }

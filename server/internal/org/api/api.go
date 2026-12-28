@@ -25,6 +25,18 @@ const (
 	UserTypeHuman = 1
 )
 
+// 平台超级管理员来源（users.super_admin_source；2026-12-31）
+//   - init：/setup 初始化向导建首位超管
+//   - config：部署配置 BBC_SUPER_ADMIN_UIDS 指定（后台不可转移；启动对账）
+//   - cli：运维 bbc-server admin grant / admin bootstrap（恢复通道）
+//   - transfer：管理后台超管交接
+const (
+	SuperAdminSourceInit     = "init"
+	SuperAdminSourceConfig   = "config"
+	SuperAdminSourceCLI      = "cli"
+	SuperAdminSourceTransfer = "transfer"
+)
+
 // User 用户实体（口令哈希仅 auth 域消费；其余模块不得读取）。
 // ID = UUIDv7 字符串（2026-11-30 拍板：用户身份单标识打穿 DB/sub/uid，防序号枚举）
 type User struct {
@@ -47,6 +59,11 @@ type User struct {
 	// PendingCancelAt 自助注销冷静期截止时间（非零=冷静期中，登录即撤销注销）
 	PendingCancelAt time.Time `json:"-"`
 	Scopes          []string  `json:"scopes,omitempty"` // RBAC 权限点摘要（03 篇 §4.1）
+	// IsSuperAdmin 平台超级管理员（受保护身份，独立于 RBAC 角色；2026-12-31 拍板
+	// 「管理员是身份不是账号」）——有效权限点由 main 的 scopesOf 闭包补 admin 通配
+	IsSuperAdmin bool `json:"-"`
+	// SuperAdminSource 超管授权来源：init|config|cli|transfer（非超管为空串）
+	SuperAdminSource string `json:"-"`
 }
 
 // Dept 部门（树 + 物化路径，03 篇 §3.1；阶段一仅定义占位）
@@ -64,6 +81,16 @@ type Dept struct {
 type UserReader interface {
 	GetUserByLogin(ctx context.Context, tenantID int64, username string) (*User, error)
 	GetUser(ctx context.Context, id string) (*User, error)
+}
+
+// SuperAdminStore 平台超级管理员身份读写（org 域实现；main/admin 域经闭包消费）
+type SuperAdminStore interface {
+	// SetSuperAdmin 设置/解除超管身份（source: init|config|cli|transfer；off 时 source 落空）
+	SetSuperAdmin(ctx context.Context, tenantID int64, userID string, on bool, source string) error
+	// ListSuperAdmins 当前超管行（含禁用/注销态——展示与对账用）
+	ListSuperAdmins(ctx context.Context, tenantID int64) ([]User, error)
+	// CountActiveSuperAdmins 启用中的超管数（最后超管守卫基准）
+	CountActiveSuperAdmins(ctx context.Context, tenantID int64) (int64, error)
 }
 
 // UserListFilter 管理端用户列表过滤（D10 阶段一务实版）：

@@ -52,6 +52,9 @@ type Options struct {
 	SelfCancelEnabled func() bool
 	// SelfCancelCooldown 冷静期时长（main 注 cfg.SelfCancelCooldown；≤0 用默认 48h）
 	SelfCancelCooldown time.Duration
+	// SelfCancelGuard 自助注销前置守卫（main 注入：平台唯一启用超管不可自助注销；
+	// nil=不拦——单测/降级形态）
+	SelfCancelGuard func(ctx context.Context, tenantID int64, userID string) error
 	// AgentSigner agent 票签发器（D38 批2：ES256 单票制——platform/agentjwt 装配注入，
 	// 与 OIDC 登录票同一把签名密钥；nil=未装配 → IssueOBO 报内部错误）
 	AgentSigner *agentjwt.Issuer
@@ -333,7 +336,7 @@ func (s *Service) Logout(ctx context.Context, userID string, did string, all boo
 }
 
 // IssueOBO 批量签发 agent 票（D38 §3.3，ES256 单票制）：每受众一张、同批同 TTL
-//（票据代齐进齐出）。aud 格式闸 1015（仅 https:// URL 或保留逻辑名）；target.Scope
+// （票据代齐进齐出）。aud 格式闸 1015（仅 https:// URL 或保留逻辑名）；target.Scope
 // 缺省 = 用户权限全量（D38 拍板 4），声明时必须为用户权限子集，超出即拒（1006，
 // 不静默降级，03 篇 §6.2 原则 2）。
 func (s *Service) IssueOBO(ctx context.Context, actorUserID string, req authapi.OBOReq) ([]authapi.AgentTicket, error) {
@@ -529,6 +532,11 @@ func (s *Service) SelfCancel(ctx context.Context, tenantID int64, userID, passwo
 	}
 	if !VerifyPassword(u.PasswordHash, password) {
 		return errx.New(errx.CodeAuthPasswordWrong, "口令错误")
+	}
+	if s.opts.SelfCancelGuard != nil {
+		if gerr := s.opts.SelfCancelGuard(ctx, tenantID, userID); gerr != nil {
+			return gerr
+		}
 	}
 	cooldown := s.opts.SelfCancelCooldown
 	if cooldown <= 0 {

@@ -277,6 +277,53 @@ export async function revokeRole(grantId: string): Promise<void> {
   await http.delete(`/admin/grants/${encodeURIComponent(grantId)}`);
 }
 
+/* ── 管理员管理（2026-12-31：管理员是身份不是账号） ── */
+
+/** 平台超级管理员行（来源可追溯；config_locked=部署配置指定，后台不可转移） */
+export interface SuperAdminEntry {
+  user_id: string;
+  employee_no: string;
+  display_name: string;
+  source: string; // init | config | cli | transfer
+  status: number;
+  config_locked: boolean;
+}
+
+/** 普通管理员（持有「管理员」角色的授权行） */
+export interface AdminEntry {
+  user_id: string;
+  employee_no: string;
+  display_name: string;
+  grant_id: string;
+  role_id: string;
+  role_name: string;
+}
+
+export interface AdminsOverview {
+  super_admins: SuperAdminEntry[];
+  admins: AdminEntry[];
+}
+
+export async function fetchAdminsOverview(): Promise<AdminsOverview> {
+  if (USE_MOCK) {
+    return {
+      super_admins: [
+        { user_id: '10001', employee_no: 'alice', display_name: 'Alice', source: 'init', status: 1, config_locked: false },
+      ],
+      admins: [
+        { user_id: '10002', employee_no: 'bob', display_name: 'Bob', grant_id: '1', role_id: '1', role_name: '管理员' },
+      ],
+    };
+  }
+  return http.get<AdminsOverview>('/admin/admins');
+}
+
+/** 超管交接（口令二次验证 → 原子转移：自己降为普通，对方成为新超管） */
+export async function transferSuperAdmin(toUid: string, password: string): Promise<void> {
+  if (USE_MOCK) throw new ApiError(9001, 'mock 模式不支持超管交接');
+  await http.post('/admin/super-admins/transfer', { to_uid: toUid, password });
+}
+
 /** mock 数据（阶段一形态：展示骨架） */
 const MOCK_ROLES: AdminRole[] = [
   {

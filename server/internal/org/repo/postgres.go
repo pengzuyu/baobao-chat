@@ -30,12 +30,14 @@ func NewPostgres(pool *pgxpool.Pool) Repo { return &Postgres{pool: pool} }
 // userCols 列清单（可空列 COALESCE 兜底，避免扫描 NULL 报错）
 const userCols = `id, tenant_id, type, employee_no, display_name,
 	COALESCE(email,''), COALESCE(phone,''), COALESCE(password_hash,''), status, must_change_password,
-	COALESCE(signature,''), COALESCE(disabled_at, to_timestamp(0)), COALESCE(pending_cancel_at, to_timestamp(0))`
+	COALESCE(signature,''), COALESCE(disabled_at, to_timestamp(0)), COALESCE(pending_cancel_at, to_timestamp(0)),
+	is_super_admin, super_admin_source`
 
 func scanUser(row pgx.Row) (*orgapi.User, error) {
 	var u orgapi.User
 	if err := row.Scan(&u.ID, &u.TenantID, &u.Type, &u.EmployeeNo, &u.DisplayName,
-		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature, &u.DisabledAt, &u.PendingCancelAt); err != nil {
+		&u.Email, &u.Phone, &u.PasswordHash, &u.Status, &u.MustChangePassword, &u.Signature, &u.DisabledAt, &u.PendingCancelAt,
+		&u.IsSuperAdmin, &u.SuperAdminSource); err != nil {
 		return nil, err
 	}
 	// Scopes 不落库：权限点归属 role/user_role 表（03 篇 §4），阶段二接 RBAC 查询拼装（TODO）
@@ -484,4 +486,49 @@ func (p *Postgres) SetPassword(ctx context.Context, tenantID int64, userID strin
 		return orgapi.ErrUserNotFound
 	}
 	return nil
+}
+
+// SetSuperAdmin 设置/解除平台超级管理员身份（source: init|config|cli|transfer；off 落空）
+func (p *Postgres) SetSuperAdmin(ctx context.Context, tenantID int64, userID string, on bool, source string) error {
+	if !on {
+		source = ""
+	}
+	tag, err := p.pool.Exec(ctx, `
+		UPDATE users SET is_super_admin=$3, super_admin_source=$4, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2`, tenantID, userID, on, source)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return orgapi.ErrUserNotFound
+	}
+	return nil
+}
+
+// ListSuperAdmins 当前超级管理员行（含禁用/注销态；id 升序）
+func (p *Postgres) ListSuperAdmins(ctx context.Context, tenantID int64) ([]orgapi.User, error) {
+	rows, err := p.pool.Query(ctx,
+		`SELECT `+userCols+` FROM users WHERE tenant_id=$1 AND is_super_admin ORDER BY id ASC`, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []orgapi.User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *u)
+	}
+	return out, rows.Err()
+}
+
+// CountActiveSuperAdmins 启用中的超级管理员数（最后超管守卫基准）
+func (p *Postgres) CountActiveSuperAdmins(ctx context.Context, tenantID int64) (int64, error) {
+	var n int64
+	err := p.pool.QueryRow(ctx, `
+		SELECT count(*) FROM users WHERE tenant_id=$1 AND is_super_admin AND status=$2`,
+		tenantID, orgapi.UserStatusActive).Scan(&n)
+	return n, err
 }

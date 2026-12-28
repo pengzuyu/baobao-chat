@@ -59,6 +59,11 @@ config:
   publicBaseUrl: ""                    # compose: BBC_PUBLIC_BASE_URL；对外可达基址（2026-12-01 im_history
                                        #   附件票据绝对化：Agent 凭 URL 直接下载文件本体。S3 模式预签名
                                        #   本就是绝对地址不受影响；Local 存储模式建议显式配 http://<node-ip>:30808）
+  superAdminUids: ""                   # compose: BBC_SUPER_ADMIN_UIDS；部署配置指定的平台超级管理员（uid 逗号分隔；
+                                       #   uid=登录返回体 uid / 目录接口 users/search 的 uid）。启动/登录幂等对账：
+                                       #   在名单=授超管、移出名单（来源=config 的）自动解除；
+                                       #   空=不指定（空库走 /setup 初始化凭证建首位超管）
+  setupToken: ""                       # compose: BBC_SETUP_TOKEN；空库期初始化一次性凭证（留空=启动时随机生成并打印到 pod 日志）
 
 # ---------------------------------------------------------------------------
 # 外部组件（§3.2：PG=CNPG Operator/StatefulSet，Redis=哨兵 StatefulSet，

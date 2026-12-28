@@ -32,15 +32,45 @@ type Dashboard struct {
 
 // AdminUser 管理端用户行（ID 字符串化透出，14 篇 §5 契约）
 type AdminUser struct {
-	ID          string        `json:"id"`
-	EmployeeNo  string        `json:"employee_no"`
-	DisplayName string        `json:"display_name"`
-	Email       string        `json:"email,omitempty"`
-	Status      int           `json:"status"` // 1 启用 2 禁用 3 已注销（终态）
+	ID          string `json:"id"`
+	EmployeeNo  string `json:"employee_no"`
+	DisplayName string `json:"display_name"`
+	Email       string `json:"email,omitempty"`
+	Status      int    `json:"status"` // 1 启用 2 禁用 3 已注销（终态）
 	// DisabledAt 最近禁用时间（RFC3339；零值省略）——端侧判「禁用满 7 天才可删」按钮态
-	DisabledAt  string        `json:"disabled_at,omitempty"`
-	Scopes      []string      `json:"scopes"`
-	Roles       []UserRoleRef `json:"roles"` // 角色引用聚合（ListUsers 行内展示；恒非 nil）
+	DisabledAt string        `json:"disabled_at,omitempty"`
+	Scopes     []string      `json:"scopes"`
+	Roles      []UserRoleRef `json:"roles"` // 角色引用聚合（ListUsers 行内展示；恒非 nil）
+	// SuperAdmin 平台超级管理员（受保护身份；用户管理页标「超管」徙）
+	SuperAdmin bool `json:"super_admin,omitempty"`
+}
+
+// ── 管理员管理（2026-12-31 拍板：管理员是身份不是账号）──
+
+// SuperAdminDTO 平台超级管理员行（来源可追溯；config 锁后台不可转移）
+type SuperAdminDTO struct {
+	UserID       string `json:"user_id"`
+	EmployeeNo   string `json:"employee_no"`
+	DisplayName  string `json:"display_name"`
+	Source       string `json:"source"` // init | config | cli | transfer
+	Status       int    `json:"status"`
+	ConfigLocked bool   `json:"config_locked"` // true=部署配置指定（BBC_SUPER_ADMIN_UIDS）
+}
+
+// AdminEntryDTO 普通管理员（持有「管理员」角色的授权行；管理员管理页展示/移除）
+type AdminEntryDTO struct {
+	UserID      string `json:"user_id"`
+	EmployeeNo  string `json:"employee_no"`
+	DisplayName string `json:"display_name"`
+	GrantID     string `json:"grant_id"`
+	RoleID      string `json:"role_id"`
+	RoleName    string `json:"role_name"`
+}
+
+// AdminsOverview 管理员总览（GET /admin/admins）
+type AdminsOverview struct {
+	SuperAdmins []SuperAdminDTO `json:"super_admins"`
+	Admins      []AdminEntryDTO `json:"admins"`
 }
 
 // UserRoleRef 用户行内角色引用（点击开角色权限抽屉用；2026-11-18 组织用户管理页）
@@ -72,7 +102,7 @@ type AgentPolicySnapshot struct {
 
 // AgentToolPolicyRow agent_tool_policy 行（编辑器/写接口口径）
 type AgentToolPolicyRow struct {
-	Subject      string `json:"subject"`       // 工具名/命名空间（app:ns:*）
+	Subject      string `json:"subject"` // 工具名/命名空间（app:ns:*）
 	Allowed      bool   `json:"allowed"`
 	RiskOverride string `json:"risk_override"` // JSON（"{}"=矩阵默认）
 	Config       string `json:"config"`        // JSON 扩展配置
@@ -83,7 +113,7 @@ type AgentToolPolicyRow struct {
 // AgentToolPolicyReq PUT /admin/policies/agent/tools
 type AgentToolPolicyReq struct {
 	Subject      string `json:"subject"`
-	Allowed      *bool  `json:"allowed"` // 指针：显式传 false 合法
+	Allowed      *bool  `json:"allowed"`       // 指针：显式传 false 合法
 	RiskOverride string `json:"risk_override"` // 空=保持；"{}"=清空覆盖
 	Config       string `json:"config"`
 }
@@ -178,16 +208,16 @@ type CreateUserReq struct {
 // 前端渲染选择器（复姓整体一个单元），empno 按当前所选拼出（已查重递增）
 type EmpnoSuggestion struct {
 	Chars []pinyinutil.CharReading `json:"chars"`
-	Empno string                    `json:"empno"`
+	Empno string                   `json:"empno"`
 }
 
 // ImportRow 导入行结果（PAD-06；成功行回填生成的工号/邮箱供管理员分发首登凭据）
 type ImportRow struct {
-	Row   int    `json:"row"` // 1 起行号（不含表头）
-	Name  string `json:"name"`
-	Empno string `json:"empno,omitempty"` // 成功=生成工号；失败=空
-	Email string `json:"email,omitempty"` // 成功=生成邮箱（工号@邮件域）
-	OK    bool   `json:"ok"`
+	Row    int    `json:"row"` // 1 起行号（不含表头）
+	Name   string `json:"name"`
+	Empno  string `json:"empno,omitempty"` // 成功=生成工号；失败=空
+	Email  string `json:"email,omitempty"` // 成功=生成邮箱（工号@邮件域）
+	OK     bool   `json:"ok"`
 	Reason string `json:"reason,omitempty"` // 失败原因（姓名非法/工号生成失败/挂部门失败）
 }
 
@@ -251,7 +281,15 @@ type AdminService interface {
 	// 2/3 须 deptID>0；权限判定引擎按 scope 收敛随 S5 判定链接线）
 	GrantRole(ctx context.Context, tenantID int64, operatorID, userID string, roleID int64, scopeType int, scopeDeptID int64) error
 	RevokeRole(ctx context.Context, tenantID int64, operatorID string, grantID int64) error
+	// ListUserGrants 用户已授权列表
 	ListUserGrants(ctx context.Context, tenantID int64, userID string) ([]GrantDTO, error)
+	// ── 管理员管理（2026-12-31：管理员是身份不是账号）──
+	// IsSuperAdmin 是否平台超管（requireSuperAdmin 路由守卫消费）
+	IsSuperAdmin(ctx context.Context, tenantID int64, userID string) bool
+	// AdminsOverview 管理员总览：超管（来源可追溯）+ 持有「管理员」角色的授权行
+	AdminsOverview(ctx context.Context, tenantID int64) (*AdminsOverview, error)
+	// TransferSuperAdmin 超管交接（口令二次验证 → 原子转移：原超管降为普通、目标成新超管）
+	TransferSuperAdmin(ctx context.Context, tenantID int64, operatorID, toUserID, password string) error
 	// IsAdmin 管理员判定 v0.2（有效权限点 admin:*/platform:* / 应急白名单；03 篇 §4）
 	IsAdmin(ctx context.Context, tenantID int64, userID string) bool
 	// HasPerm 权限点判定（per-route 守卫：requirePerm 工厂消费；2001 拒绝前置）

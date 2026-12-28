@@ -183,15 +183,22 @@ export async function apiSetupStatus(): Promise<{ initialized: boolean }> {
 }
 
 /**
- * 建首个管理员（仅未初始化时可用，1014=已初始化）。
- * 成功后由调用方自动走 apiLogin 进系统（口令仍在内存中，无需再输一遍）
+ * 建首位平台超级管理员（仅未初始化 + 一次性初始化凭证可用；1014=已初始化，1016=凭证无效）。
+ * 2026-12-31：「管理员是身份不是账号」——建的是负责人的个人账号（工号/姓名必填），
+ * 身份直接落平台超级管理员；成功后由调用方自动走 apiLogin 进系统
  */
-export async function apiSetupBootstrap(employeeNo: string, displayName: string, password: string): Promise<void> {
+export async function apiSetupBootstrap(
+  token: string,
+  employeeNo: string,
+  displayName: string,
+  password: string,
+): Promise<void> {
   if (USE_MOCK) {
     await delay(500);
     throw new ApiError(1014, 'mock 模式不支持初始化向导');
   }
   await http.post('/setup/bootstrap', {
+    token,
     employee_no: employeeNo,
     display_name: displayName,
     password,

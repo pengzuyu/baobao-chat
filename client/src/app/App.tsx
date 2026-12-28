@@ -49,6 +49,7 @@ import { ClientReleasePage } from '../features/admin/pages/ClientReleasePage';
 import { SkillsPage } from '../features/admin/pages/SkillsPage';
 import { OrgDirectoryPage } from '../features/admin/pages/OrgDirectoryPage';
 import { RolesPage } from '../features/admin/pages/RolesPage';
+import { AdminsPage } from '../features/admin/pages/AdminsPage';
 import { NoticesPage } from '../features/admin/pages/NoticesPage';
 import { CalendarPage } from '../features/admin/pages/CalendarPage';
 import { AgentGovernancePage } from '../features/admin/pages/AgentGovernancePage';
@@ -552,6 +553,7 @@ export function App() {
           {/* 2026-11-18 批量导入收编组织用户页（弹窗）；旧独立页重定向 */}
           <Route path="users/import" element={<Navigate to="/admin/org" replace />} />
           <Route path="roles" element={<RolesPage />} />
+          <Route path="admins" element={<AdminsPage />} />
           <Route path="notices" element={<NoticesPage />} />
           <Route path="calendar" element={<CalendarPage />} />
           <Route path="agent" element={<AgentGovernancePage />} />
