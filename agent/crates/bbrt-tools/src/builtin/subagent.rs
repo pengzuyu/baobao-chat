@@ -42,6 +42,10 @@ pub fn spawn_subagents_def() -> ToolDef {
                         "required": ["kind", "task"]
                     },
                     "description": "Tasks to delegate, one subagent each (1-3)"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "true = return immediately after dispatch (run ids in the result); subagents keep running in the background while you do your own work — collect each report with task.wait <run_id> when you need it"
                 }
             },
             "required": ["tasks"]

@@ -671,6 +671,125 @@ fn spawn_subagents_window_timeout_goes_background() {
     runner.inject_bg_join("fanout-2", &joins[0].name, &joins[0].summary);
 }
 
+const BG_TWO_TASKS_ARGS: &str = r#"{"background":true,"tasks":[{"kind":"explorer","task":"查认证模块结构"},{"kind":"explorer","task":"查配置加载链路"}]}"#;
+
+/// background 派发主模型：首轮 background 派发；拿到派发结果后先做一件自己的
+/// 工具调用（grep_files）；见到自己的结果再文本收尾
+struct BackgroundMainModel;
+impl ChatClient for BackgroundMainModel {
+    fn chat(
+        &self,
+        req: &ChatRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<StreamEvent, AigwError>> + Send>, AigwError> {
+        if is_probe_req(req) {
+            std::thread::sleep(Duration::from_millis(500));
+            return Ok(Box::new(text_round("慢探查结论").into_iter()));
+        }
+        let has_tool_result = req.messages.iter().any(|m| m.role == "tool");
+        let own_done = req
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && m.content.text().contains("命中 3 处"));
+        let round: Round = if own_done {
+            text_round("收到，继续处理。")
+        } else if has_tool_result {
+            vec![
+                Ok(StreamEvent::ToolCallBegin {
+                    index: 0,
+                    id: "own-1".into(),
+                    name: "grep_files".into(),
+                }),
+                Ok(StreamEvent::ToolCallDelta {
+                    index: 0,
+                    args_delta: "{}".into(),
+                }),
+                Ok(StreamEvent::Done {
+                    finish: FinishReason::ToolCalls,
+                    usage: small_usage(),
+                    model: None,
+                }),
+            ]
+        } else {
+            spawn_call_with(BG_TWO_TASKS_ARGS)
+        };
+        Ok(Box::new(round.into_iter()))
+    }
+}
+
+/// background:true：不等子任务、立即返回 run id 列表——主 Agent 同一回合继续做
+/// 自己的工具调用（不阻塞），收口后照旧 park join（下一轮注入兑底）。
+#[test]
+fn spawn_subagents_background_returns_immediately() {
+    let sink = Arc::new(CollectSink(Mutex::new(vec![])));
+    let log = SharedLog::default();
+    let deps = deps_for(
+        Arc::new(BackgroundMainModel),
+        fresh_tools(),
+        sink.clone(),
+        log.clone(),
+    );
+    let hub = Arc::new(bbrt_session::bg_hub::BgHub::new());
+    let mut runner = new_runner("s-bg-spawn");
+    // 等待窗 10s：若未走后台立即返回路径，turn 会被探查的 500ms 拖住
+    runner.subagent_wait_window = Duration::from_secs(10);
+    runner.bg_hub = Some(hub.clone());
+
+    let t0 = Instant::now();
+    let report = runner.run_turn("梳理这个项目的认证与配置", &deps, None);
+    let turn_elapsed = t0.elapsed();
+    assert_eq!(report.steps, 3, "后台派发 + 自己的工具调用 + 文本收尾");
+    assert!(
+        turn_elapsed < Duration::from_millis(450),
+        "background 派发不得等子任务：{turn_elapsed:?}"
+    );
+
+    let evs = sink.0.lock().unwrap().clone();
+    let spawned_ids: Vec<String> = evs
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::SubagentSpawned { sub_id, .. } => Some(sub_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spawned_ids.len(), 2);
+    let (ok, blocked_code, summary) = tool_result_of(&evs);
+    assert!(ok);
+    assert!(blocked_code.is_none());
+    assert!(summary.contains("子任务后台运行中"), "{summary}");
+    assert!(
+        spawned_ids.iter().all(|id| summary.contains(id)),
+        "后台派发结果应列出 run id：{summary}"
+    );
+    assert!(states_of(&evs)
+        .iter()
+        .any(|(s, r)| s == "running" && r == "subagent.backgrounded"));
+    let wal = log.0.lock().unwrap().clone();
+    assert!(wal
+        .iter()
+        .any(|(_, t, p)| t == "subagent.backgrounded" && p.contains("\"background\":true")));
+
+    // 后台收口：SubagentJoined 事件 + hub park（≤5s）
+    let mut joined = false;
+    for _ in 0..500 {
+        if sink
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SessionEvent::SubagentJoined { .. }))
+        {
+            joined = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(joined, "后台收口应发出 subagent.join 事件");
+    let joins = hub.drain_joins("s-bg-spawn");
+    assert_eq!(joins.len(), 1, "background 派发产物应 park 一条");
+    assert_eq!(joins[0].name, "subagent.join");
+    assert!(joins[0].summary.contains("慢探查结论"));
+}
+
 // ---------------------------------------------------------------------------
 // 运行中补充机制（D16 决策⑧）
 // ---------------------------------------------------------------------------

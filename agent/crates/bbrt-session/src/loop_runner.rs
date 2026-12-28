@@ -3824,6 +3824,11 @@ impl SessionRunner {
                 workspace: &self.workspace,
                 model_name,
                 wait_window: self.subagent_wait_window,
+                // background:true——不等任何结果立即返回 run id 列表（主 Agent 同回合干自己的）
+                background: v
+                    .get("background")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
                 hub: self.bg_hub.clone(),
                 interrupt: Some(self.interrupted.as_ref()),
                 thinking: self
@@ -3877,6 +3882,38 @@ impl SessionRunner {
                          下一次发言前注入上下文；需要结论才能继续时，用 task.wait 等待\
                          对应 run_id",
                         pending_ids.join("、")
+                    ),
+                    truncated: false,
+                    exit_code: None,
+                    duration_ms: elapsed_ms,
+                }
+            }
+            crate::subagent::FanoutOutcome::Dispatched { run_ids } => {
+                // 显式后台派发（background:true）：发起即返，主 Agent 同一回合继续做
+                // 自己的事；收口线程照旧 park 聚合 join（下一轮开头注入兜底），
+                // 需要结果时主 Agent 用 task.wait <run_id> 主动取
+                deps.wal.append(
+                    &self.session_id,
+                    "subagent.backgrounded",
+                    &serde_json::json!({
+                        "pending": run_ids.len(),
+                        "run_ids": &run_ids,
+                        "background": true
+                    })
+                    .to_string(),
+                );
+                emit(deps, &self.session_id, |id| SessionEvent::StateChanged {
+                    session_id: id,
+                    state: "running".into(),
+                    reason: "subagent.backgrounded".into(),
+                });
+                ToolOutcome::Ok {
+                    summary: format!(
+                        "[子任务后台运行中] 已派 {} 个子任务（{}）——它们继续在后台跑，\
+                         你现在可以先做自己的事；需要结果时用 task.wait <run_id> 逐个\
+                         取回，全部完成后汇总结果也会在你下一次发言前注入上下文",
+                        run_ids.len(),
+                        run_ids.join("、")
                     ),
                     truncated: false,
                     exit_code: None,
@@ -4785,8 +4822,7 @@ pub(crate) const UNATTENDED_NOTE: &str = "\n\n[Unattended run] This run was trig
 /// 写法口径：具体触发模式优先于抽象规则（「可拆」要模型先抽象再判断，多数
 /// 不做这步）；收益归属写给主 agent 自己（上下文是它的稀缺资源）；负面清单
 /// 防过度派发
-pub(crate) const DELEGATION_NOTE: &str = "\n\n[Delegation] You have subagents (the spawn_subagents tool) — treat them as the way to keep your own context clean and to move in parallel, not as a last resort. Decide at the very start of the turn, before any tool call: list what you need to know or get done, and split off whatever is independent.\nDelegate when — you are about to open a third file to answer a question that is separate from the main goal; the user asks how/where something works in code you do not already know; you listed three or more things to check; a well-specified piece of implementation or a multi-step job would bloat your context. Dispatch independent pieces in one call (batching is the point; one-at-a-time is slower than doing it yourself).\nDo it yourself when — a single focused lookup answers it; the answer is one line; the work needs back-and-forth with the user or tight coupling with what you are editing.\nWhat comes back is a summary, not the work itself: read it, then verify what matters (open the cited lines, run the tests) before you act on it.
-Give every task a budget and a stop rule — a step cap (small lookups 10, research 25) plus 'stop as soon as the deliverables are covered; report gaps as not documented'. For web research: one attempt per URL with a 30s timeout cap and no retry loops (repeated truncation/timeouts = rate limiting; switch sources or note it). Unbounded research is how a 3-minute subtask becomes 20.";
+pub(crate) const DELEGATION_NOTE: &str = "\n\n[Delegation] You have subagents (the spawn_subagents tool) — treat them as the way to keep your own context clean and to move in parallel, not as a last resort. Decide at the very start of the turn, before any tool call: list what you need to know or get done, and split off whatever is independent.\nDelegate when — you are about to open a third file to answer a question that is separate from the main goal; the user asks how/where something works in code you do not already know; you listed three or more things to check; a well-specified piece of implementation or a multi-step job would bloat your context. Dispatch independent pieces in one call (batching is the point; one-at-a-time is slower than doing it yourself).\nDo it yourself when — a single focused lookup answers it; the answer is one line; the work needs back-and-forth with the user or tight coupling with what you are editing.\nWhat comes back is a summary, not the work itself: read it, then verify what matters (open the cited lines, run the tests) before you act on it. When you have your own part of the job to do while the subagents run, pass background:true to spawn_subagents instead of blocking: it hands you the run ids right away, you keep working on your own tool calls, and you fetch each report with task.wait <run_id> when you need it (the combined reports also arrive before your next message).\nGive every task a budget and a stop rule — a step cap (small lookups 10, research 25) plus 'stop as soon as the deliverables are covered; report gaps as not documented'. For web research: one attempt per URL with a 30s timeout cap and no retry loops (repeated truncation/timeouts = rate limiting; switch sources or note it). Unbounded research is how a 3-minute subtask becomes 20.";
 
 /// 会话场景（2026-11-23 三区块场景提示词）。三区块共用 SYSTEM_PROMPT 基底，
 /// 末尾按场景追加场景段（同 UNATTENDED_NOTE 机制）。写法口径（用户拍板）：

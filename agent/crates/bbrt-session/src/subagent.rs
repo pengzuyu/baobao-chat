@@ -143,6 +143,11 @@ pub fn spawn_subagents_description() -> String {
          subagents/ directory and you get a head preview plus the file path — read_file \
          it with offset/limit when you need more), and the reports come back as this \
          tool's result.\n\
+         By default the call blocks until the tasks finish. Pass background:true when you \
+         have your own part of the job to do meanwhile: it returns right away with the run \
+         ids, you continue with your own tool calls, and you collect each report with \
+         task.wait <run_id> when you need it (the combined reports are also injected before \
+         your next message if you finish first).\n\
          Writing a task — the subagent starts from zero, so each task must be \
          self-contained:\n\
          - State the goal, where to look, and what to report back.\n\
@@ -979,12 +984,17 @@ pub fn run_probe(
 /// fan-out 结果（D16 决策④：等待窗内收口=Joined 即时回填；
 /// 超窗=Backgrounded——剩余子任务后台继续，摘要经 hub park 下一轮回填
 /// （pending_ids=仍在跑的 run id，供主 Agent 经 task.wait 主动等）；
-/// 等待中用户停止=Interrupted——已到结果作废，子任务由 hub 取消自行收尾）
+/// 等待中用户停止=Interrupted——已到结果作废，子任务由 hub 取消自行收尾；
+/// 显式 background 派发=Dispatched——立即返回 run id 列表，主 Agent 同一回合
+/// 继续做自己的事，汇总摘要同样经收口线程 park（下一轮注入兜底））
 pub enum FanoutOutcome {
     Joined(String),
     Backgrounded {
         pending: usize,
         pending_ids: Vec<String>,
+    },
+    Dispatched {
+        run_ids: Vec<String>,
     },
     Interrupted,
 }
@@ -1051,7 +1061,14 @@ pub fn fanout_probes(
             });
     }
     drop(tx); // 发送端全在子线程：全部结果到齐后 rx 自然 EOF
-              // 等待窗（缺省 SUBAGENT_WAIT_WINDOW=600s，SessionRunner.subagent_wait_window 注入）
+    // 显式后台派发（background:true，2026-12-31）：不等任何结果立即返回——主 Agent
+    // 同一回合继续做自己的事（自己的工具调用/分析）；收口线程聚合全部结果后照旧
+    // park join（下一轮开头注入兜底），需要结果时主 Agent 用 task.wait <run_id> 取回
+    if env.background {
+        spawn_join_collector(session_id, sink, wal, env.hub.clone(), rx, Vec::new(), total);
+        return FanoutOutcome::Dispatched { run_ids };
+    }
+    // 等待窗（缺省 SUBAGENT_WAIT_WINDOW=600s，SessionRunner.subagent_wait_window 注入）
     let deadline = std::time::Instant::now() + env.wait_window;
     let stopped = |env: &FanoutEnv<'_>| {
         env.interrupt
@@ -1089,21 +1106,44 @@ pub fn fanout_probes(
         .cloned()
         .collect();
     let pending = pending_ids.len();
+    spawn_join_collector(
+        session_id,
+        sink,
+        wal,
+        env.hub.clone(),
+        rx,
+        results,
+        total,
+    );
+    FanoutOutcome::Backgrounded {
+        pending,
+        pending_ids,
+    }
+}
+
+/// 启动 join 收口线程：等剩余子任务结果到齐 → 聚合摘要（join 事件 + WAL）→ hub
+/// park（manager 下一轮 run_turn 前 drain 注入）。超窗转后台与 background 派发共用。
+fn spawn_join_collector(
+    session_id: &str,
+    sink: Arc<dyn SessionSink>,
+    wal: Arc<dyn EventLog>,
+    hub: Option<Arc<BgHub>>,
+    rx: std::sync::mpsc::Receiver<ProbeResult>,
+    already: Vec<ProbeResult>,
+    total: usize,
+) {
     let sid = session_id.to_string();
-    let sink_bg = Arc::clone(&sink);
-    let wal_bg = Arc::clone(&wal);
-    let hub = env.hub.clone();
     let _ = std::thread::Builder::new()
         .name("bbc-fanout-join".into())
         .spawn(move || {
-            let mut all = results;
+            let mut all = already;
             while all.len() < total {
                 match rx.recv() {
                     Ok(r) => all.push(r),
                     Err(_) => break, // 发送端全失（panic 兜底）：带部分结果收口
                 }
             }
-            let digest = join_summary(&sid, &all, sink_bg.as_ref(), wal_bg.as_ref());
+            let digest = join_summary(&sid, &all, sink.as_ref(), wal.as_ref());
             if let Some(hub) = hub {
                 hub.park_join(
                     &sid,
@@ -1115,10 +1155,6 @@ pub fn fanout_probes(
                 );
             }
         });
-    FanoutOutcome::Backgrounded {
-        pending,
-        pending_ids,
-    }
 }
 
 /// fan-out 环境（主会话投影：system/技能/记忆/工作区/模型名 + 等待窗 + hub）
@@ -1131,6 +1167,8 @@ pub struct FanoutEnv<'a> {
     pub model_name: String,
     /// 同步等待窗（超窗转后台，D16 决策④）
     pub wait_window: std::time::Duration,
+    /// 显式后台派发（background:true）：不等等待窗、发起即返 run id 列表
+    pub background: bool,
     /// 主会话中断旗（等待中用户「停止」即返 Interrupted；None=不响应中断）
     pub interrupt: Option<&'a std::sync::atomic::AtomicBool>,
     /// 后台产物 parking（None=无 manager 装配：后台收口仅发事件不注入）

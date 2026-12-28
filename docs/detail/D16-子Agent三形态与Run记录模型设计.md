@@ -23,6 +23,7 @@
 > ⑨ **停止即杀（2026-12-12）**：探查 run 的 bg_hub 注册携带**共享取消旗**（`Arc<AtomicBool>`，`register(run_id, session, tx, Some(flag))`）——Cancel 路由（模型侧 `subagent.cancel`/宿主 `run.cancel`/会话收口）**即时置旗**，run 线程的流收集（逐事件泵）与 run_command 分片轮询（`run_command_cancellable`，100ms）直接看到即断。此前旗只在步界排空通道时置位：长阻塞工具跑完前按停止无效（现场取证：子 agent 跑 41s curl 循环，用户 10:51:11 按停止、10:51:33 才收口——`tool_result durationMs`=自然时长可判）。旗在工具段/流中生效时 `subagent.cancel` WAL 行补写一次（`wal_cancel_once`，流中取消路径此前不落行）。terminal 后台命令本就 100ms 轮询通道自行 SIGINT→SIGKILL（register 传 None）；专家无生产调用方（暂 None）。
 > ⑩ **任务书预算与止损（2026-12-12）**：`spawn_subagents` 工具描述（手册层）与主 system `[Delegation]`（策略层）、子 agent 类型注记（EXPLORER_NOTE/GENERAL_NOTE）三处同补——**任务必带步数预算与止损**（小查 ≤10 步、调研 ≤25 步；「拿齐交付项即停，查不到的标注 not documented」）；**网络抓取单次 ≤30s、禁 retry 循环**（同源连续截断/超时=限流：换源或标注——2026-12-12 卡死复盘：TAPD WAF 限流下子 agent 写 `for i in 1 2 3 4 5; curl --max-time 90` 重试循环，单次工具 180s、ETA 3.4 分钟跑成 17.4 分钟）。子 agent 任务书未给预算时默认 ≤40 步，接近预算收口报告并列「剩余未知」。硬护栏不变：SUBAGENT_MAX_STEPS=200（软化收口）。
 > ⑪ **停止不等阻塞型工具（2026-12-14 用户报修「有工具在执行时会话停不下来」）**：⑨ 的旗只对「看旗的执行」有效——run_command 分片轮询看，MCP 调用/http_fetch/看图不看，子 agent 工具段此前同步 `tools.execute` 干等它们自然返回（MCP 30s 超时、看图 60s）。现在子 agent 工具段与主回合同走 `executor::execute_interruptibly`：工作线程执行、run 线程 100ms 切片等旗，置位即回「用户停止」Blocked 并按取消收口（run 状态 cancelled、`subagent.cancel` 行照写）；run_command 仍等它杀完进程落定。MCP 调用同时带旗（`McpClient::call_cancellable`，stdio/HTTP 切片等待，置位即 Cancelled 并释放连接锁）。被放弃的工具线程跑完丢弃结果——已发出的调用会在后台自然结束（D11 §6）。
+> ⑫ **主/子并行：`spawn_subagents` 加 `background:true`（2026-12-31 用户报「默认与主 agent 串行，主自己干一件事、其余子 agent 并行做另一件没支持」）**：默认仍是同步等待（等窗 600s，超窗自动转后台）；显式 `background:true` 时不等等待窗，发起线程后立刻返回 run id 列表，主 Agent 同一回合继续做自己的工具调用/分析，需要结果时 `task.wait <run_id>` 取回（run 行 summary 全文）；收口线程仍聚合全部结果 park 一条 `subagent.join`（下一回合开头注入兑底，与今天超窗路径同一代码）。被否方案：改默认恒后台（模型忘 wait 时本轮回答缺子任务结果，行为回退）；再加主循环步间自动注入（动历史装配，面更大，先不做）。
 
 ## 2. 形态统一视图（最终版；原类型 3 委派已退役）
 
@@ -95,6 +96,7 @@ ALTER TABLE agent_event ADD COLUMN run_id TEXT NOT NULL DEFAULT '';
 |---|---|---|---|
 | 探查/专家（类型 1/2） | 主 turn 同步等待 **120s**（可配） | 超窗→转后台，turn 继续；完成→`subagent.join` 回填＋通知 | run 面板 `runs.list/get/cancel`；join 自动回填 |
 | terminal 后台命令 | 显式 `background:true` 或同步超 300s 自动转后台，turn 立即返回任务 id | 完成时 task.wait 可取回 exit+输出；主 Agent 经 bg_hub park 回执（失败也回填） | `subagent.cancel`（SIGINT→宽限→SIGKILL 进程组）或宿主 `run.cancel` |
+| 探查/通用子 agent 后台派发（2026-12-31） | `spawn_subagents` 显式 `background:true`：发起即返 run id 列表（不等等待窗），主 Agent 同一回合继续做自己的工具调用/分析 | 收口线程聚合全部结果→`subagent.join` + bg_hub park（下一回合开头注入兑底） | `task.wait <run_id>` 逐条取回 run 行全文摘要；`subagent.adjust/cancel` 照旧 |
 
 - **ETA**：静态初值表（kind×def_ref）＋store 内按 def_ref 滚动统计最近 N 次 `eta_actual_ms` 修正；spawn 时写 run.eta_hint_ms 并随 `subagent.spawn` 事件上行展示。
 - **无最大执行时长**：不做超时终止（8034 留档不启用）；护栏仅 max_steps/token 预算（循环安全）与用户 cancel。转后台后 UI 显示已运行时长＋ETA。
