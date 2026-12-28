@@ -35,6 +35,10 @@ const JUDGE_MINUTES: u32 = 5;
 const JUDGE_TIMEOUT_MS: i64 = (JUDGE_MINUTES as i64 + 2) * 60_000;
 /// 同一事项两次判定之间的静默期（避免收口抖动连判）
 const JUDGE_COOLDOWN_MS: i64 = 5_000;
+/// 重启补判的冷却：同一事项的恢复判定至少隔这么久（判定失败时不会每 tick 重烧）
+const RECOVER_COOLDOWN_MS: i64 = 60_000;
+/// 连续「判定未给出结论」最多补判到这么多条（之后等新回合收口重置）
+const RECOVER_MAX_FAIL_STREAK: usize = 6;
 /// 一个回合里最多记多少条工具（判定器看不到更远的过去）
 const DIGEST_MAX_TOOLS: usize = 60;
 /// 待决策的判定轮上限（超过就不起新判定，等下个收口）
@@ -330,47 +334,52 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
     Ok(out)
 }
 
-/// 取值域（与 `bbrt_project::issue` 的常量同口径；不一致即整条丢弃）
+/// 取值域——**逐字照抄 RT 的权威常量**（`bbrt-project/src/issue.rs`：
+/// `ISSUE_STAGES` / `ISSUE_RUN_STATES` / `ISSUE_OUTCOMES` / `DONE_OUTCOMES` / `is_terminal`）。
+/// 壳侧曾经是另一套（`waiting_for_decision` / `in_review` / `planned`…）：判定提示词教的
+/// 是 RT 的取值（`waiting_decision` / `diagnosed`），模型照写、壳这边判「不在取值域」→
+/// 整条判定被丢 → 卡面永远不动（2026-12-28 真机：I-074/I-078/I-080 全撞这个）。
+/// 改 RT 那几张表时必须同步这里（`whitelist_matches_rt_issue_constants` 锁着）。
 const STAGES: &[&str] = &[
     "received",
-    "clarifying",
     "investigating",
-    "planned",
+    "diagnosed",
+    "planning",
+    "reviewing",
+    "ready",
     "implementing",
     "verifying",
-    "in_review",
+    "accepted",
     "done",
-    "blocked",
-    "paused",
     "cancelled",
-    "rolled_back",
+    "paused",
 ];
 const RUN_STATES: &[&str] = &[
     "idle",
     "queued",
     "running",
-    "waiting_for_task",
-    "waiting_for_decision",
+    "waiting_dependency",
+    "waiting_decision",
     "blocked",
-    "failed",
     "paused",
-    "done",
+    "ended",
+    "unknown",
 ];
 const OUTCOMES: &[&str] = &[
     "none",
-    "completed",
-    "verified",
+    "confirmed",
+    "not_reproduced",
     "no_change_needed",
+    "completed",
     "partial",
-    "blocked",
     "failed",
-    "cancelled",
-    "rolled_back",
-    "deferred",
-    "duplicate",
+    "verify_failed",
+    "verified",
+    "needs_human",
+    "unknown",
 ];
 const DONE_OUTCOMES: &[&str] = &["completed", "verified", "no_change_needed"];
-const TERMINAL: &[&str] = &["done", "cancelled", "rolled_back"];
+const TERMINAL: &[&str] = &["done", "cancelled"];
 
 fn is_terminal(stage: &str) -> bool {
     TERMINAL.contains(&stage)
@@ -449,20 +458,21 @@ pub fn fallback_progress(reason: &str) -> String {
 // ── §4.5 nextStep 注入（`[事项状态]` 前缀） ────────────────────────────────
 
 pub(crate) fn stage_cn(stage: &str) -> &'static str {
+    // 与 RT `bbrt_project::issue::stage_label` 同一份措辞（同一个词给会话与用户看）
     match stage {
-        "received" => "待接收",
-        "clarifying" => "澄清中",
+        "received" => "已接收",
         "investigating" => "调查中",
-        "planned" => "已规划",
+        "diagnosed" => "已定位",
+        "planning" => "制定方案",
+        "reviewing" => "方案评审",
+        "ready" => "方案就绪",
         "implementing" => "实施中",
         "verifying" => "验证中",
-        "in_review" => "待合入",
+        "accepted" => "已验收",
         "done" => "已完成",
-        "blocked" => "受阻",
-        "paused" => "暂停",
         "cancelled" => "已取消",
-        "rolled_back" => "已回滚",
-        _ => "未知",
+        "paused" => "已暂停",
+        _ => "未知阶段",
     }
 }
 
@@ -530,6 +540,70 @@ fn fallback_streak(dir: &Path, issue_id: &str) -> usize {
                 .unwrap_or(false)
         })
         .count()
+}
+
+/// 补判判据（纯函数）：会话在 lastJudgeAt 之后有新活动（收口事件丢了）→ 必补；
+/// 上次判定没结论（streak>0）且没超上限 → 重判；刚起过判定（冷却内）→ 不补。
+fn should_recover(
+    last_judge_at: Option<i64>,
+    session_updated_at: i64,
+    streak: usize,
+    now: i64,
+) -> bool {
+    let last = last_judge_at.unwrap_or(0);
+    if last > 0 && now - last < RECOVER_COOLDOWN_MS {
+        return false;
+    }
+    if session_updated_at > last {
+        return true;
+    }
+    streak > 0 && streak < RECOVER_MAX_FAIL_STREAK
+}
+
+/// 从 RT `session.history` 重建「最近一回合」摘要（重启后 digest 内存已空）：
+/// 最后一条 user 之后的条目——tool 成对、assistant 正文、error 文案。
+fn live_from_history(host: &AgentHost, sid: &str) -> Option<Live> {
+    let rep = host
+        .request("session.history", json!({ "sessionId": sid }))
+        .ok()?;
+    let items = rep["items"].as_array()?;
+    let start = items
+        .iter()
+        .rposition(|it| it["kind"].as_str() == Some("user"))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut live = Live::default();
+    for it in &items[start..] {
+        match it["kind"].as_str() {
+            Some("assistant") => {
+                let t = it["text"].as_str().unwrap_or("");
+                if !t.trim().is_empty() {
+                    live.final_text = t.to_string();
+                }
+            }
+            Some("tool") => {
+                if live.pairs.len() >= DIGEST_MAX_TOOLS {
+                    live.pairs.remove(0);
+                }
+                live.pairs.push(Pair {
+                    name: it["tool"].as_str().unwrap_or("").to_string(),
+                    args: it["args"].as_str().unwrap_or("").to_string(),
+                    ok: it["ok"].as_bool().unwrap_or(true),
+                    excerpt: it["summary"].as_str().unwrap_or("").to_string(),
+                });
+            }
+            Some("error") => {
+                live.errors
+                    .push(it["message"].as_str().unwrap_or("").to_string());
+            }
+            _ => {}
+        }
+    }
+    if live.pairs.is_empty() && live.final_text.trim().is_empty() && live.errors.is_empty() {
+        None
+    } else {
+        Some(live)
+    }
 }
 
 /// 追加一行进展（RT 的 `progress/<issueId>.jsonl` 同目录；壳只在判定回填时写）
@@ -732,6 +806,8 @@ impl Runtime {
         for (ws, issue_id, text) in items {
             self.start_task_judge(host, &ws, &issue_id, &text);
         }
+        // 重启/丢消息后的补判（内存队列已空，会话收口过但没判成的事项靠这里接上）
+        self.recover_pending_judges(host);
     }
 
     /// 2026-12-28：任务结果 → 判定器（零工具一次 chat，输入=卡 + 任务结果文本）。
@@ -815,6 +891,18 @@ impl Runtime {
     /// 触发口径（2026-12-24 拍板第 5 条）：**每回合收口都判**——`hold` /
     /// `waiting_for_decision` 也不跳过。冷却只防抖动，不是「不判」。
     pub(crate) fn start_judge(&self, host: &AgentHost, dir: &Path, ws_id: &str, sid: &str) {
+        self.start_judge_inner(host, dir, ws_id, sid, None);
+    }
+
+    /// `live_override` = 重启补判从 `session.history` 重建的摘要；None = 用内存 digest
+    fn start_judge_inner(
+        &self,
+        host: &AgentHost,
+        dir: &Path,
+        ws_id: &str,
+        sid: &str,
+        live_override: Option<Live>,
+    ) {
         let sessions = read_sessions(dir);
         let Some(entry) = sessions.values().find(|s| s.session_id == sid).cloned() else {
             return;
@@ -841,7 +929,10 @@ impl Runtime {
         if is_terminal(issue["stage"].as_str().unwrap_or("")) {
             return;
         }
-        let live = self.digest.take(sid);
+        let live = match live_override {
+            Some(l) => l,
+            None => self.digest.take(sid),
+        };
         // 空回合（没工具、没正文、没错）不值得起一次模型调用
         if live.pairs.is_empty() && live.final_text.trim().is_empty() && live.errors.is_empty() {
             return;
@@ -897,6 +988,105 @@ impl Runtime {
                 entry.issue_id,
                 other
             ),
+        }
+    }
+
+    /// 重启/丢消息后的补判（2026-12-28 真机：重启后 digest 与 judge_pending 都清空，
+    /// 已收口但没判成的事项就永久停住——不派发、不注入、也不再起判定轮）。
+    ///
+    /// 补判判据（[`should_recover`]）：
+    /// ① 会话在 `lastJudgeAt` 之后又有活动（那次回合的收口事件丢了）→ 必补；
+    /// ② 上次判定没给出结论（progress 尾部是兜底行）且没超重试上限 → 重判。
+    /// 摘要从 RT `session.history` 重建（内存 digest 已随重启丢掉）。
+    pub(crate) fn recover_pending_judges(&self, host: &AgentHost) {
+        let mut cands: Vec<(String, PathBuf, String, String)> = Vec::new();
+        for p in self.store.all() {
+            if !p.enabled {
+                continue;
+            }
+            let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
+                continue;
+            };
+            let map = read_sessions(&dir);
+            if map.is_empty() {
+                continue;
+            }
+            let issues = workers::read_issues(&dir);
+            if issues.is_empty() {
+                continue;
+            }
+            let pending = self.judge_pending.lock().unwrap();
+            for (issue_id, e) in &map {
+                if e.session_id.is_empty() || self.digest.is_idle(&e.session_id) {
+                    continue;
+                }
+                if pending
+                    .iter()
+                    .any(|(w, i, _, _)| w == &p.workspace_id && i == issue_id)
+                {
+                    continue;
+                }
+                let Some(card) = issues
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(issue_id.as_str()))
+                else {
+                    continue;
+                };
+                if is_terminal(card["stage"].as_str().unwrap_or("")) {
+                    continue;
+                }
+                cands.push((
+                    p.workspace_id.clone(),
+                    dir.clone(),
+                    issue_id.clone(),
+                    e.session_id.clone(),
+                ));
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // 只在真有候选时拉一次 RT 会话表（camelCase 原样）——按 id 拿 status / updatedAt
+        let rows = host.list_all_sessions_raw();
+        if rows.is_empty() {
+            return;
+        }
+        let mut state: HashMap<String, (String, i64)> = HashMap::new();
+        for it in &rows {
+            let Some(id) = it["id"].as_str() else {
+                continue;
+            };
+            let status = it["status"].as_str().unwrap_or("").to_string();
+            let updated = it["updatedAt"]
+                .as_i64()
+                .or_else(|| it["updated_at"].as_i64())
+                .unwrap_or(0);
+            state.insert(id.to_string(), (status, updated));
+        }
+        let now = now_ms();
+        for (ws_id, dir, issue_id, sid) in cands {
+            let Some((status, updated_at)) = state.get(&sid) else {
+                continue;
+            };
+            // 只在 RT 里 idle 的会话上补判（跑着的不抢）
+            if status != "idle" {
+                continue;
+            }
+            let Some(entry) = read_sessions(&dir).get(&issue_id).cloned() else {
+                continue;
+            };
+            let streak = fallback_streak(&dir, &issue_id);
+            if !should_recover(entry.last_judge_at, *updated_at, streak, now) {
+                continue;
+            }
+            let Some(live) = live_from_history(host, &sid) else {
+                continue;
+            };
+            crate::hlog!(
+                "[bbc-evolution] 事项 {issue_id} 补判（上次判定={:?} 会话 updated={updated_at} 兜底 streak={streak}）",
+                entry.last_judge_at
+            );
+            self.start_judge_inner(host, &dir, &ws_id, &sid, Some(live));
         }
     }
 
@@ -1080,6 +1270,88 @@ mod tests {
         let mut bare = card();
         bare["nextStep"] = json!("");
         assert!(apply(&bare, &verdict("implementing", "idle", "none"), 1).is_err());
+    }
+
+    /// 2026-12-28：壳侧白名单必须与 RT `bbrt-project/src/issue.rs` 的常量逐字一致——
+    /// 判定提示词教的是 RT 的取值（waiting_decision / diagnosed），旧壳表是另一套
+    /// （waiting_for_decision / in_review…）→ 判定整条被丢、卡面永远不动。
+    #[test]
+    fn whitelist_matches_rt_issue_constants() {
+        let stages = [
+            "received",
+            "investigating",
+            "diagnosed",
+            "planning",
+            "reviewing",
+            "ready",
+            "implementing",
+            "verifying",
+            "accepted",
+            "done",
+            "cancelled",
+            "paused",
+        ];
+        let run_states = [
+            "idle",
+            "queued",
+            "running",
+            "waiting_dependency",
+            "waiting_decision",
+            "blocked",
+            "paused",
+            "ended",
+            "unknown",
+        ];
+        let outcomes = [
+            "none",
+            "confirmed",
+            "not_reproduced",
+            "no_change_needed",
+            "completed",
+            "partial",
+            "failed",
+            "verify_failed",
+            "verified",
+            "needs_human",
+            "unknown",
+        ];
+        assert_eq!(STAGES, &stages[..]);
+        assert_eq!(RUN_STATES, &run_states[..]);
+        assert_eq!(OUTCOMES, &outcomes[..]);
+        assert_eq!(
+            DONE_OUTCOMES,
+            &["completed", "verified", "no_change_needed"][..]
+        );
+        assert_eq!(TERMINAL, &["done", "cancelled"][..]);
+        // 2026-12-28 真机撞过的两个值：等待拍板的 waiting_decision、已定位的 diagnosed
+        assert!(apply(
+            &card(),
+            &verdict("diagnosed", "waiting_decision", "confirmed"),
+            1
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn should_recover_covers_lost_close_and_rejected_judge() {
+        let now = 1_000_000;
+        // 从没判过 + 会话有活动 → 补
+        assert!(should_recover(None, 10, 0, now));
+        // 刚起过判定（冷却内）→ 不补
+        assert!(!should_recover(Some(now - 1_000), 10, 0, now));
+        // 会话在 lastJudgeAt 之后又有活动（收口事件丢了）→ 补
+        assert!(should_recover(Some(now - 120_000), now - 60_000, 0, now));
+        // 判过了、没新活动、也没兜底 → 不补
+        assert!(!should_recover(Some(now - 120_000), now - 180_000, 0, now));
+        // 上次判定被拒（兜底行）且没超上限 → 重判
+        assert!(should_recover(Some(now - 120_000), now - 180_000, 1, now));
+        // 兜底到上限 → 不补（等新回合收口重置）
+        assert!(!should_recover(
+            Some(now - 120_000),
+            now - 180_000,
+            RECOVER_MAX_FAIL_STREAK,
+            now
+        ));
     }
 
     #[test]
