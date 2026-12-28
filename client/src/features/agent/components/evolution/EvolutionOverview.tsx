@@ -23,7 +23,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Alert, Checkbox, DatePicker, Input, Modal, Space, Spin, Tag, Typography, message, theme } from 'antd';
+import { Alert, Checkbox, DatePicker, Input, Modal, Space, Tag, Typography, message, theme } from 'antd';
 import { Check, ChevronDown, ChevronRight, MonitorPlay, Pause, Play, Power, Zap } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
@@ -62,12 +62,14 @@ import {
   TERMINAL_STAGES,
   V5_ACTION_TEXT,
   issueZone,
+  runStateTagOf,
   stateLine,
   type BulkAction,
   type IssueVM,
   type IssueV5Action,
 } from './issue';
-import { EvoCard as Card, ImplementInfo, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText, stripLeadTemplate } from './shared';
+import { EvoCard as Card, EvolutionModelSelect, ImplementInfo, LiveBadge, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText, stripLeadTemplate } from './shared';
+import { DEFAULT_MODEL_KEY } from '../../utils/modelPref';
 
 export type OverviewTab = 'proposals' | 'decisions' | 'knowledge';
 
@@ -167,7 +169,23 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
 }) {
   const { token } = theme.useToken();
   const trace = useEvolutionStore((s) => s.trace);
+  const updateSettings = useEvolutionStore((s) => s.updateSettings);
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelError, setModelError] = useState<string | null>(null);
   const p = detail.project;
+  // 模型 chip（2026-12-31）：与设置页同一个下拉，选完即存（不用进设置页）
+  const modelKey = p.model && p.model.trim() ? p.model.trim() : DEFAULT_MODEL_KEY;
+  const switchModel = async (v: string) => {
+    setModelBusy(true);
+    setModelError(null);
+    try {
+      await updateSettings(p.workspaceId, { model: v === DEFAULT_MODEL_KEY ? null : v });
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setModelBusy(false);
+    }
+  };
   const running = p.status === 'running' || p.status === 'initializing';
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -309,6 +327,20 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
         </Typography.Text>
       ) : null}
 
+      {/* 2026-12-31：整体模型 chip——点选即存（项目助手与执行任务统一用这个模型） */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 8, flexWrap: 'wrap' }} data-testid="evolution-model-row">
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>模型</Typography.Text>
+        <EvolutionModelSelect
+          size="small"
+          value={modelKey}
+          onChange={(v) => void switchModel(v)}
+          disabled={busy || modelBusy}
+          style={{ minWidth: 190, maxWidth: 300 }}
+          testId="evolution-model-chip"
+        />
+        {modelError ? <Typography.Text type="danger" style={{ fontSize: 11 }}>{modelError}</Typography.Text> : null}
+      </div>
+
       {suggestions.length ? <SuggestionBar workspaceId={p.workspaceId} suggestions={suggestions} /> : null}
 
     </div>
@@ -372,23 +404,18 @@ function Pipeline({ id, progress }: { id: string; progress: IssueProgress }) {
   );
 }
 
-/** 三维状态小标：「实施中 · 运行中 · 部分完成」（stage 主标 + runState/outcome 小标） */
+/** 静态状态标签簇（阶段 / 运行态 / 结果 / 自主度 / 到点）：只放卡的语义状态。
+ *  实时态（处理中 / 评估中）不在簇里——由 LiveBadge 单独显在标题行（2026-12-31） */
 function StateCluster({ vm }: { vm: IssueVM }) {
+  const run = runStateTagOf(vm);
   return (
     <Space size={4} wrap data-testid={`evolution-issue-state-${vm.id}`} title={stateLine(vm)}>
       <Tag color={vm.stageColor} style={{ marginInlineEnd: 0 }} data-testid={`evolution-issue-stage-${vm.id}`}>
         {vm.stageText}
       </Tag>
-      {/* D57 v8 §4.1：正在评估（事项会话停了但判定在跑）——不然看着像活停下来了 */}
-      {vm.judging ? (
-        <Tag color="processing" style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-judging-${vm.id}`}>
-          <Spin size="small" style={{ marginInlineEnd: 4 }} />
-          评估中…
-        </Tag>
-      ) : null}
-      {vm.runStateText ? (
-        <Tag color={vm.runStateColor} style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-run-${vm.id}`}>
-          {vm.runStateText}
+      {run ? (
+        <Tag color={run.color} style={{ marginInlineEnd: 0, fontSize: 11 }} data-testid={`evolution-issue-run-${vm.id}`}>
+          {run.text}
         </Tag>
       ) : null}
       {vm.outcomeText ? (
@@ -463,6 +490,8 @@ function IssueRow({ vm, selectable, selected, onToggleSelect, proposal, onOpen }
             {vm.title}
           </a>
         </Typography.Text>
+        {/* 2026-12-31：实时态单独一条（呼吸点 + 处理中/评估中），不跟状态标签挤在同一处 */}
+        <LiveBadge live={vm.live} testId={`evolution-issue-live-${vm.id}`} />
         {/* D57 v7：事项会话不进左栏（origin=project-issue）——行内给一个直达入口；详情仍走抽屉 */}
         {vm.sessionId ? (
           <Button

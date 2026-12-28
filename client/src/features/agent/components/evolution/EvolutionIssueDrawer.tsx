@@ -57,7 +57,7 @@ import {
   type IssueVM,
   type IssueV5Action,
 } from './issue';
-import { fmtTime } from './shared';
+import { LiveBadge, fmtTime } from './shared';
 
 function Section({ title, testId, extra, children }: { title: string; testId: string; extra?: ReactNode; children: ReactNode }) {
   return (
@@ -358,6 +358,8 @@ export function EvolutionIssueDrawer({ workspaceId, issue, busy, onClose, onActi
           <Space size={8} wrap>
             <span>{issue.title}</span>
             <Tag style={{ marginInlineEnd: 0 }}>{issue.id}</Tag>
+            {/* 2026-12-31：实时态单独一条（处理中/评估中） */}
+            <LiveBadge live={issue.live} testId={`evolution-issue-drawer-live-${issue.id}`} />
             <Tag color={issue.stageColor} style={{ marginInlineEnd: 0 }}>{issue.stageText}</Tag>
             {/* D57：事项会话是该事项唯一的对话；左栏也能看到它了，这里给一个直达入口 */}
             {issue.sessionId ? (

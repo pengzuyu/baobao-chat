@@ -2,8 +2,11 @@
  * 项目进化页面共用小件：状态色/文案、Tag 映射、时间格式化。
  */
 
-import { Tag, Typography } from 'antd';
-import type { ReactNode } from 'react';
+import { useMemo } from 'react';
+import { Select, Tag, Typography, theme } from 'antd';
+import { DEFAULT_MODEL_KEY, buildModelGroups, modelLabelOf, modelRefListed } from '../../utils/modelPref';
+import { useAgentStore } from '../../store/agent';
+import type { CSSProperties, ReactNode } from 'react';
 import type {
   Decision,
   EvolutionMode,
@@ -174,6 +177,41 @@ export function ImplementInfo({ p }: { p: ProposalMeta }) {
   );
 }
 
+/** 实时态徽标（2026-12-31）：与静态状态标签簇**分开**显示的那条——呼吸点 + 处理中 / 评估中…
+ *  不再是 Tag，不跟阶段/结果/自主度挤在一起（用户口径：实时状态和状态标签不要显示在一个地方） */
+export function LiveBadge({ live, testId, style }: {
+  live: 'processing' | 'judging' | null;
+  testId?: string;
+  style?: CSSProperties;
+}) {
+  const { token } = theme.useToken();
+  if (!live) return null;
+  const text = live === 'processing' ? '处理中' : '评估中…';
+  const title = live === 'processing'
+    ? '事项会话正在跑这一轮（点「看过程」看当下进展）'
+    : '事项会话已收口，正在评估这一轮与下一步';
+  return (
+    <span
+      data-testid={testId}
+      data-live={live}
+      title={title}
+      style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: token.colorPrimary, whiteSpace: 'nowrap', flexShrink: 0, ...style }}
+    >
+      <span
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: '50%',
+          background: token.colorPrimary,
+          flexShrink: 0,
+          animation: 'agc-pulse 0.9s steps(2) infinite',
+        }}
+      />
+      {text}
+    </span>
+  );
+}
+
 /** 状态点（左栏行首）：running 绿脉动 / sleeping 灰 / waiting_event 橙 / paused 黄 / error 红 / disabled 不显示 */
 export function StatusDot({ status }: { status: EvolutionStatus }) {
   if (status === 'disabled') return <span style={{ display: 'inline-block', width: 8, height: 8 }} />;
@@ -240,6 +278,54 @@ export function fmtAfterSeconds(sec: number | null | undefined): string {
   if (sec % 3_600 === 0) return `${sec / 3_600} 小时`;
   if (sec % 60 === 0) return `${sec / 60} 分钟`;
   return `${sec} 秒`;
+}
+
+/** 项目进化的「模型」下拉（2026-12-31）：与对话 / 定时任务同一份清单（默认 + 我的供应商），
+ *  当前值已失效时追加「已失效」组。设置页表单与全览状态卡 chip 共用。 */
+export function EvolutionModelSelect({ value, onChange, disabled, size, style, testId }: {
+  /** 'default'=跟随全局主模型 / 'p:<供应商ID>:<模型>'=直达引用 */
+  value: string;
+  onChange: (v: string) => void;
+  disabled?: boolean;
+  size?: 'small' | 'middle';
+  style?: CSSProperties;
+  testId?: string;
+}) {
+  const providers = useAgentStore((s) => s.providers);
+  const defaultModel = useAgentStore((s) => s.defaultModel);
+  const options = useMemo(() => {
+    const [def, ...rest] = buildModelGroups(providers ?? [], defaultModel);
+    const groups = [
+      {
+        label: def.label,
+        options: def.options.map((o) => ({ value: o.value, label: o.sub ? `${o.label}（${o.sub}）` : o.label })),
+      },
+      ...rest.map((g) => ({
+        label: g.label,
+        options: g.options.map((o) => ({ value: o.value, label: o.label, title: o.sub })),
+      })),
+    ];
+    if (value !== DEFAULT_MODEL_KEY && providers && !modelRefListed(value, providers)) {
+      groups.push({
+        label: '已失效',
+        options: [{ value, label: `${modelLabelOf(value)}（供应商已不存在）` }],
+      });
+    }
+    return groups;
+  }, [providers, defaultModel, value]);
+  return (
+    <Select
+      value={value}
+      onChange={onChange}
+      options={options}
+      loading={!providers}
+      size={size}
+      disabled={disabled}
+      style={style}
+      popupMatchSelectWidth={false}
+      data-testid={testId}
+    />
+  );
 }
 
 /** 左栏副行的「下次」短语：休眠=相对时间 / 等待决策=等决策 / 暂停=已暂停 / 未开启 */

@@ -6,12 +6,13 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Alert, Checkbox, Input, InputNumber, Popconfirm, Select, Slider, Space, Switch, Typography } from 'antd';
+import { Alert, Checkbox, InputNumber, Popconfirm, Select, Slider, Space, Switch, Typography } from 'antd';
 import { Power } from 'lucide-react';
 import { Button } from '../../../../shared/ui/Button';
 import { useEvolutionStore } from '../../store/evolution';
+import { DEFAULT_MODEL_KEY } from '../../utils/modelPref';
 import type { EvolutionDetail, EvolutionMode } from '../../bridge/evolution';
-import { EvoCard, MODE_LABELS, TENDENCY_LABELS, StatusTag, fmtDuration, fmtTokens } from './shared';
+import { EvolutionModelSelect, EvoCard, MODE_LABELS, TENDENCY_LABELS, StatusTag, fmtDuration, fmtTokens } from './shared';
 
 const MARKS = Object.fromEntries(
   Object.entries(TENDENCY_LABELS).map(([k, v]) => [Number(k), { label: v, style: { fontSize: 10 } }]),
@@ -62,9 +63,11 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
   const oppsDirty = customOpps !== oppBaseline.customized || (customOpps && maxOpps !== oppBaseline.max);
   const cost = costOf(detail.rounds);
 
+  // 项目模型：'default'=跟随全局主模型 / 'p:<供应商ID>:<模型>'=直达引用（同对话/定时任务值域）
+  const modelKeyOf = (m: string | null | undefined) => (m && m.trim() ? m.trim() : DEFAULT_MODEL_KEY);
   const [tendency, setTendency] = useState<number>(project.tendency ?? 3);
   const [mode, setMode] = useState<EvolutionMode>(project.mode ?? 'auto-edit');
-  const [model, setModel] = useState(project.model ?? '');
+  const [model, setModel] = useState<string>(modelKeyOf(project.model));
   const [externalResearch, setExternalResearch] = useState(project.scope?.externalResearch ?? false);
   const [sessionHistory, setSessionHistory] = useState(project.scope?.sessionHistory ?? true);
   // v3 巡检间隔（分钟）：缺省按 D57 v6 默认 720（一天两次）展示；只在改动时随保存下发
@@ -77,7 +80,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
   const [baseline, setBaseline] = useState(() => ({
     tendency: project.tendency ?? 3,
     mode: project.mode ?? 'auto-edit',
-    model: project.model ?? '',
+    model: modelKeyOf(project.model),
     externalResearch: project.scope?.externalResearch ?? false,
     sessionHistory: project.scope?.sessionHistory ?? true,
   }));
@@ -85,7 +88,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
     const next = {
       tendency: project.tendency ?? 3,
       mode: project.mode ?? 'auto-edit',
-      model: project.model ?? '',
+      model: modelKeyOf(project.model),
       externalResearch: project.scope?.externalResearch ?? false,
       sessionHistory: project.scope?.sessionHistory ?? true,
     };
@@ -126,7 +129,7 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
       await updateSettings(project.workspaceId, {
         tendency,
         mode,
-        model: model.trim() ? model.trim() : null,
+        model: model === DEFAULT_MODEL_KEY ? null : model,
         externalResearch,
         sessionHistory,
         ...(oppsDirty ? { maxNewOpportunitiesPerRound: customOpps ? maxOpps : null } : {}),
@@ -179,16 +182,17 @@ export function EvolutionSettings({ detail, onChanged }: { detail: EvolutionDeta
           </div>
           <div>
             <Typography.Text strong>模型</Typography.Text>
-            <Input
-              style={{ marginTop: 4 }}
-              placeholder="留空=默认模型；或填 p:<供应商ID>:<模型名>"
+            <EvolutionModelSelect
+              style={{ width: '100%', marginTop: 4 }}
               value={model}
-              onChange={(e) => setModel(e.target.value)}
+              onChange={setModel}
+              disabled={busy}
+              testId="evolution-model-select"
             />
           </div>
           <div data-testid="evolution-global-model-note">
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              项目助手与执行任务统一使用全局模型（设置 → 模型供应商）。
+              项目助手与执行任务统一用这一个模型；选「默认」跟随全局主模型（Agent 设置 → 模型供应商里改，改了自动跟随）。
             </Typography.Text>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

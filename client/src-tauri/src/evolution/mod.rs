@@ -401,6 +401,9 @@ pub struct Runtime {
     probe_running: Mutex<std::collections::HashSet<String>>,
     /// D57 v7 §4：事项会话的本轮摘要（机械累积，零额外协议）
     digest: judge::DigestBook,
+    /// 2026-12-31：会话实时态（sid → session.state，RT 事件旁路更新）
+    /// ——事项行「处理中」徽标用（不落盘：重启后会话不再在跑）
+    session_states: Mutex<HashMap<String, String>>,
     /// D57 v7 §4.3：已起、尚未消费的判定轮（ws-id, issueId, runId）
     judge_pending: Mutex<Vec<(String, String, String, i64)>>,
     /// 上一个 tick 是否留下待办（排队任务/待派事项/待消化回报/待跑判定/预筛在跑）：
@@ -437,6 +440,7 @@ impl Runtime {
             awake: awake::AwakeClock::new(),
             probe_running: Mutex::new(std::collections::HashSet::new()),
             digest: judge::DigestBook::new(),
+            session_states: Mutex::new(HashMap::new()),
             judge_pending: Mutex::new(Vec::new()),
             pending_work: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1248,7 +1252,7 @@ impl Runtime {
         vision: Option<String>,
         tendency: Option<u32>,
         mode: Option<String>,
-        model: Option<String>,
+        model: Option<Option<String>>,
         model_pool: Option<ModelPool>,
         external_research: Option<bool>,
         session_history: Option<bool>,
@@ -1271,8 +1275,12 @@ impl Runtime {
         if let Some(m) = mode {
             p.mode = validate_mode(&m)?;
         }
+        // 三态：Some(None)=显式 null → 清空回默认模型；Some(Some(s))=设置
         if let Some(m) = model {
-            p.model = normalize_model(&m)?;
+            p.model = match m {
+                Some(s) => normalize_model(&s)?,
+                None => None,
+            };
         }
         // v4 §2.1：四档执行模型池——逐档形态宽松校验（空串=跟随会话模型）
         if let Some(pool) = model_pool {
@@ -2059,6 +2067,18 @@ impl Runtime {
         match ty {
             "session.state" | "session.ended" => {
                 let sid = payload["session_id"].as_str().unwrap_or("");
+                // 2026-12-31：记会话实时态（事项行「处理中」徽标的真相源；ended 即摘除）
+                if !sid.is_empty() {
+                    let mut m = self.session_states.lock().unwrap();
+                    if ty == "session.ended" {
+                        m.remove(sid);
+                    } else {
+                        m.insert(
+                            sid.to_string(),
+                            payload["state"].as_str().unwrap_or("").to_string(),
+                        );
+                    }
+                }
                 // D57 v7 §4.3：事项会话收口 → 下个 tick 起判定轮（dispatch 没有 host，
                 // 只登记、不在这里发请求）
                 if ty == "session.state" {
@@ -2821,7 +2841,9 @@ pub struct UpdateSettingsInput {
     pub vision: Option<String>,
     pub tendency: Option<u32>,
     pub mode: Option<String>,
-    pub model: Option<String>,
+    /// 三态：缺键=不改；显式 null=清空回默认模型；字符串=设置
+    #[serde(default, deserialize_with = "deserialize_double_option_string")]
+    pub model: Option<Option<String>>,
     /// v4 §2.1：四档执行模型池（不传=不动；传了逐档覆盖，空串=跟随会话模型）
     pub model_pool: Option<ModelPool>,
     pub external_research: Option<bool>,
@@ -2831,6 +2853,14 @@ pub struct UpdateSettingsInput {
     pub max_new_opportunities_per_round: Option<Option<u32>>,
     /// v3：巡检间隔（分钟，30…1440）
     pub patrol_every_minutes: Option<u32>,
+}
+
+/// 同上，字符串形态：缺键 → None；显式 null → Some(None)；字符串 → Some(Some(s))
+fn deserialize_double_option_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    let v: Option<serde_json::Value> = Option::deserialize(d)?;
+    Ok(Some(v.and_then(|x| x.as_str().map(|s| s.to_string()))))
 }
 
 /// 三态字段：缺键 → None；显式 null → Some(None)；数字 → Some(Some(n))
@@ -4404,6 +4434,48 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("模型引用格式非法"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2026-12-31：model 三态——显式 null 能清回默认模型（此前 null 被当「不改」，填过就退不回默认）
+    #[test]
+    fn update_settings_clears_model_on_explicit_null() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-mc");
+        p.enabled = false;
+        rt.store.put(p).unwrap();
+        let host = AgentHost::new(std::env::temp_dir(), Arc::new(|_: Value| {}));
+        let set = rt
+            .update_settings(&host, "ws-mc", None, None, None, Some(Some("p:a:big".into())), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(set.model.as_deref(), Some("p:a:big"));
+        // 不传 = 不动
+        let keep = rt
+            .update_settings(&host, "ws-mc", None, None, None, None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(keep.model.as_deref(), Some("p:a:big"));
+        // 显式 null = 清回默认模型
+        let cleared = rt
+            .update_settings(&host, "ws-mc", None, None, None, Some(None), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(cleared.model, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2026-12-31：会话实时态——session.state 记下、session.ended 摘除；只有活着态算「在处理」
+    #[test]
+    fn session_state_tracks_active_for_live_badge() {
+        let (rt, dir) = rt_with_dir();
+        rt.dispatch(&json!({"type": "session.state", "session_id": "s1", "state": "running"}));
+        assert!(rt.session_active("s1"));
+        assert!(!rt.session_active("s2"));
+        rt.dispatch(&json!({"type": "session.state", "session_id": "s1", "state": "waiting_permission"}));
+        assert!(rt.session_active("s1"));
+        rt.dispatch(&json!({"type": "session.state", "session_id": "s1", "state": "idle"}));
+        assert!(!rt.session_active("s1"));
+        rt.dispatch(&json!({"type": "session.state", "session_id": "s1", "state": "running"}));
+        rt.dispatch(&json!({"type": "session.ended", "session_id": "s1"}));
+        assert!(!rt.session_active("s1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -260,7 +260,12 @@ pub fn issue_run_states(dir: &Path) -> HashMap<String, String> {
 /// 只派生下面四个“机械态”：running（有执行体）/ queued（有待领任务）/ idle（都没了，
 /// 还有下一步可做）/ ended（终态）；`paused`、`waiting_decision`、`blocked` 是有人
 /// 显式拍的，一律不碰。
-pub fn sync_issue_run_states(dir: &Path, tasks: &[Task], claims: &Claims) -> bool {
+pub fn sync_issue_run_states(
+    dir: &Path,
+    tasks: &[Task],
+    claims: &Claims,
+    active_issues: &std::collections::HashSet<String>,
+) -> bool {
     let mut issues = read_issues(dir);
     if issues.is_empty() {
         return false;
@@ -278,12 +283,13 @@ pub fn sync_issue_run_states(dir: &Path, tasks: &[Task], claims: &Claims) -> boo
         let stage = card["stage"].as_str().unwrap_or("");
         let terminal = matches!(stage, "done" | "cancelled");
         let mine: Vec<&Task> = tasks.iter().filter(|t| t.issue_id == id).collect();
-        let running = mine.iter().any(|t| {
-            claims
-                .claims
-                .get(&t.id)
-                .is_some_and(|c| c.state == "running")
-        });
+        let running = active_issues.contains(&id)
+            || mine.iter().any(|t| {
+                claims
+                    .claims
+                    .get(&t.id)
+                    .is_some_and(|c| c.state == "running")
+            });
         let queued = mine.iter().any(|t| {
             t.status == "queued"
                 && !claims.claims.get(&t.id).is_some_and(|c| {
@@ -1385,8 +1391,17 @@ impl Runtime {
                     crate::hlog!("[bbc-evolution] 写 claims.json 失败：{e}");
                 }
             }
+            // 2026-12-31：事项会话正在跑也算 running——单通道后有会话的事项不再领 worker
+            // 任务，不认会话的话这里会把 running 抹成 idle（行上看不到在干，到期判定还会
+            // 把长会话当「停住 4h」）
+            let active_issues: std::collections::HashSet<String> =
+                super::judge::read_sessions(&ctx.dir)
+                    .into_iter()
+                    .filter(|(_, e)| self.session_active(&e.session_id))
+                    .map(|(id, _)| id)
+                    .collect();
             // D57 v7：卡片运行态跟着任务/领取记录对齐（running/queued/idle/ended）
-            sync_issue_run_states(&ctx.dir, &ctx.tasks, &ctx.claims);
+            sync_issue_run_states(&ctx.dir, &ctx.tasks, &ctx.claims, &active_issues);
             // D57 v7：有待领取的任务、或有执行体在跑，都要把 tick 收紧——
             // 否则执行体卡住时，要到下一个空闲周期（5 分钟）才会被发现。
             let running_here = ctx
@@ -1613,6 +1628,7 @@ impl Runtime {
             if let Some(m) = obj.as_object_mut() {
                 m.insert("tasks".into(), json!(rows));
                 m.insert("claims".into(), json!(claim_rows));
+                let has_running_claim = !running.is_empty();
                 m.insert("running".into(), Value::Object(running));
                 // D57 v7 §8：事项会话 id（`sessions.json` 壳拥有）——前端据此出
                 // 「看过程」入口。事项会话不在左栏（origin=project-issue），
@@ -1630,7 +1646,20 @@ impl Runtime {
                     .get(&iid)
                     .map(|e| e.session_id.clone())
                     .unwrap_or_default();
-                m.insert("judging".into(), json!(self.is_judging(ws_id, &iid, &sid)));
+                let judging = self.is_judging(ws_id, &iid, &sid);
+                m.insert("judging".into(), json!(judging));
+                // 2026-12-31：实时态（与静态状态标签分开的那条）——
+                // processing=正在干活（事项会话跑着一轮或执行体在跑）/ judging=评估中 / 空=没在干
+                m.insert(
+                    "live".into(),
+                    json!(if self.session_active(&sid) || has_running_claim {
+                        "processing"
+                    } else if judging {
+                        "judging"
+                    } else {
+                        ""
+                    }),
+                );
             }
             out.push(obj);
         }
@@ -2266,35 +2295,42 @@ mod tests {
 
         let mut t1 = task("T-1-1", "I-1", "workspace");
         t1.status = "queued".into();
+        let none: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // 1) 建了任务还没领 → queued
         write(vec![card("I-1", "idle")]);
-        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default()));
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default(), &none));
         assert_eq!(get("I-1"), "queued");
 
         // 2) 被领取并在跑 → running（这个转之前不存在，卡片会永远写“排队中”）
         let claims = claims_with(vec![running_claim("T-1-1", "r-1", 1, 2_000)]);
-        assert!(sync_issue_run_states(&dir, &[t1.clone()], &claims));
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &claims, &none));
         assert_eq!(get("I-1"), "running");
         // 值没变就不写盘（不制造无意义的 updatedAt 变动）
-        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims));
+        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims, &none));
 
         // 3) 任务收口、且没别的任务 → 回 idle
         let mut done = t1.clone();
         done.status = "done".into();
         let mut done_claims = claims.clone();
         done_claims.claims.get_mut("T-1-1").unwrap().state = "done".into();
-        assert!(sync_issue_run_states(&dir, &[done.clone()], &done_claims));
+        assert!(sync_issue_run_states(&dir, &[done.clone()], &done_claims, &none));
         assert_eq!(get("I-1"), "idle");
+
+        // 3b) 单通道：没 worker 任务但事项会话在跑 → 也算 running（不被抹成 idle）
+        let active: std::collections::HashSet<String> = ["I-1".to_string()].into_iter().collect();
+        assert!(sync_issue_run_states(&dir, &[done.clone()], &done_claims, &active));
+        assert_eq!(get("I-1"), "running");
+        assert!(!sync_issue_run_states(&dir, &[done.clone()], &done_claims, &active));
 
         // 4) 有人显式拍的态（等决策/暂停）不被覆盖
         write(vec![card("I-1", "waiting_decision")]);
-        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims));
+        assert!(!sync_issue_run_states(&dir, &[t1.clone()], &claims, &none));
         assert_eq!(get("I-1"), "waiting_decision");
 
         // 5) 终态 → ended
         write(vec![json!({"id": "I-1", "stage": "done", "runState": "queued", "updatedAt": 1})]);
-        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default()));
+        assert!(sync_issue_run_states(&dir, &[t1.clone()], &Claims::default(), &none));
         assert_eq!(get("I-1"), "ended");
 
         let _ = std::fs::remove_dir_all(&dir);

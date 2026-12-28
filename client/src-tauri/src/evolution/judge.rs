@@ -701,6 +701,22 @@ impl Runtime {
         !session_id.is_empty() && self.digest.is_idle(session_id)
     }
 
+    /// 2026-12-31：这个会话现在是否正在干活（running / 等审批 / 等回答 / 派子 agent）。
+    /// 事项行「处理中」徽标用；不落盘——重启后 RT 已不在跑，返回 false 是对的。
+    pub(crate) fn session_active(&self, sid: &str) -> bool {
+        if sid.is_empty() {
+            return false;
+        }
+        matches!(
+            self.session_states
+                .lock()
+                .unwrap()
+                .get(sid)
+                .map(|s| s.as_str()),
+            Some("running" | "waiting_permission" | "waiting_clarify" | "subagent_fanout")
+        )
+    }
+
     /// tick 入口：处理所有待判定的事项会话 + 待判的 worker 任务结果
     pub(crate) fn run_pending_judges(&self, host: &AgentHost) {
         for sid in self.digest.take_idle() {

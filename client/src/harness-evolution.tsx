@@ -250,6 +250,8 @@ type V5Issue = {
   sessionId?: string | null;
   /** D57 v8 §4.1：正在评估（事项行出「评估中…」） */
   judging?: boolean;
+  /** 2026-12-31：实时态（processing=处理中 / judging=评估中 / 空=没在干） */
+  live?: string;
   createdAt: number;
   updatedAt: number;
 };
@@ -548,7 +550,7 @@ function Harness() {
       check('S2 evolution_get(ws-1)', callsOf('evolution_get').some((c) => c.args.workspaceId === 'ws-1'), callsOf('evolution_get').map((c) => c.args));
       await waitFor(() => document.querySelector('[data-testid="evolution-status-bar"]') !== null);
       // v5 事项全量（project_issues）异步到达：等到事项卡带 runState 三维标再断流水线
-      await waitFor(() => !!document.querySelector('[data-testid="evolution-issue-run-O-001"]'), 8000);
+      await waitFor(() => !!document.querySelector('[data-testid="evolution-issue-live-O-001"]'), 8000);
       check('S2b dashboard 状态条渲染', !!document.querySelector('[data-testid="evolution-tab-overview"]'));
 
       // S3 dashboard 内容（v3：全览=状态条 + 建议 + 计划/机会两栏 + 对话流；漏斗已退役）
@@ -788,9 +790,15 @@ function Harness() {
         settingsText.slice(0, 200),
       );
       check(
-        'S12m2 设置页出现「统一使用全局模型」说明',
-        (document.querySelector('[data-testid="evolution-global-model-note"]')?.textContent ?? '').includes('统一使用全局模型'),
+        'S12m2 设置页出现「跟随全局主模型」说明',
+        (document.querySelector('[data-testid="evolution-global-model-note"]')?.textContent ?? '').includes('跟随全局主模型'),
         document.querySelector('[data-testid="evolution-global-model-note"]')?.textContent,
+      );
+      // 2026-12-31：模型从自由文本 Input 换成与对话/定时任务同源的下拉（默认 + 我的供应商）
+      check(
+        'S12m3 模型是下拉（不再是 p:<供应商>:<模型> 手填框）',
+        !!document.querySelector('[data-testid="evolution-model-select"]') && !(document.querySelector('[data-testid="evolution-settings-card"] input[placeholder^="留空=默认模型"]')),
+        document.querySelector('[data-testid="evolution-model-select"]')?.textContent,
       );
       const cb = document.querySelector('[data-testid="evolution-budget-override"] input[type="checkbox"]') as HTMLInputElement | null;
       cb?.click();
@@ -864,9 +872,9 @@ function Harness() {
       // S16 v5（契约 §2/§5/§9）：三维状态 / nextStep / 最近进展 / 指令钮 / 详情抽屉
       await waitFor(() => !!document.querySelector('[data-testid="evolution-issue-run-I-002"]'), 8000);
       check(
-        'S16a 三维状态 A：O-001「调查中 · 运行中」（outcome=none 不出第三标）',
-        issueText('evolution-issue-stage-O-001').includes('调查中') && issueText('evolution-issue-run-O-001').includes('运行中') && !document.querySelector('[data-testid="evolution-issue-outcome-O-001"]'),
-        { stage: issueText('evolution-issue-stage-O-001'), run: issueText('evolution-issue-run-O-001') },
+        'S16a 三维状态 A：O-001「调查中」+ 实时态「处理中」（运行态不再当状态标签）',
+        issueText('evolution-issue-stage-O-001').includes('调查中') && issueText('evolution-issue-live-O-001').includes('处理中') && !document.querySelector('[data-testid="evolution-issue-run-O-001"]') && !document.querySelector('[data-testid="evolution-issue-outcome-O-001"]'),
+        { stage: issueText('evolution-issue-stage-O-001'), live: issueText('evolution-issue-live-O-001') },
       );
       const stateI2 = issueText('evolution-issue-state-I-002');
       check('S16b 三维状态 B：I-002「实施中 · 已暂停 · 部分完成」', stateI2.includes('实施中') && stateI2.includes('已暂停') && stateI2.includes('部分完成'), stateI2);
@@ -928,7 +936,7 @@ function Harness() {
       await waitFor(() => document.querySelector('[data-testid="evolution-issue-drawer-state-line"]') !== null, 5000);
       check(
         'S16j 详情「当前状态」三维 + nextStep',
-        issueText('evolution-issue-drawer-state-line').includes('调查中') && issueText('evolution-issue-drawer-state-line').includes('运行中') && issueText('evolution-issue-drawer-next').includes('技术分析调查中'),
+        issueText('evolution-issue-drawer-state-line').includes('调查中') && issueText('evolution-issue-drawer-state-line').includes('处理中') && issueText('evolution-issue-drawer-next').includes('技术分析调查中'),
         { state: issueText('evolution-issue-drawer-state-line'), next: issueText('evolution-issue-drawer-next') },
       );
       check(
@@ -1112,10 +1120,10 @@ function Harness() {
       );
       setKw('');
       await waitFor(() => rowIds().length === 5, 5000);
-      // 只看有任务在跑的
+      // 只看在干的（处理中/评估中）
       (document.querySelector('[data-testid="evolution-all-running-toggle"]') as HTMLElement | null)?.click();
-      await waitFor(() => rowIds().length === 1, 5000);
-      check('S19i 「只看有任务在跑的」只剩 O-001（claim running）', rowIds().length === 1 && rowIds()[0] === 'O-001', rowIds());
+      await waitFor(() => rowIds().length === 2, 5000);
+      check('S19i 「只看在干的」只剩 O-001（处理中）与 I-002（评估中）', rowIds().length === 2 && rowIds().includes('O-001') && rowIds().includes('I-002'), rowIds());
       (document.querySelector('[data-testid="evolution-all-running-toggle"]') as HTMLElement | null)?.click();
       await waitFor(() => rowIds().length === 5, 5000);
       // 行尾指令钮按状态出
@@ -1322,9 +1330,15 @@ function Harness() {
       // D57 v7：事项会话不在左栏 → 有 sessionId 的事项才出「看过程」入口（S20 段）
       check('S20a 已派发事项出「看过程」（sessionId 在位）', !!document.querySelector('[data-testid="evolution-issue-process-D-001"]'));
       check('S20b 未派发事项不出「看过程」', !document.querySelector('[data-testid="evolution-issue-process-O-001"]'));
-      // D57 v8 §4.1：正在评估的事项出「评估中…」（会话停了但判定在跑）
-      check('S20c 正在评估的事项出「评估中…」标', (document.querySelector('[data-testid="evolution-issue-judging-I-002"]')?.textContent ?? '').includes('评估中'));
-      check('S20d 未在评估的事项不出「评估中」标', !document.querySelector('[data-testid="evolution-issue-judging-D-001"]'));
+      // D57 v8 §4.1：正在评估的事项出「评估中…」（会话停了但判定在跑）；2026-12-31 起是独立实时态徽标，不进状态标签簇
+      check('S20c 正在评估的事项出「评估中…」徽标', (document.querySelector('[data-testid="evolution-issue-live-I-002"]')?.textContent ?? '').includes('评估中'));
+      check('S20d 未在评估/未在干的事项不出实时态徽标', !document.querySelector('[data-testid="evolution-issue-live-D-001"]'));
+      check(
+        'S20e 实时态与状态标签分家：评估中不在状态标签簇里',
+        !issueText('evolution-issue-state-I-002').includes('评估中') &&
+          issueText('evolution-issue-live-I-002').includes('评估中'),
+        { state: issueText('evolution-issue-state-I-002'), live: issueText('evolution-issue-live-I-002') },
+      );
       projectIssuesFail = true;
       emit('evolution://event', { kind: 'round_finished', projectId: 'ws-1' });
       await waitFor(() => !document.querySelector('[data-testid="evolution-issue-run-D-001"]'), 12000);

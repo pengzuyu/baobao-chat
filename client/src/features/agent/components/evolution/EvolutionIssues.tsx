@@ -1,9 +1,10 @@
 /**
  * 「全部事项」页签（D57 v5 / M5）：把四区里分散的事项压成一屏列表，跨区一眼看完。
  * - 顶部筛选：阶段（全部/进行中/等你决定/已完成/已取消，判据同全览的 issueZone）/
- *   优先级（全部/高/中/低）/ 关键词（匹配标题·现状·下一步）/ 只看有任务在跑的
+ *   优先级（全部/高/中/低）/ 关键词（匹配标题·现状·下一步）/ 只看在干的（处理中/评估中）
  * - 列表顺序由 useProjectIssues 统一（优先级 → 更新时间），本页不再重排
- * - 每行：优先级小标 + 事项号 + 标题 + 三维状态（阶段·运行态·结果）+ 下一步 + 最后更新
+ * - 每行：优先级小标 + 事项号 + 标题 + 实时态徽标（处理中/评估中，与状态标签簇分开显示）
+ *   + 三维状态（阶段·运行态·结果）+ 下一步 + 最后更新
  *   + 行尾项目指令（暂停/恢复/关闭/重新打开，按 v5ActionsOf 出钮）；点行开事项详情抽屉
  * - 数据与全览同一份（useProjectIssues → project_issues，失败回落 evolution_get.issues）；
  *   老壳回落（vm.v5=false）时不出指令钮，详情抽屉里的 v4 动作统一下钻到提案/决策页签
@@ -27,8 +28,8 @@ import {
   type IssueAction,
 } from '../../bridge/evolution';
 import { EvolutionIssueDrawer } from './EvolutionIssueDrawer';
-import { V5_ACTION_TEXT, issueZone, stateLine, v5ActionsOf, type IssueVM, type IssueV5Action } from './issue';
-import { fmtRelative } from './shared';
+import { V5_ACTION_TEXT, issueZone, runStateTagOf, stateLine, v5ActionsOf, type IssueVM, type IssueV5Action } from './issue';
+import { LiveBadge, fmtRelative } from './shared';
 
 type StageFilter = 'all' | 'active' | 'awaiting' | 'done' | 'ended';
 type PriorityFilter = 'all' | 'high' | 'normal' | 'low';
@@ -102,7 +103,7 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
     return issues.filter((i) => {
       if (stage !== 'all' && issueZone(i) !== stage) return false;
       if (priority !== 'all' && i.priority !== priority) return false;
-      if (onlyRunning && !i.runningTaskId) return false;
+      if (onlyRunning && !i.live) return false;
       if (kw) {
         const hay = `${i.title}\n${i.summary}\n${i.nextStep}`.toLowerCase();
         if (!hay.includes(kw)) return false;
@@ -221,9 +222,14 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
               {vm.title}
             </a>
           </Typography.Text>
+          {/* 2026-12-31：实时态（处理中/评估中）单独一条，不跟状态标签簇混在一起 */}
+          <LiveBadge live={vm.live} testId={`evolution-all-live-${vm.id}`} />
           <Space size={4} wrap data-testid={`evolution-all-state-${vm.id}`} title={stateLine(vm)}>
             <Tag color={vm.stageColor} style={{ marginInlineEnd: 0 }}>{vm.stageText}</Tag>
-            {vm.runStateText ? <Tag color={vm.runStateColor} style={{ marginInlineEnd: 0, fontSize: 11 }}>{vm.runStateText}</Tag> : null}
+            {(() => {
+              const run = runStateTagOf(vm);
+              return run ? <Tag color={run.color} style={{ marginInlineEnd: 0, fontSize: 11 }}>{run.text}</Tag> : null;
+            })()}
             {vm.outcomeText ? <Tag color={vm.outcomeColor} style={{ marginInlineEnd: 0, fontSize: 11 }}>{vm.outcomeText}</Tag> : null}
           </Space>
           <RowActions vm={vm} busy={busy} onAct={(a) => void sendDirective(vm, a)} />
@@ -278,7 +284,7 @@ export function EvolutionIssues({ detail, issues, onReload, onOpenTab, onOpenPro
         />
         <Space size={6}>
           <Switch size="small" checked={onlyRunning} onChange={setOnlyRunning} data-testid="evolution-all-running-toggle" />
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>只看有任务在跑的</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>只看在干的（处理中/评估中）</Typography.Text>
         </Space>
         <div style={{ flex: 1, minWidth: 0 }} />
         <Typography.Text type="secondary" style={{ fontSize: 12 }} data-testid="evolution-all-count">

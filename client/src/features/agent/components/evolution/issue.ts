@@ -56,7 +56,8 @@ export function phaseIndexOf(stage: string): number {
 /** 当前卡在等什么 / 下一步会发生什么（事项抽屉顶部一行人话） */
 export function nextHint(vm: IssueVM): string {
   // D57 v8 §4.1：正在评估——会话停了但正在看这一轮干了什么，不是活停了
-  if (vm.judging) return '正在评估这一轮的进度与下一步（很快出结论）';
+  if (vm.live === 'judging') return '正在评估这一轮的进度与下一步（很快出结论）';
+  if (vm.live === 'processing') return '正在处理——点「看过程」能看到它当下在干什么';
   if (vm.stage === 'cancelled') return '已关闭——要接着做就点「重新打开」';
   if (vm.stage === 'done' || vm.stage === 'accepted') return '这件事已经结束了';
   if (vm.runState === 'waiting_decision') return '等你决定——你的定夺会叫醒负责人继续推进';
@@ -173,6 +174,8 @@ export interface IssueVM {
   sessionId: string;
   /** D57 v8 §4.1：正在评估（会话已收口等判定 / 判定轮已起）——事项行出「评估中…」 */
   judging: boolean;
+  /** 2026-12-31：实时态（与状态标签簇分开显示的那条）：processing=处理中 / judging=评估中 / null */
+  live: 'processing' | 'judging' | null;
   refs: {
     opportunityId?: string;
     proposalId?: string;
@@ -203,9 +206,32 @@ export interface IssueVM {
   updatedAt: number;
 }
 
-/** 三维状态一行文案：「实施中 · 运行中 · 部分完成」（空项自动省） */
+/** 实时态文案（2026-12-31：与状态标签簇分开显示的那条） */
+export const LIVE_TEXT: Record<'processing' | 'judging', string> = {
+  processing: '处理中',
+  judging: '评估中',
+};
+
+/** 事项实时态：新壳给 live（processing/judging）；旧壳只给 judging；过渡态按 runState=running 当处理中 */
+function liveOf(i: ProjectIssue): IssueVM['live'] {
+  const v = typeof i.live === 'string' ? i.live : '';
+  if (v === 'processing' || v === 'judging') return v;
+  if (i.judging === true) return 'judging';
+  return i.runState === 'running' ? 'processing' : null;
+}
+
+/** 状态标签簇里要不要出「运行态」标：running/idle 已由实时态徽标表达（处理中/没在干），不重复 */
+export function runStateTagOf(vm: IssueVM): { text: string; color: string } | null {
+  if (!vm.runState || !vm.runStateText) return null;
+  if (vm.runState === 'running' || vm.runState === 'idle') return null;
+  return { text: vm.runStateText, color: vm.runStateColor };
+}
+
+/** 三维状态一行文案：「处理中 · 实施中 · 部分完成」（空项自动省；运行态与徽标去重） */
 export function stateLine(vm: IssueVM): string {
-  return [vm.stageText, vm.runStateText, vm.outcomeText].filter((x) => !!x).join(' · ');
+  return [vm.live ? LIVE_TEXT[vm.live] : null, vm.stageText, runStateTagOf(vm)?.text ?? null, vm.outcomeText]
+    .filter((x) => !!x)
+    .join(' · ');
 }
 
 function priorityOf(v: unknown): IssuePriority {
@@ -249,6 +275,8 @@ export function vmFromProjectIssue(i: ProjectIssue): IssueVM {
     nextStep: str(i.nextStep),
     sessionId: str(i.sessionId),
     judging: i.judging === true,
+    // 实时态：新壳给 live；旧壳只给 judging（当评估中）
+    live: liveOf(i),
     refs: {
       opportunityId: i.links?.opportunityId ?? undefined,
       proposalId: i.links?.proposalId ?? undefined,
@@ -299,6 +327,7 @@ export function vmFromIssueView(v: IssueView): IssueVM {
     nextStep: v.nextAction,
     sessionId: '',
     judging: false,
+    live: null,
     refs: {
       opportunityId: v.refs?.opportunityId,
       proposalId: v.refs?.proposalId,

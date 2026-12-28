@@ -23,6 +23,7 @@ import { EvolutionRounds } from '../components/evolution/EvolutionRounds';
 import { EvolutionKnowledge } from '../components/evolution/EvolutionKnowledge';
 import { EvolutionSettings } from '../components/evolution/EvolutionSettings';
 import { useEvolutionStore } from '../store/evolution';
+import { useAgentStore } from '../store/agent';
 import { evolutionAvailable, onEvolutionEvent } from '../bridge/evolution';
 
 type TabKey = 'overview' | 'issues' | 'proposals' | 'decisions' | 'agents' | 'rounds' | 'knowledge' | 'settings';
@@ -70,6 +71,11 @@ export function EvolutionPage() {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // 模型清单（「模型」下拉用）= agent store 单源（与对话/定时任务同一份）
+  useEffect(() => {
+    void useAgentStore.getState().loadProviders();
+  }, []);
 
   useEffect(() => {
     if (!available) return;

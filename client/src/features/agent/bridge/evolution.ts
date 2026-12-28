@@ -777,6 +777,9 @@ export interface ProjectIssue {
   sessionId?: string | null;
   /** D57 v8 §4.1：正在评估（会话已收口等判定 / 判定轮已起）——事项行出「评估中…」 */
   judging?: boolean;
+  /** 2026-12-31：实时态（与静态状态标签分开的那条）：
+   *  processing=正在干活（事项会话跑着一轮/执行体在跑） · judging=评估中 · 空=没在干 */
+  live?: 'processing' | 'judging' | '' | string;
 }
 
 /** 精简快照（契约 §8/§9：前端轮询/刷新用） */
