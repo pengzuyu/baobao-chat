@@ -33,6 +33,7 @@ const SOURCE_LABEL: Record<string, string> = {
   config: '部署配置',
   cli: '运维恢复',
   transfer: '超管交接',
+  legacy: '存量管理员（升级迁移）',
 };
 
 const STATUS_LABEL: Record<number, { text: string; color: string }> = {

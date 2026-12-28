@@ -30,11 +30,13 @@ const (
 //   - config：部署配置 BBC_SUPER_ADMIN_UIDS 指定（后台不可转移；启动对账）
 //   - cli：运维 bbc-server admin grant / admin bootstrap（恢复通道）
 //   - transfer：管理后台超管交接
+//   - legacy：存量迁移（0021 回填：升级前持有「管理员级角色」的启用账号自动视同超管）
 const (
 	SuperAdminSourceInit     = "init"
 	SuperAdminSourceConfig   = "config"
 	SuperAdminSourceCLI      = "cli"
 	SuperAdminSourceTransfer = "transfer"
+	SuperAdminSourceLegacy   = "legacy"
 )
 
 // User 用户实体（口令哈希仅 auth 域消费；其余模块不得读取）。
