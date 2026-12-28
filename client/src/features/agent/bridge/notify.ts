@@ -1,9 +1,8 @@
 /**
- * 完成通知双档（D16 P1-6 + 14 篇 §3.3 OQ-C32）：
+ * 完成通知双档：
  * - 本地档：工作台不可见（非 /agent 路由或窗口最小化）弹系统通知；
- * - 跨端档：run 终态上报服务端 notify 域（POST /notify/agent-tasks）→
- *   agent.task.completed 推其它在线设备 + 通知中心落卡（kind=agent_done）。
- * 降级：非 Tauri 宿主/权限拒绝/插件缺失/上报失败一律静默（通知是增益不是依赖）。
+ * - 说明：子 agent 完成不通知（2026-12-31 用户口径）——只有主回合收口才叫人。
+ * 降级：非 Tauri 宿主/权限拒绝/插件缺失一律静默（通知是增益不是依赖）。
  * D12：弹通知前查服务端通知偏好（/me/notify-pref，60s 内存缓存）——免打扰
  * 时段（all-day 恒静默 / work-night 22:00-08:00）与 msg_notify 总开关静默
  * 系统通知（红点/通知中心照常）；取偏好失败按默认放行（增益不阻断）。
@@ -96,60 +95,6 @@ export async function notifyAgentDone(title: string, body: string): Promise<void
  */
 export async function notifyScheduleApproval(title: string, body: string): Promise<void> {
   await sendSystemNotification(title, body);
-}
-
-// ── 跨端档：run 终态上报（14 篇 §3.3；服务端幂等键 run_id+status，重试安全）──
-
-/** 上报体（snake，对齐服务端 AgentTaskReportPayload / D16 agent_run 终态快照） */
-export interface AgentTaskReport {
-  run_id: string;
-  kind: 'probe' | 'expert';
-  status: 'done' | 'failed' | 'cancelled';
-  session_id: string;
-  parent_run_id?: string;
-  title?: string;
-  summary?: string;
-  changed_files_count?: number;
-  eta_actual_ms?: number;
-}
-
-/** 本端已上报的 run（近 5 分钟）：WS agent.task.completed 回流时自滤防双响 */
-const reportedRuns = new Map<string, number>();
-const REPORT_TTL_MS = 5 * 60 * 1000;
-
-/** 上报前登记（本端负责本地通知，远端推送由其它端消费） */
-export function markReportedRun(runId: string): void {
-  reportedRuns.set(runId, Date.now());
-}
-
-/** 远端推送是否应抑制（本端刚上报过：本地通知已弹/工作台已实时展示） */
-export function isLocallyReported(runId: string): boolean {
-  const ts = reportedRuns.get(runId);
-  if (!ts) return false;
-  if (Date.now() - ts > REPORT_TTL_MS) {
-    reportedRuns.delete(runId);
-    return false;
-  }
-  return true;
-}
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-/**
- * run 终态上报（尽力而为：重试 3 次 500ms/1s/2s 退避后放弃，不阻塞不打扰；
- * 非 Tauri 宿主（浏览器 dev/mock）不上报——服务端事件源只对真实宿主有意义）
- */
-export async function reportAgentTask(p: AgentTaskReport): Promise<void> {
-  markReportedRun(p.run_id);
-  if (!isTauriAvailable()) return;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      await http.post('/notify/agent-tasks', p);
-      return;
-    } catch {
-      await sleep(500 * 2 ** attempt);
-    }
-  }
 }
 
 // ── 事件桌面通知统一出口（2026-12-28）──

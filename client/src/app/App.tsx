@@ -12,7 +12,7 @@ import { useAuthStore, isTauriHost } from '../features/auth/store/auth';
 import { WorkspaceSetupGate } from '../features/auth/pages/WorkspaceSetupGate';
 import { ensureDeviceId } from '../shared/deviceId';
 import { OidcConfirmCard } from '../features/auth/components/OidcConfirmCard';
-import { useVoicePacksSync, playVoice } from '../shared/voice/playVoice';
+import { useVoicePacksSync } from '../shared/voice/playVoice';
 import { LoginPage } from '../features/auth/pages/LoginPage';
 import { SetupPage } from '../features/auth/pages/SetupPage';
 import { ChatPage } from '../features/im/pages/ChatPage';
@@ -38,7 +38,7 @@ import { PluginPage } from '../features/eco/pages/PluginPage';
 import { PluginAppsPage } from '../features/eco/ui/PluginAppsPage';
 import { PluginNavRoute } from '../features/eco/ui/PluginNavLayer';
 import { ensureAgentEventSubscribed, useAgentStore } from '../features/agent/store/agent';
-import { isLocallyReported, notifyAgentDone, notifyScheduleApproval } from '../features/agent/bridge/notify';
+import { notifyAgentDone, notifyScheduleApproval } from '../features/agent/bridge/notify';
 import { setNotificationActionHandler } from '../features/agent/bridge/notify';
 import { scheduleSyncCalendar } from '../features/agent/bridge/schedule';
 import { isTauriAvailable } from '../features/agent/bridge/tauri';
@@ -218,9 +218,6 @@ function pushToDesktopNotification(payload: NotificationPushPayload): void {
         target: { path: '/notifications?kind=announcement' },
       });
       return;
-    case 'agent_done':
-      void sendEventNotification({ title, body: payload.digest, key: 'notif:agent_done', target: { path: '/agent' } });
-      return;
   }
 }
 
@@ -283,25 +280,6 @@ function useWsLifecycle(): void {
       wsClient.disconnect();
       kicked();
     });
-    // Agent 任务终态跨端通知（14 篇 §3.3 OQ-C32）：其它端上报的 run 完成 →
-    // 系统通知触达；本端刚上报过的 run 自滤（本地通知已负责，防双响）。
-    // 工作台在 /agent 时顺带刷新 run 面板（后台完成的 run 跨端也实时可见）
-    const offAgentTask = wsClient.on('agent.task.completed', (raw) => {
-      const t = raw as {
-        run_id: string; kind: string; status: string; session_id: string;
-        title?: string; summary?: string;
-      };
-      if (isLocallyReported(t.run_id)) return;
-      const outcome = t.status === 'failed' ? '失败' : '完成';
-      void notifyAgentDone(
-        `任务${outcome}${t.title ? `：${t.title}` : ''}`,
-        (t.summary ?? t.run_id).slice(0, 80),
-      );
-      playVoice('done');
-      if (window.location.pathname.startsWith('/agent')) {
-        useAgentStore.getState().loadRuns(t.session_id);
-      }
-    });
     // 权限实时生效（03 篇 §4）：授权/收回/角色变更 → perm.changed → 重拉 /me/permissions
     // 更新 auth store（管理入口与模块树显隐即时收窄；进行中操作由服务端守卫 2001 拒绝）
     const offPermChanged = wsClient.on('perm.changed', () => {
@@ -313,7 +291,6 @@ function useWsLifecycle(): void {
       offNotification();
       offMsgNew();
       offForceLogout();
-      offAgentTask();
       offPermChanged();
     };
   }, [queryClient, refreshPerms]);

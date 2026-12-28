@@ -18,7 +18,7 @@
 > ④ **同步/异步**：探查/专家 spawn 后同步等待 **120s**，超窗转后台；terminal 后台命令由 run_command 显式 `background:true` 或同步跑满 300s 自动转后台。**不设最大执行时长**——不做超时终止，仅用户主动 cancel/interrupt。
 > ⑤ **run 落库一期仅本机 SQLite**；服务端上收（run 摘要 / agent_session_backup）阶段二。
 > ⑥ **一次调用＝一次 run＝一条可重放审计流水**（修订 D14 决策②"无会话记录"：有审计记录、无可续聊会话、无记忆）。
-> ⑦ **完成通知本地环先行**（2026-11-09 补记）：后台 run 完成时若工作台不可见（非 /agent 路由/窗口隐藏）弹**本机系统通知**（tauri-plugin-notification，懒申请权限，降级静默）；跨端 `agent_done`（服务端 user_notification → 多端推送）待服务端建立 agent 事件源后做。
+> ⑦ **完成通知本地环先行**（2026-11-09 补记）：后台 run 完成时若工作台不可见（非 /agent 路由/窗口隐藏）弹**本机系统通知**（tauri-plugin-notification，懒申请权限，降级静默）；跨端 `agent_done`（服务端 user_notification → 多端推送）待服务端建立 agent 事件源后做。（**2026-12-31 修订（用户口径「子agent完成不需要通知」）**：本地弹窗与跨端 agent_done 上报全删——subagentJoin 的「并行子任务完成」桌面通知、subagentEvent 终态的 `POST /notify/agent-tasks` 上报、App 侧 `agent.task.completed` 监听都退役；子任务完成只刷新 run 面板，叫人只靠主回合收口那条通知）
 > ⑧ **补充机制＝运行中调整**（2026-11-09 补记）：统一通道——探查/专家/terminal run 在执行前经 bg_hub 注册 per-run 指令通道（`subagent.adjust`/`subagent.cancel` 工具 + 宿主 `run.cancel` 协议，按 run_id 定向）：**Input 注入为 user 轮（"[主 Agent 补充指令]"前缀，下一模型轮生效）**、**Cancel 优雅取消（cancelled 终态，部分结果保留）**（原「委派侧 `delegate.input` 下发」子句随委派域退役删除，2026-11-19）。主 Agent 侧新增 `subagent.adjust`/`subagent.cancel` 工具（薄门面+专用路径拦截，经 hub 同通道）。**完成后追问（resume）不在此列**，另行立项。
 > ⑨ **停止即杀（2026-12-12）**：探查 run 的 bg_hub 注册携带**共享取消旗**（`Arc<AtomicBool>`，`register(run_id, session, tx, Some(flag))`）——Cancel 路由（模型侧 `subagent.cancel`/宿主 `run.cancel`/会话收口）**即时置旗**，run 线程的流收集（逐事件泵）与 run_command 分片轮询（`run_command_cancellable`，100ms）直接看到即断。此前旗只在步界排空通道时置位：长阻塞工具跑完前按停止无效（现场取证：子 agent 跑 41s curl 循环，用户 10:51:11 按停止、10:51:33 才收口——`tool_result durationMs`=自然时长可判）。旗在工具段/流中生效时 `subagent.cancel` WAL 行补写一次（`wal_cancel_once`，流中取消路径此前不落行）。terminal 后台命令本就 100ms 轮询通道自行 SIGINT→SIGKILL（register 传 None）；专家无生产调用方（暂 None）。
 > ⑩ **任务书预算与止损（2026-12-12）**：`spawn_subagents` 工具描述（手册层）与主 system `[Delegation]`（策略层）、子 agent 类型注记（EXPLORER_NOTE/GENERAL_NOTE）三处同补——**任务必带步数预算与止损**（小查 ≤10 步、调研 ≤25 步；「拿齐交付项即停，查不到的标注 not documented」）；**网络抓取单次 ≤30s、禁 retry 循环**（同源连续截断/超时=限流：换源或标注——2026-12-12 卡死复盘：TAPD WAF 限流下子 agent 写 `for i in 1 2 3 4 5; curl --max-time 90` 重试循环，单次工具 180s、ETA 3.4 分钟跑成 17.4 分钟）。子 agent 任务书未给预算时默认 ≤40 步，接近预算收口报告并列「剩余未知」。硬护栏不变：SUBAGENT_MAX_STEPS=200（软化收口）。
@@ -98,7 +98,7 @@ ALTER TABLE agent_event ADD COLUMN run_id TEXT NOT NULL DEFAULT '';
 
 - **ETA**：静态初值表（kind×def_ref）＋store 内按 def_ref 滚动统计最近 N 次 `eta_actual_ms` 修正；spawn 时写 run.eta_hint_ms 并随 `subagent.spawn` 事件上行展示。
 - **无最大执行时长**：不做超时终止（8034 留档不启用）；护栏仅 max_steps/token 预算（循环安全）与用户 cancel。转后台后 UI 显示已运行时长＋ETA。
-- **通知**：完成→本地 Tauri 通知＋（IM 在线时）`user_notification.kind=agent_done`（服务端已预留枚举）。
+- **通知**：（2026-12-31 修订，用户口径「子agent完成不需要通知」）**子 agent 完成不通知**——不弹本机系统通知、不上报 `agent_done`（通知中心不再落卡、不发跨端推送）；只刷新 run 面板，叫人靠主回合收口。原口径「完成→本地 Tauri 通知＋`user_notification.kind=agent_done`」作废。
 - **实现要点**：后台任务事件循环移出 turn 线程（专用线程＋通道，会话不再 Busy）；探查/专家等待窗由 turn 线程限时 wait，超窗把 join 挂到后台完成时投递；terminal 后台命令由专用收割线程轮询 `try_wait` 并落终态。
 
 ## 6. 专家建议配置＋本地覆写（对应总体要求 5）

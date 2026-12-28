@@ -10,7 +10,7 @@ import { create } from 'zustand';
 import { message } from 'antd';
 import { getAgentBridge } from '../bridge';
 import { evolutionChat } from '../bridge/evolution';
-import { reportAgentTask, sendEventNotification, workbenchVisible } from '../bridge/notify';
+import { sendEventNotification, workbenchVisible } from '../bridge/notify';
 import { playVoice } from '../../../shared/voice/playVoice';
 import type {
   AgentEvent,
@@ -2480,31 +2480,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const st = useAgentStore.getState();
       persistModelPref(st.modelPref, st.thinkLevel);
     }
-    // 跨端终态上报（14 篇 §3.3 OQ-C32）：run 终态 → notify 域落卡 + agent.task.completed
-    // 推其它在线设备（本端经 markReportedRun 自滤防双响；尽力而为不阻塞事件泵）
-    if (event.type === 'subagentEvent' && (event.phase === 'done' || event.phase === 'fail')) {
-      const card = (useAgentStore.getState().streams[event.sessionId] ?? []).find(
-        (it) => it.kind === 'subagent' && it.runId === event.runId,
-      );
-      void reportAgentTask({
-        run_id: event.runId,
-        kind: 'probe',
-        status: event.phase === 'done' ? 'done' : 'failed',
-        session_id: event.sessionId,
-        title: card?.kind === 'subagent' ? card.taskDigest : undefined,
-        summary: event.summary?.slice(0, 80),
-      });
-    }
-    // 子任务完成桌面通知（D16；2026-12-28 统一口径：窗口在前台时由 sendEventNotification 静默）
-    if (event.type === 'subagentJoin') {
-      const ok = event.results.filter((r) => r.ok).length;
-      void sendEventNotification({
-        title: '并行子任务完成',
-        body: `${ok}/${event.results.length} 项成功，结论已回填`,
-        key: `fanout:${event.sessionId}`,
-        target: { path: '/agent', sessionId: event.sessionId },
-      });
-    }
+    // 子 agent 完成不通知（用户口径）：不弹桌面通知、不上报 agent_done 卡——
+    // 子任务是主回合的内部细节，主回合收口那条通知（stateChanged idle）才是用户的信号。
     // run 生命周期事件 → 刷新该会话 run 面板（D16 §3.1；后台完成也可见）
     if (
       (event.type === 'subagentSpawn' ||
