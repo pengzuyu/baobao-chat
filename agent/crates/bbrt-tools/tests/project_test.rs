@@ -1137,3 +1137,39 @@ fn timeline_records_key_issue_transitions() {
     assert!(ok, "{out}");
     assert_eq!(jsonl(&f, "timeline.jsonl").len(), before, "仅改 summary 不该记时间线");
 }
+
+/// 2026-12-28：waiting_decision 必须配一张 pending 决策卡——只写 runState 被拒并指路
+/// project_decision_request（否则用户只看到「等你决定」看不到要决定什么，真机 I-078/I-080）；
+/// 有 pending 卡时照常放行，改回 idle 不受门禁影响
+#[test]
+fn waiting_decision_requires_pending_decision_card() {
+    let f = fx();
+    let id = make_issue(&f, "主模型换不换");
+    let (ok, out, code) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "runState": "waiting_decision", "nextStep": "等用户拍板换哪个模型" }),
+    );
+    assert!(
+        !ok && code == Some(8030),
+        "无决策卡置 waiting_decision 应被拒：{out}"
+    );
+    assert!(out.contains("project_decision_request"), "{out}");
+    let (ok, out, _) = f.run(
+        "project_decision_request",
+        serde_json::json!({
+            "issueId": id, "title": "换模型吗", "whyUser": "改生产配置得你点头",
+            "options": [{ "label": "换" }, { "label": "不换" }]
+        }),
+    );
+    assert!(ok, "{out}");
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "runState": "waiting_decision", "nextStep": "等你定夺 D-001：换模型吗" }),
+    );
+    assert!(ok, "有 pending 决策卡时 waiting_decision 放行：{out}");
+    let (ok, out, _) = f.run(
+        "project_issue_update",
+        serde_json::json!({ "id": id, "runState": "idle" }),
+    );
+    assert!(ok, "{out}");
+}

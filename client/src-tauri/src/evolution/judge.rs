@@ -606,6 +606,21 @@ fn live_from_history(host: &AgentHost, sid: &str) -> Option<Live> {
     }
 }
 
+/// 该事项是否有一张未决决策卡（`decisions/*.json` 里 status=pending 且 issueId 命中）
+fn has_pending_decision(dir: &Path, issue_id: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir.join("decisions")) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        std::fs::read_to_string(e.path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|d| {
+                d["status"].as_str() == Some("pending") && d["issueId"].as_str() == Some(issue_id)
+            })
+    })
+}
+
 /// 追加一行进展（RT 的 `progress/<issueId>.jsonl` 同目录；壳只在判定回填时写）
 fn append_progress(dir: &Path, issue_id: &str, text: &str) {
     let pd = progress_dir(dir);
@@ -1157,10 +1172,20 @@ impl Runtime {
             };
             // 校验不过就整条丢弃（不写半截）
             match apply(issue, &verdict, now_ms()) {
-                Ok(next) => {
+                Ok(mut next) => {
+                    // 2026-12-28：等用户决定必须配一张决策卡（decisions/ 里 status=pending 且 issueId 命中）——
+                    // 只写 runState=waiting_decision 不给卡时，用户只看到「等你决定」却看不到要决定什么
+                    // → 退回 idle，并在进展里说清楚
+                    let mut gate_note = String::new();
+                    if next["runState"].as_str() == Some("waiting_decision")
+                        && !has_pending_decision(dir, &issue_id)
+                    {
+                        next["runState"] = json!("idle");
+                        gate_note = "（判定要用户拍板但没有决策卡 → runState 退回 idle；要问用户请用 project_decision_request 建卡）".to_string();
+                    }
                     match workers::write_issue(dir, &next) {
                         Ok(()) => {
-                            let line = if verdict.progress.trim().is_empty() {
+                            let mut line = if verdict.progress.trim().is_empty() {
                                 format!(
                                     "判定：阶段 {}，下一步 {}",
                                     next["stage"].as_str().unwrap_or(""),
@@ -1169,6 +1194,9 @@ impl Runtime {
                             } else {
                                 verdict.progress.clone()
                             };
+                            if !gate_note.is_empty() {
+                                line.push_str(&gate_note);
+                            }
                             append_progress(dir, &issue_id, &line);
                             // v8 §2 ①②：刚收尾 / 刚卡住 → 入队一条「事项动态」（常规推进不入队）
                             if let Some(kind) = notify::entered_kind(issue, &next) {
@@ -1330,6 +1358,26 @@ mod tests {
             1
         )
         .is_ok());
+    }
+
+    #[test]
+    fn pending_decision_gate_reads_decisions_dir() {
+        let dir = std::env::temp_dir().join(format!("bbc-judge-pdg-{}", new_id("t")));
+        std::fs::create_dir_all(dir.join("decisions")).unwrap();
+        std::fs::write(
+            dir.join("decisions/D-001.json"),
+            json!({"id":"D-001","status":"resolved","issueId":"I-007"}).to_string(),
+        )
+        .unwrap();
+        assert!(!has_pending_decision(&dir, "I-007"));
+        std::fs::write(
+            dir.join("decisions/D-002.json"),
+            json!({"id":"D-002","status":"pending","issueId":"I-007"}).to_string(),
+        )
+        .unwrap();
+        assert!(has_pending_decision(&dir, "I-007"));
+        assert!(!has_pending_decision(&dir, "I-008"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -512,6 +512,18 @@ function IssueRow({ vm, selectable, selected, onToggleSelect, proposal, onOpen }
         <StateCluster vm={vm} />
         <Pipeline id={vm.id} progress={vm.progress} />
       </div>
+      {/* 2026-12-28：等你决定的行必须把「要你决定什么」写在行上——
+          没有决策卡时这行是唯一的入口（另见 EvolutionOverview 的「需要你决定」区） */}
+      {vm.runState === 'waiting_decision' && vm.nextStep.trim() ? (
+        <div data-testid={`evolution-issue-decide-${vm.id}`} style={{ marginTop: 4, paddingLeft: 24 }}>
+          <Typography.Paragraph
+            ellipsis={{ rows: 2, tooltip: vm.nextStep }}
+            style={{ marginBottom: 0, fontSize: 12, color: token.colorWarning }}
+          >
+            要你决定：{vm.nextStep}
+          </Typography.Paragraph>
+        </div>
+      ) : null}
       {proposal?.implement?.length ? (
         <div style={{ marginTop: 4, paddingLeft: 24 }}>
           <ImplementInfo p={proposal} />

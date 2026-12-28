@@ -414,7 +414,9 @@ pub fn issue_update_def() -> ToolDef {
          现在能不能继续，outcome 表示当前成果。硬规矩：未结束的事项必须有 nextStep；\
          stage=done 需要 outcome 为 completed（执行方报完成）、verified（有独立验证）或 \
          no_change_needed；runState=paused 必须给 \
-         pauseReason。不合规会被拒并说明原因。阶段不是必经流程——按事情性质自己决定走哪几步。",
+         pauseReason；runState=waiting_decision 必须先有一张该事项的 pending 决策卡\
+         （要问用户请用 project_decision_request 建卡，它会自动置 waiting_decision）。\
+         不合规会被拒并说明原因。阶段不是必经流程——按事情性质自己决定走哪几步。",
         json!({
             "type": "object",
             "properties": {
@@ -793,6 +795,22 @@ pub(crate) fn issue_update(
     next.updated_at = now;
     cur.check_transition(&next)
         .map_err(|e| deny(CODE_STATE, e))?;
+    // D57 v7 §问人（2026-12-28）：waiting_decision 必须配一张该事项的 pending 决策卡——
+    // 只写 runState 时用户只看到「等你决定」却看不到要决定什么（真机 I-078/I-080 撞到）。
+    // 要问用户走 project_decision_request（它自动把事项置 waiting_decision），否则改回 idle。
+    if next.run_state == "waiting_decision" {
+        let has_card = read_decisions(&dir).iter().any(|d| {
+            d["status"].as_str() == Some("pending") && d["issueId"].as_str() == Some(id.as_str())
+        });
+        if !has_card {
+            return Err(deny(
+                CODE_STATE,
+                format!(
+                    "{id} 置 waiting_decision 需要先有一张该事项的 pending 决策卡（decisions/D-nnn.json）——只写 runState 时用户只会看到「等你决定」而看不到要决定什么。要问用户请用 project_decision_request 建卡（它会自动置 waiting_decision）；不需问用户就改回 idle"
+                ),
+            ));
+        }
+    }
     if plan_changed {
         next.requirement_version = next.requirement_version.saturating_add(1);
     }
