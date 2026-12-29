@@ -1781,8 +1781,13 @@ impl SessionRunner {
             let allowed_tools: Option<Vec<String>> = None;
             // D35 无人值守：工具面剔除 ask_user（三层保障之二；分支防御在 run_tool）
             let mut tool_specs = deps.tools.tool_specs();
-            // D57 v5：project_* 只对项目会话（lead / worker）开放——其余场景零 schema 开销
-            if !matches!(self.scene, Scene::ProjectLead | Scene::ProjectWorker) {
+            // D57 v5：project_* 只对项目会话（lead / worker / 事项会话）开放——其余场景零 schema 开销
+            // 2026-12-29：此前漏了 Scene::Issue → 事项会话一件 project_* 都看不到（连
+            // project_decision_request 建决策卡都不行，只能干等用户在这里回话）
+            if !matches!(
+                self.scene,
+                Scene::ProjectLead | Scene::ProjectWorker | Scene::Issue { .. }
+            ) {
                 tool_specs.retain(|s| !s.name.starts_with("project_"));
             }
             if self.unattended {
@@ -1865,26 +1870,27 @@ impl SessionRunner {
                 }
                 Scene::Issue { .. } => {
                     // D57 v7 事项会话：一个事项跑到完成——执行工具全在面（含 spawn/
-                    // skill/memory），只剔三样：ask_user（无人可问，问了没人答；遇到
-                    // 真判断题就走 evolution_request_decision 停在 waiting_for_decision）、
-                    // 事项边界的创建/合并/拆分（那是助手与用户的权限，实施体不该改事项
-                    // 边界）、以及派任务的 project_task_*（事项会话不派任务）
+                    // skill/memory），只剔 ask_user（无人可问，问了没人答；要用户拍板走
+                    // project_decision_request 建决策卡），以及不属于事项会话的 project_*：
+                    // 事项边界的创建/合并/拆分（助手与用户的权限）、派任务的 project_task_*
+                    // （事项会话不派任务）、任务执行者的 worker_note / task_finish /
+                    // worker_recent / task_result（事项会话没有领取记录，调了只会报错）、
+                    // 需求追加（那是用户的声音）、提醒与文档整写（助手的事）
                     //
-                    // §5.4：「自己这张卡」的写回在面——`project_issue_update` 改
-                    // stage/nextStep/summary/plan，`project_worker_note` 记进展
+                    // §5.4：「自己这张卡」在面——project_snapshot 读卡、project_issue_update
+                    // 写 stage/outcome/nextStep/summary、project_decision_request 建决策卡、
+                    // 文档两件只读
                     tool_specs.retain(|s| {
                         s.name != "ask_user"
-                            && !matches!(
-                                s.name.as_str(),
-                                "project_issue_create"
-                                    | "project_issue_merge"
-                                    | "project_issue_split"
-                                    | "project_task_create"
-                                    | "project_task_cancel"
-                                    | "project_task_stop"
-                                    | "project_task_adjust"
-                                    | "project_followup_set"
-                            )
+                            && (!s.name.starts_with("project_")
+                                || matches!(
+                                    s.name.as_str(),
+                                    "project_snapshot"
+                                        | "project_issue_update"
+                                        | "project_decision_request"
+                                        | "project_doc_list"
+                                        | "project_doc_get"
+                                ))
                     })
                 }
                 _ => {}

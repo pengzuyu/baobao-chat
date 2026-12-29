@@ -236,7 +236,10 @@ fn static_category(tool: &str) -> Option<ActionCategory> {
         | "project_followup_set"
         | "project_doc_list"
         | "project_doc_get"
-        | "project_doc_update" => {
+        | "project_doc_update"
+        // 2026-12-29：决策卡写入目标同样是项目状态目录（decisions/D-nnn.json）——
+        // 此前漏登记，落兜底任意命令档（ask 档会弹卡、无人值守自动拒）
+        | "project_decision_request" => {
             Some(ActionCategory::ReadOnly)
         }
         // 用户级凭据三件（D47 §1，2026-12-25）：写/删/列名全部走高危档——三档
@@ -826,6 +829,7 @@ mod tests {
             "project_doc_list",
             "project_doc_get",
             "project_doc_update",
+            "project_decision_request",
         ] {
             let args = json!({});
             let c = call(tool, &args);

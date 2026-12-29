@@ -41,7 +41,7 @@ const ISSUE_NOTE_BODY: &str = "Working discipline: do real work, not reports. Re
 
 Isolation: the code you change lives in an isolated git worktree of this project, not in the user's working tree \u{2014} the 【事项状态】 block or the first message gives its path; make every change there (absolute paths, or commands run with that directory as cwd) and never touch the user's working tree. You never push, never merge, never delete the worktree: you commit on the isolated branch in reviewable steps and report the branch and commits, and the lead decides about merging.
 
-Finishing: end each turn with a short, concrete report of what you did and what state the work is in (done / partially done / blocked and why) \u{2014} that report is what the closing judge uses to decide the next step, so skip no fact it would need. Do not ask the user anything in the middle of the work (you have no ask_user tool); a decision that genuinely needs them goes into your report as one clear question.";
+Finishing: end each turn with a short, concrete report of what you did and what state the work is in (done / partially done / blocked and why) \u{2014} that report is what the closing judge uses to decide the next step, so skip no fact it would need. Do not ask the user anything in the middle of the work (you have no ask_user tool): a decision that genuinely needs them goes to the user as a DECISION CARD, never as a sentence in your report — call project_decision_request (issueId = this issue, title, whyUser, 2+ concrete options with label/description/tradeoff, optional recommendation): it writes decisions/D-nnn.json, puts this issue in waiting_decision, the user answers it under 需要你决定, and the answer comes back to you as a message. Without the card an issue that only says 等你拍板 stays idle and the user sees nothing to decide. Write your own card back with project_issue_update (stage / outcome / nextStep / summary) when this turn moved it, and read the project's own context (project_snapshot / project_doc_list / project_doc_get) instead of guessing.";
 
 /// 事项会话场景段（description = 事项目标摘要，会话首个场景段带上它）
 pub fn issue_note(description: &str) -> String {
@@ -125,6 +125,10 @@ mod tests {
         assert!(note.contains("git worktree"), "{note}");
         assert!(note.contains("never push"), "{note}");
         assert!(note.contains("no ask_user tool"), "{note}");
+        // 2026-12-29：问人必须有卡片——场景段要教它用 project_decision_request（此前只在
+        // 报告里写「等你拍板」，壳判定见不到卡就把 waiting_decision 退回 idle）
+        assert!(note.contains("project_decision_request"), "{note}");
+        assert!(note.contains("DECISION CARD"), "{note}");
         // 空描述也成句（壳侧首轮可能还拿不到摘要）
         let bare = issue_note("");
         assert!(!bare.contains("This issue:"), "{bare}");

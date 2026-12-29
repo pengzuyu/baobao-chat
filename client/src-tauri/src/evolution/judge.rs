@@ -621,6 +621,25 @@ fn has_pending_decision(dir: &Path, issue_id: &str) -> bool {
     })
 }
 
+/// 判定写回卡时的决策卡不变量（2026-12-28 / 12-29）：状态与盘上的 pending 决策卡必须一致
+///
+/// ①`waiting_decision` 却没有 pending 卡 → 退回 idle（否则用户只看到「等你决定」看不到要决定什么）；
+/// ②卡还在 pending 而判定想把 runState 改走 → 拉回 `waiting_decision`（事项会话自己
+/// project_decision_request 建的卡，不能被收口判定抹平）。
+///
+/// 返回要追在进展行后的说明（无则空串）。
+fn apply_decision_gate(next: &mut Value, pending: bool) -> String {
+    let is_waiting = next["runState"].as_str() == Some("waiting_decision");
+    if is_waiting && !pending {
+        next["runState"] = json!("idle");
+        return "（判定要用户拍板但没有决策卡 → runState 退回 idle；要问用户请用 project_decision_request 建卡）".to_string();
+    }
+    if pending && !is_waiting {
+        next["runState"] = json!("waiting_decision");
+    }
+    String::new()
+}
+
 /// 追加一行进展（RT 的 `progress/<issueId>.jsonl` 同目录；壳只在判定回填时写）
 fn append_progress(dir: &Path, issue_id: &str, text: &str) {
     let pd = progress_dir(dir);
@@ -1175,14 +1194,10 @@ impl Runtime {
                 Ok(mut next) => {
                     // 2026-12-28：等用户决定必须配一张决策卡（decisions/ 里 status=pending 且 issueId 命中）——
                     // 只写 runState=waiting_decision 不给卡时，用户只看到「等你决定」却看不到要决定什么
-                    // → 退回 idle，并在进展里说清楚
-                    let mut gate_note = String::new();
-                    if next["runState"].as_str() == Some("waiting_decision")
-                        && !has_pending_decision(dir, &issue_id)
-                    {
-                        next["runState"] = json!("idle");
-                        gate_note = "（判定要用户拍板但没有决策卡 → runState 退回 idle；要问用户请用 project_decision_request 建卡）".to_string();
-                    }
+                    // → 退回 idle，并在进展里说清楚；反方向（卡还在 pending 却把 waiting_decision
+                    // 改走）同样拉回（2026-12-29）
+                    let gate_note =
+                        apply_decision_gate(&mut next, has_pending_decision(dir, &issue_id));
                     match workers::write_issue(dir, &next) {
                         Ok(()) => {
                             let mut line = if verdict.progress.trim().is_empty() {
@@ -1378,6 +1393,28 @@ mod tests {
         assert!(has_pending_decision(&dir, "I-007"));
         assert!(!has_pending_decision(&dir, "I-008"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-29：卡还在 pending → 判定不能把 waiting_decision 改走（事项会话自己
+    /// project_decision_request 建的卡，判定说 idle 就把它抹平了）；没卡不许停在等人
+    #[test]
+    fn decision_gate_keeps_state_in_sync_with_pending_card() {
+        // waiting_decision 无卡 → 退回 idle + 提示
+        let mut c = json!({"runState": "waiting_decision"});
+        let note = apply_decision_gate(&mut c, false);
+        assert_eq!(c["runState"], json!("idle"));
+        assert!(note.contains("project_decision_request"), "{note}");
+        // 有卡却被判定改走 → 拉回 waiting_decision，不追提示
+        let mut c = json!({"runState": "idle"});
+        assert!(apply_decision_gate(&mut c, true).is_empty());
+        assert_eq!(c["runState"], json!("waiting_decision"));
+        // 一致的两态原样不动
+        let mut c = json!({"runState": "waiting_decision"});
+        assert!(apply_decision_gate(&mut c, true).is_empty());
+        assert_eq!(c["runState"], json!("waiting_decision"));
+        let mut c = json!({"runState": "running"});
+        assert!(apply_decision_gate(&mut c, false).is_empty());
+        assert_eq!(c["runState"], json!("running"));
     }
 
     #[test]

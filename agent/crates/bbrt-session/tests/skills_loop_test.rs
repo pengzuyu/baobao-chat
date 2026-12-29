@@ -435,6 +435,10 @@ impl ToolExecutor for SceneTools {
             "project_snapshot",
             "project_issue_create",
             "project_issue_update",
+            "project_issue_merge",
+            "project_issue_split",
+            "project_requirement_add",
+            "project_decision_request",
             "project_task_create",
             "project_task_cancel",
             "project_task_stop",
@@ -582,6 +586,54 @@ fn project_worker_surface_keeps_execution_but_drops_issue_tools() {
         assert!(
             !names.contains(&gone.to_string()),
             "{gone} 不该出现在执行者面：{names:?}"
+        );
+    }
+}
+
+#[test]
+fn project_issue_surface_keeps_own_card_and_decision_card_tools() {
+    // 2026-12-29：事项会话此前被守卫整批剔掉 project_*——连 project_decision_request
+    // 建决策卡都调不到，只能干等用户在会话里回话；自己这张卡与决策卡必须回到面里
+    let names = scene_tools(bbrt_session::loop_runner::Scene::Issue {
+        description: String::new(),
+    });
+    for kept in [
+        "read_file",
+        "write_file",
+        "run_command",
+        "spawn_subagents",
+        "skill_manage",
+        "memory_save",
+        "project_snapshot",
+        "project_issue_update",
+        "project_decision_request",
+        "project_doc_list",
+        "project_doc_get",
+    ] {
+        assert!(
+            names.contains(&kept.to_string()),
+            "{kept} 应在事项会话面：{names:?}"
+        );
+    }
+    for gone in [
+        "ask_user",
+        "project_issue_create",
+        "project_issue_merge",
+        "project_issue_split",
+        "project_requirement_add",
+        "project_task_create",
+        "project_task_cancel",
+        "project_task_stop",
+        "project_task_adjust",
+        "project_worker_note",
+        "project_task_finish",
+        "project_followup_set",
+        "project_doc_update",
+        "evolution_context",
+    ] {
+        assert!(
+            !names.contains(&gone.to_string()),
+            "{gone} 不该在事项会话面：{names:?}"
         );
     }
 }
