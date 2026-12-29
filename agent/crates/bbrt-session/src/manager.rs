@@ -796,6 +796,16 @@ impl SessionManager {
                 // 续跑前置判定看到 runner 仍被取走 → 误报 8002「无需续跑」
                 // （e2e_resume_after_gateway_rejection 曾 4 跑 3 败）
                 *entry.state.lock().unwrap() = runner.state();
+                // 会话行状态落库（2026-12-29 修复）：行状态写点原本只有 create/restore/end
+                // 三处，恢复门控被回答后续跑收口从不回写——库里停在 waiting_*（重启后
+                // 列表恒显「等你回答/待审批」，直到点开触发 revive 重放才自愈）。终态
+                // 统一取 runner 当前态：正常收口=idle/paused，门控在回合内未答=waiting_*
+                if let Some(store) = &self.store {
+                    let _ = store
+                        .lock()
+                        .unwrap()
+                        .update_session_status(&runner.session_id, runner.state().as_str());
+                }
                 *slot = Some(runner);
                 return report;
             }

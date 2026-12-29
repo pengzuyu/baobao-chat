@@ -286,6 +286,66 @@ fn restored_clarify_card_resent_and_answer_continues_same_turn() {
 }
 
 #[test]
+fn restored_clarify_answer_persists_status_back_to_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(Store::open(&tmp.path().join("t.db")).unwrap()));
+    let sid = "sess-g4";
+    seed_pending_clarify(&store.lock().unwrap(), sid);
+    let rep = recover(&store.lock().unwrap(), sid);
+
+    let sink = Arc::new(CollectSink::default());
+    let log = Arc::new(CaptureLog::default());
+    let model = Arc::new(RecordModel {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(vec![]),
+    });
+    let mgr = Arc::new(SessionManager::new(
+        deps(model.clone(), sink.clone(), log.clone()),
+        Some(store.clone()),
+    ));
+    mgr.start(
+        sid.into(),
+        StartParams {
+            workspace: String::new(),
+            mode: PermissionMode::Ask,
+            model_override: None,
+            title: "t".into(),
+            restored: Some(rep),
+            unattended: false,
+            scene: Default::default(),
+            display_name: None,
+        },
+    )
+    .unwrap();
+
+    // ① 恢复即把行状态写成 waiting_clarify（未决提问跨重启展示「等你回答」）
+    assert_eq!(
+        store.lock().unwrap().get_session(sid).unwrap().unwrap().status,
+        "waiting_clarify",
+        "恢复路径应把行状态写成 waiting_clarify"
+    );
+
+    // ② 作答 → 续跑收口 → 行状态落库回 idle（不再停在 waiting_*）
+    let handled = mgr
+        .answer_restored_gate(sid, "clarify", "q-c1", "用户回答：A".into(), "answered")
+        .unwrap();
+    assert!(handled);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let st = store.lock().unwrap().get_session(sid).unwrap().unwrap().status;
+        if st == "idle" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "续跑收口后行状态应落库回 idle，实际：{st}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn new_message_instead_of_answer_cancels_restored_gate() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(&tmp.path().join("t.db")).unwrap();

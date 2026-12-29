@@ -114,6 +114,17 @@ impl Store {
         Ok(())
     }
 
+    /// 只回写状态不碰摘要（2026-12-29）：回合收口落库终态用——历史已由 WAL
+    /// 镜像，无需重复写 summary；ended_at 留给 update_session（session.end）维护，
+    /// 收口终态（idle/paused/waiting_*）都不是终态行
+    pub fn update_session_status(&self, id: &str, status: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE agent_session SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, status, now_ms()],
+        )?;
+        Ok(())
+    }
+
     /// 会话行活动打点（2026-12-02 排序口径）：只刷 updated_at 不动 status——
     /// status 落库口径维持 create/restore/end 维护（运行态不写库行，崩溃后由
     /// 启动清扫收口，不残留 running 假象）。列表查询按 updated_at 倒序，回合
@@ -690,6 +701,24 @@ mod tests {
         let got = store.get_session("sess-1").unwrap().expect("应查到");
         assert_eq!(got, s);
         assert!(store.get_session("sess-不存在").unwrap().is_none());
+    }
+
+    /// 只回写状态不碰摘要：update_session_status 语义锁定（summary/ended_at 不动）
+    #[test]
+    fn update_session_status_touches_only_status() {
+        let (_dir, store) = testutil::open_store();
+        testutil::seed_session(&store, "sess-1");
+        store
+            .update_session("sess-1", "ended", Some("任务完成"))
+            .unwrap();
+        let before = store.get_session("sess-1").unwrap().unwrap();
+
+        store.update_session_status("sess-1", "waiting_clarify").unwrap();
+        let got = store.get_session("sess-1").unwrap().unwrap();
+        assert_eq!(got.status, "waiting_clarify");
+        assert_eq!(got.summary.as_deref(), Some("任务完成"), "摘要不应被动");
+        assert_eq!(got.ended_at, before.ended_at, "ended_at 不应被动");
+        assert!(got.updated_at >= before.updated_at, "updated_at 应刷新");
     }
 
     /// 启动清扫：进行中七态全收口 error，idle/ended 不动；幂等（2026-11-10 内嵌卡事故）
