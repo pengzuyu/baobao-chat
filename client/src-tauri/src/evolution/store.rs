@@ -425,6 +425,10 @@ pub struct Decision {
     /// D57 v7：这条决策属于哪个事项（负责人用 project_decision_request 建的卡才有）
     #[serde(default)]
     pub issue_id: String,
+    /// 2026-12-29 授权门：用户点选选项后放行的范围（implement / push / external）——
+    /// 定夺时并进事项卡 grants，事项会话的工具层据此放行
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
     /// pending|resolved|deferred|obsolete
     pub status: String,
     pub resolution: Option<DecisionResolution>,

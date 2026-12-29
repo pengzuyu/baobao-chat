@@ -81,6 +81,16 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// 授权范围的人读名（与 RT `bbrt_project::issue::grant_label` 同一份措辞）
+fn grant_cn(grant: &str) -> &'static str {
+    match grant {
+        "implement" => "改代码",
+        "push" => "推送",
+        "external" => "对外发送/发布/部署",
+        _ => "未知",
+    }
+}
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}", uuid::Uuid::new_v4())
 }
@@ -151,10 +161,11 @@ const LIGHT_TRIGGERS: &[&str] = &[
     "chat",
     "checkback",
     "catchup",
-    // D57 v8 §4：事项动态（收尾/卡住/连败）——轻回合，但**可见**（不进 bg）
+    // D57 v8 §4：事项动态（收尾/卡住/连败/缺卡）——轻回合，但**可见**（不进 bg）
     "issue_done",
     "issue_blocked",
     "issue_failed",
+    "issue_needs_card",
 ];
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
@@ -283,6 +294,11 @@ pub(crate) fn first_message(
         }
         // D57 v8 §4：事项动态——对话流里就像用户发的一条消息；尾巴一句告诉负责人
         // 这是系统发的、由它决定要不要跟用户说话（不是用户的话）
+        // 2026-12-29：判定要用户拍板但事项没建卡——助手补卡（事项停在等人，不自动续跑）
+        "issue_needs_card" => format!(
+            "{}\n\n（这是系统在判定回填时发的通知，不是用户发的话：这张事项停在「等你决定」但缺决策卡，用户看不到要决定什么——现在就用 project_decision_request 补一张：issueId 见上文，title 写要决定什么，whyUser 写为什么必须用户定，2 个以上具体选项、推荐项在前，grants 写用户点选后放行什么（实施计划→implement；推送/回复外部→push / external）；建完一句话回执结束回合，用户点选后事项会带着答案续跑。不调 evolution_finish_round。）",
+            user_text.unwrap_or("").trim()
+        ),
         "issue_done" | "issue_blocked" | "issue_failed" => format!(
             "{}\n\n（这是系统在事项收尾/卡住时发的动态通知，不是用户发的话：按情况决定要不要跟用户说一句、派下一步、建决策卡，或什么都不做；不调 evolution_finish_round。）",
             user_text.unwrap_or("").trim()
@@ -2274,6 +2290,9 @@ impl Runtime {
         }
         d.resolved_at = Some(now);
         self.store.write_decision(workspace_id, &d)?;
+        // 2026-12-29 授权门：用户点了选项 → 卡上的 grants 并进事项卡（工具层据此放行
+        // 改代码 / 推送 / 对外）；自由文本定夺不放行任何一类（没点选项就没有明确授权）
+        let granted = self.apply_decision_grants(workspace_id, &d);
         let wake = self
             .store
             .get(workspace_id)
@@ -2289,7 +2308,13 @@ impl Runtime {
             self.project_changed(&p);
         }
         // D57 v7 §问人：把定夺内容原文送进负责人
-        let text = decision_wake_text(&d);
+        let mut text = decision_wake_text(&d);
+        if let Some(g) = &granted {
+            text.push_str(&format!(
+                "\n（用户已批准：{}；没列出的类别——推送/对外——仍要另建卡）",
+                g.join(" · ")
+            ));
+        }
         // 2026-12-28（P2-8）：定夺直送——决策卡挂在事项上、该事项又有事项会话时，把定夺原文
         // 直接送进事项会话（它自己改自己的卡），不再绕经负责人起一轮 decision relay
         if self.send_decision_to_issue_session(host, workspace_id, &d.issue_id, &text) {
@@ -2352,6 +2377,56 @@ impl Runtime {
             self.queue_decision_wake(workspace_id, text);
         }
         Ok((d, woke))
+    }
+
+    /// 2026-12-29 授权门：定夺点了选项且卡带 grants → 并进事项卡 grants（去重）+
+    /// 时间线一条。回「本次新增的人读名」（已全有则 None）；事项不存在/无 grants → None
+    fn apply_decision_grants(&self, workspace_id: &str, d: &Decision) -> Option<Vec<String>> {
+        if d.grants.is_empty()
+            || !matches!(d.resolution.as_ref().and_then(|r| r.option_index), Some(_))
+        {
+            return None;
+        }
+        let dir = self.store.project_dir_of(workspace_id)?;
+        let mut issues = workers::read_issues(&dir);
+        let card = issues
+            .iter_mut()
+            .find(|i| i["id"].as_str() == Some(d.issue_id.as_str()))?;
+        let mut have: Vec<String> = card["grants"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut added = Vec::new();
+        for g in &d.grants {
+            if !have.iter().any(|h| h == g) {
+                have.push(g.clone());
+                added.push(grant_cn(g).to_string());
+            }
+        }
+        card["grants"] = json!(have);
+        card["updatedAt"] = json!(now_ms());
+        workers::write_issue(&dir, card).ok()?;
+        let mut ev = workers::event(
+            now_ms(),
+            "issue.granted",
+            workspace_id,
+            format!(
+                "用户批准：{}（决策 {}）",
+                d.grants
+                    .iter()
+                    .map(|g| grant_cn(g))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                d.id
+            ),
+        );
+        ev.issue_id = Some(d.issue_id.clone());
+        workers::append_event(&dir, &ev);
+        (!added.is_empty()).then_some(added)
     }
 
     /// 定夺未能当场叫醒（项目正跑着别的轮）→ 排队，tick 等本项目空闲后起 decision 轮
@@ -4613,6 +4688,88 @@ mod tests {
             rt.pending_decision_wakes.lock().unwrap().len(),
             1,
             "暂停的项目不再排队"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 2026-12-29 授权门：用户点了带 grants 的卡的选项 → 并进事项卡 grants + 时间线一条；
+    /// 自由文本定夺（没点选项）不授权
+    #[test]
+    fn decide_applies_card_grants_to_the_issue() {
+        let (rt, dir) = rt_with_dir();
+        let mut p = project("ws-g");
+        p.status = "running".into();
+        p.active_round_id = Some("er-g".into());
+        rt.store.put(p).unwrap();
+        let pdir = rt.store.project_dir_of("ws-g").unwrap();
+        std::fs::write(
+            pdir.join("issues.json"),
+            json!([{
+                "id": "I-003", "title": "六点意见", "stage": "reviewing",
+                "runState": "waiting_decision", "outcome": "none", "nextStep": "等你定夺 D-001",
+                "summary": "", "requirements": [], "plan": {"steps": []}
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let host = AgentHost::new(std::env::temp_dir(), Arc::new(|_: Value| {}));
+        let card = |id: &str, grants: &[&str]| Decision {
+            id: id.into(),
+            title: "六点意见怎么处理".into(),
+            why_user: "改已提交的 PR 并对外回复".into(),
+            issue_id: "I-003".into(),
+            options: vec![
+                store::DecisionOption {
+                    label: "全部采纳并改代码".into(),
+                    ..Default::default()
+                },
+                store::DecisionOption {
+                    label: "先回复".into(),
+                    ..Default::default()
+                },
+            ],
+            grants: grants.iter().map(|s| s.to_string()).collect(),
+            status: "pending".into(),
+            created_at: now_ms(),
+            ..Default::default()
+        };
+        rt.store
+            .write_decision("ws-g", &card("D-001", &["implement"]))
+            .unwrap();
+        rt.decide(&host, "ws-g", "D-001", "resolve", Some(0), None, None)
+            .unwrap();
+        let issue = workers::read_issues(&pdir)
+            .into_iter()
+            .find(|i| i["id"] == "I-003")
+            .unwrap();
+        assert_eq!(issue["grants"], json!(["implement"]), "{issue}");
+        let ev = std::fs::read_to_string(pdir.join("events.jsonl")).unwrap();
+        assert!(
+            ev.contains("issue.granted") && ev.contains("用户批准：改代码（决策 D-001）"),
+            "{ev}"
+        );
+        // 自由文本定夺（没点选项）不授权任何一类
+        rt.store
+            .write_decision("ws-g", &card("D-002", &["push"]))
+            .unwrap();
+        rt.decide(
+            &host,
+            "ws-g",
+            "D-002",
+            "resolve",
+            None,
+            Some("先这样".into()),
+            None,
+        )
+        .unwrap();
+        let issue = workers::read_issues(&pdir)
+            .into_iter()
+            .find(|i| i["id"] == "I-003")
+            .unwrap();
+        assert_eq!(
+            issue["grants"],
+            json!(["implement"]),
+            "自由文本不放行：{issue}"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -500,8 +500,7 @@ pub fn issue_split_def() -> ToolDef {
 pub fn requirement_add_def() -> ToolDef {
     def(
         "project_requirement_add",
-        "给事项追加一条要求（只增不改，版本号 +1），返回新版本号与需要按新要求重跑的排队任务。\
-         用户补一句细节就走这里，不要改写既有要求。",
+        "给事项追加一条要求/补充说明（只增不改，版本号 +1）。系统会把它即时送进正在跑的事项会话（用户不必再去事项页说一遍；送达记录见事项时间线），下一轮开跑也会带上。用户在对话里补一句、改一句口径、说「先别推只改代码」都走这里；不要改写既有要求。",
         json!({
             "type": "object",
             "properties": {
@@ -677,8 +676,32 @@ pub(crate) fn snapshot(
     let tasks = issue::read_tasks(&dir);
     let claims = read_claims(&dir);
     let events = read_events(&dir, EVENT_LINES);
+    // 2026-12-29：每事项附「最近一行进展 + 待定夺决策卡」——助手据此答「刚做了什么 / 等用户什么」
+    let mut notes = std::collections::BTreeMap::new();
+    let pending = read_decisions(&dir);
+    for i in &issues {
+        let progress = issue::recent_progress(&dir, &i.id, 1)
+            .pop()
+            .map(|p| p.text)
+            .unwrap_or_default();
+        let decision = pending
+            .iter()
+            .find(|d| {
+                d["status"].as_str() == Some("pending")
+                    && d["issueId"].as_str() == Some(i.id.as_str())
+            })
+            .map(|d| {
+                format!(
+                    "{} {}",
+                    d["id"].as_str().unwrap_or(""),
+                    d["title"].as_str().unwrap_or("")
+                )
+            })
+            .unwrap_or_default();
+        notes.insert(i.id.clone(), issue::IssueNote { progress, decision });
+    }
     Ok(ok_output(issue::snapshot_text(
-        &issues, &tasks, &claims, &events, EVENT_SHOW,
+        &issues, &tasks, &claims, &events, EVENT_SHOW, &notes,
     )))
 }
 
@@ -991,6 +1014,13 @@ pub(crate) fn requirement_add(
     let idx = find_issue(&issues, &id)?;
     let now = now_ms();
     let version = issues[idx].push_requirement(&text, "user", now);
+    // 2026-12-29：助手的补充说明要即时送到正在跑的事项会话（此前只落盘，用户得去事项页
+    // 再说一遍）——写一条指令，壳 tick 消费后直送会话；没会话/发不出去也不影响已落盘，
+    // 下一轮 [事项状态] 注入照旧带上
+    let _ = append_directive(
+        &dir,
+        &json!({ "kind": "issue.supplement", "issueId": id, "text": text, "at": now }),
+    );
     let tasks = issue::read_tasks(&dir);
     let affected: Vec<String> = tasks
         .iter()
@@ -1005,7 +1035,7 @@ pub(crate) fn requirement_add(
         format!("补充要求：{}", timeline_cap(&text, 160)),
     );
     Ok(ok_output(format!(
-        "{id} 要求已追加（版本 {version}）：{text}\n排队中、将按新要求执行的任务：{}",
+        "{id} 要求已追加（版本 {version}）：{text}\n已通知调度即时送进该事项的会话（它在跑则当下就能反应；送达记录见事项时间线；没在跑则下一轮开跑时带上）。\n排队中、将按新要求执行的任务：{}",
         if affected.is_empty() {
             "（无）".to_string()
         } else {
@@ -1751,6 +1781,30 @@ pub(crate) fn decision_request(
             format!("未知 severity「{severity}」（normal|high）"),
         ));
     }
+    // 2026-12-29 授权门：卡上写清「用户点选后放行什么」（implement 改代码 / push 推送 /
+    // external 对外发送、发布、部署）——壳 decide 时并进事项的 grants，工具层据此放行
+    let grants: Vec<String> = args
+        .get("grants")
+        .and_then(|g| g.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(bad) = grants
+        .iter()
+        .find(|g| !issue::ISSUE_GRANTS.contains(&g.as_str()))
+    {
+        return Err(deny(
+            CODE_ARGS,
+            format!(
+                "grants「{bad}」不在取值内（implement 改代码 / push 推送 / external 对外发送、发布、部署）"
+            ),
+        ));
+    }
     let mut issues = issue::read_issues(&dir);
     let idx = find_issue(&issues, &issue_id)?;
     if issues[idx].is_terminal() {
@@ -1793,6 +1847,7 @@ pub(crate) fn decision_request(
         "resolvedAt": Value::Null,
         "severity": severity,
         "kind": "other",
+        "grants": grants,
     });
     let dd = decisions_dir(&dir);
     fs::create_dir_all(&dd).map_err(|e| deny(CODE_STATE, format!("建决策目录失败: {e}")))?;
@@ -1817,12 +1872,24 @@ pub(crate) fn decision_request(
         format!("需要你决定 {did}：{}", timeline_cap(&title, 120)),
     );
     Ok(ok_output(format!(
-        "已建决策卡 {did}「{title}」（{} 个选项{}{}），事项 {issue_id} 置「等你决定」；用户定夺后壳会叫醒你。别等待——一句话回执结束回合。",
+        "已建决策卡 {did}「{title}」（{} 个选项{}{}{}），事项 {issue_id} 置「等你决定」；用户定夺后壳会叫醒你。别等待——一句话回执结束回合。",
         options.len(),
         recommendation
             .map(|r| format!("，推荐第 {} 项", r + 1))
             .unwrap_or_default(),
         if severity == "high" { "，标注紧急" } else { "" },
+        if grants.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "；用户点选后放行：{}",
+                grants
+                    .iter()
+                    .map(|g| issue::grant_label(g))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            )
+        },
     )))
 }
 
@@ -1833,7 +1900,10 @@ pub fn decision_request_def() -> ToolDef {
          （decisions/D-nnn.json）并把事项置 runState=waiting_decision（该事项不再领取任务），\
          用户定夺后壳会叫醒你（触发：用户已对决策作出定夺）。硬规矩：options 至少 2 项且\
          每项须有 label；自主度 confirm 的事项在转折点（方案选型 / 实施前 / 关单前）必须\
-         建卡，不能只在 nextStep 里写「等你拍板」。待决策已到项目上限时先推进别的事项。",
+         建卡，不能只在 nextStep 里写「等你拍板」。待决策已到项目上限时先推进别的事项。\
+         授权门：事项改代码（implement）/ 推送（push）/ 对外发送·发布·部署（external）都要用户\
+         先批准——被拦（8030 授权）或实施前要确认时，在这张卡的 grants 里写清点选后放行哪几类，\
+         选项文字里说清要做什么；用户点选后工具层自动放行。",
         json!({
             "type": "object",
             "properties": {
@@ -1855,7 +1925,12 @@ pub fn decision_request_def() -> ToolDef {
                 },
                 "recommendation": { "type": "integer", "description": "推荐第几项（0 起；可选）" },
                 "note": { "type": "string", "description": "补充说明（可选）" },
-                "severity": { "type": "string", "enum": ["normal", "high"], "description": "normal（默认）| high（紧急，不受待决策上限约束）" }
+                "severity": { "type": "string", "enum": ["normal", "high"], "description": "normal（默认）| high（紧急，不受待决策上限约束）" },
+                "grants": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["implement", "push", "external"] },
+                    "description": "用户点选后放行的范围（可选）：implement=改代码与提交 · push=推送到远端 · external=对外发送/评论/发布/部署"
+                }
             },
             "required": ["issueId", "title", "whyUser", "options"]
         }),

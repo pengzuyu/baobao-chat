@@ -255,6 +255,8 @@ export interface Decision {
   proposalId: string | null;
   /** D57 v7：决策属于哪个事项（负责人用 project_decision_request 建的卡才有） */
   issueId?: string | null;
+  /** 2026-12-29 授权门：点选选项后放行的范围（implement / push / external） */
+  grants?: string[] | null;
   status: DecisionStatus;
   resolution: DecisionResolution | null;
   createdAt: number;
@@ -768,6 +770,8 @@ export interface ProjectIssue {
   /** v6 §3.1：下次该推进的时刻（epoch ms）与自主度 */
   nextCheckAt?: number | null;
   autoState?: 'free' | 'confirm' | 'hold' | string;
+  /** 2026-12-29 授权门：用户已批准的范围（implement / push / external） */
+  grants?: string[] | null;
   summary?: string;
   createdAt?: number;
   updatedAt?: number;

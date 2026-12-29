@@ -22,16 +22,18 @@ const MAX_ATTEMPTS: u32 = 3;
 pub const KIND_DONE: &str = "issue_done";
 pub const KIND_BLOCKED: &str = "issue_blocked";
 pub const KIND_FAILED: &str = "issue_failed";
+/// 2026-12-29：收口判定说「要用户拍板」但事项没建决策卡——叫助手补卡（事项停在等人、不自动续跑）
+pub const KIND_NEEDS_CARD: &str = "issue_needs_card";
 
-/// 三种通知 trigger（`LIGHT_TRIGGERS` 与 `bg` 判定共用）
-pub const NOTICE_TRIGGERS: &[&str] = &[KIND_DONE, KIND_BLOCKED, KIND_FAILED];
+/// 四种通知 trigger（`LIGHT_TRIGGERS` 与 `bg` 判定共用）
+pub const NOTICE_TRIGGERS: &[&str] = &[KIND_DONE, KIND_BLOCKED, KIND_FAILED, KIND_NEEDS_CARD];
 
 /// 一条「事项动态」（落盘在 `notify.json` 的数组里）
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Notice {
     pub id: String,
-    /// `issue_done` / `issue_blocked` / `issue_failed`（同时也是 wake 的 trigger）
+    /// `issue_done` / `issue_blocked` / `issue_failed` / `issue_needs_card`（同时也是 wake 的 trigger）
     pub kind: String,
     pub issue_id: String,
     pub at: i64,
@@ -263,6 +265,7 @@ pub fn notice_text(kind: &str, issue: &Value, from_stage: &str, reason: &str) ->
         },
         KIND_BLOCKED => "卡住了",
         KIND_FAILED => "判定反复失败",
+        KIND_NEEDS_CARD => "等你决定（还缺一张决策卡）",
         _ => "事项动态",
     };
     let mut out = format!("【事项动态】{id} {title} · {label}\n");
@@ -292,6 +295,11 @@ pub fn notice_text(kind: &str, issue: &Value, from_stage: &str, reason: &str) ->
     if !next.is_empty() && !matches!(stage, "done" | "cancelled" | "rolled_back") {
         out.push_str(&format!("下一步：{next}\n"));
     }
+    if kind == KIND_NEEDS_CARD {
+        out.push_str(
+            "判定：这一轮需要用户决定，但事项会话没有建决策卡——事项已停在「等你决定」，不会自己往下跑；用户现在看不到要决定什么。\n",
+        );
+    }
     out.trim_end().to_string()
 }
 
@@ -316,6 +324,23 @@ mod tests {
             "nextStep": "跑 e2e",
             "summary": "token 刷新同步锁改成异步",
         })
+    }
+
+    /// 2026-12-29：缺卡通知要说清「在等人但没卡、用户看不到要决定什么」，助手据此补卡
+    #[test]
+    fn needs_card_notice_tells_the_lead_to_build_the_card() {
+        let m = notice_text(
+            KIND_NEEDS_CARD,
+            &card("reviewing", "none", "waiting_decision"),
+            "reviewing",
+            "",
+        );
+        assert!(m.contains("等你决定（还缺一张决策卡）"), "{m}");
+        assert!(
+            m.contains("没有建决策卡") && m.contains("不会自己往下跑"),
+            "{m}"
+        );
+        assert!(NOTICE_TRIGGERS.contains(&KIND_NEEDS_CARD));
     }
 
     #[test]

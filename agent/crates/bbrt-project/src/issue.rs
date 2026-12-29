@@ -44,6 +44,19 @@ pub const ISSUE_RUN_STATES: [&str; 9] = [
     "unknown",
 ];
 
+/// 2026-12-29 授权门：用户批准后事项才被允许做的三类动作（调查/读/搜/构建测试不受限）
+pub const ISSUE_GRANTS: [&str; 3] = ["implement", "push", "external"];
+
+/// 授权范围的人读名
+pub fn grant_label(grant: &str) -> &'static str {
+    match grant {
+        "implement" => "改代码",
+        "push" => "推送",
+        "external" => "对外发送/发布/部署",
+        _ => "未知",
+    }
+}
+
 /// 工作结果（当前成果如何）。`completed` = 执行方报完成即完成（v5.1：相信模型的
 /// 完成判断）；`verified` = 确有独立验证通过——两者是「说法不同」不是「高低之分」
 pub const ISSUE_OUTCOMES: [&str; 11] = [
@@ -194,6 +207,11 @@ pub struct Issue {
     /// D57 v6 §3.1 自主度：free（默认，负责人自己定方向自己关单）/ confirm
     /// （方案选型、实施前、关单前要用户点头）/ hold（用户说先停）。空串亦按 free
     pub auto_state: String,
+    /// 2026-12-29 授权门：用户已批准的范围（ISSUE_GRANTS：implement 改代码与提交 /
+    /// push 推送到远端 / external 对外发送、发布、部署）。只由用户定夺带 grants 的
+    /// 决策卡时追加（壳 decide），事项会话与助手都不能自授；工具层按它放行
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -570,6 +588,16 @@ pub fn recent_progress(dir: &Path, run_id: &str, limit: usize) -> Vec<ProgressLi
     out
 }
 
+/// 快照里每个事项的附注（2026-12-29：助手要答得出「刚做了什么 / 等用户什么」，
+/// 只看卡面三字段答不出）。没有就空串
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IssueNote {
+    /// 最近一行进展（`progress/<id>.jsonl` 尾行文本）
+    pub progress: String,
+    /// 待定夺的决策卡「D-001 标题」
+    pub decision: String,
+}
+
 /// 快照文本（助手每轮开头读它，不读整个项目）——契约 §8 project_snapshot
 pub fn snapshot_text(
     issues: &[Issue],
@@ -577,6 +605,7 @@ pub fn snapshot_text(
     claims: &ClaimsFile,
     events: &[ProjectEvent],
     event_limit: usize,
+    notes: &BTreeMap<String, IssueNote>,
 ) -> String {
     let mut s = String::from("## 事项\n");
     if issues.is_empty() {
@@ -588,7 +617,7 @@ pub fn snapshot_text(
             .values()
             .any(|c| c.state == "running" && tasks.iter().any(|t| t.id == c.task_id && t.issue_id == i.id));
         s.push_str(&format!(
-            "- {} [{}] {} · {}{} · 结果 {}{} · 下一步：{}{}{}\n",
+            "- {} [{}] {} · {}{} · 结果 {}{} · 下一步：{}{}{}{}{}{}\n",
             i.id,
             i.priority,
             i.title,
@@ -607,6 +636,35 @@ pub fn snapshot_text(
                 Some(at) if !i.is_terminal() => format!(" · 到点 {}", at),
                 _ => String::new(),
             },
+            // 2026-12-29：已批准范围 / 最近进展 / 待决卡——助手据此答「批到哪、刚做了什么、等用户什么」
+            if i.grants.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · 已批准：{}",
+                    i.grants
+                        .iter()
+                        .map(|g| grant_label(g))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                )
+            },
+            notes
+                .get(&i.id)
+                .filter(|n| !n.progress.is_empty())
+                .map(|n| {
+                    let mut p: String = n.progress.chars().take(120).collect();
+                    if n.progress.chars().count() > 120 {
+                        p.push('…');
+                    }
+                    format!(" · 最近：{p}")
+                })
+                .unwrap_or_default(),
+            notes
+                .get(&i.id)
+                .filter(|n| !n.decision.is_empty())
+                .map(|n| format!(" · 待决：{}", n.decision))
+                .unwrap_or_default(),
         ));
     }
     s.push_str("\n## 任务\n");
@@ -791,13 +849,45 @@ mod tests {
             text: "T-001-1 已领取".into(),
             ..Default::default()
         }];
-        let text = snapshot_text(&[i], &[t, done], &claims, &events, 5);
+        let text = snapshot_text(&[i], &[t, done], &claims, &events, 5, &BTreeMap::new());
         assert!(text.contains("I-001"), "{text}");
         assert!(text.contains("调查中"), "{text}");
         assert!(text.contains("有任务在跑"), "{text}");
         assert!(text.contains("T-001-1") && text.contains("运行中"), "{text}");
         assert!(!text.contains("T-001-0"), "已完成任务不再列进可领取段");
         assert!(text.contains("task.leased"), "{text}");
+    }
+
+    /// 2026-12-29：助手快照要能看到「批到哪 / 刚做了什么 / 等用户什么」
+    #[test]
+    fn snapshot_carries_grants_progress_and_pending_decision() {
+        let mut i = issue();
+        i.grants = vec!["implement".into(), "push".into()];
+        let mut notes = BTreeMap::new();
+        notes.insert(
+            i.id.clone(),
+            IssueNote {
+                progress: "第 3 步：定位到 fs.rs:580".into(),
+                decision: "D-001 六点意见怎么处理".into(),
+            },
+        );
+        let text = snapshot_text(&[i], &[], &ClaimsFile::default(), &[], 5, &notes);
+        assert!(text.contains("已批准：改代码 · 推送"), "{text}");
+        assert!(text.contains("最近：第 3 步：定位到 fs.rs:580"), "{text}");
+        assert!(text.contains("待决：D-001 六点意见怎么处理"), "{text}");
+        // 没批准、没进展、没卡 → 不出这三段
+        let plain = snapshot_text(
+            &[issue()],
+            &[],
+            &ClaimsFile::default(),
+            &[],
+            5,
+            &BTreeMap::new(),
+        );
+        assert!(
+            !plain.contains("已批准") && !plain.contains("最近：") && !plain.contains("待决："),
+            "{plain}"
+        );
     }
 
     fn uuid_like() -> String {

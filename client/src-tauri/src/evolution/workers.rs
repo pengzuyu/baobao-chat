@@ -879,6 +879,11 @@ pub trait DirectiveSink {
     fn stop_exec(&self, run_id: &str, reason: &str);
     /// 给运行中的 worker 投一句话；回 true=送达（执行体无会话，一律走 inbox）
     fn steer(&self, session_id: &str, text: &str) -> bool;
+    /// 给运行中的事项会话投一句话（2026-12-29：助手的补充说明）——与 UI 的补充要求
+    /// 同一条通道（external 来源、可见轮）；缺省等同 steer
+    fn steer_issue(&self, session_id: &str, text: &str) -> bool {
+        self.steer(session_id, text)
+    }
 }
 
 impl DirectiveSink for AgentHost {
@@ -890,6 +895,17 @@ impl DirectiveSink for AgentHost {
         self.request(
             "user.message",
             json!({ "sessionId": session_id, "text": text, "attachments": [], "thinking": Value::Null }),
+        )
+        .map(|rep| rep["type"] != "error")
+        .unwrap_or(false)
+    }
+    fn steer_issue(&self, session_id: &str, text: &str) -> bool {
+        self.request(
+            "user.message",
+            json!({
+                "sessionId": session_id, "text": text, "attachments": [],
+                "thinking": Value::Null, "source": "external", "bg": false,
+            }),
         )
         .map(|rep| rep["type"] != "error")
         .unwrap_or(false)
@@ -917,6 +933,51 @@ pub fn consume_directives_in(
             continue;
         };
         let kind = v["kind"].as_str().unwrap_or("");
+        // 2026-12-29：助手的补充说明（RT project_requirement_add 写）→ 直送该事项的会话，
+        // 与 UI 的补充要求同一条通道；没会话/发不出去也不影响要求已落盘（下一轮注入带上）
+        if kind == "issue.supplement" {
+            let (Some(issue_id), Some(text)) = (
+                v["issueId"].as_str(),
+                v["text"].as_str().map(str::trim).filter(|t| !t.is_empty()),
+            ) else {
+                continue;
+            };
+            let sid = super::judge::read_sessions(dir)
+                .get(issue_id)
+                .map(|e| e.session_id.clone())
+                .filter(|s| !s.is_empty());
+            let card = read_issues(dir)
+                .into_iter()
+                .find(|i| i["id"].as_str() == Some(issue_id));
+            let delivered = match (sid, card) {
+                (Some(sid), Some(card)) => sink.steer_issue(
+                    &sid,
+                    &format!(
+                        "{}\n【用户补充要求】{text}",
+                        super::judge::state_block(&card, &[])
+                    ),
+                ),
+                _ => false,
+            };
+            if delivered {
+                let mut ev = event(
+                    now,
+                    "issue.supplement_delivered",
+                    ws_id,
+                    format!(
+                        "助手的补充说明已送达事项会话：{}",
+                        truncate_chars(text, 160)
+                    ),
+                );
+                ev.issue_id = Some(issue_id.to_string());
+                out.push(ev);
+            } else {
+                crate::hlog!(
+                    "[bbc-evolution] 助手对 {issue_id} 的补充说明未能即时送达（已落盘，下轮注入）"
+                );
+            }
+            continue;
+        }
         let Some(task_id) = v["taskId"].as_str() else {
             continue;
         };
@@ -2697,6 +2758,45 @@ mod tests {
             self.steered.lock().unwrap().push((session_id.to_string(), text.to_string()));
             self.steer_ok
         }
+    }
+
+    /// 2026-12-29：助手的补充说明（RT project_requirement_add 写的 issue.supplement 指令）
+    /// → 直送该事项的会话（带 [事项状态] 块）+ 时间线一条；没会话/发不出去只记日志
+    #[test]
+    fn consume_directives_delivers_issue_supplement_to_its_session() {
+        let dir = tmpdir();
+        fs::write(
+            dir.join("issues.json"),
+            json!([{ "id": "I-003", "title": "六点意见", "stage": "reviewing",
+                "runState": "running", "outcome": "none", "nextStep": "等批复",
+                "summary": "", "requirements": [], "plan": {"steps": []} }]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sessions.json"),
+            json!([{ "issueId": "I-003", "sessionId": "sess-issue", "injectedStep": "" }]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("directives.jsonl"),
+            concat!(
+                "{\"kind\":\"issue.supplement\",\"issueId\":\"I-003\",\"text\":\"先别推，只改代码\"}\n",
+                "{\"kind\":\"issue.supplement\",\"issueId\":\"I-009\",\"text\":\"没这张卡\"}\n"
+            ),
+        )
+        .unwrap();
+        let sink = SinkStub { steer_ok: true, ..Default::default() };
+        let mut claims = Claims::default();
+        let evs = consume_directives_in(&dir, &mut claims, "ws-a", &sink, 2_100);
+        let steered = sink.steered.lock().unwrap().clone();
+        assert_eq!(steered.len(), 1, "只送给有会话的事项：{steered:?}");
+        assert_eq!(steered[0].0, "sess-issue");
+        assert!(steered[0].1.starts_with("[事项状态] I-003"), "{}", steered[0].1);
+        assert!(steered[0].1.contains("【用户补充要求】先别推，只改代码"), "{}", steered[0].1);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, "issue.supplement_delivered");
+        assert_eq!(evs[0].issue_id.as_deref(), Some("I-003"));
+        assert!(dir.join("directives.jsonl.consumed").exists(), "整份改名防重");
     }
 
     /// v5.1 助手指令：stop 中断会话 + claim cancelled + 事件；adjust 运行中 steer 送达；

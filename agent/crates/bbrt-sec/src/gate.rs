@@ -339,7 +339,7 @@ pub fn classify_action(call: &ToolCall, ctx: &GateCtx) -> ActionCategory {
 
 /// 白名单前缀匹配：前缀按词边界（"cargo test" 匹配 "cargo test --lib"，
 /// 不匹配 "cargo testting"）
-fn prefix_match(prefix: &str, cmd: &str) -> bool {
+pub fn prefix_match(prefix: &str, cmd: &str) -> bool {
     let prefix = prefix.trim();
     if cmd.len() < prefix.len() || !cmd.starts_with(prefix) {
         return false;
@@ -359,7 +359,9 @@ fn prefix_match(prefix: &str, cmd: &str) -> bool {
 ///
 /// 保守取向：运算符在引号内出现也判非直调（向严偏移可接受；cargo test 等经典
 /// 构建直调不受影响）。
-fn is_plain_direct_invocation(cmd: &str) -> bool {
+/// pub：事项会话授权门（bbrt-tools `builtin::issue_gate`）用同一判据区分「构建测试工具
+/// 直调」与「实施类命令」
+pub fn is_plain_direct_invocation(cmd: &str) -> bool {
     for ch in [';', '&', '|', '>', '<', '`', '\n', '\r'] {
         if cmd.contains(ch) {
             return false;

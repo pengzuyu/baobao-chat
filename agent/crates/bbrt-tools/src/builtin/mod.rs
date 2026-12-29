@@ -22,6 +22,8 @@ pub mod cmd;
 pub mod evolution;
 pub mod fs;
 pub mod http;
+/// 事项会话授权门（2026-12-29）：改代码 / 推送 / 对外三类动作要先有用户批准
+pub mod issue_gate;
 pub mod memory;
 pub mod plugins;
 /// D57 v5 项目运行：项目助手（lead）与任务执行者（worker）的项目状态读写面

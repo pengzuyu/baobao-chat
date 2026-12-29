@@ -1058,6 +1058,50 @@ fn decision_request_caps_pending_but_high_bypasses() {
     assert!(ok, "severity=high 不受上限约束：{out}");
 }
 
+/// 2026-12-29 授权门：决策卡可带 grants（用户点选后放行改代码/推送/对外）——落盘在卡上，
+/// 取值外的拒建；快照里能看到待决卡
+#[test]
+fn decision_request_stores_grants_and_rejects_unknown() {
+    let f = fx();
+    let id = make_issue(&f, "六点意见");
+    let mut args = serde_json::json!({
+        "issueId": id, "title": "六点意见怎么处理", "whyUser": "改已提交的 PR 并对外回复",
+        "options": [{"label": "全部采纳并改代码"}, {"label": "先回复，代码后改"}],
+        "grants": ["implement"]
+    });
+    let (ok, out, _) = f.run("project_decision_request", args.clone());
+    assert!(ok, "{out}");
+    assert!(out.contains("点选后放行：改代码"), "{out}");
+    let card: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(proj_dir(&f).join("decisions/D-001.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card["grants"], serde_json::json!(["implement"]));
+    args["grants"] = serde_json::json!(["everything"]);
+    let (ok, out, code) = f.run("project_decision_request", args);
+    assert!(!ok && code == Some(8002), "{out}");
+    let (ok, out, _) = f.run("project_snapshot", serde_json::json!({}));
+    assert!(ok && out.contains("待决：D-001 六点意见怎么处理"), "{out}");
+}
+
+/// 2026-12-29：助手的补充说明除了落盘，还写一条指令让壳即时送进事项会话
+#[test]
+fn requirement_add_queues_an_issue_supplement_directive() {
+    let f = fx();
+    let id = make_issue(&f, "登录超时");
+    let (ok, out, _) = f.run(
+        "project_requirement_add",
+        serde_json::json!({ "id": id, "text": "先别推，只改代码" }),
+    );
+    assert!(ok, "{out}");
+    assert!(out.contains("即时送进"), "{out}");
+    let raw = fs::read_to_string(proj_dir(&f).join("directives.jsonl")).unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(v["kind"], "issue.supplement");
+    assert_eq!(v["issueId"], id.as_str());
+    assert_eq!(v["text"], "先别推，只改代码");
+}
+
 /// 事项时间线（timeline.jsonl）：建事项 / 状态流转 / 补充要求 / 建取消任务 / 决策卡
 /// 各落一条可读记录，按事项号归属（前端抽屉「事件流转」的数据源）
 #[test]
@@ -1172,4 +1216,134 @@ fn waiting_decision_requires_pending_decision_card() {
         serde_json::json!({ "id": id, "runState": "idle" }),
     );
     assert!(ok, "{out}");
+}
+
+/// 2026-12-29 授权门：事项会话（零拦截）里调查自由，但改代码 / 推送 / 对外要先有用户批准
+/// （事项卡 grants，由用户点选带 grants 的决策卡时并进）；用户停下的事项三类一律拦
+#[test]
+fn issue_session_actions_need_user_grants() {
+    let proj = tempfile::tempdir().unwrap();
+    let evo = tempfile::tempdir().unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Mutex::new(
+        bbrt_store::Store::open(&store_dir.path().join("runtime.sqlite3")).unwrap(),
+    ));
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(proj.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "init",
+    ]);
+    // 事项工作树（与壳 issue_dispatch 同形：<evo>/wt/<issueId>，.git 是文件指回主仓）
+    let wt = evo.path().join("wt").join("I-001");
+    fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "issue/I-001", "HEAD"]);
+    let real_wt = fs::canonicalize(&wt).unwrap();
+    let real = fs::canonicalize(proj.path()).unwrap();
+    bbrt_session::register_workspace(&store.lock().unwrap(), &real.to_string_lossy(), Some("Demo"), 1);
+    let reg = SessionWorkspaces::new();
+    reg.set("sess-lead", Some(real.clone()));
+    reg.set("sess-issue", Some(real_wt.clone()));
+    let unr = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    unr.lock().unwrap().insert("sess-issue".to_string());
+    let mut cfg = ToolsConfig::new(real);
+    cfg.policy = Some(ToolPolicy::default());
+    cfg.session_workspaces = Some(reg);
+    cfg.default_workspace = Some(tempfile::tempdir().unwrap().path().to_path_buf());
+    cfg.store = Some(store);
+    cfg.evolution_dir = Some(evo.path().join("evolution"));
+    cfg.unrestricted_sessions = Some(unr);
+    let ex = PipelineExecutor::new(Arc::new(cfg));
+    // 会话循环的真实顺序：先 check（授权门在这）再 execute
+    let run = |s: &str, name: &str, args: serde_json::Value| {
+        let c = call(name, args, s);
+        match ex.check(PermissionMode::AutoEdit, &c) {
+            bbrt_session::CheckOutcome::Deny { code, message } => return Err((code, message)),
+            bbrt_session::CheckOutcome::NeedConfirm { reason, .. } => return Err((8002, reason)),
+            bbrt_session::CheckOutcome::Allow { .. } => {}
+        }
+        match ex.execute(PermissionMode::AutoEdit, &c) {
+            ToolOutcome::Ok { summary, .. } => Ok(summary),
+            ToolOutcome::Blocked { code, summary } => Err((code, summary)),
+            ToolOutcome::Rejected { code, summary } => Err((code, summary)),
+        }
+    };
+    let (ok, out, _) = match run("sess-lead", "project_issue_create", serde_json::json!({"title": "六点意见"})) {
+        Ok(s) => (true, s, None),
+        Err((c, s)) => (false, s, Some(c)),
+    };
+    assert!(ok, "{out}");
+    let state_dir = {
+        let root = evo.path().join("evolution/projects");
+        let mut entries: Vec<_> = fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_dir()).collect();
+        assert_eq!(entries.len(), 1);
+        entries.remove(0).path()
+    };
+    let set_card = |patch: serde_json::Value| {
+        let path = state_dir.join("issues.json");
+        let mut issues: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let card = issues.as_array_mut().unwrap().iter_mut().find(|i| i["id"] == "I-001").unwrap();
+        for (k, v) in patch.as_object().unwrap() {
+            card[k] = v.clone();
+        }
+        fs::write(&path, issues.to_string()).unwrap();
+    };
+
+    // 调查自由：读 / 搜 / 只读命令
+    assert!(run("sess-issue", "glob_files", serde_json::json!({"pattern": "**/*"})).is_ok());
+    assert!(run("sess-issue", "run_command", serde_json::json!({"command": "git status"})).is_ok());
+    // 没批准：改代码被拦（8030），文案指路建带 grants 的卡
+    let (code, msg) = run(
+        "sess-issue",
+        "write_file",
+        serde_json::json!({"path": real_wt.join("a.txt"), "content": "x"}),
+    )
+    .unwrap_err();
+    assert_eq!(code, 8030, "{msg}");
+    assert!(msg.contains("还没批准") && msg.contains("grants=[\"implement\"]"), "{msg}");
+    // 推送也拦，且点名另一类
+    let (code, msg) = run(
+        "sess-issue",
+        "run_command",
+        serde_json::json!({"command": "git push origin HEAD"}),
+    )
+    .unwrap_err();
+    assert_eq!(code, 8030, "{msg}");
+    assert!(msg.contains("推送"), "{msg}");
+    // 用户批准「改代码」（壳 decide 并进 grants）→ 改代码放行，推送仍拦
+    set_card(serde_json::json!({"grants": ["implement"]}));
+    assert!(run(
+        "sess-issue",
+        "write_file",
+        serde_json::json!({"path": real_wt.join("a.txt"), "content": "x"})
+    )
+    .is_ok());
+    assert!(real_wt.join("a.txt").exists());
+    let (code, msg) = run(
+        "sess-issue",
+        "run_command",
+        serde_json::json!({"command": "git push origin HEAD"}),
+    )
+    .unwrap_err();
+    assert_eq!(code, 8030, "{msg}");
+    assert!(msg.contains("已批准：改代码"), "{msg}");
+    // 用户说先停（runState=paused）→ 连已批准的改代码也拦
+    set_card(serde_json::json!({"runState": "paused", "pauseReason": "用户说先停"}));
+    let (code, msg) = run(
+        "sess-issue",
+        "write_file",
+        serde_json::json!({"path": real_wt.join("b.txt"), "content": "x"}),
+    )
+    .unwrap_err();
+    assert_eq!(code, 8030, "{msg}");
+    assert!(msg.contains("已暂停"), "{msg}");
+    // 负责人会话不在零拦截表里，照旧走常规门控（这里只验证没被授权门误伤）
+    assert!(run("sess-lead", "project_snapshot", serde_json::json!({})).is_ok());
 }

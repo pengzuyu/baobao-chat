@@ -11,6 +11,14 @@ import { useEvolutionStore } from '../../store/evolution';
 import type { Decision } from '../../bridge/evolution';
 import { DECISION_STATUS_META, EvoCard, fmtTime } from './shared';
 
+/** 授权范围的人读名（与 RT grant_label 同一份措辞） */
+const GRANT_LABELS: Record<string, string> = {
+  implement: '改代码',
+  push: '推送',
+  external: '对外发送/发布/部署',
+};
+const grantLabel = (g: string) => GRANT_LABELS[g] ?? g;
+
 export function DecisionCard({ workspaceId, d }: { workspaceId: string; d: Decision }) {
   const decide = useEvolutionStore((s) => s.decide);
   const [choice, setChoice] = useState<number | null>(d.recommendation ?? null);
@@ -49,6 +57,15 @@ export function DecisionCard({ workspaceId, d }: { workspaceId: string; d: Decis
         <Lightbulb size={13} style={{ marginRight: 4, verticalAlign: -2 }} />
         {d.whyUser}
       </Typography.Paragraph>
+      {/* 2026-12-29 授权门：让用户点选前就知道这一选会放行什么（改代码 / 推送 / 对外） */}
+      {d.status === 'pending' && d.grants && d.grants.length > 0 ? (
+        <div data-testid={`evolution-decision-grants-${d.id}`} style={{ marginBottom: 10 }}>
+          <Tag color="geekblue">点选后放行：{d.grants.map(grantLabel).join(' · ')}</Tag>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            没列出的动作（如推送、对外发送）仍会单独问你
+          </Typography.Text>
+        </div>
+      ) : null}
       {error ? <Alert type="error" showIcon message={error} style={{ marginBottom: 8 }} /> : null}
 
       <Space direction="vertical" size={6} style={{ width: '100%', marginBottom: 10 }}>

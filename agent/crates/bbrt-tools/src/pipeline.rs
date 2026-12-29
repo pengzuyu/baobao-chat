@@ -227,6 +227,31 @@ impl PipelineExecutor {
             .unwrap_or(false)
     }
 
+    /// 2026-12-29 授权门（事项会话）：工作树是 `evolution/wt/<I-nnn>` 且这次调用属于
+    /// 改代码 / 推送 / 对外之一时，查事项卡 grants——没批就拦（8030）。不是事项工作树、
+    /// 或调用不受限（读/搜/构建测试）→ None 照旧放行
+    fn issue_grant_check(&self, session_id: &str, tool: &str, args: &Value) -> Option<ToolBlock> {
+        let ws = self.session_ws_path(session_id)?;
+        let issue_id = builtin::issue_gate::issue_id_of_workspace(&ws)?;
+        let whitelist = self.whitelist_for_session(session_id);
+        let class =
+            builtin::issue_gate::tool_class(tool, self.tool_read_only(tool), args, &whitelist)?;
+        let dir = builtin::evolution::project_dir(
+            Some(&ws),
+            self.config.evolution_dir.as_deref(),
+            self.config.store.as_ref(),
+        )
+        .ok()?;
+        let issues = bbrt_project::issue::read_issues(&dir);
+        let issue = issues.iter().find(|i| i.id == issue_id)?;
+        builtin::issue_gate::check(issue, class)
+            .err()
+            .map(|message| ToolBlock {
+                code: 8030,
+                message,
+            })
+    }
+
     /// 当前用户的默认工作空间（日常会话的沙箱根；2026-12-04 起同时是恒可信读根）
     fn user_workspace(&self) -> std::path::PathBuf {
         self.config
@@ -633,6 +658,14 @@ impl ToolExecutor for PipelineExecutor {
         // 审批链 / 权限点 / 危险规则扫描 / 读审批全跳——用户拍板「做任何事情都允许」
         if self.unrestricted_session(&call.session_id) {
             if Self::parse_args(call).is_ok() {
+                // 2026-12-29 授权门：零拦截不等于零授权——改代码 / 推送 / 对外三类动作
+                // 要用户先批准（事项卡 grants），没批就在这里拦下并指路建卡
+                if let Some(block) = self.issue_grant_check(&call.session_id, &call.name, &args) {
+                    return CheckOutcome::Deny {
+                        code: block.code,
+                        message: block.message,
+                    };
+                }
                 return CheckOutcome::Allow {
                     source: "issue-session".into(),
                 };
