@@ -2,6 +2,10 @@
 //! 项目空闲时取队首，以一条**可见用户消息**发给负责人会话（对话流里就是一条用户气泡 +
 //! 负责人一轮可见回复）。常规轮次（调查中→实施中…）**不入队**——那些用户直接看卡面与时间线。
 //!
+//! 2026-12-29 D61 §7/§8：入队路由升级——阶段跃迁 → 里程碑（`issue_milestone`，可见不推）；
+//! 收尾按「人在等」（issues.json 的 `askedInChat`）：对话来源必入队，自主/巡检来源
+//! 仅偏差（卡住/连败/缺卡）入队，成功收尾只落卡面与时间线（环境态）。
+//!
 //! 落盘 `{project_dir}/notify.json`（壳单写方，tmp + rename 原子写）。状态机：
 //!   pending ──(tick 取队首起轮成功)──▶ processing ──(轮正常收口)──▶ done
 //!      ▲                                    │
@@ -24,16 +28,26 @@ pub const KIND_BLOCKED: &str = "issue_blocked";
 pub const KIND_FAILED: &str = "issue_failed";
 /// 2026-12-29：收口判定说「要用户拍板」但事项没建决策卡——叫助手补卡（事项停在等人、不自动续跑）
 pub const KIND_NEEDS_CARD: &str = "issue_needs_card";
+/// 2026-12-29 D61 §7 回流三档之**里程碑**：阶段跃迁（方案定了/开始改造/在跑验证）——
+/// 对话流可见但不推送（§8 面②）；仅跃迁入队，同一阶段再判不重复
+pub const KIND_MILESTONE: &str = "issue_milestone";
 
-/// 四种通知 trigger（`LIGHT_TRIGGERS` 与 `bg` 判定共用）
-pub const NOTICE_TRIGGERS: &[&str] = &[KIND_DONE, KIND_BLOCKED, KIND_FAILED, KIND_NEEDS_CARD];
+/// 通知 trigger（`LIGHT_TRIGGERS` 与 `bg` 判定共用；全部走常驻会话、可见）
+pub const NOTICE_TRIGGERS: &[&str] = &[
+    KIND_DONE,
+    KIND_BLOCKED,
+    KIND_FAILED,
+    KIND_NEEDS_CARD,
+    KIND_MILESTONE,
+];
 
 /// 一条「事项动态」（落盘在 `notify.json` 的数组里）
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Notice {
     pub id: String,
-    /// `issue_done` / `issue_blocked` / `issue_failed` / `issue_needs_card`（同时也是 wake 的 trigger）
+    /// `issue_done` / `issue_blocked` / `issue_failed` / `issue_needs_card` /
+    /// `issue_milestone`（同时也是 wake 的 trigger）
     pub kind: String,
     pub issue_id: String,
     pub at: i64,
@@ -251,12 +265,101 @@ pub fn entered_kind(old: &Value, new: &Value) -> Option<&'static str> {
     }
 }
 
-/// 判定器给的对话流消息正文（负责人那一轮的首条消息；§4 模板）
-pub fn notice_text(kind: &str, issue: &Value, from_stage: &str, reason: &str) -> String {
+// ── D61（2026-12-29）§8 注意力路由：收尾按「人在等」、阶段跃迁 → 里程碑 ───────────
+
+/// issues.json 的壳侧只读镜像（只要来源信号这一个字段；写入方在 RT 侧 A4）。
+/// key 与 issues.json 现有字段同 camelCase casing（`askedInChat`）；serde default
+/// 容错——缺 key / 类型不对 / 卡不是对象都按 false（自主/巡检来源）
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct IssueSource {
+    asked_in_chat: bool,
+}
+
+/// D61 §8 来源信号：这件事是不是对话里问出来的（对话来源 = 用户明确在等结论回流；
+/// 自主/巡检来源 = 默认不在等，成功收尾只落卡面与时间线 = 环境态）
+pub fn asked_in_chat(issue: &Value) -> bool {
+    serde_json::from_value::<IssueSource>(issue.clone())
+        .map(|f| f.asked_in_chat)
+        .unwrap_or(false)
+}
+
+/// D61 B3：判定回填后的入队路由（纯函数，单测锚点）
+/// - 刚收尾（`issue_done`）→ 按「人在等」：`askedInChat=true`（对话来源）必入队
+///   （可见 + 转述义务）；false（自主/巡检来源）的成功收尾不进对话流
+/// - 刚卡住（`issue_blocked`）→ 偏差，恒入队（不管来源）
+/// - 阶段跃迁（非收尾/卡住落点）→ `issue_milestone`（仅跃迁；同一阶段再判不入队）
+///
+/// 幂等沿用 entered_kind 的「再判到相同落点不入队」——重试/重复判定不会重复入队
+pub fn route_kind(old: &Value, new: &Value) -> Option<&'static str> {
+    match entered_kind(old, new) {
+        Some(KIND_DONE) if !asked_in_chat(old) => None,
+        Some(kind) => Some(kind),
+        None => {
+            let from = old["stage"].as_str().unwrap_or("");
+            let to = new["stage"].as_str().unwrap_or("");
+            if !from.is_empty() && from != to {
+                Some(KIND_MILESTONE)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// D61 B4 产物段：事项关联任务（links.taskIds）的 `results/<taskId>.json[.consumed]`
+/// 里登记的 artifacts（分支/报告路径，给想深入的人）。读不到/没有 → 空表
+/// （模板回落「见事项详情」）。`.consumed` 是壳消费后改的名，收尾判定时通常已改名
+pub fn collect_artifacts(dir: &Path, issue: &Value) -> Vec<String> {
+    let Some(ids) = issue["links"]["taskIds"].as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for id in ids.iter().filter_map(|v| v.as_str()) {
+        for name in [format!("{id}.json"), format!("{id}.json.consumed")] {
+            let Ok(raw) = std::fs::read_to_string(dir.join("results").join(&name)) else {
+                continue;
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(a) = v["artifacts"].as_array() {
+                    for x in a.iter().filter_map(|x| x.as_str()) {
+                        if !x.is_empty() && !out.contains(&x.to_string()) {
+                            out.push(x.to_string());
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out.into_iter().take(5).collect()
+}
+
+/// 判定器给的对话流消息正文（负责人那一轮的首条消息）。
+/// - `issue_done` / `issue_blocked`：D61 B4 四段模板——结论（summary）/ 证据（判定
+///   JSON 可选 `evidence`，缺省跳行）/ 下一步（nextStep，终态不带）/ 产物（有分支/
+///   报告信息则列，否则「见事项详情」）；其余部分沿用 v8 模板
+/// - `issue_milestone`：D61 B2 一行模板「【里程碑】… · 阶段：A → B」
+/// - `issue_failed` / `issue_needs_card`：沿 v8 原样
+pub fn notice_text(
+    kind: &str,
+    issue: &Value,
+    from_stage: &str,
+    reason: &str,
+    evidence: &[String],
+    artifacts: &[String],
+) -> String {
     let id = issue["id"].as_str().unwrap_or("");
     let title = issue["title"].as_str().unwrap_or("");
     let stage = issue["stage"].as_str().unwrap_or("");
     let outcome = issue["outcome"].as_str().unwrap_or("none");
+    if kind == KIND_MILESTONE {
+        return format!(
+            "【里程碑】{id} {title} · 阶段：{} → {}",
+            stage_cn(from_stage),
+            stage_cn(stage)
+        );
+    }
     let label = match kind {
         KIND_DONE => match stage {
             "cancelled" => "已取消",
@@ -291,9 +394,22 @@ pub fn notice_text(kind: &str, issue: &Value, from_stage: &str, reason: &str) ->
     if !summary.is_empty() {
         out.push_str(&format!("结论：{summary}\n"));
     }
+    // D61 B4 证据段：判定 JSON 的可选 evidence（缺省跳行；仅收尾/卡住两种结论消息带）
+    if matches!(kind, KIND_DONE | KIND_BLOCKED) && !evidence.is_empty() {
+        let capped: Vec<&str> = evidence.iter().map(String::as_str).take(5).collect();
+        out.push_str(&format!("证据：{}\n", capped.join("；")));
+    }
     let next = issue["nextStep"].as_str().unwrap_or("").trim();
     if !next.is_empty() && !matches!(stage, "done" | "cancelled" | "rolled_back") {
         out.push_str(&format!("下一步：{next}\n"));
+    }
+    // D61 B4 产物段：有分支/报告信息则列，否则指路事项详情（仅收尾/卡住两种结论消息带）
+    if matches!(kind, KIND_DONE | KIND_BLOCKED) {
+        if artifacts.is_empty() {
+            out.push_str("产物：见事项详情\n");
+        } else {
+            out.push_str(&format!("产物：{}\n", artifacts.join("；")));
+        }
     }
     if kind == KIND_NEEDS_CARD {
         out.push_str(
@@ -334,6 +450,8 @@ mod tests {
             &card("reviewing", "none", "waiting_decision"),
             "reviewing",
             "",
+            &[],
+            &[],
         );
         assert!(m.contains("等你决定（还缺一张决策卡）"), "{m}");
         assert!(
@@ -466,6 +584,8 @@ mod tests {
             &card("done", "completed", "done"),
             "verifying",
             "",
+            &[],
+            &[],
         );
         assert!(done.starts_with("【事项动态】I-007 登录超时 · 已完成"));
         assert!(done.contains("阶段：验证中 → 已完成（completed）"));
@@ -476,11 +596,155 @@ mod tests {
             &card("blocked", "blocked", "blocked"),
             "implementing",
             "",
+            &[],
+            &[],
         );
         assert!(blocked.starts_with("【事项动态】I-007 登录超时 · 卡住了"));
         assert!(blocked.contains("下一步：跑 e2e"));
-        let failed = notice_text(KIND_FAILED, &card("retrying", "none", "idle"), "", "超时");
+        let failed = notice_text(
+            KIND_FAILED,
+            &card("retrying", "none", "idle"),
+            "",
+            "超时",
+            &[],
+            &[],
+        );
         assert!(failed.starts_with("【事项动态】I-007 登录超时 · 判定反复失败"));
         assert!(failed.contains("最近一次：超时"));
+    }
+
+    /// 2026-12-29 D61 B3：入队路由——收尾按「人在等」、卡住恒入队、阶段跃迁→里程碑
+    #[test]
+    fn route_kind_gates_done_by_origin_and_milestones_on_transition() {
+        // 阶段跃迁（非收尾/卡住落点）→ 里程碑；同一阶段再判 → 不入队
+        assert_eq!(
+            route_kind(
+                &card("investigating", "none", "idle"),
+                &card("implementing", "none", "idle")
+            ),
+            Some(KIND_MILESTONE)
+        );
+        assert_eq!(
+            route_kind(
+                &card("implementing", "none", "idle"),
+                &card("implementing", "none", "idle")
+            ),
+            None
+        );
+        // 自主/巡检来源（无 askedInChat）成功收尾 → 不进对话流（卡面+时间线=环境态）
+        assert_eq!(
+            route_kind(
+                &card("verifying", "none", "idle"),
+                &card("done", "completed", "done")
+            ),
+            None
+        );
+        // 对话来源（askedInChat=true）成功收尾 → issue_done 必入队（可见+转述义务）
+        let mut asked = card("verifying", "none", "idle");
+        asked["askedInChat"] = json!(true);
+        let mut settled = card("done", "completed", "done");
+        settled["askedInChat"] = json!(true);
+        assert_eq!(route_kind(&asked, &settled), Some(KIND_DONE));
+        // 卡住是偏差——不管来源恒入队
+        let mut quiet = card("implementing", "none", "idle");
+        quiet["askedInChat"] = json!(false);
+        assert_eq!(
+            route_kind(&quiet, &card("blocked", "blocked", "blocked")),
+            Some(KIND_BLOCKED)
+        );
+        // 幂等：已收尾再判到同一收尾态 → 不重复入队（重试/重判不会二次进流）
+        assert_eq!(
+            route_kind(
+                &card("done", "completed", "done"),
+                &card("done", "completed", "done")
+            ),
+            None
+        );
+        assert_eq!(route_kind(&asked, &settled), Some(KIND_DONE));
+    }
+
+    /// askedInChat 只读容错：camelCase 同 issues.json；缺 key/类型不对/非对象按 false
+    #[test]
+    fn asked_in_chat_reads_camel_case_with_default_false() {
+        let mut c = card("received", "none", "idle");
+        assert!(!asked_in_chat(&c));
+        c["askedInChat"] = json!(true);
+        assert!(asked_in_chat(&c));
+        c["askedInChat"] = json!("true");
+        assert!(!asked_in_chat(&c));
+        assert!(!asked_in_chat(&Value::Null));
+    }
+
+    /// 2026-12-29 D61 B4：四段模板——证据缺省跳行、产物回落「见事项详情」、有则列
+    #[test]
+    fn text_shape_four_sections_evidence_and_artifacts() {
+        // 缺 evidence/artifacts：无证据行，产物指路事项详情
+        let bare = notice_text(
+            KIND_DONE,
+            &card("done", "completed", "done"),
+            "verifying",
+            "",
+            &[],
+            &[],
+        );
+        assert!(!bare.contains("证据"), "{bare}");
+        assert!(bare.contains("产物：见事项详情"), "{bare}");
+        // 带 evidence/artifacts：证据与产物各成段
+        let full = notice_text(
+            KIND_DONE,
+            &card("done", "completed", "done"),
+            "verifying",
+            "",
+            &["src/history.rs:88".into(), "cargo test 84 passed".into()],
+            &["branch evo/I-007".into()],
+        );
+        assert!(
+            full.contains("证据：src/history.rs:88；cargo test 84 passed"),
+            "{full}"
+        );
+        assert!(full.contains("产物：branch evo/I-007"), "{full}");
+        // 卡住也带证据/产物段；里程碑是一行模板（不带四段）
+        let blocked = notice_text(
+            KIND_BLOCKED,
+            &card("blocked", "failed", "blocked"),
+            "implementing",
+            "",
+            &["e2e 3 red".into()],
+            &[],
+        );
+        assert!(blocked.contains("证据：e2e 3 red"), "{blocked}");
+        assert!(blocked.contains("产物：见事项详情"), "{blocked}");
+        let ms = notice_text(
+            KIND_MILESTONE,
+            &card("verifying", "none", "idle"),
+            "implementing",
+            "",
+            &["不应出现".into()],
+            &["不应出现".into()],
+        );
+        assert_eq!(ms, "【里程碑】I-007 登录超时 · 阶段：实施中 → 验证中");
+        assert!(NOTICE_TRIGGERS.contains(&KIND_MILESTONE));
+    }
+
+    /// D61 B4 产物段：从关联任务的 results 里收（含已消费改名的 .consumed）
+    #[test]
+    fn collect_artifacts_reads_linked_task_results() {
+        let dir = tmp_dir("art");
+        std::fs::create_dir_all(dir.join("results")).unwrap();
+        std::fs::write(
+            dir.join("results/T-1.json.consumed"),
+            json!({"taskId":"T-1","artifacts":["branch evo/I-1","report.md"]}).to_string(),
+        )
+        .unwrap();
+        let mut c = card("done", "completed", "done");
+        c["links"] = json!({"taskIds": ["T-1", "T-x"]});
+        let got = collect_artifacts(&dir, &c);
+        assert_eq!(
+            got,
+            vec!["branch evo/I-1".to_string(), "report.md".to_string()]
+        );
+        // 没有关联任务 → 空（模板回落「见事项详情」）
+        assert!(collect_artifacts(&dir, &card("done", "completed", "done")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

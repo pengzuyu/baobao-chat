@@ -302,6 +302,9 @@ pub struct Verdict {
     pub next_step: String,
     pub summary: String,
     pub progress: String,
+    /// D61 A6（2026-12-29）：判定输出可选 `evidence`（证据锚点，收尾报告带了就收纳；
+    /// 缺省允许）——进 notice_text 的证据段
+    pub evidence: Vec<String>,
 }
 
 /// 解析模型输出：整段 JSON 优先，其次取首 `{` 到末 `}`；只读白名单键
@@ -320,6 +323,16 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
         }
     };
     let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
+    // D61：evidence 可选，数组形态（与 TaskResult.evidence 同风格）；客错也收单条字符串
+    let evidence: Vec<String> = match &v["evidence"] {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(str::to_string)
+            .collect(),
+        Value::String(s) if !s.trim().is_empty() => vec![s.trim().to_string()],
+        _ => Vec::new(),
+    };
     let out = Verdict {
         stage: s("stage"),
         run_state: s("runState"),
@@ -327,6 +340,7 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
         next_step: s("nextStep"),
         summary: s("summary"),
         progress: s("progress"),
+        evidence,
     };
     if out.stage.is_empty() && out.run_state.is_empty() {
         return Err("输出里既没有 stage 也没有 runState".into());
@@ -1179,7 +1193,7 @@ impl Runtime {
                 append_progress(dir, &issue_id, &fallback_progress(why));
                 if let Some(card) = card.as_ref() {
                     if fallback_streak(dir, &issue_id) == 2 {
-                        let msg = notify::notice_text(notify::KIND_FAILED, card, "", why);
+                        let msg = notify::notice_text(notify::KIND_FAILED, card, "", why, &[], &[]);
                         if let Err(e) =
                             notify::enqueue(dir, notify::KIND_FAILED, &issue_id, &msg, now_ms())
                         {
@@ -1227,10 +1241,18 @@ impl Runtime {
                             }
                             append_progress(dir, &issue_id, &line);
                             // 缺卡 → 叫助手补卡（可见轮：对话流里用户能看到助手在补什么）
+                            // D61：等用户的信号优先于收尾/里程碑——同事项只留最新（notify 状态机），
+                            // 缺卡入队后不再另发 route_kind 那条，免得把它挤掉
                             if needs_card {
                                 let from = issue["stage"].as_str().unwrap_or("");
-                                let msg =
-                                    notify::notice_text(notify::KIND_NEEDS_CARD, &next, from, "");
+                                let msg = notify::notice_text(
+                                    notify::KIND_NEEDS_CARD,
+                                    &next,
+                                    from,
+                                    "",
+                                    &[],
+                                    &[],
+                                );
                                 if let Err(e) = notify::enqueue(
                                     dir,
                                     notify::KIND_NEEDS_CARD,
@@ -1243,16 +1265,28 @@ impl Runtime {
                                     );
                                 }
                             }
-                            // v8 §2 ①②：刚收尾 / 刚卡住 → 入队一条「事项动态」（常规推进不入队）
-                            if let Some(kind) = notify::entered_kind(issue, &next) {
-                                let from = issue["stage"].as_str().unwrap_or("");
-                                let msg = notify::notice_text(kind, &next, from, "");
-                                if let Err(e) =
-                                    notify::enqueue(dir, kind, &issue_id, &msg, now_ms())
-                                {
-                                    crate::hlog!(
-                                        "[bbc-evolution] 事项 {issue_id} 动态入队失败：{e}"
+                            // D61 B3（2026-12-29）入队路由：刚收尾按「人在等」（askedInChat，
+                            // 对话来源必入队；自主/巡检来源成功收尾不进对话流）；刚卡住 = 偏差
+                            // 恒入队；阶段跃迁 → 里程碑（仅跃迁）。同阶段再判不入队（幂等）
+                            if !needs_card {
+                                if let Some(kind) = notify::route_kind(issue, &next) {
+                                    let from = issue["stage"].as_str().unwrap_or("");
+                                    let artifacts = notify::collect_artifacts(dir, &next);
+                                    let msg = notify::notice_text(
+                                        kind,
+                                        &next,
+                                        from,
+                                        "",
+                                        &verdict.evidence,
+                                        &artifacts,
                                     );
+                                    if let Err(e) =
+                                        notify::enqueue(dir, kind, &issue_id, &msg, now_ms())
+                                    {
+                                        crate::hlog!(
+                                            "[bbc-evolution] 事项 {issue_id} 动态入队失败：{e}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1300,6 +1334,7 @@ mod tests {
             next_step: String::new(),
             summary: String::new(),
             progress: String::new(),
+            evidence: Vec::new(),
         }
     }
 
@@ -1313,6 +1348,30 @@ mod tests {
         .unwrap();
         assert_eq!(v.stage, "verifying");
         assert_eq!(v.next_step, "跑一遍 e2e");
+        // D61：没写 evidence → 空（缺省允许）
+        assert!(v.evidence.is_empty());
+    }
+
+    /// D61 A6（2026-12-29）：判定输出可选 evidence（数组）；单条字符串也客错收下
+    #[test]
+    fn parse_collects_optional_evidence() {
+        let v = parse_verdict(
+            r#"{"stage":"done","runState":"done","outcome":"completed",
+                "nextStep":"","summary":"登录改完","progress":"",
+                "evidence":["src/auth.rs:42","cargo test 214 passed"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            v.evidence,
+            vec![
+                "src/auth.rs:42".to_string(),
+                "cargo test 214 passed".to_string()
+            ]
+        );
+        let single = parse_verdict(r#"{"stage":"done","evidence":"src/main.rs:7"}"#).unwrap();
+        assert_eq!(single.evidence, vec!["src/main.rs:7".to_string()]);
+        let wrong = parse_verdict(r#"{"stage":"done","evidence":42}"#).unwrap();
+        assert!(wrong.evidence.is_empty());
     }
 
     #[test]

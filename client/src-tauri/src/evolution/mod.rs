@@ -166,6 +166,8 @@ const LIGHT_TRIGGERS: &[&str] = &[
     "issue_blocked",
     "issue_failed",
     "issue_needs_card",
+    // D61 B2（2026-12-29）：阶段跃迁的里程碑——同样轻回合、可见（对话流可见但不推）
+    "issue_milestone",
 ];
 
 /// v5：能不能复用常驻会话。只有 ProjectLead 场景的会话能复用——v4 遗留的 evolution
@@ -299,8 +301,15 @@ pub(crate) fn first_message(
             "{}\n\n（这是系统在判定回填时发的通知，不是用户发的话：这张事项停在「等你决定」但缺决策卡，用户看不到要决定什么——现在就用 project_decision_request 补一张：issueId 见上文，title 写要决定什么，whyUser 写为什么必须用户定，2 个以上具体选项、推荐项在前，grants 写用户点选后放行什么（实施计划→implement；推送/回复外部→push / external）；建完一句话回执结束回合，用户点选后事项会带着答案续跑。不调 evolution_finish_round。）",
             user_text.unwrap_or("").trim()
         ),
+        // D61 B2（2026-12-29）：阶段跃迁的里程碑——对话流可见（§8 面②），一句话确认即可
+        "issue_milestone" => format!(
+            "{}\n\n（阶段推进的系统通知：一句话确认即可，无事不必展开；不调 evolution_finish_round。）",
+            user_text.unwrap_or("").trim()
+        ),
+        // D61 B1（2026-12-29）：转述是义务不是可选——结论必须回到对话（答案必回家）；
+        // 旧文案「按情况决定…或什么都不做」废弃（不得静默收尾）
         "issue_done" | "issue_blocked" | "issue_failed" => format!(
-            "{}\n\n（这是系统在事项收尾/卡住时发的动态通知，不是用户发的话：按情况决定要不要跟用户说一句、派下一步、建决策卡，或什么都不做；不调 evolution_finish_round。）",
+            "{}\n\n（这是系统在事项收尾/卡住时发的动态通知，不是用户发的话：必须把结论用用户能懂的话带回对话——结论、证据锚点（file:line）、下一步，一段说清；有待决则指路对应的决策卡（「需要你决定」区）；不得静默收尾。不调 evolution_finish_round。）",
             user_text.unwrap_or("").trim()
         ),
         "patrol" => format!(
@@ -984,7 +993,8 @@ impl Runtime {
     }
 
     /// D57 v8 §2/§4：把队列里待发的「事项动态」发出去——一条可见用户消息（上对话流）
-    /// 发给负责人，它那一轮自己决定说不说、派不派、建不建卡。
+    /// 发给负责人。D61（2026-12-29）：收尾/卡住那一轮必须把结论转述回对话（尾注义务），
+    /// 里程碑一句话确认。
     /// 按项目串行：项目在跑/暂停就等；全局受 slots（maxConcurrentRunning）约束。
     /// 同一个项目一个 tick 最多发一条。
     pub(crate) fn pump_notices(&self, host: &AgentHost, slots: &mut u32) {
@@ -4297,6 +4307,43 @@ mod tests {
             240,
         );
         assert!(imp.starts_with("【实施】P-1") && imp.contains("≤120 分钟"));
+        // D61 B1（2026-12-29）：收尾/卡住尾注——转述是义务，不得静默收尾
+        let done = first_message(
+            "issue_done",
+            8,
+            Some("【事项动态】I-1 登录 · 已完成"),
+            "DB",
+            "",
+            60,
+            6,
+            true,
+            240,
+        );
+        assert!(done.starts_with("【事项动态】I-1 登录 · 已完成"));
+        assert!(done.contains("必须把结论用用户能懂的话带回对话"));
+        assert!(done.contains("证据锚点") && done.contains("不得静默收尾"));
+        assert!(done.contains("指路对应的决策卡"));
+        assert!(
+            !done.contains("或什么都不做"),
+            "D61：旧「按情况决定…或什么都不做」废弃"
+        );
+        // D61 B2：里程碑——一句话确认即可的尾注
+        let ms = first_message(
+            "issue_milestone",
+            9,
+            Some("【里程碑】I-1 登录 · 阶段：实施中 → 验证中"),
+            "DB",
+            "",
+            60,
+            6,
+            true,
+            240,
+        );
+        assert!(ms.starts_with("【里程碑】I-1 登录 · 阶段：实施中 → 验证中"));
+        assert!(ms.contains("阶段推进的系统通知") && ms.contains("一句话确认即可"));
+        assert!(LIGHT_TRIGGERS.contains(&"issue_milestone"));
+        let milestone = &notify::KIND_MILESTONE;
+        assert!(notify::NOTICE_TRIGGERS.contains(&milestone));
     }
 
     #[test]
