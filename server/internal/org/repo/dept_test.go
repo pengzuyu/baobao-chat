@@ -83,6 +83,54 @@ func TestUserDeptAttachAndList(t *testing.T) {
 	}
 }
 
+// TestUserDeptMovePrimary 换部门（拖拽调整所属组织）：目标成主部门、旧主部门移出、
+// 次部门保留；deptID=0 移出全部部门；部门不存在/跨租户拒
+func TestUserDeptMovePrimary(t *testing.T) {
+	m := NewMemory()
+	ctx := context.Background()
+	d1, _ := m.CreateDept(ctx, 1, 0, "研发部", 0)
+	d2, _ := m.CreateDept(ctx, 1, 0, "测试部", 0)
+	d3, _ := m.CreateDept(ctx, 1, 0, "产品部", 0)
+	// a1：研发（primary）+ 测试（次）
+	_ = m.AttachUser(ctx, 1, "a1", d1.ID, true)
+	_ = m.AttachUser(ctx, 1, "a1", d2.ID, false)
+
+	if err := m.MoveUserPrimaryDept(ctx, 1, "a1", d3.ID); err != nil {
+		t.Fatalf("move: %v", err)
+	}
+	rows, _ := m.ListUserDepts(ctx, 1, "a1")
+	if len(rows) != 2 {
+		t.Fatalf("应剩测试+产品两行（旧主部门研发移出）: %+v", rows)
+	}
+	for _, r := range rows {
+		switch r.DeptID {
+		case d2.ID:
+			if r.IsPrimary {
+				t.Fatalf("次部门不应接任 primary: %+v", rows)
+			}
+		case d3.ID:
+			if !r.IsPrimary {
+				t.Fatalf("目标部门应 primary: %+v", rows)
+			}
+		default:
+			t.Fatalf("旧主部门未移出: %+v", rows)
+		}
+	}
+	if err := m.MoveUserPrimaryDept(ctx, 1, "a1", 9999); err != orgapi.ErrDeptNotFound {
+		t.Fatalf("部门不存在应拒，得到 %v", err)
+	}
+	if err := m.MoveUserPrimaryDept(ctx, 2, "a1", d3.ID); err != orgapi.ErrDeptNotFound {
+		t.Fatalf("跨租户部门应拒，得到 %v", err)
+	}
+	// 移出全部部门（未分组）
+	if err := m.MoveUserPrimaryDept(ctx, 1, "a1", 0); err != nil {
+		t.Fatalf("移出全部: %v", err)
+	}
+	if rows, _ := m.ListUserDepts(ctx, 1, "a1"); len(rows) != 0 {
+		t.Fatalf("移出后应空集: %+v", rows)
+	}
+}
+
 // TestUserDeptDetachAndDeptUsers D10：卸挂 primary 重选/成员列表
 func TestUserDeptDetachAndDeptUsers(t *testing.T) {
 	m := NewMemory()

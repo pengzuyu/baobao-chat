@@ -6,8 +6,12 @@
  *   共用通讯录 ['org','users','all'] 缓存，未挂主部门用户挂「全公司」根下）；
  *   分界线全高可拖（SplitHandle），其上叠窄竖条把手（箭头+竖排文字「收起/展开
  *   组织树」）点击折叠/拖动调宽（拖过最小继续左拖=折叠，展开回折叠前宽度）
- * - 右：选中「全公司」=全量用户表（搜索/状态过滤/禁用/启用）；
- *       选中部门=该部门成员表（工号/姓名/邮箱/主部门/状态/操作——挂靠已有用户/移出）
+ * - 右（三态，2026-12-29 交互重做）：选中「全公司」=全量用户表（搜索/状态过滤/禁用/启用）；
+ *       选中部门=该部门成员表（工号/姓名/邮箱/主部门/状态/操作——添加成员弹窗/移出）；
+ *       选中用户=用户详情与操作面板（基本资料/所属组织下拉/改名禁用删除）
+ * - 拖拽调整所属组织（2026-12-29）：按住树里用户叶子拖到部门行松手=换主部门（拖到
+ *   「全公司」根=移出全部组织）；指针事件实现（Tauri 窗口吞 HTML5 DnD），4px 阈值、
+ *   跟手幽灵、目标行高亮、贴边自动滚动。服务端原子接口 POST /admin/org/users/{uid}/dept
  * - 创建用户弹窗：工号自动建议（姓名全拼+重名两位补零递增，可手改）/姓名/
  *   邮箱=前缀@统一后缀（前缀默认跟工号可改；2026-11-26 部署侧单源运行时取）/
  *   所属组织（默认=触发节点）/角色（默认不授权）——初始口令=工号+!BBC 首登强制改密
@@ -19,11 +23,14 @@
  *   右抽屉只读展示全量权限字典（勾上该角色已授权项；编辑仍走角色管理页）
  * D26-O2：Table/Modal/Select/Input/Segmented/Alert/Tag 化；补充轮：组织树→antd Tree
  * titleRender（双击改名/行内 ops，样板对齐 kb ArticleTree——org-node 自研样式退役）。
+ * 交互打磨（2026-12-29）：右栏抬头改面包屑（全公司 / 部门链 / 用户）+ 主操作按钮；
+ * 树节点操作钮 hover/选中才出；部门「输入用户 ID 挂靠」换成添加成员弹窗；操作反馈改
+ * toast（原常驻 Alert 横幅）；表格点姓名进用户详情；切换组织保留当前选择不跳走。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Alert, Button as AntdButton, Checkbox, Drawer, Flex, Input, Modal, Segmented, Select, Space, Table, Tag, Tree, Typography, theme } from 'antd';
+import { Alert, Breadcrumb, Button as AntdButton, Checkbox, Drawer, Flex, Input, Modal, Segmented, Select, Space, Table, Tag, Tree, Typography, message, theme } from 'antd';
 import { useSurface } from '../../../shared/ui/themeConstants';
 import type { ColumnsType } from 'antd/es/table';
 import type { DataNode } from 'antd/es/tree';
@@ -43,10 +50,11 @@ import { useMailDomain } from '../../../shared/publicConfig';
 import { ReadingPicker, hasMultiReading, type CharReading } from '../../../shared/ui/ReadingPicker';
 import { Button } from '../../../shared/ui/Button';
 import { ImportUsersModal, flattenTree } from '../components/ImportUsersModal';
+import { AddMemberModal } from '../components/AddMemberModal';
+import { UserDetailPanel } from '../components/UserDetailPanel';
 import { SplitCollapseTab, SplitHandle, useCollapsibleSplit } from '../../../shared/ui/Splitter';
 import { fetchAllDirectoryUsers, type DirectoryUser } from '../../contacts/api/contacts';
 import {
-  attachDeptMember,
   createUser,
   deleteDept,
   fetchDeptMembers,
@@ -56,6 +64,7 @@ import {
   renameDept,
   createDept,
   detachDeptMember,
+  moveUserDept,
   renameUser,
   suggestEmpno,
   type AdminRole,
@@ -80,6 +89,16 @@ function toTreeData(nodes: DeptNode[], deptUsers: Map<string, DirectoryUser[]>):
       ...(deptUsers.get(n.id) ?? []).map((u) => ({ key: userNodeKey(u.uid), title: u.display_name, isLeaf: true })),
     ],
   }));
+}
+
+/** 部门 → 祖先链（含自身；面包屑与用户详情所属组织路径用） */
+function deptChain(nodes: DeptNode[], id: string): DeptNode[] {
+  for (const n of nodes) {
+    if (n.id === id) return [n];
+    const sub = deptChain(n.children ?? [], id);
+    if (sub.length > 0) return [n, ...sub];
+  }
+  return [];
 }
 
 /* ── 创建用户弹窗 ── */
@@ -566,6 +585,21 @@ function RolePermDrawer({ role, onClose }: { role: { id: string; name: string } 
 
 /* ── 主页面 ── */
 
+/** 右栏选择：全公司 / 组织 / 单个用户（选中用户=详情+操作面板，选中组织=成员列表） */
+type DirSel = { kind: 'all' } | { kind: 'dept'; id: string } | { kind: 'user'; uid: string; seed?: AdminUser };
+
+/** 部门成员行 → AdminUser 形态（改名/详情等弹窗与面板共用；只带已字段） */
+function adminFromMember(m: DeptMemberRow): AdminUser {
+  return {
+    id: m.user_id,
+    employee_no: m.employee_no || m.user_id,
+    display_name: m.name || m.user_id,
+    email: m.email,
+    status: m.status === 2 ? 2 : m.status === 3 ? 3 : 1,
+    scopes: [],
+  };
+}
+
 export function OrgDirectoryPage() {
   const { token } = theme.useToken();
   // 表面分层（2026-12-02）：部门树栏属「框架」层，比内容区浅一档
@@ -574,12 +608,19 @@ export function OrgDirectoryPage() {
   // 左栏树
   const [tree, setTree] = useState<DeptNode[] | null>(null);
   const [treeError, setTreeError] = useState('');
-  const [selected, setSelected] = useState<string | null>(null); // null=全公司
+  // 展开集（受控：树与用户两批数据先后回来，后出现的部门/用户叶子也能显形）
+  const [expanded, setExpanded] = useState<Set<string>>(new Set(['all']));
+  const seenDeptsRef = useRef<Set<string>>(new Set());
+  // 当前选中（全公司 / 组织 / 用户）
+  const [sel, setSel] = useState<DirSel>({ kind: 'all' });
+  const selDept = sel.kind === 'dept' ? sel.id : '';
   // 左栏可拖宽 + 拖过头折叠（220~480；裸容器无头部按钮约束）
   const split = useCollapsibleSplit('org-tree', 300, 220, 480);
   // 树内联编辑态：renaming=节点 id（双击改名）
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameName, setRenameName] = useState('');
+  // 树行 hover 键（行内操作钮仅 hover/选中时出，不再每行常驻三个小图标）
+  const [hoverKey, setHoverKey] = useState<string | null>(null);
   // 弹窗：新建用户 / 新建组织
   const [modalOpen, setModalOpen] = useState(false);
   const [modalDept, setModalDept] = useState('');
@@ -588,19 +629,21 @@ export function OrgDirectoryPage() {
   // 弹窗：批量导入（2026-11-18 收编；默认挂当前选中部门）
   const [importOpen, setImportOpen] = useState(false);
   const [importDept, setImportDept] = useState('');
-  // 弹窗：改名重置登录账号（2026-12-02；全公司表/部门成员表共用）
+  // 弹窗：改名重置登录账号（全公司表/部门成员表/用户详情共用）
   const [renameTarget, setRenameTarget] = useState<AdminUser | null>(null);
-  // 角色权限只读抽屉（用户表角色 Tag 点击打开）
+  // 弹窗：添加成员到当前组织（替代原「输入用户 ID 回车」）
+  const [addMemberOpen, setAddMemberOpen] = useState(false);
+  // 角色权限只读抽屉（角色 Tag 点击打开）
   const [permRole, setPermRole] = useState<{ id: string; name: string } | null>(null);
-  // 右栏（全公司=用户列表原 UsersPage 能力）
+  // 右栏（全公司=用户列表）
   const [keywordInput, setKeywordInput] = useState('');
   const [keyword, setKeyword] = useState('');
   const [status, setStatus] = useState<number>(0);
-  const [actionError, setActionError] = useState('');
-  const [actionOk, setActionOk] = useState('');
   // 右栏（部门=成员表）
   const [members, setMembers] = useState<DeptMemberRow[] | null>(null);
-  const [attachUid, setAttachUid] = useState('');
+  // 换部门进行中的用户 uid（拖拽/详情下拉共用防连点；ref 做同步守卫，state 只驱动 UI 加载态）
+  const [moveUid, setMoveUid] = useState<string | null>(null);
+  const moveUidRef = useRef<string | null>(null);
 
   const query = useUsers(keyword, status);
   const statusMutation = useUserStatus();
@@ -610,7 +653,7 @@ export function OrgDirectoryPage() {
   const lastPage = query.data?.pages[query.data.pages.length - 1];
 
   /** 树内用户叶子数据源：共用通讯录 ['org','users','all'] 缓存（通讯录已拉过则挂载零请求）；
-   * 用户/挂靠变更后 invalidate 同键两页同步 */
+   * 用户/挂靠/换部门变更后 invalidate 同键两页同步 */
   const usersQuery = useQuery({ queryKey: ['org', 'users', 'all'], queryFn: fetchAllDirectoryUsers });
   const users = usersQuery.data;
   const refreshDirectory = useCallback(() => {
@@ -634,6 +677,7 @@ export function OrgDirectoryPage() {
     }
     return { deptUsers, ungrouped, userById };
   }, [users, tree]);
+  const flat = useMemo(() => flattenTree(tree ?? []), [tree]);
   /** deptId → 子树用户总数（含递归子部门；部门行尾计数，通讯录 calc 同款） */
   const countOf = useMemo(() => {
     const childOf = new Map<string, string[]>();
@@ -668,6 +712,17 @@ export function OrgDirectoryPage() {
     void reloadTree();
   }, [reloadTree]);
 
+  // 树数据到达：新出现的部门统一展开（首载=全展开；新建部门也展开；用户手折叠的保持折叠）
+  useEffect(() => {
+    if (!tree) return;
+    const fresh = flattenTree(tree)
+      .map((d) => d.id)
+      .filter((id) => !seenDeptsRef.current.has(id));
+    if (fresh.length === 0) return;
+    fresh.forEach((id) => seenDeptsRef.current.add(id));
+    setExpanded((prev) => new Set([...prev, 'all', ...fresh]));
+  }, [tree]);
+
   const reloadMembers = useCallback(async (deptId: string) => {
     try {
       setMembers(await fetchDeptMembers(deptId));
@@ -676,20 +731,29 @@ export function OrgDirectoryPage() {
     }
   }, []);
 
-  // 切节点：null=全公司（用户列表），部门=成员表
+  // 切到组织：拉成员表；切走：清成员表
   useEffect(() => {
-    setActionError('');
-    setActionOk('');
-    if (selected) void reloadMembers(selected);
-    else setMembers(null);
-  }, [selected, reloadMembers]);
+    if (!selDept) {
+      setMembers(null);
+      return;
+    }
+    setMembers(null);
+    void reloadMembers(selDept);
+  }, [selDept, reloadMembers]);
+
+  const ok = useCallback((text: string) => {
+    void message.success(text);
+  }, []);
+  const fail = useCallback((text: string) => {
+    void message.error(text);
+  }, []);
 
   const renameNode = async (id: string, newName: string) => {
     try {
       await renameDept(id, newName);
       await reloadTree();
     } catch (e) {
-      setActionError(errText(e, '改名失败'));
+      fail(errText(e, '改名失败'));
     }
   };
 
@@ -703,10 +767,10 @@ export function OrgDirectoryPage() {
       onOk: async () => {
         try {
           await deleteDept(id);
-          if (selected === id) setSelected(null);
+          if (sel.kind === 'dept' && sel.id === id) setSel({ kind: 'all' });
           await reloadTree();
         } catch (e) {
-          setActionError(errText(e, '删除失败（有子部门或挂人）'));
+          fail(errText(e, '删除失败（有子部门或挂人）'));
         }
       },
     });
@@ -724,56 +788,57 @@ export function OrgDirectoryPage() {
 
   const onDeptCreated = (node: DeptNode) => {
     setDeptModalOpen(false);
-    setActionOk(`已创建组织「${node.name}」`);
-    setSelected(node.id);
+    ok(`已创建组织「${node.name}」`);
+    setSel({ kind: 'dept', id: node.id });
     void reloadTree();
   };
 
   const onCreated = (u: AdminUser) => {
     setModalOpen(false);
-    setActionOk(`已创建 ${u.display_name}（${u.employee_no}）——初始口令=工号+“!BBC”，首登强制改密`);
+    ok(`已创建 ${u.display_name}（${u.employee_no}）——初始口令=工号+“!BBC”，首登强制改密`);
     void query.refetch();
     refreshDirectory(); // 树内用户叶子同步
-    if (selected) void reloadMembers(selected);
+    if (selDept) void reloadMembers(selDept);
+    // 建完直接进该用户详情（接着可调组织/禁用）
+    setSel({ kind: 'user', uid: u.id, seed: u });
   };
 
-  // 改名重置登录账号回调（2026-12-02）：新工号/新邮箱要显式提示——登录账号已变更
+  // 改名重置登录账号回调：新工号/新邮箱要显式提示——登录账号已变更
   const onRenamed = (u: AdminUser) => {
     setRenameTarget(null);
-    setActionOk(`已改名 ${u.display_name}：新工号 ${u.employee_no} / 新邮箱 ${u.email || '—'}——下次登录请用新工号（已记审计）`);
+    ok(`已改名 ${u.display_name}：新工号 ${u.employee_no} / 新邮箱 ${u.email || '—'}——下次登录请用新工号（已记审计）`);
     void query.refetch();
     refreshDirectory(); // 树内用户叶子姓名同步
-    if (selected) void reloadMembers(selected);
+    if (selDept) void reloadMembers(selDept);
+    void queryClient.invalidateQueries({ queryKey: ['admin', 'user-detail'] });
   };
 
   // 批量导入提交回调（结果明细由弹窗自展示；此处刷新列表+汇总提示）
   const onImported = (r: ImportResult) => {
-    setActionOk(`批量导入完成：成功 ${r.created} · 失败 ${r.failed}——工号与邮箱已按规范生成，初始口令=工号+“!BBC”`);
+    ok(`批量导入完成：成功 ${r.created} · 失败 ${r.failed}——工号与邮箱已按规范生成，初始口令=工号+“!BBC”`);
     void query.refetch();
     refreshDirectory();
-    if (selected) void reloadMembers(selected);
+    if (selDept) void reloadMembers(selDept);
   };
 
-  /** 禁用/启用（全公司表与部门成员表共用；u 状态未知按 启用 处理按钮分支由调用方给） */
+  /** 禁用/启用（全公司表、部门成员表、用户详情共用） */
   const toggle = (userId: string, uname: string, currentStatus: number) => {
-    setActionError('');
-    setActionOk('');
     statusMutation.mutate(
       { userId, action: currentStatus === 1 ? 'disable' : 'enable' },
       {
         onSuccess: (_d, vars) => {
-          setActionOk(vars.action === 'disable' ? `已禁用 ${uname}：全端下线并吊销刷新令牌（已记审计）` : `已启用 ${uname}（已记审计）`);
-          if (selected) void reloadMembers(selected);
+          ok(vars.action === 'disable' ? `已禁用 ${uname}：全端下线并吊销刷新令牌（已记审计）` : `已启用 ${uname}（已记审计）`);
+          if (selDept) void reloadMembers(selDept);
+          refreshDirectory(); // 通讯录只含启用中账号：禁用后叶子从树里退场、启用后回来
+          void queryClient.invalidateQueries({ queryKey: ['admin', 'user-detail'] });
         },
-        onError: (err) => setActionError(errText(err, '操作失败，请稍后再试')),
+        onError: (err) => fail(errText(err, '操作失败，请稍后再试')),
       },
     );
   };
 
   /** 删除用户终态（2026-12-19：不可逆——确认弹框列后果+原因选填；2009 群清单就地展示） */
   const removeUser = (u: AdminUser) => {
-    setActionError('');
-    setActionOk('');
     let reason = '';
     Modal.confirm({
       title: `删除用户「${u.display_name}（${u.employee_no}）」？`,
@@ -799,19 +864,20 @@ export function OrgDirectoryPage() {
       onOk: async () => {
         try {
           await deleteMutation.mutateAsync({ userId: u.id, reason: reason.trim() || undefined });
-          setActionOk(`已删除 ${u.display_name}：全端下线并退群（已记审计 user.delete）`);
-          if (selected) void reloadMembers(selected);
+          ok(`已删除 ${u.display_name}：全端下线并退群（已记审计 user.delete）`);
+          if (selDept) void reloadMembers(selDept);
           refreshDirectory();
+          void queryClient.invalidateQueries({ queryKey: ['admin', 'user-detail'] });
         } catch (e) {
           // 2009 前置不满足：details.owned_convs 群清单展开成可行动文案
           if (e instanceof ApiError && e.code === 2009 && e.details) {
             const convs = (e.details as { owned_convs?: string[] }).owned_convs;
             if (Array.isArray(convs) && convs.length > 0) {
-              setActionError(`删除失败：${u.display_name} 仍为 ${convs.length} 个群的群主——请先转让或解散：${convs.join('、')}`);
+              fail(`删除失败：${u.display_name} 仍为 ${convs.length} 个群的群主——请先转让或解散：${convs.join('、')}`);
               return;
             }
           }
-          setActionError(errText(e, '删除失败'));
+          fail(errText(e, '删除失败'));
         }
       },
     });
@@ -819,8 +885,6 @@ export function OrgDirectoryPage() {
 
   /** 恢复已删除用户（回禁用态；工号被复用时服务端 400 带可行动文案） */
   const restore = (u: AdminUser) => {
-    setActionError('');
-    setActionOk('');
     Modal.confirm({
       title: `恢复「${u.display_name}（${u.employee_no}）」？`,
       okText: '恢复',
@@ -833,11 +897,12 @@ export function OrgDirectoryPage() {
       onOk: async () => {
         try {
           await restoreMutation.mutateAsync(u.id);
-          setActionOk(`已恢复 ${u.display_name} 到禁用态——重置口令并启用后可重新登录（已记审计 user.restore）`);
-          if (selected) void reloadMembers(selected);
+          ok(`已恢复 ${u.display_name} 到禁用态——重置口令并启用后可重新登录（已记审计 user.restore）`);
+          if (selDept) void reloadMembers(selDept);
           refreshDirectory();
+          void queryClient.invalidateQueries({ queryKey: ['admin', 'user-detail'] });
         } catch (e) {
-          setActionError(errText(e, '恢复失败'));
+          fail(errText(e, '恢复失败'));
         }
       },
     });
@@ -855,43 +920,161 @@ export function OrgDirectoryPage() {
     return { ok: true, tip: '删除（不可逆终态）' };
   };
 
-  const attach = async () => {
-    const uid = attachUid.trim();
-    if (!uid || !selected) return;
+  /** 换部门（拖拽 / 用户详情下拉共用；targetDeptId='' 移出全部组织）：先乐观改通讯录缓存
+   *  让树立刻动，再 invalidate 走服务端真值（服务端单事务：旧主部门移出、目标主部门、
+   *  次部门保留；失败时重拉回真值） */
+  const moveUser = async (u: { uid: string; display_name: string }, targetDeptId: string) => {
+    if (moveUidRef.current) return;
+    // 当前主部门直接读查询缓存（乐观写后即最新；不依赖渲染闭包快照）
+    const curDept = queryClient.getQueryData<DirectoryUser[]>(['org', 'users', 'all'])?.find((x) => x.uid === u.uid)?.dept_id ?? '';
+    if (curDept === targetDeptId) return; // 原位不提交
+    moveUidRef.current = u.uid;
+    setMoveUid(u.uid);
+    queryClient.setQueryData<DirectoryUser[]>(['org', 'users', 'all'], (old) =>
+      old?.map((x) => (x.uid === u.uid ? { ...x, dept_id: targetDeptId, org_path: targetDeptId ? x.org_path : '' } : x)),
+    );
     try {
-      await attachDeptMember(selected, uid, false);
-      setAttachUid('');
-      refreshDirectory(); // 主部门可能随挂靠变化（首挂标主部门）
-      await reloadMembers(selected);
+      await moveUserDept(u.uid, targetDeptId || null);
+      const deptName = targetDeptId ? flat.find((d) => d.id === targetDeptId)?.name ?? '目标组织' : '未分组（移出组织）';
+      ok(`已把 ${u.display_name} 调到「${deptName}」`);
     } catch (e) {
-      setActionError(errText(e, '挂靠失败（用户不存在？）'));
+      fail(errText(e, '调整所属组织失败'));
+    } finally {
+      moveUidRef.current = null;
+      setMoveUid(null);
+      refreshDirectory();
+      if (selDept) void reloadMembers(selDept);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'user-detail'] });
     }
   };
 
-  const detach = (uid: string, uname: string) => {
-    if (!selected) return;
+  const detachMember = (deptId: string, userId: string, uname: string) => {
+    if (!deptId) return;
     Modal.confirm({
-      title: `将 ${uname || uid} 移出该部门？`,
+      title: `将 ${uname || userId} 移出该组织？`,
+      content: '移出主部门后，若其还挂有其他组织则按最小部门递补为主部门；都不挂=未分组',
       okText: '移出',
       okButtonProps: { danger: true },
       cancelText: '取消',
       onOk: async () => {
         try {
-          await detachDeptMember(selected, uid);
-          refreshDirectory(); // 移出后主部门变化（回未分组或次部门递补）
-          await reloadMembers(selected);
-        } catch {
-          setActionError('移出失败');
+          await detachDeptMember(deptId, userId);
+          ok(`已将 ${uname || userId} 移出该组织`);
+          refreshDirectory();
+          await reloadMembers(deptId);
+        } catch (e) {
+          fail(errText(e, '移出失败'));
         }
       },
     });
   };
 
-  const selectedName = useMemo(() => {
-    if (!selected) return null;
-    const flat = flattenTree(tree ?? []);
-    return flat.find((d) => d.id === selected)?.name ?? selected;
-  }, [selected, tree]);
+  const onMemberAdded = (u: AdminUser) => {
+    setAddMemberOpen(false);
+    ok(`已把 ${u.display_name} 添加到该组织`);
+    refreshDirectory();
+    if (selDept) void reloadMembers(selDept);
+  };
+
+  /* ── 拖拽调整所属组织：指针事件而非 HTML5 DnD（Tauri 窗口缺省 dragDropEnabled=true
+     会吞掉 dragover/drop——同 AgentSessionList 项目行拖动注释）。pointerdown 在用户
+     叶子上按下、位移超 4px 才进拖动态（点击不误触=选人）；move 时按树行命中
+     [data-org-drop]（部门 id；'all'=全公司=移出组织）；贴边自动滚动 ── */
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    u: DirectoryUser;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    active: boolean;
+    pointerId: number;
+    over: string | null;
+  } | null>(null);
+  const [dragging, setDragging] = useState<{ uid: string; name: string; empno: string; over: string | null } | null>(null);
+  const suppressClickRef = useRef(false);
+
+  const onUserPointerDown = (u: DirectoryUser) => (e: React.PointerEvent) => {
+    suppressClickRef.current = false; // 新的按下作废上一次拖拽后的 click 抑制（防定时器延迟吞掉后续点击）
+    if (e.button !== 0 || moveUidRef.current) return;
+    // 捕获指针：移出组织树（如经过右侧内容区）仍能收到 move/up；合成事件（走查夹具）无活跃指针会抛，忽略
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      /* 非真实指针 */
+    }
+    dragRef.current = {
+      u,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      active: false,
+      pointerId: e.pointerId,
+      over: null,
+    };
+  };
+
+  const onTreePointerMove = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    d.lastX = e.clientX;
+    d.lastY = e.clientY;
+    if (!d.active) {
+      if (Math.abs(e.clientX - d.startX) < 4 && Math.abs(e.clientY - d.startY) < 4) return; // 位移阈值
+      d.active = true;
+      setDragging({ uid: d.u.uid, name: d.u.display_name, empno: d.u.employee_no, over: null });
+    }
+    // 幽灵跟手：直写 transform（不 setState，避免每次 move 重渲整棵树）
+    if (ghostRef.current) ghostRef.current.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`;
+    // 贴组织树上下边缘自动滚动（目标部门常在视口外）
+    const el = treeScrollRef.current;
+    if (el) {
+      const r = el.getBoundingClientRect();
+      const edge = 28;
+      if (e.clientY < r.top + edge) el.scrollTop -= Math.ceil(((r.top + edge - e.clientY) / edge) * 12);
+      else if (e.clientY > r.bottom - edge) el.scrollTop += Math.ceil(((e.clientY - (r.bottom - edge)) / edge) * 12);
+    }
+    // 落点：整行有效（data-org-drop 挂在行内容上；从命中元素往上找树行）
+    const hit = (document.elementsFromPoint(e.clientX, e.clientY) as Element[]).find((x) => x.closest('.ant-tree-treenode'));
+    const rowEl = hit?.closest('.ant-tree-treenode') ?? null;
+    const drop = rowEl?.querySelector('[data-org-drop]') as HTMLElement | null;
+    const over = drop?.dataset.orgDrop ?? null;
+    if (over !== d.over) {
+      d.over = over;
+      setDragging((prev) => (prev ? { ...prev, over } : prev));
+    }
+  };
+
+  const onTreePointerUp = (e: React.PointerEvent) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d || d.pointerId !== e.pointerId) return;
+    if (!d.active) return; // 未超阈值=点击（交给 Tree onSelect 选人）
+    setDragging(null);
+    // 拖动结束后浏览器可能补发一次 click（落在树行上会误选节点）：吃掉这一次
+    suppressClickRef.current = true;
+    window.setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 80);
+    if (!d.over) return;
+    const target = d.over === 'all' ? '' : d.over;
+    void moveUser(d.u, target);
+  };
+
+  const onTreePointerCancel = () => {
+    dragRef.current = null;
+    setDragging(null);
+  };
+
+  const onTreeClickCapture = (e: React.MouseEvent) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      e.stopPropagation();
+      e.preventDefault();
+    }
+  };
 
   const treeData: DataNode[] = useMemo(
     () => [
@@ -908,49 +1091,104 @@ export function OrgDirectoryPage() {
     [tree, deptUsers, ungrouped],
   );
 
-  /** titleRender：用户叶子=纯浏览（管理操作在右栏表）；根=全公司+加人/加组织+总人数；
-   * 部门=名称（双击改名）+子树人数+ 加人/加子部门/删；renaming 态换内联输入 */
+  /** 拖拽落点高亮（部门行/全公司根可落） */
+  const dropHighlight = (key: string): CSSProperties => {
+    if (!dragging || dragging.over !== key) return {};
+    return {
+      background: token.colorPrimaryBg,
+      boxShadow: `inset 0 0 0 1px ${token.colorPrimary}`,
+      borderRadius: token.borderRadiusSM,
+    };
+  };
+
+  /** titleRender：根=全公司（人数）+ 拖入=移出组织提示；部门=名称（双击改名）+子树人数
+   *  +行内操作钮（hover/选中才出）；用户叶子=可点选（进右栏详情）、可拖到组织（改所属组织） */
   const titleRender = (node: DataNode) => {
     const key = String(node.key);
     const name = node.title as string;
     if (key.startsWith('u-')) {
-      const u = userById.get(key.slice(2));
+      const uid = key.slice(2);
+      const u = userById.get(uid);
+      if (!u) return <span>{name}</span>;
       return (
-        <Space size={4} data-testid="dir-node-user" title={u ? `${u.display_name}（${u.employee_no}）` : undefined}>
-          <UserRound size={13} />
-          <span>{u?.display_name ?? name}</span>
-        </Space>
+        <span
+          data-testid="dir-node-user"
+          data-org-user={uid}
+          title={`${u.display_name}（${u.employee_no}）· 按住拖到组织上可调整所属组织`}
+          onPointerDown={onUserPointerDown(u)}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            minWidth: 0,
+            maxWidth: '100%',
+            cursor: 'grab',
+            userSelect: 'none',
+            opacity: dragging?.uid === uid ? 0.4 : 1,
+          }}
+        >
+          <UserRound size={13} style={{ flex: 'none' }} />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{u.display_name}</span>
+          <Typography.Text type="secondary" style={{ fontSize: 11, flex: 'none' }}>
+            {u.employee_no}
+          </Typography.Text>
+        </span>
       );
     }
+    const active = hoverKey === key || (sel.kind === 'dept' && sel.id === key) || (key === 'all' && sel.kind === 'all');
+    const opsOn = active && !dragging;
+    const rowStyle: CSSProperties = {
+      display: 'inline-flex',
+      alignItems: 'center',
+      gap: 4,
+      minWidth: 0,
+      paddingInline: 2,
+      ...dropHighlight(key),
+    };
     if (key === 'all') {
       return (
-        <Space size={4} data-testid="dir-node-all">
-          <Building2 size={14} />
-          <span>{name}</span>
+        <div
+          data-testid="dir-node-all"
+          data-org-drop="all"
+          onMouseEnter={() => setHoverKey(key)}
+          onMouseLeave={() => setHoverKey((k) => (k === key ? null : k))}
+          style={rowStyle}
+        >
+          <Building2 size={14} style={{ flex: 'none' }} />
+          <span>全公司</span>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
             {users ? users.length : '…'}
           </Typography.Text>
-          <AntdButton
-            type="text"
-            size="small"
-            title="新建用户（不挂部门）"
-            icon={<UserPlus size={12} />}
-            onClick={(e) => {
-              e.stopPropagation();
-              openCreate('');
-            }}
-          />
-          <AntdButton
-            type="text"
-            size="small"
-            title="新建根组织"
-            icon={<FolderPlus size={12} />}
-            onClick={(e) => {
-              e.stopPropagation();
-              openDeptModal('');
-            }}
-          />
-        </Space>
+          {dragging ? (
+            <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+              松开=移出组织
+            </Tag>
+          ) : null}
+          {opsOn ? (
+            <>
+              <AntdButton
+                type="text"
+                size="small"
+                title="新建用户（不挂部门）"
+                icon={<UserPlus size={12} />}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openCreate('');
+                }}
+              />
+              <AntdButton
+                type="text"
+                size="small"
+                title="新建根组织"
+                icon={<FolderPlus size={12} />}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openDeptModal('');
+                }}
+              />
+            </>
+          ) : null}
+        </div>
       );
     }
     if (renaming === key) {
@@ -985,58 +1223,77 @@ export function OrgDirectoryPage() {
       );
     }
     return (
-      <Space size={4}>
-        <FolderTree size={13} />
+      <div
+        data-org-drop={key}
+        onMouseEnter={() => setHoverKey(key)}
+        onMouseLeave={() => setHoverKey((k) => (k === key ? null : k))}
+        style={rowStyle}
+      >
+        <FolderTree size={13} style={{ flex: 'none' }} />
         <span
           title="双击改名"
           onDoubleClick={() => {
             setRenaming(key);
             setRenameName(name);
           }}
+          style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
         >
           {name}
         </span>
         <Typography.Text type="secondary" style={{ fontSize: 12 }}>
           {countOf(key)}
         </Typography.Text>
-        <AntdButton
-          type="text"
-          size="small"
-          title="在此组织下新增用户"
-          icon={<UserPlus size={12} />}
-          onClick={(e) => {
-            e.stopPropagation();
-            openCreate(key);
-          }}
-        />
-        <AntdButton
-          type="text"
-          size="small"
-          title="新增子部门（弹窗）"
-          icon={<FolderPlus size={12} />}
-          onClick={(e) => {
-            e.stopPropagation();
-            openDeptModal(key);
-          }}
-        />
-        <AntdButton
-          type="text"
-          size="small"
-          danger
-          title="删除（有子/挂人拒）"
-          icon={<Trash2 size={12} />}
-          onClick={(e) => {
-            e.stopPropagation();
-            deleteNode(key, name);
-          }}
-        />
-      </Space>
+        {opsOn ? (
+          <>
+            <AntdButton
+              type="text"
+              size="small"
+              title="在此组织下新增用户"
+              icon={<UserPlus size={12} />}
+              onClick={(e) => {
+                e.stopPropagation();
+                openCreate(key);
+              }}
+            />
+            <AntdButton
+              type="text"
+              size="small"
+              title="新增子部门（弹窗）"
+              icon={<FolderPlus size={12} />}
+              onClick={(e) => {
+                e.stopPropagation();
+                openDeptModal(key);
+              }}
+            />
+            <AntdButton
+              type="text"
+              size="small"
+              danger
+              title="删除（有子/挂人拒）"
+              icon={<Trash2 size={12} />}
+              onClick={(e) => {
+                e.stopPropagation();
+                deleteNode(key, name);
+              }}
+            />
+          </>
+        ) : null}
+      </div>
     );
   };
 
   const userColumns: ColumnsType<AdminUser> = [
     { title: '工号', dataIndex: 'employee_no', width: 110, render: (v: string) => <Typography.Text code>{v}</Typography.Text> },
-    { title: '姓名', dataIndex: 'display_name', width: 110 },
+    {
+      title: '姓名',
+      dataIndex: 'display_name',
+      width: 120,
+      render: (v: string, u) => (
+        <Typography.Link onClick={() => setSel({ kind: 'user', uid: u.id, seed: u })} data-testid="user-row-name">
+          {v}
+        </Typography.Link>
+      ),
+    },
     { title: '邮箱', dataIndex: 'email', render: (v: string) => (v ? <Typography.Text code>{v}</Typography.Text> : '—') },
     {
       // 角色列（2026-11-18：权限点直显改角色 Tag；点击开右抽屉只读看该角色权限集）
@@ -1128,9 +1385,18 @@ export function OrgDirectoryPage() {
 
   const memberColumns: ColumnsType<DeptMemberRow> = [
     { title: '工号', key: 'empno', width: 110, render: (_, m) => <Typography.Text code>{m.employee_no || m.user_id}</Typography.Text> },
-    { title: '姓名', key: 'name', width: 110, render: (_, m) => m.name || m.user_id },
+    {
+      title: '姓名',
+      key: 'name',
+      width: 120,
+      render: (_, m) => (
+        <Typography.Link onClick={() => setSel({ kind: 'user', uid: m.user_id, seed: adminFromMember(m) })} data-testid="member-row-name">
+          {m.name || m.user_id}
+        </Typography.Link>
+      ),
+    },
     { title: '邮箱', key: 'email', render: (_, m) => (m.email ? <Typography.Text code>{m.email}</Typography.Text> : '—') },
-    { title: '主部门', key: 'primary', width: 90, render: (_, m) => (m.is_primary ? <Tag color="geekblue">主部门</Tag> : '—') },
+    { title: '主部门', key: 'primary', width: 90, render: (_, m) => (m.is_primary ? <Tag color="geekblue">主部门</Tag> : <span title="兼属（次部门）">—</span>) },
     {
       title: '状态',
       dataIndex: 'status',
@@ -1143,19 +1409,7 @@ export function OrgDirectoryPage() {
       width: 300,
       render: (_, m) => (
         <Space size={4}>
-          <Button
-            variant="secondary"
-            size="small"
-            onClick={() =>
-              setRenameTarget({
-                id: m.user_id,
-                employee_no: m.employee_no || m.user_id,
-                display_name: m.name || m.user_id,
-                status: m.status === 2 ? 2 : 1,
-                scopes: [],
-              })
-            }
-          >
+          <Button variant="secondary" size="small" onClick={() => setRenameTarget(adminFromMember(m))} data-testid="member-rename-btn">
             改名
           </Button>
           {m.status === 2 ? (
@@ -1177,7 +1431,7 @@ export function OrgDirectoryPage() {
               禁用
             </Button>
           )}
-          <Button variant="secondary" size="small" onClick={() => detach(m.user_id, m.name)}>
+          <Button variant="secondary" size="small" onClick={() => detachMember(selDept, m.user_id, m.name)} data-testid="member-detach-btn">
             移出
           </Button>
         </Space>
@@ -1185,12 +1439,60 @@ export function OrgDirectoryPage() {
     },
   ];
 
+  /* ── 面包屑 + 各视图抬头信息 ── */
+  const crumbs = useMemo(() => {
+    const link = (label: string, target: DirSel) => (
+      <a
+        onClick={(e) => {
+          e.preventDefault();
+          setSel(target);
+        }}
+      >
+        {label}
+      </a>
+    );
+    const out: { key: string; title: ReactNode }[] = [];
+    if (sel.kind === 'all') {
+      out.push({ key: 'all', title: '全公司' });
+      return out;
+    }
+    out.push({ key: 'all', title: link('全公司', { kind: 'all' }) });
+    if (sel.kind === 'dept') {
+      const chain = deptChain(tree ?? [], sel.id);
+      chain.forEach((d, i) => {
+        out.push({ key: d.id, title: i === chain.length - 1 ? d.name : link(d.name, { kind: 'dept', id: d.id }) });
+      });
+      if (chain.length === 0) out.push({ key: sel.id, title: sel.id });
+      return out;
+    }
+    const dir = userById.get(sel.uid);
+    const chain = dir?.dept_id ? deptChain(tree ?? [], dir.dept_id) : [];
+    chain.forEach((d) => out.push({ key: d.id, title: link(d.name, { kind: 'dept', id: d.id }) }));
+    out.push({ key: 'user', title: dir?.display_name ?? sel.seed?.display_name ?? '用户详情' });
+    return out;
+  }, [sel, tree, userById]);
+
+  const selUserDir = sel.kind === 'user' ? (userById.get(sel.uid) ?? null) : null;
+  const selUserChain = selUserDir?.dept_id ? deptChain(tree ?? [], selUserDir.dept_id) : [];
+  const selUserOrgLabel = selUserChain.length > 0 ? selUserChain.map((d) => d.name).join(' / ') : selUserDir?.org_path ?? '';
+  const selDeptName = selDept ? (flat.find((d) => d.id === selDept)?.name ?? '') : '';
+  const dragOverLabel = dragging?.over
+    ? dragging.over === 'all'
+      ? '未分组（移出组织）'
+      : (flat.find((d) => d.id === dragging.over)?.name ?? '目标组织')
+    : '';
+
   return (
     <Flex gap={8} align="stretch" style={{ height: '100%', position: 'relative' }} data-testid="admin-directory">
       {/* 左栏 wrapper：宽度受控（paneRef 拖动直写；把手挂其内随右缘自动跟随，拖动零重渲也同步移动） */}
       <div ref={split.paneRef} style={{ position: 'relative', width: split.collapsed ? 0 : split.width, flex: 'none', height: '100%' }}>
         {!split.collapsed && (
           <div
+            ref={treeScrollRef}
+            onPointerMove={onTreePointerMove}
+            onPointerUp={onTreePointerUp}
+            onPointerCancel={onTreePointerCancel}
+            onClickCapture={onTreeClickCapture}
             style={{
               width: '100%',
               height: '100%',
@@ -1198,6 +1500,7 @@ export function OrgDirectoryPage() {
               background: surface.chrome,
               borderRight: `1px solid ${token.colorBorderSecondary}`,
               padding: '8px 0',
+              cursor: dragging ? 'grabbing' : undefined,
             }}
             data-testid="org-tree-pane"
           >
@@ -1209,21 +1512,26 @@ export function OrgDirectoryPage() {
             ) : (
               <Tree
                 blockNode
-                defaultExpandAll
                 treeData={treeData}
                 titleRender={titleRender}
-                selectedKeys={[selected ?? 'all']}
+                expandedKeys={Array.from(expanded)}
+                onExpand={(keys) => setExpanded(new Set(keys.map(String)))}
+                selectedKeys={[sel.kind === 'all' ? 'all' : sel.kind === 'dept' ? sel.id : userNodeKey(sel.uid)]}
                 onSelect={(keys) => {
                   const k = keys[0] ? String(keys[0]) : null;
-                  if (k?.startsWith('u-')) return; // 用户叶子仅浏览（管理操作在右栏表），不切换选中
-                  setSelected(k && k !== 'all' ? k : null);
+                  if (!k) return; // 点已选中节点=取消选中（antd 默认）——保持当前选择，不跳走
+                  if (k === 'all') {
+                    setSel({ kind: 'all' });
+                    return;
+                  }
+                  if (k.startsWith('u-')) setSel({ kind: 'user', uid: k.slice(2) });
+                  else setSel({ kind: 'dept', id: k });
                 }}
               />
             )}
           </div>
         )}
-        {/* 把手（三改图例口径）在边界线右侧垂直中央：left=calc(100%+1px) 随 wrapper 宽度
-            由布局自动跟随（直写宽度无重渲也移动）；折叠态 wrapper 宽 0=贴页面左缘 */}
+        {/* 把手在边界线右侧垂直中央：left=calc(100%+1px) 随 wrapper 宽度由布局自动跟随（直写宽度无重渲也移动）；折叠态 wrapper 宽 0=贴页面左缘 */}
         <div
           style={{
             position: 'absolute',
@@ -1241,31 +1549,47 @@ export function OrgDirectoryPage() {
 
       {/* 右栏：通讯录内容（定高内滚——不与左栏比高） */}
       <div style={{ flex: 1, minWidth: 0, height: '100%', overflowY: 'auto' }}>
-        <Flex align="center" gap={8} style={{ marginBottom: 12 }}>
-          <Typography.Title level={5} style={{ margin: 0 }}>
-            {selectedName ?? '全公司'}
-          </Typography.Title>
-          <Typography.Text type="secondary">
-            {selected ? '组织成员（含主部门标记）——新建入口在左侧组织树头部或节点上' : '全量用户（跨部门检索）——点左侧部门查看该组织通讯录'}
+        <Flex align="center" gap={8} wrap style={{ marginBottom: 12 }}>
+          <Breadcrumb items={crumbs} data-testid="dir-breadcrumb" />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {sel.kind === 'all'
+              ? '全量用户（跨部门检索）'
+              : sel.kind === 'dept'
+                ? `组织成员 · 共 ${countOf(sel.id)} 人（含子组织）`
+                : '用户详情与操作'}
           </Typography.Text>
           <span style={{ flex: 1 }} />
+          {sel.kind === 'dept' ? (
+            <>
+              <Button variant="secondary" size="small" onClick={() => openCreate(sel.id)} data-testid="dir-new-user">
+                <UserPlus size={13} /> 新建用户
+              </Button>
+              <Button variant="secondary" size="small" onClick={() => openDeptModal(sel.id)} data-testid="dir-new-dept">
+                <FolderPlus size={13} /> 新建子组织
+              </Button>
+            </>
+          ) : null}
+          {sel.kind === 'all' ? (
+            <Button variant="secondary" size="small" onClick={() => openCreate('')} data-testid="dir-new-user">
+              <UserPlus size={13} /> 新建用户
+            </Button>
+          ) : null}
           {/* 批量导入（2026-11-18 收编入口；默认挂当前选中部门，弹窗内可改/可无组织） */}
           <Button
+            variant="secondary"
+            size="small"
             onClick={() => {
-              setImportDept(selected ?? '');
+              setImportDept(selDept);
               setImportOpen(true);
             }}
             data-testid="dir-import-users"
           >
-            <FileUp size={14} /> 批量导入
+            <FileUp size={13} /> 批量导入
           </Button>
         </Flex>
 
-        {actionError ? <Alert type="error" showIcon message={actionError} style={{ marginBottom: 8 }} /> : null}
-        {actionOk ? <Alert type="success" showIcon message={actionOk} style={{ marginBottom: 8 }} /> : null}
-
-        {selected === null ? (
-          /* 全公司：原用户页能力（搜索/状态过滤/无限加载/行操作） */
+        {sel.kind === 'all' ? (
+          /* 全公司：原用户页能力（搜索/状态过滤/无限加载/行操作；点姓名进用户详情） */
           <>
             <Space size={8} wrap style={{ marginBottom: 12 }}>
               <Input.Search
@@ -1317,35 +1641,93 @@ export function OrgDirectoryPage() {
               </Flex>
             ) : null}
           </>
-        ) : (
-          /* 部门：成员表 */
+        ) : sel.kind === 'dept' ? (
+          /* 组织：成员表（加成员走弹窗或左侧拖拽进组织，点姓名进用户详情） */
           <>
-            <Input.Search
-              allowClear
-              placeholder="挂靠已有用户：输入其用户 ID 回车"
-              style={{ width: 280, marginBottom: 12 }}
-              value={attachUid}
-              onChange={(e) => setAttachUid(e.target.value)}
-              onSearch={() => void attach()}
-              data-testid="dir-attach-uid"
-            />
+            <Flex align="center" gap={8} wrap style={{ marginBottom: 12 }}>
+              <Button variant="secondary" size="small" onClick={() => setAddMemberOpen(true)} data-testid="dir-add-member">
+                <UserPlus size={13} /> 添加成员
+              </Button>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                也可在左侧把用户姓名直接拖到该组织上
+              </Typography.Text>
+            </Flex>
             <Table<DeptMemberRow>
               rowKey="user_id"
               columns={memberColumns}
               dataSource={members ?? []}
               loading={members === null}
               data-testid="dir-members-table"
-              locale={{ emptyText: '该组织暂无成员——点节点上 ＋ 用户 直接开人' }}
+              locale={{ emptyText: '该组织暂无成员——点上面「添加成员」，或从左侧把用户拖进来' }}
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
             />
           </>
+        ) : (
+          /* 用户：详情 + 操作面板 */
+          <UserDetailPanel
+            key={sel.uid}
+            uid={sel.uid}
+            dir={selUserDir}
+            seed={sel.seed ?? null}
+            flat={flat}
+            orgLabel={selUserOrgLabel}
+            moveBusy={moveUid === sel.uid}
+            onMove={(u, deptId) => void moveUser(u, deptId)}
+            onRename={(u) => setRenameTarget(u)}
+            onToggle={(u) => toggle(u.id, u.display_name, u.status)}
+            onDelete={removeUser}
+            onRestore={restore}
+            deleteReady={deleteReady}
+            onOpenRole={(r) => setPermRole(r)}
+          />
         )}
       </div>
+
+      {/* 拖拽幽灵（跟手直写 transform，不走 setState 重渲树） */}
+      {dragging ? (
+        <div
+          ref={(el) => {
+            ghostRef.current = el;
+            const d = dragRef.current;
+            if (el && d) el.style.transform = `translate(${d.lastX + 12}px, ${d.lastY + 12}px)`;
+          }}
+          data-testid="dir-drag-ghost"
+          style={{
+            position: 'fixed',
+            left: 0,
+            top: 0,
+            zIndex: 1000,
+            pointerEvents: 'none',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '4px 8px',
+            borderRadius: token.borderRadius,
+            background: token.colorBgElevated,
+            boxShadow: token.boxShadowSecondary,
+            border: `1px solid ${token.colorBorder}`,
+            fontSize: 12,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <UserRound size={13} />
+          <span>
+            {dragging.name}
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              （{dragging.empno}）
+            </Typography.Text>
+          </span>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            {dragging.over ? `→ ${dragOverLabel}，松开生效` : '拖到组织上松手'}
+          </Typography.Text>
+        </div>
+      ) : null}
 
       <CreateUserModal open={modalOpen} deptId={modalDept} tree={tree ?? []} onClose={() => setModalOpen(false)} onCreated={onCreated} />
       <CreateDeptModal open={deptModalOpen} parentId={deptModalParent} tree={tree ?? []} onClose={() => setDeptModalOpen(false)} onCreated={onDeptCreated} />
       <RenameUserModal open={renameTarget !== null} user={renameTarget} onClose={() => setRenameTarget(null)} onRenamed={onRenamed} />
       <ImportUsersModal open={importOpen} tree={tree ?? []} defaultDeptId={importDept} onClose={() => setImportOpen(false)} onImported={onImported} />
+      <AddMemberModal open={addMemberOpen} deptId={selDept} deptName={selDeptName} onClose={() => setAddMemberOpen(false)} onAdded={onMemberAdded} />
       <RolePermDrawer role={permRole} onClose={() => setPermRole(null)} />
     </Flex>
   );

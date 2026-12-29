@@ -64,6 +64,8 @@ type Repo interface {
 	ListUserDepts(ctx context.Context, tenantID int64, userID string) ([]orgapi.UserDeptRow, error)
 	// DetachUser 卸挂（卸 primary → 剩余最小 dept_id 接任；D10）
 	DetachUser(ctx context.Context, tenantID int64, userID string, deptID int64) error
+	// MoveUserPrimaryDept 换部门（拖拽调整所属组织；deptID=0 移出全部部门）
+	MoveUserPrimaryDept(ctx context.Context, tenantID int64, userID string, deptID int64) error
 	// ListDeptUsers 部门成员集（D10；组织树页面成员区）
 	ListDeptUsers(ctx context.Context, tenantID, deptID int64) ([]orgapi.UserDeptRow, error)
 }
@@ -455,6 +457,36 @@ func (m *Memory) DetachUser(_ context.Context, _ int64, userID string, deptID in
 			m.udPrimary[userID] = next
 		}
 	}
+	return nil
+}
+
+// MoveUserPrimaryDept 换部门（拖拽调整所属组织）：目标设为主部门，旧主部门挂靠移出
+// （其余次部门保留）；deptID=0 移出全部部门（未分组）
+func (m *Memory) MoveUserPrimaryDept(_ context.Context, tenantID int64, userID string, deptID int64) error {
+	if deptID > 0 {
+		m.deptMu.RLock()
+		d, ok := m.depts[deptID]
+		m.deptMu.RUnlock()
+		if !ok || d.D.TenantID != tenantID {
+			return orgapi.ErrDeptNotFound
+		}
+	}
+	m.udMu.Lock()
+	defer m.udMu.Unlock()
+	if deptID == 0 {
+		for k := range m.userDept {
+			if k.UserID == userID {
+				delete(m.userDept, k)
+			}
+		}
+		delete(m.udPrimary, userID)
+		return nil
+	}
+	if old := m.udPrimary[userID]; old != 0 && old != deptID {
+		delete(m.userDept, udKey{userID, old})
+	}
+	m.userDept[udKey{userID, deptID}] = true
+	m.udPrimary[userID] = deptID
 	return nil
 }
 

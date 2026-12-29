@@ -455,6 +455,72 @@ func (p *Postgres) DetachUser(ctx context.Context, tenantID int64, userID string
 	return tx.Commit(ctx)
 }
 
+// MoveUserPrimaryDept 换部门（拖拽调整所属组织）：目标设为主部门、旧主部门挂靠移出
+// （其余次部门保留），其余 primary 标记清零——user_dept 无「每用户唯一 primary」
+// 约束（PK 只有 user_id+dept_id），不清会出现多个主部门（通讯录取主部门随遍历随机）；
+// deptID=0 移出全部部门（未分组）
+func (p *Postgres) MoveUserPrimaryDept(ctx context.Context, tenantID int64, userID string, deptID int64) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if deptID > 0 {
+		var one int
+		err := tx.QueryRow(ctx, `SELECT 1 FROM dept WHERE id=$1 AND tenant_id=$2`, deptID, tenantID).Scan(&one)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return orgapi.ErrDeptNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT dept_id, is_primary FROM user_dept WHERE user_id=$1 AND tenant_id=$2 ORDER BY dept_id`, userID, tenantID)
+	if err != nil {
+		return err
+	}
+	oldPrimary := int64(0)
+	for rows.Next() {
+		var cur int64
+		var primary bool
+		if err := rows.Scan(&cur, &primary); err != nil {
+			rows.Close()
+			return err
+		}
+		if primary && oldPrimary == 0 {
+			oldPrimary = cur // 多 primary 脏数据取最小 dept_id（确定性）
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if deptID == 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM user_dept WHERE user_id=$1 AND tenant_id=$2`, userID, tenantID); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE user_dept SET is_primary=false WHERE user_id=$1 AND tenant_id=$2`, userID, tenantID); err != nil {
+		return err
+	}
+	if oldPrimary != 0 && oldPrimary != deptID {
+		if _, err := tx.Exec(ctx, `DELETE FROM user_dept WHERE user_id=$1 AND tenant_id=$2 AND dept_id=$3`,
+			userID, tenantID, oldPrimary); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO user_dept (user_id, dept_id, tenant_id, is_primary)
+		VALUES ($1,$2,$3,true)
+		ON CONFLICT (user_id, dept_id) DO UPDATE SET is_primary=true`,
+		userID, deptID, tenantID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // ListDeptUsers 部门成员集（含 primary 标记，D10）
 func (p *Postgres) ListDeptUsers(ctx context.Context, tenantID, deptID int64) ([]orgapi.UserDeptRow, error) {
 	rows, err := p.pool.Query(ctx, `

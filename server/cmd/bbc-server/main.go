@@ -1373,6 +1373,8 @@ func main() {
 	mux.Handle("GET /api/v1/admin/org/depts/{id}/members", requirePerm("admin:org:manage")(handleDeptMembers(orgRepo, orgMod.API())))
 	mux.Handle("POST /api/v1/admin/org/depts/{id}/members", requirePerm("admin:org:manage")(handleDeptAttach(orgRepo)))
 	mux.Handle("DELETE /api/v1/admin/org/depts/{id}/members/{uid}", requirePerm("admin:org:manage")(handleDeptDetach(orgRepo)))
+	// 换部门（拖拽调整所属组织）：POST body {dept_id}——>0 调主部门，=0 移出全部部门
+	mux.Handle("POST /api/v1/admin/org/users/{uid}/dept", requirePerm("admin:org:manage")(handleDeptMoveUser(orgRepo, orgMod.API())))
 	// KB 治理（PAD-10；v0.1 只读总览）
 	mux.Handle("GET /api/v1/admin/kb/spaces", requirePerm("admin:kb:govern")(handleAdminKBSpaces(adminSvc)))
 	// KB 治理写操作（D8：停用/启用/删除；OQ-D10 deny 语义的 v0.1 落点=停用+过滤提示）
@@ -4788,6 +4790,39 @@ func handleDeptDetach(m orgapi.DeptMembershipReaderWriter) http.HandlerFunc {
 		}
 		if err := m.DetachUser(r.Context(), httpx.TenantID(r.Context()), uid, deptID); err != nil {
 			httpx.Fail(w, r, errx.New(errx.CodeInternal, "卸挂失败"))
+			return
+		}
+		httpx.OK(w, r, map[string]any{"ok": true})
+	}
+}
+
+// handleDeptMoveUser 换部门（拖拽调整所属组织）：body {dept_id}——>0 调主部门（旧主部门
+// 挂靠移出、次部门保留）；=0 移出全部部门（未分组）
+func handleDeptMoveUser(m orgapi.DeptMembershipReaderWriter, users orgapi.UserReader) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, err := pathUID(r, "uid")
+		if err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		var req struct {
+			DeptID *int64 `json:"dept_id"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		if req.DeptID == nil || *req.DeptID < 0 {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "dept_id 必填（0=移出全部部门）"))
+			return
+		}
+		tenantID := httpx.TenantID(r.Context())
+		if u, uerr := users.GetUser(r.Context(), uid); uerr != nil || u == nil || u.TenantID != tenantID {
+			httpx.Fail(w, r, errx.New(errx.CodeBadRequest, "用户不存在"))
+			return
+		}
+		if err := m.MoveUserPrimaryDept(r.Context(), tenantID, uid, *req.DeptID); err != nil {
+			httpx.Fail(w, r, orgDeptErr(err))
 			return
 		}
 		httpx.OK(w, r, map[string]any{"ok": true})

@@ -639,3 +639,13 @@ export async function detachDeptMember(deptId: string, userId: string): Promise<
   }
   await http.delete(`/admin/org/depts/${encodeURIComponent(deptId)}/members/${encodeURIComponent(userId)}`);
 }
+
+/** 换部门（拖拽调整所属组织）：deptId 空=移出全部部门（未分组）；非空=该部门设为主部门
+ *  （旧主部门挂靠移出、次部门保留——服务端单事务原子完成） */
+export async function moveUserDept(userId: string, deptId: string | null): Promise<void> {
+  if (USE_MOCK) {
+    await delay(150);
+    return;
+  }
+  await http.post(`/admin/org/users/${encodeURIComponent(userId)}/dept`, { dept_id: deptId ? Number(deptId) : 0 });
+}

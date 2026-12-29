@@ -181,6 +181,10 @@ type DeptMembershipReaderWriter interface {
 	AttachUser(ctx context.Context, tenantID int64, userID string, deptID int64, isPrimary bool) error
 	// DetachUser 卸挂（卸 primary → 剩余最小 dept_id 接任，无剩余清空）
 	DetachUser(ctx context.Context, tenantID int64, userID string, deptID int64) error
+	// MoveUserPrimaryDept 换部门（拖拽调整所属组织）：deptID>0=目标设为主部门（旧主部门
+	// 挂靠移出、其余次部门保留、其余 primary 标记清零）；deptID=0=移出全部部门（未分组）。
+	// 目标部门不存在/跨租户返回 ErrDeptNotFound
+	MoveUserPrimaryDept(ctx context.Context, tenantID int64, userID string, deptID int64) error
 	// ListDeptUsers 部门成员集（含 primary 标记；空部门=空集）
 	ListDeptUsers(ctx context.Context, tenantID, deptID int64) ([]UserDeptRow, error)
 	// ListUserDepts 用户部门集
