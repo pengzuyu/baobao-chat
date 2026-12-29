@@ -37,11 +37,16 @@ reported it as done; otherwise keep the previous stage and say what is still mis
 something; blocked when it cannot continue without something outside its control; \
 idle otherwise.\n\
 6. If this turn only reported on work that was already there and changed nothing, say so in \
-summary and keep the card as it was (progress can still note it).\n\n\
+summary and keep the card as it was (progress can still note it).\n\
+7. summary must carry the turn's CONCLUSION (decision-level, self-sufficient without the \
+card). When the turn's report cites evidence anchors (file:line, commands and their output, \
+key numbers), collect them into evidence — one short line; leave evidence empty when the \
+turn carries none.\n\n\
 Answer with ONE JSON object and nothing else:\n\
 {\"stage\":\"...\",\"runState\":\"...\",\"outcome\":\"...\",\"nextStep\":\"...\",\
-\"summary\":\"...\",\"progress\":\"...\"}\n\
-summary and progress are one short line each, in Chinese, written for the project owner.";
+\"summary\":\"...\",\"progress\":\"...\",\"evidence\":\"...\"}\n\
+summary, progress and evidence are one short line each, in Chinese, written for the project \
+owner; evidence is optional (empty or omitted when the turn carries no anchors).";
 
 /// 输入里本轮摘要的上限（防判定轮自己吃爆上下文）
 const ARGS_CHARS: usize = 120;
@@ -128,7 +133,8 @@ pub fn judge_input(issue: &Issue, digest: &RoundDigest, progress_tail: &[String]
     })
 }
 
-/// 判定结果（只含白名单字段）
+/// 判定结果（只含白名单字段；evidence 不落卡——权力边界不变，只是随判定输出
+/// 供回投时转述用，D61 A6 2026-12-29）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Verdict {
     pub stage: String,
@@ -137,6 +143,9 @@ pub struct Verdict {
     pub next_step: String,
     pub summary: String,
     pub progress: String,
+    /// 本轮证据锚点（file:line / 命令与输出摘要 / 关键数字），可选——执行体报告
+    /// 没带证据时为空串；不进事项卡（apply 不碰它），随判定输出供壳回投时取用
+    pub evidence: String,
 }
 
 /// 解析模型输出：整段 JSON 优先，其次取首 `{` 到末 `}`。字段白名单 + 不越权。
@@ -183,6 +192,8 @@ pub fn parse_verdict(text: &str) -> Result<Verdict, String> {
         next_step: pick("nextStep").unwrap_or_default(),
         summary: pick("summary").unwrap_or_default(),
         progress: pick("progress").unwrap_or_default(),
+        // D61 A6：可选证据字段——缺省空串（不表态），与其它可选字段同口径
+        evidence: pick("evidence").unwrap_or_default(),
     })
 }
 
@@ -305,6 +316,7 @@ mod tests {
             next_step: String::new(),
             summary: String::new(),
             progress: "定位完成".into(),
+            evidence: String::new(),
         };
         let next = apply(&i, &v, 3000).unwrap();
         assert_eq!(next.next_step, "把 A/B 两个调用点改成异步", "空 nextStep 保留原值");
@@ -323,6 +335,7 @@ mod tests {
             next_step: "收尾".into(),
             summary: "自以为做完".into(),
             progress: "完成".into(),
+            evidence: String::new(),
         };
         assert!(apply(&i, &v, 4000).is_err());
         // 卡确实没被改：调用方在 Err 分支只写兜底进展行
@@ -342,6 +355,7 @@ mod tests {
             next_step: "继续".into(),
             summary: String::new(),
             progress: String::new(),
+            evidence: String::new(),
         };
         let err = apply(&i, &v, 5000).unwrap_err();
         assert!(err.contains("终态"), "{err}");
@@ -359,8 +373,43 @@ mod tests {
             next_step: String::new(),
             summary: String::new(),
             progress: String::new(),
+            evidence: String::new(),
         };
         assert!(apply(&i, &v, 6000).unwrap_err().contains("nextStep"));
+    }
+
+    /// D61 A6（2026-12-29）：evidence 可选——带了收纳、缺省空串、不落卡（权力边界不变）
+    #[test]
+    fn parse_verdict_collects_optional_evidence_without_touching_the_card() {
+        // 执行体报告带证据锚点 → evidence 收纳
+        let text = "{\"stage\":\"implementing\",\"runState\":\"idle\",\"outcome\":\"partial\",\
+                     \"summary\":\"已改 A\",\"evidence\":\"agent/修.rs:12 改了 A\"}";
+        let v = parse_verdict(text).unwrap();
+        assert_eq!(v.evidence, "agent/修.rs:12 改了 A");
+        // 缺省允许（旧输出无此键）
+        assert_eq!(
+            parse_verdict("{\"stage\":\"implementing\"}").unwrap().evidence,
+            ""
+        );
+        // 空串同缺省
+        assert_eq!(
+            parse_verdict("{\"stage\":\"implementing\",\"evidence\":\"\"}")
+                .unwrap()
+                .evidence,
+            ""
+        );
+        // evidence 不进事项卡（apply 只写白名单五字段）
+        let mut e = v.clone();
+        e.evidence = "x.rs:1".into();
+        e.stage = "implementing".into();
+        e.outcome = "partial".into();
+        e.run_state = "running".into();
+        let next = apply(&issue(), &e, 7000).unwrap();
+        // 卡上没有 evidence 字段（结构体无此字段，这里断言的是 apply 不因此报错/不越权）
+        assert_eq!(next.stage, "implementing");
+        // 系统提示把 evidence 写进了输出契约（模板与规则各一处）
+        assert!(JUDGE_SYSTEM.contains("\"evidence\":\"...\""));
+        assert!(JUDGE_SYSTEM.contains("collect them into evidence"));
     }
 
     #[test]

@@ -381,7 +381,9 @@ pub fn snapshot_def() -> ToolDef {
 pub fn issue_create_def() -> ToolDef {
     def(
         "project_issue_create",
-        "新建事项（自动编号 I-nnn）。用户给的细节逐条写进 requirements，不要改写他的话。",
+        "新建事项（自动编号 I-nnn）。用户给的细节逐条写进 requirements，不要改写他的话。\
+         来自对话分诊（用户在对话页问的/派的）建的事项置 asked_in_chat: true——收尾时结论\
+         会回到发起对话。",
         json!({
             "type": "object",
             "properties": {
@@ -398,6 +400,10 @@ pub fn issue_create_def() -> ToolDef {
                     "type": "string",
                     "enum": ["user", "agent", "patrol"],
                     "description": "这件事是谁发现的（用户说的=user、你自己想到的=agent、巡检轮发现的=patrol）"
+                },
+                "asked_in_chat": {
+                    "type": "boolean",
+                    "description": "是否源自用户在对话里的提问/指派（缺省 false）；true=有人在对话页等结论，收尾时结论回投发起对话"
                 }
             },
             "required": ["title"]
@@ -721,6 +727,17 @@ pub(crate) fn issue_create(
     // 来源（契约 §2：user | agent | patrol）——巡检轮建的事项不能当成用户提的
     let source = str_arg(args, "source").unwrap_or_else(|| "user".into());
     check_enum(&source, ISSUE_SOURCES, "source")?;
+    // D61 A4（2026-12-29）：来自对话分诊的置位——收尾结论按它路由回发起对话
+    // （壳读 issues.json 的 askedInChat）；非布尔形态明说，不静默当 false
+    let asked_in_chat = match args.get("asked_in_chat") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            deny(
+                CODE_ARGS,
+                "asked_in_chat 取 true / false（这件事是否源自用户在对话里的提问）",
+            )
+        })?,
+    };
     let mut issues = issue::read_issues(&dir);
     let now = now_ms();
     let id = next_issue_id(&issues);
@@ -728,6 +745,7 @@ pub(crate) fn issue_create(
     item.kind = kind.clone();
     item.source = source.clone();
     item.priority = priority.clone();
+    item.asked_in_chat = asked_in_chat;
     if let Some(s) = str_arg(args, "summary") {
         item.summary = s;
     }
@@ -744,7 +762,12 @@ pub(crate) fn issue_create(
         format!("创建事项（来源 {source} · {priority} 优先）：{title}"),
     );
     Ok(ok_output(format!(
-        "已建 {id}（{kind} · {priority}）：{title}\n下一步：{next_step}；要动起来就用 project_task_create 建任务"
+        "已建 {id}（{kind} · {priority}）：{title}{}\n下一步：{next_step}；要动起来就用 project_task_create 建任务",
+        if asked_in_chat {
+            "\n已标记 askedInChat：来自对话——完成时结论会回到发起对话，收尾不得静默"
+        } else {
+            ""
+        }
     )))
 }
 

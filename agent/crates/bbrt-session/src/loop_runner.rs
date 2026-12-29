@@ -1823,24 +1823,12 @@ impl SessionRunner {
             match &self.scene {
                 // D57 v5 项目助手：以 project_* + ask_user 为主，加上只读信息工具——
                 // 助手要能回答「我们用什么技术栈」「刚才改了啥」这种问题，不能只会看
-                // 项目管理系统；但写/执行/派发全剔：活交给队列，助手保持可响应用户
-                // （职责引导靠场景段，这里只管能力边界）
+                // 项目管理系统。D61（2026-12-29）放开两件：一次性只读调查派发
+                // （spawn_subagents；kind 限制见 run_spawn_subagents 的场景校验）
+                // 与收尾沉淀（memory_save）；写/执行工具仍不进面——想写=自动落入
+                // 工作项（分诊纪律在场景段，这里只管能力边界）
                 Scene::ProjectLead => {
-                    tool_specs.retain(|s| {
-                        s.name.starts_with("project_")
-                            || s.name == "ask_user"
-                            || matches!(
-                                s.name.as_str(),
-                                "read_file"
-                                    | "grep_files"
-                                    | "glob_files"
-                                    | "list_projects"
-                                    | "session_search"
-                                    | "memory_read"
-                                    | "progress_update"
-                                    | "skill"
-                            )
-                    })
+                    tool_specs.retain(|s| project_lead_tool_allowed(&s.name));
                 }
                 Scene::ProjectWorker => {
                     // 任务执行者：常规执行工具在面（scope=readonly 的任务由壳以 ask 档
@@ -3655,6 +3643,8 @@ impl SessionRunner {
     /// planner（判定过程用户不可见，首字平白多等一次完整往返）。类型按登记表
     /// （subagent::SUBAGENT_KINDS）校验与分派，目前只有探查。状态复用 #9/#10；
     /// 等待中用户停止即返（子任务由 manager::interrupt 联动取消）。
+    /// D61 A3（2026-12-29）：负责人（ProjectLead）只许派一次性只读调查（explorer）——
+    /// 同步收结论回答用户；要实施/多轮的活建事项（事项会话自己派执行子任务）
     fn run_spawn_subagents(&mut self, deps: &LoopDeps, call: &ToolInvocation) -> ToolOutcome {
         // 解析失败不吞成空对象（builtin 工具的 pipeline::parse_args 同口径拒 8002）：
         // 空对象会落到下面「需要 1-N 条任务」分支——2026-12-14 glm-5.4 两次派发的
@@ -3746,6 +3736,13 @@ impl SessionRunner {
                         ),
                     };
                 };
+                // D61 A3：场景限制在逐条校验处把关（与未知类型同码 8002，文案指路）
+                if let Some(reason) = spawn_kind_blocked_for_scene(&self.scene, def.kind) {
+                    return ToolOutcome::Blocked {
+                        code: 8002,
+                        summary: reason,
+                    };
+                }
                 specs.push((def.kind, task.to_string(), role, model));
             }
         }
@@ -4830,6 +4827,41 @@ pub(crate) const UNATTENDED_NOTE: &str = "\n\n[Unattended run] This run was trig
 /// 防过度派发
 pub(crate) const DELEGATION_NOTE: &str = "\n\n[Delegation] You have subagents (the spawn_subagents tool) — treat them as the way to keep your own context clean and to move in parallel, not as a last resort. Decide at the very start of the turn, before any tool call: list what you need to know or get done, and split off whatever is independent.\nDelegate when — you are about to open a third file to answer a question that is separate from the main goal; the user asks how/where something works in code you do not already know; you listed three or more things to check; a well-specified piece of implementation or a multi-step job would bloat your context. Dispatch independent pieces in one call (batching is the point; one-at-a-time is slower than doing it yourself).\nDo it yourself when — a single focused lookup answers it; the answer is one line; the work needs back-and-forth with the user or tight coupling with what you are editing.\nWhat comes back is a summary, not the work itself: read it, then verify what matters (open the cited lines, run the tests) before you act on it. When you have your own part of the job to do while the subagents run, pass background:true to spawn_subagents instead of blocking: it hands you the run ids right away, you keep working on your own tool calls, and you fetch each report with task.wait <run_id> when you need it (the combined reports also arrive before your next message).\nGive every task a budget and a stop rule — a step cap (small lookups 10, research 25) plus 'stop as soon as the deliverables are covered; report gaps as not documented'. For web research: one attempt per URL with a 30s timeout cap and no retry loops (repeated truncation/timeouts = rate limiting; switch sources or note it). Unbounded research is how a 3-minute subtask becomes 20.";
 
+/// D57 v5 + D61（2026-12-29）项目助手（Scene::ProjectLead）工具面保留判据：
+/// project_* + ask_user + 只读信息件 + 一次性只读调查派发（spawn_subagents，
+/// kind 限制见 [`spawn_kind_blocked_for_scene`]）+ 收尾沉淀（memory_save）。
+/// 写/执行工具不进面——想写=落入工作项（分诊纪律在场景段）。抽成纯函数
+/// 是给单测一个稳定锚点（retain 本体在回合首步内联）
+fn project_lead_tool_allowed(name: &str) -> bool {
+    name.starts_with("project_")
+        || name == "ask_user"
+        || matches!(
+            name,
+            "read_file"
+                | "grep_files"
+                | "glob_files"
+                | "list_projects"
+                | "session_search"
+                | "memory_read"
+                | "progress_update"
+                | "skill"
+                | "spawn_subagents"
+                | "memory_save"
+        )
+}
+
+/// D61 A3（2026-12-29）：场景对子 agent kind 的限制。负责人（ProjectLead）只能派
+/// 一次性只读调查（explorer）——常驻对话不自己扛实施（那是事项会话的事）；其余
+/// 场景不限。返回 Some(拒绝文案) = 该场景下这个 kind 不许派
+fn spawn_kind_blocked_for_scene(scene: &Scene, kind: &str) -> Option<String> {
+    if matches!(scene, Scene::ProjectLead) && kind != crate::subagent::KIND_EXPLORER {
+        return Some(format!(
+            "spawn_subagents：tasks 的 kind「{kind}」不可用——负责人只能派一次性只读调查（kind=explorer，当轮收结论回答用户）；要实施的活用 project_issue_create 建事项，事项会话自己会派执行子任务"
+        ));
+    }
+    None
+}
+
 /// 会话场景（2026-11-23 三区块场景提示词）。三区块共用 SYSTEM_PROMPT 基底，
 /// 末尾按场景追加场景段（同 UNATTENDED_NOTE 机制）。写法口径（用户拍板）：
 /// 只写场景定位、上下文来源、工作流指引；不写回答风格、输出格式、用途约定。
@@ -4855,8 +4887,9 @@ pub enum Scene {
     /// 只读 context 与收尾件 finish_implement；不合入不 push（场景段在 bbrt-project::scenario）
     EvolutionImplement,
     /// D57 v5 项目助手（origin=project-lead）：常驻在一个项目上，用户指挥它、它指挥项目
-    /// 管理——只建事项/任务与定优先级，不亲自读代码也不亲自执行（工具面只留 project_* 与
-    /// ask_user）；工作由队列自动领取，后台完成后再叫它（场景段在 bbrt-project::scenario）
+    /// 管理——工具面=project_* + ask_user + 只读信息件；D61（2026-12-29）另放开
+    /// 一次性只读调查派发（spawn_subagents，仅 kind=explorer）与收尾沉淀
+    /// （memory_save）；写/执行工具仍不进面，活交给队列（场景段在 bbrt-project::scenario）
     ProjectLead,
     /// D57 v5 任务执行者（origin=project-worker）：被队列领到的一项任务，只对自己那项负责
     /// （常规执行工具在面，project_issue_* 与 task_create/cancel 剔除；收尾调
@@ -5500,6 +5533,67 @@ mod tests {
             &p[env_at..]
         );
         assert!(p.contains("unreachable here."), "Host 行应在");
+    }
+
+    /// D61 A2/A3（2026-12-29）：负责人工具面放开一次性只读调查与收尾沉淀；
+    /// 派发场景限制=仅 explorer（其它 kind 拒绝并指路建事项）
+    #[test]
+    fn project_lead_surface_and_spawn_kind_gate() {
+        for tool in [
+            "spawn_subagents",
+            "memory_save",
+            "project_snapshot",
+            "project_issue_create",
+            "ask_user",
+            "read_file",
+            "grep_files",
+            "glob_files",
+            "list_projects",
+            "session_search",
+            "memory_read",
+            "progress_update",
+            "skill",
+        ] {
+            assert!(project_lead_tool_allowed(tool), "{tool} 应在 ProjectLead 工具面");
+        }
+        // 写/执行/计划类不进面（要写=落入工作项）；task.wait 不在清单——
+        // 调查按场景段约定同步等报告，background:true 的报告由下回合注入兑底
+        for tool in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "http_fetch",
+            "todo",
+            "use_project",
+            "task.wait",
+            "subagent.adjust",
+            "skill_manage",
+        ] {
+            assert!(!project_lead_tool_allowed(tool), "{tool} 不应在 ProjectLead 工具面");
+        }
+        // A3：负责人只许派 explorer；其它 kind 拒绝并指路
+        assert!(spawn_kind_blocked_for_scene(&Scene::ProjectLead, "explorer").is_none());
+        let msg = spawn_kind_blocked_for_scene(&Scene::ProjectLead, "general_purpose")
+            .expect("general_purpose 在 ProjectLead 应被拒");
+        assert!(msg.contains("explorer"), "拒绝文案应指路 explorer：{msg}");
+        assert!(
+            msg.contains("project_issue_create"),
+            "拒绝文案应指路建事项：{msg}"
+        );
+        // 其余场景不受此限（explorer / general_purpose 均可派）
+        for scene in [
+            Scene::Project,
+            Scene::Task,
+            Scene::Evolution,
+            Scene::EvolutionImplement,
+            Scene::ProjectWorker,
+            Scene::Issue {
+                description: String::new(),
+            },
+        ] {
+            assert!(spawn_kind_blocked_for_scene(&scene, "general_purpose").is_none());
+            assert!(spawn_kind_blocked_for_scene(&scene, "explorer").is_none());
+        }
     }
 
     /// 汇报缺失判定（D42 §4.7，2026-12-02 按证据修订）：看**整个回合**有没有成段正文，

@@ -212,6 +212,11 @@ pub struct Issue {
     /// 决策卡时追加（壳 decide），事项会话与助手都不能自授；工具层按它放行
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
+    /// D61（2026-12-29）：这件事是否源自用户在对话里的提问/指派。true=有人在
+    /// 对话页等结论——收尾时结论必须回投发起对话（壳按它路由收尾通知，见 D61
+    /// §8 来源信号）；false=自主/巡检来源，成功收尾只落卡面与时间线。写入方是
+    /// project_issue_create（负责人分诊时置位）；serde 缺省 false，存量兼容
+    pub asked_in_chat: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -720,6 +725,40 @@ mod tests {
         for s in ISSUE_OUTCOMES.iter().filter(|s| **s != "unknown") {
             assert_ne!(outcome_label(s), "未知", "{s}");
         }
+    }
+
+    /// D61 A4（2026-12-29）：asked_in_chat 随存量字段用 camelCase 键（askedInChat）
+    /// 落盘；旧 issues.json 无此键解析为 false（壳侧同名同 key 兼容）
+    #[test]
+    fn asked_in_chat_defaults_false_and_serializes_camel_case() {
+        let mut i = issue();
+        assert!(!i.asked_in_chat, "新建事项缺省 false");
+        let legacy = serde_json::json!({
+            "id": "I-009",
+            "title": "旧格式",
+            "stage": "received",
+            "runState": "idle",
+            "outcome": "none",
+            "nextStep": "x",
+            "kind": "defect",
+            "source": "user",
+            "priority": "normal",
+            "requirementVersion": 1,
+            "autoState": "free",
+            "createdAt": 1,
+            "updatedAt": 1
+        });
+        let parsed: Issue = serde_json::from_value(legacy.clone()).expect("存量无键应可解析");
+        assert!(!parsed.asked_in_chat, "缺键 → false");
+        assert!(serde_json::to_value(&parsed).unwrap()["askedInChat"].is_boolean(),
+            "落盘键应为 askedInChat（随既有 camelCase）");
+        // 置位后往返不丢
+        let mut on = parsed.clone();
+        on.asked_in_chat = true;
+        let rt: Issue = serde_json::from_value(serde_json::to_value(&on).unwrap()).unwrap();
+        assert!(rt.asked_in_chat);
+        // 新建路径（Issue::new）字段存在且为 false
+        assert!(!Issue::new("I-010", "x", 1).asked_in_chat);
     }
 
     #[test]
