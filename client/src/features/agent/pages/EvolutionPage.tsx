@@ -122,7 +122,7 @@ export function EvolutionPage() {
         <Alert
           type="info"
           showIcon
-          message="项目进化仅在桌面端应用内可用"
+          message="赛博包工头仅在桌面端应用内可用"
           description="浏览器预览不启动本地调度器与负责人会话；请使用 Tauri 桌面端。"
           style={{ maxWidth: 640, margin: '40px auto' }}
         />,

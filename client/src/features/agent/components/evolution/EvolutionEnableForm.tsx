@@ -47,7 +47,7 @@ export function EvolutionEnableForm({ project, onEnabled }: { project: Evolution
     <div data-testid="evolution-enable-form" style={{ maxWidth: 640, margin: '24px auto', padding: 24, border: '1px solid rgba(127,127,127,0.2)', borderRadius: 12 }}>
       <Typography.Title level={4} style={{ marginTop: 0 }}>
         <Rocket size={20} style={{ marginRight: 8, verticalAlign: -3 }} />
-        开启「{project.name}」的项目进化
+        开启「{project.name}」的赛博包工头
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ fontSize: 13 }}>
         负责人 Agent 会先认识项目（读代码、建 OVERVIEW / CAPABILITIES / ROADMAP），然后按你设定的倾向自主探索机会、形成提案、把需要你拍板的事交给你。

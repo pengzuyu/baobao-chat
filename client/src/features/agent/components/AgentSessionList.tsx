@@ -474,7 +474,7 @@ function SessionRowLabel({
         <Tag
           color="purple"
           style={{ marginInlineEnd: 0, fontSize: 10, lineHeight: '16px', paddingInline: 4, flexShrink: 0 }}
-          title="项目进化 · 事项对话（该事项唯一的会话）"
+          title="赛博包工头 · 事项对话（该事项唯一的会话）"
           data-testid={`session-issue-tag-${s.id}`}
         >
           事项{s.issueId ? ` ${s.issueId}` : ''}

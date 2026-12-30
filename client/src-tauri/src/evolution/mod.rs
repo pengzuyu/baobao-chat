@@ -1254,7 +1254,7 @@ impl Runtime {
                 self.interrupt_reason
                     .lock()
                     .unwrap()
-                    .insert(sid.clone(), "用户关闭了项目进化".into());
+                    .insert(sid.clone(), "用户关闭了赛博包工头".into());
                 let _ = host.fire("session.interrupt", json!({ "sessionId": sid }));
             }
             self.settle(workspace_id);
@@ -1360,7 +1360,7 @@ impl Runtime {
                 self.interrupt_reason
                     .lock()
                     .unwrap()
-                    .insert(sid.clone(), "用户暂停了项目进化".into());
+                    .insert(sid.clone(), "用户暂停了赛博包工头".into());
                 let _ = host.fire("session.interrupt", json!({ "sessionId": sid }));
             }
             self.settle(workspace_id);

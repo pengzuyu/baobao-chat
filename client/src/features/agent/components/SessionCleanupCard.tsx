@@ -172,7 +172,7 @@ export function SessionCleanupCard() {
     >
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         很久没有活动的会话基本不会再打开，却一直占着本地数据库。下面列出超过所选天数未活动的会话——勾选确认后从本地删除，
-        并把空出的磁盘空间还给文件系统。删除不可恢复；项目进化的内部会话不在此列。
+        并把空出的磁盘空间还给文件系统。删除不可恢复；赛博包工头的内部会话不在此列。
       </Typography.Text>
 
       <Flex align="center" justify="space-between" wrap gap={8} style={{ marginTop: 10 }}>

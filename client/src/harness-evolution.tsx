@@ -568,7 +568,7 @@ function Harness() {
       await waitFor(() => callsOf('evolution_list').length >= 1);
       check('S1a evolution_list 调用', callsOf('evolution_list').length >= 1);
       const navTexts = [...document.querySelectorAll('.ant-menu-horizontal .ant-menu-title-content')].map((e) => e.textContent ?? '');
-      check('S1b 二级导航含「项目进化实验」', navTexts.some((t) => t.includes('项目进化') && t.includes('实验')), navTexts);
+      check('S1b 二级导航含「赛博包工头实验」', navTexts.some((t) => t.includes('赛博包工头') && t.includes('实验')), navTexts);
       await waitFor(() => document.querySelector('.ant-menu-horizontal .ant-badge-count') !== null, 4000);
       const badge = document.querySelector('.ant-menu-horizontal .ant-badge-count')?.textContent;
       check('S1c 角标=待决策 2 + 待定夺提案 1 = 3', badge?.trim() === '3', badge);

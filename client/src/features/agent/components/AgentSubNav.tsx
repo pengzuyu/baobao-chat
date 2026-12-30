@@ -23,7 +23,7 @@ import { ensureEvolutionEventSubscription, useEvolutionStore, usePendingAttentio
 
 const TABS = [
   { to: '/agent', icon: Bot, label: '工作台' },
-  { to: '/agent/evolution', icon: Orbit, label: '项目进化' },
+  { to: '/agent/evolution', icon: Orbit, label: '赛博包工头' },
   { to: '/agent/schedules', icon: CalendarClock, label: '定时任务' },
   { to: '/agent/plugins', icon: Puzzle, label: '插件' },
   { to: '/agent/settings', icon: SlidersHorizontal, label: 'Agent 设置' },
