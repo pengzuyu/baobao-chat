@@ -65,7 +65,12 @@ type Storage struct {
 	accessTTL     time.Duration
 	refreshTTL    time.Duration
 	sessionTTL    time.Duration
+	audit         AuditFn // 管理写操作审计回调（SetAudit 注入；nil=不落审计）
 }
+
+// AuditFn 审计回调（main 注入 adminSvc.RecordAudit，落 admin_audit_action；
+// integration 域 Options.Audit 同款 best-effort 口径——失败不影响业务）
+type AuditFn func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error
 
 func newStorage(db *pgxpool.Pool, auth *authservice.Service, key *ecdsa.PrivateKey, defaultTenant int64, org DeptReader) *Storage {
 	return &Storage{

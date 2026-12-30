@@ -318,4 +318,63 @@ func TestPGOIDCStorageSmoke(t *testing.T) {
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/oauth2/logged-out" {
 		t.Fatalf("默认落点应为已登出页: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
+
+	// ⑪ 删除应用（硬删+级联）：建第三个应用→走完授权/首签→删→五表 0 行、client 不可读、
+	// refresh 失效、审计恰一行、重复删报「客户端不存在」
+	var auditCalls []string
+	var auditDetail map[string]any
+	mod.SetAudit(func(ctx context.Context, tenantID int64, operatorID, action, target string, detail map[string]any) error {
+		auditCalls = append(auditCalls, action+" "+target)
+		auditDetail = detail
+		return nil
+	})
+	req3 := httptest.NewRequest("DELETE", "/api/v1/admin/oidc/clients/0", nil)
+	c3, err := st.createClient(req3, "pgsmoke-oidc-"+sfx+"-del",
+		[]string{"http://localhost:18080/cb3"}, []string{"openid", "offline_access"}, uid)
+	if err != nil {
+		t.Fatalf("createClient#3: %v", err)
+	}
+	arD, err := st.CreateAuthRequest(ctx, &oidc.AuthRequest{
+		ClientID: c3.ClientID, RedirectURI: "http://localhost:18080/cb3",
+		Scopes: oidc.SpaceDelimitedArray{"openid", "offline_access"},
+	}, uid)
+	if err != nil {
+		t.Fatalf("CreateAuthRequest#3: %v", err)
+	}
+	if err := st.completeAuthRequest(ctx, arD.GetID(), uid, []string{"pwd"}); err != nil {
+		t.Fatalf("completeAuthRequest#3: %v", err)
+	}
+	arD2, err := st.AuthRequestByID(ctx, arD.GetID())
+	if err != nil {
+		t.Fatalf("AuthRequestByID#3: %v", err)
+	}
+	_, refreshD, _, err := st.CreateAccessAndRefreshTokens(ctx, arD2.(*authRequest), "")
+	if err != nil || refreshD == "" {
+		t.Fatalf("首签#3: %v refresh=%q", err, refreshD)
+	}
+	if err := st.deleteClient(req3, c3.ID, uid); err != nil {
+		t.Fatalf("deleteClient: %v", err)
+	}
+	if _, err := st.GetClientByClientID(ctx, c3.ClientID); err == nil {
+		t.Fatal("删除后 GetClientByClientID 应报错")
+	}
+	for _, table := range []string{"oidc_auth_request", "oidc_grant", "oidc_refresh_token", "oidc_access_token"} {
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+table+` WHERE tenant_id=1 AND client_id=$1`,
+			c3.ClientID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("删除后 %s 应 0 行: %v %d", table, err, n)
+		}
+	}
+	if _, err := st.TokenRequestByRefreshToken(ctx, refreshD); err == nil {
+		t.Fatal("删除后 refresh 应已失效")
+	}
+	if len(auditCalls) != 1 || auditCalls[0] != "oidc.client.delete app#pgsmoke-oidc-"+sfx+"-del" {
+		t.Fatalf("审计应恰一行 oidc.client.delete: %v", auditCalls)
+	}
+	if auditDetail["client_id"] != c3.ClientID {
+		t.Fatalf("审计 detail 应带 client_id: %v", auditDetail)
+	}
+	if err := st.deleteClient(req3, c3.ID, uid); err == nil {
+		t.Fatal("重复删除应报「客户端不存在」")
+	}
 }

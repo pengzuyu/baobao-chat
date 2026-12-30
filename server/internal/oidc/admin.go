@@ -102,3 +102,22 @@ func (m *Module) HandleClientsUpdate() http.HandlerFunc {
 		httpx.OK(w, r, updated)
 	}
 }
+
+// HandleClientsDelete DELETE /api/v1/admin/oidc/clients/{id}
+// （硬删：级联清授权请求/授权记录/refresh/access，审计一行 oidc.client.delete；
+// 删除后应用立即无法登录，不可恢复——与「停用」的区别见 deleteClient 注释）
+func (m *Module) HandleClientsDelete() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+		if err != nil || id <= 0 {
+			httpx.Fail(w, r, errors.New("id 非法"))
+			return
+		}
+		uid := httpx.Claims(r.Context()).Subject
+		if err := m.storage.deleteClient(r, id, uid); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
+		httpx.OK(w, r, map[string]bool{"ok": true})
+	}
+}

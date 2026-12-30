@@ -99,3 +99,8 @@ export async function apiAdminOidcClientUpdate(
 ): Promise<AdminOidcClient> {
   return http.patch<AdminOidcClient>(`/admin/oidc/clients/${id}`, body);
 }
+
+/** 删除（硬删+级联）：应用立即无法登录，全部用户授权与已签发令牌一并清除，不可恢复 */
+export async function apiAdminOidcClientDelete(id: number): Promise<void> {
+  await http.delete(`/admin/oidc/clients/${id}`);
+}

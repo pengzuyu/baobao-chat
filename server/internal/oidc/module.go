@@ -107,6 +107,10 @@ func (m *Module) Handler() http.Handler {
 	return sub
 }
 
+// SetAudit 注入管理写操作审计回调（main 在管理路由段调用；adminSvc 装配于 OIDC
+// 模块构造之后，故走 setter 而非 New 参数——与 integration 域 Options.Audit 同一时序）
+func (m *Module) SetAudit(fn AuditFn) { m.storage.audit = fn }
+
 // ── oidc_client CRUD 存储（admin 面）─────────────────────────────────────────
 
 // createClient 建应用（createdBy=操作者 uid uuid 串直通；oidc_client.created_by 已切 uuid）
@@ -224,4 +228,40 @@ func (s *Storage) updateClient(r *http.Request, id int64, name string, redirectU
 	_ = json.Unmarshal(scopesB, &dto.Scopes)
 	dto.CreatedAt = created.Format(time.RFC3339)
 	return &dto, nil
+}
+
+// deleteClient 删除（硬删+级联）：单事务删 oidc_client 主行 + 该 client_id 的授权请求/
+// 授权记录/refresh/access 四表关联行（六表间无外键，必须显式级联——只删主行会留孤儿
+// 数据，且用户侧「已授权应用」LEFT JOIN 主行取应用名，会显无名脏行）。删除后应用立即
+// 无法登录、全部用户授权与已签发令牌清除，不可恢复；client_id 随机生成不复用，无撞键
+// 问题。与停用（setClientStatus）同范围但真删。
+func (s *Storage) deleteClient(r *http.Request, id int64, operatorID string) error {
+	ctx := r.Context()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var clientID, name string
+	if err := tx.QueryRow(ctx, `DELETE FROM oidc_client WHERE id=$1 AND tenant_id=$2 RETURNING client_id, name`,
+		id, s.defaultTenant).Scan(&clientID, &name); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("客户端不存在")
+		}
+		return err
+	}
+	for _, table := range []string{"oidc_auth_request", "oidc_grant", "oidc_refresh_token", "oidc_access_token"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+table+` WHERE tenant_id=$1 AND client_id=$2`, s.defaultTenant, clientID); err != nil {
+			return fmt.Errorf("oidc: 清理 %s: %w", table, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	// 审计 best-effort（同 integration 域口径：失败不影响删除结果）
+	if s.audit != nil {
+		_ = s.audit(ctx, s.defaultTenant, operatorID, "oidc.client.delete", "app#"+name,
+			map[string]any{"id": id, "client_id": clientID})
+	}
+	return nil
 }

@@ -1305,10 +1305,12 @@ func main() {
 	mux.Handle("GET /api/v1/admin/users", requirePerm("admin:user:manage")(handleAdminUsers(adminSvc)))
 	// OIDC 客户端注册（D28 批次 Q1：生态应用 RP 凭证；一期只开 public client=PKCE-only）
 	if oidcMod != nil {
+		oidcMod.SetAudit(adminSvc.RecordAudit) // 管理写操作入 admin_audit_action（刪除等不可逆动作）
 		mux.Handle("POST /api/v1/admin/oidc/clients", requirePerm("admin:app:publish")(oidcMod.HandleClientsCreate()))
 		mux.Handle("GET /api/v1/admin/oidc/clients", requirePerm("admin:app:publish")(oidcMod.HandleClientsList()))
 		mux.Handle("PATCH /api/v1/admin/oidc/clients/status", requirePerm("admin:app:publish")(oidcMod.HandleClientsStatus()))
 		mux.Handle("PATCH /api/v1/admin/oidc/clients/{id}", requirePerm("admin:app:publish")(oidcMod.HandleClientsUpdate()))
+		mux.Handle("DELETE /api/v1/admin/oidc/clients/{id}", requirePerm("admin:app:publish")(oidcMod.HandleClientsDelete()))
 	}
 	mux.Handle("PATCH /api/v1/admin/users/{id}", requirePerm("admin:user:manage")(handleAdminUserPatch(adminSvc)))
 	mux.Handle("POST /api/v1/admin/users/{id}/disable", requirePerm("admin:user:manage")(handleAdminUserStatus(adminSvc, orgapi.UserStatusDisabled)))

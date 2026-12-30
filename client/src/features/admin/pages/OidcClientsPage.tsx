@@ -1,18 +1,20 @@
 /**
  * 管理后台 · 登录接入（D28 批3/Q3）：OIDC 客户端（RP）凭证管理。
  * 一期只开 public client（PKCE-only）——client_id 服务端生成即下发；
- * redirect_uris 精确匹配白名单；禁用=拒新授权（存量靠过期收敛）。
+ * redirect_uris 精确匹配白名单；禁用=拒新授权+即时吊销存量凭证。
  * 2026-11-25：scope 白名单改勾选组+说明（管理员可读）、创建成功态展示
  * client_id 可复制、补编辑（PATCH {id}：name/回调/scope 全量覆盖，client_id 恒定）。
  * 2026-11-26：列表 client_id 缺省打码——逐行眼睛切换显示/隐藏，复制按钮前置（隐藏态也可复制）。
+ * 2026-12-31：补删除（DELETE {id}：硬删+级联清授权/令牌，不可恢复，带 Popconfirm 二次确认）。
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { Button, Checkbox, Form, Input, Modal, Space, Switch, Table, Tag, Tooltip, Typography, message } from 'antd';
+import { Button, Checkbox, Form, Input, Modal, Popconfirm, Space, Switch, Table, Tag, Tooltip, Typography, message } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { Check, Copy, Eye, EyeOff } from 'lucide-react';
 import {
   apiAdminOidcClientCreate,
+  apiAdminOidcClientDelete,
   apiAdminOidcClients,
   apiAdminOidcClientStatus,
   apiAdminOidcClientUpdate,
@@ -135,6 +137,16 @@ export function OidcClientsPage() {
     }
   };
 
+  const remove = async (c: AdminOidcClient) => {
+    try {
+      await apiAdminOidcClientDelete(c.id);
+      void message.success(`已删除「${c.name}」，该应用已无法登录`);
+      void load();
+    } catch {
+      // 信封错误已全局兜底
+    }
+  };
+
   const toggleReveal = (id: number) =>
     setRevealed((prev) => {
       const next = new Set(prev);
@@ -220,11 +232,25 @@ export function OidcClientsPage() {
     {
       title: '操作',
       key: 'ops',
-      width: 70,
+      width: 110,
       render: (_, c) => (
-        <Button size="small" variant="link" onClick={() => openEdit(c)}>
-          编辑
-        </Button>
+        <Space size={0}>
+          <Button size="small" variant="link" onClick={() => openEdit(c)}>
+            编辑
+          </Button>
+          <Popconfirm
+            title={`删除「${c.name}」接入？`}
+            description="应用立即无法登录，全部用户授权与已签发令牌一并清除，不可恢复。"
+            okText="删除"
+            okButtonProps={{ danger: true }}
+            cancelText="取消"
+            onConfirm={() => void remove(c)}
+          >
+            <Button size="small" variant="link" danger>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
       ),
     },
   ];
