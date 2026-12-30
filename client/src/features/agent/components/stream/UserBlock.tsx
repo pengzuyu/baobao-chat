@@ -15,7 +15,7 @@
 import { memo, useMemo, useRef, useState } from 'react';
 import { theme, Tooltip } from 'antd';
 import { useNavigate } from 'react-router-dom';
-import { Check, Copy, Pencil } from 'lucide-react';
+import { Check, Copy, Pencil, Bell } from 'lucide-react';
 import { AttachmentList } from '../../../../shared/attachments/components';
 import type { AttachmentMeta } from '../../../../shared/attachments';
 import type { StreamItem } from '../../store/agent';
@@ -95,6 +95,36 @@ export const UserBlock = memo(function UserBlock({
   };
   // 提问全文可能前置引用块（机器人模式引用提问）——剥离渲染为引用条，正文只显示问题
   const { quote, question } = useMemo(() => splitQuoteBlock(text), [text]);
+  // D61 v2（2026-12-30）：系统/外部注入（进化事项通知、D56 外部事件）不是用户发言——
+  // 左对齐系统通知卡渲染（非用户气泡，无复制/编辑/引用/排队 pill）：文本是事实指针
+  // （事项号/事项会话 id/交付），结论由助手取回后在回复里说
+  if (item?.source === 'external') {
+    return (
+      <div data-testid="agent-system-notice-row" style={{ display: 'flex', alignSelf: 'stretch' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 6,
+            marginTop: 8,
+            padding: '6px 12px',
+            borderRadius: token.borderRadiusLG,
+            border: `1px solid ${token.colorBorderSecondary}`,
+            background: token.colorFillQuaternary,
+            color: token.colorTextSecondary,
+            fontSize: token.fontSizeSM,
+            lineHeight: 1.7,
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-word',
+            minWidth: 0,
+          }}
+        >
+          <Bell size={13} aria-hidden style={{ marginTop: 4, flexShrink: 0, color: token.colorTextTertiary }} />
+          <div style={{ minWidth: 0 }}>{text}</div>
+        </div>
+      </div>
+    );
+  }
   /** 点击引用条：跳会话 + 定位（跨页定位经 store 交接，ChatPage 滚动 + 闪烁，
    *  同收藏页/搜索跳转同款机制）；已是本会话（聊天页内嵌区）时 navigate 同址无跳转，
    *  pendingLocate effect 照常消费定位 */

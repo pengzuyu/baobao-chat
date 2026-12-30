@@ -669,6 +669,12 @@ pub enum HistoryItem {
         /// 运行中补充指令标记（D49 steer；`user.steer` WAL 行投影）。缺省=普通提问
         #[serde(default, skip_serializing_if = "Option::is_none")]
         steer: Option<SteerMark>,
+        /// 消息来源（2026-12-30 D61 v2：`user.text` WAL 行的 source 投影——
+        /// external=系统/外部注入（进化事项通知、D56 外部事件），不是用户发的话。
+        /// 缺省（历史行/用户直发）=None=普通用户消息；前端按它渲染系统通知样式
+        /// 而非用户气泡，助手侧则一直靠场景段纪律区分）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     #[serde(rename = "assistant")]
     Assistant { text: String },

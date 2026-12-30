@@ -71,6 +71,9 @@ export type StreamItem =
        *  evolution_chat 的消息由壳排队（等本轮收口后起 chat 轮），壳回执 queued；
        *  会话转入 running 时清掉（气泡上「排队中」pill 随之消失） */
       queued?: boolean;
+      /** 消息来源（2026-12-30 D61 v2）：external=系统/外部注入（进化事项通知、D56
+       *  外部事件），非用户发言——渲染为系统通知行而非用户气泡 */
+      source?: string;
     }
   | { kind: 'agentText'; key: string; text: string; streaming: boolean }
   | { kind: 'reasoning'; key: string; text: string; streaming: boolean }
@@ -779,7 +782,7 @@ function voidPendingGates(list: StreamItem[]): StreamItem[] {
 function historyToStreamItem(sid: string, it: HistoryItem, i: number): StreamItem | null {
   switch (it.kind) {
     case 'user':
-      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls, steer: it.steer };
+      return { kind: 'user', key: `h-u${i}`, text: it.text, ts: it.ts ?? 0, turnDoneAt: it.turnDoneAt, attachments: it.attachments, llmCalls: it.llmCalls, steer: it.steer, source: it.source };
     // 补充指令丢弃提示（D49）：重开回放与直播 steer.event{dropped} 同文案单源
     case 'steerDropped':
       return { kind: 'system', key: `h-sd${i}`, text: steerDroppedHint(it.count) };
@@ -1154,6 +1157,7 @@ async function backfillTurnUserLine(sid: string): Promise<void> {
       // 补行后的继续由 stream.done 累加
       llmCalls: it.llmCalls,
       steer: it.steer,
+      source: it.source,
     }));
     return { streams: { ...s.streams, [sid]: [...list.slice(0, at), ...lines, ...list.slice(at)] } };
   });

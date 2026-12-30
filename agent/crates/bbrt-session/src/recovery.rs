@@ -640,6 +640,9 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                         attachments: wal_attachments(&payload),
                         llm_calls: None,
                         steer: None,
+                        // D61 v2（2026-12-30）：外部注入（进化事项通知/D56 外部事件）
+                        // 带 source=external——投影到历史供前端按系统通知样式渲染
+                        source: str_field("source"),
                     });
                 }
             }
@@ -657,6 +660,8 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                             seq: payload.get("seq").and_then(|x| x.as_u64()).unwrap_or(0),
                             state: None,
                         }),
+                        // 补充指令不是外部注入（用户自己发的），source 不投影
+                        source: None,
                     });
                 }
             }
@@ -842,7 +847,8 @@ pub fn wal_history(events: &[EventRow]) -> Vec<HistoryItem> {
                 if let Some(HistoryItem::User { turn_done_at, .. }) = items
                     .iter_mut()
                     .rev()
-                    .find(|it| matches!(it, HistoryItem::User { steer: None, .. }))
+                    .find(|it| matches!(it, HistoryItem::User { steer: None,
+                        source: None, .. }))
                 {
                     *turn_done_at = Some(ev.created_at);
                 }
@@ -958,6 +964,8 @@ pub fn wal_run_history(events: &[EventRow]) -> Vec<HistoryItem> {
                             attachments: vec![],
                             llm_calls: None,
                             steer: None,
+                            // 子 agent 任务书不是外部注入，source 不投影
+                            source: None,
                         });
                     }
                 }
@@ -1153,6 +1161,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: Some(1),
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -1488,6 +1497,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: Some(1),
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Reasoning {
                     text: "先 grep error 再看时间线".into()
@@ -1581,6 +1591,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Error {
                     code: 8011,
@@ -1632,6 +1643,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::TurnLimit { steps: 200 },
             ]
@@ -1673,6 +1685,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Compaction {
                     freed_tokens: 12_300,
@@ -1983,6 +1996,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: Some(1),
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Assistant {
                     text: "先看目录".into()
@@ -2016,6 +2030,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::TurnInterrupted,
             ]
@@ -2052,6 +2067,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: Some(2),
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c9".into(),
@@ -2095,6 +2111,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c2".into(),
@@ -2170,6 +2187,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Tool {
                     call_id: "c1".into(),
@@ -2297,6 +2315,7 @@ mod history_tests {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+                        source: None,
                 },
                 HistoryItem::Error {
                     code: 8011,

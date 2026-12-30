@@ -167,6 +167,10 @@ export type HistoryItem =
        *  seq=会话内单调序号；state=injected 已注入当前回答 / dropped 未处理（停止或
        *  出错收口时仍在队列）。缺省=尚未注入（旧 WAL/事件未到） */
       steer?: { seq: number; state?: 'injected' | 'dropped' };
+      /** 消息来源（2026-12-30 D61 v2：user.text 行 source 投影）——external=系统/
+       *  外部注入（进化事项通知、D56 外部事件），非用户发言：渲染为系统通知行而非
+       *  用户气泡；缺省=普通用户消息 */
+      source?: string;
     }
   /** 补充指令被丢弃（steer.dropped 行投影；D49）：紧跟在对应的补充 user 项之后，
    *  客户端按 count 渲染「N 条补充指令未处理」系统行（与直播 steer.event 同文案单源） */

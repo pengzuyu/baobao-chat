@@ -309,7 +309,7 @@ pub(crate) fn first_message(
         // D61 B1（2026-12-29）：转述是义务不是可选——结论必须回到对话（答案必回家）；
         // 旧文案「按情况决定…或什么都不做」废弃（不得静默收尾）
         "issue_done" | "issue_blocked" | "issue_failed" => format!(
-            "{}\n\n（这是系统在事项收尾/卡住时发的动态通知，不是用户发的话：必须把结论用用户能懂的话带回对话——结论、证据锚点（file:line）、下一步，一段说清；有待决则指路对应的决策卡（「需要你决定」区）；不得静默收尾。不调 evolution_finish_round。）",
+            "{}\n\n（系统自动通知，不是用户发的话——通知只带事实指针，结论你自己去取：project_snapshot 看卡面与时间线，要细节用 session_search 按上面的事项会话 id 找收口报告。取到后带回对话：用户在等的（source=user、调查/修复类）完整说结论、证据锚点与下一步；自主来源一行带过；要拍板则指路决策卡（「需要你决定」区）。不得静默收尾。不调 evolution_finish_round。）",
             user_text.unwrap_or("").trim()
         ),
         "patrol" => format!(
@@ -1007,6 +1007,16 @@ impl Runtime {
                 break;
             }
             if !p.enabled || p.status == "running" || p.status == "paused" {
+                continue;
+            }
+            // 2026-12-30 用户口径（参照 Orca 完成通知 + 单助手会话适配）：助手 5 分钟
+            // 内有轮活动（在跑或刚收口）就不插通知——让它先专心做一件事；通知在队里等
+            let busy_recently = p
+                .last_round
+                .as_ref()
+                .map(|lr| now.saturating_sub(lr.at) < 5 * 60_000)
+                .unwrap_or(false);
+            if busy_recently {
                 continue;
             }
             let Some(dir) = self.store.project_dir_of(&p.workspace_id) else {
@@ -4320,9 +4330,12 @@ mod tests {
             240,
         );
         assert!(done.starts_with("【事项动态】I-1 登录 · 已完成"));
-        assert!(done.contains("必须把结论用用户能懂的话带回对话"));
-        assert!(done.contains("证据锚点") && done.contains("不得静默收尾"));
-        assert!(done.contains("指路对应的决策卡"));
+        // D61 v2（2026-12-30 参照 Orca）：尾注改「事实指针→自己去取结论→分档转述」
+        assert!(done.contains("通知只带事实指针"));
+        assert!(done.contains("结论你自己去取"));
+        assert!(done.contains("project_snapshot") && done.contains("session_search"));
+        assert!(done.contains("完整说结论") && done.contains("一行带过"));
+        assert!(done.contains("不得静默收尾"));
         assert!(
             !done.contains("或什么都不做"),
             "D61：旧「按情况决定…或什么都不做」废弃"

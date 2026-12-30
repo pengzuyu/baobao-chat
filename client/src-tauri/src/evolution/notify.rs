@@ -290,15 +290,23 @@ pub fn asked_in_chat(issue: &Value) -> bool {
 /// - 刚卡住（`issue_blocked`）→ 偏差，恒入队（不管来源）
 /// - 阶段跃迁（非收尾/卡住落点）→ `issue_milestone`（仅跃迁；同一阶段再判不入队）
 ///
-/// 幂等沿用 entered_kind 的「再判到相同落点不入队」——重试/重复判定不会重复入队
+/// 幂等沿用 entered_kind 的「再判到相同落点不入队」——重试/重复判定不会重复入队。
+/// D61 v2（2026-12-30 参照 Orca + 用户拍板）：**终态必达**——done 恒入队（判定层
+/// 不猜来源，askedInChat 降级为转述分档的提示元数据，不再门控路由）；blocked/
+/// needs_card 既有恒入队不变。里程碑仅在阶段跃迁且事项已静默 ≥30 分钟时入队
+/// （短事项只发完成，防「转入实施+完成」双发刷屏）。
 pub fn route_kind(old: &Value, new: &Value) -> Option<&'static str> {
     match entered_kind(old, new) {
-        Some(KIND_DONE) if !asked_in_chat(old) => None,
         Some(kind) => Some(kind),
         None => {
             let from = old["stage"].as_str().unwrap_or("");
             let to = new["stage"].as_str().unwrap_or("");
-            if !from.is_empty() && from != to {
+            let quiet = new["updatedAt"].as_i64().unwrap_or(0)
+                - old["updatedAt"].as_i64().unwrap_or(0);
+            if !from.is_empty()
+                && from != to
+                && quiet >= MILESTONE_MIN_QUIET_MS
+            {
                 Some(KIND_MILESTONE)
             } else {
                 None
@@ -306,6 +314,9 @@ pub fn route_kind(old: &Value, new: &Value) -> Option<&'static str> {
         }
     }
 }
+
+/// 里程碑最小静默时长：阶段跃迁前事项至少 30 分钟没动静才值得发一条心跳
+pub const MILESTONE_MIN_QUIET_MS: i64 = 30 * 60_000;
 
 /// D61 B4 产物段：事项关联任务（links.taskIds）的 `results/<taskId>.json[.consumed]`
 /// 里登记的 artifacts（分支/报告路径，给想深入的人）。读不到/没有 → 空表
@@ -341,12 +352,16 @@ pub fn collect_artifacts(dir: &Path, issue: &Value) -> Vec<String> {
 ///   报告信息则列，否则「见事项详情」）；其余部分沿用 v8 模板
 /// - `issue_milestone`：D61 B2 一行模板「【里程碑】… · 阶段：A → B」
 /// - `issue_failed` / `issue_needs_card`：沿 v8 原样
+/// D61 v2（2026-12-30 用户拍板「参考 Orca」）：通知只带**事实指针**——事项号、
+/// 事项会话 id、交付物（分支/产物文件）；**不带结论正文**。结论由负责人自己去取
+/// （project_snapshot 看卡面与时间线 / 会话可回看全文），取到再按转述纪律带回对话
+/// ——防通知体膨胀 + 防二手结论（转述的一定是取来的一手结论）。
 pub fn notice_text(
     kind: &str,
     issue: &Value,
     from_stage: &str,
     reason: &str,
-    evidence: &[String],
+    session_id: &str,
     artifacts: &[String],
 ) -> String {
     let id = issue["id"].as_str().unwrap_or("");
@@ -372,11 +387,13 @@ pub fn notice_text(
         _ => "事项动态",
     };
     let mut out = format!("【事项动态】{id} {title} · {label}\n");
+    if !session_id.is_empty() {
+        out.push_str(&format!("事项会话：{session_id}\n"));
+    }
     if kind == KIND_FAILED {
         let why = reason.trim();
         out.push_str(&format!(
-            "阶段：{}（卡面未动）\n原因：判定连续两次没给出结论{}\n",
-            stage_cn(stage),
+            "原因：判定连续两次没给出结论{}\n",
             if why.is_empty() {
                 String::new()
             } else {
@@ -390,26 +407,11 @@ pub fn notice_text(
         stage_cn(from_stage),
         stage_cn(stage)
     ));
-    let summary = issue["summary"].as_str().unwrap_or("").trim();
-    if !summary.is_empty() {
-        out.push_str(&format!("结论：{summary}\n"));
-    }
-    // D61 B4 证据段：判定 JSON 的可选 evidence（缺省跳行；仅收尾/卡住两种结论消息带）
-    if matches!(kind, KIND_DONE | KIND_BLOCKED) && !evidence.is_empty() {
-        let capped: Vec<&str> = evidence.iter().map(String::as_str).take(5).collect();
-        out.push_str(&format!("证据：{}\n", capped.join("；")));
-    }
-    let next = issue["nextStep"].as_str().unwrap_or("").trim();
-    if !next.is_empty() && !matches!(stage, "done" | "cancelled" | "rolled_back") {
-        out.push_str(&format!("下一步：{next}\n"));
-    }
-    // D61 B4 产物段：有分支/报告信息则列，否则指路事项详情（仅收尾/卡住两种结论消息带）
+    // 交付物：事实指针（分支按事项固定规则 issue/<id>；产物文件来自任务结果）
     if matches!(kind, KIND_DONE | KIND_BLOCKED) {
-        if artifacts.is_empty() {
-            out.push_str("产物：见事项详情\n");
-        } else {
-            out.push_str(&format!("产物：{}\n", artifacts.join("；")));
-        }
+        let mut items: Vec<String> = vec![format!("分支 issue/{id}")];
+        items.extend(artifacts.iter().cloned());
+        out.push_str(&format!("交付：{}\n", items.join("；")));
     }
     if kind == KIND_NEEDS_CARD {
         out.push_str(
@@ -450,7 +452,7 @@ mod tests {
             &card("reviewing", "none", "waiting_decision"),
             "reviewing",
             "",
-            &[],
+            "sess_issue_9",
             &[],
         );
         assert!(m.contains("等你决定（还缺一张决策卡）"), "{m}");
@@ -458,6 +460,7 @@ mod tests {
             m.contains("没有建决策卡") && m.contains("不会自己往下跑"),
             "{m}"
         );
+        assert!(m.contains("事项会话：sess_issue_9"), "{m}");
         assert!(NOTICE_TRIGGERS.contains(&KIND_NEEDS_CARD));
     }
 
@@ -579,91 +582,85 @@ mod tests {
 
     #[test]
     fn text_shape_done_and_blocked_and_failed() {
+        // D61 v2：事实指针模板——不携带结论/证据/下一步正文（助手自己取），带会话与交付
         let done = notice_text(
             KIND_DONE,
             &card("done", "completed", "done"),
             "verifying",
             "",
-            &[],
+            "sess_i7",
             &[],
         );
         assert!(done.starts_with("【事项动态】I-007 登录超时 · 已完成"));
+        assert!(done.contains("事项会话：sess_i7"));
         assert!(done.contains("阶段：验证中 → 已完成（completed）"));
-        assert!(done.contains("结论：token 刷新同步锁改成异步"));
-        assert!(!done.contains("下一步")); // 终态不带下一步
+        assert!(done.contains("交付：分支 issue/I-007"));
+        assert!(
+            !done.contains("结论：") && !done.contains("证据：") && !done.contains("下一步"),
+            "结论由助手自己去取，通知只带事实：{done}"
+        );
         let blocked = notice_text(
             KIND_BLOCKED,
             &card("blocked", "blocked", "blocked"),
             "implementing",
             "",
-            &[],
+            "sess_i7",
             &[],
         );
         assert!(blocked.starts_with("【事项动态】I-007 登录超时 · 卡住了"));
-        assert!(blocked.contains("下一步：跑 e2e"));
+        assert!(blocked.contains("交付：分支 issue/I-007"));
+        assert!(!blocked.contains("下一步：跑 e2e"), "事实指针不带下一步正文");
         let failed = notice_text(
             KIND_FAILED,
             &card("retrying", "none", "idle"),
             "",
             "超时",
-            &[],
+            "sess_i7",
             &[],
         );
         assert!(failed.starts_with("【事项动态】I-007 登录超时 · 判定反复失败"));
         assert!(failed.contains("最近一次：超时"));
     }
 
-    /// 2026-12-29 D61 B3：入队路由——收尾按「人在等」、卡住恒入队、阶段跃迁→里程碑
+    /// D61 v2（2026-12-30 参照 Orca + 用户拍板）：终态必达——done 恒入队（不问来源，
+    /// askedInChat 降级为转述分档提示）；卡住/缺卡恒入队；里程碑=阶段跃迁且静默≥30 分钟
     #[test]
-    fn route_kind_gates_done_by_origin_and_milestones_on_transition() {
-        // 阶段跃迁（非收尾/卡住落点）→ 里程碑；同一阶段再判 → 不入队
+    fn route_kind_done_always_and_milestone_needs_quiet() {
+        let mut fast = card("investigating", "none", "idle");
+        fast["updatedAt"] = json!(1000);
+        let mut fast2 = card("implementing", "none", "idle");
+        fast2["updatedAt"] = json!(1100); // 100 秒就跃迁——短事项不发里程碑（完成时一次说清）
+        assert_eq!(route_kind(&fast, &fast2), None);
+        let mut slow = card("investigating", "none", "idle");
+        slow["updatedAt"] = json!(1000);
+        let mut slow2 = card("implementing", "none", "idle");
+        slow2["updatedAt"] = json!(1000 + 30 * 60_000 + 1); // 静默 30 分钟后跃迁 → 心跳值得一条
+        assert_eq!(route_kind(&slow, &slow2), Some(KIND_MILESTONE));
+        // 同一阶段再判 → 不入队
+        let mut again = card("implementing", "none", "idle");
+        again["updatedAt"] = json!(2000);
+        assert_eq!(route_kind(&slow2, &again), None);
+        // done 恒入队：自主来源（无 askedInChat）也必达——详略后置到转述分档
+        let mut quiet_done = card("done", "completed", "done");
+        quiet_done["updatedAt"] = json!(3000);
         assert_eq!(
-            route_kind(
-                &card("investigating", "none", "idle"),
-                &card("implementing", "none", "idle")
-            ),
-            Some(KIND_MILESTONE)
+            route_kind(&card("verifying", "none", "idle"), &quiet_done),
+            Some(KIND_DONE)
         );
+        // 卡住是偏差——恒入队
         assert_eq!(
-            route_kind(
-                &card("implementing", "none", "idle"),
-                &card("implementing", "none", "idle")
-            ),
-            None
-        );
-        // 自主/巡检来源（无 askedInChat）成功收尾 → 不进对话流（卡面+时间线=环境态）
-        assert_eq!(
-            route_kind(
-                &card("verifying", "none", "idle"),
-                &card("done", "completed", "done")
-            ),
-            None
-        );
-        // 对话来源（askedInChat=true）成功收尾 → issue_done 必入队（可见+转述义务）
-        let mut asked = card("verifying", "none", "idle");
-        asked["askedInChat"] = json!(true);
-        let mut settled = card("done", "completed", "done");
-        settled["askedInChat"] = json!(true);
-        assert_eq!(route_kind(&asked, &settled), Some(KIND_DONE));
-        // 卡住是偏差——不管来源恒入队
-        let mut quiet = card("implementing", "none", "idle");
-        quiet["askedInChat"] = json!(false);
-        assert_eq!(
-            route_kind(&quiet, &card("blocked", "blocked", "blocked")),
+            route_kind(&card("implementing", "none", "idle"), &card("blocked", "blocked", "blocked")),
             Some(KIND_BLOCKED)
         );
         // 幂等：已收尾再判到同一收尾态 → 不重复入队（重试/重判不会二次进流）
         assert_eq!(
-            route_kind(
-                &card("done", "completed", "done"),
-                &card("done", "completed", "done")
-            ),
+            route_kind(&card("done", "completed", "done"), &card("done", "completed", "done")),
             None
         );
-        assert_eq!(route_kind(&asked, &settled), Some(KIND_DONE));
     }
 
     /// askedInChat 只读容错：camelCase 同 issues.json；缺 key/类型不对/非对象按 false
+    /// （D61 v2：不再门控路由，保留给转述分档与统计读）
     #[test]
     fn asked_in_chat_reads_camel_case_with_default_false() {
         let mut c = card("received", "none", "idle");
@@ -675,51 +672,52 @@ mod tests {
         assert!(!asked_in_chat(&Value::Null));
     }
 
-    /// 2026-12-29 D61 B4：四段模板——证据缺省跳行、产物回落「见事项详情」、有则列
+    /// D61 v2（2026-12-30 用户拍板）：通知=事实指针——会话 id 恒在（有则）、交付含
+    /// 分支与产物、结论/证据/下一步一律不带（助手自己取）
     #[test]
-    fn text_shape_four_sections_evidence_and_artifacts() {
-        // 缺 evidence/artifacts：无证据行，产物指路事项详情
+    fn text_shape_facts_only_with_session_and_deliverables() {
+        // 无产物：交付只有分支（事实指针的最小形态）
         let bare = notice_text(
             KIND_DONE,
             &card("done", "completed", "done"),
             "verifying",
             "",
-            &[],
+            "sess_i7",
             &[],
         );
-        assert!(!bare.contains("证据"), "{bare}");
-        assert!(bare.contains("产物：见事项详情"), "{bare}");
-        // 带 evidence/artifacts：证据与产物各成段
+        assert!(bare.contains("事项会话：sess_i7"), "{bare}");
+        assert!(bare.contains("交付：分支 issue/I-007"), "{bare}");
+        // 有产物：分支 + 产物文件并列为交付
         let full = notice_text(
             KIND_DONE,
             &card("done", "completed", "done"),
             "verifying",
             "",
-            &["src/history.rs:88".into(), "cargo test 84 passed".into()],
-            &["branch evo/I-007".into()],
+            "sess_i7",
+            &["report.md".into()],
         );
         assert!(
-            full.contains("证据：src/history.rs:88；cargo test 84 passed"),
+            full.contains("交付：分支 issue/I-007；report.md"),
             "{full}"
         );
-        assert!(full.contains("产物：branch evo/I-007"), "{full}");
-        // 卡住也带证据/产物段；里程碑是一行模板（不带四段）
-        let blocked = notice_text(
-            KIND_BLOCKED,
-            &card("blocked", "failed", "blocked"),
-            "implementing",
+        // 无会话登记（未建会话的卡）：跳过会话行，其余事实照给
+        let no_sess = notice_text(
+            KIND_DONE,
+            &card("done", "completed", "done"),
+            "verifying",
             "",
-            &["e2e 3 red".into()],
+            "",
             &[],
         );
-        assert!(blocked.contains("证据：e2e 3 red"), "{blocked}");
-        assert!(blocked.contains("产物：见事项详情"), "{blocked}");
+        assert!(!no_sess.contains("事项会话："), "{no_sess}");
+        assert!(no_sess.contains("交付：分支 issue/I-007"), "{no_sess}");
+        // 里程碑仍是一行模板（不带事实段）
         let ms = notice_text(
             KIND_MILESTONE,
             &card("verifying", "none", "idle"),
             "implementing",
             "",
-            &["不应出现".into()],
+            "sess_i7",
             &["不应出现".into()],
         );
         assert_eq!(ms, "【里程碑】I-007 登录超时 · 阶段：实施中 → 验证中");

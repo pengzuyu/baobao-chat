@@ -388,7 +388,7 @@ const TIMELINE_BY_ISSUE: Record<string, { at: number; kind: string; text: string
 
 /** D61 专用常驻会话 s-d61 的 fake WAL（剧本轮次往这里推 user 行：里程碑/事项动态通知；
  *  起轮时由 store 的 backfillTurnUserLine 按行数对账落流——与真壳 notify 轮同一路径） */
-const D61_HISTORY: { kind: 'user' | 'assistant'; text: string; ts: number }[] = [
+const D61_HISTORY: { kind: 'user' | 'assistant'; text: string; ts: number; source?: string }[] = [
   { kind: 'user', text: '先看下项目现状，别急着动手', ts: NOW - 900_000 },
   { kind: 'assistant', text: '已看完：两条历史事项都在推进，暂无阻塞。', ts: NOW - 890_000 },
 ];
@@ -1415,9 +1415,10 @@ function Harness() {
       };
       const d61RoundStart = () => emit('agent://event', { type: 'session.state', session_id: 's-d61', state: 'running' });
       const d61RoundEnd = () => emit('agent://event', { type: 'session.state', session_id: 's-d61', state: 'idle' });
-      /** 外部驱动轮（里程碑/事项动态）：notify 文本落 fake WAL，起轮按行数对账落流 */
+      /** 外部驱动轮（里程碑/事项动态）：notify 文本落 fake WAL（带 source=external，
+       *  D61 v2 起系统注入渲染为系统通知行而非用户气泡），起轮按行数对账落流 */
       const d61PushNotice = async (text: string, marker: string) => {
-        D61_HISTORY.push({ kind: 'user', text, ts: Date.now() });
+        D61_HISTORY.push({ kind: 'user', text, ts: Date.now(), source: 'external' });
         d61RoundStart();
         await waitFor(() => d61Body().includes(marker), 6000);
       };
@@ -1564,7 +1565,7 @@ function Harness() {
       await waitFor(() => issueText('evolution-issue-live-I-101').includes('处理中'), SLOW_MS);
       await waitFor(() => d61Body().includes('开始改造登录模块。'), 4000);
       check('F4b 消息流只多两条里程碑行（✗ 同阶段进度不进流）', d61Body().split('【里程碑】').length - 1 === 2, d61Body().split('【里程碑】').length - 1);
-      check('F4c 里程碑以用户消息形态进对话流（✗ 不是系统通知形态）', [...document.querySelectorAll('[data-testid="agent-user-row"]')].some((r) => (r.textContent ?? '').includes('【里程碑】I-101')));
+      check('F4c 里程碑以系统通知行进对话流（D61 v2：source=external 非用户气泡）', [...document.querySelectorAll('[data-testid="agent-system-notice-row"]')].some((r) => (r.textContent ?? '').includes('【里程碑】I-101')));
       check('F4d 每条里程碑后助手一句话确认', d61Body().includes('方案定了，开始改造。') && d61Body().includes('开始改造登录模块。'));
       check('F4e 非跃迁进度不进对话流（✗ 无「第 18 步」逐步直播）', !d61Body().includes('第 18 步') && !d61Body().includes('跑集成测试'));
       const f4fOk = await openIssueDetail('I-101');
@@ -1587,9 +1588,9 @@ function Harness() {
       check('F6a 中途问进展：回答来自状态卡（标题/阶段/步数/最近动作）', d61Body().includes('「登录改手机号」') && d61Body().includes('第 18 步') && d61Body().includes('跑集成测试'));
       check('F6b 问进展不打扰在跑的活（✗ 实时徽标不变、零建卡）', issueText('evolution-issue-live-I-101').includes('处理中') && d61Rows() === rowsF6, { live: issueText('evolution-issue-live-I-101'), rows: d61Rows() });
 
-      // ── F5 结论回投：收尾动态 + 助手转述（✗ 收尾必有回复——不得静默）
-      // I-101 收尾（真实壳=判定回填 + notify 按 askedInChat 入队 issue_done；notice 文案=
-      // notify.rs notice_text 四段模板——终态不带「下一步」段，该段由助手转述补）
+      // ── F5 结论回投：事实指针通知 + 助手取结论转述（✗ 收尾必有回复——不得静默）
+      // I-101 收尾（真实壳=判定回填 + notify 恒入队 issue_done；D61 v2 起通知只带事实
+      // 指针——事项号/会话 id/交付，不带结论；结论由助手取回后在回复里说）
       const i101Done = D61_ISSUES.find((x) => x.id === 'I-101');
       if (i101Done) {
         i101Done.stage = 'done';
@@ -1601,7 +1602,7 @@ function Harness() {
         i101Done.updatedAt = Date.now();
       }
       await d61PushNotice(
-        '【事项动态】I-101 登录改手机号 · 已完成\n阶段：实施中 → 已完成（verified）\n结论：登录已改为手机号+验证码，主流程与找回流程都过了测试\n证据：client/src/features/auth/Login.tsx:214 主流程改手机号；tests/login.spec.ts 找回流程用例\n产物：分支 login-phone',
+        '【事项动态】I-101 登录改手机号 · 已完成\n事项会话：sess_d61_101\n阶段：实施中 → 已完成（verified）\n交付：分支 issue/I-101；docs/login-report.md',
         '【事项动态】I-101',
       );
       d61Reply('登录改手机号完成了：主流程与找回流程都过了测试（通过 214/失败 0），改动在分支 login-phone 上。建议合入；要合的话说一声。');
@@ -1610,12 +1611,12 @@ function Harness() {
       await waitFor(() => d61Body().includes('建议合入'), 4000);
       const f5Body = d61Body();
       check(
-        'F5a 收尾动态以用户消息形态渲染（✗ 不是系统通知形态、无重复回显）',
-        (d61LastUserRow()?.textContent ?? '').includes('【事项动态】I-101') && f5Body.split('【事项动态】I-101').length - 1 === 1,
-        (d61LastUserRow()?.textContent ?? '').slice(0, 80),
+        'F5a 通知以系统通知行渲染（source=external——✗ 不是用户气泡、无重复回显）',
+        [...document.querySelectorAll('[data-testid="agent-system-notice-row"]')].some((r) => (r.textContent ?? '').includes('【事项动态】I-101')) && f5Body.split('【事项动态】I-101').length - 1 === 1,
+        (document.querySelector('[data-testid="agent-system-notice-row"]')?.textContent ?? '').slice(0, 80),
       );
-      check('F5b 结论四段渲染（阶段/结论/证据/产物）', f5Body.includes('已完成（verified）') && f5Body.includes('结论：登录已改为手机号+验证码') && f5Body.includes('证据：client/src/features/auth/Login.tsx:214') && f5Body.includes('产物：分支 login-phone'), f5Body.slice(-220));
-      check('F5c 收尾必有回复（✗ 无「或什么都不做」的静默轮）', d61AnswerFollowsLastUser() && (d61LastAnswer()?.textContent ?? '').includes('建议合入'), (d61LastAnswer()?.textContent ?? '').slice(0, 80));
+      check('F5b 通知只带事实指针（会话 id/交付——✗ 无结论/证据正文）', f5Body.includes('事项会话：sess_d61_101') && f5Body.includes('交付：分支 issue/I-101') && !f5Body.includes('结论：登录') && !f5Body.includes('证据：client/src/features/auth/Login.tsx'), f5Body.slice(-220));
+      check('F5c 结论在助手回复里、收尾必有回复（✗ 无静默轮）', d61AnswerFollowsLastUser() && (d61LastAnswer()?.textContent ?? '').includes('建议合入') && (d61LastAnswer()?.textContent ?? '').includes('214'), (d61LastAnswer()?.textContent ?? '').slice(0, 80));
       // 事项卡终态：I-101 移出「正在推进」、进「最近成果」（等事项重拉落地再取样）
       await waitFor(() => !(document.querySelector('[data-testid="evolution-zone-active"]')?.textContent ?? '').includes('I-101'), SLOW_MS);
       const f5Active = document.querySelector('[data-testid="evolution-zone-active"]')?.textContent ?? '';
@@ -1629,7 +1630,7 @@ function Harness() {
         !f5Active.includes('I-101') && doneZoneText().includes('I-101') && !!document.querySelector('[data-testid="evolution-issue-I-101"]')?.closest('[data-testid="evolution-zone-done"]'),
         f5Active.slice(0, 80),
       );
-      // 卡住（偏差恒达、恒入队）：issue_blocked 模板带全四段（含「下一步：」）
+      // 卡住（偏差恒达、恒入队）：同为事实指针形态，结论由助手取回转述
       const i102Blocked = D61_ISSUES.find((x) => x.id === 'I-102');
       if (i102Blocked) {
         i102Blocked.runState = 'blocked';
@@ -1638,16 +1639,16 @@ function Harness() {
         i102Blocked.updatedAt = Date.now();
       }
       await d61PushNotice(
-        '【事项动态】I-102 历史会话缺轮兜底 · 卡住了\n阶段：调查中 → 调查中（blocked）\n结论：改动牵到 WAL 尾窗重建，验证脚本起不来\n证据：agent/crates/bbrt-store/src/event.rs:94 events_after 升序取最早 1 万条\n下一步：要你决定是否接受一次性尾窗重建（有迁移成本）\n产物：调查笔记 results/t-f5.md',
+        '【事项动态】I-102 历史会话缺轮兜底 · 卡住了\n事项会话：sess_d61_102\n阶段：调查中 → 调查中（blocked）\n交付：分支 issue/I-102；results/t-f5.md',
         '【事项动态】I-102',
       );
-      d61Reply('缺轮兜底卡住了：改动牵到 WAL 尾窗重建，需要你决定是否接受一次性迁移成本——定了我就继续。');
+      d61Reply('缺轮兜底卡住了：改动牵到 WAL 尾窗重建（证据 agent/crates/bbrt-store/src/event.rs:94 events_after 升序取最早 1 万条），需要你决定是否接受一次性迁移成本——定了我就继续。');
       d61RoundEnd();
       await waitFor(() => d61Body().includes('定了我就继续'), 4000);
       const f5bBody = d61Body();
       check(
-        'F5e 阻塞回投四段齐（结论/证据/下一步/产物——issue_blocked 才带「下一步」段）',
-        f5bBody.includes('【事项动态】I-102') && f5bBody.includes('卡住了') && f5bBody.includes('结论：改动牵到 WAL 尾窗重建') && f5bBody.includes('证据：agent/crates/bbrt-store/src/event.rs:94') && f5bBody.includes('下一步：要你决定') && f5bBody.includes('产物：调查笔记'),
+        'F5e 阻塞通知同事实指针（会话/交付），结论在回复（含证据锚点）',
+        f5bBody.includes('【事项动态】I-102') && f5bBody.includes('卡住了') && f5bBody.includes('事项会话：sess_d61_102') && !f5bBody.includes('结论：改动牵到 WAL') && (d61LastAnswer()?.textContent ?? '').includes('event.rs:94') && (d61LastAnswer()?.textContent ?? '').includes('需要你决定'),
         f5bBody.slice(-240),
       );
       check('F5f 阻塞轮收尾也有回复（✗ 无静默轮）', d61AnswerFollowsLastUser() && (d61LastAnswer()?.textContent ?? '').includes('需要你决定'), (d61LastAnswer()?.textContent ?? '').slice(0, 80));

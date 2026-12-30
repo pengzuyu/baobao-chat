@@ -337,6 +337,7 @@ fn all_runtime_to_host() -> Vec<RuntimeToHost> {
                 attachments: vec![],
                 llm_calls: None,
                 steer: None,
+            source: None,
             }],
         },
         RuntimeToHost::SessionStateReport {
@@ -1429,6 +1430,7 @@ fn golden_steer_messages_and_history_mark() {
             turn_done_at: Some(8_000),
             attachments: vec![],
             llm_calls: None,
+            source: None,
             steer: Some(SteerMark {
                 seq: 7,
                 state: None,
@@ -1443,6 +1445,7 @@ fn golden_steer_messages_and_history_mark() {
             turn_done_at: Some(8_000),
             attachments: vec![],
             llm_calls: None,
+            source: None,
             steer: Some(SteerMark {
                 seq: 7,
                 state: Some(SteerState::Injected),
@@ -1452,7 +1455,8 @@ fn golden_steer_messages_and_history_mark() {
     );
     let plain: HistoryItem =
         serde_json::from_str(r#"{"kind":"user","text":"旧消息","ts":1000}"#).unwrap();
-    assert!(matches!(plain, HistoryItem::User { steer: None, .. }));
+    assert!(matches!(plain, HistoryItem::User { steer: None,
+            source: None, .. }));
     // 丢弃后的系统提示行（steer.dropped WAL 行投影；count=本行条数，文案在前端）
     golden(
         &HistoryItem::SteerDropped { count: 2 },
@@ -1810,6 +1814,7 @@ fn golden_session_history_messages() {
                     attachments: vec![],
                     llm_calls: None,
                     steer: None,
+            source: None,
                 },
                 HistoryItem::Reasoning {
                     text: "先看超时阈值再查连接池".into(),
@@ -2098,6 +2103,7 @@ fn golden_history_user_attachments() {
             attachments: vec![sample_attachment(AttachmentKind::Image)],
             llm_calls: None,
             steer: None,
+            source: None,
         },
         json!({"kind":"user","text":"帮我看这张图","ts":1000,"turnDoneAt":8000,
                "attachments":[{"path":"/Users/u/Desktop/截图.png","kind":"image","name":"截图.png",
@@ -2113,6 +2119,7 @@ fn golden_history_user_attachments() {
             attachments: vec![],
             llm_calls: Some(17),
             steer: None,
+            source: None,
         },
         json!({"kind":"user","text":"17 次调用","ts":1000,"turnDoneAt":8000,"llmCalls":17}),
     );
@@ -2124,6 +2131,7 @@ fn golden_history_user_attachments() {
         &it,
         HistoryItem::User {
             llm_calls: None,
+            source: None,
             ..
         }
     ));
