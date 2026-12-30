@@ -332,6 +332,25 @@ async function runAll() {
   await collapse(false);
   log(`C2 折叠保留已选选项：选中 ${ok(pickedBefore)} · 展开后仍选中 ${ok(opt(1)?.getAttribute('aria-selected') === 'true')}`);
 
+  // C2c 单选已选再点=取消选中（2026-12-30 用户报修：选中的选项取消不掉，有时候
+  // 一个都不想选）：再点→无选中且提交钮禁用；改点他项=换选
+  opt(1)?.click();
+  await sleep(120);
+  const nonePicked = [...document.querySelectorAll('[data-testid="gate-body"] [role="option"]')].every(
+    (o) => o.getAttribute('aria-selected') !== 'true',
+  );
+  const submitCtl = [...document.querySelectorAll('button')].find(
+    (b) => (b.textContent ?? '').trim() === '提交回答',
+  ) as HTMLButtonElement | undefined;
+  const submitDisabled = submitCtl?.disabled === true;
+  opt(2)?.click();
+  await sleep(120);
+  const switched =
+    opt(2)?.getAttribute('aria-selected') === 'true' && opt(1)?.getAttribute('aria-selected') !== 'true';
+  log(
+    `C2c 单选可取消选中：再点已选项→无选中 ${ok(nonePicked)} · 无选中且无补充时提交禁用 ${ok(submitDisabled)} · 改点他项换选 ${ok(switched)}`,
+  );
+
   // C2b 未限高时底栏固定同样成立：补充输入+提交同行、滚动层只包选项区
   const freeRow0 = document.querySelector('[aria-label="补充说明"]') as HTMLElement | null;
   const lb0 = document.querySelector('[data-testid="gate-body"] [role="listbox"]') as HTMLElement | null;

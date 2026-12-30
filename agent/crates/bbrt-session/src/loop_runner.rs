@@ -4563,7 +4563,10 @@ impl SessionRunner {
             Some(a) => {
                 let labels = a.answers.join("、");
                 let summary = match a.free_text.as_deref().map(str::trim) {
-                    Some(t) if !t.is_empty() => format!("{labels}；补充：{t}"),
+                    // 选项为空（用户一个都没选、只写补充）时不出前导「；」
+                    Some(t) if !t.is_empty() => {
+                        if labels.is_empty() { format!("补充：{t}") } else { format!("{labels}；补充：{t}") }
+                    }
                     _ => labels.clone(),
                 };
                 emit(deps, &self.session_id, |id| SessionEvent::ClarifyResolved {

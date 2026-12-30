@@ -852,7 +852,10 @@ fn dispatch(
             // 把回答补成 ask_user 的工具结果并续跑；未匹配则走活 runner 通道
             let labels = answers.join("、");
             let summary = match free_text.as_deref().map(str::trim) {
-                Some(t) if !t.is_empty() => format!("{labels}；补充：{t}"),
+                // 与 loop_runner 同口径：选项为空时不出前导「；」
+                Some(t) if !t.is_empty() => {
+                    if labels.is_empty() { format!("补充：{t}") } else { format!("{labels}；补充：{t}") }
+                }
                 _ => labels.clone(),
             };
             if let Some(sid) = sink.route_of(&question_id) {

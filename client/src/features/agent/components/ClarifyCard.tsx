@@ -57,7 +57,7 @@ export const ClarifyForm = memo(function ClarifyForm({
           ? cur.filter((l) => l !== label)
           : [...cur, label]
         : cur.includes(label)
-          ? [label]
+          ? []
           : [label],
     );
   };

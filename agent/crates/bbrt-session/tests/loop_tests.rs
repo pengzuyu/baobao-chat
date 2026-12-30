@@ -439,6 +439,49 @@ fn clarify_answered_continues_turn() {
 }
 
 #[test]
+fn clarify_free_text_only_without_options() {
+    // 2026-12-30 用户报修「选项都不想选」：一个选项不选、只写补充说明也走得通，
+    // summary 不出前导「；」
+    let sink = Arc::new(CollectSink::default());
+    let model = Arc::new(FakeClarifyModel {
+        calls: AtomicUsize::new(0),
+        ask_args: GOOD_ASK_ARGS.into(),
+    });
+    let tools = Arc::new(FakeTools {
+        confirm: false,
+        executed: Mutex::new(vec![]),
+        fail: false,
+    });
+    let d = deps(model, tools, sink.clone(), None);
+    let mut runner =
+        SessionRunner::new("s-cl2".into(), "/tmp/ws".into(), PermissionMode::Ask, None);
+    let tx = runner.clarify_sender();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = tx.send(ClarifyAnswer {
+            question_id: "q-call-1".into(),
+            answers: vec![],
+            free_text: Some("两个方案都不要，直接换成配置开关".into()),
+        });
+    });
+    let report = runner.run_turn("修一下", &d, None);
+    assert_eq!(report.tool_calls, 1);
+    let evs = events_of(sink.as_ref());
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::ClarifyResolved { decision, answers, .. }
+            if decision == "answered"
+                && answers == "补充：两个方案都不要，直接换成配置开关"
+    )));
+    // 工具结果回给模型同样干净（无前导「；」）
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        SessionEvent::ToolResult { summary, .. }
+            if summary == "用户回答：补充：两个方案都不要，直接换成配置开关"
+    )));
+}
+
+#[test]
 fn clarify_interrupt_cancels() {
     let sink = Arc::new(CollectSink::default());
     let model = Arc::new(FakeClarifyModel {
