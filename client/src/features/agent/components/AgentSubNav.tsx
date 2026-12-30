@@ -10,6 +10,8 @@
  * v2.2（2026-12-28）：角标改为 Σ 待决策 + Σ 待定夺提案（usePendingAttention），且
  * evolution://event 订阅提到 store 模块级（ensureEvolutionEventSubscription，本栏挂载时调）——
  * 不再依赖用户进过进化页。
+ * D62（2026-12-30）：「工作台」项带阻塞会话角标（selectBlockedCount，等审批/等回答；
+ * 进化数归赛博包工头 tab，一级导航 /agent 项才是两者合计）。
  */
 
 import { useEffect } from 'react';
@@ -19,6 +21,7 @@ import { Badge, Menu, Tag, theme } from 'antd';
 import type { MenuProps } from 'antd';
 import { Bot, CalendarClock, Orbit, Plug, Puzzle, SlidersHorizontal } from 'lucide-react';
 import { usePluginUpdateCount } from '../../eco/ui/viewRegistry';
+import { useAgentStore, selectBlockedCount } from '../store/agent';
 import { ensureEvolutionEventSubscription, useEvolutionStore, usePendingAttention } from '../store/evolution';
 
 const TABS = [
@@ -38,6 +41,9 @@ export function AgentSubNav() {
   const pluginUpdates = usePluginUpdateCount();
   // D57「项目进化」：Σ 待决策 + Σ 待定夺提案（0 不包 Badge）
   const pendingTotal = usePendingAttention();
+  // D62：工作台 tab 阻塞角标——等审批/等回答的会话数（进化数归赛博包工头 tab 自己的
+  // 角标，不重复计；一级导航 /agent 项才是两者合计）
+  const blockedSessions = useAgentStore(selectBlockedCount);
   // 角标数据源：进任何 Agent 页都拉一次列表，并把事件订阅装到 store 模块级（幂等）——
   // 此后增量靠 evolution://event 实时刷新，与是否进过进化页无关
   const loadEvolutionList = useEvolutionStore((s) => s.loadList);
@@ -48,7 +54,14 @@ export function AgentSubNav() {
 
   const items: MenuProps['items'] = TABS.map((tab) => {
     let label: ReactNode = tab.label;
-    if (tab.to === '/agent/plugins' && pluginUpdates > 0) {
+    if (tab.to === '/agent' && blockedSessions > 0) {
+      // D62：工作台待处理角标（塞博包工头/插件同款形态：offset 收进内容盒防裁）
+      label = (
+        <Badge count={blockedSessions} overflowCount={99} size="small" offset={[6, -8]} style={{ boxShadow: 'none', background: token.colorError }}>
+          {tab.label}
+        </Badge>
+      );
+    } else if (tab.to === '/agent/plugins' && pluginUpdates > 0) {
       // 与左栏未读 Badge 同款：offset 把数字收进 item 内容盒（.ant-menu-title-content 自带 overflow:hidden，
       // Badge 默认向外突出一半会被裁），size small 不撑高行
       label = (

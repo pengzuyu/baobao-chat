@@ -1,7 +1,9 @@
 /**
  * 左栏项目列表（D57；v8 2026-12-30 改卡片式并收窄）：每个项目一张卡，卡片上就是
- * 这个项目的整体状态——状态点 + 名称 + 状态（运行中/休眠/已暂停/等你决策）+
- * 下次唤醒相对时间 + 待你定夺 / 待定夺提案两个计数徽标。底部仍是「未开启」分组。
+ * 这个项目的整体状态——主状态点 + 名称 + 主状态（运行中/休眠/已暂停/等你决策/已停止/未开启）+
+ * 下次唤醒相对时间 + 并存状态 chips（D62 2026-12-30：「需要决定 N」= 待定夺+提案+事项等你决定
+ * 合并一个橙 chip；「事项运行 N」= 处理中+评估中蓝 chip 带呼吸点——多状态可并存，如
+ * 休眠+需要决定+事项运行同时出现）。底部仍是「未开启」分组。
  * - 卡片只做导航：点一下切到该项目（全览三栏跟着换）；搜索框按名称/路径过滤
  * - 宽度 208（原 260）：用户口径「左边项目栏缩小一点」，把宽度让给右边的推进面板
  */
@@ -11,12 +13,13 @@ import { Input, Tag, Typography, theme } from 'antd';
 import { Search } from 'lucide-react';
 import { useEvolutionStore } from '../../store/evolution';
 import type { EvolutionProjectView } from '../../bridge/evolution';
-import { STATUS_META, StatusDot, nextText } from './shared';
+import { IssueRunChip, STATUS_META, StatusDot, nextText, projectNeedCount, projectStopped } from './shared';
 
 function Row({ p, active, onClick }: { p: EvolutionProjectView; active: boolean; onClick: () => void }) {
   const { token } = theme.useToken();
-  const pending = p.attention?.pendingDecisions ?? 0;
-  const finalProposals = p.attention?.finalProposals ?? 0;
+  const need = projectNeedCount(p);
+  const issueRun = (p.issueStats?.processing ?? 0) + (p.issueStats?.judging ?? 0);
+  const stopped = projectStopped(p);
   const st = STATUS_META[p.status] ?? { color: 'default', text: p.status };
   return (
     <div
@@ -40,7 +43,7 @@ function Row({ p, active, onClick }: { p: EvolutionProjectView; active: boolean;
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-        <StatusDot status={p.status} />
+        <StatusDot status={p.status} stopped={stopped} />
         <Typography.Text strong ellipsis style={{ flex: 1, minWidth: 0, fontSize: 13 }}>
           {p.name}
         </Typography.Text>
@@ -52,21 +55,26 @@ function Row({ p, active, onClick }: { p: EvolutionProjectView; active: boolean;
           style={{ flex: 1, minWidth: 0, fontSize: 11, lineHeight: '16px' }}
           data-testid={`evolution-project-sub-${p.workspaceId}`}
         >
-          {p.status === 'disabled' ? '未开启 · 点开可开启进化' : `${st.text} · ${nextText(p)}`}
+          {p.status === 'disabled'
+            ? stopped
+              ? '已停止 · 点开可重新开启'
+              : '未开启 · 点开可开启进化'
+            : `${st.text} · ${nextText(p)}`}
         </Typography.Text>
       </div>
-      {pending || finalProposals ? (
+      {need || issueRun ? (
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 5, flexWrap: 'wrap' }}>
-          {pending ? (
-            <Tag color="orange" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px' }} data-testid={`evolution-project-pending-${p.workspaceId}`}>
-              待定夺 {pending}
+          {need ? (
+            <Tag
+              color="orange"
+              data-testid={`evolution-project-need-${p.workspaceId}`}
+              title={`待定夺 ${p.attention?.pendingDecisions ?? 0} · 提案 ${p.attention?.finalProposals ?? 0} · 事项等你决定 ${p.issueStats?.waiting ?? 0}`}
+              style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px' }}
+            >
+              需要决定 {need}
             </Tag>
           ) : null}
-          {finalProposals ? (
-            <Tag color="purple" style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px' }} data-testid={`evolution-project-final-${p.workspaceId}`}>
-              提案 {finalProposals}
-            </Tag>
-          ) : null}
+          <IssueRunChip p={p} testId={`evolution-project-issuerun-${p.workspaceId}`} />
         </div>
       ) : null}
     </div>

@@ -26,7 +26,7 @@ import type {
   SessionStatus,
   TurnUsage,
 } from '../bridge/types';
-import { DEFAULT_PERMISSION_MODE, isBlockedStatus, parseErrorDetail, parseToolArgs } from '../bridge/types';
+import { DEFAULT_PERMISSION_MODE, isBlockedStatus, isRunningStatus, parseErrorDetail, parseToolArgs } from '../bridge/types';
 import type { AttachmentPayload, ErrorDetail, TurnEndInfo, UsageTotals, RollbackUsage, SendResult, SessionCleanupResult } from '../bridge/types';
 import { splitQuoteBlock } from '../../im/agent/quoteContext';
 import { convIdOfSession, hasAgentRoundAt, removeAgentRoundsFrom } from '../../im/agent/embedded';
@@ -2554,6 +2554,34 @@ export function selectBlockedByConv(s: AgentState): ReadonlyMap<string, SessionS
     if (!out.has(m.convId)) out.set(m.convId, m.status);
   }
   return out ?? NO_BLOCKED_CONV;
+}
+
+/** D62：阻塞会话总数（等审批/等回答，含任务/项目/嵌入 IM 的全部会话）——
+ *  一级导航 Agent 项红色角标（与进化「需要决定」合计，用户拍板）与二级导航
+ *  工作台 tab 角标的数据源。选择器返回原始数字，不产生新引用 */
+export function selectBlockedCount(s: AgentState): number {
+  let n = 0;
+  for (const m of s.sessions) {
+    if (isBlockedStatus(m.status)) n += 1;
+  }
+  return n;
+}
+
+/** D62：运行中会话数（含事项会话）——一级导航 Agent 项图标右下的主色呼吸点（不计数）。
+ *  origin=project-lead 的进化后台轮是刻意静默的，不点亮 */
+export function selectRunningCount(s: AgentState): number {
+  let n = 0;
+  for (const m of s.sessions) {
+    if (isRunningStatus(m.status) && (m.origin ?? '') !== 'project-lead') n += 1;
+  }
+  return n;
+}
+
+/** D62：一级导航 Agent 项「在跑」呼吸点钩子（>0 才亮）。
+ *  合计角标（阻塞+进化需要决定）在 evolution store 的 useAgentNavAttention——
+ *  本文件不能反向 import evolution（会成环：evolution.ts 已 import 本 store） */
+export function useAgentNavRunning(): boolean {
+  return useAgentStore(selectRunningCount) > 0;
 }
 
 /** 指定会话的未决提问（D20；同审批口径，供三端提问卡） */

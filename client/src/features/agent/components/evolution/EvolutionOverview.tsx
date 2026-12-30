@@ -68,7 +68,7 @@ import {
   type IssueVM,
   type IssueV5Action,
 } from './issue';
-import { EvoCard as Card, EvolutionModelSelect, ImplementInfo, LiveBadge, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText, stripLeadTemplate } from './shared';
+import { EvoCard as Card, EvolutionModelSelect, ImplementInfo, IssueRunChip, LiveBadge, StatusDot, clip, fmtDuration, fmtRelative, lastRoundText, projectStopped, stripLeadTemplate } from './shared';
 import { DEFAULT_MODEL_KEY } from '../../utils/modelPref';
 
 export type OverviewTab = 'proposals' | 'decisions' | 'knowledge';
@@ -234,6 +234,11 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
   } else if (p.status === 'error') {
     color = token.colorError;
     line = <span style={{ color: token.colorError }}>上一轮出错：{clip(lastRoundText(p.lastRound), 80)}</span>;
+  } else if (p.status === 'disabled') {
+    // D62：已停止（关闭进化过）与未开启分判——右栏状态卡主要给开启中的项目用，
+    // 这里兜住「关闭中仍打开全览」的窗口
+    color = token.colorTextQuaternary;
+    line = <span>{projectStopped(p) ? '已停止 · 关闭进化后事项不再自动推进，点「立即唤醒」可重新开启' : '未开启'}</span>;
   } else {
     line = <span>{p.status}</span>;
   }
@@ -282,6 +287,8 @@ function ProjectStatusCard({ detail, busy, suggestions, onWake, onPause, onResum
                 待定夺提案 {finalCount}
               </Tag>
             ) : null}
+            {/* D62：事项运行（处理中+评估中）可与任何主状态并存——全览保留分列（用户口径） */}
+            <IssueRunChip p={p} testId="evolution-status-issuerun" />
           </Space>
         </div>
         <Space size={4} wrap style={{ flexShrink: 0, marginLeft: 'auto' }}>

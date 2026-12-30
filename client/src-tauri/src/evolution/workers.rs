@@ -1727,6 +1727,47 @@ impl Runtime {
         Ok(json!({ "issues": out }))
     }
 
+    /// D62：事项聚合（左栏项目卡「需要决定 / 事项运行」chips 的数据源）——与
+    /// [`Self::project_issues`] 同一套判定源（issues + tasks + claims + sessions.json +
+    /// is_judging + session_states），只数数不出行；`list()` 视图逐项目带上。
+    /// waiting=runState=waiting_decision（并入「需要决定」合计）。
+    pub fn issue_stats(&self, ws_id: &str) -> Value {
+        let mut processing = 0u32;
+        let mut judging = 0u32;
+        let mut waiting = 0u32;
+        if let Ok(dir) = self.ctx_dir(ws_id) {
+            let tasks = read_tasks(&dir);
+            let claims = read_claims(&dir);
+            let sess = super::judge::read_sessions(&dir);
+            for issue in read_issues(&dir) {
+                let Some(iid) = issue["id"].as_str() else {
+                    continue;
+                };
+                let sid = sess
+                    .get(iid)
+                    .map(|e| e.session_id.clone())
+                    .unwrap_or_default();
+                let has_running_claim = tasks.iter().any(|t| {
+                    t.issue_id == iid
+                        && claims
+                            .claims
+                            .get(&t.id)
+                            .is_some_and(|c| c.state == "running")
+                });
+                // live 判定与 project_issues 同口径：会话在跑或执行体在跑=处理中；判定中=评估中
+                if self.session_active(&sid) || has_running_claim {
+                    processing += 1;
+                } else if self.is_judging(ws_id, iid, &sid) {
+                    judging += 1;
+                }
+                if issue["runState"].as_str() == Some("waiting_decision") {
+                    waiting += 1;
+                }
+            }
+        }
+        json!({ "processing": processing, "judging": judging, "waiting": waiting })
+    }
+
     /// 事项会话 → (事项号, 所属项目 workspace 路径)：工作台左栏把事项会话归到项目下面
     /// （事项会话跑在隔离 worktree `evolution/wt/<issueId>`，不归到父项目就会报成「I-003 项目」）
     pub fn issue_session_map(&self) -> HashMap<String, (String, String)> {

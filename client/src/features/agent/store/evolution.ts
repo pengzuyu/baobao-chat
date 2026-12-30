@@ -10,7 +10,7 @@
 import { create } from 'zustand';
 import { message } from 'antd';
 import type { AttachmentPayload } from '../bridge/types';
-import { useAgentStore } from './agent';
+import { useAgentStore, selectBlockedCount } from './agent';
 import {
   evolutionCancelRound,
   evolutionComment,
@@ -97,9 +97,13 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** 二级导航角标：全部项目的待决策 + 待定夺提案 */
+/** 二级导航角标：全部项目的待决策 + 待定夺提案 + 事项等你决定（D62：三项合计——
+ *  与左栏「需要决定 N」chip、一级导航 Agent 角标同一口径） */
 function attentionOf(projects: EvolutionProjectView[]): number {
-  return projects.reduce((sum, p) => sum + (p.attention?.pendingDecisions ?? 0) + (p.attention?.finalProposals ?? 0), 0);
+  return projects.reduce(
+    (sum, p) => sum + (p.attention?.pendingDecisions ?? 0) + (p.attention?.finalProposals ?? 0) + (p.issueStats?.waiting ?? 0),
+    0,
+  );
 }
 
 /** 列表项就地替换（按 workspaceId；不存在则前插） */
@@ -460,6 +464,15 @@ export const useEvolutionStore = create<EvolutionState>((set, get) => {
 /** 二级导航角标：Σ 待决策 + Σ 待定夺提案（v2.2 含提案数；随事件实时刷新） */
 export function usePendingAttention(): number {
   return useEvolutionStore((s) => s.pendingAttention);
+}
+
+/** D62：一级导航 Agent 项红色角标——阻塞会话数（agent store）+ 进化「需要决定」合计
+ *  （本 store，与赛博包工头 tab 角标同源）跨 store 相加（用户拍板「合计」）。
+ *  放这里是因为本文件已 import agent store（反向放 agent.ts 会成环） */
+export function useAgentNavAttention(): number {
+  const blocked = useAgentStore(selectBlockedCount);
+  const evolutionNeed = usePendingAttention();
+  return blocked + evolutionNeed;
 }
 
 /**

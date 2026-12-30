@@ -1173,9 +1173,19 @@ impl Runtime {
     }
 
     fn project_changed(&self, p: &EvolutionProject) {
+        // D62：事件载荷与 evolution_list 同形（契约 §4）——补 issueStats 聚合与状态归一，
+        // 前端 upsert 后「需要决定/事项运行」chips 与角标不陈旧（载荷缺这两个键会把
+        // 旧值留在 store 里：attention 归零后角标不掉）
+        let mut project = serde_json::to_value(p).unwrap_or(Value::Null);
+        if let Some(obj) = project.as_object_mut() {
+            if obj.get("status").and_then(|s| s.as_str()) == Some("") {
+                obj.insert("status".into(), json!("disabled"));
+            }
+            obj.insert("issueStats".into(), self.issue_stats(&p.workspace_id));
+        }
         self.emit(
             "project_changed",
-            json!({ "projectId": p.workspace_id, "project": p }),
+            json!({ "projectId": p.workspace_id, "project": project }),
         );
     }
 
@@ -2121,6 +2131,10 @@ impl Runtime {
                     let state = payload["state"].as_str().unwrap_or("");
                     if matches!(state, "idle" | "error" | "ended") {
                         self.mark_issue_idle(sid, state);
+                    } else if state == "running" {
+                        // D62：事项会话起跑 → live=processing 出现，推一次项目变更
+                        // （左栏「事项运行 N」chip / 事项行「处理中」徽标跟着亮）
+                        self.notify_issue_project(sid);
                     }
                 }
                 let ws = {
@@ -2748,6 +2762,12 @@ impl Runtime {
                             "decided": self.store.list_decisions(&p.workspace_id).iter().filter(|d| matches!(d.status.as_str(), "resolved" | "deferred")).count(),
                         }),
                     );
+                    // D62：空串状态归一 disabled（合成项目此前落进「已开启」组、状态文案为空）；
+                    // 事项聚合（processing/judging/waiting，与 project_issues 同口径只数数）
+                    if obj.get("status").and_then(|s| s.as_str()) == Some("") {
+                        obj.insert("status".into(), json!("disabled"));
+                    }
+                    obj.insert("issueStats".into(), self.issue_stats(&p.workspace_id));
                 }
                 v
             })
@@ -2782,8 +2802,17 @@ impl Runtime {
         let suggestions = self.store.read_suggestions(workspace_id);
         // v4 §1：同一份事项视图（前端全览直接用这份，免得两次往返）
         let issues = self.store.issues(workspace_id);
+        // D62：project 与 evolution_list/事件载荷同形——补 issueStats（全览状态卡
+        // 「事项运行 N」chip 读的是这份 detail，缺了 chip 恒不亮）
+        let mut project_v = serde_json::to_value(&project).unwrap_or(Value::Null);
+        if let Some(obj) = project_v.as_object_mut() {
+            if obj.get("status").and_then(|s| s.as_str()) == Some("") {
+                obj.insert("status".into(), json!("disabled"));
+            }
+            obj.insert("issueStats".into(), self.issue_stats(&project.workspace_id));
+        }
         Ok(json!({
-            "project": project,
+            "project": project_v,
             "budget": budget_view,
             "suggestions": suggestions,
             "issues": issues,
@@ -3228,10 +3257,8 @@ pub fn evolution_set_proposal_status(
     if let Some(mut p) = rt.store.get(&workspace_id) {
         rt.store.refresh_attention(&mut p);
         let _ = rt.store.put(p.clone());
-        rt.emit(
-            "project_changed",
-            json!({ "projectId": p.workspace_id, "project": p }),
-        );
+        // D62：走 project_changed()——载荷补 issueStats/状态归一（与 evolution_list 同形）
+        rt.project_changed(&p);
     }
     Ok(json!({ "proposal": proposal }))
 }
@@ -4132,6 +4159,55 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bbc-evo-test-{}", uuid::Uuid::new_v4()));
         rt.store.rebind(Some(dir.clone()));
         (rt, dir)
+    }
+
+    /// D62：issue_stats 聚合——processing（事项会话在跑 / 执行体在跑）、judging（收口等判定）、
+    /// waiting（runState=waiting_decision）；左栏「需要决定 / 事项运行」chips 的数据源。
+    #[test]
+    fn issue_stats_counts_processing_judging_and_waiting() {
+        let (rt, dir) = rt_with_dir();
+        rt.store.put(project("ws-stats")).unwrap();
+        let proj = dir.join("evolution/projects/ws-stats");
+        std::fs::create_dir_all(&proj).unwrap();
+        // 事项：I-1 会话在跑（processing）、I-2 收口等判定（judging）、I-3 等你决定、I-4 闲着
+        std::fs::write(
+            workers::project_file(&proj, "issues.json"),
+            serde_json::to_string_pretty(&json!([
+                {"id": "I-1", "title": "a", "stage": "investigating", "runState": "running", "updatedAt": 1},
+                {"id": "I-2", "title": "b", "stage": "investigating", "runState": "idle", "updatedAt": 1},
+                {"id": "I-3", "title": "c", "stage": "reviewing", "runState": "waiting_decision", "updatedAt": 1},
+                {"id": "I-4", "title": "d", "stage": "received", "runState": "idle", "updatedAt": 1},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut sess = std::collections::HashMap::new();
+        for (iid, sid) in [("I-1", "sess-1"), ("I-2", "sess-2")] {
+            sess.insert(
+                iid.to_string(),
+                judge::IssueSession {
+                    issue_id: iid.to_string(),
+                    session_id: sid.to_string(),
+                    updated_at: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        judge::write_sessions(&proj, &sess).unwrap();
+        rt.session_states
+            .lock()
+            .unwrap()
+            .insert("sess-1".into(), "running".into());
+        // I-2 收口 → digest 标 idle（走真实入口，顺带覆盖 notify 分支——项目在 store 里）
+        rt.mark_issue_idle("sess-2", "idle");
+        let stats = rt.issue_stats("ws-stats");
+        assert_eq!(stats["processing"], json!(1));
+        assert_eq!(stats["judging"], json!(1));
+        assert_eq!(stats["waiting"], json!(1));
+        // 没登记事项的项目 → 全 0（不报错）
+        let empty = rt.issue_stats("ws-none");
+        assert_eq!(empty["processing"], json!(0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// 2026-12-28：用户对话排队落盘 pending-chats.json——进程退出/重启不丢，

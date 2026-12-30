@@ -152,6 +152,53 @@ export function StatusTag({ status }: { status: EvolutionStatus }) {
   return <Tag color={m.color}>{m.text}</Tag>;
 }
 
+/** D62：项目「需要决定」合计 = 待定夺 + 提案 + 事项等你决定（三项合并一个橙 chip，
+ *  悬停 title 列明细——用户拍板「合并吧」） */
+export function projectNeedCount(p: EvolutionProjectView): number {
+  return (p.attention?.pendingDecisions ?? 0) + (p.attention?.finalProposals ?? 0) + (p.issueStats?.waiting ?? 0);
+}
+
+/** D62：项目「事项运行」合计 = 处理中 + 评估中（事项会话跑着一轮 / 执行体在跑 / 判定中） */
+export function projectIssueRun(p: EvolutionProjectView): number {
+  return (p.issueStats?.processing ?? 0) + (p.issueStats?.judging ?? 0);
+}
+
+/** D62：已停止 = 关闭进化过（disabled 且初始化过）；未开启 = 从未开启（合成项目）。
+ *  两者同为 status=disabled，靠 initializedAt 分判——悬停/文案不同、已停止出灰点 */
+export function projectStopped(p: EvolutionProjectView): boolean {
+  return p.status === 'disabled' && !!p.initializedAt;
+}
+
+/** D62：左栏项目卡「事项运行 N」chip——蓝底 + 呼吸点（与事项行 LiveBadge 同族），
+ *  悬停列处理中/评估中明细 */
+export function IssueRunChip({ p, testId }: { p: EvolutionProjectView; testId?: string }) {
+  const { token } = theme.useToken();
+  const n = projectIssueRun(p);
+  if (!n) return null;
+  const processing = p.issueStats?.processing ?? 0;
+  const judging = p.issueStats?.judging ?? 0;
+  return (
+    <Tag
+      data-testid={testId}
+      title={`处理中 ${processing} · 评估中 ${judging}——点开项目看事项行「看过程」`}
+      color="processing"
+      style={{ marginInlineEnd: 0, fontSize: 11, lineHeight: '16px', padding: '0 5px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+    >
+      <span
+        style={{
+          width: 5,
+          height: 5,
+          borderRadius: '50%',
+          background: token.colorPrimary,
+          flexShrink: 0,
+          animation: 'agc-pulse 0.9s steps(2) infinite',
+        }}
+      />
+      事项运行 {n}
+    </Tag>
+  );
+}
+
 export function OutcomeTag({ outcome }: { outcome: RoundOutcome | null | undefined }) {
   if (!outcome) return <Tag>进行中</Tag>;
   const m = OUTCOME_META[outcome] ?? { color: 'default', text: outcome };
@@ -212,9 +259,13 @@ export function LiveBadge({ live, testId, style }: {
   );
 }
 
-/** 状态点（左栏行首）：running 绿脉动 / sleeping 灰 / waiting_event 橙 / paused 黄 / error 红 / disabled 不显示 */
-export function StatusDot({ status }: { status: EvolutionStatus }) {
-  if (status === 'disabled') return <span style={{ display: 'inline-block', width: 8, height: 8 }} />;
+/** 状态点（左栏行首）：running 绿脉动 / sleeping 灰 / waiting_event 橙 / paused 黄 / error 红 /
+ *  disabled 不显示（已停止=灰点，D62） */
+export function StatusDot({ status, stopped }: { status: EvolutionStatus; stopped?: boolean }) {
+  if (status === 'disabled') {
+    if (!stopped) return <span style={{ display: 'inline-block', width: 8, height: 8 }} />;
+    return <span data-dot="stopped" style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#bfbfbf', flexShrink: 0 }} />;
+  }
   const color =
     status === 'running' || status === 'initializing'
       ? '#52c41a'
@@ -328,9 +379,9 @@ export function EvolutionModelSelect({ value, onChange, disabled, size, style, t
   );
 }
 
-/** 左栏副行的「下次」短语：休眠=相对时间 / 等待决策=等决策 / 暂停=已暂停 / 未开启 */
+/** 左栏副行的「下次」短语：休眠=相对时间 / 等待决策=等决策 / 暂停=已暂停 / 未开启 / 已停止（D62 分判） */
 export function nextText(p: EvolutionProjectView, now = Date.now()): string {
-  if (p.status === 'disabled') return '未开启';
+  if (p.status === 'disabled') return projectStopped(p) ? '已停止' : '未开启';
   if (p.status === 'running' || p.status === 'initializing') return '本轮进行中';
   if (p.status === 'waiting_event') return '等你决策后继续';
   if (p.status === 'paused') return '已暂停';

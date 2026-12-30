@@ -104,6 +104,10 @@ export interface EvolutionProjectView {
   /** v3 常驻助手会话（跨轮复用；dashboard 底部对话流投影它）；关闭/暂停/换用户/出错时为 null */
   residentSessionId?: string | null;
   attention: { pendingDecisions: number; finalProposals: number };
+  /** D62：事项聚合（与 project_issues 的 live/runState 同口径，只数数）——
+   *  左栏项目卡「需要决定 N」（waiting 并入合计）与「事项运行 N」（processing+judging）chips 用；
+   *  旧壳缺省按 0 处理 */
+  issueStats?: { processing: number; judging: number; waiting: number };
   /** v3 巡检间隔（分钟；缺省 240） */
   patrolEveryMinutes?: number;
   /** v2.2 近 7 天成本（壳侧从 rounds.jsonl 累加；列表行粗算，可缺） */

@@ -75,11 +75,16 @@ const P_ENABLED = {
   // v3：常驻助手会话（dashboard 底部对话流投影它）+ 巡检间隔
   residentSessionId: 's-res', patrolEveryMinutes: 720,
   attention: { pendingDecisions: 2, finalProposals: 1 },
+  // D62：事项聚合——需要决定 chip = 待定夺 2 + 提案 1 + 事项等你决定 2 = 5；事项运行 chip = 1+1 = 2
+  issueStats: { processing: 1, judging: 1, waiting: 2 },
   cost7d: { rounds: 2, tokensIn: 12345, tokensOut: 678, queuedMs: 0 },
   funnel: { opportunities: 1, confirmed: 0, proposals: 1, final: 0, decided: 0 },
   sessionCount: 4, lastOpenedAt: NOW, isRepo: true, createdAt: NOW - 10 * 86_400_000, updatedAt: NOW,
 };
-const P_DISABLED = { ...P_ENABLED, workspaceId: 'ws-2', name: 'Beta', status: 'disabled', enabled: false, nextWakeup: null, lastRound: null, attention: { pendingDecisions: 0, finalProposals: 0 } };
+const P_DISABLED = { ...P_ENABLED, workspaceId: 'ws-2', name: 'Beta', status: 'disabled', enabled: false, nextWakeup: null, lastRound: null, attention: { pendingDecisions: 0, finalProposals: 0 }, issueStats: { processing: 0, judging: 0, waiting: 0 } };
+// D62：从未开启的合成项目（initializedAt=null，壳归一 status=disabled）——与 Beta 的
+// 「已停止」（关闭进化过，initializedAt 保留）分判
+const P_NEVER = { ...P_ENABLED, workspaceId: 'ws-3', name: 'Gamma', status: 'disabled', enabled: false, initializedAt: null, nextWakeup: null, lastRound: null, attention: { pendingDecisions: 0, finalProposals: 0 }, issueStats: { processing: 0, judging: 0, waiting: 0 } };
 const DECISION = {
   id: 'D-001', title: '缓存层用 Caffeine 还是手写？', whyUser: '两条路都可行，影响依赖面',
   options: [
@@ -411,7 +416,7 @@ const P002_IMPLEMENTED = {
 setFakeInvoke((cmd, args) => {
   switch (cmd) {
     case 'evolution_list':
-      return Promise.resolve({ projects: [P_ENABLED, P_DISABLED] });
+      return Promise.resolve({ projects: [P_ENABLED, P_DISABLED, P_NEVER] });
     case 'evolution_get':
       if (args.workspaceId === 'ws-1') {
         const budget = savedBudget ? { ...DETAIL.budget, ...savedBudget } : DETAIL.budget;
@@ -571,7 +576,7 @@ function Harness() {
       check('S1b 二级导航含「赛博包工头实验」', navTexts.some((t) => t.includes('赛博包工头') && t.includes('实验')), navTexts);
       await waitFor(() => document.querySelector('.ant-menu-horizontal .ant-badge-count') !== null, 4000);
       const badge = document.querySelector('.ant-menu-horizontal .ant-badge-count')?.textContent;
-      check('S1c 角标=待决策 2 + 待定夺提案 1 = 3', badge?.trim() === '3', badge);
+      check('S1c 角标=待决策 2 + 待定夺提案 1 + 事项等你决定 2 = 5（D62 合计口径）', badge?.trim() === '5', { badge, all: [...document.querySelectorAll('.ant-menu-horizontal .ant-badge-count')].map((e) => e.textContent), pending: useEvolutionStore.getState().pendingAttention, projects: useEvolutionStore.getState().projects.map((x) => ({ id: x.workspaceId, a: x.attention, s: x.issueStats })) });
 
       // S2 自动选中首个已开启项目并拉详情
       await waitFor(() => callsOf('evolution_get').length >= 1);
@@ -587,7 +592,28 @@ function Harness() {
       check('S3b 上次结论', ov.includes('读了模块 A'));
       check('S3c 下次唤醒相对时间 3h 后', ov.includes('3h后') || ov.includes('3h 后'), ov.slice(0, 200));
       const list = document.querySelector('[data-testid="evolution-project-list"]')?.textContent ?? '';
-      check('S3e 左栏含未开启分组', list.includes('未开启') && list.includes('Beta'), list);
+      check('S3e 左栏含未开启分组（Gamma 未开启 / Beta 已停止，D62 分判）',
+        list.includes('未开启') && list.includes('Beta') && list.includes('已停止 · 点开可重新开启') && list.includes('Gamma') && list.includes('未开启 · 点开可开启进化'),
+        list);
+      // D62：多状态并存——休眠主状态行 + 需要决定 5（合并 chip）+ 事项运行 2（呼吸 chip）
+      check('S3e2 项目卡多状态并存：休眠 · 下次 / 需要决定 5 / 事项运行 2',
+        (document.querySelector('[data-testid="evolution-project-sub-ws-1"]')?.textContent ?? '').includes('休眠')
+          && (document.querySelector('[data-testid="evolution-project-need-ws-1"]')?.textContent ?? '').includes('需要决定 5')
+          && (document.querySelector('[data-testid="evolution-project-issuerun-ws-1"]')?.textContent ?? '').includes('事项运行 2')
+          && !document.querySelector('[data-testid="evolution-project-pending-ws-1"]'),
+        {
+          sub: document.querySelector('[data-testid="evolution-project-sub-ws-1"]')?.textContent,
+          need: document.querySelector('[data-testid="evolution-project-need-ws-1"]')?.textContent,
+          run: document.querySelector('[data-testid="evolution-project-issuerun-ws-1"]')?.textContent,
+        });
+      // 全览状态卡：事项运行 chip 与待你定夺/提案分列并存（D62：全览保留分列）
+      check('S3e3 状态卡出「事项运行 2」chip（与待你定夺 2 分列）',
+        (document.querySelector('[data-testid="evolution-status-issuerun"]')?.textContent ?? '').includes('事项运行 2')
+          && (document.querySelector('[data-testid="evolution-status-pending"]')?.textContent ?? '').includes('2'),
+        {
+          run: document.querySelector('[data-testid="evolution-status-issuerun"]')?.textContent,
+          pending: document.querySelector('[data-testid="evolution-status-pending"]')?.textContent,
+        });
       check('S3d 状态条待你定夺计数=2', (document.querySelector('[data-testid="evolution-status-pending"]')?.textContent ?? '').includes('2'), document.querySelector('[data-testid="evolution-status-pending"]')?.textContent);
       // v4 四区（契约 §3）：需要你决定 / 正在推进 / 最近成果 / 助手对话
       check('S3f 四区分区：需要你决定 / 正在推进 / 最近成果', !!document.querySelector('[data-testid="evolution-zone-awaiting"]') && !!document.querySelector('[data-testid="evolution-zone-active"]') && !!document.querySelector('[data-testid="evolution-zone-done"]'));
@@ -731,12 +757,13 @@ function Harness() {
       projectOverride = null;
       emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: P_ENABLED });
 
-      // S7 project_changed → 列表更新 + 角标（v2.2 角标=待决策+待定夺提案，两项都归零才消失）
-      emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, attention: { pendingDecisions: 0, finalProposals: 0 } } });
+      // S7 project_changed → 列表更新 + 角标（v2.2 角标=待决策+待定夺提案，两项都归零才消失；
+      // D62 载荷补 issueStats——与真壳同形，不补会把旧 waiting 留在 store 里角标不掉）
+      emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, attention: { pendingDecisions: 0, finalProposals: 0 }, issueStats: { processing: 0, judging: 0, waiting: 0 } } });
       await waitFor(() => document.querySelector('.ant-menu-horizontal .ant-badge-count') === null, 3000);
       check('S7 角标随 project_changed 归零消失', document.querySelector('.ant-menu-horizontal .ant-badge-count') === null);
       // S7b 只剩待定夺提案也算（用户未读 final 提案进角标）
-      emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, attention: { pendingDecisions: 0, finalProposals: 1 } } });
+      emit('evolution://event', { kind: 'project_changed', projectId: 'ws-1', project: { ...P_ENABLED, attention: { pendingDecisions: 0, finalProposals: 1 }, issueStats: { processing: 0, judging: 0, waiting: 0 } } });
       await waitFor(() => document.querySelector('.ant-menu-horizontal .ant-badge-count') !== null, 3000);
       check('S7b 只有待定夺提案时角标=1', document.querySelector('.ant-menu-horizontal .ant-badge-count')?.textContent?.trim() === '1');
 

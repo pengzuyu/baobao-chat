@@ -42,7 +42,8 @@ import { AccentSwatches } from '../shared/ui/AccentSwatches';
 import { ErrorBoundary } from '../shared/ui/ErrorBoundary';
 import { recheckOnLogin } from '../features/settings/updater';
 import { UpdateAvailableModal } from '../features/settings/components/UpdateAvailableModal';
-import { useAgentStore } from '../features/agent/store/agent';
+import { useAgentStore, useAgentNavRunning } from '../features/agent/store/agent';
+import { ensureEvolutionEventSubscription, useAgentNavAttention, useEvolutionStore } from '../features/agent/store/evolution';
 import { bindOpenSession } from '../features/agent/bridge/notificationAutomation';
 import { PluginNavLayer } from '../features/eco/ui/PluginNavLayer';
 import { ViewIcon } from '../features/eco/ui/ViewIcon';
@@ -98,6 +99,32 @@ function ConnectionBanner() {
   return null;
 }
 
+/** D62：一级导航 Agent 项的图标（Bot + 在跑呼吸点）。抽成导出组件让走查夹具能直挂
+ *  断言（不整挂 MainLayout）；railLabel 的 agent 分支与其它固定项共用同一形态。 */
+export function AgentNavIcon({ running }: { running: boolean }) {
+  const { token } = theme.useToken();
+  if (!running) return <Bot size={18} strokeWidth={1.8} aria-hidden />;
+  return (
+    <span style={{ position: 'relative', display: 'inline-flex' }} title="有 agent 会话正在运行">
+      <Bot size={18} strokeWidth={1.8} aria-hidden />
+      <span
+        data-testid="agent-nav-running-dot"
+        style={{
+          position: 'absolute',
+          right: -3,
+          bottom: -1,
+          width: 6,
+          height: 6,
+          borderRadius: '50%',
+          background: token.colorPrimary,
+          boxShadow: `0 0 0 1.5px ${token.colorBgContainer}`,
+          animation: 'agc-pulse 1.2s ease-in-out infinite',
+        }}
+      />
+    </span>
+  );
+}
+
 export function MainLayout() {
   const { token } = theme.useToken();
   // 表面分层（2026-12-02）：主导航栏属「框架」层，比内容区浅一档
@@ -115,6 +142,12 @@ export function MainLayout() {
   const totalUnread = useImStore((s) => s.convs.reduce((sum, c) => sum + (c.my?.unreadBadge ?? 0), 0));
   // 通知中心红点 = 未读通知 + 待处理的连接邀请（全局中心自身的数据源；IM 内铃铛同源）
   const notifBadge = useNotificationBadgeCount();
+  // D62（2026-12-30）一级导航 Agent 项角标：红色计数 = 阻塞会话（等审批/等回答，含任务/
+  // 项目/嵌入 IM 的全部会话）+ 进化「需要决定」合计（用户拍板「合计」）——人在 IM/邮件页
+  // 也能感知 agent 在等自己；图标右下主色呼吸点 = 有会话在跑（含事项会话，不计数——
+  // 用户拍板；project-lead 后台轮刻意静默不点亮）
+  const agentAttention = useAgentNavAttention();
+  const agentRunning = useAgentNavRunning();
   // 应用图标角标（2026-12-03）：任务栏/dock 图标叠未读数（壳 win_set_badge；壳内幂等，
   // 重复值零副作用）。口径 2026-12-28 用户拍板「消息与通知都算」——角标 = IM 消息未读 +
   // 通知未读（含待处理连接邀请），与左栏两个徽标之和同源；数字增大则壳侧闪任务栏按钮。
@@ -148,6 +181,15 @@ export function MainLayout() {
   // 未就绪的漏检；发现新版由 store.promptOpen 驱动中央弹窗（同版本只弹一次）
   useEffect(() => {
     void recheckOnLogin();
+  }, []);
+
+  // D62（2026-12-30）：进化角标数据不依赖进过 Agent 域——主布局挂载即装 evolution://event
+  // 订阅 + 拉一次项目列表（幂等，照 App 层 agent 事件的既有模式）；agent 会话列表此前只有
+  // IM/工作台挂载时拉，这里兜一次，阻塞计数在通知/设置等页也有初值（此后事件驱动实时）
+  useEffect(() => {
+    ensureEvolutionEventSubscription();
+    void useEvolutionStore.getState().loadList();
+    void useAgentStore.getState().init();
   }, []);
 
   // ── 在线状态（pres.set 四档；用户拍板 2026-11-17：在线/离开/忙碌/离线=隐身）──
@@ -292,10 +334,18 @@ export function MainLayout() {
     return menuKeys.find((k) => p === k || p.startsWith(`${k}/`)) ?? '';
   }, [location.pathname, menuKeys]);
 
+  
   /** 项 → 竖排 label（图标在上文字在下；未读 Badge 叠图标右上，count=0 不渲染）。
-   *  图标槽收 ReactNode：固定项给 Lucide 图标，插件视图给 ViewIcon（svg 着色 / png / 通用图标） */
+   *  图标槽收 ReactNode：固定项给 Lucide 图标，插件视图给 ViewIcon（svg 着色 / png / 通用图标）
+   *  D62：/agent 项红色计数 = 阻塞会话 + 进化需要决定合计（agentAttention）；有会话在跑时
+   *  图标右下叠一枚主色呼吸点（不计数，与红点分档：红=等你，主色=在跑） */
   const railLabel = (item: { icon: ReactNode; label: string; to: string; iconSize?: number }): React.ReactNode => {
-    const unread = item.to === '/im' ? totalUnread : item.to === '/notifications' ? notifBadge : 0;
+    const unread =
+      item.to === '/im' ? totalUnread
+        : item.to === '/notifications' ? notifBadge
+          : item.to === '/agent' ? agentAttention
+            : 0;
+    const icon = item.to === '/agent' ? <AgentNavIcon running={agentRunning} /> : item.icon;
     return (
       <Flex vertical align="center" gap={2} style={{ width: '100%', lineHeight: 1 }}>
         {/* offset 把数字收进 item 内容盒：antd inline 菜单的 .ant-menu-item/.ant-menu-title-content
@@ -303,7 +353,7 @@ export function MainLayout() {
             各突出一半，两位数/99+ 右缘超出 47px 内容盒即被裁（2026-11-20 通知项数字显示不全根因）；
             x=-4 左收横向余量，y=7 抵消上突使数字顶与图标顶平齐，任何位数完整可见 */}
         <Badge count={unread} overflowCount={99} size="small" offset={[-4, 7]} style={{ boxShadow: 'none', background: token.colorError }}>
-          {item.icon}
+          {icon}
         </Badge>
         <span style={{ fontSize: 12 }}>{item.label}</span>
       </Flex>
